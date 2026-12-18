@@ -1,0 +1,399 @@
+import { isAutoTool } from "./autoRoute"
+import { madeHere } from "./shown"
+
+/**
+ * Box-level metadata fields stored alongside tool inputs on Calcifer's `asset.fields`
+ * that belong to the asset as a whole rather than to an individual draft take.
+ */
+export const BOX_LEVEL_FIELDS: ReadonlySet<string> = new Set(["node_kind", "description"])
+
+/** One independent, non-rendering draft take slot in the Focus takes rail (`cl-1406`). */
+export interface DraftTake {
+  /** Stable unique identifier for this draft take slot. */
+  readonly id: string
+  /** Sequential 1-based draft number assigned on this node (`Draft 1`, `Draft 2`, ...). */
+  readonly number: number
+  /** Tool ID active in this draft (e.g. `qwen-image-2/image` or `cozy/auto`), or null. */
+  readonly tool: string | null
+  /** Deep-cloned snapshot of editable fields (prompt, parameters, models, lora, rewriter, enhanced, etc.). */
+  readonly fields: Readonly<Record<string, unknown>>
+  /** Creation timestamp in epoch milliseconds. */
+  readonly createdAt: number
+}
+
+/** Per-node collection of open draft takes and active selection. */
+export interface NodeDraftState {
+  /** Open draft takes ordered newest-first (index 0 = most recently created). */
+  readonly drafts: readonly DraftTake[]
+  /** Next monotonic sequential draft number to allocate on this node. */
+  readonly nextNumber: number
+  /** Currently selected draft take ID, or null when no draft is active. */
+  readonly activeDraftId: string | null
+}
+
+export const EMPTY_NODE_DRAFTS: NodeDraftState = {
+  drafts: [],
+  nextNumber: 1,
+  activeDraftId: null,
+}
+
+export interface DraftSeed {
+  readonly tool: string | null
+  readonly fields: Readonly<Record<string, unknown>>
+}
+
+const STORAGE_PREFIX = "cozy:draft-takes:v1:"
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+export function cloneDraftValue<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== "object") return value
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(value)
+    } catch {
+      // Fall through to JSON clone if a non-cloneable value is present.
+    }
+  }
+  try {
+    return JSON.parse(JSON.stringify(value)) as T
+  } catch {
+    return value
+  }
+}
+
+export function deepEqualDraftValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualDraftValue(a[i], b[i])) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined)
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false
+    if (!deepEqualDraftValue(objA[key], objB[key])) return false
+  }
+  return true
+}
+
+/** Captures a clean, deep-cloned snapshot of per-draft editable fields (excluding box-level metadata and null/undefined). */
+export function snapshotDraftFields(
+  raw: Readonly<Record<string, unknown>> | null | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!raw || !isPlainObject(raw)) return out
+  for (const [key, value] of Object.entries(raw)) {
+    if (BOX_LEVEL_FIELDS.has(key)) continue
+    if (value === undefined || value === null) continue
+    out[key] = cloneDraftValue(value)
+  }
+  return out
+}
+
+/**
+ * Computes the minimal field patch needed to transform `currentValues` into `targetFields`,
+ * leaving box-level metadata (`node_kind`, `description`) untouched and setting removed keys to `null`.
+ */
+export function buildDraftFieldPatch(
+  currentValues: Readonly<Record<string, unknown>> | null | undefined,
+  targetFields: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const cur = currentValues && isPlainObject(currentValues) ? currentValues : {}
+  const target = snapshotDraftFields(targetFields)
+  const patch: Record<string, unknown> = {}
+
+  for (const [key, value] of Object.entries(target)) {
+    if (!deepEqualDraftValue(cur[key], value)) {
+      patch[key] = cloneDraftValue(value)
+    }
+  }
+  for (const [key, value] of Object.entries(cur)) {
+    if (BOX_LEVEL_FIELDS.has(key)) continue
+    if (value === undefined || value === null) continue
+    if (!(key in target)) {
+      patch[key] = null
+    }
+  }
+  return patch
+}
+
+export function newDraftId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `draft-${crypto.randomUUID()}`
+  }
+  return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+/** Ensures a node has an active draft slot; creates `Draft 1` from `seed` if none exist yet. */
+export function ensureActiveDraft(
+  state: NodeDraftState,
+  seed: DraftSeed,
+  createId: () => string = newDraftId,
+  now: number = Date.now(),
+): { state: NodeDraftState; draft: DraftTake; created: boolean } {
+  if (state.activeDraftId) {
+    const active = state.drafts.find((draft) => draft.id === state.activeDraftId)
+    if (active) return { state, draft: active, created: false }
+  }
+  if (state.drafts.length > 0) {
+    const first = state.drafts[0]
+    return {
+      state: { ...state, activeDraftId: first.id },
+      draft: first,
+      created: false,
+    }
+  }
+  const created = createDraftTake(state, seed, createId, now)
+  return { ...created, created: true }
+}
+
+/** Prepends a new independent draft take slot inheriting `source`, and selects it as active. */
+export function createDraftTake(
+  state: NodeDraftState,
+  source: DraftSeed,
+  createId: () => string = newDraftId,
+  now: number = Date.now(),
+): { state: NodeDraftState; draft: DraftTake } {
+  const maxExisting = state.drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
+  const number = Math.max(1, state.nextNumber, maxExisting + 1)
+  const draft: DraftTake = {
+    id: createId(),
+    number,
+    tool: source.tool ?? null,
+    fields: snapshotDraftFields(source.fields),
+    createdAt: now,
+  }
+  return {
+    draft,
+    state: {
+      drafts: [draft, ...state.drafts],
+      nextNumber: number + 1,
+      activeDraftId: draft.id,
+    },
+  }
+}
+
+/** Updates a draft take's snapshotted tool and fields; returns the same reference if unchanged. */
+export function updateDraftTake(
+  state: NodeDraftState,
+  draftId: string,
+  snapshot: DraftSeed,
+): NodeDraftState {
+  const index = state.drafts.findIndex((draft) => draft.id === draftId)
+  if (index < 0) return state
+  const existing = state.drafts[index]
+  const nextTool = snapshot.tool ?? null
+  const nextFields = snapshotDraftFields(snapshot.fields)
+  if (existing.tool === nextTool && deepEqualDraftValue(existing.fields, nextFields)) {
+    return state
+  }
+  const updated: DraftTake = {
+    ...existing,
+    tool: nextTool,
+    fields: nextFields,
+  }
+  const drafts = state.drafts.slice()
+  drafts[index] = updated
+  return { ...state, drafts }
+}
+
+/** Selects `draftId` as active if it exists in `state.drafts`. */
+export function selectDraftTake(state: NodeDraftState, draftId: string): NodeDraftState {
+  if (state.activeDraftId === draftId) return state
+  if (!state.drafts.some((draft) => draft.id === draftId)) return state
+  return { ...state, activeDraftId: draftId }
+}
+
+/**
+ * Removes `draftId` from `state.drafts`.
+ * If the removed draft was active and other drafts remain, selects the adjacent remaining draft
+ * (unless `clearActiveOnRemove` is true, e.g., when promoting a draft to a live render).
+ */
+export function removeDraftTake(
+  state: NodeDraftState,
+  draftId: string,
+  options: { clearActiveOnRemove?: boolean } = {},
+): { state: NodeDraftState; removed: DraftTake | null; wasActive: boolean; nextDraft: DraftTake | null } {
+  const index = state.drafts.findIndex((draft) => draft.id === draftId)
+  if (index < 0) {
+    return { state, removed: null, wasActive: false, nextDraft: null }
+  }
+  const removed = state.drafts[index]
+  const remaining = state.drafts.filter((draft) => draft.id !== draftId)
+  const wasActive = state.activeDraftId === draftId
+
+  if (remaining.length === 0) {
+    return {
+      state: EMPTY_NODE_DRAFTS,
+      removed,
+      wasActive,
+      nextDraft: null,
+    }
+  }
+
+  if (!wasActive) {
+    return {
+      state: { ...state, drafts: remaining },
+      removed,
+      wasActive: false,
+      nextDraft: null,
+    }
+  }
+
+  if (options.clearActiveOnRemove) {
+    return {
+      state: { ...state, drafts: remaining, activeDraftId: null },
+      removed,
+      wasActive: true,
+      nextDraft: null,
+    }
+  }
+
+  const nextDraft = remaining[Math.min(index, remaining.length - 1)]
+  return {
+    state: { ...state, drafts: remaining, activeDraftId: nextDraft.id },
+    removed,
+    wasActive: true,
+    nextDraft,
+  }
+}
+
+/**
+ * Normalizes a Calcifer `Version.made_by` string (which may include a release suffix like
+ * `org/package/function@1.2.0`) back to a known tool ID.
+ */
+export function normalizeVersionTool(
+  madeBy: string | null | undefined,
+  knownTools?: ReadonlyMap<string, unknown>,
+): string | null {
+  const raw = typeof madeBy === "string" ? madeBy.trim() : ""
+  if (!raw || madeHere(raw)) return null
+  if (isAutoTool(raw)) return raw
+  if (knownTools?.has(raw)) return raw
+  const unversioned = raw.replace(/@[^/]*$/, "")
+  if (!unversioned || madeHere(unversioned)) return null
+  if (isAutoTool(unversioned)) return unversioned
+  if (knownTools?.has(unversioned)) return unversioned
+  if (knownTools) {
+    for (const id of knownTools.keys()) {
+      if (id === unversioned || unversioned.endsWith(`/${id}`) || id.endsWith(`/${unversioned}`)) {
+        return id
+      }
+    }
+  }
+  return unversioned
+}
+
+/**
+ * Resolves the state inherited by `+ New Take` when viewing a rendered or failed take:
+ * uses that take's recorded `fields` and `made_by` tool when available, falling back
+ * gracefully to `fallback` (the box's current live state) for uploaded/imported versions
+ * or takes without saved input snapshots.
+ */
+export function resolveInheritedVersionState(
+  version: { made_by?: string | null; fields?: Record<string, unknown> | null } | null | undefined,
+  fallback: DraftSeed,
+  knownTools?: ReadonlyMap<string, unknown>,
+): DraftSeed {
+  const fallbackFields = snapshotDraftFields(fallback.fields)
+  const fallbackTool = fallback.tool ?? null
+  if (!version) {
+    return { tool: fallbackTool, fields: fallbackFields }
+  }
+  const versionFields = isPlainObject(version.fields) ? snapshotDraftFields(version.fields) : null
+  const hasVersionFields = Boolean(versionFields && Object.keys(versionFields).length > 0)
+  if (!hasVersionFields) {
+    return { tool: fallbackTool, fields: fallbackFields }
+  }
+  const versionTool = normalizeVersionTool(version.made_by, knownTools) ?? fallbackTool
+  return {
+    tool: versionTool,
+    fields: versionFields!,
+  }
+}
+
+function sanitizeNodeDraftState(raw: unknown): NodeDraftState | null {
+  if (!isPlainObject(raw) || !Array.isArray(raw.drafts)) return null
+  const drafts: DraftTake[] = []
+  const seenIds = new Set<string>()
+  for (const item of raw.drafts) {
+    if (!isPlainObject(item)) continue
+    const id = typeof item.id === "string" && item.id.trim() ? item.id : null
+    const number = typeof item.number === "number" && Number.isInteger(item.number) && item.number >= 1 ? item.number : null
+    if (!id || !number || seenIds.has(id)) continue
+    seenIds.add(id)
+    const tool = typeof item.tool === "string" && item.tool.trim() ? item.tool : null
+    const fields = snapshotDraftFields(isPlainObject(item.fields) ? item.fields : {})
+    const createdAt = typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0
+    drafts.push({ id, number, tool, fields, createdAt })
+  }
+  if (!drafts.length) return null
+  const maxNumber = drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
+  const nextNumber =
+    typeof raw.nextNumber === "number" && Number.isInteger(raw.nextNumber) && raw.nextNumber > maxNumber
+      ? raw.nextNumber
+      : maxNumber + 1
+  const activeDraftId =
+    typeof raw.activeDraftId === "string" && seenIds.has(raw.activeDraftId) ? raw.activeDraftId : null
+  return { drafts, nextNumber, activeDraftId }
+}
+
+/** Loads persisted per-asset draft takes for `projectId` from `localStorage`. */
+export function loadProjectDraftTakes(
+  projectId: string | null | undefined,
+  storage?: Pick<Storage, "getItem"> | null,
+): Record<string, NodeDraftState> {
+  if (!projectId) return {}
+  const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null)
+  if (!store) return {}
+  try {
+    const raw = store.getItem(`${STORAGE_PREFIX}${projectId}`)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!isPlainObject(parsed)) return {}
+    const out: Record<string, NodeDraftState> = {}
+    for (const [name, value] of Object.entries(parsed)) {
+      if (!name) continue
+      const sanitized = sanitizeNodeDraftState(value)
+      if (sanitized) out[name] = sanitized
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** Persists per-asset draft takes for `projectId` to `localStorage`. */
+export function saveProjectDraftTakes(
+  projectId: string | null | undefined,
+  byName: Readonly<Record<string, NodeDraftState>>,
+  storage?: Pick<Storage, "setItem" | "removeItem"> | null,
+): void {
+  if (!projectId) return
+  const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null)
+  if (!store) return
+  const key = `${STORAGE_PREFIX}${projectId}`
+  try {
+    const compact: Record<string, NodeDraftState> = {}
+    for (const [name, state] of Object.entries(byName)) {
+      if (name && state.drafts.length > 0) compact[name] = state
+    }
+    if (Object.keys(compact).length === 0) {
+      store.removeItem(key)
+    } else {
+      store.setItem(key, JSON.stringify(compact))
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors gracefully.
+  }
+}

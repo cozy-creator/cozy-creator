@@ -32,8 +32,9 @@ import {
   type RewritePromptRequest,
 } from "./rewrite"
 import { rewriteStore, type RewriteTargetAdapter } from "./rewriteStore"
+import { isEditMention } from "./ranges"
 import { ratioOf, valuesOf } from "./shown"
-import { rowsIn } from "./text"
+import { mentionsIn, rowsIn, textsIn } from "./text"
 
 export function resolveTargetName(store: CanvasStore, nodeId: string, fallbackName: string): string | null {
   if (!store.projectId) return null
@@ -41,6 +42,64 @@ export function resolveTargetName(store: CanvasStore, nodeId: string, fallbackNa
   if (byId) return store.get(byId) ? byId : null
   if (nodeId !== fallbackName) return null
   return store.get(fallbackName) ? fallbackName : null
+}
+
+function applyInlineFieldToRecord(
+  store: CanvasStore,
+  name: string,
+  record: Record<string, unknown>,
+  place: string,
+  text: string,
+): Record<string, unknown> {
+  const view = store.get(name)
+  const fields = view?.asset?.tool ? fieldsOf(view.asset, store.tools.get()) : []
+  const direct = fields.find((field) => field.field === place)
+  if (direct || !place.includes(".")) {
+    return { ...record, [place]: text }
+  }
+  const parts = place.split(".")
+  const rootField = fields.find((field) => field.field === parts[0])
+  if (parts.length === 3 && rootField?.list && /^\d+$/.test(parts[1])) {
+    const idx = Number(parts[1])
+    const member = parts[2]
+    const rows = fullRows(rootField, rowsIn(record[rootField.field]))
+    if (idx >= 0 && idx < rows.length) {
+      return {
+        ...record,
+        [rootField.field]: rows.map((row, at) => (at === idx ? { ...row, [member]: text } : row)),
+      }
+    }
+    return record
+  }
+  if (parts.length === 2 && rootField && !rootField.list) {
+    const current = record[rootField.field]
+    const row =
+      typeof current === "object" && current !== null && !Array.isArray(current)
+        ? (current as Record<string, unknown>)
+        : {}
+    return { ...record, [rootField.field]: { ...row, [parts[1]]: text } }
+  }
+  return record
+}
+
+function readFieldValueFromRecord(
+  record: Readonly<Record<string, unknown>> | undefined,
+  place: string,
+): unknown {
+  if (!record) return undefined
+  if (!place.includes(".")) return record[place]
+  const parts = place.split(".")
+  const root = record[parts[0]]
+  if (parts.length === 3 && /^\d+$/.test(parts[1]) && Array.isArray(root)) {
+    const row = root[Number(parts[1])]
+    return typeof row === "object" && row !== null && !Array.isArray(row)
+      ? (row as Record<string, unknown>)[parts[2]]
+      : undefined
+  }
+  if (parts.length === 2 && typeof root === "object" && root !== null && !Array.isArray(root)) {
+    return (root as Record<string, unknown>)[parts[1]]
+  }
+  return undefined
 }
 
 function writeFieldDraftByPlace(
@@ -178,6 +237,8 @@ export function PromptRewriteField({
 
   const projectId = store.projectId ?? ""
   const nodeId = store.idOf(name) ?? name
+  const activeDraftId = store.activeDraftIdOf(name)
+  const draftScope = activeDraftId ?? "live"
   const modelsField = store.valueOf(name, "models")
   const tools = useSignal(store.tools)
   const activeTool = view.asset?.tool ? tools.get(view.asset.tool) : undefined
@@ -197,7 +258,7 @@ export function PromptRewriteField({
 
   const rewriteState = useSyncExternalStore(
     rewriteStore.subscribe,
-    () => (projectId ? rewriteStore.getField(projectId, nodeId, place) : undefined),
+    () => (projectId ? rewriteStore.getField(projectId, nodeId, place, activeDraftId) : undefined),
   )
   const matchingAccordion =
     accordionEnabled && rewriteState?.mode === "accordion" && rewriteState.modelKey === modelKey
@@ -228,53 +289,86 @@ export function PromptRewriteField({
     }
   }, [])
 
-  const createTargetAdapter = (): RewriteTargetAdapter => ({
-    readValue: (field) => {
-      const current = resolveTargetName(store, nodeId, name)
-      return current ? store.valueOf(current, field) : undefined
-    },
-    readBasis: () => {
-      const current = resolveTargetName(store, nodeId, name)
-      return current ? store.get(current)?.asset?.basis : undefined
-    },
-    commitEnhanced: (nextMap, suggestedAspectRatio) => {
-      const current = resolveTargetName(store, nodeId, name)
-      if (!current) return
-      const rec = store.get(current)
-      // Apply an enhancer-suggested aspect ratio ONLY when the box's shape is currently unset
-      // and it is not editing (`<edit:name>` or `edit_frame`) — Owner decision (2026-12-17).
-      if (
-        suggestedAspectRatio &&
-        rec?.asset &&
-        store.editTargetOf(current) == null &&
-        parseEditFrame(store.valueOf(current, "edit_frame")) == null
-      ) {
-        const fields = fieldsOf(rec.asset, store.tools.get())
-        const shapeField = fields.find((field) => field.type === "shape")
-        if (shapeField && !inferAspectRatioForRewrite(valuesOf(rec), shapeField.field)) {
-          const parsed = ratioOf(suggestedAspectRatio)
-          if (parsed) {
-            store.putOn(current, {
-              enhanced: nextMap,
-              [shapeField.field]: shapeNear(shapeField, parsed),
-            })
-            return
+  const createTargetAdapter = (targetDraftId: string | null = activeDraftId): RewriteTargetAdapter => {
+    const isTargetLive = (current: string) =>
+      !targetDraftId || (store.activeDraftIdOf(current) === targetDraftId && store.isEditingDraft(current))
+    return {
+      readValue: (field) => {
+        const current = resolveTargetName(store, nodeId, name)
+        if (!current) return undefined
+        if (targetDraftId && !isTargetLive(current)) {
+          return readFieldValueFromRecord(store.draftTakeById(current, targetDraftId)?.fields, field)
+        }
+        return store.valueOf(current, field)
+      },
+      readBasis: () => {
+        const current = resolveTargetName(store, nodeId, name)
+        return current && isTargetLive(current) ? store.get(current)?.asset?.basis : undefined
+      },
+      commitEnhanced: (nextMap, suggestedAspectRatio) => {
+        const current = resolveTargetName(store, nodeId, name)
+        if (!current) return
+        const rec = store.get(current)
+        if (targetDraftId && !isTargetLive(current)) {
+          store.commitBackgroundDraftFields(current, targetDraftId, (fields) => {
+            const next: Record<string, unknown> = { ...fields, enhanced: nextMap }
+            // Apply an enhancer-suggested aspect ratio ONLY when the draft's shape is unset
+            // and it is not editing (`<edit:name>` or `edit_frame`) — Owner decision (2026-12-17).
+            if (suggestedAspectRatio && rec?.asset && parseEditFrame(fields.edit_frame) == null) {
+              const draftTool = store.draftTakeById(current, targetDraftId)?.tool ?? rec.asset.tool
+              const toolFields = draftTool ? fieldsOf({ ...rec.asset, tool: draftTool }, store.tools.get()) : []
+              const hasEditTarget = toolFields.some((f) => textsIn(fields[f.field]).flatMap(mentionsIn).some(isEditMention))
+              const shapeField = toolFields.find((field) => field.type === "shape")
+              if (!hasEditTarget && shapeField && !inferAspectRatioForRewrite(fields, shapeField.field)) {
+                const parsed = ratioOf(suggestedAspectRatio)
+                if (parsed) next[shapeField.field] = shapeNear(shapeField, parsed)
+              }
+            }
+            return next
+          })
+          return
+        }
+        // Apply an enhancer-suggested aspect ratio ONLY when the box's shape is currently unset
+        // and it is not editing (`<edit:name>` or `edit_frame`) — Owner decision (2026-12-17).
+        if (
+          suggestedAspectRatio &&
+          rec?.asset &&
+          store.editTargetOf(current) == null &&
+          parseEditFrame(store.valueOf(current, "edit_frame")) == null
+        ) {
+          const fields = fieldsOf(rec.asset, store.tools.get())
+          const shapeField = fields.find((field) => field.type === "shape")
+          if (shapeField && !inferAspectRatioForRewrite(valuesOf(rec), shapeField.field)) {
+            const parsed = ratioOf(suggestedAspectRatio)
+            if (parsed) {
+              store.putOn(current, {
+                enhanced: nextMap,
+                [shapeField.field]: shapeNear(shapeField, parsed),
+              })
+              return
+            }
           }
         }
-      }
-      void store.setField(current, "enhanced", nextMap)
-    },
-    commitInlineDraft: (text, flush) => {
-      const current = resolveTargetName(store, nodeId, name)
-      if (!current) return
-      if (mountedRef.current && current === name) {
-        boundRef.current.onDraft(text)
-        if (flush) boundRef.current.onSave()
-      } else {
-        writeFieldDraftByPlace(store, current, place, text, flush)
-      }
-    },
-  })
+        void store.setField(current, "enhanced", nextMap)
+      },
+      commitInlineDraft: (text, flush) => {
+        const current = resolveTargetName(store, nodeId, name)
+        if (!current) return
+        if (targetDraftId && !isTargetLive(current)) {
+          store.commitBackgroundDraftFields(current, targetDraftId, (fields) =>
+            applyInlineFieldToRecord(store, current, fields, place, text),
+          )
+          return
+        }
+        if (mountedRef.current && current === name) {
+          boundRef.current.onDraft(text)
+          if (flush) boundRef.current.onSave()
+        } else {
+          writeFieldDraftByPlace(store, current, place, text, flush)
+        }
+      },
+    }
+  }
 
   const buildRewriteRequest = (inputPrompt: string): RewritePromptRequest => {
     const tools = store.tools.get()
@@ -302,30 +396,33 @@ export function PromptRewriteField({
 
   const stopRewrite = () => {
     if (!projectId) return
-    rewriteStore.stopRewrite(projectId, nodeId, place, createTargetAdapter())
+    rewriteStore.stopRewrite(projectId, nodeId, place, createTargetAdapter(activeDraftId), activeDraftId)
   }
 
   const startAccordionRewrite = async () => {
     if (streaming || !accordionEnabled) return
     if (!projectId || !value.trim()) return
 
+    const targetDraftId = activeDraftId ?? store.ensureDraftForLive(name)?.id ?? null
+    const request = buildRewriteRequest(value)
     // Save the Original first: the draft is stamped with what Calcifer has saved, and Undo keeps typing apart from Enhance.
     await store.save(name)
 
     await rewriteStore.startAccordionRewrite({
       projectId,
       nodeId,
+      draftId: targetDraftId,
       place,
       modelKey,
       client,
-      request: buildRewriteRequest(value),
-      target: createTargetAdapter(),
+      request,
+      target: createTargetAdapter(targetDraftId),
     })
   }
 
   const clearEnhanced = () => {
     if (!accordionEnabled) return
-    if (projectId) rewriteStore.clearAccordion(projectId, nodeId, place, modelKey)
+    if (projectId) rewriteStore.clearAccordion(projectId, nodeId, place, modelKey, activeDraftId)
     const next = withoutEnhancedEntry(store.valueOf(name, "enhanced"), modelKey)
     void store.setField(name, "enhanced", next)
   }
@@ -344,7 +441,7 @@ export function PromptRewriteField({
   const onEnhancedPromptDraft = (next: string) => {
     let streamedNeg: string | undefined
     if (streaming && projectId) {
-      streamedNeg = rewriteStore.cancelForManualEdit(projectId, nodeId, place)?.streamNegative || undefined
+      streamedNeg = rewriteStore.cancelForManualEdit(projectId, nodeId, place, activeDraftId)?.streamNegative || undefined
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       prompt: next,
@@ -356,7 +453,7 @@ export function PromptRewriteField({
   const onEnhancedNegativeDraft = (next: string) => {
     let streamedPos: string | undefined
     if (streaming && projectId) {
-      streamedPos = rewriteStore.cancelForManualEdit(projectId, nodeId, place)?.streamPrompt
+      streamedPos = rewriteStore.cancelForManualEdit(projectId, nodeId, place, activeDraftId)?.streamPrompt
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       ...(streamedPos !== undefined ? { prompt: streamedPos } : {}),
@@ -394,30 +491,35 @@ export function PromptRewriteField({
     const original = value
     if (!projectId || !original.trim()) return
 
+    const targetDraftId = activeDraftId ?? store.ensureDraftForLive(name)?.id ?? null
     await rewriteStore.startInlineRewrite({
       projectId,
       nodeId,
+      draftId: targetDraftId,
       place,
       original,
       client,
       request: buildRewriteRequest(original),
-      target: createTargetAdapter(),
+      target: createTargetAdapter(targetDraftId),
     })
   }
 
   const revertRewrite = () => {
     if (!projectId || preRewrite === null) return
-    rewriteStore.revertInline(projectId, nodeId, place, createTargetAdapter())
+    rewriteStore.revertInline(projectId, nodeId, place, createTargetAdapter(activeDraftId), activeDraftId)
   }
 
   const onInlineUserDraft = (next: string) => {
-    if (projectId) rewriteStore.cancelForManualEdit(projectId, nodeId, place)
+    if (projectId) rewriteStore.cancelForManualEdit(projectId, nodeId, place, activeDraftId)
     onDraft(next)
   }
 
   const onUserSubmit = onSubmit
     ? () => {
-        if (projectId) rewriteStore.resetNode(projectId, nodeId)
+        if (projectId) {
+          if (activeDraftId) rewriteStore.resetDraft(projectId, nodeId, activeDraftId)
+          else rewriteStore.resetNode(projectId, nodeId)
+        }
         onSubmit()
       }
     : undefined
@@ -437,7 +539,7 @@ export function PromptRewriteField({
     return (
       <div className={`prompt-field ${framed ? "framed" : ""}`}>
         {children({
-          editorKey: "original",
+          editorKey: `original:${draftScope}`,
           value,
           label,
           onUserDraft: onDraft,
@@ -490,7 +592,7 @@ export function PromptRewriteField({
             </button>
           </div>
           {children({
-            editorKey: `enhanced:${modelKey}`,
+            editorKey: `enhanced:${modelKey}:${draftScope}`,
             value: displayedEnhancedPrompt,
             label: `Enhanced ${label}`,
             placeholder: streaming ? "Enhancing…" : undefined,
@@ -616,7 +718,7 @@ export function PromptRewriteField({
           onKeyDownCapture={onPromptKeyDownCapture}
         >
           {children({
-            editorKey: "original",
+            editorKey: `original:${draftScope}`,
             value,
             label,
             onUserDraft: onDraft,
@@ -708,7 +810,7 @@ export function PromptRewriteField({
         onKeyDownCapture={onPromptKeyDownCapture}
       >
         {children({
-          editorKey: "original",
+          editorKey: `original:${draftScope}`,
           value,
           label,
           onUserDraft: onDraft,
@@ -762,7 +864,7 @@ export function PromptRewriteField({
       onKeyDownCapture={onPromptKeyDownCapture}
     >
       {children({
-        editorKey: "inline",
+        editorKey: `inline:${draftScope}`,
         value,
         label,
         onUserDraft: onInlineUserDraft,

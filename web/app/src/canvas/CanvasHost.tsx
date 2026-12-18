@@ -506,6 +506,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       focusFallback.current = undefined
       setHoming(false)
       if (store.inPlace) {
+        store.snapshotActiveDraft(store.inPlace.name)
         void store.save(store.inPlace.name)
         store.patchUi(store.inPlace.name, { here: undefined, hereWords: undefined })
       }
@@ -513,7 +514,12 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       store.inPlace = owner
       store.view(name)
       const words = !view.asset.prefixes?.some((version) => !version.failure) && !view.asset.sha256
-      if (words) store.focusing = name
+      if (words) {
+        store.focusing = name
+        store.ensureDraftForLive(name)
+      } else {
+        store.prefetchVersionInputs(name)
+      }
       store.patchUi(name, { here: true, hereWords: words || undefined })
       if (store.writeOnOpen === name) {
         const opened = store.get(name) ?? view
@@ -557,6 +563,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
     focusTravel.current = null
     store.inPlace = null
     if (held) {
+      store.snapshotActiveDraft(held.name)
       void store.save(held.name)
       store.patchUi(held.name, { here: undefined, hereWords: undefined })
       store.view(held.name)

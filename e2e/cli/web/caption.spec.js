@@ -105,7 +105,7 @@ test('caption', async ({ page, project, api }) => {
     /** Upscale's words opened as a person opens them: its next take. */
     const prompt = async () => {
       const region = await focus(page, 'dog');
-      await region.getByRole('button', { name: 'Its next take' }).first().click();
+      await region.getByRole('button', { name: 'New Take', exact: true }).click();
       const typed = region.locator('.mention-text[data-field="prompt"]').first();
       await expect(typed).toBeVisible();
       return { region, typed };

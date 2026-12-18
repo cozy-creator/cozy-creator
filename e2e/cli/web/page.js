@@ -94,9 +94,9 @@ async function renderOf(page, name) {
   await here.waitFor();
   const edit = here.getByRole('button', { name: 'Edit image', exact: true });
   if (await edit.count()) await edit.click();
-  const nextVideo = here.getByRole('button', { name: 'New video', exact: true });
-  if (await nextVideo.count() && !(await here.locator('.in-frame').count())) await nextVideo.click();
-  const next = here.locator('.take.add[aria-label="Its next take"]');
+  const nextTake = here.locator('[data-new-take-btn="true"]');
+  if (await nextTake.count() && !(await here.locator('.in-frame').count())) await nextTake.click();
+  const next = here.locator('[data-new-take-btn="true"]');
   // A cold tool list can briefly show fallback fields before an image take gains its +.
   // Wait for an editor (including non-image editors) or that actual next-take control.
   const editor = here.locator('.in-frame, .prominent, .tl, .media.blank:not(:has(.media-making, .made-from, .prog)), .media:has(.play, video, audio)');

@@ -95,10 +95,10 @@ test('takes', async ({ page, project, api }) => {
     // cl-1390 (Paul 2026-12-17): looking at a take never changes the draft; wait past TYPING_PAUSE_MS (300 ms) so an old rewrite would flush.
     await page.waitForTimeout(500);
     expect.soft((await project.asset('b'))?.fields?.summary, 'picking take 2 leaves <self.1> in place').toBe(WRITTEN);
-    await region.getByRole('button', { name: 'New video', exact: true }).click();
-    await expect.soft(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
+    await expect.soft(region.getByLabel('Take', { exact: true })).toHaveText('Draft 1');
     await page.waitForTimeout(500);
-    expect.soft((await project.asset('b'))?.fields?.summary, 'New leaves the draft byte-identical').toBe(WRITTEN);
+    expect.soft((await project.asset('b'))?.fields?.summary, 'New Take leaves the draft byte-identical').toBe(WRITTEN);
     await back(page);
     expect.soft((await project.asset('b'))?.fields?.summary, 'leaving Focus keeps <self.1> intact').toBe(WRITTEN);
   });
@@ -188,16 +188,18 @@ test('takes', async ({ page, project, api }) => {
   });
 
   await test.step('open an empty box, then an H3 box with a take', async () => {
+    // cl-1406 (Owner decision 2026-12-17): empty draft-capable boxes show the `+ New Take` button and Draft 1 so
+    // users can draft multiple takes before rendering (supersedes single-New-tile empty-box hiding).
     let region = await focus(page, 'empty');
-    await expect.soft(region.getByRole('button', { name: /^(Its next take|New video|Its words)$/ }), 'an empty box offers no New').toHaveCount(0);
-    await expect.soft(region.locator('.focus-heading')).not.toContainText('New');
+    await expect.soft(region.getByRole('button', { name: 'New Take', exact: true }), 'an empty box offers + New Take').toBeVisible();
+    await expect.soft(region.getByLabel('Take', { exact: true })).toHaveText('Draft 1');
     await back(page);
     region = await focus(page, 'h3');
     await expect.soft(region.getByLabel('Take', { exact: true })).toHaveText('v1');
-    const next = region.getByRole('button', { name: 'New video', exact: true });
+    const next = region.getByRole('button', { name: 'New Take', exact: true });
     await expect(next).toBeVisible();
     await next.click();
-    await expect.soft(region.getByLabel('Take', { exact: true }), 'New makes a draft').toHaveText('New take');
+    await expect.soft(region.getByLabel('Take', { exact: true }), 'New Take makes Draft 1').toHaveText('Draft 1');
     await expect.soft(region.locator('.in-frame [role="textbox"][data-field="summary"]'), 'written in the frame').toBeVisible();
     await expect.soft(region.locator('.focus-viewer .media.writing')).toHaveCount(1);
     await back(page);

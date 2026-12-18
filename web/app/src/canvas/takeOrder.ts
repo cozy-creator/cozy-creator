@@ -8,12 +8,13 @@ export function canDraftNewTake(asset: Pick<Asset, "tool" | "timeline"> | undefi
 
 /**
  * Whether Focus renders the right-hand Takes rail for `view`.
- * - Hidden on true 0-take blank generator nodes so Focus reclaims the 280px rail width.
- * - Shown whenever takes exist or are in-flight, OR when an imported/pinned media node
- *   (`asset.sha256` with `prefixes = []`) has a draft-capable tool attached so users can
- *   always reach the pinned `+ New` draft tile.
+ * - Shown for any draft-capable tool node (`canDraftNewTake(asset)`) so users can click
+ *   `+ New Take` and manage multiple drafts even before rendering the first take (`cl-1406`).
+ * - Also shown whenever takes exist, are in-flight, or open draft slots exist.
+ * - Hidden on plain tool-less text notes and tool-less empty media boxes so Focus reclaims
+ *   the 280px rail width.
  */
-export function shouldShowTakesRail(view: NodeRecord): boolean {
+export function shouldShowTakesRail(view: NodeRecord, draftCount = 0): boolean {
   const asset = view.asset
   if (!view.ui.here || !asset) return false
   if (asset.kind === "text" && !asset.tool) return false
@@ -21,8 +22,15 @@ export function shouldShowTakesRail(view: NodeRecord): boolean {
   const pending = takingOf(view)
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
   const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  const hasImportedDraftTarget = Boolean(asset.sha256 && canDraftNewTake(asset))
-  return Boolean(versions.length || view.ui.joining || pending.length || making.length || waiting || hasImportedDraftTarget)
+  return Boolean(
+    versions.length ||
+      view.ui.joining ||
+      pending.length ||
+      making.length ||
+      waiting ||
+      draftCount > 0 ||
+      canDraftNewTake(asset),
+  )
 }
 
 export interface TakeVersionLike {

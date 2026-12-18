@@ -265,12 +265,12 @@ test('user-flow', { tag: '@flow' }, async ({ context, project, api, cli, signIn,
     }
     return r.getByRole('radiogroup', { name: label, exact: true }).getByRole('radio', { name: option, exact: true }).click();
   };
-  /** Focus `r` on a new take's words: a box showing a take (the plate's own file) offers its fields under New (takes.spec.js). */
+  /** Focus `r` on a new take's words: a box showing a take (the plate's own file) offers its fields under + New Take (takes.spec.js, cl-1406). */
   const draft = async (r) => {
     const take = r.getByLabel('Take', { exact: true });
-    if ((await take.count()) && (await take.textContent()) !== 'New take') {
-      await r.locator('.takes [data-take-draft="true"]').click();
-      await expect(take).toHaveText('New take');
+    if ((await take.count()) && !/^Draft \d+$/.test((await take.textContent()) ?? '')) {
+      await r.locator('.takes [data-new-take-btn="true"]').click();
+      await expect(take).toHaveText(/^Draft \d+$/);
     }
   };
   /** Box `name` in Focus, as a person finds it: out of any other's Focus, the canvas fitted, a double-click on it. */

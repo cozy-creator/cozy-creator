@@ -6,13 +6,15 @@ import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetDescription } from "./AssetDescription"
 import { AssetEdit, InFrame, RenderButton, TextAsset } from "./AssetEdit"
-import type { CanvasStore, CarriedFile } from "./CanvasStore"
+import type { CarriedFile } from "./CanvasStore"
+import { AUTO_TOOL_LABEL, isAutoTool } from "./autoRoute"
+import type { DraftTake } from "./draftTakes"
 import { isRenderAsked, landedOf, type NodeRecord, placingOf } from "./state"
 import { carryOnMove } from "./carry"
-import { useCanvasStore, useElement } from "./context"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { fieldsOf, mainText, shapeNear } from "./controls"
 import { useDragScroll } from "./dragScroll"
-import { effectivePromptText, truncatePromptPreview } from "./enhancedPrompts"
+import { effectivePromptText, getEnhancedEntry, truncatePromptPreview } from "./enhancedPrompts"
 import { downloadable, Media, Preview, Thumb, usePreview } from "./Media"
 import { caretToEnd } from "./MentionText"
 import { ratioWords } from "./ratios"
@@ -20,7 +22,7 @@ import { compactAutoFrom } from "./board/presentation"
 import { enhancedModelKey, showAssetDescription } from "./rewrite"
 import { rewriteStore } from "./rewriteStore"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
-import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, valuesOf, viewedFailedVersion, watched, widthFor } from "./shown"
+import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, toolName, valuesOf, viewedFailedVersion, watched, widthFor } from "./shown"
 import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { ToolLine } from "./ToolLine"
@@ -95,28 +97,59 @@ function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; on
   )
 }
 
-/** Its next take, offered via the pinned 'New' tile at the top of the takes rail. */
-function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map<string, Tool>) {
-  const asset = view.asset!
-  const writes = paints(view, tools)
-  const pinned = canDraftNewTake(asset)
-  const write = () => {
-    const watching = Boolean(watched(view))
-    const alreadyOnDraft = Boolean(view.ui.hereWords) && !watching
-    // Already on the New draft tile, return the caret to the prompt editor.
-    if (alreadyOnDraft) {
-      const prompt = document.querySelector<HTMLElement>(`.card.here[data-asset="${CSS.escape(name)}"] .in-frame .mention-text`)
-      if (prompt) {
-        prompt.focus()
-        caretToEnd(prompt)
-        return
-      }
-    }
-    store.openDraft(name)
+/** Focuses the in-frame prompt editor when clicking an already-active draft take slot. */
+function focusPromptEditor(name: string) {
+  const prompt = document.querySelector<HTMLElement>(`.card.here[data-asset="${CSS.escape(name)}"] .in-frame .mention-text`)
+  if (prompt) {
+    prompt.focus()
+    caretToEnd(prompt)
   }
-  const label = writes ? "Its next take" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
-  const title = writes ? "New image" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
-  return { pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.ui.hereWords), word: pinned }
+}
+
+/** Human-readable compact tool label for a draft take slot in the takes rail. */
+function draftToolLabel(toolId: string | null, tools: Map<string, Tool>): string | undefined {
+  if (!toolId) return undefined
+  if (isAutoTool(toolId)) return AUTO_TOOL_LABEL
+  const found = tools.get(toolId)
+  if (found) return toolName(found)
+  return toolId.split(/[/\\]/).at(-1) || toolId
+}
+
+/** Truncated prompt summary computed directly from an individual draft take's snapshot. */
+function draftPromptSummary(
+  draft: DraftTake,
+  asset: NonNullable<NodeRecord["asset"]>,
+  tools: Map<string, Tool>,
+  isLiveDraft: boolean,
+): string {
+  const effectiveTool = draft.tool ?? asset.tool ?? undefined
+  const fields = effectiveTool ? fieldsOf({ ...asset, tool: effectiveTool }, tools) : []
+  const primaryField = mainText(fields)
+  const rawMainPrompt =
+    primaryField && typeof draft.fields[primaryField.field] === "string"
+      ? (draft.fields[primaryField.field] as string)
+      : ""
+  const modelKey = effectiveTool ? (enhancedModelKey(effectiveTool, draft.fields.models) ?? "") : ""
+  let activePrompt = ""
+  if (primaryField) {
+    if (isLiveDraft) {
+      activePrompt = effectivePromptText(rawMainPrompt, draft.fields.enhanced, modelKey, asset.basis)
+    } else {
+      const entry = getEnhancedEntry(draft.fields.enhanced, modelKey)
+      activePrompt = entry?.active && entry.prompt?.trim() ? entry.prompt : rawMainPrompt
+    }
+  }
+  const fallbackBeatPrompt = !activePrompt.trim()
+    ? fields
+        .filter((field) => field.type === "group" && field.list)
+        .flatMap((group) => rowsIn(draft.fields[group.field]))
+        .map((row) => {
+          const textKey = Object.keys(row).find((key) => typeof row[key] === "string" && (row[key] as string).trim())
+          return textKey ? String(row[textKey]) : ""
+        })
+        .find(Boolean) ?? ""
+    : ""
+  return truncatePromptPreview(activePrompt || fallbackBeatPrompt, 54)
 }
 
 /** In Focus, on the title row's flex layout, the same for every tool: Crop / Edit Frame and Render, never hidden while a take renders. */
@@ -160,21 +193,18 @@ function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop, a
   return createPortal(content, actionsSlot)
 }
 
-/** Each take or version beside the box in Focus, with a pinned 'New' draft tile at the top followed by takes strictly newest-queued first:
- *  a click previews it; a double tap approves an image. A drag up or down scrolls the column; a drag any other way carries a take out.
- *  An Edit's clips are what a take holds, so they stay with it unless it's approved. */
+/** Each take or version beside the box in Focus (`cl-1406`): a `+ New Take` button at the top, followed by
+ *  independent non-rendering draft take slots and then queued/making/rendered takes strictly newest-queued first.
+ *  A click previews or switches to it; a double tap approves an image. A drag up or down scrolls the column; a drag
+ *  any other way carries a rendered take out. */
 function Takes({ view, name, width }: { view: NodeRecord; name: string; width: number }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const asset = view.asset!
   const projectId = store.projectId ?? ""
   const nodeId = store.idOf(name) ?? name
-  const values = valuesOf(view)
-  const activeModelKey = asset.tool ? (enhancedModelKey(asset.tool, values.models) ?? "") : ""
-  const rewriting = useSyncExternalStore(
-    rewriteStore.subscribe,
-    () => (projectId ? rewriteStore.isNodeRewriting(projectId, nodeId, activeModelKey) : false),
-  )
+  // Subscribe to per-draft prompt enhancement updates so each draft slot's spinner stays live even when inactive.
+  useSyncExternalStore(rewriteStore.subscribe, rewriteStore.getRevision)
   const list = useDragScroll({
     axis: "y",
     lift(pressed) {
@@ -195,6 +225,9 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
   const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
   const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber })
+  const { drafts, activeDraftId } = useDraftTakes(name)
+  const canDraft = canDraftNewTake(asset)
+  if (!shouldShowTakesRail(view, drafts.length)) return null
   // A picture's tile is its shape at a height of 100; one on its way is the shape its frame is (cl-1072), else its newest's.
   const tileOf = (ratio: number) => ({ height: 100, width: Math.min(220, 100 * ratio), aspectRatio: "auto" })
   let measured: MainFile | undefined
@@ -206,63 +239,97 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   }
   const coming = asset.kind === "image" ? makingShape(view) ?? (measured ? measured.width! / measured.height! : undefined) : undefined
   const comingTile = coming ? tileOf(coming) : undefined
-  const draftTileStyle = comingTile ? { ...comingTile, minWidth: 140 } : undefined
-  const next = nextTake(store, view, name, tools)
-  if (!shouldShowTakesRail(view)) return null
-  const fields = asset.tool ? fieldsOf(asset, tools) : []
-  const primaryField = mainText(fields)
-  const rawMainPrompt = primaryField && typeof values[primaryField.field] === "string" ? (values[primaryField.field] as string) : ""
-  const activePrompt = primaryField ? effectivePromptText(rawMainPrompt, values.enhanced, activeModelKey, asset.basis) : ""
-  const fallbackBeatPrompt = !activePrompt.trim()
-    ? fields
-        .filter((field) => field.type === "group" && field.list)
-        .flatMap((group) => rowsIn(values[group.field]))
-        .map((row) => {
-          const textKey = Object.keys(row).find((key) => typeof row[key] === "string" && (row[key] as string).trim())
-          return textKey ? String(row[textKey]) : ""
-        })
-        .find(Boolean) ?? ""
-    : ""
-  const draftSummary = truncatePromptPreview(activePrompt || fallbackBeatPrompt, 54)
-  const isDraftSelected = Boolean(onWords) && !watch
+  const hasNonDraftTakes = Boolean(items.length || asset.sha256 || view.ui.joining)
   const pick = (number: number) => {
     store.pickTake(name, number)
-    if (onWords) store.patchUi(name, { hereWords: undefined })
     if (watch) store.clearWatch(name)
+  }
+  const selectDraft = (draftId: string) => {
+    if (Boolean(onWords) && !watch && activeDraftId === draftId) {
+      focusPromptEditor(name)
+      return
+    }
+    store.selectDraftTake(name, draftId)
   }
   return (
     <div ref={list} className={`here-side ${asset.kind === "image" ? "image-history" : ""} canvas-control`}>
     <div className="takes canvas-control">
-      {next.pinned && (
-        <span key="new-draft" className="take-at take-draft-entry">
-          <button
-            type="button"
-            className={`take add take-draft ${isDraftSelected ? "on" : ""} ${rewriting ? "rewriting" : ""}`}
-            data-take-draft="true"
-            data-rewriting={rewriting ? "true" : undefined}
-            aria-label={rewriting ? `${next.label} (enhancing prompt)` : next.label}
-            aria-pressed={isDraftSelected}
-            title={rewriting ? `${next.title} — Enhancing prompt…` : next.title}
-            style={draftTileStyle}
-            onClick={next.write}
-          >
-            <span className="take-draft-head">
-              <Icon name="plus" />
-              <span className="take-draft-title">New</span>
-            </span>
-            {rewriting ? (
-              <span className="take-draft-status rewriting" role="status">
-                <span className="take-draft-spinner" aria-hidden="true" />
-                <span>Enhancing…</span>
-              </span>
-            ) : draftSummary ? (
-              <span className="take-draft-summary">{draftSummary}</span>
-            ) : next.tool ? (
-              <span className="take-new">{next.tool}</span>
-            ) : null}
-          </button>
-        </span>
+      {canDraft && (
+        <button
+          type="button"
+          className="take-new-btn canvas-control"
+          data-new-take-btn="true"
+          aria-label="New Take"
+          title="Create a new draft take inheriting the current take's settings"
+          onClick={() => void store.newDraftTake(name)}
+        >
+          <Icon name="plus" />
+          <span>New Take</span>
+        </button>
       )}
+      {drafts.map((draft) => {
+        const isSelected = Boolean(onWords) && !watch && activeDraftId === draft.id
+        const effectiveTool = draft.tool ?? asset.tool ?? undefined
+        const modelKey = effectiveTool ? (enhancedModelKey(effectiveTool, draft.fields.models) ?? "") : ""
+        const rewriting = Boolean(projectId && rewriteStore.isDraftRewriting(projectId, nodeId, draft.id, modelKey || undefined))
+        const summary = draftPromptSummary(draft, asset, tools, isSelected)
+        const toolLabel = draftToolLabel(draft.tool ?? asset.tool ?? null, tools)
+        const canDiscard = drafts.length > 1 || hasNonDraftTakes
+        return (
+          <span
+            key={`draft:${draft.id}`}
+            className={`take-at take-draft-entry ${asset.kind === "image" ? "image-version-entry" : ""}`}
+            data-draft-entry={draft.id}
+          >
+            {asset.kind === "image" && (
+              <span className={`variant-number draft ${isSelected ? "on" : ""}`} aria-hidden="true">
+                D{draft.number}
+              </span>
+            )}
+            <button
+              type="button"
+              className={`take take-draft ${isSelected ? "on" : ""} ${rewriting ? "rewriting" : ""}`}
+              data-take-draft="true"
+              data-draft-id={draft.id}
+              data-draft-number={draft.number}
+              data-rewriting={rewriting ? "true" : undefined}
+              aria-label={rewriting ? `Draft ${draft.number} (enhancing prompt)` : `Draft ${draft.number}`}
+              aria-pressed={isSelected}
+              title={[`Draft ${draft.number}`, toolLabel, rewriting ? "Enhancing prompt…" : summary].filter(Boolean).join(" · ")}
+              onClick={() => selectDraft(draft.id)}
+            >
+              <span className="take-draft-head">
+                <span className="take-draft-title">Draft {draft.number}</span>
+                {toolLabel && <span className="take-draft-tool">{toolLabel}</span>}
+              </span>
+              {rewriting ? (
+                <span className="take-draft-status rewriting" role="status">
+                  <span className="take-draft-spinner" aria-hidden="true" />
+                  <span>Enhancing…</span>
+                </span>
+              ) : summary ? (
+                <span className="take-draft-summary">{summary}</span>
+              ) : (
+                <span className="take-draft-empty">Empty prompt</span>
+              )}
+            </button>
+            {canDiscard ? (
+              <button
+                type="button"
+                className="take-off take-draft-close"
+                data-draft-discard={draft.id}
+                aria-label={`Discard Draft ${draft.number}`}
+                title={`Discard Draft ${draft.number}`}
+                onClick={() => store.discardDraftTake(name, draft.id)}
+              >
+                <Icon name="close" />
+              </button>
+            ) : asset.kind === "image" ? (
+              <span className="take-draft-spacer" aria-hidden="true" />
+            ) : null}
+          </span>
+        )
+      })}
       {items.map((item) => {
         if (item.kind === "waiting") {
           const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
@@ -922,7 +989,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
     })
     const primary = asset ? mainText(fieldsOf(asset, tools)) : undefined
     if ("enhanced" in nextFields || (primary && primary.field in nextFields)) {
-      rewriteStore.abortNode(store.projectId, store.idOf(name) ?? name)
+      rewriteStore.abortDraft(store.projectId, store.idOf(name) ?? name, store.activeDraftIdOf(name))
     }
     void store.setFields(name, nextFields)
     if (!view.ui.hereWords && asset?.tool) {
@@ -970,7 +1037,8 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
-  const hasTakes = shouldShowTakesRail(view)
+  const { drafts: cardDrafts, activeDraftId } = useDraftTakes(name)
+  const hasTakes = shouldShowTakesRail(view, cardDrafts.length)
   const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools) : []
   const hasRefs = focusRefs.length > 0
   const captionOnlyUnder = Boolean(
@@ -1012,7 +1080,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
             name={name}
             asset={asset}
             version={failedTake}
-            onEditDraft={canDraftNewTake(asset) ? nextTake(store, view, name, tools).write : undefined}
+            onEditDraft={canDraftNewTake(asset) ? () => store.openDraft(name) : undefined}
           />
         ) : framingEditTarget && editTargetImg ? (
           <>
@@ -1046,7 +1114,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
               {here && view.ui.hereWords && editTargetImg && (
                 <EditTargetBackdrop target={editTargetImg} savedFrame={savedEditFrame} />
               )}
-              {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame name={name} view={view} />)}
+              {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame key={activeDraftId ?? "live"} name={name} view={view} />)}
               {here && editing && view.ui.continuing && <LeadIn name={name} view={view} />}
               {drawn && asset && !placing && view.ui.hereWords && <Corner name={name} view={view} width={width} />}
               {here && view.ui.hereWords && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (

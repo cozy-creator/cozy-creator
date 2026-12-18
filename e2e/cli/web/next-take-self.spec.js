@@ -66,12 +66,12 @@ test('next-take-self', async ({ page, project, api }) => {
     expect(read.call, `${name}'s call: ${JSON.stringify(read.call_warnings ?? null)}`).toBeTruthy();
     return read.call;
   };
-  /** Open New after looking at version `number`: viewing and New must leave the draft byte-identical. */
+  /** Open a new draft after looking at version `number`: viewing and + New Take leave the draft byte-identical when the version has no recorded fields. */
   const nextFrom = async (name, number) => {
     const region = await focus(page, name);
     await tile(region, 'version', number).click();
-    await region.getByRole('button', { name: 'Its next take', exact: true }).first().click();
-    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText(/^Draft \d+$/);
     return region;
   };
   /** Explicit Edit from image version `number`: view the version, then click Edit image. */
@@ -79,7 +79,7 @@ test('next-take-self', async ({ page, project, api }) => {
     const region = await focus(page, name);
     await tile(region, 'version', number).click();
     await region.getByRole('button', { name: 'Edit image', exact: true }).click();
-    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText(/^Draft \d+$/);
     return region;
   };
 
@@ -106,10 +106,10 @@ test('next-take-self', async ({ page, project, api }) => {
     // Explicit Edit retargets only `<edit:self.M>`, leaving other `<self.K>` style references untouched.
     await api.patch(project.at('/assets/qwen'), { fields: { instructions: '<edit:self.1> make it night, like <self.1>' } });
     const region = await focus(page, 'qwen');
-    await expect(region.locator('[data-take-draft="true"]')).toContainText('make it night');
     await tile(region, 'version', 2).click();
     await region.getByRole('button', { name: 'Edit image', exact: true }).click();
-    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText(/^Draft \d+$/);
+    await expect(region.locator('[data-take-draft="true"].on')).toContainText('make it night');
     await expect.poll(async () => (await project.asset('qwen'))?.fields?.instructions, { message: 'Edit retargets only the edit base' })
       .toBe('<edit:self.2> make it night, like <self.1>');
     await leave(page);
@@ -120,8 +120,8 @@ test('next-take-self', async ({ page, project, api }) => {
     let region = await focus(page, 'up');
     await tile(region, 'version', 2).dblclick();
     await expect.poll(async () => (await project.asset('up'))?.approved ?? null, { message: 'version 2 approved' }).toBe(2);
-    await region.getByRole('button', { name: 'Its next take', exact: true }).first().click();
-    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText(/^Draft \d+$/);
     await page.waitForTimeout(500);
     expect.soft((await project.asset('up'))?.fields?.image, 'approve + New leaves image byte-identical').toBe('<self.1>');
     expect.soft((await project.asset('up')).fields?.prompt ?? '', "and its prompt holds nothing it wasn't given").toBe('');
@@ -155,8 +155,8 @@ test('next-take-self', async ({ page, project, api }) => {
     await tile(region, 'take', 2).click();
     await page.waitForTimeout(500);
     expect.soft((await project.asset('clip'))?.fields?.video, 'picking take 2 leaves video on <self.1>').toBe('<self.1>');
-    await region.getByRole('button', { name: 'New video', exact: true }).click();
-    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText(/^Draft \d+$/);
     await page.waitForTimeout(500);
     expect.soft((await project.asset('clip'))?.fields?.video, 'New leaves video on <self.1>').toBe('<self.1>');
     expect.soft((await project.asset('clip')).fields?.prompt ?? '', 'its prompt untouched').toBe('');

@@ -13,6 +13,8 @@ export type RewriteStatus = "idle" | "rewriting"
 export interface RewriteFieldState {
   projectId: string
   nodeId: string
+  /** Optional draft take ID this rewrite targets (`cl-1406`); empty string for legacy/non-draft rewrites. */
+  draftId: string
   place: string
   mode: "accordion" | "inline"
   status: RewriteStatus
@@ -39,6 +41,7 @@ export type RewriteStartOptions =
       mode: "accordion"
       projectId: string
       nodeId: string
+      draftId?: string | null
       place: string
       modelKey: string
       client: Pick<Client, "rewritePromptStream">
@@ -49,6 +52,7 @@ export type RewriteStartOptions =
       mode: "inline"
       projectId: string
       nodeId: string
+      draftId?: string | null
       place: string
       original: string
       client: Pick<Client, "rewritePromptStream">
@@ -63,8 +67,13 @@ interface InternalEntry {
   target: RewriteTargetAdapter | null
 }
 
-const fieldKey = (projectId: string, nodeId: string, place: string) =>
-  `${projectId}\0${nodeId}\0${place}`
+const normDraftId = (draftId?: string | null) => draftId ?? ""
+
+const fieldKey = (projectId: string, nodeId: string, place: string, draftId?: string | null) =>
+  `${projectId}\0${nodeId}\0${normDraftId(draftId)}\0${place}`
+
+const draftPrefix = (projectId: string, nodeId: string, draftId?: string | null) =>
+  `${projectId}\0${nodeId}\0${normDraftId(draftId)}\0`
 
 const nodePrefix = (projectId: string, nodeId: string) => `${projectId}\0${nodeId}\0`
 
@@ -96,9 +105,14 @@ export class RewriteStore {
     for (const listener of [...this.listeners]) listener()
   }
 
-  private getEntry(projectId: string | null | undefined, nodeId: string | null | undefined, place: string): InternalEntry | undefined {
+  private getEntry(
+    projectId: string | null | undefined,
+    nodeId: string | null | undefined,
+    place: string,
+    draftId?: string | null,
+  ): InternalEntry | undefined {
     if (!projectId || !nodeId) return undefined
-    return this.entries.get(fieldKey(projectId, nodeId, place))
+    return this.entries.get(fieldKey(projectId, nodeId, place, draftId))
   }
 
   private entriesForNode(projectId: string, nodeId: string): Array<[string, InternalEntry]> {
@@ -110,12 +124,22 @@ export class RewriteStore {
     return out
   }
 
+  private entriesForDraft(projectId: string, nodeId: string, draftId?: string | null): Array<[string, InternalEntry]> {
+    const prefix = draftPrefix(projectId, nodeId, draftId)
+    const out: Array<[string, InternalEntry]> = []
+    for (const [key, entry] of this.entries) {
+      if (key.startsWith(prefix)) out.push([key, entry])
+    }
+    return out
+  }
+
   getField(
     projectId: string | null | undefined,
     nodeId: string | null | undefined,
     place: string,
+    draftId?: string | null,
   ): RewriteFieldState | undefined {
-    return this.getEntry(projectId, nodeId, place)?.state
+    return this.getEntry(projectId, nodeId, place, draftId)?.state
   }
 
   private matchesModel(state: RewriteFieldState, activeModelKey?: string): boolean {
@@ -131,6 +155,22 @@ export class RewriteStore {
   ): boolean {
     if (!projectId || !nodeId) return false
     const prefix = nodePrefix(projectId, nodeId)
+    for (const [key, entry] of this.entries) {
+      if (key.startsWith(prefix) && entry.state.status === "rewriting" && this.matchesModel(entry.state, activeModelKey)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  isDraftRewriting(
+    projectId: string | null | undefined,
+    nodeId: string | null | undefined,
+    draftId: string | null | undefined,
+    activeModelKey?: string,
+  ): boolean {
+    if (!projectId || !nodeId) return false
+    const prefix = draftPrefix(projectId, nodeId, draftId)
     for (const [key, entry] of this.entries) {
       if (key.startsWith(prefix) && entry.state.status === "rewriting" && this.matchesModel(entry.state, activeModelKey)) {
         return true
@@ -160,10 +200,10 @@ export class RewriteStore {
     return changed
   }
 
-  /** Aborts any active rewrites on `nodeId` (except optionally `keepPlace`) before starting another. */
-  private abortOtherActiveOnNode(projectId: string, nodeId: string, exceptPlace?: string) {
+  /** Aborts any active rewrites on `(nodeId, draftId)` (except optionally `keepPlace`) before starting another on the same draft. */
+  private abortOtherActiveOnDraft(projectId: string, nodeId: string, draftId?: string | null, exceptPlace?: string) {
     let changed = false
-    for (const [, entry] of this.entriesForNode(projectId, nodeId)) {
+    for (const [, entry] of this.entriesForDraft(projectId, nodeId, draftId)) {
       if (exceptPlace !== undefined && entry.state.place === exceptPlace) continue
       if (entry.state.status === "rewriting" || entry.controller) {
         if (
@@ -196,12 +236,13 @@ export class RewriteStore {
 
   async startRewrite(options: RewriteStartOptions): Promise<void> {
     const { mode, projectId, nodeId, place, client, request, target } = options
+    const draftId = normDraftId(options.draftId)
     const isAccordion = mode === "accordion"
     const modelKey = isAccordion ? options.modelKey : ""
     if (!projectId || !nodeId || (isAccordion ? !modelKey : !options.original.trim())) return
-    this.abortOtherActiveOnNode(projectId, nodeId)
+    this.abortOtherActiveOnDraft(projectId, nodeId, draftId)
 
-    const key = fieldKey(projectId, nodeId, place)
+    const key = fieldKey(projectId, nodeId, place, draftId)
     const prev = this.entries.get(key)
     if (prev) {
       prev.requestId += 1
@@ -216,6 +257,7 @@ export class RewriteStore {
       state: {
         projectId,
         nodeId,
+        draftId,
         place,
         mode,
         status: "rewriting",
@@ -360,8 +402,9 @@ export class RewriteStore {
     nodeId: string,
     place: string,
     target?: RewriteTargetAdapter,
+    draftId?: string | null,
   ) {
-    const entry = this.getEntry(projectId, nodeId, place)
+    const entry = this.getEntry(projectId, nodeId, place, draftId)
     if (!entry) return
     const { mode, modelKey, receivedDelta, streamPrompt, streamNegative } = entry.state
     const activeTarget = target ?? entry.target
@@ -391,8 +434,9 @@ export class RewriteStore {
     projectId: string,
     nodeId: string,
     place: string,
+    draftId?: string | null,
   ): { streamPrompt: string; streamNegative: string } | null {
-    const entry = this.getEntry(projectId, nodeId, place)
+    const entry = this.getEntry(projectId, nodeId, place, draftId)
     if (!entry) return null
     const snapshot = {
       streamPrompt: entry.state.streamPrompt,
@@ -411,8 +455,8 @@ export class RewriteStore {
     return snapshot
   }
 
-  clearAccordion(projectId: string, nodeId: string, place: string, modelKey: string) {
-    const entry = this.getEntry(projectId, nodeId, place)
+  clearAccordion(projectId: string, nodeId: string, place: string, modelKey: string, draftId?: string | null) {
+    const entry = this.getEntry(projectId, nodeId, place, draftId)
     if (!entry) return
     this.abortEntry(entry, {
       status: "idle",
@@ -431,8 +475,9 @@ export class RewriteStore {
     nodeId: string,
     place: string,
     target?: RewriteTargetAdapter,
+    draftId?: string | null,
   ): string | null {
-    const entry = this.getEntry(projectId, nodeId, place)
+    const entry = this.getEntry(projectId, nodeId, place, draftId)
     const restore = entry?.state.preRewrite ?? null
     if (!entry || restore === null) return null
     const activeTarget = target ?? entry.target
@@ -448,6 +493,48 @@ export class RewriteStore {
     this.emit()
     activeTarget?.commitInlineDraft(restore, true)
     return restore
+  }
+
+  /** Resets transient rewrite state on one draft slot (e.g. when rendering that draft), leaving other drafts enhancing untouched. */
+  resetDraft(
+    projectId: string | null | undefined,
+    nodeId: string | null | undefined,
+    draftId: string | null | undefined,
+  ) {
+    if (!projectId || !nodeId) return
+    let changed = false
+    for (const [, entry] of this.entriesForDraft(projectId, nodeId, draftId)) {
+      if (
+        this.abortEntry(entry, {
+          status: "idle",
+          streamPrompt: "",
+          streamNegative: "",
+          receivedDelta: false,
+          receivedNegativeDelta: false,
+          preRewrite: null,
+          done: null,
+        })
+      ) {
+        changed = true
+      }
+    }
+    if (changed) this.emit()
+  }
+
+  /** Aborts and removes all rewrite entries belonging to a specific draft slot (on draft discard or tool change on that draft). */
+  abortDraft(
+    projectId: string | null | undefined,
+    nodeId: string | null | undefined,
+    draftId: string | null | undefined,
+  ) {
+    if (!projectId || !nodeId) return
+    let changed = false
+    for (const [key, entry] of this.entriesForDraft(projectId, nodeId, draftId)) {
+      this.abortEntry(entry, { status: "idle" })
+      this.entries.delete(key)
+      changed = true
+    }
+    if (changed) this.emit()
   }
 
   /** Resets transient rewrite state on a node (e.g. when submitting/rendering from the New tile). */
