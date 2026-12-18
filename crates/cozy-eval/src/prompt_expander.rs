@@ -3,20 +3,22 @@
 //! Empirically evaluates and compares three prompt-handling arms on the exact same model, seed,
 //! and curated short-draft corpus:
 //! - **Arm 1 (`arm1_raw`):** Raw short/draft user prompt sent directly to the target image/video
-//!   model with its built-in prompt expander explicitly disabled (`prompt_upsampling: false` /
-//!   `magic_prompt: false`).
-//! - **Arm 2 (`arm2_official_pe`):** Same draft sent with the target model's official dedicated
-//!   prompt expander enabled (`prompt_upsampling: true` / `magic_prompt: true`), capturing both
-//!   the official PE's expanded prompt text (`run.completed -> run.result.prompt`) and rendered
-//!   output. Models without a dedicated official PE cleanly record `NotApplicable` (2-arm mode).
+//!   model with Calcifer automatic prompt enhancement explicitly disabled (`--no-enhance` on
+//!   `cozy run` / `no_enhance: true, rewriter: Some("off")` on `CalciferRunsRequest`), running 0
+//!   enhancer calls.
+//! - **Arm 2 (`arm2_official_pe`):** Same draft sent with Calcifer's official dedicated native
+//!   prompt enhancer enabled (`--rewriter native` on `cozy run` / `rewriter: Some("native")` on
+//!   `CalciferRunsRequest`), capturing both the official PE's expanded prompt text
+//!   (`run.completed -> run.result.prompt`) and rendered output. Models without a declared native
+//!   enhancer in `api::builtins` cleanly record `NotApplicable` (2-arm Raw vs Qwen-4 mode).
 //! - **Arm 3 (`arm3_universal_qwen4`):** Same draft routed through **Calcifer's REAL
-//!   `POST /v1/projects/{id}/rewrite` SSE endpoint** (`vlm_routes.rs` + `rewrite.rs`, including
-//!   real staged project image assets via `collect_rewrite_context` + `load_vlm_images`), recording
-//!   rewrite latency (ms) and contract checks (`<name>` / `<edit:name>` preservation, verbatim
-//!   quoted-text fidelity, JSON schema, and SDXL/MiniMax dialect compliance), then bound & rendered
-//!   through **Calcifer's REAL project-box path** (`POST /v1/projects/{id}/assets` with
-//!   `enhanced[model_key]`, `binder.rs`, and `POST /v1/projects/{id}/runs`) with built-in PE
-//!   explicitly disabled.
+//!   `POST /v1/projects/{id}/rewrite` SSE endpoint** with `rewriter: "qwen4"` (`vlm_routes.rs` +
+//!   `rewrite.rs`, including real staged project image assets via `collect_rewrite_context` +
+//!   `load_vlm_images`), recording rewrite latency (ms) and contract checks (`<name>` /
+//!   `<edit:name>` preservation, verbatim quoted-text fidelity, JSON schema, and SDXL/MiniMax
+//!   dialect compliance), then bound & rendered through **Calcifer's REAL project-box path**
+//!   (`POST /v1/projects/{id}/assets` with `rewriter: "qwen4"` and `enhanced[model_key]`,
+//!   `binder.rs`, and `POST /v1/projects/{id}/runs` with `rewriter: Some("qwen4")`).
 //!
 //! Automated judging always evaluates every arm against the **original raw user intent** (never
 //! the expanded prompt) using VIEScore / VLM rubric presets, OCR exact-text verification,
@@ -181,45 +183,177 @@ impl fmt::Display for PromptExpanderArm {
     }
 }
 
-/// Verified official dedicated prompt-expander API flag for a Cozy model
-/// (checked against `crates/api/builtins/*.json`).
+/// Verified official dedicated prompt-expander metadata for a Cozy model, delegated directly to
+/// Calcifer's authoritative built-in tool metadata (`api::builtins::tool_of` / `native_rewriter`,
+/// Owner decision 2026-12-18).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OfficialPeConfig {
-    /// Exact JSON request field enabling/disabling the official PE (`"prompt_upsampling"` or
-    /// `"magic_prompt"`).
-    pub flag_name: String,
-    /// Value injected for Arm 2 (`true`).
-    pub enabled_value: Value,
-    /// Value injected for Arm 1 and Arm 3 (`false`) — explicitly required for models like
-    /// `fibo-2` whose builtin condition is `request.prompt_upsampling != false`.
-    pub disabled_value: Value,
-    /// Human-readable label of the official dedicated PE checkpoint.
+    /// Calcifer `--rewriter` / `CalciferRunsRequest.rewriter` selector used for Arm 2 (`"native"`).
+    pub rewriter_id: String,
+    /// Human-readable label of the official dedicated PE (from `ToolRewriter::label`).
     pub checkpoint_label: String,
+    /// Model slot names declared by the native rewriter (from `ToolRewriter::slots`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
 }
 
-/// Return the verified official dedicated prompt-expander flag for `model_name`, or `None` if the
-/// model has no built-in official PE (clean 2-arm comparison: Arm 1 vs Arm 3).
-pub fn official_pe_for_model(model_name: &str) -> Option<OfficialPeConfig> {
-    let norm = model_name.trim().to_ascii_lowercase();
-    let (flag_name, checkpoint_label) = match norm.as_str() {
-        "qwen-image-2" | "qwen-image-2-turbo" => (
-            "prompt_upsampling",
-            "qwen-image-2.1-pe-t2i / qwen-image-2.1-pe-i2i",
-        ),
-        "ideogram-4-6" => ("magic_prompt", "ideogram-4-6-magic-prompt-lora"),
-        "minimax-h3-image" => ("prompt_upsampling", "MiniMax-H3-Image-PE (27B thinking)"),
-        "fibo-2" | "fibo-2-turbo" => ("prompt_upsampling", "briaai/fibo-vlm / fibo-edit-vlm"),
-        "hunyuan-image-3" | "hunyuan-image-3-base" => {
-            ("prompt_upsampling", "hunyuan-image-3 built-in prompt_upsampling")
+fn callable_native_rewriter(
+    package: &str,
+    callable: &api::interface::Callable,
+) -> Option<api::calcifer::tool::ToolRewriter> {
+    let models: Vec<api::calcifer::tool::ToolModel> = callable
+        .models
+        .iter()
+        .map(|slot| api::calcifer::tool::ToolModel {
+            slot: slot.param.clone(),
+            default: slot.default.clone(),
+            family: None,
+            kind: None,
+            class: (!slot.class.is_empty()).then(|| slot.class.clone()),
+            weights: slot.weights,
+        })
+        .collect();
+    api::calcifer::tool::native_rewriter_of(package, "", &callable.name, &models)
+}
+
+fn lookup_builtin_native_rewriter(model_name: &str) -> Option<api::calcifer::tool::ToolRewriter> {
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Direct `api::builtins::tool_of(...)` lookup when `model_name` is a full tool ID
+    //    (e.g. `qwen-image-2/image`, `minimax-h3-image/generate`, `ideogram-4-6/image`) or a
+    //    single-tool package name.
+    if let Some(tool) = api::builtins::tool_of(trimmed) {
+        return tool.native_rewriter;
+    }
+
+    // 2. Resolve `(package, callable)` via `api::builtins::find(...)`, handling eval-catalog
+    //    variant suffixes (`-turbo`, `-base`) and multi-callable packages (including non-UI
+    //    callables like `ideogram-4-6/generate`).
+    let (pkg, func) = parse_tool_parts(trimmed);
+    let builtin = api::builtins::find(&pkg).or_else(|| {
+        pkg.strip_suffix("-turbo")
+            .or_else(|| pkg.strip_suffix("-base"))
+            .and_then(api::builtins::find)
+    })?;
+
+    let tools = builtin.tools();
+    if !func.is_empty() {
+        if let Some(tool) = tools
+            .into_iter()
+            .find(|t| t.function.eq_ignore_ascii_case(&func))
+        {
+            return tool.native_rewriter;
         }
-        _ => return None,
-    };
+        let iface = builtin.interface();
+        let callable = iface
+            .callables
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&func))?;
+        return callable_native_rewriter(builtin.package, callable);
+    }
+
+    if let Some(native) = tools.into_iter().find_map(|t| t.native_rewriter) {
+        return Some(native);
+    }
+    let iface = builtin.interface();
+    iface
+        .callables
+        .iter()
+        .find_map(|c| callable_native_rewriter(builtin.package, c))
+}
+
+/// Return the verified official dedicated prompt-expander metadata for `model_name` from
+/// `api::builtins::tool_of` / `native_rewriter`, or `None` if the model has no declared native PE
+/// (clean 2-arm comparison: Arm 1 Raw vs Arm 3 Qwen-4).
+pub fn official_pe_for_model(model_name: &str) -> Option<OfficialPeConfig> {
+    let native = lookup_builtin_native_rewriter(model_name)?;
     Some(OfficialPeConfig {
-        flag_name: flag_name.to_owned(),
-        enabled_value: json!(true),
-        disabled_value: json!(false),
-        checkpoint_label: checkpoint_label.to_owned(),
+        rewriter_id: native.id,
+        checkpoint_label: native.label,
+        slots: native.slots,
     })
+}
+
+/// Alias for [`official_pe_for_model`] matching Calcifer's native-enhancer lookup naming.
+pub fn official_pe_config_for(model_name: &str) -> Option<OfficialPeConfig> {
+    official_pe_for_model(model_name)
+}
+
+/// Return the exact `cozy run` CLI enhancer flags for `arm` (Owner decision 2026-12-18):
+/// - Arm 1 (`arm1_raw`): `--no-enhance` (0 enhancer calls)
+/// - Arm 2 (`arm2_official_pe`): `--rewriter native` (tool's official native prompt enhancer)
+/// - Arm 3 (`arm3_universal_qwen4`): `--rewriter qwen4` (Calcifer universal Qwen-4)
+pub fn arm_cli_rewriter_args(arm: PromptExpanderArm) -> Vec<String> {
+    match arm {
+        PromptExpanderArm::Raw => vec!["--no-enhance".to_owned()],
+        PromptExpanderArm::OfficialPe => vec!["--rewriter".to_owned(), "native".to_owned()],
+        PromptExpanderArm::UniversalQwen4 => vec!["--rewriter".to_owned(), "qwen4".to_owned()],
+    }
+}
+
+/// Return the exact `(rewriter, no_enhance)` fields for [`CalciferRunsRequest`] for `arm`
+/// (Owner decision 2026-12-18):
+/// - Arm 1 (`arm1_raw`): `(Some("off"), true)` (0 enhancer calls)
+/// - Arm 2 (`arm2_official_pe`): `(Some("native"), false)` (official native prompt enhancer)
+/// - Arm 3 (`arm3_universal_qwen4`): `(Some("qwen4"), false)` (Calcifer universal Qwen-4)
+pub fn arm_calcifer_runs_rewriter(arm: PromptExpanderArm) -> (Option<String>, bool) {
+    match arm {
+        PromptExpanderArm::Raw => (Some("off".to_owned()), true),
+        PromptExpanderArm::OfficialPe => (Some("native".to_owned()), false),
+        PromptExpanderArm::UniversalQwen4 => (Some("qwen4".to_owned()), false),
+    }
+}
+
+/// Construct a [`CalciferRunsRequest`] with the arm's exact `(rewriter, no_enhance)` settings.
+pub fn build_arm_calcifer_runs_request(
+    arm: PromptExpanderArm,
+    names: Vec<String>,
+    on: Vec<CalciferOn>,
+) -> CalciferRunsRequest {
+    let (rewriter, no_enhance) = arm_calcifer_runs_rewriter(arm);
+    CalciferRunsRequest {
+        names,
+        n: 1,
+        on,
+        hub: String::new(),
+        approve: false,
+        pickup: None,
+        seeds: Vec::new(),
+        takes: Vec::new(),
+        agreed: None,
+        rewriter,
+        no_enhance,
+    }
+}
+
+/// Build the full `cozy run` CLI argument vector for `arm`, including Calcifer enhancer flags
+/// (`--no-enhance` / `--rewriter native` / `--rewriter qwen4`) and `--json`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_arm_cozy_command(
+    cozy_bin: &str,
+    spec: &ModelSpec,
+    arm: PromptExpanderArm,
+    request_path: &Path,
+    export_dir: &Path,
+    machine: Option<&str>,
+    lane: Option<&str>,
+) -> Vec<String> {
+    let mut cmd = build_cozy_command(
+        cozy_bin,
+        spec,
+        request_path,
+        export_dir,
+        machine,
+        lane,
+        &BTreeMap::new(),
+        &[],
+    );
+    cmd.extend(arm_cli_rewriter_args(arm));
+    cmd.push("--json".to_owned());
+    cmd
 }
 
 /// Extended model catalog for the Prompt-Expander Benchmark adding `flux-2` and the community
@@ -1661,7 +1795,7 @@ pub fn calcifer_model_key(tool_target: &str, model_override: Option<&str>) -> St
 }
 
 /// Build the exact JSON body expected by Calcifer's `POST /v1/projects/{id}/rewrite` handler
-/// (`crates/calcifer/src/project/vlm_routes.rs::RewriteHttpRequest`).
+/// (`crates/calcifer/src/project/vlm_routes.rs::RewriteHttpRequest`) for Arm 3 (`qwen4`).
 pub fn build_calcifer_rewrite_request_body(req: &RewriteCallRequest) -> Value {
     json!({
         "tool": req.tool_target,
@@ -1672,6 +1806,7 @@ pub fn build_calcifer_rewrite_request_body(req: &RewriteCallRequest) -> Value {
         "mode": "auto",
         "aspect_ratio": req.aspect_ratio,
         "include_images": true,
+        "rewriter": "qwen4",
     })
 }
 
@@ -1923,9 +2058,7 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
             fields.insert(k.clone(), v.clone());
         }
     }
-    if let Some(pe) = official_pe_for_model(&spec.name) {
-        fields.insert(pe.flag_name, pe.disabled_value);
-    }
+    fields.insert("rewriter".to_owned(), Value::String("qwen4".to_owned()));
 
     if !spec.model_overrides.is_empty() {
         let mut models_obj = Map::new();
@@ -3050,19 +3183,11 @@ impl CalciferRewriteHttpClient {
 
             let runs_url = format!("{base_url}/v1/projects/{proj}/runs");
             let run_key = next_idempotency_key("run-arm3");
-            let run_req = CalciferRunsRequest {
-                names: vec![box_name.clone()],
-                n: 1,
+            let run_req = build_arm_calcifer_runs_request(
+                PromptExpanderArm::UniversalQwen4,
+                vec![box_name.clone()],
                 on,
-                hub: String::new(),
-                approve: false,
-                pickup: None,
-                seeds: Vec::new(),
-                takes: Vec::new(),
-                agreed: None,
-                rewriter: None,
-                no_enhance: false,
-            };
+            );
             let run_resp = apply_calcifer_headers(
                 http.post(&runs_url).json(&run_req),
                 token.as_deref(),
@@ -4858,9 +4983,10 @@ pub struct PromptExpanderScorers<'a> {
     pub dinov2: Option<&'a NativeDinov2Scorer>,
 }
 
-/// Build the target-model request JSON payload for a specific `(model, item, arm)` with exact PE
-/// flag enforcement (`prompt_upsampling` / `magic_prompt`), MiniMax-H3 soundscape/music routing,
-/// and optional `negative_prompt` injection for tools that support it.
+/// Build the target-model request JSON payload for a specific `(model, item, arm)` with
+/// MiniMax-H3 soundscape/music routing and optional `negative_prompt` injection for tools that
+/// support it. Prompt-enhancer selection (`--no-enhance`, `--rewriter native`, `--rewriter qwen4`)
+/// is passed via Calcifer CLI/API flags rather than retired model-side payload fields.
 #[allow(clippy::too_many_arguments)]
 pub fn build_arm_request_payload_with_negative(
     spec: &ModelSpec,
@@ -4894,13 +5020,6 @@ pub fn build_arm_request_payload_with_negative(
     )?;
 
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(pe) = official_pe_for_model(&spec.name) {
-            let val = match arm {
-                PromptExpanderArm::OfficialPe => pe.enabled_value,
-                PromptExpanderArm::Raw | PromptExpanderArm::UniversalQwen4 => pe.disabled_value,
-            };
-            obj.insert(pe.flag_name, val);
-        }
         if let Some(neg) = negative_prompt.map(str::trim).filter(|s| !s.is_empty())
             && supports_negative_for_tool(&spec.target)
         {
@@ -5192,19 +5311,18 @@ fn execute_render_arm(
         .prefix(&format!("cozy_eval_pe_{}_{}_", spec.name, arm.as_str()))
         .tempdir()?;
 
-    let mut cmd = build_cozy_command(
+    // Pass arm-specific Calcifer enhancer flags (`--no-enhance`, `--rewriter native`,
+    // `--rewriter qwen4`) plus `--json` so `cozy run` streams NDJSON including
+    // `run.completed -> run.result.prompt` while still downloading exported media into `-o`.
+    let cmd = build_arm_cozy_command(
         &resolved_bin,
         spec,
+        arm,
         &abs_req,
         tmp_export.path(),
         cfg.machine.as_deref(),
         cfg.lane.as_deref(),
-        &BTreeMap::new(),
-        &[],
     );
-    // Pass `--json` so `cozy run` streams NDJSON including `run.completed -> run.result.prompt`
-    // while still downloading exported media into `-o <tmp_export>`.
-    cmd.push("--json".to_owned());
 
     let t0 = Instant::now();
     let (exit_code, stdout, stderr, timed_out) = run_command_with_timeout(
@@ -7752,39 +7870,60 @@ mod tests {
 
     #[test]
     fn official_pe_mapping_and_payload_flags_are_exact() {
-        assert_eq!(
-            official_pe_for_model("ideogram-4-6").unwrap().flag_name,
-            "magic_prompt"
-        );
+        // Owner decision (2026-12-18): official native prompt enhancers live in Calcifer and are
+        // discovered authoritatively via `api::builtins::tool_of` / `native_rewriter` (never
+        // injected as removed model-side `prompt_upsampling` / `magic_prompt` payload fields).
         for m in [
-            "qwen-image-2",
             "minimax-h3-image",
+            "p-h3-image",
+            "ideogram-4-6",
+            "qwen-image-2",
+            "qwen-image-2-turbo",
             "fibo-2",
+            "fibo-2-turbo",
+            "flux.3-klein",
+            "flux-3-klein",
+            "flux-3-klein-base",
+            "ltx-2.5",
+            "kandinsky-6",
             "hunyuan-image-3",
+            "hunyuan-image-3-base",
         ] {
-            let pe = official_pe_for_model(m).expect("expected official PE");
-            assert_eq!(pe.flag_name, "prompt_upsampling", "wrong PE flag for {m}");
+            let pe = official_pe_for_model(m)
+                .unwrap_or_else(|| panic!("expected native official PE for {m}"));
+            assert_eq!(pe.rewriter_id, "native", "wrong rewriter_id for {m}");
+            assert!(
+                !pe.checkpoint_label.trim().is_empty(),
+                "missing checkpoint_label for {m}"
+            );
+            assert!(!pe.slots.is_empty(), "missing native rewriter slots for {m}");
+            assert_eq!(official_pe_config_for(m), Some(pe));
         }
+        // Models without a declared native PE (including MiniMax H3 video and SDXL) run 2-arm
+        // Raw vs Qwen-4 mode.
         for m in [
+            "minimax-h3",
+            "minimax-h3/generate",
+            "sdxl",
+            "sdxl/image",
+            "sdxl-pony",
             "flux-2",
             "flux-2-klein-4b",
             "flux-2-klein-9b",
-            "flux-3-klein",
-            "p-h3-image",
-            "minimax-h3",
-            "sdxl",
-            "sdxl-pony",
             "moss-image",
             "anima",
-            "ltx-2.5",
+            "ltx-2.5/retake",
+            "kandinsky-6/upscale",
+            "hunyuan-image-3/think",
         ] {
             assert!(
                 official_pe_for_model(m).is_none(),
-                "{m} should run in 2-arm mode"
+                "{m} should run in 2-arm mode (no native PE)"
             );
         }
 
-        // Verify Fibo-2 explicitly passes `prompt_upsampling: false` for Arm 1 & Arm 3 and `true` for Arm 2.
+        // Verify model request payloads NEVER inject retired `prompt_upsampling` / `magic_prompt`
+        // fields while still preserving `negative_prompt` on tools that accept it.
         let catalog = prompt_expander_model_catalog();
         let fibo = catalog.iter().find(|m| m.name == "fibo-2").unwrap();
         let corpus = test_prompt_expander_corpus();
@@ -7820,10 +7959,114 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(p1["prompt_upsampling"], json!(false));
-        assert_eq!(p2["prompt_upsampling"], json!(true));
-        assert_eq!(p3["prompt_upsampling"], json!(false));
+        for p in [&p1, &p2, &p3] {
+            assert!(p.get("prompt_upsampling").is_none());
+            assert!(p.get("magic_prompt").is_none());
+        }
         assert_eq!(p3["negative_prompt"], json!("watermark, blurry text"));
+    }
+
+    #[test]
+    fn arm_cli_args_calcifer_runs_and_native_capability_match_owner_decision_2026_12_18() {
+        let catalog = prompt_expander_model_catalog();
+
+        // Native-capable image tools vs 2-arm tools (MiniMax H3 video + SDXL).
+        for (model_name, expect_native) in [
+            ("minimax-h3-image", true),
+            ("p-h3-image", true),
+            ("ideogram-4-6", true),
+            ("qwen-image-2", true),
+            ("minimax-h3", false),
+            ("sdxl", false),
+        ] {
+            let spec = catalog
+                .iter()
+                .find(|m| m.name == model_name)
+                .unwrap_or_else(|| panic!("model `{model_name}` missing from catalog"));
+            assert_eq!(
+                official_pe_config_for(&spec.name).is_some(),
+                expect_native,
+                "native PE capability mismatch for `{model_name}`"
+            );
+            assert_eq!(
+                official_pe_config_for(&spec.target).is_some(),
+                expect_native,
+                "native PE capability mismatch for target `{}`",
+                spec.target
+            );
+
+            // Arm 1 (`arm1_raw`): `--no-enhance` on CLI, `no_enhance: true, rewriter: Some("off")` on CalciferRunsRequest.
+            let cmd1 = build_arm_cozy_command(
+                "cozy",
+                spec,
+                PromptExpanderArm::Raw,
+                Path::new("/tmp/req.json"),
+                Path::new("/tmp/out"),
+                None,
+                None,
+            );
+            assert!(
+                cmd1.iter().any(|a| a == "--no-enhance"),
+                "Arm 1 CLI for `{model_name}` must pass `--no-enhance`: {cmd1:?}"
+            );
+            assert!(
+                !cmd1.iter().any(|a| a == "--rewriter"),
+                "Arm 1 CLI for `{model_name}` must not pass `--rewriter`: {cmd1:?}"
+            );
+            let run1 = build_arm_calcifer_runs_request(
+                PromptExpanderArm::Raw,
+                vec!["box_1".to_owned()],
+                Vec::new(),
+            );
+            assert!(run1.no_enhance);
+            assert_eq!(run1.rewriter.as_deref(), Some("off"));
+
+            // Arm 2 (`arm2_official_pe`): `--rewriter native` on CLI, `no_enhance: false, rewriter: Some("native")` on CalciferRunsRequest.
+            let cmd2 = build_arm_cozy_command(
+                "cozy",
+                spec,
+                PromptExpanderArm::OfficialPe,
+                Path::new("/tmp/req.json"),
+                Path::new("/tmp/out"),
+                None,
+                None,
+            );
+            assert!(
+                cmd2.windows(2).any(|w| w == ["--rewriter", "native"]),
+                "Arm 2 CLI for `{model_name}` must pass `--rewriter native`: {cmd2:?}"
+            );
+            assert!(!cmd2.iter().any(|a| a == "--no-enhance"));
+            let run2 = build_arm_calcifer_runs_request(
+                PromptExpanderArm::OfficialPe,
+                vec!["box_1".to_owned()],
+                Vec::new(),
+            );
+            assert!(!run2.no_enhance);
+            assert_eq!(run2.rewriter.as_deref(), Some("native"));
+
+            // Arm 3 (`arm3_universal_qwen4`): `--rewriter qwen4` on CLI, `no_enhance: false, rewriter: Some("qwen4")` on CalciferRunsRequest.
+            let cmd3 = build_arm_cozy_command(
+                "cozy",
+                spec,
+                PromptExpanderArm::UniversalQwen4,
+                Path::new("/tmp/req.json"),
+                Path::new("/tmp/out"),
+                None,
+                None,
+            );
+            assert!(
+                cmd3.windows(2).any(|w| w == ["--rewriter", "qwen4"]),
+                "Arm 3 CLI for `{model_name}` must pass `--rewriter qwen4`: {cmd3:?}"
+            );
+            assert!(!cmd3.iter().any(|a| a == "--no-enhance"));
+            let run3 = build_arm_calcifer_runs_request(
+                PromptExpanderArm::UniversalQwen4,
+                vec!["box_1".to_owned()],
+                Vec::new(),
+            );
+            assert!(!run3.no_enhance);
+            assert_eq!(run3.rewriter.as_deref(), Some("qwen4"));
+        }
     }
 
     #[test]
@@ -7955,6 +8198,7 @@ mod tests {
         assert_eq!(rw_body["mode"], json!("auto"));
         assert_eq!(rw_body["include_images"], json!(true));
         assert_eq!(rw_body["aspect_ratio"], json!("3:4"));
+        assert_eq!(rw_body["rewriter"], json!("qwen4"));
 
         // 2. `calcifer_model_key` matches `crates/calcifer/src/rewrite.rs::model_key`
         assert_eq!(
@@ -7995,7 +8239,8 @@ mod tests {
             qwen_fields["enhanced"]["qwen-image-2/generate"]["prompt"],
             json!("Replace the background of <edit:ref1> with a sunset ocean beach.")
         );
-        assert_eq!(qwen_fields["prompt_upsampling"], json!(false));
+        assert_eq!(qwen_fields["rewriter"], json!("qwen4"));
+        assert!(qwen_fields.get("prompt_upsampling").is_none());
         assert_eq!(qwen_fields["megapixels"], json!(2.0));
 
         // 4. `sdxl-pony` checkpoint override puts `models: {model: {ref}}` + `negative_prompt` inside `enhanced`
@@ -8482,6 +8727,9 @@ mod tests {
                     )
                 }
                 ("POST", "/v1/projects/proj_1/runs") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["rewriter"], json!("qwen4"));
+                    assert_eq!(body.get("no_enhance").and_then(Value::as_bool).unwrap_or(false), false);
                     let asked = json!({
                         "id": "proj_1",
                         "path": "/tmp/proj_1",
