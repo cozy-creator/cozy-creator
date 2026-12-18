@@ -4,8 +4,8 @@
 //! Owner decision (2026-12-13):
 //! - Strictly intra-node across GPUs owned by the local `cozy-runtime` daemon.
 //! - Zero `.safetensors` temp files anywhere: stashes raw in-memory [`ExtractedHiddenStates`]
-//!   BF16 tensor buffers inside a bounded, TTL-evicted, panic-safe LRU cache (`MAX_ENTRIES = 16`,
-//!   `MAX_TOTAL_BYTES = 256 MiB`, `TTL = 120s`).
+//!   BF16 tensor buffers inside a bounded, panic-safe LRU cache (`MAX_ENTRIES = 64`,
+//!   `MAX_TOTAL_BYTES = 1 GiB`).
 //! - On multi-GPU hosts with a dedicated or idle peer TE GPU ([`TePlacementRouter`]), when request
 //!   `R_{i+1}` arrives for a busy `dit_gpu` currently denoising `R_i`, `R_{i+1}` runs its TE RPC
 //!   ahead of time on `te_gpu` and stashes the raw hidden states in [`PreEncodeCache`]. When
@@ -41,12 +41,12 @@ use crate::te_placement::{TeModelKey, TePlacementRequest, TePlacementRouter, TeR
 pub const ENV_COZY_PRE_ENCODE: &str = "COZY_PRE_ENCODE";
 
 /// Default maximum number of ready hidden-state entries kept in [`PreEncodeCache`].
-pub const DEFAULT_MAX_ENTRIES: usize = 16;
+pub const DEFAULT_MAX_ENTRIES: usize = 64;
 
-/// Default maximum cumulative raw tensor bytes kept in [`PreEncodeCache`] (`256 MiB`).
+/// Default maximum cumulative raw tensor bytes kept in [`PreEncodeCache`] (`1 GiB`).
 /// Cr-364: entries are freed on consumer `take`, request cancel, or LRU byte/count eviction —
 /// never evicted by an arbitrary 120 s wall-clock TTL while a long video renders.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Feature toggle parsed from [`ENV_COZY_PRE_ENCODE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

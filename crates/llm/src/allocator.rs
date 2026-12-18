@@ -877,15 +877,16 @@ pub const LLM_PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 0;
 /// (e.g. `4096` or `0` to disable pinned caching).
 pub const LLM_PINNED_HOST_BUDGET_ENV: &str = "COZY_LLM_PINNED_HOST_BUDGET_MIB";
 
-/// Default fraction (`35%`) of host RAM budget allocated to `cozy-llama`'s pinned host-RAM weight
+/// Default fraction (`70%`) of host RAM budget allocated to `cozy-llama`'s pinned host-RAM weight
 /// cache when `COZY_LLM_PINNED_HOST_BUDGET_MIB` is unset.
 ///
-/// Sized dynamically from actual host RAM with no arbitrary hardcoded GiB ceiling (every allocation
-/// remains strictly gated by [`host_ram_budget_and_admission`]'s real OS/cgroup reserve), so
-/// large-RAM pods (e.g. 180–256+ GiB H100 hosts) hold both `minimax-h3-image-pe` (~29 GiB) and
-/// `qwen3-vl-32b` TE (~33 GiB) simultaneously in pinned RAM for ~2–3 s PCIe reloads while smaller
-/// workstations stay bounded to 35% of host RAM.
-pub const LLM_PINNED_HOST_BUDGET_NUM: u64 = 35;
+/// Sized dynamically from actual host RAM with no arbitrary hardcoded GiB ceiling and sharing the
+/// live `varena::ledger::host::admission` pool with `cozy-runtime` (every allocation remains
+/// strictly gated by [`host_ram_budget_and_admission`]'s real OS/cgroup reserve), so 64 GiB hosts
+/// keep `qwen3-vl-32b` (~33 GiB) pinned when `cozy-runtime` hasn't pinned anything, while
+/// large-RAM pods (e.g. 180–256+ GiB H100 hosts) hold both `minimax-h3-image-pe` and
+/// `qwen3-vl-32b` TE simultaneously in pinned RAM for ~2–3 s PCIe reloads.
+pub const LLM_PINNED_HOST_BUDGET_NUM: u64 = 70;
 pub const LLM_PINNED_HOST_BUDGET_DEN: u64 = 100;
 
 /// Conservative fallback cap when total host RAM cannot be queried from the OS (`12 GiB`).
@@ -921,10 +922,10 @@ pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
     (admission_bytes as u64) >= needed
 }
 
-/// Extra host-RAM headroom (`8 GiB`, on top of [`host_ram_budget_and_admission`]'s OS/cgroup
+/// Extra host-RAM headroom (`2 GiB`, on top of [`host_ram_budget_and_admission`]'s OS/cgroup
 /// reserve) required before caching CPU-resident PLE / Engram tables in pageable `Vec<u8>`
 /// alongside [`crate::loader::PinnedModelWeights`].
-pub const PLE_PAGEABLE_HOST_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const PLE_PAGEABLE_HOST_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Pure check whether live host-RAM `admission_bytes` has enough headroom to cache `ple_bytes`
 /// of CPU-resident PLE / Engram tables (`per_layer_token_embd.*`, `engram_embd.*`) in normal
@@ -960,7 +961,7 @@ pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
 /// Compute the default pinned host-RAM weight cache budget for `cozy-llama`:
 /// 1. If `env_override_mib` (`COZY_LLM_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer
 ///    MiB, use `mib * 1 MiB` (including `0` to disable pinned weight caching).
-/// 2. Otherwise, if `host_ram_bytes` is known, size dynamically as `35%` of `host_ram_bytes` with
+/// 2. Otherwise, if `host_ram_bytes` is known, size dynamically as `70%` of `host_ram_bytes` with
 ///    no arbitrary fixed GiB ceiling (every allocation is strictly gated by
 ///    [`host_ram_budget_and_admission`]'s real OS/cgroup reserve).
 /// 3. Otherwise, fall back conservatively to `12 GiB`.
@@ -2319,14 +2320,20 @@ mod tests {
     #[test]
     fn llm_pinned_host_budget_sizing_and_safety_floor() {
         let gib = 1024u64 * 1024 * 1024;
-        // Dynamic 35% of actual host RAM with zero arbitrary GiB ceiling across all host sizes.
+        // Dynamic 70% of actual host RAM with zero arbitrary GiB ceiling across all host sizes.
         for total_gib in [32u64, 64, 128, 180, 256, 512] {
             assert_eq!(
                 compute_default_llm_pinned_host_budget_bytes(Some(total_gib * gib), None),
-                ((u128::from(total_gib) * u128::from(gib) * 35) / 100) as usize
+                ((u128::from(total_gib) * u128::from(gib) * u128::from(LLM_PINNED_HOST_BUDGET_NUM))
+                    / u128::from(LLM_PINNED_HOST_BUDGET_DEN)) as usize
             );
         }
-        // A 180 GiB H100 pod gets 63 GiB (>= 29 GiB PE + 33 GiB TE = 62 GiB) with no fixed cap!
+        // A 64 GiB host gets ~44.8 GiB (>= 33 GiB Qwen3-VL-32B TE) when sharing live admission.
+        assert!(
+            compute_default_llm_pinned_host_budget_bytes(Some(64 * gib), None)
+                >= (33 * gib) as usize
+        );
+        // A 180 GiB H100 pod gets 126 GiB (>= 29 GiB PE + 33 GiB TE = 62 GiB) with no fixed cap!
         assert!(
             compute_default_llm_pinned_host_budget_bytes(Some(180 * gib), None)
                 >= (62 * gib) as usize
@@ -2367,19 +2374,19 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let pinned_22g = (22 * gib) as usize;
         let ple_14g = 14 * gib;
-        // Required = 22 GiB + 2 * 14 GiB + 8 GiB = 58 GiB.
+        // Required = 22 GiB + 2 * 14 GiB + 2 GiB = 52 GiB.
         assert!(host_admission_allows_pageable_ple(
             (300 * gib) as i64,
             pinned_22g,
             ple_14g
         ));
         assert!(host_admission_allows_pageable_ple(
-            (58 * gib) as i64,
+            (52 * gib) as i64,
             pinned_22g,
             ple_14g
         ));
         assert!(!host_admission_allows_pageable_ple(
-            (58 * gib - 1) as i64,
+            (52 * gib - 1) as i64,
             pinned_22g,
             ple_14g
         ));

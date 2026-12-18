@@ -29,13 +29,13 @@ const PREVIEW_WATCH: Duration = Duration::from_secs(30);
 /// The least time between two tellings of a run's executor.
 const PREVIEW_RETELL: Duration = Duration::from_secs(10);
 /// The largest preview kept: a bigger one is dropped.
-const PREVIEW_BYTES: usize = 4 << 20;
+const PREVIEW_BYTES: usize = 16 << 20;
 /// Runs with previews kept: a queued run asked for and canceled leaves its entry until this many.
 const PREVIEW_RUNS: usize = 1024;
 
 /// The most words a run's text outputs keep while it goes (xs-209): past it, the rest comes only
 /// in its result.
-const TEXT_BYTES: usize = 1 << 20;
+const TEXT_BYTES: usize = 8 << 20;
 
 /// A run's newest preview: the step it shows and its picture; `n` counts them from 1.
 pub(crate) struct Preview {

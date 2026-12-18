@@ -342,12 +342,18 @@ struct Krea2WarmGraphState {
     v_uncond_buf: Option<Tensor>,
 }
 
+/// Maximum number of distinct geometry states (`StepGraph` + fixed-VA staging buffers) retained
+/// in [`Krea2Pipeline`]'s LRU warm graph cache.
+pub const KREA2_WARM_GRAPH_LRU_CAPACITY: usize = 4;
+
 /// End-to-end Krea 2 inference pipeline combining [`Krea2Transformer2DModel`], warm cross-request
-/// single-pass [`StepGraph`] caching (running both CFG branches per streamed block),
+/// single-pass [`StepGraph`] LRU caching (running both CFG branches per streamed block),
 /// `Krea2ShiftSchedule`, Krea CFG, and optional shared 194-tensor [`AutoencoderKLQwenImage`](Krea2Vae).
 pub struct Krea2Pipeline {
-    /// Dropped FIRST so cached `StepGraph` destroys `CUgraphExec` before transformer/VAE teardown.
-    graph_cache: Option<Krea2WarmGraphState>,
+    /// LRU cache (oldest at index `0`, MRU at back) of up to `KREA2_WARM_GRAPH_LRU_CAPACITY`
+    /// fixed-VA staging + `StepGraph` states. Dropped FIRST so cached `StepGraph`s destroy
+    /// `CUgraphExec` before transformer/VAE teardown.
+    graph_cache: Vec<Krea2WarmGraphState>,
     pub transformer: Krea2Transformer2DModel,
     pub vae: Option<Krea2Vae>,
     last_graph_stats: GraphStats,
@@ -363,7 +369,7 @@ impl Krea2Pipeline {
     /// on CPU so CPU execution never skips blocks on Step 2+); toggle via [`Self::with_graphs_enabled`].
     pub fn new(transformer: Krea2Transformer2DModel, vae: Option<Krea2Vae>) -> Self {
         Self {
-            graph_cache: None,
+            graph_cache: Vec::new(),
             transformer,
             vae,
             last_graph_stats: GraphStats::default(),
@@ -384,7 +390,10 @@ impl Krea2Pipeline {
 
     /// Drop any cached warm `StepGraph` + persistent staging buffers cleanly.
     pub fn clear_graph_cache(&mut self) {
-        self.graph_cache = None;
+        for st in &mut self.graph_cache {
+            st.step_graph.invalidate_all();
+        }
+        self.graph_cache.clear();
     }
 
     /// Number of warm graph-cache hits across [`Self::denoise`] calls.
@@ -397,9 +406,28 @@ impl Krea2Pipeline {
         self.graph_cache_misses
     }
 
-    /// Whether a warm [`StepGraph`] + persistent buffer set is currently cached on this pipeline.
+    /// Whether any warm [`StepGraph`] + persistent buffer set is currently cached on this pipeline.
     pub fn has_cached_graph(&self) -> bool {
-        self.graph_cache.is_some()
+        !self.graph_cache.is_empty()
+    }
+
+    /// Number of warm geometry states currently resident in the LRU graph cache.
+    pub fn cached_graph_count(&self) -> usize {
+        self.graph_cache.len()
+    }
+
+    /// Allocate the smallest unused `StepGraph` slot namespace in `0..KREA2_WARM_GRAPH_LRU_CAPACITY`.
+    fn next_free_slot_namespace(&self) -> u16 {
+        for ns in 0..(KREA2_WARM_GRAPH_LRU_CAPACITY as u16) {
+            if !self
+                .graph_cache
+                .iter()
+                .any(|w| w.step_graph.slot_namespace() == ns)
+            {
+                return ns;
+            }
+        }
+        0
     }
 
     /// Pixel-to-DiT-token stride (`vae_scale_factor * patch_size`, `16` canonically).
@@ -623,122 +651,128 @@ impl Krea2Pipeline {
         };
 
         let graphs_active = self.graphs_enabled && ctx.engine().is_cuda();
-        let mut cache = match self.graph_cache.take() {
-            Some(mut c)
-                if c.geometry == target_geom
-                    && ctx.scratch().capacity_bytes() == c.captured_scratch_capacity
-                    && c.step_graph.is_enabled() == graphs_active =>
-            {
-                // Warm cache HIT: reuse fixed-VA persistent staging buffers + captured StepGraph!
-                // RoPE tables are identical for matching `(grid_h, grid_w, text_len, ref_grid_shapes)`.
-                nn::copy_into(ctx, initial_latents, &mut c.latents)?;
-                nn::copy_into(ctx, &fused_pos_tmp, &mut c.fused_pos)?;
-                if let (Some(src_n), Some(dst_n)) = (fused_neg_tmp.as_ref(), c.fused_neg.as_mut()) {
-                    nn::copy_into(ctx, src_n, dst_n)?;
+        let hit_pos = self.graph_cache.iter().position(|c| c.geometry == target_geom);
+        let hit_entry = if let Some(pos) = hit_pos {
+            let is_valid = ctx.scratch().capacity_bytes()
+                == self.graph_cache[pos].captured_scratch_capacity
+                && self.graph_cache[pos].step_graph.is_enabled() == graphs_active;
+            if is_valid {
+                Some(self.graph_cache.remove(pos))
+            } else {
+                if ctx.engine().is_cuda() {
+                    ctx.engine().sync_compute()?;
                 }
-                if let (Some(src), Some(dst)) = (cond.channel_control, c.channel_control.as_mut()) {
-                    nn::copy_into(ctx, src, dst)?;
-                }
-                if let (Some(src), Some(dst)) = (cond.ref_latents, c.ref_latents.as_mut()) {
-                    nn::copy_into(ctx, src, dst)?;
-                }
-                if let (Some(src), Some(dst)) = (cond.row_bias, c.row_bias.as_mut()) {
-                    nn::copy_into(ctx, src, dst)?;
-                }
-                if let (Some(src), Some(dst)) = (cond.neg_row_bias, c.neg_row_bias.as_mut()) {
-                    nn::copy_into(ctx, src, dst)?;
-                }
-                self.graph_cache_hits += 1;
-                c
+                let mut stale = self.graph_cache.remove(pos);
+                stale.step_graph.invalidate_all();
+                drop(stale);
+                None
             }
-            other => {
-                // Warm cache MISS: invalidate old StepGraph BEFORE dropping old persistent buffers,
-                // reusing the same StepGraph owner to avoid GraphSlotTable collisions/leaks!
-                let mut step_graph = match other {
-                    Some(mut old) => {
-                        if ctx.engine().is_cuda() {
-                            ctx.engine().sync_compute()?;
-                        }
-                        old.step_graph.invalidate_all();
-                        if old.step_graph.is_enabled() == graphs_active {
-                            old.step_graph
-                        } else {
-                            drop(old.step_graph);
-                            StepGraph::new(graphs_active)
-                        }
-                    }
-                    None => StepGraph::new(graphs_active),
-                };
-                step_graph.invalidate_all();
-
-                let latents = persist_tensor(ctx, initial_latents)?;
-                let channel_control = match cond.channel_control {
-                    Some(ctrl) => Some(persist_tensor(ctx, ctrl)?),
-                    None => None,
-                };
-                let ref_latents = match cond.ref_latents {
-                    Some(rl) => Some(persist_tensor(ctx, rl)?),
-                    None => None,
-                };
-                let row_bias = match cond.row_bias {
-                    Some(rb) => Some(persist_tensor(ctx, rb)?),
-                    None => None,
-                };
-                let neg_row_bias = match cond.neg_row_bias {
-                    Some(nrb) => Some(persist_tensor(ctx, nrb)?),
-                    None => None,
-                };
-                let fused_pos = persist_tensor(ctx, &fused_pos_tmp)?;
-                let rope_pos = {
-                    let r_tmp = build_krea2_rope_with_specs(
-                        ctx,
-                        &self.transformer.config,
-                        pos_text_len,
-                        grid_h,
-                        grid_w,
-                        &resolved_specs,
-                    )?;
-                    persist_rope(ctx, &r_tmp)?
-                };
-                let (fused_neg, rope_neg) = if let Some(ref f_neg_tmp) = fused_neg_tmp {
-                    let f_neg = persist_tensor(ctx, f_neg_tmp)?;
-                    let r_neg_tmp = build_krea2_rope_with_specs(
-                        ctx,
-                        &self.transformer.config,
-                        neg_text_len,
-                        grid_h,
-                        grid_w,
-                        &resolved_specs,
-                    )?;
-                    let r_neg = persist_rope(ctx, &r_neg_tmp)?;
-                    (Some(f_neg), Some(r_neg))
-                } else {
-                    (None, None)
-                };
-                let v_cond_buf = ctx.alloc_persistent([batch, expected_img_seq, out_c], dtype)?;
-                let v_uncond_buf = if use_cfg {
-                    Some(ctx.alloc_persistent([batch, expected_img_seq, out_c], dtype)?)
-                } else {
-                    None
-                };
-
-                self.graph_cache_misses += 1;
-                Krea2WarmGraphState {
-                    step_graph,
-                    geometry: target_geom,
-                    captured_scratch_capacity: ctx.scratch().capacity_bytes(),
-                    latents,
-                    fused_pos,
-                    fused_neg,
-                    rope_pos,
-                    rope_neg,
-                    channel_control,
-                    ref_latents,
-                    row_bias,
-                    neg_row_bias,
-                    v_cond_buf,
-                    v_uncond_buf,
+        } else {
+            None
+        };
+        let mut cache = if let Some(mut c) = hit_entry {
+            // Warm cache HIT: reuse fixed-VA persistent staging buffers + captured StepGraph!
+            // RoPE tables are identical for matching `(grid_h, grid_w, text_len, ref_grid_shapes)`.
+            nn::copy_into(ctx, initial_latents, &mut c.latents)?;
+            nn::copy_into(ctx, &fused_pos_tmp, &mut c.fused_pos)?;
+            if let (Some(src_n), Some(dst_n)) = (fused_neg_tmp.as_ref(), c.fused_neg.as_mut()) {
+                nn::copy_into(ctx, src_n, dst_n)?;
+            }
+            if let (Some(src), Some(dst)) = (cond.channel_control, c.channel_control.as_mut()) {
+                nn::copy_into(ctx, src, dst)?;
+            }
+            if let (Some(src), Some(dst)) = (cond.ref_latents, c.ref_latents.as_mut()) {
+                nn::copy_into(ctx, src, dst)?;
+            }
+            if let (Some(src), Some(dst)) = (cond.row_bias, c.row_bias.as_mut()) {
+                nn::copy_into(ctx, src, dst)?;
+            }
+            if let (Some(src), Some(dst)) = (cond.neg_row_bias, c.neg_row_bias.as_mut()) {
+                nn::copy_into(ctx, src, dst)?;
+            }
+            self.graph_cache_hits += 1;
+            c
+        } else {
+            // Warm cache MISS: evict LRU entry when full (invalidating its StepGraph BEFORE
+            // dropping persistent buffers) and allocate a distinct slot namespace.
+            while self.graph_cache.len() >= KREA2_WARM_GRAPH_LRU_CAPACITY {
+                if ctx.engine().is_cuda() {
+                    ctx.engine().sync_compute()?;
                 }
+                let mut evicted = self.graph_cache.remove(0);
+                evicted.step_graph.invalidate_all();
+                drop(evicted);
+            }
+            let ns = self.next_free_slot_namespace();
+            let step_graph = StepGraph::with_slot_namespace(graphs_active, ns);
+
+            let latents = persist_tensor(ctx, initial_latents)?;
+            let channel_control = match cond.channel_control {
+                Some(ctrl) => Some(persist_tensor(ctx, ctrl)?),
+                None => None,
+            };
+            let ref_latents = match cond.ref_latents {
+                Some(rl) => Some(persist_tensor(ctx, rl)?),
+                None => None,
+            };
+            let row_bias = match cond.row_bias {
+                Some(rb) => Some(persist_tensor(ctx, rb)?),
+                None => None,
+            };
+            let neg_row_bias = match cond.neg_row_bias {
+                Some(nrb) => Some(persist_tensor(ctx, nrb)?),
+                None => None,
+            };
+            let fused_pos = persist_tensor(ctx, &fused_pos_tmp)?;
+            let rope_pos = {
+                let r_tmp = build_krea2_rope_with_specs(
+                    ctx,
+                    &self.transformer.config,
+                    pos_text_len,
+                    grid_h,
+                    grid_w,
+                    &resolved_specs,
+                )?;
+                persist_rope(ctx, &r_tmp)?
+            };
+            let (fused_neg, rope_neg) = if let Some(ref f_neg_tmp) = fused_neg_tmp {
+                let f_neg = persist_tensor(ctx, f_neg_tmp)?;
+                let r_neg_tmp = build_krea2_rope_with_specs(
+                    ctx,
+                    &self.transformer.config,
+                    neg_text_len,
+                    grid_h,
+                    grid_w,
+                    &resolved_specs,
+                )?;
+                let r_neg = persist_rope(ctx, &r_neg_tmp)?;
+                (Some(f_neg), Some(r_neg))
+            } else {
+                (None, None)
+            };
+            let v_cond_buf = ctx.alloc_persistent([batch, expected_img_seq, out_c], dtype)?;
+            let v_uncond_buf = if use_cfg {
+                Some(ctx.alloc_persistent([batch, expected_img_seq, out_c], dtype)?)
+            } else {
+                None
+            };
+
+            self.graph_cache_misses += 1;
+            Krea2WarmGraphState {
+                step_graph,
+                geometry: target_geom,
+                captured_scratch_capacity: ctx.scratch().capacity_bytes(),
+                latents,
+                fused_pos,
+                fused_neg,
+                rope_pos,
+                rope_neg,
+                channel_control,
+                ref_latents,
+                row_bias,
+                neg_row_bias,
+                v_cond_buf,
+                v_uncond_buf,
             }
         };
 
@@ -790,7 +824,7 @@ impl Krea2Pipeline {
 
         // Return an independent persistent copy so subsequent warm calls never overwrite caller output.
         let out_latents = persist_tensor(ctx, &cache.latents)?;
-        self.graph_cache = Some(cache);
+        self.graph_cache.push(cache);
 
         Ok(Krea2DenoiseOutput {
             latents: out_latents,

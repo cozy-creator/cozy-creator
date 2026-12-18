@@ -1607,10 +1607,15 @@ struct MossCachedGeometry {
 }
 
 /// Fixed-VA persistent buffers, `StepCtx`, and captured [`StepGraph`] cached across warm
+/// Maximum number of distinct geometry states (`StepGraph` + fixed-VA staging buffers) retained
+/// in [`MossImagePipeline`]'s LRU warm graph cache.
+pub const MOSS_WARM_GRAPH_LRU_CAPACITY: usize = 4;
+
+/// Fixed-VA persistent state + captured [`StepGraph`] cached across warm `generate()`
 /// invocations on [`MossImagePipeline`].
 ///
 /// Field declaration order is safety-critical: `graph` MUST drop FIRST so `cuGraphExecDestroy`
-/// always runs before freeing persistent buffers or `ctx`'s scratch arena.
+/// always runs before freeing persistent buffers.
 struct MossWarmGraphState {
     graph: StepGraph,
     geometry: MossCachedGeometry,
@@ -1619,17 +1624,19 @@ struct MossWarmGraphState {
     ref_kv: Option<MossRefKvCache>,
     ref_lat: Option<Tensor>,
     ref_rope: Option<RopeTable>,
-    ctx: StepCtx,
 }
 
 /// Full MOSS-Image pipeline with [`MossSnappedSchedule`] (`shift = 5.0` snapped to `1000`-step
 /// `training_shift = 1.0` grid), multi-endpoint router (`text_to_image` / `edit` / `control` /
 /// `image_to_image` / `upscale`), `t = 0` reference KV caching, `UNCOND_SKIP = {22}` `B = 2`
-/// batched CFG, warm cross-request [`StepGraph`] caching, and shared asymmetric
+/// batched CFG, warm cross-request [`StepGraph`] LRU caching, and shared asymmetric
 /// `[96, 192, 384, 384]` `AutoencoderKLFlux2` (`MossVae`) encode/decode hookup.
 pub struct MossImagePipeline {
-    /// Dropped FIRST so cached `StepGraph` destroys `CUgraphExec` before transformer/engine teardown.
-    warm_state: Option<MossWarmGraphState>,
+    /// LRU cache (oldest at index `0`, MRU at back) of up to `MOSS_WARM_GRAPH_LRU_CAPACITY`
+    /// fixed-VA staging + `StepGraph` states. Dropped FIRST so cached `StepGraph`s destroy
+    /// `CUgraphExec` before `step_ctx`/transformer/engine teardown.
+    warm_states: Vec<MossWarmGraphState>,
+    step_ctx: Option<StepCtx>,
     vae_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
     transformer: MOSSImageTransformer,
@@ -1652,7 +1659,8 @@ impl MossImagePipeline {
             .unwrap_or_else(|_| "moss-image-sft".to_owned());
         let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
-            warm_state: None,
+            warm_states: Vec::new(),
+            step_ctx: None,
             vae_ctx: None,
             engine,
             transformer,
@@ -1671,10 +1679,14 @@ impl MossImagePipeline {
 
     /// Drop any cached warm `StepGraph` + persistent staging buffers cleanly.
     pub fn clear_graph_cache(&mut self) {
-        if self.warm_state.is_some() && self.engine.is_cuda() {
+        if (!self.warm_states.is_empty() || self.step_ctx.is_some()) && self.engine.is_cuda() {
             let _ = self.engine.sync_compute();
         }
-        self.warm_state = None;
+        for st in &mut self.warm_states {
+            st.graph.invalidate_all();
+        }
+        self.warm_states.clear();
+        self.step_ctx = None;
         self.vae_ctx = None;
     }
 
@@ -1696,10 +1708,30 @@ impl MossImagePipeline {
         self.graph_cache_misses
     }
 
-    /// Whether a warm [`StepGraph`] + persistent state is currently cached on this pipeline.
+    /// Whether any warm [`StepGraph`] + persistent state is currently cached on this pipeline.
     #[inline]
     pub fn has_cached_graph(&self) -> bool {
-        self.warm_state.is_some()
+        !self.warm_states.is_empty()
+    }
+
+    /// Number of warm geometry states currently resident in the LRU graph cache.
+    #[inline]
+    pub fn cached_graph_count(&self) -> usize {
+        self.warm_states.len()
+    }
+
+    /// Allocate the smallest unused `StepGraph` slot namespace in `0..MOSS_WARM_GRAPH_LRU_CAPACITY`.
+    fn next_free_slot_namespace(&self) -> u16 {
+        for ns in 0..(MOSS_WARM_GRAPH_LRU_CAPACITY as u16) {
+            if !self
+                .warm_states
+                .iter()
+                .any(|w| w.graph.slot_namespace() == ns)
+            {
+                return ns;
+            }
+        }
+        0
     }
 
     /// Attach the shared asymmetric `[96, 192, 384, 384]` `AutoencoderKLFlux2` VAE for
@@ -2159,116 +2191,120 @@ impl MossImagePipeline {
         };
         let graphs_enabled = self.use_graphs && self.engine.is_cuda();
 
-        let mut warm = match self.warm_state.take() {
-            Some(mut w)
-                if w.geometry == target_geom
-                    && w.ctx.scratch().capacity_bytes() == w.captured_scratch_capacity
-                    && w.graph.is_enabled() == graphs_enabled =>
-            {
-                // Warm cache HIT: preserve exact `StepCtx` (`arena_id` + scratch VA), persistent
-                // `MossStepState`, optional `MossRefKvCache`, and captured `StepGraph`!
-                w.ctx = w.ctx.with_cancel(cb.cancel_token());
-                self.graph_cache_hits += 1;
-                w
-            }
-            other => {
-                // Warm cache MISS: invalidate old StepGraph BEFORE dropping old persistent buffers,
-                // reusing the same StepCtx + StepGraph owner (zero slot collision or leak!).
-                let (mut graph, reused_ctx) = match other {
-                    Some(mut old) => {
-                        if self.engine.is_cuda() {
-                            self.engine.sync_compute()?;
-                        }
-                        old.graph.invalidate_all();
-                        let g = if old.graph.is_enabled() == graphs_enabled {
-                            old.graph
-                        } else {
-                            drop(old.graph);
-                            StepGraph::new(graphs_enabled)
-                        };
-                        let c = old
-                            .ctx
-                            .with_quant_policy(req.quant_policy.clone())
-                            .with_attn_policy(req.attn_policy.clone())
-                            .with_loras(Arc::clone(&effective_loras))
-                            .with_cancel(cb.cancel_token());
-                        (g, c)
-                    }
-                    None => (
-                        StepGraph::new(graphs_enabled),
-                        StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
-                            .with_quant_policy(req.quant_policy.clone())
-                            .with_attn_policy(req.attn_policy.clone())
-                            .with_loras(Arc::clone(&effective_loras))
-                            .with_cancel(cb.cancel_token()),
-                    ),
-                };
-                graph.invalidate_all();
-                reused_ctx.begin_step();
-
-                let cond_pos = moss_joint_positions(rows, cols, cond_txt_tokens);
-                let rope_cond = persist_rope(
-                    &reused_ctx,
-                    &build_moss_rope_table(&reused_ctx, &cfg, &cond_pos)?,
-                )?;
-                let rope_uncond = match uncond_txt_tokens {
-                    Some(ut) if ut == cond_txt_tokens => Some(rope_cond.clone()),
-                    Some(ut) => {
-                        let uncond_pos = moss_joint_positions(rows, cols, ut);
-                        Some(persist_rope(
-                            &reused_ctx,
-                            &build_moss_rope_table(&reused_ctx, &cfg, &uncond_pos)?,
-                        )?)
-                    }
-                    None => None,
-                };
-                let state = MossStepState::allocate(
-                    &reused_ctx,
-                    &cfg,
-                    img_tokens,
-                    cond_txt_tokens,
-                    rope_cond,
-                    uncond_txt_tokens,
-                    rope_uncond,
-                )?;
-
-                let (ref_kv, ref_lat, ref_rope) = if total_ref_tokens > 0 {
-                    let kv = MossRefKvCache::allocate(&reused_ctx, &cfg, total_ref_tokens)?;
-                    let rlat = reused_ctx
-                        .alloc_persistent([total_ref_tokens, cfg.latent_channels], DType::Bf16)?;
-                    let ref_pos = moss_reference_positions(&ref_grids);
-                    let rrope = persist_rope(
-                        &reused_ctx,
-                        &build_moss_rope_table(&reused_ctx, &cfg, &ref_pos)?,
-                    )?;
-                    (Some(kv), Some(rlat), Some(rrope))
-                } else {
-                    (None, None, None)
-                };
-
-                self.graph_cache_misses += 1;
-                let cap = reused_ctx.scratch().capacity_bytes();
-                MossWarmGraphState {
-                    graph,
-                    geometry: target_geom,
-                    captured_scratch_capacity: cap,
-                    state,
-                    ref_kv,
-                    ref_lat,
-                    ref_rope,
-                    ctx: reused_ctx,
-                }
-            }
+        if self.step_ctx.is_none() {
+            self.step_ctx = Some(StepCtx::with_engine(
+                Arc::clone(&self.engine),
+                64 * 1024 * 1024,
+            )?);
+        }
+        let cur_scratch_cap = {
+            let sctx = self.step_ctx.as_mut().expect("step_ctx initialized");
+            sctx.replace_quant_policy(req.quant_policy.clone());
+            sctx.replace_attn_policy(req.attn_policy.clone());
+            sctx.set_loras(Arc::clone(&effective_loras));
+            sctx.set_cancel(cb.cancel_token());
+            sctx.scratch().capacity_bytes()
         };
+
+        let matched_pos = self
+            .warm_states
+            .iter()
+            .position(|w| w.geometry == target_geom);
+        let mut cache_hit = false;
+        if let Some(pos) = matched_pos {
+            let is_valid = self.warm_states[pos].captured_scratch_capacity == cur_scratch_cap
+                && self.warm_states[pos].graph.is_enabled() == graphs_enabled;
+            if is_valid {
+                // Warm cache HIT: move to MRU back and preserve exact `StepCtx` (`arena_id` +
+                // scratch VA), persistent `MossStepState`, optional `MossRefKvCache`, and `StepGraph`.
+                let w = self.warm_states.remove(pos);
+                self.warm_states.push(w);
+                self.graph_cache_hits += 1;
+                cache_hit = true;
+            } else {
+                if self.engine.is_cuda() {
+                    self.engine.sync_compute()?;
+                }
+                let mut stale = self.warm_states.remove(pos);
+                stale.graph.invalidate_all();
+                drop(stale);
+            }
+        }
+
+        if !cache_hit {
+            // Warm cache MISS: evict LRU entry when full (invalidating its StepGraph BEFORE
+            // dropping persistent buffers) and allocate a distinct slot namespace.
+            while self.warm_states.len() >= MOSS_WARM_GRAPH_LRU_CAPACITY {
+                if self.engine.is_cuda() {
+                    self.engine.sync_compute()?;
+                }
+                let mut evicted = self.warm_states.remove(0);
+                evicted.graph.invalidate_all();
+                drop(evicted);
+            }
+            let ns = self.next_free_slot_namespace();
+            let graph = StepGraph::with_slot_namespace(graphs_enabled, ns);
+            let sctx = self.step_ctx.as_ref().expect("step_ctx initialized");
+            sctx.begin_step();
+
+            let cond_pos = moss_joint_positions(rows, cols, cond_txt_tokens);
+            let rope_cond = persist_rope(sctx, &build_moss_rope_table(sctx, &cfg, &cond_pos)?)?;
+            let rope_uncond = match uncond_txt_tokens {
+                Some(ut) if ut == cond_txt_tokens => Some(rope_cond.clone()),
+                Some(ut) => {
+                    let uncond_pos = moss_joint_positions(rows, cols, ut);
+                    Some(persist_rope(
+                        sctx,
+                        &build_moss_rope_table(sctx, &cfg, &uncond_pos)?,
+                    )?)
+                }
+                None => None,
+            };
+            let state = MossStepState::allocate(
+                sctx,
+                &cfg,
+                img_tokens,
+                cond_txt_tokens,
+                rope_cond,
+                uncond_txt_tokens,
+                rope_uncond,
+            )?;
+
+            let (ref_kv, ref_lat, ref_rope) = if total_ref_tokens > 0 {
+                let kv = MossRefKvCache::allocate(sctx, &cfg, total_ref_tokens)?;
+                let rlat =
+                    sctx.alloc_persistent([total_ref_tokens, cfg.latent_channels], DType::Bf16)?;
+                let ref_pos = moss_reference_positions(&ref_grids);
+                let rrope = persist_rope(sctx, &build_moss_rope_table(sctx, &cfg, &ref_pos)?)?;
+                (Some(kv), Some(rlat), Some(rrope))
+            } else {
+                (None, None, None)
+            };
+
+            self.graph_cache_misses += 1;
+            let cap = sctx.scratch().capacity_bytes();
+            self.warm_states.push(MossWarmGraphState {
+                graph,
+                geometry: target_geom,
+                captured_scratch_capacity: cap,
+                state,
+                ref_kv,
+                ref_lat,
+                ref_rope,
+            });
+        }
+
+        let step_ctx = self.step_ctx.as_mut().expect("step_ctx initialized");
+        let warm = self.warm_states.last_mut().expect("active warm state");
 
         // Precompute reference KV cache once at `t = 0` directly into fixed-VA `warm.ref_kv`!
         if total_ref_tokens > 0 {
             let ref_lat = warm.ref_lat.as_mut().expect("allocated ref_lat");
             let ref_rope = warm.ref_rope.as_ref().expect("allocated ref_rope");
             let ref_kv = warm.ref_kv.as_mut().expect("allocated ref_kv");
-            warm.ctx.upload_bf16_into(ref_lat, &ref_tokens_bf16)?;
+            step_ctx.upload_bf16_into(ref_lat, &ref_tokens_bf16)?;
             self.transformer.precompute_ref_kv_into(
-                &mut warm.ctx,
+                step_ctx,
                 ref_lat,
                 ref_rope,
                 ref_kv,
@@ -2277,24 +2313,21 @@ impl MossImagePipeline {
         }
 
         // Upload initial latents & project prompt embeddings directly into fixed-VA `warm.state`.
-        warm.ctx
-            .upload_bf16_into(&mut warm.state.latent_x, &init_latent_bytes)?;
+        step_ctx.upload_bf16_into(&mut warm.state.latent_x, &init_latent_bytes)?;
 
-        warm.ctx.begin_step();
+        step_ctx.begin_step();
         if let Some(ref pe) = req.prompt_embeds {
             self.transformer
-                .encode_text_into(&warm.ctx, pe, &mut warm.state.text_hidden_cond)?;
+                .encode_text_into(step_ctx, pe, &mut warm.state.text_hidden_cond)?;
         } else {
             let txt_bytes = deterministic_bf16_vec(
                 req.seed ^ 0x4d4f_5353_0000_0002,
                 cond_txt_tokens * cfg.text_dim,
                 0.1,
             );
-            let raw_txt = warm
-                .ctx
-                .from_host_bf16(&txt_bytes, [cond_txt_tokens, cfg.text_dim])?;
+            let raw_txt = step_ctx.from_host_bf16(&txt_bytes, [cond_txt_tokens, cfg.text_dim])?;
             self.transformer
-                .encode_text_into(&warm.ctx, &raw_txt, &mut warm.state.text_hidden_cond)?;
+                .encode_text_into(step_ctx, &raw_txt, &mut warm.state.text_hidden_cond)?;
         }
         if use_cfg {
             let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
@@ -2303,7 +2336,7 @@ impl MossImagePipeline {
                 .text_hidden_uncond
                 .as_mut()
                 .expect("checked has_cfg");
-            self.transformer.encode_text_into(&warm.ctx, npe, dst)?;
+            self.transformer.encode_text_into(step_ctx, npe, dst)?;
         }
 
         let total_steps = sigmas.len().saturating_sub(1);
@@ -2311,12 +2344,12 @@ impl MossImagePipeline {
         let _plan_guard = self.engine.denoise_plan_guard();
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
-            warm.ctx.check_cancelled()?;
+            step_ctx.check_cancelled()?;
             let timestep = (win[0] * time_scale) as f32;
             let dt = (win[1] - win[0]) as f32;
             if use_cfg {
                 self.transformer.denoise_step_cfg(
-                    &mut warm.ctx,
+                    step_ctx,
                     &mut warm.state,
                     Some(&mut warm.graph),
                     timestep,
@@ -2328,7 +2361,7 @@ impl MossImagePipeline {
                 )?;
             } else {
                 self.transformer.denoise_step(
-                    &mut warm.ctx,
+                    step_ctx,
                     &mut warm.state,
                     Some(&mut warm.graph),
                     timestep,
@@ -2338,16 +2371,16 @@ impl MossImagePipeline {
                     total_steps,
                 )?;
             }
-            warm.captured_scratch_capacity = warm.ctx.scratch().capacity_bytes();
+            warm.captured_scratch_capacity = step_ctx.scratch().capacity_bytes();
             cb.on_progress(step_idx + 1, total_steps, win[0]);
         }
         drop(_plan_guard);
 
         self.engine.sync_compute()?;
-        self.last_graph_stats = warm.graph.stats();
-        let lat_out = warm.ctx.to_host_bytes(&warm.state.latent_x)?;
-        let telemetry = warm.ctx.telemetry();
-        self.warm_state = Some(warm);
+        let graph_stats = warm.graph.stats();
+        let lat_out = step_ctx.to_host_bytes(&warm.state.latent_x)?;
+        let telemetry = step_ctx.telemetry();
+        self.last_graph_stats = graph_stats;
 
         let lat_tensor = Tensor::from_host_bf16(&lat_out, [img_tokens, cfg.latent_channels])?;
         let mut out = GenerateOutput::new(telemetry).with_latents(lat_tensor);

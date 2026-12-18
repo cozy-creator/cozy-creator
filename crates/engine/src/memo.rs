@@ -20,9 +20,9 @@ use std::{
 };
 use tensorfs::sha256;
 
-/// The largest result the tier takes: worth storing is costly to produce and small.
-pub(crate) const ENTRY_BYTES: u64 = 512 << 10;
-const STORE_BYTES: u64 = 2 << 30;
+/// The largest result the tier takes (`256 MiB`, sized for LLM/VLM text-encoder hidden states).
+pub(crate) const ENTRY_BYTES: u64 = 256 << 20;
+const STORE_BYTES: u64 = 8 << 30;
 
 pub(crate) struct Memo {
     root: PathBuf,

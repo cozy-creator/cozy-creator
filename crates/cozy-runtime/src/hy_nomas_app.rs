@@ -393,7 +393,7 @@ pub fn build_hy_nomas_warm_key(
 
 /// Maximum number of concurrent warm Hy-Nomas interactive sessions retained per runner
 /// (LRU eviction prevents unbounded VRAM growth across distinct `session_id`s).
-pub const HY_NOMAS_MAX_WARM_SESSIONS: usize = 4;
+pub const HY_NOMAS_MAX_WARM_SESSIONS: usize = 8;
 
 /// Bounded LRU map used by [`WarmHyNomasRunner`] to cap concurrent interactive KV sessions.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]

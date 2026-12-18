@@ -40,7 +40,7 @@ pub(crate) const UFRAG_PREFIX: &str = "cozy+webrtc+v1/";
 const HEADER: usize = 12;
 const MAX_MESSAGE: usize = 64 << 10;
 const MAX_HELLO: usize = 8 << 10;
-const MAX_STREAMS: usize = 8;
+const MAX_STREAMS: usize = 64;
 // Only unauthenticated handshakes are bounded by capacity. Authenticated viewers have no
 // viewer cap; each session still bounds its own buffered output and open requests.
 const MAX_CONNS: usize = 64;

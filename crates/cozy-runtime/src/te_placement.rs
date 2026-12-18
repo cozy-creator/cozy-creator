@@ -56,20 +56,19 @@ pub const AUTO_DEDICATED_TE_MIN_GPUS: usize = 4;
 pub const MULTI_TE_VRAM_BUDGET_NUM: u64 = 85;
 pub const MULTI_TE_VRAM_BUDGET_DEN: u64 = 100;
 
-/// Default `--max-loaded` cap paired with `--max-vram-bytes` on multi-TE LRU GPUs.
-pub const MULTI_TE_DEFAULT_MAX_LOADED: usize = 8;
+/// Default `--max-loaded` cap paired with `--max-vram-bytes` on multi-TE LRU GPUs (bytes, not
+/// an arbitrary small count, govern residency).
+pub const MULTI_TE_DEFAULT_MAX_LOADED: usize = 32;
 
-/// Minimum peer GPU physical VRAM (`40 GiB`) to enable multi-TE VRAM-budgeted LRU on a
-/// non-dedicated opportunistic peer GPU (e.g. 2× A100 40 GB / A6000 48 GB / H100 80 GB).
-pub const PEER_MULTI_TE_MIN_VRAM_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+/// Minimum peer GPU physical VRAM (`16 GiB`) to enable multi-TE VRAM-budgeted LRU on a
+/// non-dedicated opportunistic peer GPU (`85%` VRAM budget).
+pub const PEER_MULTI_TE_MIN_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Minimum single-GPU physical VRAM (`48 GiB`) to enable VRAM-budgeted multi-TE LRU on a
-/// single-GPU host (e.g. A6000/L40S 48 GB, A100/H100 80 GB, H200 141 GB, B200 192 GB).
-///
-/// Consumer `<= 32 GiB` single GPUs stay on single-model residency (`--max-loaded 1`) where DiT +
-/// one TE already saturates VRAM, while `>= 48 GiB` single GPUs keep PE+TE pairs like `fibo-vlm`
-/// (5.2 GB + 5.2 GB) and `ideogram` (8.5 GB + 8.5 GB) co-resident without evicting twice per image.
-pub const SINGLE_GPU_MULTI_TE_MIN_VRAM_BYTES: u64 = 48 * 1024 * 1024 * 1024;
+/// Minimum single-GPU physical VRAM (`16 GiB`) to enable VRAM-budgeted multi-TE LRU on a
+/// single-GPU host (`50%` VRAM budget — keeps PE+TE pairs like `fibo-vlm` 5.2+5.2 GB co-resident
+/// on 24–32 GiB consumer GPUs as well as 48–192 GiB datacenter GPUs while leaving 50% headroom
+/// for DiT/VAE; sub-16 GiB GPUs such as 12 GiB RTX 3060 stay on single-model `--max-loaded 1`).
+pub const SINGLE_GPU_MULTI_TE_MIN_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Default fraction (`50%`) of total GPU VRAM budgeted for multi-TE LRU residency on a single
 /// high-VRAM GPU, leaving `50%` headroom for co-located DiT/VAE weights and activations while
@@ -697,15 +696,14 @@ impl TePlacementRouter {
     /// Compute the `cozy-llama` multi-TE residency policy (`--max-vram-bytes`, `--max-loaded`)
     /// for `te_gpu`.
     ///
-    /// - Dedicated TE GPUs (`dedicated_te_gpus`): `85%` of total GPU VRAM, `--max-loaded 8`.
-    /// - Opportunistic peer GPUs (`is_peer_offload == true`) with `>= 40 GiB` VRAM: `85%` of total
-    ///   GPU VRAM, `--max-loaded 8` (keeps PE + TE hot simultaneously on 2× A100/A6000/H100).
-    /// - Single-GPU high-VRAM hosts (`known_gpus.len() <= 1`, `>= 48 GiB` VRAM): `50%` of total
-    ///   GPU VRAM, `--max-loaded 8` (keeps small/medium PE + TE pairs such as `fibo-vlm` + `fibo`
-    ///   TE and `ideogram` PE + TE co-resident on 48–192 GiB GPUs while leaving `50%` headroom for
-    ///   DiT/VAE and cooperating with DiT VRAM pressure reclaim).
-    /// - Smaller GPUs (`< 40 GiB` peers / `< 48 GiB` single-GPU), non-dedicated multi-GPU compute
-    ///   GPUs when colocated, or `Colocated` mode: single-model `--max-loaded 1`.
+    /// - Dedicated TE GPUs (`dedicated_te_gpus`): `85%` of total GPU VRAM, `--max-loaded 32`.
+    /// - Opportunistic peer GPUs (`is_peer_offload == true`) with `>= 16 GiB` VRAM: `85%` of total
+    ///   GPU VRAM, `--max-loaded 32` (VRAM bytes govern residency across 16–192 GiB peer GPUs).
+    /// - Single-GPU hosts (`known_gpus.len() <= 1`, `>= 16 GiB` VRAM): `50%` of total GPU VRAM,
+    ///   `--max-loaded 32` (keeps small/medium PE + TE pairs co-resident while leaving `50%`
+    ///   headroom for DiT/VAE and cooperating with DiT VRAM pressure reclaim).
+    /// - Sub-16 GiB GPUs (e.g. 12 GiB RTX 3060), non-dedicated multi-GPU compute GPUs when
+    ///   colocated, or `Colocated` mode: single-model `--max-loaded 1`.
     pub fn sidecar_residency_policy(
         &self,
         te_gpu: i32,
@@ -2673,7 +2671,10 @@ mod tests {
         let captured_cfg =
             gpu0_cache.with_checked_out_routed(&cfg, |_slot, active_cfg| active_cfg.clone());
         assert_eq!(captured_cfg.devices, "cuda:3");
-        assert_eq!(captured_cfg.shared_daemon_max_loaded, Some(8));
+        assert_eq!(
+            captured_cfg.shared_daemon_max_loaded,
+            Some(MULTI_TE_DEFAULT_MAX_LOADED)
+        );
         assert_eq!(
             captured_cfg.shared_daemon_max_vram_bytes,
             Some(expected_80g_budget)
@@ -2715,7 +2716,10 @@ mod tests {
         let captured_gpu3 =
             gpu3_cache.with_checked_out_routed(&gpu3_cfg, |_slot, active_cfg| active_cfg.clone());
         assert_eq!(captured_gpu3.devices, "cuda:3");
-        assert_eq!(captured_gpu3.shared_daemon_max_loaded, Some(8));
+        assert_eq!(
+            captured_gpu3.shared_daemon_max_loaded,
+            Some(MULTI_TE_DEFAULT_MAX_LOADED)
+        );
         assert_eq!(
             captured_gpu3.shared_daemon_max_vram_bytes,
             Some(expected_80g_budget)
@@ -2728,8 +2732,9 @@ mod tests {
             &captured_cfg,
         );
         let expected_vram_str = expected_80g_budget.to_string();
+        let expected_max_loaded_str = MULTI_TE_DEFAULT_MAX_LOADED.to_string();
         assert!(args.windows(2).any(|w| {
-            w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new("8")
+            w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new(&expected_max_loaded_str)
         }));
         assert!(args.windows(2).any(|w| {
             w[0] == OsStr::new("--max-vram-bytes") && w[1] == OsStr::new(&expected_vram_str)
@@ -2753,10 +2758,19 @@ mod tests {
             TeSidecarResidencyPolicy::default()
         );
 
-        // 3. 2x 24 GiB (or 2x 32 GiB) peer GPU (`< 40 GiB`): keeps Phase 1 `--max-loaded 1`
-        //    with NO `--max-vram-bytes` flag!
-        let (_s2_small, _a2_small, r2_small) =
+        // 3. 2x 24 GiB peer GPU (`>= 16 GiB`): enables VRAM-budgeted multi-TE LRU (`85%`).
+        //    2x 12 GiB peer GPU (`< 16 GiB`): keeps Phase 1 `--max-loaded 1` with NO `--max-vram-bytes`.
+        let (_s2_24, _a2_24, r2_24) =
             make_router(&[(0, 24), (1, 24)], TePlacementMode::Opportunistic);
+        assert_eq!(
+            r2_24.sidecar_residency_policy(1, true),
+            TeSidecarResidencyPolicy {
+                max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                max_vram_bytes: Some(compute_multi_te_vram_budget(24 * GIB)),
+            }
+        );
+        let (_s2_small, _a2_small, r2_small) =
+            make_router(&[(0, 12), (1, 12)], TePlacementMode::Opportunistic);
         assert_eq!(
             r2_small.sidecar_residency_policy(1, true),
             TeSidecarResidencyPolicy::default()
@@ -3059,10 +3073,10 @@ mod tests {
             &captured,
         );
         let expected_vram_str = expected_h100_budget.to_string();
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new("8"))
-        );
+        let expected_max_loaded_str = MULTI_TE_DEFAULT_MAX_LOADED.to_string();
+        assert!(args.windows(2).any(|w| {
+            w[0] == OsStr::new("--max-loaded") && w[1] == OsStr::new(&expected_max_loaded_str)
+        }));
         assert!(args.windows(2).any(|w| {
             w[0] == OsStr::new("--max-vram-bytes") && w[1] == OsStr::new(&expected_vram_str)
         }));
@@ -3085,14 +3099,25 @@ mod tests {
             }
         );
 
-        // 3. Single 24 GiB / 32 GiB consumer GPUs (< 48 GiB): stay on single-model `--max-loaded 1`.
-        for small_gib in [24u64, 32] {
-            let (_s, _a, r) = make_router(&[(0, small_gib)], TePlacementMode::Opportunistic);
+        // 3. Single 16 / 24 / 32 GiB consumer GPUs (`>= 16 GiB`): enable 50% VRAM-budgeted multi-TE LRU.
+        for mid_gib in [16u64, 24, 32] {
+            let (_s, _a, r) = make_router(&[(0, mid_gib)], TePlacementMode::Opportunistic);
             assert_eq!(
                 r.sidecar_residency_policy(0, false),
-                TeSidecarResidencyPolicy::default(),
-                "{small_gib} GiB single GPU must stay single-model --max-loaded 1"
+                TeSidecarResidencyPolicy {
+                    max_loaded: MULTI_TE_DEFAULT_MAX_LOADED,
+                    max_vram_bytes: Some(compute_single_gpu_multi_te_vram_budget(mid_gib * GIB)),
+                },
+                "{mid_gib} GiB single GPU must enable 50% VRAM-budgeted multi-TE LRU"
             );
         }
+
+        // 4. Single 12 GiB consumer GPU (`< 16 GiB`): stays on single-model `--max-loaded 1`.
+        let (_s12, _a12, r12) = make_router(&[(0, 12)], TePlacementMode::Opportunistic);
+        assert_eq!(
+            r12.sidecar_residency_policy(0, false),
+            TeSidecarResidencyPolicy::default(),
+            "12 GiB single GPU must stay single-model --max-loaded 1"
+        );
     }
 }
