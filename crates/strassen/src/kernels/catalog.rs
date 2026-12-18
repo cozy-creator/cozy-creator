@@ -72,7 +72,8 @@ pub enum Int8GemmStrategy {
 pub enum Fp8GemmStrategy {
     /// Ampere `sm_80`/`sm_86`: no hardware FP8 Tensor Cores.
     FusedDequantBf16,
-    /// Ada `sm_89`: cuBLASLt `OUTER_VEC_32F` rowwise / `SCALAR_32F` tensorwise.
+    /// Ada `sm_89`: cuBLASLt `OUTER_VEC_32F` rowwise (with exact per-row/per-col dequantization
+    /// + cuBLASLt BF16/FP16 fallback when cuBLASLt declines `OUTER_VEC_32F`) / `SCALAR_32F` tensorwise.
     CublasLtOnly,
     /// Hopper `sm_90a`: cuBLASLt for `M >= cublas_min_m && N >= cublas_min_n`, else CUTLASS WGMMA (`gemm_fp8.cu`).
     WgmmaHybridCublasLt {

@@ -286,6 +286,10 @@ pub enum Fp8GemmFamily {
     /// cuBLASLt rowwise `OUTER_VEC_32F` FP8 fast-accum GEMM (`sm_89` Ada RTX 4090/L40S, and Hopper
     /// `sm_90` for shapes `M >= 4096 && N >= 2048` where cuBLASLt beats CUTLASS WGMMA by 3–23%).
     CublasLtRowwise,
+    /// Exact per-row/per-column FP8 E4M3 dequantization to BF16/FP16 + cuBLASLt GEMM when
+    /// cuBLASLt declines `OUTER_VEC_32F` (e.g. Ada `sm_89` status 15) and no sidecar `gemm_fp8`
+    /// kernel is available (`cr-392`).
+    DequantCublasLt,
 }
 
 /// Hopper (`sm_90`) minimum `(M, N)` dimensions from which cuBLASLt rowwise FP8 (`OUTER_VEC_32F`,
@@ -1569,50 +1573,73 @@ pub mod gpu {
                 }
                 CublasLtRowwiseFp8Status::ExecutedNeedsBias => {
                     if let Some(b) = bias {
-                        if !out_half {
+                        if out_half {
+                            ops.add_bias_f16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
+                        } else {
                             ops.add_bias_bf16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
-                            crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
-                            return Ok(Fp8GemmFamily::CublasLtRowwise);
                         }
-                    } else {
-                        crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
-                        return Ok(Fp8GemmFamily::CublasLtRowwise);
                     }
+                    crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
+                    return Ok(Fp8GemmFamily::CublasLtRowwise);
                 }
                 CublasLtRowwiseFp8Status::Unsupported => {}
             }
-            // Runtime cuBLASLt declined `OUTER_VEC_32F` (e.g. CUDA < 12.9): fall back cleanly to
-            // sidecar CUTLASS `strassen_fp8_gemm` when available (e.g. Hopper `Sm90` WGMMA).
-            let fallback = select_fp8_gemm_family(arch, ops.has_fp8_gemm()).ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "cuBLASLt rowwise FP8 OUTER_VEC_32F unsupported on {arch:?} for [{m},{k}]->[{m},{n}] and no sidecar strassen_fp8_gemm fallback is available"
-                ))
-            })?;
-            ops.fp8_gemm(
+            // Runtime cuBLASLt declined `OUTER_VEC_32F` (e.g. Ada `sm_89` status 15 or CUDA < 12.9):
+            // 1. Fall back to a compatible sidecar CUTLASS rowwise kernel (`strassen_fp8_gemm`)
+            //    when present (e.g. Hopper `Sm90` WGMMA, Blackwell `tcgen05` / `mma.sync`).
+            if let Some(fallback) = select_fp8_gemm_family(arch, ops.has_fp8_gemm()) {
+                ops.fp8_gemm(
+                    q_act.ptr(),
+                    w.ptr(),
+                    act_scales.ptr(),
+                    w_scale.ptr(),
+                    bias.map(TensorView::ptr),
+                    out.ptr(),
+                    i64::from(n_i32),
+                    out_half,
+                    m_i32,
+                    n_i32,
+                    k_i32,
+                    sms,
+                    config,
+                    stream,
+                )?;
+                match fallback {
+                    Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
+                        crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
+                    }
+                    Fp8GemmFamily::MmaSyncSm120
+                    | Fp8GemmFamily::CublasLtRowwise
+                    | Fp8GemmFamily::DequantCublasLt => {
+                        crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
+                    }
+                }
+                return Ok(fallback);
+            }
+            // 2. No sidecar rowwise FP8 kernel available (e.g. Ada `sm_89` or builds without
+            //    `gemm_fp8.cu`): exact per-row/per-column E4M3 dequantization preserving every
+            //    `act_scales[m]` and `w_scale[n]` + cuBLASLt BF16/FP16 GEMM (`cr-392`).
+            cublas.linear_fp8_e4m3_rowwise_dequant(
+                ops,
                 q_act.ptr(),
                 w.ptr(),
+                out.ptr(),
                 act_scales.ptr(),
                 w_scale.ptr(),
                 bias.map(TensorView::ptr),
-                out.ptr(),
-                i64::from(n_i32),
                 out_half,
-                m_i32,
-                n_i32,
-                k_i32,
-                sms,
-                config,
+                m,
+                n,
+                k,
+                workspace,
                 stream,
             )?;
-            match fallback {
-                Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
-                    crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
-                }
-                Fp8GemmFamily::MmaSyncSm120 | Fp8GemmFamily::CublasLtRowwise => {
-                    crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
-                }
+            if out_half {
+                crate::v1::telemetry::inc_gemm_cublas_fp16();
+            } else {
+                crate::v1::telemetry::inc_gemm_cublas_bf16();
             }
-            return Ok(fallback);
+            return Ok(Fp8GemmFamily::DequantCublasLt);
         }
 
         ops.fp8_gemm(
@@ -1635,7 +1662,9 @@ pub mod gpu {
             Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
                 crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
             }
-            Fp8GemmFamily::MmaSyncSm120 | Fp8GemmFamily::CublasLtRowwise => {
+            Fp8GemmFamily::MmaSyncSm120
+            | Fp8GemmFamily::CublasLtRowwise
+            | Fp8GemmFamily::DequantCublasLt => {
                 crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
             }
         }

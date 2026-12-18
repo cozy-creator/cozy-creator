@@ -710,6 +710,42 @@ pub type FnStrassenWindowAttentionNa3d = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Deterministic workspace byte sizing for `comfy-kitchen v0.2.44` SageAttention INT8 dense kernel
+/// supporting compact GQA (`heads % kv_heads == 0`).
+pub type FnStrassenComfyKitchenSageWorkspaceBytes = unsafe extern "C" fn(
+    batch: c_int,
+    heads: c_int,
+    kv_heads: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    out_bytes: *mut usize,
+) -> CuResult;
+
+/// Execute `comfy-kitchen v0.2.44` SageAttention INT8 dense attention over BF16 BSHD tensors
+/// supporting compact GQA (`heads % kv_heads == 0`) with caller-supplied workspace.
+pub type FnStrassenComfyKitchenSageInt8Bf16 = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    batch: c_int,
+    heads: c_int,
+    kv_heads: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    q_start_row: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    v_seq_stride: i64,
+    o_seq_stride: i64,
+    scale: f32,
+    stream: CuStream,
+) -> CuResult;
+
 /// Fused BF16 LayerNorm / RMSNorm AdaLN (`comfy-kitchen v0.2.44` `ops/adaln.cu`).
 pub type FnStrassenCkAdalnBf16 = unsafe extern "C" fn(
     x: *const c_void,
@@ -3325,6 +3361,8 @@ pub(crate) struct StrassenAttnSolBundle {
     pub(crate) sol_bf16: Option<FnStrassenAttnSolBf16>,
     pub(crate) na3d: Option<FnStrassenNa3d>,
     pub(crate) window_attention_na3d: Option<FnStrassenWindowAttentionNa3d>,
+    pub(crate) ck_sage_workspace_bytes: Option<FnStrassenComfyKitchenSageWorkspaceBytes>,
+    pub(crate) ck_sage_int8_bf16: Option<FnStrassenComfyKitchenSageInt8Bf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3360,6 +3398,18 @@ impl StrassenAttnSolBundle {
                     .map(|s| *s),
                 window_attention_na3d: lib
                     .get::<FnStrassenWindowAttentionNa3d>(b"strassen_window_attention_na3d\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_sage_workspace_bytes: lib
+                    .get::<FnStrassenComfyKitchenSageWorkspaceBytes>(
+                        b"strassen_comfy_kitchen_sage_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                ck_sage_int8_bf16: lib
+                    .get::<FnStrassenComfyKitchenSageInt8Bf16>(
+                        b"strassen_comfy_kitchen_sage_int8_bf16\0",
+                    )
                     .ok()
                     .map(|s| *s),
             }
@@ -4237,6 +4287,14 @@ impl KernelSidecarBundle {
     pub fn has_int8_attn(&self) -> bool {
         self.has_attn_fwd()
             || (self.attn_sol.workspace_bytes.is_some() && self.attn_sol.int8_dense_bf16.is_some())
+    }
+
+    /// Whether the loaded sidecar exports `comfy-kitchen` SageAttention INT8 dense compact-GQA symbols
+    /// (`strassen_comfy_kitchen_sage_{workspace_bytes,int8_bf16}`).
+    #[inline]
+    pub fn has_ck_sage_int8_attn(&self) -> bool {
+        self.attn_sol.ck_sage_workspace_bytes.is_some()
+            && self.attn_sol.ck_sage_int8_bf16.is_some()
     }
 
     /// Whether the loaded sidecar exports optional `strassen_attn4_fwd` (`sm_80`/`sm_86`/`sm_89`).

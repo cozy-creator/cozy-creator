@@ -200,9 +200,9 @@ pub enum InferenceProfile {
     /// `ArchClass::MmaSync`, which use 8-bit `Int8Dense` (`seq_len >= 2048`, block `0` exact).
     #[default]
     Quality,
-    /// Fast profile: per-`ArchClass` dense (`Int8Dense` on `MmaSync`, `Cudnn9` on Hopper `Wgmma`
-    /// until FA3-class 8-bit beats it, `Fp8Dense` on `Tcgen05`) and H3 Sol `4+4` (Turbo) /
-    /// `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, with exact 16-bit outlier
+    /// Fast profile: per-`ArchClass` dense (`Int8Dense` on `MmaSync`, `Cudnn9` on datacenter
+    /// `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN) and H3 Sol `4+4` (Turbo)
+    /// / `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, with exact 16-bit outlier
     /// layers and consumer INT8 H3 Video VAE.
     Fast,
     /// Opt-in aggressive profile: tighter H3 Sol window (`2+6` Turbo / `6+24` Regular / `0+all`
@@ -482,14 +482,15 @@ impl AttentionTable {
             };
         }
 
-        // Hopper (`sm_90`, `ArchClass::Wgmma`) routes dense attention to `Cudnn9` BF16 until an
-        // FA3-class 8-bit kernel (TMA + warp specialization + 128-key tiles) beats it:
+        // Hopper (`sm_90`, `ArchClass::Wgmma`, #4772) and Datacenter Blackwell (`sm_100`/`sm_103`,
+        // `ArchClass::Tcgen05`, `cr-387`) route dense attention to `Cudnn9` BF16 until a native
+        // WGMMA / `tcgen05` 8-bit dense kernel beats cuDNN in a same-pod A/B:
         // H100 H3 dense-step measurement (`reports/strassen-perf-audit-2026-12-17.md`, A3):
         //   `Cudnn9` BF16 = 37.4s/step vs `Sage2Fp8` (`attn_wgmma_sm90.cu`) = 44.6s/step
-        //   (~29s regression per 8-step H3 Turbo run). Sparse steps keep `SolWgmma`.
+        //   (~29s regression per 8-step H3 Turbo run). Sparse steps keep `SolWgmma` / `SolFp8`.
         let dense_backend = match arch_class {
-            ArchClass::Wgmma => AttentionBackend::Cudnn9,
-            _ => arch_class.dense_8bit_backend(),
+            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn9,
+            ArchClass::MmaSync => arch_class.dense_8bit_backend(),
         };
         let sol_8bit = arch_class.sol_sparse_backend();
         let sol_min_seq = arch_class.auto_sol_min_seq_len();
@@ -953,7 +954,7 @@ pub struct AttentionPolicy {
     pub backend: AttentionBackend,
     /// Dense warmup backend used on non-sparse steps (`step_idx < dense_first_steps`, prefix-heavy
     /// clips, or sequences below `min_seq_len`) inside a Sol sparse schedule (`Int8Dense` on
-    /// `MmaSync`, `Cudnn9` on Hopper `Wgmma` until FA3-class 8-bit beats it, `Fp8Dense` on `Tcgen05`).
+    /// `MmaSync`, `Cudnn9` on datacenter `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN).
     #[serde(default)]
     pub dense_step_backend: AttentionBackend,
     /// Lossless 16-bit backend used for exact/outlier layers and protected prefix rows.
@@ -4467,20 +4468,21 @@ mod tests {
         assert_eq!(h100_pinned_sol.min_seq_len, 0);
         assert!(h100_pinned_sol.is_sparse_call(5, 4, 8, 4_096, 256, false));
 
-        // On Datacenter Blackwell Sm100 / Sm103, native `tcgen05` `SolFp8` engages above
-        // `H3_DATACENTER_MIN_SOL_SEQ_LEN`, dense warmup steps / block 0 use `Fp8Dense`, and
-        // block 1 + outlier-key layers stay exact `Auto`.
+        // On Datacenter Blackwell Sm100 / Sm103 (`cr-387`), native `tcgen05` `SolFp8` engages above
+        // `H3_DATACENTER_MIN_SOL_SEQ_LEN`, while dense warmup steps, blocks 0 & 1 (`dense_layers`),
+        // and short sequences route to `Cudnn9` BF16 (matching Hopper #4772 — already exact 16-bit
+        // BF16, so `outlier_layers` is empty), and outlier-key layers stay exact `Auto`.
         for arch in [SmArch::Sm100, SmArch::Sm103] {
             let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
             assert_eq!(pol.backend, AttentionBackend::SolFp8);
-            assert_eq!(pol.dense_step_backend, AttentionBackend::Fp8Dense);
+            assert_eq!(pol.dense_step_backend, AttentionBackend::Cudnn9);
             assert_eq!(pol.dense_layers, vec![0, 1]);
-            assert_eq!(pol.outlier_layers, vec![1]);
+            assert!(pol.outlier_layers.is_empty());
             assert_eq!(pol.min_seq_len, H3_DATACENTER_MIN_SOL_SEQ_LEN);
             assert_eq!(
                 pol.effective_backend(arch, 5, 2, 8, 99_000, 1000, false)
                     .unwrap(),
-                AttentionBackend::Fp8Dense
+                AttentionBackend::Cudnn9
             );
             assert_eq!(
                 pol.effective_backend(arch, 5, 4, 8, 99_000, 1000, false)
@@ -4490,12 +4492,12 @@ mod tests {
             assert_eq!(
                 pol.effective_backend_with_dense(arch, 0, 4, 8, 99_000, 1000, false, true)
                     .unwrap(),
-                AttentionBackend::Fp8Dense
+                AttentionBackend::Cudnn9
             );
             assert_eq!(
                 pol.effective_backend_with_dense(arch, 1, 4, 8, 99_000, 1000, false, true)
                     .unwrap(),
-                AttentionBackend::Auto
+                AttentionBackend::Cudnn9
             );
         }
 
@@ -4565,8 +4567,8 @@ mod tests {
             (SmArch::Sm120, AttentionBackend::Int8Dense),
             (SmArch::Sm121, AttentionBackend::Int8Dense),
             (SmArch::Sm90, AttentionBackend::Cudnn9),
-            (SmArch::Sm100, AttentionBackend::Fp8Dense),
-            (SmArch::Sm103, AttentionBackend::Fp8Dense),
+            (SmArch::Sm100, AttentionBackend::Cudnn9),
+            (SmArch::Sm103, AttentionBackend::Cudnn9),
         ] {
             for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
                 let img = AttentionPolicy::from_table(ModelWorkload::ImageDit, profile, arch);

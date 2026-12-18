@@ -4017,6 +4017,179 @@ impl CublasLt {
         Ok(CublasLtRowwiseFp8Status::Unsupported)
     }
 
+    /// Exact per-row / per-column dequantization fallback when cuBLASLt declines `OUTER_VEC_32F`
+    /// (e.g. Ada `sm_89` returning `CUBLAS_STATUS_NOT_SUPPORTED` / status 15) and no compatible
+    /// sidecar rowwise FP8 GEMM kernel is present:
+    /// `Y[m, n] = (sum_k (decode_e4m3(X[m, k]) * x_scale[m]) * (decode_e4m3(W[n, k]) * w_scale[n])) + bias?[n]`.
+    ///
+    /// Preserves every row scale `x_scale[m]` and every column scale `w_scale[n]` (never
+    /// substituting a single scalar for a scale vector), then executes the dense BF16/FP16 GEMM
+    /// on cuBLASLt with FP32 accumulation (plus optional bias).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_fp8_e4m3_rowwise_dequant(
+        &self,
+        ops: &StrassenKernelOps,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        x_scale: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out_half: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if x == 0 || w == 0 || y == 0 || x_scale == 0 || w_scale == 0 {
+            return Err(Error::Kernel(
+                "null device pointer in linear_fp8_e4m3_rowwise_dequant".into(),
+            ));
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| Error::Config("fp8 dequant x overflow".into()))?;
+        let w_elems = n
+            .checked_mul(k)
+            .ok_or_else(|| Error::Config("fp8 dequant w overflow".into()))?;
+        let xs_bytes = m
+            .checked_mul(4)
+            .ok_or_else(|| Error::Config("fp8 dequant x_scale overflow".into()))?;
+        let ws_bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| Error::Config("fp8 dequant w_scale overflow".into()))?;
+        let x_half_bytes = x_elems
+            .checked_mul(2)
+            .ok_or_else(|| Error::Config("fp8 dequant x_half overflow".into()))?;
+        let w_half_bytes = w_elems
+            .checked_mul(2)
+            .ok_or_else(|| Error::Config("fp8 dequant w_half overflow".into()))?;
+        let n_i32 = i32::try_from(n)
+            .map_err(|_| Error::Config(format!("fp8 dequant n={n} exceeds i32::MAX")))?;
+
+        let driver = workspace.driver();
+        let mut x_q = vec![0u8; x_elems];
+        let mut w_q = vec![0u8; w_elems];
+        let mut xs_raw = vec![0u8; xs_bytes];
+        let mut ws_raw = vec![0u8; ws_bytes];
+        // SAFETY: Caller supplies valid device buffers for `[m, k]`/`[n, k]` FP8 E4M3 and
+        // `[m]`/`[n]` F32 scales on live `stream`; `stream_synchronize` completes before host reads.
+        unsafe {
+            driver.memcpy_dtoh_async(x_q.as_mut_ptr().cast(), x, x_elems, stream.raw())?;
+            driver.memcpy_dtoh_async(w_q.as_mut_ptr().cast(), w, w_elems, stream.raw())?;
+            driver.memcpy_dtoh_async(xs_raw.as_mut_ptr().cast(), x_scale, xs_bytes, stream.raw())?;
+            driver.memcpy_dtoh_async(ws_raw.as_mut_ptr().cast(), w_scale, ws_bytes, stream.raw())?;
+            driver.stream_synchronize(stream.raw())?;
+        }
+
+        // Exact OCP E4M3FN lookup table matching `decode_e4m3` in `strassen_lora_bake.cu`.
+        let mut e4m3_lut = [0.0f32; 256];
+        for (code, slot) in e4m3_lut.iter_mut().enumerate() {
+            let abs_code = (code as u32) & 0x7F;
+            let field = abs_code >> 3;
+            let mant = abs_code & 0x7;
+            let mag = if abs_code == 0x7F {
+                448.0f32
+            } else if field == 0 {
+                (mant as f32) * 0.001_953_125f32
+            } else {
+                ((mant + 8) as f32) * f32::from_bits((field + 117) << 23)
+            };
+            *slot = if (code & 0x80) != 0 { -mag } else { mag };
+        }
+
+        let dequant_rows = |q_bytes: &[u8], scales_raw: &[u8], rows: usize, cols: usize| -> Vec<u8> {
+            let mut out_bytes = vec![0u8; rows * cols * 2];
+            for r in 0..rows {
+                let sc = f32::from_le_bytes([
+                    scales_raw[r * 4],
+                    scales_raw[r * 4 + 1],
+                    scales_raw[r * 4 + 2],
+                    scales_raw[r * 4 + 3],
+                ]);
+                let src_row = &q_bytes[r * cols..(r + 1) * cols];
+                let dst_row = &mut out_bytes[r * cols * 2..(r + 1) * cols * 2];
+                if out_half {
+                    for (c, &code) in src_row.iter().enumerate() {
+                        let bits =
+                            crate::v1::adapter::f32_to_f16_bits(e4m3_lut[usize::from(code)] * sc);
+                        let le = bits.to_le_bytes();
+                        dst_row[c * 2] = le[0];
+                        dst_row[c * 2 + 1] = le[1];
+                    }
+                } else {
+                    for (c, &code) in src_row.iter().enumerate() {
+                        let bits =
+                            crate::scheduler::f32_to_bf16_bits(e4m3_lut[usize::from(code)] * sc);
+                        let le = bits.to_le_bytes();
+                        dst_row[c * 2] = le[0];
+                        dst_row[c * 2 + 1] = le[1];
+                    }
+                }
+            }
+            out_bytes
+        };
+
+        let x_half_host = dequant_rows(&x_q, &xs_raw, m, k);
+        let w_half_host = dequant_rows(&w_q, &ws_raw, n, k);
+
+        let x_dev =
+            DeviceBuf::alloc_on_stream(Arc::clone(driver), workspace.device, x_half_bytes, stream)?;
+        let w_dev =
+            DeviceBuf::alloc_on_stream(Arc::clone(driver), workspace.device, w_half_bytes, stream)?;
+        x_dev.upload_sync(&x_half_host, stream)?;
+        w_dev.upload_sync(&w_half_host, stream)?;
+
+        if out_half {
+            let mut fused = false;
+            if let Some(b_ptr) = bias {
+                fused = self.try_linear_fp16_with_bias(
+                    x_dev.ptr(),
+                    w_dev.ptr(),
+                    b_ptr,
+                    y,
+                    m,
+                    n,
+                    k,
+                    workspace,
+                    stream,
+                )?;
+            }
+            if !fused {
+                self.linear_fp16(x_dev.ptr(), w_dev.ptr(), y, m, n, k, workspace, stream)?;
+                if let Some(b_ptr) = bias {
+                    ops.add_bias_f16(y, b_ptr, m as i64, n_i32, stream)?;
+                }
+            }
+        } else {
+            let mut fused = false;
+            if let Some(b_ptr) = bias {
+                fused = self.try_linear_bf16_with_bias(
+                    x_dev.ptr(),
+                    w_dev.ptr(),
+                    b_ptr,
+                    y,
+                    m,
+                    n,
+                    k,
+                    workspace,
+                    stream,
+                )?;
+            }
+            if !fused {
+                self.linear_bf16(x_dev.ptr(), w_dev.ptr(), y, m, n, k, workspace, stream)?;
+                if let Some(b_ptr) = bias {
+                    ops.add_bias_bf16(y, b_ptr, m as i64, n_i32, stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Row-major BF16 scaled linear projection `Y[M, N] = alpha * (X[M, K] @ W[N, K]^T)` using
     /// FP32 accumulation (`CUDA_R_16BF`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
     #[allow(clippy::too_many_arguments)]
@@ -11767,6 +11940,107 @@ impl StrassenKernelOps {
     #[inline]
     pub fn has_int8_attn(&self) -> bool {
         self.sidecar.has_int8_attn()
+    }
+
+    /// Whether the loaded sidecar exports `comfy-kitchen` SageAttention INT8 dense compact-GQA
+    /// (`strassen_comfy_kitchen_sage_{workspace_bytes,int8_bf16}`).
+    #[inline]
+    pub fn has_ck_sage_int8_attn(&self) -> bool {
+        self.sidecar.has_ck_sage_int8_attn()
+    }
+
+    /// Query deterministic workspace bytes for `comfy-kitchen` SageAttention INT8 dense attention
+    /// with compact GQA KV heads (`heads % kv_heads == 0`). Returns `Ok(None)` if the symbol is
+    /// absent or declines the shape with `cudaErrorNotSupported` (801).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_ck_sage_int8_workspace_bytes(
+        &self,
+        batch: i32,
+        heads: i32,
+        kv_heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+    ) -> Result<Option<usize>> {
+        let Some(func) = self.sidecar.attn_sol().ck_sage_workspace_bytes else {
+            return Ok(None);
+        };
+        let mut out_bytes: usize = 0;
+        // SAFETY: Pure host size calculation writing to stack `out_bytes`.
+        let rc = unsafe { func(batch, heads, kv_heads, seq_q, seq_k, head_dim, &mut out_bytes) };
+        if rc == 0 {
+            return Ok(Some(out_bytes));
+        }
+        if rc == 801 {
+            return Ok(None);
+        }
+        check_cu("strassen_comfy_kitchen_sage_workspace_bytes", rc)?;
+        Ok(Some(out_bytes))
+    }
+
+    /// Attempt `comfy-kitchen` SageAttention INT8 dense attention with compact GQA KV heads
+    /// (`heads % kv_heads == 0`) directly without repeating K/V. Returns `Ok(true)` on execution
+    /// (recording `attn_int8_dense` telemetry) or `Ok(false)` when the symbol is absent or the
+    /// shim declines the alignment/stride/shape with `cudaErrorNotSupported` (801).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_ck_sage_int8_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        workspace: CuDevicePtr,
+        workspace_bytes: usize,
+        batch: i32,
+        heads: i32,
+        kv_heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_start_row: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let Some(func) = self.sidecar.attn_sol().ck_sage_int8_bf16 else {
+            return Ok(false);
+        };
+        // SAFETY: Caller supplies valid BF16 Q/K/V/O device pointers and caller-allocated workspace.
+        let rc = unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                workspace as *mut c_void,
+                workspace_bytes,
+                batch,
+                heads,
+                kv_heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_start_row,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        };
+        if rc == 0 {
+            crate::v1::telemetry::inc_attn_int8_dense();
+            return Ok(true);
+        }
+        if rc == 801 {
+            return Ok(false);
+        }
+        check_cu("strassen_comfy_kitchen_sage_int8_bf16", rc)?;
+        Ok(true)
     }
 
     /// Whether the loaded sidecar exports optional `strassen_attn4_fwd` (`sm_80`/`sm_86`/`sm_89`).
