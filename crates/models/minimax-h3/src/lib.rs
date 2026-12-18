@@ -715,10 +715,23 @@ pub fn audio_latent_num_frames(num_frames: u32) -> u32 {
         as u32
 }
 
-/// Resolve a display aspect ratio into a MiniMax-H3 `(height, width)` canvas rounded to `32`
-/// (matching `resolve_canvas_size` in `modular_pipeline.py`: `16:9 -> (768, 1344)`).
-pub fn resolve_canvas_size(aspect_width: f64, aspect_height: f64) -> Result<(u32, u32)> {
-    if aspect_width <= 0.0 || aspect_height <= 0.0 {
+/// Resolved MiniMax-H3 canvas dimensions in pixels (`32`-pixel aligned), using named fields so
+/// `width` and `height` cannot be accidentally transposed by callers (`cm-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CanvasSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Resolve a display aspect ratio into a MiniMax-H3 [`CanvasSize`] rounded to `32`
+/// (matching `resolve_canvas_size` in `modular_pipeline.py`: `16:9 -> 1344x768`,
+/// `9:16 -> 768x1344`).
+pub fn resolve_canvas_size(aspect_width: f64, aspect_height: f64) -> Result<CanvasSize> {
+    if !aspect_width.is_finite()
+        || !aspect_height.is_finite()
+        || aspect_width <= 0.0
+        || aspect_height <= 0.0
+    {
         return Err(MinimaxH3Error::Geometry(format!(
             "aspect ratio must be positive, got {aspect_width}:{aspect_height}"
         )));
@@ -743,9 +756,9 @@ pub fn resolve_canvas_size(aspect_width: f64, aspect_height: f64) -> Result<(u32
         h *= scale;
     }
     let m = f64::from(H3_CANVAS_MULTIPLE);
-    let rh = ((h / m).round() as u32 * H3_CANVAS_MULTIPLE).max(H3_CANVAS_MULTIPLE);
-    let rw = ((w / m).round() as u32 * H3_CANVAS_MULTIPLE).max(H3_CANVAS_MULTIPLE);
-    Ok((rh, rw))
+    let height = ((h / m).round() as u32 * H3_CANVAS_MULTIPLE).max(H3_CANVAS_MULTIPLE);
+    let width = ((w / m).round() as u32 * H3_CANVAS_MULTIPLE).max(H3_CANVAS_MULTIPLE);
+    Ok(CanvasSize { width, height })
 }
 
 /// Keyframe anchor end for FL2VA conditioning (`"first"` or `"last"`).
@@ -2269,7 +2282,13 @@ mod tests {
 
     #[test]
     fn geometry_matches_official_5s_and_15s_1344x768_dimensions() {
-        assert_eq!(resolve_canvas_size(16.0, 9.0).unwrap(), (768, 1344));
+        assert_eq!(
+            resolve_canvas_size(16.0, 9.0).unwrap(),
+            CanvasSize {
+                width: 1344,
+                height: 768,
+            }
+        );
 
         // 5 seconds: 5 * 24 = 120 -> 17 * 7 + 5 = 124 frames -> 5 * 7 + 2 = 37 latent frames.
         let g5 = H3SequenceGeometry::for_duration(1344, 768, 5, 128, vec![]).unwrap();

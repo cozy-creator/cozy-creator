@@ -5086,9 +5086,8 @@ fn resolve_h3_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String>
         .trim()
         .parse()
         .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
-    // `resolve_canvas_size(aspect_w, aspect_h)` returns `(height, width)`; swap to `(width, height)`.
-    let (rh, rw) = resolve_canvas_size(w, h).map_err(|e| e.to_string())?;
-    Ok((rw, rh))
+    let canvas = resolve_canvas_size(w, h).map_err(|e| e.to_string())?;
+    Ok((canvas.width, canvas.height))
 }
 
 struct ParsedStoryRef {
@@ -5596,12 +5595,12 @@ fn resolve_reference_image_grid(raw_w: u32, raw_h: u32) -> Result<(u32, u32)> {
         )));
     }
     let (cw, ch) = within_ratio(raw_w, raw_h);
-    let (canvas_h, canvas_w) = resolve_canvas_size(f64::from(cw), f64::from(ch))
+    let canvas = resolve_canvas_size(f64::from(cw), f64::from(ch))
         .map_err(|e| Error::Config(format!("invalid reference image geometry: {e}")))?;
-    if cw <= canvas_w && ch <= canvas_h {
+    if cw <= canvas.width && ch <= canvas.height {
         Ok((snap_to_32(cw), snap_to_32(ch)))
     } else {
-        Ok((canvas_w, canvas_h))
+        Ok((canvas.width, canvas.height))
     }
 }
 

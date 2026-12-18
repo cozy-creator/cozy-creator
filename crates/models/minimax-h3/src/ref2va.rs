@@ -125,11 +125,11 @@ pub fn motion_size(height: u32, width: u32) -> (u32, u32) {
 /// - `guide == false`: `motion_size` of that canvas (~4× fewer tokens).
 pub fn clip_size(width: u32, height: u32, guide: bool) -> Result<(u32, u32)> {
     let (cw, ch) = within_ratio(width, height);
-    let (canvas_h, canvas_w) = resolve_canvas_size(f64::from(cw), f64::from(ch))?;
+    let canvas = resolve_canvas_size(f64::from(cw), f64::from(ch))?;
     if guide {
-        Ok((canvas_h, canvas_w))
+        Ok((canvas.height, canvas.width))
     } else {
-        Ok(motion_size(canvas_h, canvas_w))
+        Ok(motion_size(canvas.height, canvas.width))
     }
 }
 
@@ -1712,8 +1712,14 @@ mod tests {
 
     #[test]
     fn canvas_snapping_and_motion_size_match_python() {
-        // Default 16:9 -> 768x1344, motion_size halves to 384x672 (~4x fewer tokens).
-        assert_eq!(resolve_canvas_size(16.0, 9.0).unwrap(), (768, 1344));
+        // Default 16:9 -> 1344x768, motion_size halves to 384x672 (~4x fewer tokens).
+        assert_eq!(
+            resolve_canvas_size(16.0, 9.0).unwrap(),
+            crate::CanvasSize {
+                width: 1344,
+                height: 768,
+            }
+        );
         assert_eq!(motion_size(768, 1344), (384, 672));
         assert_eq!(clip_size(1920, 1080, true).unwrap(), (768, 1344));
         assert_eq!(clip_size(1920, 1080, false).unwrap(), (384, 672));
