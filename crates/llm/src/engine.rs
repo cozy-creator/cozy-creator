@@ -895,8 +895,8 @@ pub struct SplitThinking<'a> {
     pub answer: &'a str,
 }
 
-/// Split a reasoning decode (such as Qwen3.5-9B PE-T2I / PE-I2I) into its `<think>` trace and
-/// final answer.
+/// Split a reasoning decode (such as Qwen3.5/Qwen4 `<think>...</think>` or Gemma-4
+/// `<|channel>thought...<channel|>`) into its reasoning trace and final answer.
 ///
 /// Exact parity with `qwen-image-2/qwen_image_2/rewriter.py::split` (`pe_core.split_thinking`):
 /// - When `</think>` is present (including when the chat template already opened `<think>` in the
@@ -904,6 +904,7 @@ pub struct SplitThinking<'a> {
 ///   and everything after it is `answer`.
 /// - When `<think>` is present with no closing `</think>`, the token budget expired mid-thought
 ///   and `answer` is empty.
+/// - Same semantics for Gemma-4 `<|channel>thought...<channel|>`.
 /// - Otherwise `thought` is empty and the trimmed input is `answer`.
 pub fn split_thinking(text: &str) -> SplitThinking<'_> {
     if let Some((before, after)) = text.split_once("</think>") {
@@ -917,6 +918,25 @@ pub fn split_thinking(text: &str) -> SplitThinking<'_> {
         };
     }
     if let Some((_, inner)) = text.split_once("<think>") {
+        return SplitThinking {
+            thought: inner.trim(),
+            answer: "",
+        };
+    }
+    if let Some((before, after)) = text.split_once("<channel|>") {
+        let thought = match before.split_once("<|channel>thought") {
+            Some((_, inner)) => inner.trim(),
+            None => match before.split_once("<|channel>") {
+                Some((_, inner)) => inner.trim(),
+                None => before.trim(),
+            },
+        };
+        return SplitThinking {
+            thought,
+            answer: after.trim(),
+        };
+    }
+    if let Some((_, inner)) = text.split_once("<|channel>thought") {
         return SplitThinking {
             thought: inner.trim(),
             answer: "",
@@ -4777,8 +4797,16 @@ pub mod live {
             Ok(tokens)
         }
 
-        /// Convert a single token ID into its raw byte piece.
+        /// Convert a single token ID into its raw byte piece (`special = false`).
         pub fn token_to_bytes(&self, token: ffi::LlamaToken) -> Result<Vec<u8>, EngineError> {
+            self.token_to_bytes_with_special(token, false)
+        }
+
+        fn token_to_bytes_with_special(
+            &self,
+            token: ffi::LlamaToken,
+            special: bool,
+        ) -> Result<Vec<u8>, EngineError> {
             let mut stack_buf = [0u8; 64];
             // SAFETY: `self.vocab` is valid and `stack_buf` has 64 writable bytes.
             let n = unsafe {
@@ -4788,7 +4816,7 @@ pub mod live {
                     stack_buf.as_mut_ptr().cast::<c_char>(),
                     stack_buf.len() as i32,
                     0,
-                    false,
+                    special,
                 )
             };
             if n >= 0 {
@@ -4807,7 +4835,7 @@ pub mod live {
                     heap_buf.as_mut_ptr().cast::<c_char>(),
                     needed as i32,
                     0,
-                    false,
+                    special,
                 )
             };
             if n2 < 0 {
@@ -5194,6 +5222,27 @@ pub mod live {
                 }
             }
             let mut stop_buf = StopStreamBuffer::new(&text_stops);
+            // xs-261 A6: Prebuilt GGUFs (e.g. `openuncensored/qwen4-35b-a3b-uncensored`) may
+            // mark reasoning delimiters as `LLAMA_TOKEN_TYPE_CONTROL`, causing
+            // `llama_token_to_piece(..., special=false)` to return empty bytes so downstream
+            // `ThinkStreamFilter` / `postprocess_output` / `split_thinking` never see `</think>`
+            // or `<channel|>`. Look up single-token control IDs for reasoning delimiters whose
+            // normal piece is empty and emit their literal UTF-8 bytes when sampled.
+            const VISIBLE_REASONING_CONTROL_TOKENS: &[&str] =
+                &["<think>", "</think>", "<|channel>", "<channel|>"];
+            let mut visible_control_tokens: Vec<(ffi::LlamaToken, &'static [u8])> = Vec::new();
+            for &tok_str in VISIBLE_REASONING_CONTROL_TOKENS {
+                if let Some(tok_id) = self.single_special_token(tok_str)
+                    && !stop_token_ids.contains(&tok_id)
+                    && self.token_to_bytes(tok_id).is_ok_and(|b| b.is_empty())
+                    && self
+                        .token_to_bytes_with_special(tok_id, true)
+                        .is_ok_and(|b| b == tok_str.as_bytes())
+                    && !visible_control_tokens.iter().any(|&(id, _)| id == tok_id)
+                {
+                    visible_control_tokens.push((tok_id, tok_str.as_bytes()));
+                }
+            }
             let mut finish_reason = "length";
             let mut decode_steps = 0u32;
 
@@ -5212,7 +5261,14 @@ pub mod live {
                 }
 
                 generated_tokens.push(next_token);
-                let piece = self.token_to_bytes(next_token)?;
+                let piece = if let Some(&(_, literal)) = visible_control_tokens
+                    .iter()
+                    .find(|&&(id, _)| id == next_token)
+                {
+                    literal.to_vec()
+                } else {
+                    self.token_to_bytes(next_token)?
+                };
                 let (delta, hit_stop) = stop_buf.push_bytes(&piece);
                 if !delta.is_empty() {
                     full_text.push_str(&delta);

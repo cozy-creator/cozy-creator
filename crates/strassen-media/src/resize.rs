@@ -76,16 +76,27 @@ fn lanczos3_kernel(x: f64) -> f64 {
     }
 }
 
+#[inline]
+fn bilinear_kernel(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1.0 { 1.0 - ax } else { 0.0 }
+}
+
 struct AxisWeights {
     starts: Vec<usize>,
     counts: Vec<usize>,
     weights: Vec<f64>,
 }
 
-fn build_lanczos3_axis_weights(src_len: usize, dst_len: usize) -> AxisWeights {
+fn build_axis_weights(
+    src_len: usize,
+    dst_len: usize,
+    radius: f64,
+    kernel: fn(f64) -> f64,
+) -> AxisWeights {
     let scale = (src_len as f64) / (dst_len as f64);
     let filter_scale = scale.max(1.0);
-    let support = 3.0 * filter_scale;
+    let support = radius * filter_scale;
 
     let mut starts = Vec::with_capacity(dst_len);
     let mut counts = Vec::with_capacity(dst_len);
@@ -98,7 +109,7 @@ fn build_lanczos3_axis_weights(src_len: usize, dst_len: usize) -> AxisWeights {
         let start_offset = weights.len();
         let mut sum = 0.0_f64;
         for src_i in xmin..xmax {
-            let w = lanczos3_kernel(((src_i as f64) + 0.5 - center) / filter_scale);
+            let w = kernel(((src_i as f64) + 0.5 - center) / filter_scale);
             weights.push(w);
             sum += w;
         }
@@ -122,6 +133,69 @@ fn build_lanczos3_axis_weights(src_len: usize, dst_len: usize) -> AxisWeights {
         counts,
         weights,
     }
+}
+
+fn build_lanczos3_axis_weights(src_len: usize, dst_len: usize) -> AxisWeights {
+    build_axis_weights(src_len, dst_len, 3.0, lanczos3_kernel)
+}
+
+fn build_bilinear_axis_weights(src_len: usize, dst_len: usize) -> AxisWeights {
+    build_axis_weights(src_len, dst_len, 1.0, bilinear_kernel)
+}
+
+fn apply_separable_rgb8(
+    src: &[u8],
+    (src_w, src_h): (usize, usize),
+    (dst_w, dst_h): (usize, usize),
+    wx: &AxisWeights,
+    wy: &AxisWeights,
+    rounding: RoundingMode,
+) -> Vec<u8> {
+    let mut horiz = vec![0.0_f64; src_h * dst_w * 3];
+    for r in 0..src_h {
+        let srow = &src[r * src_w * 3..(r + 1) * src_w * 3];
+        let drow = &mut horiz[r * dst_w * 3..(r + 1) * dst_w * 3];
+        let mut w_off = 0usize;
+        for c in 0..dst_w {
+            let start = wx.starts[c];
+            let count = wx.counts[c];
+            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..count {
+                let w = wx.weights[w_off + k];
+                let idx = (start + k) * 3;
+                a0 += f64::from(srow[idx]) * w;
+                a1 += f64::from(srow[idx + 1]) * w;
+                a2 += f64::from(srow[idx + 2]) * w;
+            }
+            w_off += count;
+            drow[c * 3] = a0;
+            drow[c * 3 + 1] = a1;
+            drow[c * 3 + 2] = a2;
+        }
+    }
+
+    let mut dst = vec![0u8; dst_h * dst_w * 3];
+    let mut w_off = 0usize;
+    for r in 0..dst_h {
+        let start = wy.starts[r];
+        let count = wy.counts[r];
+        let drow = &mut dst[r * dst_w * 3..(r + 1) * dst_w * 3];
+        for c in 0..dst_w {
+            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..count {
+                let w = wy.weights[w_off + k];
+                let idx = ((start + k) * dst_w + c) * 3;
+                a0 += horiz[idx] * w;
+                a1 += horiz[idx + 1] * w;
+                a2 += horiz[idx + 2] * w;
+            }
+            drow[c * 3] = rounding.round_f64_to_u8(a0);
+            drow[c * 3 + 1] = rounding.round_f64_to_u8(a1);
+            drow[c * 3 + 2] = rounding.round_f64_to_u8(a2);
+        }
+        w_off += count;
+    }
+    dst
 }
 
 /// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for a single `u8` plane.
@@ -221,54 +295,17 @@ pub fn resize_lanczos3_rgb8(
         return Ok(src.to_vec());
     }
 
+    let _ = (horiz_len, dst_len);
     let wx = build_lanczos3_axis_weights(src_w, dst_w);
     let wy = build_lanczos3_axis_weights(src_h, dst_h);
-
-    let mut horiz = vec![0.0_f64; horiz_len];
-    for r in 0..src_h {
-        let srow = &src[r * src_w * 3..(r + 1) * src_w * 3];
-        let drow = &mut horiz[r * dst_w * 3..(r + 1) * dst_w * 3];
-        let mut w_off = 0usize;
-        for c in 0..dst_w {
-            let start = wx.starts[c];
-            let count = wx.counts[c];
-            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for k in 0..count {
-                let w = wx.weights[w_off + k];
-                let idx = (start + k) * 3;
-                a0 += f64::from(srow[idx]) * w;
-                a1 += f64::from(srow[idx + 1]) * w;
-                a2 += f64::from(srow[idx + 2]) * w;
-            }
-            w_off += count;
-            drow[c * 3] = a0;
-            drow[c * 3 + 1] = a1;
-            drow[c * 3 + 2] = a2;
-        }
-    }
-
-    let mut dst = vec![0u8; dst_len];
-    let mut w_off = 0usize;
-    for r in 0..dst_h {
-        let start = wy.starts[r];
-        let count = wy.counts[r];
-        let drow = &mut dst[r * dst_w * 3..(r + 1) * dst_w * 3];
-        for c in 0..dst_w {
-            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for k in 0..count {
-                let w = wy.weights[w_off + k];
-                let idx = ((start + k) * dst_w + c) * 3;
-                a0 += horiz[idx] * w;
-                a1 += horiz[idx + 1] * w;
-                a2 += horiz[idx + 2] * w;
-            }
-            drow[c * 3] = rounding.round_f64_to_u8(a0);
-            drow[c * 3 + 1] = rounding.round_f64_to_u8(a1);
-            drow[c * 3 + 2] = rounding.round_f64_to_u8(a2);
-        }
-        w_off += count;
-    }
-    Ok(dst)
+    Ok(apply_separable_rgb8(
+        src,
+        (src_w, src_h),
+        (dst_w, dst_h),
+        &wx,
+        &wy,
+        rounding,
+    ))
 }
 
 /// Separable Lanczos-3 resize for planar CHW `[channels, src_h, src_w]` `f32` in `[0, 1]`
@@ -354,8 +391,9 @@ pub fn resize_lanczos3_chw_f32(
 // Bilinear Resampling (`align_corners = false` / `true`)
 // ============================================================================
 
-/// Bilinear RGB8 image resize (`src_w x src_h` -> `dst_w x dst_h`, `align_corners = false`)
-/// with explicit [`RoundingMode`].
+/// Antialiased separable bilinear RGB8 image resize (`src_w x src_h` -> `dst_w x dst_h`,
+/// matching Pillow `Image.Resampling.BILINEAR` — exact 2-tap bilinear on upscales, widened
+/// triangle filter on downscales to prevent aliasing) with explicit [`RoundingMode`].
 pub fn resize_bilinear_rgb8(
     src: &[u8],
     src_w: usize,
@@ -368,6 +406,10 @@ pub fn resize_bilinear_rgb8(
         .checked_mul(src_h)
         .and_then(|v| v.checked_mul(3))
         .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 src overflow".into()))?;
+    let horiz_len = src_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 horiz overflow".into()))?;
     let out_len = dst_w
         .checked_mul(dst_h)
         .and_then(|v| v.checked_mul(3))
@@ -382,40 +424,17 @@ pub fn resize_bilinear_rgb8(
         return Ok(src.to_vec());
     }
 
-    let mut x_coords = Vec::with_capacity(dst_w);
-    for x in 0..dst_w {
-        let sx = ((x as f64 + 0.5) * (src_w as f64) / (dst_w as f64) - 0.5)
-            .clamp(0.0, (src_w - 1) as f64);
-        let x0 = sx.floor() as usize;
-        let x1 = (x0 + 1).min(src_w - 1);
-        let wx = sx - (x0 as f64);
-        x_coords.push((x0, x1, wx));
-    }
-
-    let mut out = vec![0u8; out_len];
-    for y in 0..dst_h {
-        let sy = ((y as f64 + 0.5) * (src_h as f64) / (dst_h as f64) - 0.5)
-            .clamp(0.0, (src_h - 1) as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = sy - (y0 as f64);
-        let row0 = y0 * src_w * 3;
-        let row1 = y1 * src_w * 3;
-        let dst_row = y * dst_w * 3;
-        for (x, &(x0, x1, wx)) in x_coords.iter().enumerate() {
-            let i00 = row0 + x0 * 3;
-            let i10 = row0 + x1 * 3;
-            let i01 = row1 + x0 * 3;
-            let i11 = row1 + x1 * 3;
-            let dst_off = dst_row + x * 3;
-            for c in 0..3 {
-                let top = f64::from(src[i00 + c]) * (1.0 - wx) + f64::from(src[i10 + c]) * wx;
-                let bot = f64::from(src[i01 + c]) * (1.0 - wx) + f64::from(src[i11 + c]) * wx;
-                out[dst_off + c] = rounding.round_f64_to_u8(top * (1.0 - wy) + bot * wy);
-            }
-        }
-    }
-    Ok(out)
+    let _ = (horiz_len, out_len);
+    let wx = build_bilinear_axis_weights(src_w, dst_w);
+    let wy = build_bilinear_axis_weights(src_h, dst_h);
+    Ok(apply_separable_rgb8(
+        src,
+        (src_w, src_h),
+        (dst_w, dst_h),
+        &wx,
+        &wy,
+        rounding,
+    ))
 }
 
 /// Bilinear interpolation over `num_planes` contiguous `[in_h, in_w]` `f32` planes
@@ -1047,7 +1066,115 @@ pub fn resize_cover_crop_plane_u8(
     resize_lanczos3_plane_u8(&cropped, region.width, region.height, dst_w, dst_h, rounding)
 }
 
-/// Zero-stretch cover-crop Lanczos-3 resize for packed RGBA8 (`[src_h, src_w, 4]` -> `[dst_h, dst_w, 4]`).
+/// Premultiplied separable Lanczos-3 resize (`RGBA -> RGBa -> Lanczos-3 -> RGBA`, matching
+/// Pillow's `Image.resize(..., LANCZOS)` premultiplication) for packed RGBA8.
+///
+/// Premultiplying RGB by alpha before filtering prevents dark/colored fringes from bleeding
+/// out of fully transparent pixels (`a == 0`) across soft alpha edges.
+pub fn resize_lanczos_rgba8_premultiplied(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            MediaError::Geometry("resize_lanczos_rgba8_premultiplied src overflow".into())
+        })?;
+    let horiz_len = src_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            MediaError::Geometry("resize_lanczos_rgba8_premultiplied horiz overflow".into())
+        })?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            MediaError::Geometry("resize_lanczos_rgba8_premultiplied dst overflow".into())
+        })?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_lanczos_rgba8_premultiplied invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_lanczos3_axis_weights(src_w, dst_w);
+    let wy = build_lanczos3_axis_weights(src_h, dst_h);
+
+    let mut horiz = vec![0.0_f64; horiz_len];
+    for r in 0..src_h {
+        let srow = &src[r * src_w * 4..(r + 1) * src_w * 4];
+        let drow = &mut horiz[r * dst_w * 4..(r + 1) * dst_w * 4];
+        let mut w_off = 0usize;
+        for c in 0..dst_w {
+            let start = wx.starts[c];
+            let count = wx.counts[c];
+            let (mut pr, mut pg, mut pb, mut pa) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..count {
+                let w = wx.weights[w_off + k];
+                let idx = (start + k) * 4;
+                let a = f64::from(srow[idx + 3]);
+                let af = a / 255.0;
+                pr += f64::from(srow[idx]) * af * w;
+                pg += f64::from(srow[idx + 1]) * af * w;
+                pb += f64::from(srow[idx + 2]) * af * w;
+                pa += a * w;
+            }
+            w_off += count;
+            drow[c * 4] = pr;
+            drow[c * 4 + 1] = pg;
+            drow[c * 4 + 2] = pb;
+            drow[c * 4 + 3] = pa;
+        }
+    }
+
+    let mut dst = vec![0u8; dst_len];
+    let mut w_off = 0usize;
+    for r in 0..dst_h {
+        let start = wy.starts[r];
+        let count = wy.counts[r];
+        let drow = &mut dst[r * dst_w * 4..(r + 1) * dst_w * 4];
+        for c in 0..dst_w {
+            let (mut pr, mut pg, mut pb, mut pa) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..count {
+                let w = wy.weights[w_off + k];
+                let idx = ((start + k) * dst_w + c) * 4;
+                pr += horiz[idx] * w;
+                pg += horiz[idx + 1] * w;
+                pb += horiz[idx + 2] * w;
+                pa += horiz[idx + 3] * w;
+            }
+            let out_off = c * 4;
+            let a_u8 = rounding.round_f64_to_u8(pa);
+            if a_u8 == 0 || pa <= 0.0 {
+                drow[out_off] = 0;
+                drow[out_off + 1] = 0;
+                drow[out_off + 2] = 0;
+                drow[out_off + 3] = 0;
+            } else {
+                let inv_a = 255.0 / pa;
+                drow[out_off] = rounding.round_f64_to_u8(pr * inv_a);
+                drow[out_off + 1] = rounding.round_f64_to_u8(pg * inv_a);
+                drow[out_off + 2] = rounding.round_f64_to_u8(pb * inv_a);
+                drow[out_off + 3] = a_u8;
+            }
+        }
+        w_off += count;
+    }
+    Ok(dst)
+}
+
+/// Zero-stretch cover-crop premultiplied Lanczos-3 resize for packed RGBA8
+/// (`[src_h, src_w, 4]` -> `[dst_h, dst_w, 4]`).
 pub fn resize_cover_crop_rgba8(
     src: &[u8],
     src_w: usize,
@@ -1080,26 +1207,7 @@ pub fn resize_cover_crop_rgba8(
         }
         (cropped_storage.as_slice(), region.width, region.height)
     };
-    let work_pixels = work_w
-        .checked_mul(work_h)
-        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_rgba8 work overflow".into()))?;
-    let mut rgb = Vec::with_capacity(work_pixels * 3);
-    let mut alpha = Vec::with_capacity(work_pixels);
-    for px in work.chunks_exact(4) {
-        rgb.extend_from_slice(&px[..3]);
-        alpha.push(px[3]);
-    }
-    let resized_rgb = resize_lanczos3_rgb8(&rgb, work_w, work_h, dst_w, dst_h, rounding)?;
-    let resized_alpha = resize_lanczos3_plane_u8(&alpha, work_w, work_h, dst_w, dst_h, rounding)?;
-    let dst_pixels = dst_w
-        .checked_mul(dst_h)
-        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_rgba8 dst overflow".into()))?;
-    let mut out = Vec::with_capacity(dst_pixels * 4);
-    for (i, px) in resized_rgb.chunks_exact(3).enumerate() {
-        out.extend_from_slice(px);
-        out.push(resized_alpha[i]);
-    }
-    Ok(out)
+    resize_lanczos_rgba8_premultiplied(work, work_w, work_h, dst_w, dst_h, rounding)
 }
 
 /// Zero-stretch cover-crop Catmull-Rom bicubic resize for interleaved `[H, W, C]` `f32` in `[0, 1]`.

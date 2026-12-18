@@ -3227,6 +3227,8 @@ fn decode_image_via_ffmpeg_pix_fmt(
         cmd.args(["-vf", vf]);
     }
     cmd.args([
+        "-sws_flags",
+        "bicubic+accurate_rnd+full_chroma_int",
         "-f",
         "image2pipe",
         "-vcodec",
