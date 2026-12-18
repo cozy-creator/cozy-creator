@@ -4102,12 +4102,13 @@ mod tests {
         assert_eq!(text, "Composite image 2 onto image 1");
         assert_eq!(refs[0]["key"], json!("canvas_bg"));
 
-        // 4. FLUX.3 Klein: all 4 label modes via CEL `when` rules!
+        // 4. FLUX.3 Klein: default `image {n}` vs layout `<ref_image_{i}>` via CEL `when` rules
+        //    (render-time `prompt_upsampling` removed by xs-261 B7).
         let (text, _, _) = bind_for(
             "_/flux-3-klein",
             "image",
             "instructions",
-            json!({ "instructions": "Move <hero.v1> into <edit:canvas.bg>", "prompt_upsampling": false }),
+            json!({ "instructions": "Move <hero.v1> into <edit:canvas.bg>" }),
             None,
         );
         assert_eq!(text, "Move image 2 into image 1");
@@ -4115,34 +4116,13 @@ mod tests {
             "_/flux-3-klein",
             "image",
             "instructions",
-            json!({ "instructions": "Move <hero.v1> into <edit:canvas.bg>", "prompt_upsampling": true }),
-            None,
-        );
-        assert_eq!(text, "Move the second image into the first image");
-        let (text, _, _) = bind_for(
-            "_/flux-3-klein",
-            "image",
-            "instructions",
             json!({
                 "instructions": "Move <hero.v1> into <edit:canvas.bg>",
-                "prompt_upsampling": false,
                 "regions": [{"prompt": "center", "box": [0.1, 0.1, 0.9, 0.9]}]
             }),
             None,
         );
         assert_eq!(text, "Move <ref_image_1> into <ref_image_0>");
-        let (text, _, _) = bind_for(
-            "_/flux-3-klein",
-            "image",
-            "instructions",
-            json!({
-                "instructions": "Move <hero.v1> into <edit:canvas.bg>",
-                "prompt_upsampling": true,
-                "regions": [{"prompt": "center", "box": [0.1, 0.1, 0.9, 0.9]}]
-            }),
-            None,
-        );
-        assert_eq!(text, "Move ref_image_1 into ref_image_0");
 
         // 5. Krea 2 & MOSS: 1-ref `.` -> ` ` normalization vs multi-ref `image {n}`!
         for pkg in ["_/krea-2", "_/moss-image"] {

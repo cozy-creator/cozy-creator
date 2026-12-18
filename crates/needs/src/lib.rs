@@ -1604,99 +1604,51 @@ mod tests {
     }
 
     #[test]
-    fn builtin_hidden_prompt_upsamplers_not_needed_by_default_and_opt_in_cleanly() {
-        for (pkg, ep_name, field, slots, opt_in_slots) in [
-            ("ideogram-4-6", "generate", "magic_prompt", &["magic_prompt_lora"][..], &["magic_prompt_lora"][..]),
-            ("ideogram-4-6", "image", "magic_prompt", &["magic_prompt_lora"][..], &["magic_prompt_lora"][..]),
-            ("minimax-h3-image", "generate", "prompt_upsampling", &["expander"][..], &["expander"][..]),
-            ("qwen-image-2", "generate", "prompt_upsampling", &["expander_t2i", "expander_i2i"][..], &["expander_t2i"][..]),
-            (
-                "qwen-image-2",
-                "generate_turbo",
-                "prompt_upsampling",
-                &["expander_t2i", "expander_i2i"][..],
-                &["expander_t2i"][..],
-            ),
-            ("qwen-image-2", "image", "prompt_upsampling", &["expander_t2i", "expander_i2i"][..], &["expander_t2i"][..]),
+    fn builtin_prompt_enhancer_slots_are_never_needed_at_render() {
+        // Owner decision (2026-12-17, xs-261 B7): no prompt upsampler runs inside a render;
+        // enhancer slots stay on each builtin (`needs: "false"`) only for Calcifer's Enhance step.
+        for (pkg, ep_name, slots) in [
+            ("ideogram-4-6", "generate", &["magic_prompt_lora"][..]),
+            ("ideogram-4-6", "image", &["magic_prompt_lora"][..]),
+            ("minimax-h3-image", "generate", &["expander"][..]),
+            ("p-h3-image", "generate", &["expander"][..]),
+            ("flux.3-klein", "generate", &["expander"][..]),
+            ("flux.3-klein", "generate_turbo", &["expander"][..]),
+            ("flux.3-klein", "image", &["expander"][..]),
+            ("qwen-image-2", "generate", &["expander_t2i", "expander_i2i"][..]),
+            ("qwen-image-2", "generate_turbo", &["expander_t2i", "expander_i2i"][..]),
+            ("qwen-image-2", "image", &["expander_t2i", "expander_i2i"][..]),
+            ("fibo-2", "generate", &["upsampler", "edit_upsampler"][..]),
+            ("fibo-2", "generate_turbo", &["upsampler", "edit_upsampler"][..]),
+            ("fibo-2", "image", &["upsampler", "edit_upsampler"][..]),
         ] {
             let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
             assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
             let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
 
-            let omitted = answers(entry, &json!({}));
-            assert!(omitted.unanswered.is_empty(), "{pkg}/{ep_name} omitted unanswered: {:?}", omitted.unanswered);
+            let ans = answers(entry, &json!({}));
+            assert!(ans.unanswered.is_empty(), "{pkg}/{ep_name} unanswered: {:?}", ans.unanswered);
             for slot in slots {
                 assert!(
-                    omitted.unneeded.contains(*slot),
-                    "{pkg}/{ep_name} should not need `{slot}` by default (needed={:?})",
-                    omitted.needed
+                    ans.unneeded.contains(*slot),
+                    "{pkg}/{ep_name} must never need `{slot}` at render time (needed={:?})",
+                    ans.needed
                 );
             }
-
-            let explicit_off = answers(entry, &json!({ field: false }));
-            assert!(explicit_off.unanswered.is_empty());
-            for slot in slots {
-                assert!(explicit_off.unneeded.contains(*slot), "{pkg}/{ep_name} explicit false should skip `{slot}`");
-            }
-
-            let explicit_on = answers(entry, &json!({ field: true }));
-            assert!(explicit_on.unanswered.is_empty(), "{pkg}/{ep_name} opt-in unanswered: {:?}", explicit_on.unanswered);
-            for slot in opt_in_slots {
-                assert!(explicit_on.needed.contains(*slot), "{pkg}/{ep_name} explicit true should need `{slot}`");
-            }
         }
 
-        // Unwired prompt_upsampling packages must not declare dead upsampler/drafter model downloads (#4537).
-        for (pkg, ep_name) in [
-            ("flux-2", "generate"),
-            ("flux-2", "generate_turbo"),
-            ("flux-2", "image"),
-            ("flux.3-klein", "generate"),
-            ("flux.3-klein", "generate_turbo"),
-            ("flux.3-klein", "image"),
-            ("p-h3-image", "generate"),
-        ] {
-            let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
-            assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
-            let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
-            let explicit_on = answers(entry, &json!({ "prompt_upsampling": true }));
-            assert!(explicit_on.unanswered.is_empty(), "{pkg}/{ep_name} unanswered: {:?}", explicit_on.unanswered);
-            assert!(
-                !explicit_on.needed.contains("upsampler") && !explicit_on.needed.contains("drafter"),
-                "{pkg}/{ep_name} must not download unwired upsampler/drafter slots (needed={:?})",
-                explicit_on.needed
-            );
-        }
-
-        // Explicit null on `== true` rules must also resolve to unneeded with zero unanswered rules.
-        for (pkg, ep_name, field, slot) in [
-            ("ideogram-4-6", "generate", "magic_prompt", "magic_prompt_lora"),
-            ("ideogram-4-6", "image", "magic_prompt", "magic_prompt_lora"),
-            ("minimax-h3-image", "generate", "prompt_upsampling", "expander"),
-        ] {
-            let doc = api::builtins::find(pkg).unwrap().interface_value();
-            let entry = api::interface::entrypoint(&doc, ep_name).unwrap();
-            let null_ans = answers(entry, &json!({ field: Value::Null }));
-            assert!(null_ans.unanswered.is_empty(), "{pkg}/{ep_name} null unanswered: {:?}", null_ans.unanswered);
-            assert!(null_ans.unneeded.contains(slot), "{pkg}/{ep_name} null must not need `{slot}`");
-        }
-
-        // Fibo 2.0 VLM upsamplers are opt-in (off by default, needed only when explicitly enabled).
-        let fibo = api::builtins::find("fibo-2").unwrap().interface_value();
-        assert_eq!(faults(&fibo), Vec::<String>::new());
+        // `flux-2` must not declare dead upsampler/drafter model downloads (#4537).
         for ep_name in ["generate", "generate_turbo", "image"] {
-            let entry = api::interface::entrypoint(&fibo, ep_name).unwrap();
-            let omitted = answers(entry, &json!({}));
-            assert!(omitted.unanswered.is_empty());
+            let doc = api::builtins::find("flux-2").expect("missing builtin flux-2").interface_value();
+            assert_eq!(faults(&doc), Vec::<String>::new(), "flux-2 has needs rule faults");
+            let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("flux-2 missing {ep_name}"));
+            let ans = answers(entry, &json!({}));
+            assert!(ans.unanswered.is_empty(), "flux-2/{ep_name} unanswered: {:?}", ans.unanswered);
             assert!(
-                omitted.unneeded.contains("upsampler") && omitted.unneeded.contains("edit_upsampler"),
-                "fibo-2/{ep_name} default must skip upsampler and edit_upsampler"
+                !ans.needed.contains("upsampler") && !ans.needed.contains("drafter"),
+                "flux-2/{ep_name} must not download unwired upsampler/drafter slots (needed={:?})",
+                ans.needed
             );
-            let off = answers(entry, &json!({"prompt_upsampling": false}));
-            assert!(off.unneeded.contains("upsampler"), "fibo-2/{ep_name} explicit false must disable upsampler");
-            let on = answers(entry, &json!({"prompt_upsampling": true}));
-            assert!(on.unanswered.is_empty());
-            assert!(on.needed.contains("upsampler"), "fibo-2/{ep_name} explicit true must enable upsampler");
         }
     }
 
