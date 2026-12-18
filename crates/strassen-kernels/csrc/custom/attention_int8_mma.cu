@@ -1013,6 +1013,10 @@ inline int int8_attn_workspace_bytes_impl(
     int head_dim,
     bool is_sparse,
     size_t* out_bytes) {
+    if (out_bytes == nullptr || batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 ||
+        head_dim <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     WorkspaceLayout layout{};
     const bool native_ok = compute_workspace_layout(
         batch, heads, seq_q, seq_k, head_dim, is_sparse ? 1 : 0, &layout);
@@ -1036,13 +1040,14 @@ inline int int8_attn_workspace_bytes_impl(
                    : static_cast<int>(cudaErrorInvalidValue);
     }
 #else
-    if (!is_sparse && (head_dim == 64 || head_dim == 256) &&
-        batch > 0 && heads > 0 && seq_q > 0 && seq_k > 0) {
+    if (!any_ok && (head_dim != kHeadDim)) {
         return static_cast<int>(cudaErrorNotSupported);
     }
 #endif
     if (!any_ok) {
-        return static_cast<int>(cudaErrorInvalidValue);
+        return (head_dim != kHeadDim)
+                   ? static_cast<int>(cudaErrorNotSupported)
+                   : static_cast<int>(cudaErrorInvalidValue);
     }
     *out_bytes = total;
     return static_cast<int>(cudaSuccess);
@@ -1159,6 +1164,11 @@ STRASSEN_EXPORT int attention_forward(
                 }
             }
 #endif
+            if (desc->head_dim != strassen_attn::kHeadDim) {
+                return (desc->head_dim > 0)
+                           ? static_cast<int>(cudaErrorNotSupported)
+                           : static_cast<int>(cudaErrorInvalidValue);
+            }
             err = ret_lse
                       ? strassen_attn::launch_int8_sol_impl<true, true>(
                             qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
@@ -1314,6 +1324,11 @@ STRASSEN_EXPORT int block_sparse_attention_int8_mma(
         }
     }
 #endif
+    if (head_dim != strassen_attn::kHeadDim) {
+        return (head_dim > 0)
+                   ? static_cast<int>(cudaErrorNotSupported)
+                   : static_cast<int>(cudaErrorInvalidValue);
+    }
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);
     const auto* vp = static_cast<const __nv_bfloat16*>(v);

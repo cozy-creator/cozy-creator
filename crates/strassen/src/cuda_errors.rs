@@ -237,6 +237,18 @@ pub const fn describe_cu_graph_node_type(code: i32) -> Option<&'static str> {
     }
 }
 
+/// Returns `true` when `rc` returned by an INT8 dense attention workspace/launch C-ABI entrypoint
+/// should be treated as an unsupported shape/sidecar capability (falling back cleanly to cuDNN 9 /
+/// BF16 Flash) rather than a hard CUDA failure (`cr-397`).
+///
+/// - `801` (`cudaErrorNotSupported`) is always treated as unsupported.
+/// - `1` (`cudaErrorInvalidValue`) on a validated positive shape with `head_dim ∈ {64, 256}` is
+///   also treated as unsupported so older or comfy-kitchen-less sidecars that only implement
+///   `D=128` never crash Ideogram 4.6 (`D=256`) or Kandinsky-6 audio (`D=64`).
+pub const fn is_int8_attn_unsupported_rc(rc: i32, head_dim: i32, valid_shape: bool) -> bool {
+    rc == 801 || (rc == 1 && valid_shape && matches!(head_dim, 64 | 256))
+}
+
 /// Format a byte count into a human-readable string (e.g., `1.50 GiB`, `256.0 MiB`).
 pub fn format_bytes_human(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -388,5 +400,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing stream capture description for CUresult {code}"));
             assert!(name.starts_with("CUDA_ERROR_STREAM_CAPTURE_"), "{name}");
         }
+    }
+
+    #[test]
+    fn int8_attn_unsupported_rc_handles_not_supported_and_sidecar_head_dim_skew() {
+        // cudaErrorNotSupported (801) is always a clean fallback signal.
+        for d in [64, 128, 256] {
+            assert!(is_int8_attn_unsupported_rc(801, d, true));
+            assert!(is_int8_attn_unsupported_rc(801, d, false));
+        }
+        // cr-397: cudaErrorInvalidValue (1) on valid D=64/256 shapes (older D=128-only sidecars)
+        // falls back cleanly instead of crashing Ideogram 4.6 (D=256) or Kandinsky-6 (D=64).
+        assert!(is_int8_attn_unsupported_rc(1, 64, true));
+        assert!(is_int8_attn_unsupported_rc(1, 256, true));
+        // Invalid shapes, D=128, OOM, and sticky GPU faults must remain hard errors.
+        assert!(!is_int8_attn_unsupported_rc(1, 64, false));
+        assert!(!is_int8_attn_unsupported_rc(1, 256, false));
+        assert!(!is_int8_attn_unsupported_rc(1, 128, true));
+        assert!(!is_int8_attn_unsupported_rc(2, 256, true));
+        assert!(!is_int8_attn_unsupported_rc(700, 256, true));
+        assert!(!is_int8_attn_unsupported_rc(0, 256, true));
     }
 }

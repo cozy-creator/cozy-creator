@@ -251,6 +251,28 @@ fn handle_unimplemented_attn_backend(
     Ok(())
 }
 
+/// Record telemetry and emit a one-time diagnostic when `AttentionBackend::Int8Mma` declines a
+/// shape or loaded sidecar capability (e.g. `D=64/256` on a sidecar without comfy-kitchen Sage)
+/// and falls back cleanly to dense cuDNN 9 / BF16 Flash (`cr-397`).
+#[cfg(feature = "cuda")]
+fn record_int8_attn_fallback(
+    head_dim: usize,
+    arch: crate::kernels::SmArch,
+    reason: &str,
+    warn_once: &'static Once,
+) {
+    crate::v1::telemetry::inc_attn_policy_fallback();
+    let sm = arch.sm_code();
+    warn_once.call_once(|| {
+        tracing::warn!(
+            head_dim,
+            sm,
+            reason,
+            "Int8Mma attention declined shape/sidecar capability on sm_{sm} (head_dim={head_dim}); falling back cleanly to dense cuDNN/BF16 attention"
+        );
+    });
+}
+
 /// Multi-Head / Grouped-Query / Cross-Attention module (`[B, S_q, H, D]` × `[B, S_k, H_kv, D]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attention {
@@ -878,6 +900,9 @@ impl Attention {
                 spec.is_dense_layer,
             )?;
             let arch = ctx.engine().arch();
+            // Ensure this thread has the engine's CUDA primary context bound before querying
+            // sidecar workspace sizes (`cudaGetDevice` inside `comfy_kitchen` smem check).
+            ctx.engine().bind_current_thread_context()?;
             let max_h_local = cross_plan.head_count(pg.rank());
 
             #[derive(Clone, Copy)]
@@ -913,7 +938,15 @@ impl Attention {
                                         ws_bytes,
                                     };
                                 }
-                                Err(Error::Unsupported(_)) => {}
+                                Err(Error::Unsupported(reason)) => {
+                                    static WARN_INT8_ULYSSES_WS: Once = Once::new();
+                                    record_int8_attn_fallback(
+                                        d,
+                                        arch,
+                                        &reason,
+                                        &WARN_INT8_ULYSSES_WS,
+                                    );
+                                }
                                 Err(e) => return Err(e),
                             }
                         } else if cuda.ops().has_int8_attn() {
@@ -929,7 +962,15 @@ impl Attention {
                                 Ok(ws_bytes) => {
                                     local_plan = UlyssesLocalPlan::LegacyInt8Dense { ws_bytes };
                                 }
-                                Err(Error::Unsupported(_)) => {}
+                                Err(Error::Unsupported(reason)) => {
+                                    static WARN_INT8_ULYSSES_LEGACY_WS: Once = Once::new();
+                                    record_int8_attn_fallback(
+                                        d,
+                                        arch,
+                                        &reason,
+                                        &WARN_INT8_ULYSSES_LEGACY_WS,
+                                    );
+                                }
                                 Err(e) => return Err(e),
                             }
                         } else {
@@ -1278,10 +1319,17 @@ impl Attention {
                                     0.0,
                                     stream,
                                 ) {
-                                    Err(Error::Unsupported(_))
+                                    Err(Error::Unsupported(reason))
                                         if mode
                                             == crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE =>
                                     {
+                                        static WARN_INT8_ULYSSES_FWD: Once = Once::new();
+                                        record_int8_attn_fallback(
+                                            d,
+                                            arch,
+                                            &reason,
+                                            &WARN_INT8_ULYSSES_FWD,
+                                        );
                                         run_dense()
                                     }
                                     other => other,
@@ -1311,7 +1359,16 @@ impl Attention {
                                     None,
                                     stream,
                                 ) {
-                                    Err(Error::Unsupported(_)) => run_dense(),
+                                    Err(Error::Unsupported(reason)) => {
+                                        static WARN_INT8_ULYSSES_LEGACY_FWD: Once = Once::new();
+                                        record_int8_attn_fallback(
+                                            d,
+                                            arch,
+                                            &reason,
+                                            &WARN_INT8_ULYSSES_LEGACY_FWD,
+                                        );
+                                        run_dense()
+                                    }
                                     other => other,
                                 }
                             }
@@ -1773,7 +1830,12 @@ impl Attention {
                     AttentionBackend::Int8Mma => matches!(d, 64 | 128 | 256),
                     _ => d == 128,
                 };
-                if cat_b_dim_ok && b > 0 && s_q > 0 && s_k > 0 {
+                let cat_b_batch_stride_ok = b == 1
+                    || (q.strides()[0] == s_q * q.strides()[1]
+                        && k_mha.strides()[0] == s_k * k_mha.strides()[1]
+                        && v_mha.strides()[0] == s_k * v_mha.strides()[1]
+                        && out_target.strides()[0] == s_q * out_target.strides()[1]);
+                if cat_b_dim_ok && cat_b_batch_stride_ok && b > 0 && s_q > 0 && s_k > 0 {
                     use crate::kernels::abi::StrassenAttnDesc;
                     let arch = ctx.engine().arch();
                     match resolved_backend {
@@ -1819,12 +1881,30 @@ impl Attention {
                                                 cuda.compute_stream(),
                                             ) {
                                                 Ok(()) => Ok(true),
-                                                Err(Error::Unsupported(_)) => Ok(false),
+                                                Err(Error::Unsupported(reason)) => {
+                                                    static WARN_INT8_FWD_FALLBACK: Once =
+                                                        Once::new();
+                                                    record_int8_attn_fallback(
+                                                        d,
+                                                        arch,
+                                                        &reason,
+                                                        &WARN_INT8_FWD_FALLBACK,
+                                                    );
+                                                    Ok(false)
+                                                }
                                                 Err(e) => Err(e),
                                             }
                                         })?;
                                     }
-                                    Err(Error::Unsupported(_)) => {}
+                                    Err(Error::Unsupported(reason)) => {
+                                        static WARN_INT8_WS_FALLBACK: Once = Once::new();
+                                        record_int8_attn_fallback(
+                                            d,
+                                            arch,
+                                            &reason,
+                                            &WARN_INT8_WS_FALLBACK,
+                                        );
+                                    }
                                     Err(e) => return Err(e),
                                 }
                             } else if cuda.ops().has_int8_attn() {
@@ -1864,12 +1944,30 @@ impl Attention {
                                                 cuda.compute_stream(),
                                             ) {
                                                 Ok(()) => Ok(true),
-                                                Err(Error::Unsupported(_)) => Ok(false),
+                                                Err(Error::Unsupported(reason)) => {
+                                                    static WARN_INT8_LEGACY_FWD_FALLBACK: Once =
+                                                        Once::new();
+                                                    record_int8_attn_fallback(
+                                                        d,
+                                                        arch,
+                                                        &reason,
+                                                        &WARN_INT8_LEGACY_FWD_FALLBACK,
+                                                    );
+                                                    Ok(false)
+                                                }
                                                 Err(e) => Err(e),
                                             }
                                         })?;
                                     }
-                                    Err(Error::Unsupported(_)) => {}
+                                    Err(Error::Unsupported(reason)) => {
+                                        static WARN_INT8_LEGACY_WS_FALLBACK: Once = Once::new();
+                                        record_int8_attn_fallback(
+                                            d,
+                                            arch,
+                                            &reason,
+                                            &WARN_INT8_LEGACY_WS_FALLBACK,
+                                        );
+                                    }
                                     Err(e) => return Err(e),
                                 }
                             } else {
