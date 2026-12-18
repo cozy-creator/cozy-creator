@@ -1248,15 +1248,12 @@ pub mod gpu {
         send_kv_slab_offsets: Vec<usize>,
         recv_o_slab_offsets: Vec<usize>,
         stage_offsets: Vec<StageOffsets>,
-        /// Dedicated non-blocking CUDA stream for overlapping QKV/O All-to-All + 2D pack/unpack
-        /// with local SDPA compute on `compute_stream` (allocated when `pipeline.is_pipelined()`).
-        comm_stream: Option<OwnedStream>,
-        inputs_ready: Option<SyncEvent>,
-        all_done: Option<SyncEvent>,
-        qkv_ready: Vec<SyncEvent>,
-        attn_done: Vec<SyncEvent>,
         /// Contiguous packed send staging buffer for `(Q, K, V)` forward All-to-All:
         /// `(q_seq_bytes + 2 * kv_seq_bytes)` (0 bytes when `world_size == 1`).
+        ///
+        /// Declared BEFORE `comm_stream` so Rust drops all `DeviceBuf`s first while `comm_stream`
+        /// is still live — allowing `varena::working::free` to stamp `comm_stream` before
+        /// `OwnedStream::drop` seals/retires and destroys the handle.
         send_qkv_buf: DeviceBuf,
         /// Contiguous receive staging buffer for `O` inverse All-to-All:
         /// `q_seq_bytes` (0 bytes when `world_size == 1`).
@@ -1266,6 +1263,13 @@ pub mod gpu {
         k_heads: DeviceBuf,
         v_heads: DeviceBuf,
         o_heads: DeviceBuf,
+        /// Dedicated non-blocking CUDA stream for overlapping QKV/O All-to-All + 2D pack/unpack
+        /// with local SDPA compute on `compute_stream` (allocated when `pipeline.is_pipelined()`).
+        comm_stream: Option<OwnedStream>,
+        inputs_ready: Option<SyncEvent>,
+        all_done: Option<SyncEvent>,
+        qkv_ready: Vec<SyncEvent>,
+        attn_done: Vec<SyncEvent>,
     }
 
     impl UlyssesRankWorkspace {
@@ -1397,6 +1401,20 @@ pub mod gpu {
                         qr.push(runtime.create_sync_event()?);
                         at.push(runtime.create_sync_event()?);
                     }
+                    // Register `comm_stream` as a consumer on every workspace buffer that pack/
+                    // unpack kernels or NCCL touch on `comm_stream` so varena fences both
+                    // `compute_stream` and `comm_stream` before reusing their pages.
+                    let cs_handle = cs.handle();
+                    for buf in [
+                        &send_qkv_buf,
+                        &recv_o_buf,
+                        &q_heads,
+                        &k_heads,
+                        &v_heads,
+                        &o_heads,
+                    ] {
+                        buf.record_stream(cs_handle)?;
+                    }
                     (Some(cs), Some(ir), Some(ad), qr, at)
                 } else {
                     (None, None, None, Vec::new(), Vec::new())
@@ -1413,17 +1431,17 @@ pub mod gpu {
                 send_kv_slab_offsets,
                 recv_o_slab_offsets,
                 stage_offsets,
-                comm_stream,
-                inputs_ready,
-                all_done,
-                qkv_ready,
-                attn_done,
                 send_qkv_buf,
                 recv_o_buf,
                 q_heads,
                 k_heads,
                 v_heads,
                 o_heads,
+                comm_stream,
+                inputs_ready,
+                all_done,
+                qkv_ready,
+                attn_done,
             })
         }
 
@@ -2126,6 +2144,31 @@ pub mod gpu {
                 inputs_ready.record(compute_stream)?;
                 inputs_ready.wait_on(comm_stream)?;
 
+                // Scope guard guarantees `all_done` is ALWAYS recorded on `comm_stream` and waited
+                // on by `compute_stream` even on an early `?` error in the pipelined stage loop, so
+                // queued comm-stream pack/unpack kernels are ordered ahead of compute-stream buffer
+                // reuse or teardown.
+                struct CommFenceGuard<'a> {
+                    all_done: &'a SyncEvent,
+                    comm_stream: StreamHandle,
+                    compute_stream: StreamHandle,
+                    disarmed: bool,
+                }
+                impl Drop for CommFenceGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.disarmed {
+                            let _ = self.all_done.record(self.comm_stream);
+                            let _ = self.all_done.wait_on(self.compute_stream);
+                        }
+                    }
+                }
+                let mut fence_guard = CommFenceGuard {
+                    all_done,
+                    comm_stream,
+                    compute_stream,
+                    disarmed: false,
+                };
+
                 // Stage 0 warmup (1 head per rank): smallest crossing before first SDPA launches.
                 self.enqueue_stage_qkv_on_stream(
                     runtime, comm, comm_stream, 0, q_seq, k_seq, v_seq,
@@ -2179,6 +2222,7 @@ pub mod gpu {
                 self.enqueue_stage_o_return_on_stream(runtime, comm, comm_stream, last, o_seq)?;
                 all_done.record(comm_stream)?;
                 all_done.wait_on(compute_stream)?;
+                fence_guard.disarmed = true;
                 return Ok(());
             }
 

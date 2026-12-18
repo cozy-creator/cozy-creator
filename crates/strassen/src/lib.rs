@@ -36,7 +36,6 @@ pub use crate::custom_kernel::{
 };
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::StepGraph;
-pub use crate::stepcache::{StepCache, StepCacheConfig, StepCacheDecision, StepCacheMode};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::tensor::{DType, Layout, Tensor};
@@ -56,7 +55,6 @@ pub mod prelude {
     };
     pub use crate::engine::{Engine, EngineConfig};
     pub use crate::graph::StepGraph;
-    pub use crate::stepcache::{StepCache, StepCacheConfig, StepCacheDecision, StepCacheMode};
     pub use crate::internal::kernels::{QuantLane, SmArch};
     pub use crate::model::{GenerateOutput, RunCallbacks, TaskKind};
     pub use crate::tensor::{DType, Layout, Tensor};

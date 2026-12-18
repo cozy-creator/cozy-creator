@@ -745,11 +745,80 @@ struct DeviceCudnnState {
     cudnnHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_cap = 0;
+    cudaStream_t workspace_last_stream = nullptr;
+    cudaEvent_t workspace_done_event = nullptr;
     void* conv_nhwc_scratch = nullptr;
     size_t conv_nhwc_scratch_cap = 0;
+    cudaStream_t conv_scratch_last_stream = nullptr;
+    cudaEvent_t conv_scratch_done_event = nullptr;
     uint64_t scratch_generation = 0;
     bool conv_warmed = false;
     bool failed = false;
+};
+
+// Cross-stream GPU fence helpers for fallback shared per-device buffers (`ds.workspace` and
+// `ds.conv_nhwc_scratch`, ST-7). Must be called while holding `GlobalState::mu`.
+inline bool acquire_shared_device_buf_locked(
+    cudaStream_t stream,
+    bool capturing,
+    cudaStream_t& last_stream,
+    cudaEvent_t& done_event) {
+    if (last_stream == nullptr || last_stream == stream) {
+        return true;
+    }
+    if (capturing) {
+        // Never alias a cross-stream shared device buffer during CUDA Graph capture (neither
+        // external event waits nor shared buffer mutation across streams is capture-safe).
+        return false;
+    }
+    if (done_event != nullptr) {
+        if (cudaStreamWaitEvent(stream, done_event, 0) != cudaSuccess) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline void release_shared_device_buf_locked(
+    cudaStream_t stream,
+    bool capturing,
+    cudaStream_t& last_stream,
+    cudaEvent_t& done_event) {
+    last_stream = stream;
+    if (!capturing) {
+        if (done_event == nullptr) {
+            (void)cudaEventCreateWithFlags(&done_event, cudaEventDisableTiming);
+        }
+        if (done_event != nullptr) {
+            (void)cudaEventRecord(done_event, stream);
+        }
+    }
+}
+
+struct SharedDeviceBufGuard {
+    cudaStream_t stream = nullptr;
+    bool capturing = false;
+    bool active = false;
+    cudaStream_t* last_stream = nullptr;
+    cudaEvent_t* done_event = nullptr;
+
+    SharedDeviceBufGuard() = default;
+    SharedDeviceBufGuard(const SharedDeviceBufGuard&) = delete;
+    SharedDeviceBufGuard& operator=(const SharedDeviceBufGuard&) = delete;
+
+    void arm(cudaStream_t s, bool cap, cudaStream_t* ls, cudaEvent_t* ev) {
+        stream = s;
+        capturing = cap;
+        last_stream = ls;
+        done_event = ev;
+        active = true;
+    }
+
+    ~SharedDeviceBufGuard() {
+        if (active && last_stream != nullptr && done_event != nullptr) {
+            release_shared_device_buf_locked(stream, capturing, *last_stream, *done_event);
+        }
+    }
 };
 
 struct GlobalState {
@@ -1605,13 +1674,17 @@ int execute_conv2d_nhwc_graph_locked(
     }
 
     void* ws_ptr = nullptr;
+    SharedDeviceBufGuard ws_guard;
     const size_t ws_needed =
         it->second.workspace_bytes > 0 ? static_cast<size_t>(it->second.workspace_bytes) : 0u;
     if (ws_needed > 0) {
         if (caller_ws != nullptr && caller_ws_bytes >= ws_needed) {
             ws_ptr = caller_ws;
-        } else if (ds.workspace != nullptr && ds.workspace_cap >= ws_needed) {
+        } else if (ds.workspace != nullptr && ds.workspace_cap >= ws_needed &&
+                   acquire_shared_device_buf_locked(
+                       stream, capturing, ds.workspace_last_stream, ds.workspace_done_event)) {
             ws_ptr = ds.workspace;
+            ws_guard.arm(stream, capturing, &ds.workspace_last_stream, &ds.workspace_done_event);
         } else {
             return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
         }
@@ -2024,11 +2097,15 @@ int execute_sdpa_ex_impl(
     const size_t ws_needed =
         it->second.workspace_bytes > 0 ? static_cast<size_t>(it->second.workspace_bytes) : 0u;
     void* ws_ptr = nullptr;
+    SharedDeviceBufGuard ws_guard;
     if (ws_needed > 0) {
         if (caller_ws != nullptr && caller_ws_bytes >= ws_needed) {
             ws_ptr = caller_ws;
-        } else if (ds->workspace != nullptr && ds->workspace_cap >= ws_needed) {
+        } else if (ds->workspace != nullptr && ds->workspace_cap >= ws_needed &&
+                   acquire_shared_device_buf_locked(
+                       stream, capturing, ds->workspace_last_stream, ds->workspace_done_event)) {
             ws_ptr = ds->workspace;
+            ws_guard.arm(stream, capturing, &ds->workspace_last_stream, &ds->workspace_done_event);
         } else {
             return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
         }
@@ -2294,14 +2371,23 @@ int execute_conv2d_nchw_impl(
             void* scratch_base = nullptr;
             void* conv_ws = workspace;
             size_t conv_ws_bytes = workspace_bytes;
+            SharedDeviceBufGuard scratch_guard;
             if (nhwc_scratch != nullptr && nhwc_scratch_bytes >= scratch_needed) {
                 scratch_base = nhwc_scratch;
-            } else if (ds->conv_nhwc_scratch != nullptr && ds->conv_nhwc_scratch_cap >= scratch_needed) {
-                scratch_base = ds->conv_nhwc_scratch;
             } else if (workspace != nullptr && workspace_bytes >= scratch_needed + ws_needed) {
                 scratch_base = workspace;
                 conv_ws = static_cast<uint8_t*>(workspace) + scratch_needed;
                 conv_ws_bytes = workspace_bytes - scratch_needed;
+            } else if (ds->conv_nhwc_scratch != nullptr &&
+                       ds->conv_nhwc_scratch_cap >= scratch_needed &&
+                       acquire_shared_device_buf_locked(
+                           stream,
+                           capturing,
+                           ds->conv_scratch_last_stream,
+                           ds->conv_scratch_done_event)) {
+                scratch_base = ds->conv_nhwc_scratch;
+                scratch_guard.arm(
+                    stream, capturing, &ds->conv_scratch_last_stream, &ds->conv_scratch_done_event);
             } else if (!capturing) {
                 return static_cast<int>(cudaErrorMemoryAllocation);
             }
@@ -2560,13 +2646,17 @@ int execute_conv3d_ndhwc_graph_locked(
     }
 
     void* ws_ptr = nullptr;
+    SharedDeviceBufGuard ws_guard;
     const size_t ws_needed =
         it->second.workspace_bytes > 0 ? static_cast<size_t>(it->second.workspace_bytes) : 0u;
     if (ws_needed > 0) {
         if (caller_ws != nullptr && caller_ws_bytes >= ws_needed) {
             ws_ptr = caller_ws;
-        } else if (ds.workspace != nullptr && ds.workspace_cap >= ws_needed) {
+        } else if (ds.workspace != nullptr && ds.workspace_cap >= ws_needed &&
+                   acquire_shared_device_buf_locked(
+                       stream, capturing, ds.workspace_last_stream, ds.workspace_done_event)) {
             ws_ptr = ds.workspace;
+            ws_guard.arm(stream, capturing, &ds.workspace_last_stream, &ds.workspace_done_event);
         } else {
             return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
         }
@@ -2796,26 +2886,41 @@ int execute_conv3d_ncdhw_impl(
     void* scratch_base = nullptr;
     void* conv_ws = workspace;
     size_t conv_ws_bytes = workspace_bytes;
+    bool using_shared_scratch = false;
     if (ndhwc_scratch != nullptr && ndhwc_scratch_bytes >= scratch_needed) {
         scratch_base = ndhwc_scratch;
-    } else if (ds->conv_nhwc_scratch != nullptr && ds->conv_nhwc_scratch_cap >= scratch_needed) {
-        scratch_base = ds->conv_nhwc_scratch;
     } else if (workspace != nullptr && workspace_bytes >= scratch_needed + ws_needed) {
         scratch_base = workspace;
         conv_ws = static_cast<uint8_t*>(workspace) + scratch_needed;
         conv_ws_bytes = workspace_bytes - scratch_needed;
+    } else if (ds->conv_nhwc_scratch != nullptr && ds->conv_nhwc_scratch_cap >= scratch_needed) {
+        scratch_base = ds->conv_nhwc_scratch;
+        using_shared_scratch = true;
     } else {
         return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
     }
 
-    // Verify cuDNN execution workspace capacity BEFORE launching NCDHW -> NDHWC transposes so
-    // an undersized workspace returns `cudaErrorMemoryAllocation` immediately without wasted work.
+    // Verify cuDNN execution workspace capacity BEFORE acquiring/launching NCDHW -> NDHWC
+    // transposes so an undersized workspace returns `cudaErrorMemoryAllocation` immediately.
     if (ws_needed > 0) {
         const bool caller_ws_ok = (conv_ws != nullptr && conv_ws_bytes >= ws_needed);
-        const bool device_ws_ok = (ds->workspace != nullptr && ds->workspace_cap >= ws_needed);
+        const bool device_ws_ok =
+            (ds->workspace != nullptr && ds->workspace_cap >= ws_needed &&
+             (!capturing || ds->workspace_last_stream == nullptr ||
+              ds->workspace_last_stream == stream));
         if (!caller_ws_ok && !device_ws_ok) {
             return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
         }
+    }
+
+    SharedDeviceBufGuard scratch_guard;
+    if (using_shared_scratch) {
+        if (!acquire_shared_device_buf_locked(
+                stream, capturing, ds->conv_scratch_last_stream, ds->conv_scratch_done_event)) {
+            return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorUnknown);
+        }
+        scratch_guard.arm(
+            stream, capturing, &ds->conv_scratch_last_stream, &ds->conv_scratch_done_event);
     }
 
     auto* base = static_cast<uint8_t*>(scratch_base);
@@ -2886,8 +2991,14 @@ STRASSEN_EXPORT int strassen_cudnn_set_external_workspace(
         (ds.conv_nhwc_scratch != nullptr && ds.conv_nhwc_scratch != conv_scratch);
     ds.workspace = workspace;
     ds.workspace_cap = workspace != nullptr ? workspace_bytes : 0u;
+    if (ws_changed || workspace == nullptr) {
+        ds.workspace_last_stream = nullptr;
+    }
     ds.conv_nhwc_scratch = conv_scratch;
     ds.conv_nhwc_scratch_cap = conv_scratch != nullptr ? conv_scratch_bytes : 0u;
+    if (conv_changed || conv_scratch == nullptr) {
+        ds.conv_scratch_last_stream = nullptr;
+    }
     if (ws_changed || conv_changed) {
         ds.scratch_generation += 1;
     }

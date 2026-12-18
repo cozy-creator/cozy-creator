@@ -796,16 +796,6 @@ cudaError_t launch_sol_route(
     float tau,
     cudaStream_t stream);
 
-cudaError_t launch_fp8_hadamard_quant(
-    const __nv_bfloat16* x,
-    uint8_t* out_fp8,
-    float* out_descale,
-    int batch,
-    int heads,
-    int seq_len,
-    int64_t x_seq_stride,
-    cudaStream_t stream);
-
 cudaError_t launch_quant_v_fp8_transposed(
     const __nv_bfloat16* v,
     float* v_amax_partial,
@@ -894,23 +884,6 @@ cudaError_t launch_sol_approx_merge_pooled_tc(
     int tile_q_blocks,
     int tile_k_blocks,
     int64_t q_seq_stride,
-    int64_t o_seq_stride,
-    float scale_log2,
-    cudaStream_t stream);
-
-cudaError_t launch_sol_merge_prefix_keys_tc(
-    const __nv_bfloat16* q,
-    const __nv_bfloat16* k_prefix,
-    const __nv_bfloat16* v_prefix,
-    __nv_bfloat16* out,
-    float* lse_bsh_io,
-    int batch,
-    int heads,
-    int seq_q,
-    int seq_prefix,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride,
-    int64_t v_seq_stride,
     int64_t o_seq_stride,
     float scale_log2,
     cudaStream_t stream);
