@@ -58,6 +58,7 @@ inline CUresult encode_tiled(CUtensorMap* map, CUtensorMapDataType type, cuuint3
 
 #include "export.h"
 #include "gemm_int8.h"
+#include "../ptx/wgmma_sm90.hpp"
 
 namespace cozy_int8::COZY_FAMILY {
 namespace {
@@ -139,7 +140,7 @@ __global__ void stage_gemm_params_kernel(
     __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
-        asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+        strassen::ptx::fence_proxy_tensormap_release_gpu();
     }
 #endif
 }
@@ -156,8 +157,7 @@ void gemm_fp8_tma_windows_kernel(const typename Kernel::Params* __restrict__ par
     for (size_t off = static_cast<size_t>(threadIdx.x) * 128u; off < kParamsAligned;
          off += static_cast<size_t>(blockDim.x) * 128u) {
         const uint64_t addr = reinterpret_cast<uint64_t>(base_bytes + off);
-        asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;"
-                     :: "l"(addr) : "memory");
+        strassen::ptx::fence_proxy_tensormap_acquire_gpu_128(addr);
     }
     __syncthreads();
 #endif

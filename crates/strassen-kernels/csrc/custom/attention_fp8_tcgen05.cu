@@ -11,6 +11,8 @@
 // Compiled WITHOUT `--use_fast_math`.
 
 #include "attention_common.cuh"
+#include "../ptx/tcgen05_sm100.hpp"
+#include "../ptx/wgmma_sm90.hpp"
 
 #include <atomic>
 
@@ -49,35 +51,15 @@ __device__ __forceinline__ uint64_t make_umma_desc_sw128(const void* smem_ptr, u
 constexpr uint32_t kUmmaIdescFp8M128N128 = (1u << 4) | (16u << 17) | (8u << 24);
 
 __device__ __forceinline__ uint32_t elect_one_lane_sync() {
-    uint32_t pred = 0;
-    uint32_t laneid = 0;
-    asm volatile(
-        "{\n"
-        ".reg .b32 %%rx;\n"
-        ".reg .pred %%px;\n"
-        "elect.sync %%rx|%%px, %2;\n"
-        "@%%px mov.s32 %1, 1;\n"
-        "mov.s32 %0, %%rx;\n"
-        "}\n"
-        : "+r"(laneid), "+r"(pred)
-        : "r"(0xffffffffu));
-    return pred;
+    return strassen::ptx::elect_one_lane_sync();
 }
 
 __device__ __forceinline__ void tcgen05_alloc_1sm(uint32_t* s_tmem_dst, int num_cols) {
-    const uint32_t dst_addr = smem_u32addr(s_tmem_dst);
-    asm volatile(
-        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n"
-        :: "r"(dst_addr), "r"(num_cols)
-        : "memory");
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\n" ::: "memory");
+    strassen::ptx::tcgen05_alloc_1sm(smem_u32addr(s_tmem_dst), num_cols);
 }
 
 __device__ __forceinline__ void tcgen05_dealloc_1sm(uint32_t tmem_base, int num_cols) {
-    asm volatile(
-        "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n"
-        :: "r"(tmem_base), "r"(num_cols)
-        : "memory");
+    strassen::ptx::tcgen05_dealloc_1sm(tmem_base, num_cols);
 }
 
 __device__ __forceinline__ void tcgen05_mma_f8_ss_1sm(
@@ -86,80 +68,44 @@ __device__ __forceinline__ void tcgen05_mma_f8_ss_1sm(
     uint64_t desc_b,
     uint32_t idesc,
     uint32_t scale_c) {
-    const uint32_t mask[4] = {0u, 0u, 0u, 0u};
-    asm volatile(
-        "{\n\t"
-        ".reg .pred p;\n\t"
-        "setp.ne.b32 p, %4, 0;\n\t"
-        "tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], %1, %2, %3, {%5, %6, %7, %8}, p;\n\t"
-        "}\n"
-        :: "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(scale_c),
-           "r"(mask[0]), "r"(mask[1]), "r"(mask[2]), "r"(mask[3])
-        : "memory");
+    strassen::ptx::tcgen05_mma_f8_ss_1sm(tmem_c, desc_a, desc_b, idesc, scale_c);
 }
 
 __device__ __forceinline__ void tcgen05_commit_1sm(uint64_t* s_mbar) {
-    const uint32_t bar_addr = smem_u32addr(s_mbar);
-    asm volatile(
-        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\n"
-        :: "r"(bar_addr)
-        : "memory");
+    strassen::ptx::tcgen05_commit_1sm(smem_u32addr(s_mbar));
 }
 
 __device__ __forceinline__ void mbarrier_init_cta(uint64_t* s_mbar, uint32_t arrive_count) {
-    const uint32_t bar_addr = smem_u32addr(s_mbar);
-    asm volatile(
-        "mbarrier.init.shared::cta.b64 [%0], %1;\n"
-        :: "r"(bar_addr), "r"(arrive_count)
-        : "memory");
+    strassen::ptx::mbarrier_init_cta(smem_u32addr(s_mbar), arrive_count);
 }
 
 __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* s_mbar, uint32_t phase) {
-    const uint32_t bar_addr = smem_u32addr(s_mbar);
-    constexpr uint32_t kSuspendTicks = 10000000u;
-    asm volatile(
-        "{\n\t"
-        ".reg .pred P1;\n\t"
-        "LAB_WAIT:\n\t"
-        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, %2;\n\t"
-        "@P1 bra DONE;\n\t"
-        "bra LAB_WAIT;\n\t"
-        "DONE:\n\t"
-        "}\n"
-        :: "r"(bar_addr), "r"(phase), "r"(kSuspendTicks)
-        : "memory");
+    strassen::ptx::mbarrier_wait_parity(smem_u32addr(s_mbar), phase);
 }
 
 __device__ __forceinline__ void fence_proxy_async_cta() {
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    strassen::ptx::fence_proxy_async_shared_cta();
 }
 
 __device__ __forceinline__ void fence_mbarrier_init_cluster() {
-    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    strassen::ptx::fence_mbarrier_init_release_cluster();
 }
 
 __device__ __forceinline__ void tcgen05_fence_after_sync() {
-    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+    strassen::ptx::tcgen05_fence_after_thread_sync();
 }
 
 __device__ __forceinline__ void tcgen05_fence_before_sync() {
-    asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
+    strassen::ptx::tcgen05_fence_before_thread_sync();
 }
 
 __device__ __forceinline__ void tcgen05_wait_ld() {
-    asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+    strassen::ptx::tcgen05_wait_ld_sync();
 }
 
 __device__ __forceinline__ void tcgen05_ld_32x32b_x16_f32(uint32_t tmem_addr, float dst[16]) {
     uint32_t r[16];
-    asm volatile(
-        "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
-        "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];\n"
-        : "=r"(r[0]),  "=r"(r[1]),  "=r"(r[2]),  "=r"(r[3]),
-          "=r"(r[4]),  "=r"(r[5]),  "=r"(r[6]),  "=r"(r[7]),
-          "=r"(r[8]),  "=r"(r[9]),  "=r"(r[10]), "=r"(r[11]),
-          "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
-        : "r"(tmem_addr));
+    strassen::ptx::tcgen05_ld_32x32b_x16_b32(tmem_addr, r);
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         dst[i] = __uint_as_float(r[i]);

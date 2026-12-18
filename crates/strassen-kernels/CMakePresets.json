@@ -1,0 +1,150 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base-linux",
+      "hidden": true,
+      "generator": "Ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRASSEN_CHECK_SPILLS": "ON"
+      }
+    },
+    {
+      "name": "base-windows",
+      "hidden": true,
+      "generator": "Ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRASSEN_CHECK_SPILLS": "ON"
+      }
+    },
+    {
+      "name": "sm80",
+      "displayName": "Linux CUDA sm_80 (Ampere A100)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm80",
+      "cacheVariables": {
+        "STRASSEN_SM": "80"
+      }
+    },
+    {
+      "name": "sm86",
+      "displayName": "Linux CUDA sm_86 (Ampere RTX 30)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm86",
+      "cacheVariables": {
+        "STRASSEN_SM": "86"
+      }
+    },
+    {
+      "name": "sm89",
+      "displayName": "Linux CUDA sm_89 (Ada RTX 40 / L40S)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm89",
+      "cacheVariables": {
+        "STRASSEN_SM": "89"
+      }
+    },
+    {
+      "name": "sm90",
+      "displayName": "Linux CUDA sm_90a (Hopper H100 / H200)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm90",
+      "cacheVariables": {
+        "STRASSEN_SM": "90"
+      }
+    },
+    {
+      "name": "sm100",
+      "displayName": "Linux CUDA sm_100a (Blackwell B200)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm100",
+      "cacheVariables": {
+        "STRASSEN_SM": "100"
+      }
+    },
+    {
+      "name": "sm103",
+      "displayName": "Linux CUDA sm_103a (Blackwell B300)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm103",
+      "cacheVariables": {
+        "STRASSEN_SM": "103"
+      }
+    },
+    {
+      "name": "sm120",
+      "displayName": "Linux CUDA sm_120a (Blackwell RTX 50 / PRO 6000)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm120",
+      "cacheVariables": {
+        "STRASSEN_SM": "120"
+      }
+    },
+    {
+      "name": "sm121",
+      "displayName": "Linux CUDA sm_121a (Blackwell DGX Spark)",
+      "inherits": "base-linux",
+      "binaryDir": "${sourceDir}/build/sm121",
+      "cacheVariables": {
+        "STRASSEN_SM": "121"
+      }
+    },
+    {
+      "name": "sm86-win",
+      "displayName": "Windows CUDA sm_86 (Ampere RTX 30)",
+      "inherits": "base-windows",
+      "binaryDir": "${sourceDir}/build/sm86",
+      "cacheVariables": {
+        "STRASSEN_SM": "86"
+      }
+    },
+    {
+      "name": "sm89-win",
+      "displayName": "Windows CUDA sm_89 (Ada RTX 40)",
+      "inherits": "base-windows",
+      "binaryDir": "${sourceDir}/build/sm89",
+      "cacheVariables": {
+        "STRASSEN_SM": "89"
+      }
+    },
+    {
+      "name": "sm120-win",
+      "displayName": "Windows CUDA sm_120a (Blackwell RTX 50)",
+      "inherits": "base-windows",
+      "binaryDir": "${sourceDir}/build/sm120",
+      "cacheVariables": {
+        "STRASSEN_SM": "120"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "sm80", "configurePreset": "sm80" },
+    { "name": "sm86", "configurePreset": "sm86" },
+    { "name": "sm89", "configurePreset": "sm89" },
+    { "name": "sm90", "configurePreset": "sm90" },
+    { "name": "sm100", "configurePreset": "sm100" },
+    { "name": "sm103", "configurePreset": "sm103" },
+    { "name": "sm120", "configurePreset": "sm120" },
+    { "name": "sm121", "configurePreset": "sm121" },
+    { "name": "sm86-win", "configurePreset": "sm86-win" },
+    { "name": "sm89-win", "configurePreset": "sm89-win" },
+    { "name": "sm120-win", "configurePreset": "sm120-win" }
+  ]
+}

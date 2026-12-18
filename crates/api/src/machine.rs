@@ -43,7 +43,7 @@ pub fn dev_source_file(name: &str) -> bool {
         | "crates/cli/skills/cozy/SKILL.md" | "crates/engine/src/machine/update/dev-toolchain.sh"
         | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
         | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
-        | "crates/tensorfs/keeps.json" | "crates/tensorfs/spec/selection.json"
+        | "crates/tensorfs/keeps.json"
         | "vendor/faer/TENSORFS-PATCH.json")
     {
         return true;

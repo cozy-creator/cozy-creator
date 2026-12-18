@@ -30,6 +30,7 @@
 #include <limits>
 
 #include "export.h"
+#include "../ptx/mma_sm80.hpp"
 
 namespace strassen_moe {
 namespace {
@@ -279,10 +280,7 @@ __device__ __forceinline__ void cp_async_cg_16(
     const void* gmem_ptr,
     int src_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile(
-        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
-        : "memory");
+    strassen::ptx::cp_async_cg_16_pred(smem_addr, gmem_ptr, src_bytes);
 #else
     (void)smem_addr;
     (void)gmem_ptr;
@@ -292,20 +290,20 @@ __device__ __forceinline__ void cp_async_cg_16(
 
 __device__ __forceinline__ void cp_async_commit_group() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    strassen::ptx::cp_async_commit_group();
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+    strassen::ptx::cp_async_wait_group<N>();
 #endif
 }
 
 __device__ __forceinline__ void cp_async_wait_all() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    strassen::ptx::cp_async_wait_all();
 #endif
 }
 
@@ -316,10 +314,7 @@ __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r3,
     uint32_t smem_addr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4(r0, r1, r2, r3, smem_addr);
 #else
     r0 = r1 = r2 = r3 = 0u;
     (void)smem_addr;
@@ -338,11 +333,7 @@ __device__ __forceinline__ void mma_bf16_m16n8k16_f32(
     uint32_t b0,
     uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 #else
     (void)d0;
     (void)d1;

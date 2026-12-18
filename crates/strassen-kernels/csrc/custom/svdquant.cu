@@ -32,6 +32,7 @@
 // Adapted from mit-han-lab/nunchaku commit 302e0e9 (`gemm_w4a4.cuh`, Apache-2.0).
 #include "export.h"
 #include "svdquant.h"
+#include "../ptx/mma_sm80.hpp"
 
 namespace cozy_svdq {
 namespace {
@@ -87,17 +88,9 @@ template <bool Half>
 __device__ __forceinline__ void mma16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2,
                                       uint32_t a3, uint32_t b0, uint32_t b1) {
     if constexpr (Half) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-            "{%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        strassen::ptx::mma_m16n8k16_f16_f32(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
     } else {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-            "{%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        strassen::ptx::mma_m16n8k16_bf16_f32(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
     }
 }
 
@@ -154,13 +147,10 @@ __device__ __forceinline__ void mma4(float (&d)[4], const uint4& a, uint32_t b0,
 #if defined(COZY_SVDQ_EMULATE) && __CUDA_ARCH__ < 1200
     emulated(d, a, b0, b1, sa, sb, ida, idb);
 #else
-    asm volatile(
-        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1."
-        "e2m1.f32.ue4m3 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, "
-        "{%13}, {%14,%15};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(sa), "n"(0),
-          "h"(static_cast<short>(ida)), "r"(sb), "n"(0), "h"(static_cast<short>(idb)));
+    strassen::ptx::mma_m16n8k64_e2m1_nvfp4_f32(
+        d, a.x, a.y, a.z, a.w, b0, b1,
+        sa, static_cast<short>(ida),
+        sb, static_cast<short>(idb));
 #endif
 }
 

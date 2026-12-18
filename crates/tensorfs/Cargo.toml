@@ -35,6 +35,7 @@ pep440_rs.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
+strassen-kernels.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 rustix.workspace = true

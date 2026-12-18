@@ -42,6 +42,8 @@
 #include <cstdint>
 
 #include "export.h"
+#include "../ptx/mma_sm80.hpp"
+#include "../ptx/wgmma_sm90.hpp"
 
 #if !defined(STRASSEN_NVFP4_SM100_STUB) &&                                           \
     (defined(STRASSEN_NVFP4_SM100_ENABLE) ||                                         \
@@ -180,23 +182,7 @@ __device__ __forceinline__ uint32_t pack_e2m1_x8(const float* v) {
     (defined(CUTLASS_E2M1_HW_ENCODE) ||                                              \
      (__CUDA_ARCH__ == 1000 && defined(__CUDA_ARCH_FEAT_SM100_ALL)) ||               \
      (__CUDA_ARCH__ == 1030 && defined(__CUDA_ARCH_FEAT_SM103_ALL)))
-    uint32_t bits;
-    asm volatile(
-        "{\n"
-        ".reg .b8 byte0;\n"
-        ".reg .b8 byte1;\n"
-        ".reg .b8 byte2;\n"
-        ".reg .b8 byte3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n"
-        "mov.b32 %0, {byte0, byte1, byte2, byte3};\n"
-        "}"
-        : "=r"(bits)
-        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
-          "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-    return bits;
+    return strassen::ptx::cvt_e2m1x8_f32(v);
 #else
     return e2m1_code_sw(v[0]) | (e2m1_code_sw(v[1]) << 4u) |
            (e2m1_code_sw(v[2]) << 8u) | (e2m1_code_sw(v[3]) << 12u) |
@@ -401,7 +387,7 @@ __global__ void stage_nvfp4_tcgen05_params_kernel(
     __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
-        asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+        strassen::ptx::fence_proxy_tensormap_release_gpu();
     }
 #endif
 }
@@ -416,8 +402,7 @@ void strassen_nvfp4_sm100_msvc_tma_kernel(const typename Kernel::Params* __restr
     for (size_t off = static_cast<size_t>(threadIdx.x) * 128u; off < kParamsAligned;
          off += static_cast<size_t>(blockDim.x) * 128u) {
         const uint64_t addr = reinterpret_cast<uint64_t>(base_bytes + off);
-        asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;"
-                     :: "l"(addr) : "memory");
+        strassen::ptx::fence_proxy_tensormap_acquire_gpu_128(addr);
     }
     __syncthreads();
 #endif

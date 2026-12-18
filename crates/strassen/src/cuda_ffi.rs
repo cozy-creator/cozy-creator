@@ -28,7 +28,7 @@ pub use crate::kernels::abi::{
     FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d, FnStrassenNvfp4Gemm,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
-    FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION,
+    FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
@@ -6239,22 +6239,30 @@ impl Drop for StrassenKernelOps {
 }
 
 impl StrassenKernelOps {
-    /// Load `strassen_kernels_sm{arch}.{dll,so}` and verify all required `strassen_*_bf16` entrypoints exist.
-    pub fn load(path: &Path) -> Result<Self> {
-        let sidecar = Arc::new(KernelSidecarBundle::load(path)?);
+    /// Wrap an already-loaded [`KernelSidecarBundle`] without invoking `dlopen` again (`cr-403`).
+    pub fn from_bundle(sidecar: Arc<KernelSidecarBundle>) -> Result<Self> {
         let _ = sidecar.require_elementwise()?;
         register_loaded_cudnn_sidecar(&sidecar);
         Ok(Self { sidecar })
+    }
+
+    /// Load `strassen_kernels_sm{arch}.{dll,so}` and verify all required `strassen_*_bf16` entrypoints exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::from_bundle(Arc::new(KernelSidecarBundle::load(path)?))
     }
 
     /// Auto-discover and load the OS-appropriate sidecar for `arch` (exe directory,
     /// `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
     /// `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`).
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
-        let sidecar = Arc::new(KernelSidecarBundle::discover_and_load(arch)?);
-        let _ = sidecar.require_elementwise()?;
-        register_loaded_cudnn_sidecar(&sidecar);
-        Ok(Self { sidecar })
+        Self::from_bundle(Arc::new(KernelSidecarBundle::discover_and_load(arch)?))
+    }
+
+    /// Borrow the shared `Arc<KernelSidecarBundle>` so sibling ops tables (e.g.
+    /// [`StrassenConvVaeOps::from_bundle`]) reuse the single `dlopen` handle.
+    #[inline]
+    pub fn bundle(&self) -> &Arc<KernelSidecarBundle> {
+        &self.sidecar
     }
 
     /// Borrow the underlying dynamically loaded [`KernelSidecarBundle`].
@@ -14551,11 +14559,10 @@ impl Drop for StrassenConvVaeOps {
 }
 
 impl StrassenConvVaeOps {
-    /// Load `libstrassen_kernels_sm{arch}.so` and verify both `strassen_elementwise` and
-    /// `strassen_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
-    /// SDPA availability (outside CUDA Graph capture).
-    pub fn load(path: &Path) -> Result<Self> {
-        let sidecar = Arc::new(KernelSidecarBundle::load(path)?);
+    /// Wrap an already-loaded [`KernelSidecarBundle`] without invoking `dlopen` again (`cr-403`).
+    /// Verifies both `elementwise` and `conv_vae` symbol tables exist and eagerly probes runtime
+    /// `libcudnn.so.9` Conv2d and SDPA availability (outside CUDA Graph capture).
+    pub fn from_bundle(sidecar: Arc<KernelSidecarBundle>) -> Result<Self> {
         let _ = sidecar.require_elementwise()?;
         let _ = sidecar.require_conv_vae()?;
         register_loaded_cudnn_sidecar(&sidecar);
@@ -14577,20 +14584,16 @@ impl StrassenConvVaeOps {
         })
     }
 
+    /// Load `libstrassen_kernels_sm{arch}.so` and verify both `strassen_elementwise` and
+    /// `strassen_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
+    /// SDPA availability (outside CUDA Graph capture).
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::from_bundle(Arc::new(KernelSidecarBundle::load(path)?))
+    }
+
     /// Auto-discover and load the OS-appropriate Conv2d/VAE sidecar for `arch`.
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
-        let path = crate::kernels::discover_sidecar_path(arch).ok_or_else(|| {
-            let searched: Vec<String> = crate::kernels::sidecar_search_candidates(arch)
-                .into_iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            Error::Kernel(format!(
-                "could not locate {} (searched: {})",
-                arch.sidecar_filename(),
-                searched.join(", ")
-            ))
-        })?;
-        Self::load(&path)
+        Self::from_bundle(Arc::new(KernelSidecarBundle::discover_and_load(arch)?))
     }
 
     #[inline]

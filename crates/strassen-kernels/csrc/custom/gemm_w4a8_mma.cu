@@ -21,6 +21,7 @@
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/w4a8.cu`).
 #include "export.h"
 #include "gemm_int8.h"
+#include "../ptx/mma_sm80.hpp"
 
 namespace cozy_int8 {
 namespace {
@@ -49,26 +50,20 @@ __device__ __forceinline__ uint32_t shared(const void* p) {
 template <int Bytes>
 __device__ __forceinline__ void copy(uint32_t to, const void* from, bool valid) {
     if constexpr (Bytes == 16)
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(to), "l"(from),
-                     "r"(valid ? 16 : 0));
+        strassen::ptx::cp_async_cg_16_pred(to, from, valid ? 16 : 0);
     else
-        asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n" ::"r"(to), "l"(from),
-                     "n"(Bytes), "r"(valid ? Bytes : 0));
+        strassen::ptx::cp_async_ca_pred<Bytes>(to, from, valid ? Bytes : 0);
 }
 
-__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void commit() { strassen::ptx::cp_async_commit_group(); }
 
 template <int N>
 __device__ __forceinline__ void wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+    strassen::ptx::cp_async_wait_group<N>();
 }
 
 __device__ __forceinline__ void mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};\n"
-        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k32_s8_s8_s32(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 
 // The int8 levels of eight codes (code i in nibble i) from a group's 16 levels `L`, four per word:

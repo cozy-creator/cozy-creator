@@ -362,7 +362,6 @@ mod tests {
         }
         assert!(allowed("crates/engine/src/machine/update.rs"));
         assert!(allowed("crates/tensorfs/keeps.json"));
-        assert!(allowed("crates/tensorfs/spec/selection.json"));
     }
 
     #[test]

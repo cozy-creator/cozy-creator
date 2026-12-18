@@ -9,8 +9,8 @@ name: strassen-rc-dev
 # - Whenever `crates/varena`, `crates/llm`, `crates/tensorfs`, `crates/executor-api`, `crates/platform`,
 #   or `vendor/` didn't change, `cozy-llama` is reused directly from the prior `strassen-rc-dev` manifest
 #   (or seeded from the latest immutable `strassen-v*` release).
-# - Whenever `crates/strassen-kernels/csrc/`, `crates/strassen-kernels/scripts/build_sidecar.sh`,
-#   `crates/strassen-kernels/linux-sm.txt`, the CUDA container image, and pinned kernel repos didn't change,
+# - Whenever `crates/strassen-kernels/{csrc,codegen,cmake,kernels.toml,CMakeLists.txt,CMakePresets.json,UPSTREAM-PINS.toml,src/abi.rs,src/catalog.rs}`
+#   and the CUDA container image / pinned kernel repos didn't change,
 #   per-SM CUDA sidecars are reused directly from the prior `strassen-rc-dev` manifest (or seeded from
 #   `strassen-v*`).
 #
@@ -23,8 +23,13 @@ on:
     paths:
       - 'crates/strassen-kernels/csrc/**'
       - 'crates/strassen-kernels/src/abi.rs'
-      - 'crates/strassen-kernels/scripts/build_sidecar.sh'
-      - 'crates/strassen-kernels/linux-sm.txt'
+      - 'crates/strassen-kernels/src/catalog.rs'
+      - 'crates/strassen-kernels/kernels.toml'
+      - 'crates/strassen-kernels/codegen/**'
+      - 'crates/strassen-kernels/CMakeLists.txt'
+      - 'crates/strassen-kernels/CMakePresets.json'
+      - 'crates/strassen-kernels/cmake/**'
+      - 'crates/strassen-kernels/UPSTREAM-PINS.toml'
       - 'crates/varena/**'
       - 'crates/llm/**'
       - 'crates/tensorfs/**'
@@ -42,7 +47,7 @@ on:
         type: boolean
         default: false
       sm_arches:
-        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt (empty reads crates/strassen-kernels/linux-sm.txt)"
+        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt (empty reads ARCH_SPECS in crates/strassen-kernels/src/catalog.rs)"
         type: string
         default: ''
 
@@ -82,6 +87,7 @@ jobs:
       llama_cuda_arches: ${{ steps.plan.outputs.llama_cuda_arches }}
       llama_cuda_arches_slug: ${{ steps.plan.outputs.llama_cuda_arches_slug }}
       kernel_pins_hash: ${{ steps.plan.outputs.kernel_pins_hash }}
+      cudnn_frontend_ref: ${{ steps.plan.outputs.cudnn_frontend_ref }}
       sidecar_sm_arches: ${{ steps.plan.outputs.sidecar_sm_arches }}
       sidecar_sm_matrix: ${{ steps.plan.outputs.sidecar_sm_matrix }}
     steps:
@@ -102,24 +108,43 @@ jobs:
             *) echo "::error::$BRANCH is not an rc/* branch"; exit 1 ;;
           esac
 
-          sidecar_abi_version="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+SIDECAR_ABI_VERSION:[[:space:]]*u32[[:space:]]*=[[:space:]]*([0-9]+);.*$/\1/p' crates/strassen-kernels/src/abi.rs | head -1)"
-          if [ -z "$sidecar_abi_version" ]; then
-            echo "::error::failed to extract SIDECAR_ABI_VERSION from crates/strassen-kernels/src/abi.rs"
-            exit 1
-          fi
-          header_abi_version="$(sed -nE 's/^[[:space:]]*#define[[:space:]]+SIDECAR_ABI_VERSION[[:space:]]+([0-9]+)u?.*$/\1/p' crates/strassen-kernels/csrc/include/export.h | head -1)"
-          if [ "$header_abi_version" != "$sidecar_abi_version" ]; then
-            echo "::error::SIDECAR_ABI_VERSION mismatch: abi.rs=${sidecar_abi_version} vs export.h=${header_abi_version}"
-            exit 1
-          fi
+          sidecar_abi_version="$(python3 - <<'PY'
+          import pathlib, tomllib
+          v = tomllib.loads(pathlib.Path("crates/strassen-kernels/kernels.toml").read_text())["abi_version"]
+          assert isinstance(v, int) and not isinstance(v, bool) and v > 0
+          print(v)
+          PY
+          )"
 
-          sidecar_arches="$(tr -d '[:space:]' < crates/strassen-kernels/linux-sm.txt)"
+          sidecar_arches="$(python3 - <<'PY'
+          import pathlib, re
+          src = pathlib.Path("crates/strassen-kernels/src/catalog.rs").read_text()
+          start = src.index("pub const ARCH_SPECS:")
+          body = src[start : src.index("];", start)]
+          sms = []
+          for blk in body.split("ArchSpec {")[1:]:
+              code = re.search(r"sm_code:\s*(\d+)", blk)
+              ship = re.search(r"ship_linux_x86_64:\s*(true|false)", blk)
+              if code and ship and ship.group(1) == "true":
+                  sms.append(code.group(1))
+          assert sms, "no Linux SMs parsed from ARCH_SPECS"
+          print(",".join(sms))
+          PY
+          )"
           for sm in ${sidecar_arches//,/ }; do
             case "$sm" in
               80|86|89|90|100|103|120|121) ;;
-              *) echo "::error::unsupported sidecar SM architecture '$sm' in crates/strassen-kernels/linux-sm.txt"; exit 1 ;;
+              *) echo "::error::unsupported sidecar SM architecture '$sm' in ARCH_SPECS"; exit 1 ;;
             esac
           done
+          cudnn_frontend_ref="$(python3 - <<'PY'
+          import pathlib, tomllib
+          pins = tomllib.loads(pathlib.Path("crates/strassen-kernels/UPSTREAM-PINS.toml").read_text())["pins"]["cudnn_frontend"]
+          ref = pins.get("commit") or pins.get("tag")
+          assert ref, "missing pins.cudnn_frontend commit/tag in UPSTREAM-PINS.toml"
+          print(ref)
+          PY
+          )"
           sidecar_sm_matrix="$(python3 -c 'import json, sys; print(json.dumps([s for s in sys.argv[1].split(",") if s]))' "$sidecar_arches")"
 
           arches="${INPUT_SM_ARCHES:-$sidecar_arches}"
@@ -252,7 +277,7 @@ jobs:
                 print "cuda_image=" img
                 next
               }
-              /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+              /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen|NVIDIA\/cudnn-frontend)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
               }
@@ -274,14 +299,15 @@ jobs:
             head_pins="$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml)"
             if ! printf '%s\n' "$head_pins" | grep -q '^cuda_image=' || \
                ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
-               ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
+               ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen=' || \
+               ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cudnn-frontend='; then
               echo "build"
               return 0
             fi
 
             # Reuse from prior strassen-rc-dev manifest only if EVERY target SM exists, its asset
             # is still present on the release, its recorded sidecar_abi_version (if present)
-            # matches HEAD, and neither csrc/abi.rs/scripts/linux-sm.txt nor pinned external
+            # matches HEAD, and neither csrc/abi/catalog/codegen/cmake/pins nor pinned external
             # kernel refs changed since the oldest sidecar commit.
             local all_present="true"
             local reuse_ok="true"
@@ -298,8 +324,13 @@ jobs:
               if ! git diff --quiet "$from" HEAD -- \
                 crates/strassen-kernels/csrc/ \
                 crates/strassen-kernels/src/abi.rs \
-                crates/strassen-kernels/scripts/build_sidecar.sh \
-                crates/strassen-kernels/linux-sm.txt; then
+                crates/strassen-kernels/src/catalog.rs \
+                crates/strassen-kernels/kernels.toml \
+                crates/strassen-kernels/codegen/ \
+                crates/strassen-kernels/CMakeLists.txt \
+                crates/strassen-kernels/CMakePresets.json \
+                crates/strassen-kernels/cmake/ \
+                crates/strassen-kernels/UPSTREAM-PINS.toml; then
                 reuse_ok="false"
                 break
               fi
@@ -315,7 +346,7 @@ jobs:
             fi
 
             # Otherwise seed directly from latest immutable strassen-v* release if all per-SM
-            # sidecars are present and neither csrc/abi.rs/scripts/linux-sm.txt nor pinned kernel refs drifted.
+            # sidecars are present and neither csrc/abi/catalog/codegen/cmake/pins nor pinned kernel refs drifted.
             if [ -n "$latest_v_tag" ] && git rev-parse -q --verify "$latest_v_tag^{commit}" >/dev/null 2>&1; then
               local seed_assets seed_ok="true"
               seed_assets=$(gh release view "$latest_v_tag" -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)
@@ -337,8 +368,13 @@ jobs:
                    git diff --quiet "$latest_v_tag" HEAD -- \
                      crates/strassen-kernels/csrc/ \
                      crates/strassen-kernels/src/abi.rs \
-                     crates/strassen-kernels/scripts/build_sidecar.sh \
-                     crates/strassen-kernels/linux-sm.txt; then
+                     crates/strassen-kernels/src/catalog.rs \
+                     crates/strassen-kernels/kernels.toml \
+                     crates/strassen-kernels/codegen/ \
+                     crates/strassen-kernels/CMakeLists.txt \
+                     crates/strassen-kernels/CMakePresets.json \
+                     crates/strassen-kernels/cmake/ \
+                     crates/strassen-kernels/UPSTREAM-PINS.toml; then
                   echo "seed-release:$latest_v_tag"
                   return 0
                 fi
@@ -363,7 +399,7 @@ jobs:
 
           llama_action=$(decide "cozy-llama" "cozy-llm" "true")
           sidecars_action=$(decide_sidecars)
-          kernel_pins_hash=$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml | sha256sum | cut -c1-16)
+          kernel_pins_hash=$({ extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml; cat crates/strassen-kernels/UPSTREAM-PINS.toml; } | sha256sum | cut -c1-16)
 
           needs_publish_sidecars="false"
           if [ "$sidecars_action" != "reuse-rc-dev" ] || [ "$prev_sidecar_abi" != "$sidecar_abi_version" ]; then
@@ -385,6 +421,7 @@ jobs:
             echo "llama_cuda_arches=$llama_cuda_arches"
             echo "llama_cuda_arches_slug=$llama_cuda_arches_slug"
             echo "kernel_pins_hash=$kernel_pins_hash"
+            echo "cudnn_frontend_ref=$cudnn_frontend_ref"
             echo "sidecar_sm_arches=$sidecar_arches"
             echo "sidecar_sm_matrix=$sidecar_sm_matrix"
           } >> "$GITHUB_OUTPUT"
@@ -577,13 +614,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen)
+      - name: Install CMake, Ninja, binutils, and Rust toolchain for codegen
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache curl ca-certificates xz-utils binutils
+          rm -rf /var/lib/apt/lists/*
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, cuDNN 9 headers)
         id: kernel-repos-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             third_party/cutlass
             third_party/comfy-kitchen
+            third_party/cudnn-frontend
+            third_party/cudnn-include
           key: kernel-repos-Linux-${{ needs.plan.outputs.kernel_pins_hash }}
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
@@ -606,7 +663,34 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Build per-SM Linux CUDA sidecar
+      - name: Checkout pinned NVIDIA cudnn-frontend (from UPSTREAM-PINS.toml)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cudnn-frontend
+          ref: ${{ needs.plan.outputs.cudnn_frontend_ref }}
+          path: third_party/cudnn-frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch SHA-256 verified cuDNN 9.29.0 headers only (zero libcudnn linkage)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz"
+          expected_sha="2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors -o "$tmp/cudnn.tar.xz" "$url"
+          echo "$expected_sha  $tmp/cudnn.tar.xz" | sha256sum --check --strict -
+          tar -xJf "$tmp/cudnn.tar.xz" -C "$tmp" --wildcards '*/include/*'
+          rm -rf third_party/cudnn-include
+          mkdir -p third_party/cudnn-include
+          cp "$tmp"/cudnn-*/include/*.h third_party/cudnn-include/
+          test -f third_party/cudnn-include/cudnn.h
+
+      - name: Build per-SM Linux CUDA sidecar (CMake + Ninja + POST_BUILD verify_sidecar)
         shell: bash
         env:
           SM: ${{ matrix.sm }}
@@ -614,79 +698,25 @@ jobs:
         run: |
           set -euo pipefail
           nvcc --version
+          cmake --version
+          ninja --version
+          repo_root="$PWD"
           stage="dist/sidecars"
           rm -rf "$stage"
           mkdir -p "$stage"
           out="$stage/libstrassen_kernels_sm${SM}.so"
-          bash ./crates/strassen-kernels/scripts/build_sidecar.sh \
-            --arch "sm${SM}" \
-            --out "$out" \
-            --cutlass-dir "$PWD/third_party/cutlass" \
-            --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
-          chmod 0755 "$out"
-
-          # Verify sole public `kernel_table` export and compiled internal symbols match strassen-publish.yaml.
-          # Use temp files rather than `printf ... | grep -q` to avoid SIGPIPE under `set -o pipefail`.
-          exported_syms_file="$(mktemp)"
-          internal_syms_file="$(mktemp)"
-          trap 'rm -f "$exported_syms_file" "$internal_syms_file"' EXIT
-          nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }' > "$exported_syms_file"
-          if ! grep -Fxq "kernel_table" "$exported_syms_file"; then
-            echo "::error::$out is missing sole public C-ABI export 'kernel_table' for sm${SM}"
-            exit 1
-          fi
-          nm --defined-only "$out" | awk '($2 == "T" || $2 == "t") { print $3 }' > "$internal_syms_file"
-          required_syms=(
-            kernel_table
-            quantize_int8_hadamard
-            quantize_fp8_rowwise
-            gemv_int8_hadamard
-            window_attention_3d
-            neighborhood_attention_3d
-            ck_adaln_layer_norm_bf16
-            ck_adaln_rms_norm_bf16
-            group_norm_silu_pad3d_workspace_bytes
-            group_norm_stats_3d
-            group_norm_silu_pad3d
-            ck_conv3d_fp16
+          (
+            cd crates/strassen-kernels
+            cmake --preset "sm${SM}" \
+              -DCUTLASS_DIR="$repo_root/third_party/cutlass" \
+              -DCOMFY_KITCHEN_DIR="$repo_root/third_party/comfy-kitchen" \
+              -DCUDNN_FRONTEND_DIR="$repo_root/third_party/cudnn-frontend" \
+              -DCUDNN_INCLUDE_DIR="$repo_root/third_party/cudnn-include"
+            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}"
           )
-          if [ "$SM" != "103" ]; then
-            required_syms+=(
-              gemm_int8_mma
-              ck_gemm_int8_mma
-              gemm_w4a8_mma
-              conv3d_int8_mma
-              block_sparse_attention_workspace_bytes
-              block_sparse_attention_int8_mma
-              attention_int8_mma
-              ck_block_sparse_attention_int8_mma
-              ck_attention_int8_mma
-            )
-          fi
-          case "$SM" in
-            90|100) required_syms+=(gemm_int8_tma) ;;
-          esac
-          case "$SM" in
-            90|100|103|120|121) required_syms+=(gemm_fp8_tma) ;;
-          esac
-          case "$SM" in
-            100|103|120|121) required_syms+=(gemm_nvfp4) ;;
-          esac
-          case "$SM" in
-            120|121) required_syms+=(svdquant_quantize svdquant_gemm) ;;
-          esac
-          for sym in "${required_syms[@]}"; do
-            if ! grep -Fxq "$sym" "$internal_syms_file"; then
-              echo "::error::$out is missing expected compiled symbol '$sym' for sm${SM}"
-              exit 1
-            fi
-          done
-
+          cp "crates/strassen-kernels/build/sm${SM}/libstrassen_kernels_sm${SM}.so" "$out"
+          chmod 0755 "$out"
           ldd "$out" || true
-          if ldd "$out" 2>/dev/null | grep -iE 'libpython|libtorch'; then
-            echo "::error::$out unexpectedly links Python or PyTorch"
-            exit 1
-          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
