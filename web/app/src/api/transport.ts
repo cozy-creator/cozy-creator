@@ -29,6 +29,20 @@ export interface HeldMedia {
   release(): void
 }
 
+const PROJECT_RETIRED = Symbol("projectRetired")
+
+/** `AbortError` raised when a project view is retired (e.g. locked), distinct from a transient network abort. */
+export function projectRetired(): DOMException {
+  const error = new DOMException("Project view retired", "AbortError")
+  ;(error as DOMException & { [PROJECT_RETIRED]?: true })[PROJECT_RETIRED] = true
+  return error
+}
+
+/** Whether `error` is a project-retirement abort rather than a transient network/retry cancellation. */
+export function isProjectRetired(error: unknown): boolean {
+  return error instanceof DOMException && (error as DOMException & { [PROJECT_RETIRED]?: true })[PROJECT_RETIRED] === true
+}
+
 /** This tab, as a project's history says who made an edit. */
 export const TAB = crypto.randomUUID().slice(0, 4)
 
@@ -94,9 +108,9 @@ export function sameOrigin(): Transport {
     if (!id) return null
     let state = projects.get(id)
     if (!state) projects.set(id, state = { epoch: 0, blocked: false, active: new AbortController() })
-    if (state.blocked) throw new DOMException("Project view retired", "AbortError")
+    if (state.blocked) throw projectRetired()
     const epoch = state.epoch
-    return { signal: state.active.signal, check: () => { if (state!.blocked || state!.epoch !== epoch) throw new DOMException("Project view retired", "AbortError") } }
+    return { signal: state.active.signal, check: () => { if (state!.blocked || state!.epoch !== epoch) throw projectRetired() } }
   }
   const readOsUser = (status: unknown) => {
     const osUser = (status as { os_user?: unknown } | null)?.os_user
@@ -137,7 +151,7 @@ export function sameOrigin(): Transport {
     retireProject(project) {
       let state = projects.get(project)
       if (!state) projects.set(project, state = { epoch: 0, blocked: false, active: new AbortController() })
-      state.blocked = true; state.epoch++; state.active.abort()
+      state.blocked = true; state.epoch++; state.active.abort(projectRetired())
     },
     allowProject(project) {
       const state = projects.get(project)
@@ -170,6 +184,7 @@ export function sameOrigin(): Transport {
           if (opened === captured) opened = null
           resolveOpened?.(null)
         }
+        project?.check()
         throw error
       }
       if (isInitialStatus) {

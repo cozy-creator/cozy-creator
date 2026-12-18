@@ -8,6 +8,7 @@ import { createPortal } from "react-dom"
 import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
 import { lost } from "../api/outbox"
+import { isProjectRetired } from "../api/transport"
 import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
@@ -116,7 +117,7 @@ function ProjectSync({ id }: { id: string }) {
     if (stateError instanceof ApiError && stateError.status === 404) void queries.invalidateQueries({ queryKey: ["projects"] })
   }, [stateError, queries])
   useEffect(() => {
-    if (canvasError && !lost(canvasError)) say("Couldn't load where the boxes are", canvasError)
+    if (canvasError && !lost(canvasError) && !isProjectRetired(canvasError)) say("Couldn't load where the boxes are", canvasError)
   }, [canvasError])
   useEffect(() => {
     const controller = new AbortController()
@@ -583,7 +584,7 @@ function Canvas({
   const gone = useGone(projectId)
   const { data: read, error } = useQuery({ ...projectQuery(client, stream, projectId ?? ""), enabled: Boolean(projectId) && !gone })
   useMachines(store, read?.machines ?? [])
-  const unread = gone ? { gone } : error && !(read && lost(error)) ? { error } : null
+  const unread = gone ? { gone } : error && !isProjectRetired(error) && !(read && lost(error)) ? { error } : null
   const readable = unread ? null : projectId
   const [query] = useSearchParams()
   const comparing = Boolean(active && readable && read && query.has("compare"))

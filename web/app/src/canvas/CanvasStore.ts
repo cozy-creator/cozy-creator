@@ -3,6 +3,7 @@ import { clampCardBox, type Viewport } from "./board/Camera"
 import { ApiError, type Client, type Write } from "../api/client"
 import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
+import { isProjectRetired, projectRetired } from "../api/transport"
 import type {
   Ahead,
   Asset,
@@ -514,6 +515,11 @@ export class CanvasStore {
     return !this.retired
   }
 
+  /** Aborted when this project view retires (e.g. on lock). */
+  get signal(): AbortSignal {
+    return this.lifecycle.signal
+  }
+
   get hasRead() {
     return this.seen
   }
@@ -677,11 +683,11 @@ export class CanvasStore {
   retire() {
     if (this.retired) return
     this.retired = true
-    this.lifecycle.abort()
+    this.lifecycle.abort(projectRetired())
     for (const pause of this.pauses.values()) clearTimeout(pause)
     this.pauses.clear()
     for (const rec of this.records.values()) {
-      placingOf(rec)?.abort.abort()
+      placingOf(rec)?.abort.abort(projectRetired())
       if (rec.ui.preview) URL.revokeObjectURL(rec.ui.preview.url)
     }
     for (const timer of this.gliding.values()) clearTimeout(timer)
@@ -1735,7 +1741,7 @@ export class CanvasStore {
       readSeq = read.seq
       cards = read.cards
     } catch (error) {
-      if (!lost(error)) say("Couldn't load where the boxes are", error)
+      if (!this.retired && !lost(error) && !isProjectRetired(error)) say("Couldn't load where the boxes are", error)
     }
     const rows = this.serverRows
     const state = this.state
@@ -2798,49 +2804,74 @@ export class CanvasStore {
       if (!off) ended()
       off = true
     }
-    held.catch(() => {})
-    if (!rec?.asset) return end()
+    if (!rec?.asset || this.retired) {
+      held.catch(() => {})
+      return end()
+    }
     const id = rec.id
     const key = rec.localName
-    const edit = this.step(`Added ${what} to ${key}`, [key])
-    let note = 0
-    let asked: string | undefined
-    this.over<VersionMoved>(
-      key,
-      null,
-      async (served, write, show) => {
-        if (asked === undefined) {
-          const source = await held.finally(end)
-          const cur = this.getById(id)
-          const next = cur?.asset && nextVersion(cur.asset, { sha256: source.slice("sha256:".length), field })
-          if (!cur || !next) {
-            say(cur ? `${cur.localName} already has that image` : `Couldn't add ${what} to ${key}: the box is gone`)
-            return null
-          }
-          show(next.row)
+    let owed: (() => void) | undefined
+    try {
+      owed = this.outbox.owing()
+    } catch {
+      held.catch(() => {})
+      return end()
+    }
+    const releaseOwed = () => {
+      owed?.()
+      owed = undefined
+    }
+    void held.then(
+      (source) => {
+        end()
+        const projectId = this.projectId
+        if (this.retired || !projectId) {
+          releaseOwed()
+          return
+        }
+        const cur = this.getById(id)
+        const next = cur?.asset && nextVersion(cur.asset, { sha256: source.slice("sha256:".length), field })
+        if (!cur || !next) {
+          releaseOwed()
+          say(cur ? `${cur.localName} already has that image` : `Couldn't add ${what} to ${key}: the box is gone`)
+          return
+        }
+        const edit = this.step(`Added ${what} to ${cur.localName}`, [cur.localName])
+        let note = 0
+        let failed = false
+        this.over<VersionMoved>(
+          cur.localName,
+          next.row,
+          (served, write) => this.client.addVersion(projectId, served, source, write),
+          "add to",
+          edit,
+          {
+            done: (answer) => {
+              const now = this.getById(id)
+              if (answer.already) dismiss(note)
+              else if (now) this.view(now.localName, answer.number)
+            },
+            refused: () => {
+              failed = true
+              dismiss(note)
+            },
+            gone: () => {
+              failed = true
+              dismiss(note)
+              say(`Couldn't add ${what} to ${key}: the box is gone`)
+            },
+          },
+        )
+        releaseOwed()
+        if (!failed) {
           this.view(cur.localName, next.number)
           note = this.offer(edit, `Added ${what} to ${cur.localName}`)
-          asked = source
         }
-        return this.client.addVersion(this.projectId!, served, asked, write)
       },
-      "add to",
-      edit,
-      {
-        done: (answer) => {
-          const cur = this.getById(id)
-          if (answer.already) dismiss(note)
-          else if (cur) this.view(cur.localName, answer.number)
-        },
-        refused: () => {
-          end()
-          dismiss(note)
-        },
-        gone: () => {
-          end()
-          dismiss(note)
-          say(`Couldn't add ${what} to ${key}: the box is gone`)
-        },
+      (error) => {
+        end()
+        releaseOwed()
+        if (!this.retired && !isProjectRetired(error)) say(`Couldn't add to ${key}`, error)
       },
     )
   }

@@ -27,16 +27,37 @@ export async function hashFile(file: File, signal: AbortSignal, onDone: (done: n
     onDone(Math.min(1, (at + READ_BYTES) / file.size))
     await yieldToPage()
   }
+  signal.throwIfAborted()
   return `sha256:${digest.digest("hex")}`
 }
 
 let line: Promise<unknown> = Promise.resolve()
 
 /** Bytes move one file at a time, on one connection: the page has few to spare. */
-export function inLine<T>(work: () => Promise<T>): Promise<T> {
-  const turn = line.then(work, work)
+export function inLine<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const abortReason = () => signal?.reason ?? new DOMException("Aborted", "AbortError")
+  if (signal?.aborted) return Promise.reject(abortReason())
+  const run = () => {
+    if (signal?.aborted) return Promise.reject(abortReason())
+    return work()
+  }
+  const turn = line.then(run, run)
   line = turn.catch(() => {})
-  return turn
+  if (!signal) return turn
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason())
+    signal.addEventListener("abort", onAbort, { once: true })
+    turn.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
 }
 
 function browserFileSource(file: File): ByteSource {
@@ -102,5 +123,5 @@ export function moveBytes(
     onMoving({ stage: "sending", done: 0 })
     await sendFile(client, file, digest, signal, (done) => onMoving({ stage: "sending", done }), onAttempt, projectId)
     return digest
-  }).finally(() => owed?.())
+  }, signal).finally(() => owed?.())
 }

@@ -1,5 +1,6 @@
 import { ApiError, type Client } from "../api/client"
 import { lost } from "../api/outbox"
+import { projectRetired } from "../api/transport"
 import { hashFile, inLine, sendFile } from "../api/upload"
 import { say } from "../ui/notes"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
@@ -26,6 +27,28 @@ import { mentionsMoved } from "./text"
 const GAP = 32
 /** How long a drop waits for its pictures to decode before it's placed anyway, each then drawn as it's ready. */
 const DECODE_MS = 1500
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  const abortReason = () => signal.reason ?? new DOMException("Aborted", "AbortError")
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(abortReason())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason())
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
+}
 
 function mediaOf(file: File): MediaKind {
   const [type] = file.type.split("/")
@@ -116,7 +139,7 @@ export class Placer {
         // Its step is made when it's sent; what it pushes aside as it's dropped is part of it already.
         const by = edit ?? crypto.randomUUID()
         this.store.addPlacing(key, stem, placingInfo, at, { naming: files.length === 1 && !then, preview: pictures[i]?.url, aspect }, by)
-        void this.run(key, file, placingInfo.abort.signal, at, then, by, !edit)
+        void this.run(key, file, AbortSignal.any([placingInfo.abort.signal, this.store.signal]), at, then, by, !edit)
       })
       top += Math.max(...boxes.map(({ tall }) => tall)) + GAP
     }
@@ -222,22 +245,27 @@ export class Placer {
     say(`${verb} ${names.length === 1 ? names[0] : `${names.length} boxes`}`, undefined, { action: { label: "Undo", run: () => this.store.undo({ edit }) } })
   }
 
-  /** Files dropped on a box with no tool: each its next version, with its slot in the row until it's there. Each takes its step and its turn
-   *  as it's dropped, as a file dropped as a box of its own does once it's named: its bytes go meanwhile, Calcifer there or not. */
+  /** Files dropped on a box with no tool: each its next version, with its slot in the row until it's there. Its bytes upload
+   *  outside the outbox (aborted if the project view retires), and the version action is queued once they are held. */
   join(files: File[], name: string) {
-    const kind = this.store.get(name)?.asset?.kind
+    const asset = this.store.get(name)?.asset
+    if (!this.store.active || !asset) return
+    const kind = asset.kind
+    const signal = this.store.signal
     for (const file of files) {
       if (kind && file.type && file.type.split("/")[0] !== kind) {
         say(`${name} is ${an(kind)} ${kind} box, so it can't take ${file.name}`)
         continue
       }
-      const signal = new AbortController().signal
       const held = inLine(async () => {
+        signal.throwIfAborted()
         const projectId = await this.project()
+        signal.throwIfAborted()
         const digest = await hashFile(file, signal, () => {})
+        signal.throwIfAborted()
         if (!this.store.holdsFile(digest.slice("sha256:".length))) await this.reaching(() => sendFile(this.client, file, digest, signal, () => {}, () => {}, projectId), signal)
         return digest
-      })
+      }, signal)
       this.store.dropVersion(name, file.name, mediaOf(file), held, this.store.joining(name))
     }
   }
@@ -269,7 +297,8 @@ export class Placer {
     try {
       await this.project()
       signal.throwIfAborted()
-      const bytes = inLine(() => this.hashAndSend(key, file, signal))
+      const bytes = inLine(() => this.hashAndSend(key, file, signal), signal)
+      bytes.catch(() => {})
       const named = this.store.whenNamed(key, signal)
       await Promise.race([named, bytes.then(() => named)])
       signal.throwIfAborted()
@@ -286,7 +315,7 @@ export class Placer {
         if (!(error instanceof ApiError && error.body.code === "file_not_held")) throw error
         const digest = await bytes
         const again = this.store.outbox.owing()
-        await inLine(() => this.send(key, file, digest, signal)).finally(again)
+        await inLine(() => this.send(key, file, digest, signal), signal).finally(again)
         const name = await this.ask(key, Promise.resolve(digest), dropped, edit, own, signal)
         then?.(name)
       }
@@ -314,9 +343,10 @@ export class Placer {
         if (!asked) {
           let digest: string
           try {
-            digest = await bytes
-            await this.store.whenNamed(key, placing)
+            digest = await raceAbort(bytes, signal)
+            await this.store.whenNamed(key, AbortSignal.any([placing, signal]))
             placing.throwIfAborted()
+            signal.throwIfAborted()
           } catch (error) {
             // Cancelled before it went: refused, never tried again.
             throw placing.aborted ? new Error("Cancelled") : error
@@ -362,6 +392,7 @@ export class Placer {
   /** Bytes go again each time they can't reach Calcifer, for as long as it's away: what's dropped meanwhile goes when it's back. */
   private async reaching(work: () => Promise<void>, signal: AbortSignal) {
     for (let tries = 1; ; tries++) {
+      signal.throwIfAborted()
       try {
         return await work()
       } catch (error) {
@@ -373,11 +404,11 @@ export class Placer {
 
   /** One setup for all pending imports. Credentials stay in the local setup form, outside the outbox. */
   private project(): Promise<string> {
-    if (!this.store.active) return Promise.reject(new DOMException("Project view retired", "AbortError"))
+    if (!this.store.active) return Promise.reject(projectRetired())
     if (this.store.projectId) return Promise.resolve(this.store.projectId)
     this.made ??= this.hooks.create().then(
       ({ id, code, said }) => {
-        if (!this.store.active) throw new DOMException("Project view retired", "AbortError")
+        if (!this.store.active) throw projectRetired()
         this.store.projectId = id
         for (const line of said ?? []) say(line)
         this.hooks.adopt(id, code ?? "")
