@@ -61,7 +61,7 @@ registerHooks({
   },
 })
 
-const { canHaveTakeDetails, extractTakeDetails, formatModelRefLabel } = await import("../src/canvas/takeDetails.ts")
+const { canHaveTakeDetails, extractTakeDetails, formatModelRefLabel } = await import("../src/canvas/takeDetailsData.ts")
 const { clampedSelectionPoint, dragScrollVelocity, wheelDeltaPx } = await import("../src/canvas/dragSelectScroll.ts")
 const { collectFocusReferences } = await import("../src/canvas/referenceColumn.ts")
 
