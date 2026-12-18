@@ -559,7 +559,16 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
         && compute_pool != 3
         && input.supported_degrees.contains(&compute_pool);
     let queue_depth = input.ready_queue_depth.max(1);
-    let te_penalty_ms = input.te_reclaim_penalty_ms.max(0.0);
+    // Owner decision (2026-12-18, cl-1435): only penalize reclaiming a dedicated TE GPU when
+    // `compute_pool` is itself a supported Ulysses degree (e.g. `7` on 8x nodes). On 4x nodes
+    // where `compute_pool = 3` is unsupported, applying `te_reclaim_penalty_ms` artificially
+    // pushes short 5s H3 clips from `width = 4` down to `width = 2`. Clean non-TE preference for
+    // smaller widths (`w <= compute_pool`) is still enforced strictly by `best_contiguous_range`.
+    let te_penalty_ms = if compute_pool_is_supported {
+        input.te_reclaim_penalty_ms.max(0.0)
+    } else {
+        0.0
+    };
 
     let mut candidates: Vec<u32> = input
         .supported_degrees
@@ -668,11 +677,11 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
             .unwrap_or(1);
     }
 
-    // Untimed fallback: if any contiguous non-TE compute range is idle now, pick the widest
-    // candidate that fits without blocking behind untimed work (`cl-1187`). When all non-TE
-    // compute GPUs are busy, pick the widest non-TE compute candidate so queued shots and
-    // lookahead prepare for full latency-first width (`cl-1418`).
-    let has_idle_non_te_range = |w: u32| -> bool {
+    // Untimed fallback: if any contiguous compute range is idle now, pick the widest candidate
+    // that fits without blocking behind untimed work (`cl-1187`). When `compute_pool` is a
+    // supported Ulysses degree (e.g. `7` on 8x nodes), stay on non-TE compute GPUs; on 4x nodes
+    // where `compute_pool = 3` is unsupported, allow full 4-GPU width (`cl-1435`).
+    let has_idle_range = |w: u32, avoid_te: bool| -> bool {
         let count = w as usize;
         if count == 0 || count > raw_free.len() {
             return false;
@@ -680,20 +689,28 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
         (0..=raw_free.len() - count).any(|start| {
             (start..start + count).all(|d| {
                 !out_of_service.get(d).copied().unwrap_or(false)
-                    && !input.dedicated_te_gpus.contains(&(d as i32))
+                    && (!avoid_te || !input.dedicated_te_gpus.contains(&(d as i32)))
                     && matches!((raw_free[d], input.ready_ms), (Some(f), Some(r)) if f <= r)
             })
         })
     };
-    let non_te: Vec<u32> = candidates
-        .iter()
-        .copied()
-        .filter(|&w| w <= compute_pool)
-        .collect();
-    let pool = if !non_te.is_empty() { non_te } else { candidates };
+    let pool = if compute_pool_is_supported {
+        let non_te: Vec<u32> = candidates
+            .iter()
+            .copied()
+            .filter(|&w| w <= compute_pool)
+            .collect();
+        if !non_te.is_empty() {
+            non_te
+        } else {
+            candidates
+        }
+    } else {
+        candidates
+    };
     pool.iter()
         .copied()
-        .filter(|&w| has_idle_non_te_range(w))
+        .filter(|&w| has_idle_range(w, compute_pool_is_supported))
         .max()
         .or_else(|| pool.into_iter().max())
         .unwrap_or(1)
