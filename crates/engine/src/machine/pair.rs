@@ -3,7 +3,7 @@
 //!
 //! Offers live strictly in memory (never written to disk), expire by monotonic [`Instant`],
 //! use constant-time secret comparison, invalidate after [`MAX_FAILED_ATTEMPTS`] failed claim
-//! attempts, and are consumed atomically upon valid Ed25519 proof of possession.
+//! attempts, and are consumed atomically upon valid ML-DSA-65 proof of possession.
 use std::{
     collections::VecDeque,
     io,
@@ -76,7 +76,7 @@ impl StoreState {
 /// Why a `POST /v1/pair/claim` request was refused.
 #[derive(Debug)]
 pub(crate) enum ClaimError {
-    /// Unknown/mismatched secret, malformed input, invalid Ed25519 signature, or invalidated offer.
+    /// Unknown/mismatched secret, malformed input, invalid ML-DSA-65 signature, or invalidated offer.
     Invalid,
     /// The secret matched a recently expired offer (`410 pair_expired`).
     Expired,
@@ -128,8 +128,8 @@ impl PairingStore {
         state.active.iter().map(|offer| offer.expires_at_ms).max()
     }
 
-    /// Removes the peer matching `public_key` (`VerifiedActor::public_key`, 32-byte actor key
-    /// for either `ML-DSA-65` or legacy `Ed25519`) from `keys/peers.json` and reloads `keys`.
+    /// Removes the peer matching `public_key` (`VerifiedActor::public_key`, 32-byte SHA-256
+    /// actor key of its FIPS 204 `ML-DSA-65` verifying key) from `keys/peers.json` and reloads `keys`.
     pub(crate) fn remove_peer_by_key(
         &self,
         public_key: &[u8; 32],
@@ -262,7 +262,7 @@ impl PairingStore {
         })
     }
 
-    /// Redeems a single-use pairing offer, verifies Ed25519 proof of key possession bound to
+    /// Redeems a single-use pairing offer, verifies ML-DSA-65 proof of key possession bound to
     /// `worker_id`, `fingerprint`, and `secret`, atomically persists the peer to
     /// `~/.cozy/keys/peers.json`, and reloads `keys`.
     pub(crate) fn claim(

@@ -82,7 +82,21 @@ fn human(ctx: &Context, list: &MachineList, out: &mut impl Write) -> io::Result<
         )?;
     }
     for hub in &list.signed_out {
-        writeln!(out, "hub {hub}: not logged in; `{}`", ctx.config.login(hub))?;
+        let legacy = api::config::Origin::parse(hub).is_ok_and(|origin| {
+            matches!(
+                api::hub::DeviceKey::inspect(&origin.device_key(&ctx.home)),
+                api::hub::DeviceKeyFile::LegacyEd25519
+            )
+        });
+        match legacy {
+            true => writeln!(
+                out,
+                "hub {hub}: {}; `{}`",
+                api::hub::LEGACY_KEY_HINT,
+                ctx.config.login(hub)
+            )?,
+            false => writeln!(out, "hub {hub}: not logged in; `{}`", ctx.config.login(hub))?,
+        }
     }
     let rows = rows(ctx, list);
     if rows.is_empty() {
@@ -1038,6 +1052,47 @@ mod tests {
         assert!(
             rendered.contains("resident gpu 0") && rendered.contains("abcdef012345 (gpu)"),
             "expected resident GPU entry in rendered machine show:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn machine_list_shows_legacy_ed25519_upgrade_hint_when_signed_out() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        std::fs::create_dir_all(home.keys()).unwrap();
+        let hub = api::config::Origin::parse("https://tensorhub.com").unwrap();
+        let legacy_v1 = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "hub": hub.as_str(),
+            "email": "alice@example.com",
+            "device_key_id": "dk_legacy",
+            "private_key": URL_SAFE_NO_PAD.encode([0x42u8; 32]),
+        }))
+        .unwrap();
+        std::fs::write(hub.device_key(&home), legacy_v1).unwrap();
+
+        let ctx = Context::new(
+            false,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home,
+                user_home: dir.path().into(),
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let mut list = listing();
+        list.signed_out.push(hub.to_string());
+        let mut bytes = Vec::new();
+        assert_eq!(print(&ctx, &list, &mut bytes).unwrap(), ExitCode::SUCCESS);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains(api::hub::LEGACY_KEY_HINT),
+            "expected legacy upgrade hint in machine ls output:\n{text}"
         );
     }
 }

@@ -26,6 +26,10 @@ buy_credits: string | null, device_key: string | null, email: string | null,
  */
 key_refused?: boolean,
 /**
+ * Why this computer's key is not accepted (for example, a retired legacy Ed25519 key).
+ */
+key_refused_reason?: string | null,
+/**
  * The Hub accepts this computer's key.
  */
 logged_in: boolean, orgs: Array<string>, };

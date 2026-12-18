@@ -233,7 +233,7 @@ pub mod path {
     pub const GPUS: &str = "/v1/gpus";
     /// `POST` by this machine's owner: mints a short-lived single-use pairing token (`cozy-pair://v1/...`).
     pub const PAIR_OFFER: &str = "/v1/pair/offer";
-    /// `POST` unauthenticated over pinned TLS: redeems a single-use pairing token with Ed25519 proof of possession.
+    /// `POST` unauthenticated over pinned TLS: redeems a single-use pairing token with ML-DSA-65 proof of possession.
     pub const PAIR_CLAIM: &str = "/v1/pair/claim";
     /// `POST` with a peer's machine-scope cap: removes the caller's own key from this machine's `peers.json`.
     pub const PAIR_LEAVE: &str = "/v1/pair/leave";

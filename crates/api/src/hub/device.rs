@@ -28,6 +28,21 @@ const CAPABILITY_ALG: &str = "ML-DSA-65";
 const KEPT_VERSION: u32 = 2;
 /// A Bearer this close to its expiry is minted again rather than sent.
 const MARGIN: u64 = 30;
+/// Human-readable hint shown when a retired legacy Ed25519 device key is found on disk.
+pub const LEGACY_KEY_HINT: &str = "legacy key expired — sign in to upgrade to ML-DSA-65";
+
+/// Outcome of inspecting a Hub's persisted device-key file on disk.
+pub enum DeviceKeyFile {
+    /// No device-key file exists at the path.
+    Missing,
+    /// A valid FIPS 204 `ML-DSA-65` device key is present and loaded.
+    Valid(DeviceKey),
+    /// A legacy Ed25519 (v1, `algorithm: "ed25519"`, or 32-byte) device key exists and must be
+    /// replaced via fresh ML-DSA-65 enrollment.
+    LegacyEd25519,
+    /// A file exists on disk, but is unreadable, corrupted, or not a valid ML-DSA-65 device key.
+    Unusable(Error),
+}
 
 /// A device key and the account it signs in, as kept in its file (mode 0600).
 pub struct DeviceKey {
@@ -55,7 +70,49 @@ struct Kept {
 }
 
 impl DeviceKey {
-    pub(crate) fn load(path: &Path) -> Result<Self, Error> {
+    /// Inspects a Hub's persisted device-key file on disk, distinguishing a missing file, a valid
+    /// FIPS 204 `ML-DSA-65` key, a retired legacy Ed25519 key, and any other unreadable/corrupted
+    /// file.
+    pub fn inspect(path: &Path) -> DeviceKeyFile {
+        let raw = match std::fs::read(path) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DeviceKeyFile::Missing,
+            Err(e) => {
+                return DeviceKeyFile::Unusable(Error::Credential(format!(
+                    "{}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        match Self::read(&raw, &path.display().to_string()) {
+            Ok(key) => DeviceKeyFile::Valid(key),
+            Err(_) if Self::is_legacy_ed25519_bytes(&raw) => DeviceKeyFile::LegacyEd25519,
+            Err(e) => DeviceKeyFile::Unusable(e),
+        }
+    }
+
+    /// Returns `true` only when `path` holds a valid, loadable FIPS 204 `ML-DSA-65` device key.
+    pub fn is_valid_on_disk(path: &Path) -> bool {
+        matches!(Self::inspect(path), DeviceKeyFile::Valid(_))
+    }
+
+    fn is_legacy_ed25519_bytes(raw: &[u8]) -> bool {
+        let Ok(mut kept) = serde_json::from_slice::<Kept>(raw) else {
+            return false;
+        };
+        let decoded_len = unb64(&kept.private_key)
+            .map(Zeroizing::new)
+            .map(|bytes| bytes.len());
+        kept.private_key.zeroize();
+        kept.version == 1
+            || kept
+                .algorithm
+                .as_deref()
+                .is_some_and(|alg| alg.eq_ignore_ascii_case("ed25519"))
+            || decoded_len == Some(32)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, Error> {
         let raw = Zeroizing::new(
             std::fs::read(path)
                 .map_err(|e| Error::Credential(format!("{}: {e}", path.display())))?,
@@ -69,7 +126,12 @@ impl DeviceKey {
             .map_err(|e| Error::Credential(format!("{what}: {e}")))?;
         let decoded = unb64(&kept.private_key).map(Zeroizing::new);
         kept.private_key.zeroize();
-        if kept.version == 1 {
+        if kept.version == 1
+            || kept
+                .algorithm
+                .as_deref()
+                .is_some_and(|alg| alg.eq_ignore_ascii_case("ed25519"))
+        {
             return Err(Error::Credential(format!(
                 "{what}: legacy Ed25519 device keys are no longer supported; run `cozy login` to enroll a new ML-DSA-65 device key"
             )));
@@ -212,20 +274,24 @@ impl UserSession {
     }
 
     /// This computer's session at `hub`: its device key and the Bearer kept beside it. Refused
-    /// when it holds no key there, `login` (asked only then) signing it in.
+    /// when it holds no valid ML-DSA-65 key there, `login` (asked only then) signing it in.
     pub fn open(
         hub: &Origin,
         home: &Home,
         login: impl FnOnce() -> String,
     ) -> Result<Self, Refusal> {
         let path = hub.device_key(home);
-        if !path.exists() {
-            let message = format!("this computer is not signed in to {hub}");
-            return Err(Refusal::credential("not_logged_in", message).next(login()));
-        }
-        match DeviceKey::load(&path) {
-            Ok(key) => Ok(Self::new(key, Some(hub.bearer(home)))),
-            Err(e) => Err(e.refusal(login)),
+        match DeviceKey::inspect(&path) {
+            DeviceKeyFile::Valid(key) => Ok(Self::new(key, Some(hub.bearer(home)))),
+            DeviceKeyFile::Missing => {
+                let message = format!("this computer is not signed in to {hub}");
+                Err(Refusal::credential("not_logged_in", message).next(login()))
+            }
+            DeviceKeyFile::LegacyEd25519 => {
+                let message = format!("this computer is not signed in to {hub} ({LEGACY_KEY_HINT})");
+                Err(Refusal::credential("not_logged_in", message).next(login()))
+            }
+            DeviceKeyFile::Unusable(e) => Err(e.refusal(login)),
         }
     }
 
@@ -718,5 +784,68 @@ mod tests {
         assert_eq!(login_bearer.device_key_id, "dk_mldsa65");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn device_key_inspect_and_user_session_open_treat_legacy_ed25519_as_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        let hub = Origin::parse("https://hub.example").unwrap();
+        let key_path = hub.device_key(&home);
+
+        // Missing file -> Missing, not valid.
+        assert!(matches!(DeviceKey::inspect(&key_path), DeviceKeyFile::Missing));
+        assert!(!DeviceKey::is_valid_on_disk(&key_path));
+
+        std::fs::create_dir_all(home.keys()).unwrap();
+
+        // Legacy v1 Ed25519 key -> LegacyEd25519, not valid, UserSession::open returns not_logged_in + hint.
+        let legacy_v1 = serde_json::to_vec(&json!({
+            "version": 1,
+            "hub": "https://hub.example",
+            "email": "alice@example.com",
+            "device_key_id": "dk_legacy",
+            "private_key": URL_SAFE_NO_PAD.encode([0x42u8; 32]),
+        }))
+        .unwrap();
+        std::fs::write(&key_path, &legacy_v1).unwrap();
+        assert!(matches!(DeviceKey::inspect(&key_path), DeviceKeyFile::LegacyEd25519));
+        assert!(!DeviceKey::is_valid_on_disk(&key_path));
+        let err = match UserSession::open(&hub, &home, || "cozy login".into()) {
+            Ok(_) => panic!("expected legacy v1 key to be treated as signed out"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "not_logged_in");
+        assert!(
+            err.message.contains(LEGACY_KEY_HINT),
+            "expected legacy hint in refusal, got: {}",
+            err.message
+        );
+
+        // v2 with raw 32-byte key -> LegacyEd25519.
+        let raw_32 = serde_json::to_vec(&json!({
+            "version": 2,
+            "algorithm": "ml-dsa-65",
+            "hub": "https://hub.example",
+            "email": "alice@example.com",
+            "device_key_id": "dk_raw32",
+            "private_key": URL_SAFE_NO_PAD.encode([0x11u8; 32]),
+        }))
+        .unwrap();
+        std::fs::write(&key_path, &raw_32).unwrap();
+        assert!(matches!(DeviceKey::inspect(&key_path), DeviceKeyFile::LegacyEd25519));
+
+        // Corrupted JSON -> Unusable, not valid.
+        std::fs::write(&key_path, b"{corrupt").unwrap();
+        assert!(matches!(DeviceKey::inspect(&key_path), DeviceKeyFile::Unusable(_)));
+        assert!(!DeviceKey::is_valid_on_disk(&key_path));
+
+        // Overwriting with a valid ML-DSA-65 key -> Valid and UserSession::open succeeds.
+        let fresh = sample_device_key();
+        fresh.save(&key_path).expect("overwrite legacy/corrupt key with ML-DSA-65");
+        assert!(DeviceKey::is_valid_on_disk(&key_path));
+        let session = UserSession::open(&hub, &home, || "cozy login".into())
+            .expect("open session after replacing legacy key");
+        assert_eq!(session.key().id, fresh.id);
     }
 }

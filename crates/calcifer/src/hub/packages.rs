@@ -112,10 +112,12 @@ pub(super) async fn info(
 /// A release's publish warnings (a pin of its org's own package since yanked, or with a newer
 /// release), as the Hub tells the package's owner; none for anyone else.
 async fn warned(api: &Api, hub: &Origin, org: &str, name: &str, release: &str) -> Result<Vec<String>, Refusal> {
-    if !hub.device_key(api.machines.hubs.home()).exists() {
-        return Ok(vec![]);
-    }
-    let status = signed_in(api, hub)?.get_package_finalization(org, name, release).await;
+    let client = match signed_in(api, hub) {
+        Ok(client) => client,
+        Err(e) if e.0.kind == Kind::Credential => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    let status = client.get_package_finalization(org, name, release).await;
     match status.map_err(|e| refusal(hub, e).0) {
         Ok(status) => Ok(status.warnings),
         Err(e) if matches!(e.kind, Kind::Forbidden | Kind::Credential | Kind::NotFound) => Ok(vec![]),

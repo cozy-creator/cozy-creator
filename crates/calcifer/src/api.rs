@@ -843,7 +843,7 @@ async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Ref
         version: ::api::VERSION.into(),
         os: std::env::consts::OS.into(),
         local_usable: platform::Os::CURRENT.local_inference(),
-        signed_in: hub.device_key(api.machines.hubs.home()).exists(),
+        signed_in: ::api::hub::DeviceKey::is_valid_on_disk(&hub.device_key(api.machines.hubs.home())),
         heap_bytes: platform::heap::held(),
         home: api.machines.user_home.clone(),
         os_user: crate::loopback::own().map(ToString::to_string).unwrap_or_default(),

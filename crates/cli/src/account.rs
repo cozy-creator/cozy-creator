@@ -71,8 +71,15 @@ pub(crate) async fn login(ctx: &Context, args: Login) -> Result<ExitCode, Error>
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let now: Account = calcifer.get_query("/v1/account", &at(hub)).await?;
-    if now.logged_in && now.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)) {
+    let now: Option<Account> = match calcifer.get_query("/v1/account", &at(hub)).await {
+        Ok(account) => Some(account),
+        Err(e) if e.kind == Kind::Credential => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(now) = now
+        && now.logged_in
+        && now.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email))
+    {
         return signed_in(ctx, &calcifer, hub, now, "already signed in").await;
     }
     let Proven::SignIn(account) = prove(ctx, &calcifer, hub, Purpose::SignIn, Some(email)).await? else {
@@ -225,7 +232,13 @@ pub(crate) async fn whoami(ctx: &Context, _args: Whoami) -> Result<ExitCode, Err
                 record = record.note(format!("Buy credits at {buy}"));
             }
         }
-        (false, true) => record = record.field("login", "this computer's key is no longer accepted"),
+        (false, true) => {
+            let reason = account
+                .key_refused_reason
+                .as_deref()
+                .unwrap_or("this computer's key is no longer accepted");
+            record = record.field("login", reason);
+        }
         (false, false) => record = record.field("login", "not signed in"),
     }
     record.print(ctx);

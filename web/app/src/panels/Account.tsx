@@ -55,7 +55,7 @@ function CodeEntry({ sent, onDone, onAgain }: { sent: Code; onDone: (code: strin
 }
 
 /** AuthKit's own form, for signing in and signing up alike: a new email makes the account, which then needs a name. */
-function SignIn({ onSignedIn, keyRefused }: { onSignedIn: () => void; keyRefused: boolean }) {
+function SignIn({ onSignedIn, keyRefused, keyRefusedReason }: { onSignedIn: () => void; keyRefused: boolean; keyRefusedReason?: string | null }) {
   const { client } = useConnection()
   const [otpActive, setOtpActive] = useState(false)
   const [auth] = useState(() => signInClient(client, setOtpActive))
@@ -63,7 +63,11 @@ function SignIn({ onSignedIn, keyRefused }: { onSignedIn: () => void; keyRefused
   useReloadHold(otpActive)
   return (
     <>
-      {keyRefused && <p className="warn">This computer was signed out from another computer, so the Hub no longer accepts its key. Sign in again.</p>}
+      {keyRefused && (
+        <p className="warn">
+          {keyRefusedReason ?? "This computer was signed out from another computer, so the Hub no longer accepts its key. Sign in again."}
+        </p>
+      )}
       <AuthProvider client={auth} autoStart={false}>
         <AuthUiProvider appearance={appearance(now)} messages={messages}>
           <ContactSignIn hideProviders onSignedIn={onSignedIn} />
@@ -220,7 +224,7 @@ export function Account() {
   return (
     <DrawerFrame title="Account">
       <Failure error={error} lead="Couldn't get your account from the Hub" />
-      {who && !who.logged_in && <SignIn keyRefused={Boolean(who.key_refused)} onSignedIn={changed} />}
+      {who && !who.logged_in && <SignIn keyRefused={Boolean(who.key_refused)} keyRefusedReason={who.key_refused_reason} onSignedIn={changed} />}
       {who?.logged_in && !who.account && <NameAccount onNamed={changed} />}
       {signedIn && (
         <>

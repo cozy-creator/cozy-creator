@@ -309,10 +309,10 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/pair/claim:
     post:
-      summary: Redeem a single-use pairing token over pinned TLS with Ed25519 proof of possession.
+      summary: Redeem a single-use pairing token over pinned TLS with ML-DSA-65 proof of possession.
       description: >-
         Unauthenticated (`security: [{}]`) over the machine's pinned-TLS listener. Verifies the
-        single-use secret in constant time, verifies the Ed25519 signature bound to `worker_id`,
+        single-use secret in constant time, verifies the FIPS 204 ML-DSA-65 signature bound to `worker_id`,
         the machine's TLS leaf fingerprint, and the secret bytes, consumes the offer, atomically
         persists the peer into `keys/peers.json`, and reloads authorized keys immediately.
       operationId: pair_claim
@@ -1635,9 +1635,9 @@ components:
       required: [secret, public_key, signature]
       properties:
         secret: {type: string, description: Unpadded base64url 32-byte pairing secret.}
-        public_key: {type: string, description: Unpadded base64url 32-byte Ed25519 verifying key.}
+        public_key: {type: string, description: Unpadded base64url 1952-byte FIPS 204 ML-DSA-65 verifying key.}
         device_name: {type: string, description: Human-readable device name recorded in peers.json.}
-        signature: {type: string, description: 'Unpadded base64url Ed25519 signature over `"cozy-pair-claim/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.'}
+        signature: {type: string, description: 'Unpadded base64url 3309-byte FIPS 204 ML-DSA-65 signature over `"cozy-pair-claim/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.'}
     PairClaimResponse:
       type: object
       required: [worker_id, tier]

@@ -1243,7 +1243,7 @@ mod tests {
                 expected_sha256: Some(expected_sha.clone()),
                 interface_doc: sample_interface(),
                 wit_version: Some("strassen:v1@0.1.0".into()),
-                signature: Some(json!({ "alg": "ed25519", "sig": "deadbeef" })),
+                signature: Some(json!({ "alg": "ml-dsa-65", "sig": "deadbeef" })),
                 origin: Some("local".into()),
             })
             .unwrap();

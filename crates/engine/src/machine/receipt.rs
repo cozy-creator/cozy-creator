@@ -311,12 +311,6 @@ impl Measured<'_> {
 /// The attested facts, as compared across a same-boot restart.
 fn same_attestation(before: &[u8], after: &[u8], refresh_local_gpu: bool) -> io::Result<bool> {
     fn facts(raw: &[u8]) -> io::Result<BTreeMap<&'static str, String>> {
-        #[derive(serde::Deserialize, Default)]
-        #[serde(default)]
-        struct Auth {
-            control_public_key_ed25519_b64url: String,
-            media_token_sha256: Vec<String>,
-        }
         #[derive(serde::Deserialize)]
         struct Uuid {
             device_uuid: String,
@@ -326,24 +320,14 @@ fn same_attestation(before: &[u8], after: &[u8], refresh_local_gpu: bool) -> io:
             pod_boot_id: String,
             tls_certificate_der_base64: String,
             #[serde(default)]
-            observed_record_owner_auth: Auth,
-            #[serde(default)]
             runtime_gpus: Vec<Uuid>,
         }
         let a: Attested = serde_json::from_slice(raw)?;
-        let mut tokens = a.observed_record_owner_auth.media_token_sha256;
-        tokens.sort();
         let mut gpus: Vec<_> = a.runtime_gpus.into_iter().map(|g| g.device_uuid).collect();
         gpus.sort();
         Ok(BTreeMap::from([
             ("boot", a.pod_boot_id),
             ("leaf", a.tls_certificate_der_base64),
-            (
-                "owner",
-                a.observed_record_owner_auth
-                    .control_public_key_ed25519_b64url,
-            ),
-            ("tokens", tokens.join(",")),
             ("gpus", gpus.join(",")),
         ]))
     }
