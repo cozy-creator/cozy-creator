@@ -19,10 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use moss_image::{
-    LayoutRegion, MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE,
-    MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MossImageGenerateRequest, MossImagePipeline,
-    compile_layout_prompt,
-    load_moss_loras_from_checkpoint, resolve_moss_edit_dimensions, resolve_moss_lora_component,
+    LayoutRegion, MOSS_CONTROL_DEFAULT_GUIDANCE, MOSS_CONTROL_DEFAULT_STEPS, MOSS_CONTROL_NEGATIVE,
+    MOSS_CONTROL_VISION_MAX_PIXELS, MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_STEPS,
+    MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES,
+    MossImageGenerateRequest, MossImagePipeline, compile_layout_prompt,
+    load_moss_loras_from_checkpoint, prepare_moss_control_rgb, resolve_moss_edit_dimensions,
+    resolve_moss_lora_component,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,7 +40,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::resolve_inherited_canvas_aspect;
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery,
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage,
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_hidden_states_with_client,
 };
 use crate::media_io::{
@@ -482,6 +484,11 @@ impl MossImageRequestExtras {
         MOSS_EDIT_DEFAULT_STEPS
     }
 
+    /// Default MOSS-Image control LoRA step count (`30`, thedeoxen's workflows).
+    pub const fn default_control_steps() -> usize {
+        MOSS_CONTROL_DEFAULT_STEPS
+    }
+
     /// Mode-aware default step count (`30` for edit with references, `50` for text-to-image).
     pub const fn default_steps_for_mode(is_edit: bool) -> usize {
         if is_edit {
@@ -501,6 +508,16 @@ impl MossImageRequestExtras {
         MOSS_EDIT_DEFAULT_GUIDANCE
     }
 
+    /// Default MOSS-Image control LoRA CFG guidance scale (`4.0`, thedeoxen's workflows).
+    pub const fn default_control_guidance() -> f32 {
+        MOSS_CONTROL_DEFAULT_GUIDANCE
+    }
+
+    /// Default MOSS-Image control LoRA negative prompt when the user leaves `negative_prompt` empty.
+    pub const fn default_control_negative() -> &'static str {
+        MOSS_CONTROL_NEGATIVE
+    }
+
     /// Mode-aware default CFG guidance scale (`4.0` for edit with references, `3.0` for T2I).
     pub const fn default_guidance_for_mode(is_edit: bool) -> f32 {
         if is_edit {
@@ -510,14 +527,32 @@ impl MossImageRequestExtras {
         }
     }
 
-    /// Default step count for this request (`30` when `references` is non-empty, else `50`).
+    /// Default step count for this request (`30` for edit or control, else `50`).
     pub fn resolved_default_steps(&self) -> usize {
-        Self::default_steps_for_mode(self.is_edit())
+        if self.is_control() {
+            Self::default_control_steps()
+        } else {
+            Self::default_steps_for_mode(self.is_edit())
+        }
     }
 
-    /// Default CFG guidance scale for this request (`4.0` when `references` is non-empty, else `3.0`).
+    /// Default CFG guidance scale for this request (`4.0` for edit or control, else `3.0`).
     pub fn resolved_default_guidance(&self) -> f32 {
-        Self::default_guidance_for_mode(self.is_edit())
+        if self.is_control() {
+            Self::default_control_guidance()
+        } else {
+            Self::default_guidance_for_mode(self.is_edit())
+        }
+    }
+
+    /// Effective negative prompt for this request: defaults to [`MOSS_CONTROL_NEGATIVE`] when a
+    /// control map is active and the caller did not supply a non-empty negative prompt.
+    pub fn resolved_negative_prompt<'a>(&self, user_negative: &'a str) -> &'a str {
+        if self.is_control() && user_negative.trim().is_empty() {
+            MOSS_CONTROL_NEGATIVE
+        } else {
+            user_negative
+        }
     }
 
     /// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default
@@ -766,8 +801,8 @@ pub fn load_moss_image_lora_set(
 
 /// Fetch and validate real MOSS-Image Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` IPC
 /// or precomputed `.safetensors` override (refusing silent fallback!).
-fn prepare_moss_image_conditioning_with_client(
-    prompt: &str,
+fn prepare_moss_image_query_with_client(
+    query: &LlmHiddenStateQuery,
     expected_hidden_dim: usize,
     llm_cfg: &LlmClientConfig,
     client: &mut Option<CozyLlamaClient>,
@@ -777,7 +812,7 @@ fn prepare_moss_image_conditioning_with_client(
         llm_cfg,
         client,
         precomputed_override,
-        &LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim)),
+        query,
         "MOSS-Image Qwen3.5-9B hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
@@ -845,26 +880,32 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         media.weight = extras.denoise as f32;
         ref_media.push(media);
     }
+    let is_edit = extras.is_edit();
+    let is_control = extras.is_control();
     let mut first_ref_dims: Option<(u32, u32)> = None;
-    for (_, src) in &extras.references {
-        let (w, h, rgb) = src.decode_rgb()?;
-        if first_ref_dims.is_none() {
-            first_ref_dims = Some((w, h));
+    // Control adapters (thedeoxen's ai-toolkit LoRAs) lay out references differently from
+    // `edit_lora` and read control maps only — never push mentioned subject references ahead of
+    // control maps when a control map is active (`packages/moss-image` `control` vs `edit`).
+    if !is_control {
+        for (_, src) in &extras.references {
+            let (w, h, rgb) = src.decode_rgb()?;
+            if first_ref_dims.is_none() {
+                first_ref_dims = Some((w, h));
+            }
+            ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
         }
-        ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
     let mut first_ctrl_dims: Option<(u32, u32)> = None;
+    let mut decoded_controls: Vec<(&MossControlInput, u32, u32, Vec<u8>)> =
+        Vec::with_capacity(extras.controls.len());
     for ctrl in &extras.controls {
         let (w, h, rgb) = ctrl.image.decode_rgb()?;
         if first_ctrl_dims.is_none() {
             first_ctrl_dims = Some((w, h));
         }
-        let mut media = ReferenceMedia::image(ctrl.kind.reference_role(), rgb, w, h);
-        media.weight = ctrl.strength;
-        ref_media.push(media);
+        decoded_controls.push((ctrl, w, h, rgb));
     }
 
-    let is_edit = extras.is_edit();
     let (effective_width, effective_height) = extras.resolve_effective_dimensions(
         params.width,
         params.height,
@@ -872,21 +913,49 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         first_ctrl_dims,
         init_dims,
     )?;
-    let effective_steps = if is_edit && !extras.explicit_steps {
-        MossImageRequestExtras::default_edit_steps()
+
+    // Control maps (pose/depth/canny/lineart/sketch) are sized to the full output canvas (no 512 px
+    // cap) for the t=0 reference KV cache, and area-resampled to at most 384² for Qwen3.5 vision
+    // conditioning (`Picture N: <|vision_start|>...<|vision_end|>` in both positive and negative).
+    let mut control_vlm_images: Vec<LlmRgbImage> = Vec::with_capacity(decoded_controls.len());
+    for (ctrl, w, h, rgb) in decoded_controls {
+        let sized_rgb =
+            prepare_moss_control_rgb(&rgb, w, h, effective_width, effective_height)?;
+        let (vrgb, vw, vh) = strassen_media::resize::downsample_rgb8_max_pixels(
+            &sized_rgb,
+            effective_width as usize,
+            effective_height as usize,
+            MOSS_CONTROL_VISION_MAX_PIXELS,
+        )
+        .map_err(|e| Error::Config(e.to_string()))?;
+        control_vlm_images.push(LlmRgbImage::new(vw as u32, vh as u32, vrgb)?);
+        let mut media = ReferenceMedia::image(
+            ctrl.kind.reference_role(),
+            sized_rgb,
+            effective_width,
+            effective_height,
+        );
+        media.weight = ctrl.strength;
+        ref_media.push(media);
+    }
+
+    let effective_steps = if (is_edit || is_control) && !extras.explicit_steps {
+        extras.resolved_default_steps()
     } else {
         params.steps
     };
-    let effective_guidance = if is_edit && !extras.explicit_guidance {
-        MossImageRequestExtras::default_edit_guidance()
+    let effective_guidance = if (is_edit || is_control) && !extras.explicit_guidance {
+        extras.resolved_default_guidance()
     } else {
         params.guidance_scale
     };
+    let effective_negative = extras.resolved_negative_prompt(&params.negative_prompt);
 
-    // 2. Substitute `MOSS_UPSCALE_PROMPT` when `upscale` has an empty prompt; in edit mode
-    //    mentions are already rendered by Calcifer's binder (`xs-253`), while T2I compiles layout JSON.
+    // 2. Substitute `MOSS_UPSCALE_PROMPT` when `upscale` has an empty prompt; in edit/control mode
+    //    pass caption text directly (mentions are already rendered by Calcifer's binder, and control
+    //    LoRAs read a caption rather than layout JSON), while T2I compiles layout JSON.
     let base_prompt = resolve_moss_effective_prompt(&params.prompt, extras);
-    let compiled_prompt = if is_edit {
+    let compiled_prompt = if is_edit || is_control {
         base_prompt
     } else {
         compile_layout_prompt(
@@ -904,14 +973,25 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
     let eff_llm_cfg = llm_cfg.with_env_defaults();
     let needs_live_llm = eff_llm_cfg.precomputed_safetensors.is_none()
         && (eff_llm_cfg.endpoint.is_some() || eff_llm_cfg.auto_spawn);
-    let same_pos_neg = use_cfg && compiled_prompt == params.negative_prompt;
+    let same_pos_neg = use_cfg && compiled_prompt == effective_negative;
+    let pos_q = LlmHiddenStateQuery::moss_image_qwen35_with_pictures(
+        &compiled_prompt,
+        control_vlm_images.clone(),
+        Some(expected_dim),
+    );
+    let neg_q = (use_cfg && !same_pos_neg).then(|| {
+        LlmHiddenStateQuery::moss_image_qwen35_with_pictures(
+            effective_negative,
+            control_vlm_images,
+            Some(expected_dim),
+        )
+    });
 
     // Check stage memoization BEFORE checking out `cozy-llama` / triggering VRAM relief so
     // repeated prompts / seed sweeps / edits return cached conditioning in 0 ms without waking TE.
     let (cached_pos, pos_pending) = if needs_live_llm
         && let Some(memo) = eff_llm_cfg.stage_memo.0.as_ref()
     {
-        let pos_q = LlmHiddenStateQuery::moss_image_qwen35(&compiled_prompt, Some(expected_dim));
         let (hit, pending) = memo.lookup_or_claim_bf16(&eff_llm_cfg, &pos_q);
         if let Some(ref hs) = hit {
             crate::stage_memo::check_memo_hidden_dim(hs, Some(expected_dim))?;
@@ -920,14 +1000,11 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
     } else {
         (None, None)
     };
-    let (cached_neg, neg_pending) = if use_cfg
-        && !same_pos_neg
+    let (cached_neg, neg_pending) = if let Some(ref nq) = neg_q
         && needs_live_llm
         && let Some(memo) = eff_llm_cfg.stage_memo.0.as_ref()
     {
-        let neg_q =
-            LlmHiddenStateQuery::moss_image_qwen35(&params.negative_prompt, Some(expected_dim));
-        let (hit, pending) = memo.lookup_or_claim_bf16(&eff_llm_cfg, &neg_q);
+        let (hit, pending) = memo.lookup_or_claim_bf16(&eff_llm_cfg, nq);
         if let Some(ref hs) = hit {
             crate::stage_memo::check_memo_hidden_dim(hs, Some(expected_dim))?;
         }
@@ -962,8 +1039,8 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
             let (pos, pos_computed) = match cached_pos_opt.take() {
                 Some(hit) => (hit, false),
                 None => (
-                    prepare_moss_image_conditioning_with_client(
-                        &compiled_prompt,
+                    prepare_moss_image_query_with_client(
+                        &pos_q,
                         expected_dim,
                         active_llm_cfg,
                         client,
@@ -980,8 +1057,8 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
                 match cached_neg_opt.take() {
                     Some(hit) => (Some(hit), false),
                     None => (
-                        Some(prepare_moss_image_conditioning_with_client(
-                            &params.negative_prompt,
+                        Some(prepare_moss_image_query_with_client(
+                            neg_q.as_ref().expect("neg_q built when use_cfg && !same_pos_neg"),
                             expected_dim,
                             active_llm_cfg,
                             client,
@@ -1056,8 +1133,8 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         );
         gen_req.task = task;
         gen_req.prompt = Some(compiled_prompt.clone());
-        gen_req.neg_prompt = (!params.negative_prompt.is_empty())
-            .then(|| params.negative_prompt.clone());
+        gen_req.neg_prompt =
+            (!effective_negative.is_empty()).then(|| effective_negative.to_owned());
         gen_req.guidance = effective_guidance.max(1.0);
         gen_req.seed = img_seed;
         gen_req.turbo = params.turbo;
@@ -1333,13 +1410,16 @@ impl<'de> Deserialize<'de> for MossImageAppRequest {
             "moss-image",
         )
         .map_err(serde::de::Error::custom)?;
-        if extras.is_edit() {
+        if extras.is_edit() || extras.is_control() {
             if !extras.explicit_steps {
-                params.steps = MossImageRequestExtras::default_edit_steps();
+                params.steps = extras.resolved_default_steps();
             }
             if !extras.explicit_guidance {
-                params.guidance_scale = MossImageRequestExtras::default_edit_guidance();
+                params.guidance_scale = extras.resolved_default_guidance();
             }
+        }
+        if extras.is_control() && params.negative_prompt.trim().is_empty() {
+            params.negative_prompt = MOSS_CONTROL_NEGATIVE.to_owned();
         }
         Ok(Self { params, extras })
     }
@@ -1454,13 +1534,16 @@ impl ModelApp for MossImageApp {
             ModelFamily::MossImage,
             meta.variant_name,
         )?;
-        if extras.is_edit() {
+        if extras.is_edit() || extras.is_control() {
             if !extras.explicit_steps {
-                params.steps = MossImageRequestExtras::default_edit_steps();
+                params.steps = extras.resolved_default_steps();
             }
             if !extras.explicit_guidance {
-                params.guidance_scale = MossImageRequestExtras::default_edit_guidance();
+                params.guidance_scale = extras.resolved_default_guidance();
             }
+        }
+        if extras.is_control() && params.negative_prompt.trim().is_empty() {
+            params.negative_prompt = MOSS_CONTROL_NEGATIVE.to_owned();
         }
         if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
             return Err(format!(
@@ -2242,6 +2325,55 @@ mod tests {
         assert_eq!(extras.controls.len(), 1);
         assert_eq!(extras.controls[0].kind, MossControlKind::Depth);
         assert!((extras.controls[0].strength - 0.85).abs() < 1e-6);
+        assert_eq!(extras.resolved_default_steps(), MOSS_CONTROL_DEFAULT_STEPS);
+        assert!(
+            (extras.resolved_default_guidance() - MOSS_CONTROL_DEFAULT_GUIDANCE).abs() < 1e-6
+        );
+        assert_eq!(extras.resolved_negative_prompt(""), MOSS_CONTROL_NEGATIVE);
+        assert_eq!(extras.resolved_negative_prompt("   "), MOSS_CONTROL_NEGATIVE);
+        assert_eq!(extras.resolved_negative_prompt("blurry"), "blurry");
+
+        // Verify `MossImageApp::parse_request` populates control defaults (30 steps, CFG 4.0,
+        // `MOSS_CONTROL_NEGATIVE`) and honors explicit overrides.
+        let meta = PrepareMeta {
+            application: "moss_image:app",
+            variant_name: "moss-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let (ctrl_req, _, _) = MossImageApp::parse_request(
+            "generate",
+            &json!({
+                "prompt": "brutalist concrete gallery",
+                "control": [{ "kind": "pose", "image": "control.0.image" }]
+            }),
+            &staged,
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(ctrl_req.params.steps, MOSS_CONTROL_DEFAULT_STEPS);
+        assert!(
+            (ctrl_req.params.guidance_scale - MOSS_CONTROL_DEFAULT_GUIDANCE).abs() < 1e-6
+        );
+        assert_eq!(ctrl_req.params.negative_prompt, MOSS_CONTROL_NEGATIVE);
+
+        let (ctrl_override_req, _, _) = MossImageApp::parse_request(
+            "generate",
+            &json!({
+                "prompt": "brutalist concrete gallery",
+                "steps": 24,
+                "guidance": 3.5,
+                "negative_prompt": "custom neg",
+                "control": [{ "kind": "pose", "image": "control.0.image" }]
+            }),
+            &staged,
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(ctrl_override_req.params.steps, 24);
+        assert!((ctrl_override_req.params.guidance_scale - 3.5).abs() < 1e-6);
+        assert_eq!(ctrl_override_req.params.negative_prompt, "custom neg");
 
         // 2. Verify `MossImagePipeline::resolve_endpoint` chooses `MossEndpoint::Control`!
         let mut gen_req = MossImageGenerateRequest::text_to_image(1024, 1024, 30);

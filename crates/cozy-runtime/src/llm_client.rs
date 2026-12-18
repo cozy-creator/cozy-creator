@@ -1511,9 +1511,33 @@ impl LlmHiddenStateQuery {
         prompt: impl Into<String>,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
+        Self::moss_image_qwen35_with_pictures(prompt, Vec::new(), expected_hidden_dim)
+    }
+
+    /// Build a `moss-image` Qwen3.5-9B `FinalNorm` (`layers = []`) hidden-state request with
+    /// optional inline control pictures (`Picture {n}: <__media__>` ahead of the prompt inside
+    /// the user turn, which `libmtmd` expands to `<|vision_start|>…<|vision_end|>` for ai-toolkit
+    /// control LoRAs / ComfyUI `TextEncodeMOSSImageEdit`).
+    ///
+    /// When `images` is empty, produces the exact text-only MOSS-Image prompt template
+    /// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n`.
+    pub fn moss_image_qwen35_with_pictures(
+        prompt: impl Into<String>,
+        images: Vec<LlmRgbImage>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let mut heads = String::new();
+        for idx in 1..=images.len() {
+            heads.push_str(&format!("Picture {idx}: <__media__>"));
+        }
+        let raw_prompt = prompt.into();
+        let clean_prompt = if images.is_empty() {
+            raw_prompt
+        } else {
+            raw_prompt.replace("<__media__>", "")
+        };
         let formatted = format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
-            prompt.into()
+            "<|im_start|>user\n{heads}{clean_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
         Self {
             prompt: formatted,
@@ -1534,7 +1558,7 @@ impl LlmHiddenStateQuery {
             return_image_pad_mask: false,
             dtype: None,
             max_layer: None,
-            images: Vec::new(),
+            images,
             expected_hidden_dim,
         }
     }
@@ -8140,9 +8164,21 @@ mod tests {
         assert!(!moss.add_special_tokens);
         assert!(moss.parse_special);
         assert_eq!(moss.max_length, Some(4096));
+        assert!(moss.images.is_empty());
         assert_eq!(
             moss.prompt,
             "<|im_start|>user\nceramic vase<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        let moss_ctrl = LlmHiddenStateQuery::moss_image_qwen35_with_pictures(
+            "ballet dancer <__media__> pose",
+            vec![LlmRgbImage::new(8, 8, vec![64; 8 * 8 * 3]).unwrap()],
+            Some(4096),
+        );
+        assert_eq!(moss_ctrl.images.len(), 1);
+        assert_eq!(moss_ctrl.max_length, Some(4096));
+        assert_eq!(
+            moss_ctrl.prompt,
+            "<|im_start|>user\nPicture 1: <__media__>ballet dancer  pose<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
 
         // 5. Zero silent fallback across all 4 resolvers when no endpoint / precomputed file is set.

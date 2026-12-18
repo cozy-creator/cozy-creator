@@ -37,8 +37,10 @@ pub use model::{
     MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImageGenerateRequest,
     MossImagePipeline, MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock,
     TextProjection, build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions,
-    moss_joint_positions, moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
-    moss_timestep_sinusoidal_bf16, moss_vae_config, prepare_moss_reference_rgb,
+    moss_image_positions_with_offset, moss_joint_positions, moss_joint_positions_with_offset,
+    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
+    moss_text_positions_with_offset, moss_timestep_sinusoidal_bf16, moss_vae_config,
+    prepare_moss_control_rgb, prepare_moss_reference_rgb,
 };
 pub use strassen::scheduler::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
@@ -59,11 +61,21 @@ pub const MOSS_DEFAULT_UNCOND_SKIP: [usize; 1] = [22];
 pub const MOSS_DEFAULT_STEPS: usize = 50;
 /// Default inference step count for MOSS-Image-Edit (`30`).
 pub const MOSS_EDIT_DEFAULT_STEPS: usize = 30;
+/// Default inference step count for MOSS-Image control LoRAs (`30`, thedeoxen's workflows).
+pub const MOSS_CONTROL_DEFAULT_STEPS: usize = 30;
 pub const MOSS_MAX_STEPS: usize = 200;
 /// Default CFG guidance scale for text-to-image (`3.0`).
 pub const MOSS_DEFAULT_GUIDANCE: f32 = 3.0;
 /// Default CFG guidance scale for MOSS-Image-Edit (`4.0`).
 pub const MOSS_EDIT_DEFAULT_GUIDANCE: f32 = 4.0;
+/// Default CFG guidance scale for MOSS-Image control LoRAs (`4.0`, thedeoxen's workflows).
+pub const MOSS_CONTROL_DEFAULT_GUIDANCE: f32 = 4.0;
+/// Default negative prompt for MOSS-Image control LoRAs when the caller leaves `negative_prompt`
+/// empty (`packages/moss-image/moss_image/__init__.py::CONTROL_NEGATIVE`).
+pub const MOSS_CONTROL_NEGATIVE: &str = "worst quality, bad anatomy, watermark, jpeg artifact";
+/// Maximum pixel area (`384²`) fed to Qwen3.5's vision tower for MOSS-Image control conditioning
+/// (`packages/moss-image/moss_image/model.py::GLIMPSE_PIXELS`, ComfyUI `TextEncodeMOSSImageEdit`).
+pub const MOSS_CONTROL_VISION_MAX_PIXELS: usize = 384 * 384;
 /// Default target area in binary megapixels (`1024²`) when MOSS-Image dimensions are omitted
 /// (owner decision 2026-12-13: `2.0` MP, within MOSS-Image's optimal 1–2 MP range).
 pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = 2.0;

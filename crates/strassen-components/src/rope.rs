@@ -144,13 +144,31 @@ pub fn flux3_4d_positions(
     positions
 }
 
-/// MOSS-Image 4D `(r, f, h, w)` RoPE coordinates for `text_len` text tokens: `[0, 0..text_len, 0, 0]`.
-pub fn moss_text_positions(text_len: usize) -> Vec<[f32; 4]> {
-    (0..text_len).map(|f| [0.0, f as f32, 0.0, 0.0]).collect()
+/// MOSS-Image 4D `(r, f, h, w)` RoPE coordinates for `text_len` text tokens shifted by `f_offset`
+/// on the `f` axis: `[0, (0..text_len) + f_offset, 0, 0]`.
+///
+/// - `f_offset = 0` (`Moss-Image-Edit` / T2I): text occupies `0..text_len`.
+/// - `f_offset = -(text_len as i64)` (`ai-toolkit` / `index_timestep_zero_isolated` control LoRAs):
+///   text occupies `-text_len..0` so the target image sits at `f = 0` beside its `t = 0` references.
+pub fn moss_text_positions_with_offset(text_len: usize, f_offset: i64) -> Vec<[f32; 4]> {
+    (0..text_len)
+        .map(|f| [0.0, (f as i64 + f_offset) as f32, 0.0, 0.0])
+        .collect()
 }
 
-/// MOSS-Image 4D `(r, f, h, w)` RoPE coordinates for a centered target image grid with `r = 0, f = text_len`.
-pub fn moss_image_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f32; 4]> {
+/// MOSS-Image 4D `(r, f, h, w)` RoPE coordinates for `text_len` text tokens: `[0, 0..text_len, 0, 0]`.
+pub fn moss_text_positions(text_len: usize) -> Vec<[f32; 4]> {
+    moss_text_positions_with_offset(text_len, 0)
+}
+
+/// MOSS-Image 4D `(r, f, h, w)` RoPE coordinates for a centered target image grid with
+/// `r = 0, f = text_len + f_offset`.
+pub fn moss_image_positions_with_offset(
+    rows: usize,
+    cols: usize,
+    text_len: usize,
+    f_offset: i64,
+) -> Vec<[f32; 4]> {
     let mut out = Vec::with_capacity(rows * cols);
     let h_center = if rows > 0 {
         (rows - 1) as f32 * 0.5
@@ -162,7 +180,7 @@ pub fn moss_image_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f
     } else {
         0.0
     };
-    let f_val = text_len as f32;
+    let f_val = (text_len as i64 + f_offset) as f32;
     for r in 0..rows {
         let h = (r as f32) - h_center;
         for c in 0..cols {
@@ -173,11 +191,28 @@ pub fn moss_image_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f
     out
 }
 
+/// MOSS-Image 4D `(r, f, h, w)` RoPE coordinates for a centered target image grid with `r = 0, f = text_len`.
+pub fn moss_image_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f32; 4]> {
+    moss_image_positions_with_offset(rows, cols, text_len, 0)
+}
+
+/// MOSS-Image joint 4D `(r, f, h, w)` coordinates in `[image, text]` single-stream order shifted
+/// by `f_offset` on the `f` axis (`-(text_len as i64)` for `ai-toolkit` control LoRAs, `0` for
+/// `Moss-Image-Edit` / T2I).
+pub fn moss_4d_positions_with_offset(
+    rows: usize,
+    cols: usize,
+    text_len: usize,
+    f_offset: i64,
+) -> Vec<[f32; 4]> {
+    let mut out = moss_image_positions_with_offset(rows, cols, text_len, f_offset);
+    out.extend(moss_text_positions_with_offset(text_len, f_offset));
+    out
+}
+
 /// MOSS-Image joint 4D `(r, f, h, w)` coordinates in `[image, text]` single-stream order.
 pub fn moss_4d_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f32; 4]> {
-    let mut out = moss_image_positions(rows, cols, text_len);
-    out.extend(moss_text_positions(text_len));
-    out
+    moss_4d_positions_with_offset(rows, cols, text_len, 0)
 }
 
 /// MOSS-Image 4D `(r, f, h, w)` coordinates for reference image grids (`r = 1 + i`, `f = 0`, centered `(h, w)`).
@@ -278,6 +313,12 @@ mod tests {
         assert_eq!(moss[0], [0.0, 3.0, -0.5, -0.5]);
         assert_eq!(moss[4], [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(moss[6], [0.0, 2.0, 0.0, 0.0]);
+        let moss_ctrl = moss_4d_positions_with_offset(2, 2, 3, -3);
+        assert_eq!(moss_ctrl.len(), 7);
+        assert_eq!(moss_ctrl[0], [0.0, 0.0, -0.5, -0.5]);
+        assert_eq!(moss_ctrl[3], [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(moss_ctrl[4], [0.0, -3.0, 0.0, 0.0]);
+        assert_eq!(moss_ctrl[6], [0.0, -1.0, 0.0, 0.0]);
         let moss_ref = moss_reference_positions(&[(1, 3)]);
         assert_eq!(moss_ref[0], [1.0, 0.0, 0.0, -1.0]);
         assert_eq!(moss_ref[2], [1.0, 0.0, 0.0, 1.0]);
