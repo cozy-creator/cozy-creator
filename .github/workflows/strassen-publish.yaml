@@ -64,7 +64,12 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       sm_arches: ${{ steps.resolve.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
+      llama_cuda_arches: ${{ steps.resolve.outputs.llama_cuda_arches }}
+      llama_cuda_arches_slug: ${{ steps.resolve.outputs.llama_cuda_arches_slug }}
+      kernel_pins_hash: ${{ steps.resolve.outputs.kernel_pins_hash }}
+      linux_sidecar_matrix: ${{ steps.resolve.outputs.linux_sidecar_matrix }}
       windows_sms: ${{ steps.resolve.outputs.windows_sms }}
+      windows_sidecar_matrix: ${{ steps.resolve.outputs.windows_sidecar_matrix }}
       reuse_sidecars_from: ${{ steps.resolve.outputs.reuse_sidecars_from }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -150,9 +155,10 @@ jobs:
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
           version="${tag:-${ws_version}+g${sha8}}"
-          supported=$(<crates/strassen/linux-sm.txt)
+          supported="$(tr -d '[:space:]' < crates/strassen/linux-sm.txt)"
           arches="${INPUT_SM_ARCHES:-$supported}"
-          echo "windows_sms=$(<crates/strassen/windows-sm.txt)" >> "$GITHUB_OUTPUT"
+          windows_sms="$(tr -d '[:space:]' < crates/strassen/windows-sm.txt)"
+          echo "windows_sms=$windows_sms" >> "$GITHUB_OUTPUT"
           IFS=',' read -r -a requested <<< "$arches"
           for sm in "${requested[@]}"; do
             case ",$supported," in
@@ -161,12 +167,76 @@ jobs:
             esac
           done
           sm_arches_slug="${arches//,/-}"
+
+          # Normalize CMAKE_CUDA_ARCHITECTURES identically to strassen-rc-dev.yaml (103 -> 100 PTX,
+          # 121 -> 120 PTX) so both workflows share the exact same prebuilt llama.cpp and ccache keys (xs-259).
+          need_100_ptx=0
+          need_120_ptx=0
+          norm_sm_list=()
+          for sm in "${requested[@]}"; do
+            case "$sm" in
+              103) need_100_ptx=1; sm="100" ;;
+              121) need_120_ptx=1; sm="120" ;;
+            esac
+            seen=0
+            if [ "${#norm_sm_list[@]}" -gt 0 ]; then
+              for existing in "${norm_sm_list[@]}"; do
+                if [ "$existing" = "$sm" ]; then
+                  seen=1
+                  break
+                fi
+              done
+            fi
+            if [ "$seen" -eq 0 ]; then
+              norm_sm_list+=("$sm")
+            fi
+          done
+          cuda_arch_list=()
+          last_idx=$(( ${#norm_sm_list[@]} - 1 ))
+          for i in "${!norm_sm_list[@]}"; do
+            sm="${norm_sm_list[$i]}"
+            if [ "$i" -eq "$last_idx" ] || { [ "$sm" = "100" ] && [ "$need_100_ptx" -eq 1 ]; } || { [ "$sm" = "120" ] && [ "$need_120_ptx" -eq 1 ]; }; then
+              cuda_arch_list+=("${sm}")
+            else
+              cuda_arch_list+=("${sm}-real")
+            fi
+          done
+          llama_cuda_arches="$(IFS=';'; echo "${cuda_arch_list[*]}")"
+          llama_cuda_arches_slug="${llama_cuda_arches//;/_}"
+
+          # Hash pinned external kernel refs so all parallel per-SM sidecar shards share one cache key (xs-259).
+          kernel_pins_hash="$(awk '
+            /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+              repo = $2; next
+            }
+            repo != "" && /^[[:space:]]*ref:[[:space:]]*/ {
+              ref = $2; gsub(/["\047]/, "", ref); print repo "=" ref; repo = ""
+            }
+          ' .github/workflows/strassen-publish.yaml | LC_ALL=C sort -u | sha256sum | cut -c1-16)"
+
+          linux_sidecar_matrix="$(python3 -c '
+          import json, sys
+          sms = [s for s in sys.argv[1].split(",") if s]
+          arches = [
+              {"name": "linux-x86_64", "runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu", "arch_slug": "linux-x86_64"},
+              {"name": "linux-aarch64", "runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "arch_slug": "linux-aarch64"},
+          ]
+          include = [{**a, "sm": sm} for a in arches for sm in sms]
+          print(json.dumps({"include": include}, separators=(",", ":")))
+          ' "$arches")"
+          windows_sidecar_matrix="$(python3 -c 'import json, sys; print(json.dumps([s for s in sys.argv[1].split(",") if s]))' "$windows_sms")"
+
           {
             echo "tag=$tag"
             echo "publishing=$publishing"
             echo "version=$version"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
+            echo "llama_cuda_arches=$llama_cuda_arches"
+            echo "llama_cuda_arches_slug=$llama_cuda_arches_slug"
+            echo "kernel_pins_hash=$kernel_pins_hash"
+            echo "linux_sidecar_matrix=$linux_sidecar_matrix"
+            echo "windows_sidecar_matrix=$windows_sidecar_matrix"
             echo "reuse_sidecars_from=$reuse_sidecars_from"
           } >> "$GITHUB_OUTPUT"
           echo "Strassen build plan: version=$version publishing=$publishing tag=${tag:-<dry-run>} linux_sms=$arches reuse_sidecars_from=${reuse_sidecars_from:-<none>}" \
@@ -280,7 +350,6 @@ jobs:
             gnu_triplet: aarch64-linux-gnu
     env:
       CARGO_TERM_COLOR: always
-      CARGO_BUILD_JOBS: '4'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -334,7 +403,7 @@ jobs:
             build-llama/llama.cpp/src
             build-llama/llama.cpp/ggml/include
             build-llama/llama.cpp/tools/mtmd
-          key: llama-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+          key: llama-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
 
       - name: Restore ccache for llama.cpp CUDA compilation
         if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
@@ -342,16 +411,16 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
-            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
+            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-
 
       - name: Build patched llama.cpp CUDA shared libraries and cozy-llama
         id: build-llama
         shell: bash
         env:
-          SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+          CUDA_ARCHES: ${{ needs.plan.outputs.llama_cuda_arches }}
           TARGET: ${{ matrix.target }}
           GNU_TRIPLET: ${{ matrix.gnu_triplet }}
           LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
@@ -364,51 +433,6 @@ jobs:
         run: |
           set -euo pipefail
           nvcc --version
-
-          # Filter CMAKE_CUDA_ARCHITECTURES to architectures accepted by pinned llama.cpp CMake
-          # (`103` runs via `100` PTX forward-compat; `121` runs via `120` PTX forward-compat)
-          # while Strassen sidecars compile native SASS for all 8 SMs (`80..121`).
-          # Use -real (SASS-only) for every SM except the last (and `100`/`120` when carrying
-          # PTX forward-compat for `103`/`121`).
-          IFS=',' read -r -a raw_sm_list <<< "$SM_ARCHES"
-          need_100_ptx=0
-          need_120_ptx=0
-          sm_list=()
-          for sm in "${raw_sm_list[@]}"; do
-            case "$sm" in
-              103)
-                need_100_ptx=1
-                sm="100"
-                ;;
-              121)
-                need_120_ptx=1
-                sm="120"
-                ;;
-            esac
-            seen=0
-            if [ "${#sm_list[@]}" -gt 0 ]; then
-              for existing in "${sm_list[@]}"; do
-                if [ "$existing" = "$sm" ]; then
-                  seen=1
-                  break
-                fi
-              done
-            fi
-            if [ "$seen" -eq 0 ]; then
-              sm_list+=("$sm")
-            fi
-          done
-          cuda_arch_list=()
-          last_idx=$(( ${#sm_list[@]} - 1 ))
-          for i in "${!sm_list[@]}"; do
-            sm="${sm_list[$i]}"
-            if [ "$i" -eq "$last_idx" ] || { [ "$sm" = "100" ] && [ "$need_100_ptx" -eq 1 ]; } || { [ "$sm" = "120" ] && [ "$need_120_ptx" -eq 1 ]; }; then
-              cuda_arch_list+=("${sm}")
-            else
-              cuda_arch_list+=("${sm}-real")
-            fi
-          done
-          CUDA_ARCHES="$(IFS=';'; echo "${cuda_arch_list[*]}")"
           echo "Using CMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHES} (prebuilt_cache_hit=${LLAMA_PREBUILT_HIT:-false})"
 
           skip_if_built="0"
@@ -429,7 +453,7 @@ jobs:
           SKIP_IF_BUILT="$skip_if_built" \
           CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHES" \
           LLAMA_BUILD_ROOT="$PWD/build-llama" \
-          JOBS=4 \
+          JOBS="$(nproc)" \
           bash ./crates/llm/scripts/build_llama_cuda.sh
 
           if [ "$skip_if_built" != "1" ]; then
@@ -566,7 +590,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Linux CUDA cozy-llama bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -576,13 +600,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  build-native:
+  build-native-linux:
     name: native (${{ matrix.name }})
     needs: [plan, build-llama-linux]
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-llama-linux.result == 'success' }}
-    runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container && matrix.container.image || null }}
-    timeout-minutes: ${{ matrix.timeout || 90 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       attestations: write
       contents: read
@@ -592,74 +615,19 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            runner: ubuntu-24.04
-            container:
-              image: quay.io/pypa/manylinux_2_28_x86_64
             target: x86_64-unknown-linux-gnu
-            cuda: true
             archive: tar.gz
           - name: linux-aarch64
-            runner: ubuntu-24.04-arm
-            container:
-              image: quay.io/pypa/manylinux_2_28_aarch64
             target: aarch64-unknown-linux-gnu
-            cuda: true
             archive: tar.gz
-          - name: windows-x86_64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            cuda: true
-            archive: zip
-            timeout: 180
-          - name: macos-aarch64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            cuda: false
-            archive: tar.gz
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_BUILD_JOBS: '4'
     steps:
-      - name: Enable Windows longpaths
-        if: runner.os == 'Windows'
-        shell: bash
-        run: git config --global core.longpaths true
-
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain inside manylinux container
-        if: ${{ matrix.container.image != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          else
-            rustup toolchain install "$toolchain" --profile minimal
-            rustup default "$toolchain"
-          fi
-          rustc --version
-          cargo --version
-
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: strassen-native-${{ matrix.target }}
-
       - name: Download prebuilt Linux CUDA cozy-llama bundle
-        if: ${{ runner.os == 'Linux' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: strassen-llama-${{ matrix.name }}
           path: llama-bundle
 
       - name: Package Linux CUDA cozy-llama runtime archive
-        if: runner.os == 'Linux'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -677,7 +645,7 @@ jobs:
           [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
 
           # Verify bundled cozy-llama + llama.cpp shared libs via ELF DT_NEEDED
-          # (manylinux_2_28 lacks CUDA 13.2/glibc 2.39; full ldd + --self-check ran in build-llama-linux).
+          # (full ldd + --self-check under CUDA 13.2 ran in build-llama-linux).
           shopt -s nullglob
           for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
             [ -L "$bin" ] && continue
@@ -704,6 +672,63 @@ jobs:
           tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
           (cd dist && sha256sum "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
           rm -rf "$stage"
+
+      - name: Attest native runtime archive
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}
+
+      - name: Upload native runtime artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-native-${{ matrix.name }}
+          path: |
+            dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}
+            dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  # Windows and macOS native builds are completely independent of `build-llama-linux` and start
+  # immediately after `plan` in parallel with Linux llama and per-SM sidecars (xs-259).
+  build-native-desktop:
+    name: native (${{ matrix.name }})
+    needs: [plan]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout || 90 }}
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            cuda: true
+            archive: zip
+            timeout: 180
+          - name: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cuda: false
+            archive: tar.gz
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Enable Windows longpaths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-native-${{ matrix.target }}
 
       - name: Restore/save prebuilt patched llama.cpp CUDA libraries (Windows)
         id: llama-win-cache
@@ -1156,36 +1181,40 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Fan out per-(arch, SM) Linux CUDA sidecar compilation across parallel runners (xs-259),
+  # sharing one pinned CUTLASS + comfy-kitchen + cozy-runtime cache across all shards.
   build-sidecars-linux:
-    name: sidecars (${{ matrix.name }})
+    name: sidecar (${{ matrix.name }} sm${{ matrix.sm }})
     needs: [plan]
     if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
     runs-on: ${{ matrix.runner }}
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
-    timeout-minutes: 120
+    timeout-minutes: 45
     permissions:
       attestations: write
       contents: read
       id-token: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: linux-x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            arch_slug: linux-x86_64
-          - name: linux-aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            arch_slug: linux-aarch64
+      matrix: ${{ fromJson(needs.plan.outputs.linux_sidecar_matrix) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
+      - name: Cache pinned kernel repositories (cozy-runtime, CUTLASS, comfy-kitchen)
+        id: kernel-repos-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            third_party/cozy-runtime
+            third_party/cutlass
+            third_party/comfy-kitchen
+          key: kernel-repos-Linux-${{ needs.plan.outputs.kernel_pins_hash }}
+
       - name: Checkout pinned cozy-runtime kernels
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: cozy-creator/cozy-runtime
@@ -1195,6 +1224,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NVIDIA/cutlass
@@ -1204,6 +1234,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned Comfy-Org comfy-kitchen (v0.2.44)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Comfy-Org/comfy-kitchen
@@ -1212,7 +1243,131 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Build per-SM Linux CUDA sidecars
+      - name: Build per-SM Linux CUDA sidecar
+        shell: bash
+        env:
+          SM: ${{ matrix.sm }}
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+          STRASSEN_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          nvcc --version
+          mkdir -p dist
+
+          # Builds full per-SM CUDA sidecar (elementwise/cuDNN/VAE + pinned cozy-runtime
+          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM + comfy-kitchen v0.2.44 na3d/Sol/Sage).
+          # Invoke via `bash` in case actions/checkout REST fallback drops +x.
+          out="dist/libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so"
+          bash ./crates/strassen/scripts/build_sidecar.sh \
+            --arch "sm${SM}" \
+            --out "$out" \
+            --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
+            --cutlass-dir "$PWD/third_party/cutlass" \
+            --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
+          chmod 0755 "$out"
+
+          # Verify expected quantized/CUTLASS/comfy-kitchen symbols were compiled into the sidecar.
+          exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
+          required_syms=(
+            cozy_int8_rotate_quantize
+            strassen_fp8_quantize
+            strassen_int8_gemv
+            strassen_window_attention_na3d
+            strassen_na3d
+            strassen_ck_adaln_bf16
+            strassen_ck_rms_adaln_bf16
+            strassen_ck_group_norm_pad3d_workspace_bytes
+            strassen_ck_group_norm_stats3d
+            strassen_ck_group_norm_pad3d
+            strassen_ck_cutlass_conv3d_fp16
+          )
+          if [ "$SM" != "103" ]; then
+            required_syms+=(
+              cozy_int8_mma_sync_gemm
+              strassen_ck_int8_gemm
+              strassen_w4a8_gemm
+              strassen_conv8
+              strassen_attn_sol_workspace_bytes
+              strassen_attn_sol_bf16
+              strassen_attn_int8_dense_bf16
+              strassen_comfy_kitchen_sol_bf16
+              strassen_comfy_kitchen_sage_int8_bf16
+            )
+          fi
+          case "$SM" in
+            90|100) required_syms+=(strassen_int8_tma_gemm) ;;
+          esac
+          case "$SM" in
+            90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
+          esac
+          case "$SM" in
+            100|103|120|121) required_syms+=(strassen_nvfp4_gemm) ;;
+          esac
+          case "$SM" in
+            120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
+          esac
+          for sym in "${required_syms[@]}"; do
+            if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
+              echo "::error::$out is missing expected exported symbol '$sym' for sm${SM}"
+              exit 1
+            fi
+          done
+
+          # Verify zero Python / PyTorch linkage.
+          ldd "$out" || true
+          if ldd "$out" 2>/dev/null | grep -iE 'libpython|libtorch'; then
+            echo "::error::$out unexpectedly links Python or PyTorch"
+            exit 1
+          fi
+
+          (cd dist && sha256sum "libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so" > "libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so.sha256")
+
+      - name: Attest Linux per-SM sidecar
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/libstrassen_kernels_sm${{ matrix.sm }}-${{ matrix.arch_slug }}.so
+
+      - name: Upload Linux per-SM sidecar unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          # Named outside `strassen-*` so `publish`'s `pattern: strassen-*` only picks up the
+          # assembled `strassen-sidecars-*` bundle + individual files once.
+          name: sidecar-unit-${{ matrix.name }}-sm${{ matrix.sm }}
+          path: |
+            dist/libstrassen_kernels_sm${{ matrix.sm }}-${{ matrix.arch_slug }}.so
+            dist/libstrassen_kernels_sm${{ matrix.sm }}-${{ matrix.arch_slug }}.so.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  package-sidecars-linux:
+    name: package-sidecars (${{ matrix.name }})
+    needs: [plan, build-sidecars-linux]
+    if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            arch_slug: linux-x86_64
+          - name: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            arch_slug: linux-aarch64
+    steps:
+      - name: Download per-SM Linux sidecar units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: sidecar-unit-${{ matrix.name }}-sm*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify per-SM sidecars and build bundle tarball
         shell: bash
         env:
           SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
@@ -1220,81 +1375,17 @@ jobs:
           ARCH_SLUG: ${{ matrix.arch_slug }}
         run: |
           set -euo pipefail
-          nvcc --version
           bundle_dir="dist/strassen-sidecars-$TARGET"
+          rm -rf "$bundle_dir"
           mkdir -p "$bundle_dir"
 
-          # Builds full per-SM CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
-          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM + comfy-kitchen v0.2.44 na3d/Sol/Sage).
-          # Invoke via `bash` in case actions/checkout REST fallback drops +x.
           for sm in ${SM_ARCHES//,/ }; do
-            out="$bundle_dir/libstrassen_kernels_sm${sm}.so"
-            bash ./crates/strassen/scripts/build_sidecar.sh \
-              --arch "sm${sm}" \
-              --out "$out" \
-              --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
-              --cutlass-dir "$PWD/third_party/cutlass" \
-              --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
-            chmod 0755 "$out"
-
-            # Verify expected quantized/CUTLASS/comfy-kitchen symbols were compiled into the sidecar.
-            exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
-            required_syms=(
-              cozy_int8_rotate_quantize
-              strassen_fp8_quantize
-              strassen_int8_gemv
-              strassen_window_attention_na3d
-              strassen_na3d
-              strassen_ck_adaln_bf16
-              strassen_ck_rms_adaln_bf16
-              strassen_ck_group_norm_pad3d_workspace_bytes
-              strassen_ck_group_norm_stats3d
-              strassen_ck_group_norm_pad3d
-              strassen_ck_cutlass_conv3d_fp16
-            )
-            if [ "$sm" != "103" ]; then
-              required_syms+=(
-                cozy_int8_mma_sync_gemm
-                strassen_ck_int8_gemm
-                strassen_w4a8_gemm
-                strassen_conv8
-                strassen_attn_sol_workspace_bytes
-                strassen_attn_sol_bf16
-                strassen_attn_int8_dense_bf16
-                strassen_comfy_kitchen_sol_bf16
-                strassen_comfy_kitchen_sage_int8_bf16
-              )
-            fi
-            case "$sm" in
-              90|100) required_syms+=(strassen_int8_tma_gemm) ;;
-            esac
-            case "$sm" in
-              90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
-            esac
-            case "$sm" in
-              100|103|120|121) required_syms+=(strassen_nvfp4_gemm) ;;
-            esac
-            case "$sm" in
-              120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
-            esac
-            for sym in "${required_syms[@]}"; do
-              if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
-                echo "::error::$out is missing expected exported symbol '$sym' for sm${sm}"
-                exit 1
-              fi
-            done
-
-            # Verify zero Python / PyTorch linkage.
-            ldd "$out" || true
-            if ldd "$out" 2>/dev/null | grep -iE 'libpython|libtorch'; then
-              echo "::error::$out unexpectedly links Python or PyTorch"
-              exit 1
-            fi
-
-            # Also expose individual per-SM file for single-GPU local fetch.
-            indiv="dist/libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so"
-            cp "$out" "$indiv"
-            (cd dist && sha256sum "libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so" > "libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so.sha256")
+            indiv="libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so"
+            [ -f "dist/$indiv" ] || { echo "::error::missing compiled sidecar dist/$indiv"; exit 1; }
+            [ -f "dist/$indiv.sha256" ] || { echo "::error::missing checksum dist/$indiv.sha256"; exit 1; }
+            (cd dist && sha256sum --check --strict "$indiv.sha256")
+            cp "dist/$indiv" "$bundle_dir/libstrassen_kernels_sm${sm}.so"
+            chmod 0755 "$bundle_dir/libstrassen_kernels_sm${sm}.so"
           done
 
           # Bundle all per-SM sidecars for Docker worker images (`strassen-cu132`).
@@ -1302,12 +1393,10 @@ jobs:
           (cd dist && sha256sum "strassen-sidecars-$TARGET.tar.gz" > "strassen-sidecars-$TARGET.tar.gz.sha256")
           rm -rf "$bundle_dir"
 
-      - name: Attest Linux sidecars
+      - name: Attest Linux sidecar bundle tarball
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
-          subject-path: |
-            dist/strassen-sidecars-${{ matrix.target }}.tar.gz
-            dist/libstrassen_kernels_sm*-${{ matrix.arch_slug }}.so
+          subject-path: dist/strassen-sidecars-${{ matrix.target }}.tar.gz
 
       - name: Upload Linux sidecar artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1321,16 +1410,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Fan out per-SM Windows CUDA sidecar compilation across parallel runners (xs-259).
   build-sidecars-windows:
-    name: sidecars (windows-x86_64)
+    name: sidecar (windows-x86_64 sm${{ matrix.sm }})
     needs: [plan]
     if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 45
     permissions:
       attestations: write
       contents: read
       id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        sm: ${{ fromJson(needs.plan.outputs.windows_sidecar_matrix) }}
     steps:
       - name: Enable Windows longpaths
         shell: bash
@@ -1340,7 +1434,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache pinned kernel repositories (cozy-runtime, CUTLASS, comfy-kitchen)
+        id: kernel-repos-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            third_party/cozy-runtime
+            third_party/cutlass
+            third_party/comfy-kitchen
+          key: kernel-repos-Windows-${{ needs.plan.outputs.kernel_pins_hash }}
+
       - name: Checkout pinned cozy-runtime kernels
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: cozy-creator/cozy-runtime
@@ -1350,6 +1455,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NVIDIA/cutlass
@@ -1359,6 +1465,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned Comfy-Org comfy-kitchen (v0.2.44)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Comfy-Org/comfy-kitchen
@@ -1408,8 +1515,10 @@ jobs:
           $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build per-SM Windows CUDA sidecars
+      - name: Build per-SM Windows CUDA sidecar
         shell: pwsh
+        env:
+          SM: ${{ matrix.sm }}
         run: |
           $ErrorActionPreference = "Stop"
           # Load Visual Studio x64 MSVC toolchain environment without external actions.
@@ -1429,89 +1538,142 @@ jobs:
           nvcc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $Target = "x86_64-pc-windows-msvc"
-          $BundleDir = Join-Path $PWD "dist\strassen-sidecars-$Target"
-          New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
+          $Sm = $env:SM
+          $DistDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-          # Builds full per-SM Windows CUDA sidecars (elementwise/cuDNN/VAE/NVFP4/MoE + pinned
+          # Builds full per-SM Windows CUDA sidecar (elementwise/cuDNN/VAE/NVFP4/MoE + pinned
           # cozy-runtime quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 & MSVC-safe FP8 TMA GEMM
           # + comfy-kitchen v0.2.44 na3d/Sol/Sage).
           $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
           $CutlassDir = Join-Path $PWD "third_party\cutlass"
           $ComfyKitchenDir = Join-Path $PWD "third_party\comfy-kitchen"
-          foreach ($Sm in ((Get-Content -Raw crates/strassen/windows-sm.txt).Trim() -split ',')) {
-            $OutDll = Join-Path $BundleDir "strassen_kernels_sm$Sm.dll"
-            & .\crates\strassen\scripts\build_sidecar.ps1 `
-              -Arch "sm$Sm" `
-              -Out $OutDll `
-              -CozyRuntimeDir $CozyRuntimeDir `
-              -CutlassDir $CutlassDir `
-              -ComfyKitchenDir $ComfyKitchenDir
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $IndivName = "strassen_kernels_sm$Sm-windows-x86_64.dll"
+          $OutDll = Join-Path $DistDir $IndivName
+          & .\crates\strassen\scripts\build_sidecar.ps1 `
+            -Arch "sm$Sm" `
+            -Out $OutDll `
+            -CozyRuntimeDir $CozyRuntimeDir `
+            -CutlassDir $CutlassDir `
+            -ComfyKitchenDir $ComfyKitchenDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # Verify expected quantized/CUTLASS/Sol/comfy-kitchen symbols were exported from the DLL
-            # (matching `ArchSpec::required_sidecar_symbols(is_windows = true)`).
-            $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
-            if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
-            $RequiredSyms = @(
-              "cozy_int8_rotate_quantize",
-              "strassen_fp8_quantize",
-              "strassen_int8_gemv",
-              "cozy_int8_mma_sync_gemm",
-              "strassen_ck_int8_gemm",
-              "strassen_w4a8_gemm",
-              "strassen_conv8",
-              "strassen_attn_sol_workspace_bytes",
-              "strassen_attn_sol_bf16",
-              "strassen_attn_int8_dense_bf16",
-              "strassen_window_attention_na3d",
-              "strassen_na3d",
-              "strassen_comfy_kitchen_sol_bf16",
-              "strassen_comfy_kitchen_sage_int8_bf16",
-              "strassen_ck_adaln_bf16",
-              "strassen_ck_rms_adaln_bf16",
-              "strassen_ck_group_norm_pad3d_workspace_bytes",
-              "strassen_ck_group_norm_stats3d",
-              "strassen_ck_group_norm_pad3d",
-              "strassen_ck_cutlass_conv3d_fp16"
+          # Verify expected quantized/CUTLASS/Sol/comfy-kitchen symbols were exported from the DLL
+          # (matching `ArchSpec::required_sidecar_symbols(is_windows = true)`).
+          $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
+          $RequiredSyms = @(
+            "cozy_int8_rotate_quantize",
+            "strassen_fp8_quantize",
+            "strassen_int8_gemv",
+            "cozy_int8_mma_sync_gemm",
+            "strassen_ck_int8_gemm",
+            "strassen_w4a8_gemm",
+            "strassen_conv8",
+            "strassen_attn_sol_workspace_bytes",
+            "strassen_attn_sol_bf16",
+            "strassen_attn_int8_dense_bf16",
+            "strassen_window_attention_na3d",
+            "strassen_na3d",
+            "strassen_comfy_kitchen_sol_bf16",
+            "strassen_comfy_kitchen_sage_int8_bf16",
+            "strassen_ck_adaln_bf16",
+            "strassen_ck_rms_adaln_bf16",
+            "strassen_ck_group_norm_pad3d_workspace_bytes",
+            "strassen_ck_group_norm_stats3d",
+            "strassen_ck_group_norm_pad3d",
+            "strassen_ck_cutlass_conv3d_fp16"
+          )
+          if ($Sm -eq "120" -or $Sm -eq "121") {
+            $RequiredSyms += @(
+              "strassen_fp8_gemm",
+              "strassen_nvfp4_gemm",
+              "strassen_svdq_quantize",
+              "strassen_svdq_gemm"
             )
-            if ($Sm -eq "120" -or $Sm -eq "121") {
-              $RequiredSyms += @(
-                "strassen_fp8_gemm",
-                "strassen_nvfp4_gemm",
-                "strassen_svdq_quantize",
-                "strassen_svdq_gemm"
-              )
+          }
+          foreach ($Sym in $RequiredSyms) {
+            if ($ExportsText -notmatch "(?m)\b$([regex]::Escape($Sym))\b") {
+              throw "$OutDll is missing expected exported symbol '$Sym' for sm$Sm"
             }
-            foreach ($Sym in $RequiredSyms) {
-              if ($ExportsText -notmatch "(?m)\b$([regex]::Escape($Sym))\b") {
-                throw "$OutDll is missing expected exported symbol '$Sym' for sm$Sm"
-              }
-            }
-
-            $IndivName = "strassen_kernels_sm$Sm-windows-x86_64.dll"
-            $IndivPath = Join-Path $PWD "dist\$IndivName"
-            Copy-Item $OutDll $IndivPath
-            $Hash = (Get-FileHash -Path $IndivPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            [System.IO.File]::WriteAllText("$IndivPath.sha256", "$Hash  $IndivName`n", [System.Text.UTF8Encoding]::new($false))
           }
 
-          # Remove MSVC import/export artifacts (.lib/.exp) emitted by `nvcc --shared` before zipping.
-          Get-ChildItem -Path $BundleDir -Include *.lib, *.exp -File -Recurse | Remove-Item -Force
+          # Remove MSVC import/export artifacts (.lib/.exp) emitted by `nvcc --shared`.
+          Get-ChildItem -Path $DistDir -Include *.lib, *.exp -File -Recurse | Remove-Item -Force
 
-          $ZipName = "strassen-sidecars-$Target.zip"
-          $ZipPath = Join-Path $PWD "dist\$ZipName"
-          Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -Force
-          $ZipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllText("$ZipPath.sha256", "$ZipHash  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
-          Remove-Item -Recurse -Force $BundleDir
+          $Hash = (Get-FileHash -Path $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$OutDll.sha256", "$Hash  $IndivName`n", [System.Text.UTF8Encoding]::new($false))
 
-      - name: Attest Windows sidecars
+      - name: Attest Windows per-SM sidecar
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
-          subject-path: |
-            dist/strassen-sidecars-x86_64-pc-windows-msvc.zip
-            dist/strassen_kernels_sm*-windows-x86_64.dll
+          subject-path: dist/strassen_kernels_sm${{ matrix.sm }}-windows-x86_64.dll
+
+      - name: Upload Windows per-SM sidecar unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sidecar-unit-windows-x86_64-sm${{ matrix.sm }}
+          path: |
+            dist/strassen_kernels_sm${{ matrix.sm }}-windows-x86_64.dll
+            dist/strassen_kernels_sm${{ matrix.sm }}-windows-x86_64.dll.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  package-sidecars-windows:
+    name: package-sidecars (windows-x86_64)
+    needs: [plan, build-sidecars-windows]
+    if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - name: Download per-SM Windows sidecar units
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: sidecar-unit-windows-x86_64-sm*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify per-SM Windows sidecars and build bundle zip
+        shell: bash
+        env:
+          WINDOWS_SMS: ${{ needs.plan.outputs.windows_sms }}
+        run: |
+          set -euo pipefail
+          target="x86_64-pc-windows-msvc"
+          for sm in ${WINDOWS_SMS//,/ }; do
+            indiv="strassen_kernels_sm${sm}-windows-x86_64.dll"
+            [ -f "dist/$indiv" ] || { echo "::error::missing compiled sidecar dist/$indiv"; exit 1; }
+            [ -f "dist/$indiv.sha256" ] || { echo "::error::missing checksum dist/$indiv.sha256"; exit 1; }
+            (cd dist && sha256sum --check --strict "$indiv.sha256")
+          done
+
+          # Write forward-slash ZIP entries matching `strassen-sidecars-<target>/strassen_kernels_sm<SM>.dll`.
+          TARGET="$target" python3 - <<'PY'
+          import os, pathlib, zipfile
+          target = os.environ["TARGET"]
+          sms = [s.strip() for s in os.environ["WINDOWS_SMS"].split(",") if s.strip()]
+          dist = pathlib.Path("dist")
+          zip_path = dist / f"strassen-sidecars-{target}.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for sm in sms:
+                  src = dist / f"strassen_kernels_sm{sm}-windows-x86_64.dll"
+                  zf.write(src, f"strassen-sidecars-{target}/strassen_kernels_sm{sm}.dll")
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = zf.namelist()
+              assert len(names) == len(sms), f"expected {len(sms)} entries, got {names}"
+              for n in names:
+                  assert "\\" not in n and ".." not in n, f"unsafe zip entry {n}"
+          PY
+          (cd dist && sha256sum "strassen-sidecars-$target.zip" > "strassen-sidecars-$target.zip.sha256")
+
+      - name: Attest Windows sidecar bundle zip
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen-sidecars-x86_64-pc-windows-msvc.zip
 
       - name: Upload Windows sidecar artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1630,8 +1792,8 @@ jobs:
 
   publish:
     name: checksums & release
-    needs: [plan, build-native, build-sidecars-linux, build-sidecars-windows, reuse-sidecars]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-native.result == 'success' && ((needs.build-sidecars-linux.result == 'success' && needs.build-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.build-sidecars-linux.result == 'skipped' && needs.build-sidecars-windows.result == 'skipped')) }}
+    needs: [plan, build-native-linux, build-native-desktop, package-sidecars-linux, package-sidecars-windows, reuse-sidecars]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-native-linux.result == 'success' && needs.build-native-desktop.result == 'success' && ((needs.package-sidecars-linux.result == 'success' && needs.package-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.package-sidecars-linux.result == 'skipped' && needs.package-sidecars-windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

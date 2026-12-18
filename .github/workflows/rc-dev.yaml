@@ -13,10 +13,9 @@ on:
     branches: ['rc/*']
   workflow_dispatch:
 
-# One build per RC at a time: a push while one runs waits, and only the newest waiting one runs.
-concurrency:
-  group: rc-dev-${{ github.ref_name }}
-  cancel-in-progress: false
+# Split job-level concurrency (xs-259): superseded `changed` / `build` jobs cancel immediately so
+# pushes never queue behind obsolete builds, while `publish` stays strictly serialized with
+# `cancel-in-progress: false` so release uploads and atomic `SHA256SUMS` swaps are never interrupted.
 
 permissions:
   contents: write
@@ -30,6 +29,9 @@ env:
 
 jobs:
   changed:
+    concurrency:
+      group: rc-dev-changed-${{ github.ref_name }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -72,13 +74,20 @@ jobs:
   build:
     needs: changed
     if: needs.changed.outputs.build != ''
+    concurrency:
+      group: rc-dev-build-${{ github.ref_name }}
+      cancel-in-progress: true
     uses: ./.github/workflows/dev-build.yaml
     with:
       ref: ${{ github.sha }}
       build: ${{ needs.changed.outputs.build }}
+      profile: rc-dev
 
   publish:
     needs: [changed, build]
+    concurrency:
+      group: rc-dev-publish-${{ github.ref_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

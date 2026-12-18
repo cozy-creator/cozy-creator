@@ -20,9 +20,9 @@ on:
         type: string
         default: ''
       profile:
-        description: "cozy's Cargo profile: release, or dev (opt-level 0, as scripts/dev-local.sh builds a dev home's; cl-974)"
+        description: "cozy's Cargo profile: release, rc-dev (fast opt-level 2, lto=off, 64 CGUs, rust-lld; xs-259), or dev (opt-level 0, as scripts/dev-local.sh builds a dev home's; cl-974)"
         type: choice
-        options: [release, dev]
+        options: [release, rc-dev, dev]
         default: release
       runner:
         description: A standard runner, free on this public repo
@@ -107,9 +107,10 @@ jobs:
         with:
           cache-on-failure: true
           workspaces: . -> target/manylinux
+          key: cozy-${{ inputs.profile }}
           save-if: ${{ contains(inputs.build, 'cozy') && inputs.profile != 'dev' }}
-      # The page the dev cozy's Calcifer embeds, built here: the container below mounts the checkout read-only. A ref
-      # from before web/app has none.
+      # Node + pnpm for the page the dev cozy's Calcifer embeds; `web/build.sh` runs in parallel
+      # with `docker pull`, `cargo fetch`, and `prepare-securefs.py` inside `Build cozy` below (xs-259).
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: contains(inputs.build, 'cozy') && hashFiles('web/app/package.json') != ''
         with:
@@ -119,9 +120,6 @@ jobs:
         with:
           package-json-file: web/app/package.json
           install: false
-      - name: Build the page
-        if: contains(inputs.build, 'cozy') && hashFiles('web/app/package.json') != ''
-        run: web/build.sh
       # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's dev version (0.26.0-dev) +g<sha8> by
       # crates/api/build.rs from COZY_COMMIT (cl-976).
       - name: Build cozy
@@ -129,26 +127,78 @@ jobs:
           FEATURES: ${{ inputs.features }}
           PROFILE: ${{ inputs.profile }}
         run: |
-          sha=$(git rev-parse HEAD) arch=$(uname -m) target=$PWD/target/manylinux out=release
-          [ "$PROFILE" != dev ] || out=debug
+          set -euo pipefail
+          sha=$(git rev-parse HEAD) arch=$(uname -m) target=$PWD/target/manylinux
+          case "$PROFILE" in
+            dev) out=debug ;;
+            *) out="$PROFILE" ;;
+          esac
+          image="quay.io/pypa/manylinux_2_28_$arch:2026.10.03-1"
+          rm -rf "$target/rustup" && mkdir -p "$target" dist/cozy
+
+          # Run disjoint prep work concurrently (xs-259): web/app build, manylinux image pull,
+          # cargo dependency fetch, and securefs archive fetch touch disjoint paths and synchronize
+          # deterministically before Cargo.toml stamping and `docker run`.
+          prep_dir=$(mktemp -d)
+          trap 'rm -rf "$prep_dir"' EXIT
+          pids=() names=() logs=()
+          launch_prep() {
+            local name="$1"; shift
+            local log="$prep_dir/$name.log"
+            names+=("$name")
+            logs+=("$log")
+            ("$@" >"$log" 2>&1) &
+            pids+=("$!")
+          }
+          if [ -f web/app/package.json ]; then
+            launch_prep web-page bash web/build.sh
+          fi
+          launch_prep docker-pull docker pull "$image"
+          launch_prep cargo-fetch cargo fetch --locked
+          if [ -f scripts/prepare-securefs.py ]; then
+            launch_prep prepare-securefs bash -c \
+              'python3 scripts/prepare-securefs.py --target "$1" --out-dir "$2" > "$3"' \
+              _ "$arch-unknown-linux-gnu" "$target/vault-helper" "$prep_dir/securefs-archive.txt"
+          fi
+          prep_failed=0
+          for i in "${!pids[@]}"; do
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "::group::prep: ${names[$i]} (exit=$rc)"
+            cat "${logs[$i]}"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::prep step '${names[$i]}' failed with exit code $rc"
+              prep_failed=1
+            fi
+          done
+          [ "$prep_failed" -eq 0 ] || exit 1
+          if [ -f web/app/package.json ] && [ ! -f web/app/dist/index.html ]; then
+            echo "::error::web/build.sh completed without producing web/app/dist/index.html"
+            exit 1
+          fi
+
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          cargo fetch --locked
           case $version in
             *-*) ;;
             *) sed -i "0,/^version = \"$version\"$/s//version = \"$version+dev.g${sha:0:8}\"/" Cargo.toml
                cargo update -w --offline ;;
           esac
-          rm -rf "$target/rustup" && mkdir -p "$target" dist/cozy
           # The pinned filesystem provider, embedded as a release embeds it (cl-1091): without it this cozy refuses encrypted projects
           # (vault_dependency_missing). Under the target directory, which the build container mounts. A ref from before it has none.
           securefs=() archive=''
-          if [ -f scripts/prepare-securefs.py ]; then
-            archive=$(python3 scripts/prepare-securefs.py --target "$arch-unknown-linux-gnu" --out-dir "$target/vault-helper")
+          if [ -f "$prep_dir/securefs-archive.txt" ]; then
+            archive=$(tr -d '\r\n' < "$prep_dir/securefs-archive.txt")
             securefs=(-e "COZY_SECUREFS_ARCHIVE=/target/vault-helper/${archive##*/}" -e COZY_SECUREFS_REQUIRED=1)
           fi
-          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" \
+          # Explicitly lock in bundled `rust-lld` on x86_64 rc-dev/dev builds (xs-259).
+          rustflags_env=()
+          if { [ "$PROFILE" = "rc-dev" ] || [ "$PROFILE" = "dev" ]; } && [ "$arch" = "x86_64" ]; then
+            rustflags_env=(-e "RUSTFLAGS=-C linker-features=+lld")
+          fi
+          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${rustflags_env[@]}" "${securefs[@]}" \
             -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -w /src \
-            "quay.io/pypa/manylinux_2_28_$arch:2026.10.03-1" \
+            "$image" \
             sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'
           rm -rf "$target/rustup" && git checkout -- Cargo.toml Cargo.lock
           install -m 0755 "$target/$out/cozy" "dist/cozy/cozy-linux-$arch"
