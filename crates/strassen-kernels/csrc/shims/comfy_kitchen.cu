@@ -756,8 +756,11 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     float tau,
     cudaStream_t stream) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || workspace == nullptr ||
-        batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim != 128) {
+        batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (head_dim != 128) {
+        return static_cast<int>(cudaErrorNotSupported);
     }
     const int eff_q_start = (q_start_row > 0) ? ((q_start_row < seq_q) ? q_start_row : seq_q) : 0;
     if (eff_q_start >= seq_q) {

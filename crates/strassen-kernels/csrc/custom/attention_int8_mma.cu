@@ -1005,6 +1005,22 @@ cudaError_t launch_int8_sol_impl(
     return cudaGetLastError();
 }
 
+inline bool valid_int8_attn_launch_args(
+    const void* q,
+    const void* k,
+    const void* v,
+    const void* out,
+    const void* workspace,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim) {
+    return q != nullptr && k != nullptr && v != nullptr && out != nullptr &&
+           workspace != nullptr && batch > 0 && heads > 0 && seq_q > 0 && seq_k > 0 &&
+           head_dim > 0;
+}
+
 inline int int8_attn_workspace_bytes_impl(
     int batch,
     int heads,
@@ -1128,12 +1144,16 @@ STRASSEN_EXPORT int attention_forward(
                 }
             }
 #endif
+            if (!strassen_attn::valid_int8_attn_launch_args(
+                    desc->q, desc->k, desc->v, desc->out, workspace,
+                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
             if (desc->head_dim != strassen_attn::kHeadDim) {
-                // Native SM80 INT8 fallback only supports D=128; return NotSupported for D=64/256
-                // whenever comfy-kitchen declines or is absent so Rust falls through cleanly to cuDNN.
-                return (desc->head_dim == 64 || desc->head_dim == 256)
-                           ? static_cast<int>(cudaErrorNotSupported)
-                           : static_cast<int>(cudaErrorInvalidValue);
+                // Native SM80 INT8 fallback only supports D=128; return NotSupported for any
+                // other valid positive head_dim whenever comfy-kitchen declines or is absent
+                // so Rust falls through cleanly to cuDNN.
+                return static_cast<int>(cudaErrorNotSupported);
             }
             err = ret_lse
                       ? strassen_attn::launch_int8_sol_impl<false, true>(
@@ -1164,10 +1184,13 @@ STRASSEN_EXPORT int attention_forward(
                 }
             }
 #endif
+            if (!strassen_attn::valid_int8_attn_launch_args(
+                    desc->q, desc->k, desc->v, desc->out, workspace,
+                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
             if (desc->head_dim != strassen_attn::kHeadDim) {
-                return (desc->head_dim > 0)
-                           ? static_cast<int>(cudaErrorNotSupported)
-                           : static_cast<int>(cudaErrorInvalidValue);
+                return static_cast<int>(cudaErrorNotSupported);
             }
             err = ret_lse
                       ? strassen_attn::launch_int8_sol_impl<true, true>(
@@ -1261,10 +1284,12 @@ STRASSEN_EXPORT int attention_int8_mma(
         }
     }
 #endif
+    if (!strassen_attn::valid_int8_attn_launch_args(
+            q, k, v, out, workspace, batch, heads, seq_q, seq_k, head_dim)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     if (head_dim != strassen_attn::kHeadDim) {
-        return (head_dim == 64 || head_dim == 256)
-                   ? static_cast<int>(cudaErrorNotSupported)
-                   : static_cast<int>(cudaErrorInvalidValue);
+        return static_cast<int>(cudaErrorNotSupported);
     }
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);
@@ -1324,10 +1349,12 @@ STRASSEN_EXPORT int block_sparse_attention_int8_mma(
         }
     }
 #endif
+    if (!strassen_attn::valid_int8_attn_launch_args(
+            q, k, v, out, workspace, batch, heads, seq_q, seq_k, head_dim)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     if (head_dim != strassen_attn::kHeadDim) {
-        return (head_dim > 0)
-                   ? static_cast<int>(cudaErrorNotSupported)
-                   : static_cast<int>(cudaErrorInvalidValue);
+        return static_cast<int>(cudaErrorNotSupported);
     }
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);

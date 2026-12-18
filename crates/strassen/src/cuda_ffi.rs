@@ -12066,7 +12066,12 @@ impl StrassenKernelOps {
             crate::v1::telemetry::inc_attn_int8_dense();
             return Ok(true);
         }
-        let valid_shape = batch > 0
+        let valid_shape = q != 0
+            && k != 0
+            && v != 0
+            && out != 0
+            && workspace != 0
+            && batch > 0
             && heads > 0
             && kv_heads > 0
             && heads % kv_heads == 0
@@ -12202,6 +12207,11 @@ impl StrassenKernelOps {
         // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
         let rc = unsafe { func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw()) };
         let valid_int8_dense = mode == crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE
+            && q != 0
+            && k != 0
+            && v != 0
+            && out != 0
+            && workspace != 0
             && batch > 0
             && heads > 0
             && seq_q > 0
@@ -12339,7 +12349,15 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         };
-        let valid_shape = batch > 0 && heads > 0 && seq_q > 0 && seq_k > 0;
+        let valid_shape = q != 0
+            && k != 0
+            && v != 0
+            && out != 0
+            && workspace != 0
+            && batch > 0
+            && heads > 0
+            && seq_q > 0
+            && seq_k > 0;
         if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_shape) {
             return Err(Error::Unsupported(format!(
                 "attention_int8_mma declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, rc={rc})"
