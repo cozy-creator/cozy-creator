@@ -97,6 +97,11 @@ struct QueuedPrewarm {
     line: device_executor::Line,
 }
 
+/// Reason recorded when an executor accepted `Command::Map(Level::Gpu)` cleanly (`ok: true`)
+/// without reporting `Level::Gpu` residency (e.g. `cozy-runtime`'s lazy-on-invoke `cr-358`/`RT-4`
+/// contract), parking `load_ahead` GPU retries while that executor lane remains alive.
+const GPU_SETTLED_REASON: &str = "built; its weights load on first invoke";
+
 struct Item {
     predicted: Predicted,
     /// What its call reads up front, in bytes: what its load puts on each GPU of its lane.
@@ -121,6 +126,11 @@ struct ItemState {
     /// `ram`). Prevents `try_load` from spinning in a 0 ms `Level::Host` retry loop until GPU
     /// memory allows `Level::Gpu` or the prepare list replaces the item.
     ram_settled: bool,
+    /// Set to `(pid, start)` when a `Level::Gpu` load succeeded on that executor lane, yet the
+    /// executor reported non-GPU residency (e.g. `cozy-runtime` reporting `Cold`/`Ram` after
+    /// `Command::Map(Level::Gpu)` under `cr-358`/`RT-4`). Prevents `try_load` from spinning in a
+    /// 3–7 ms `Level::Gpu` retry loop while that executor lane remains alive.
+    gpu_settled: Option<(u32, usize)>,
     /// Built at level `ram`, its GPU load failed with this much free on its GPU (another process held the rest): it waits, built,
     /// until more is free, and never reads as failed for it.
     gpu_short: Option<u64>,
@@ -343,6 +353,37 @@ impl Pool {
                     &item.predicted.build,
                 )
         })
+    }
+
+    /// Whether the executor lane `(executor_env, pid, start)` that settled a non-GPU `Map(Gpu)`
+    /// prepare is still live (idle in `self.sessions`, or active in `self.lane_leaders` /
+    /// `self.leaders`). Once that executor lane exits or is retired, `gpu_settled` clears so a
+    /// fresh executor can prepare the construction again.
+    fn executor_lane_alive(&self, executor_env: &str, pid: u32, start: usize) -> bool {
+        let key = session_key(executor_env, start);
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|session| session.executor.birth.pid == pid)
+        {
+            return true;
+        }
+        if self
+            .lane_leaders
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|leader| leader.birth.pid == pid && !leader.birth.ended().unwrap_or(true))
+        {
+            return true;
+        }
+        self.leaders
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .is_some_and(|leader| leader.start == start && !leader.birth.ended().unwrap_or(true))
     }
 
     /// What process `pid` holds on GPU `device`, and of it what is idle, as varena's ledger says.
@@ -767,13 +808,21 @@ impl Pool {
         if absent {
             return Err(("its weights aren't all here".into(), false));
         }
+        let gpu_settled = item.state.lock().unwrap().gpu_settled;
+        if let Some((settled_pid, settled_start)) = gpu_settled {
+            if self.executor_lane_alive(&plan.executor, settled_pid, settled_start) {
+                return Err((GPU_SETTLED_REASON.into(), false));
+            }
+            item.state.lock().unwrap().gpu_settled = None;
+        }
         if gpu_request_queued(engine, None) {
             return Err(("a run is waiting for the GPU".into(), true));
         }
         // Rank candidate lanes for `load_ahead`: prefer a lane already hosting this exact
-        // construction, otherwise spread to the lane with the most free VRAM (so multi-GPU
-        // hosts like 2x H100 balance preloaded unified-executor models across GPUs instead of
-        // crowding GPU 0 while GPU 1 sits empty). Room is checked before taking any GPU permit.
+        // construction, avoid lanes holding a warm conflicting executor (e.g. keep standalone
+        // `cozy-llama` `qwen4/ask` separated from `cozy-runtime` diffusion models on multi-GPU
+        // hosts), otherwise spread to the lane with the most free VRAM. Room is checked before
+        // taking any GPU permit.
         let degree = plan.degree as usize;
         let hosting = self.hosting(plan);
         let all_starts = 0..(self.width() + 1).saturating_sub(degree);
@@ -781,7 +830,25 @@ impl Pool {
             .clone()
             .filter_map(|start| self.free(&(start..start + degree)).map(|free| (start, free)))
             .collect();
-        let starts = rank_load_ahead_starts(all_starts, &hosting, &free_by_start);
+        let native_executor = item.predicted.held.record.native_executor.as_ref();
+        let conflicting_lanes = self.conflicting_executor_lanes(plan, native_executor);
+        let conflicting_starts: BTreeSet<usize> = all_starts
+            .clone()
+            .filter(|&start| {
+                let cand = start..start + degree;
+                conflicting_lanes
+                    .iter()
+                    .any(|lane| lane.clone().any(|d| cand.contains(&d)))
+            })
+            .collect();
+        let prefer_high_gpu = self.prefer_high_gpu_for_executor(native_executor);
+        let starts = rank_load_ahead_starts(
+            all_starts,
+            &hosting,
+            &free_by_start,
+            &conflicting_starts,
+            prefer_high_gpu,
+        );
         let fit = |level: Level, short: &mut Option<String>| -> Vec<usize> {
             starts.iter().copied().filter(|&start| match self.room(item, start..start + degree, protected, level) {
                 Ok(()) => true,
@@ -935,21 +1002,62 @@ impl Pool {
                     let mut state = item.state.lock().unwrap();
                     state.loaded = Some((pid, held));
                     state.ram_settled = false;
+                    state.gpu_settled = None;
                     if !displaced.is_empty() {
                         state.displaced_peers.extend(displaced.iter().cloned());
                     }
                 }
-                if !displaced.is_empty() {
+                if halted.is_none() && self.on_gpu(item) != Some(true) {
+                    // The executor accepted `Command::Map(Level::Gpu)` cleanly (`ok: true`) without
+                    // mapping weights into VRAM (e.g. `cozy-runtime` lazy-on-invoke `cr-358`/`RT-4`
+                    // contract where uninvoked or demoted constructions report `Cold`/`Ram` until
+                    // first `Invoke`). Park GPU retries while this executor lane stays alive so
+                    // `load_ahead` never spins in a 3–7 ms busy loop; `stage_next` can still warm
+                    // the OS page cache.
+                    {
+                        let mut state = item.state.lock().unwrap();
+                        state.loaded = None;
+                        state.in_ram = Some(pid);
+                        state.ram_settled = true;
+                        state.gpu_settled = Some((pid, start));
+                        state.held_back = GPU_SETTLED_REASON.into();
+                    }
+                    if !displaced.is_empty() {
+                        tracing::info!(
+                            run = %caller,
+                            displaced = ?displaced,
+                            "load ahead: GPU {gpus} prepare displaced higher-priority or warm model(s); will not retry GPU while they are resident there"
+                        );
+                    }
                     tracing::info!(
                         run = %caller,
-                        displaced = ?displaced,
-                        "load ahead: GPU {gpus} load displaced higher-priority or warm model(s); will not retry GPU while they are resident there"
+                        "load ahead: construction prepared on GPU {gpus} in {ms} ms (executor kept weights off GPU until invoke), its on-demand {:?} built ahead ({} free before)",
+                        item.predicted.build,
+                        free.map_or("?".into(), gib),
                     );
+                    self.notes.note(serde_json::json!({
+                        "event": "load_ahead_prepared",
+                        "run": caller,
+                        "plan": construction,
+                        "gpus": gpus,
+                        "ms": ms,
+                        "need": item.need,
+                        "built": item.predicted.build,
+                        "free_before": free,
+                    }));
+                } else {
+                    if !displaced.is_empty() {
+                        tracing::info!(
+                            run = %caller,
+                            displaced = ?displaced,
+                            "load ahead: GPU {gpus} load displaced higher-priority or warm model(s); will not retry GPU while they are resident there"
+                        );
+                    }
+                    tracing::info!(run = %caller, "load ahead: its models are on GPU {gpus} in {ms} ms, its on-demand {:?} built ahead ({} free before)",
+                        item.predicted.build, free.map_or("?".into(), gib));
+                    self.notes.note(serde_json::json!({"event": "load_ahead", "run": caller, "plan": construction, "gpus": gpus,
+                        "ms": ms, "need": item.need, "held": held, "built": item.predicted.build, "free_before": free}));
                 }
-                tracing::info!(run = %caller, "load ahead: its models are on GPU {gpus} in {ms} ms, its on-demand {:?} built ahead ({} free before)",
-                    item.predicted.build, free.map_or("?".into(), gib));
-                self.notes.note(serde_json::json!({"event": "load_ahead", "run": caller, "plan": construction, "gpus": gpus,
-                    "ms": ms, "need": item.need, "held": held, "built": item.predicted.build, "free_before": free}));
             }
             Err(_) if halted.is_some() => {}
             // Built at level `ram`, it stays built: what holds the GPU's memory isn't its to take, so it waits for more room.
@@ -1068,19 +1176,8 @@ impl Pool {
             .flatten()
             .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
             .collect();
-        let daemon_key =
-            node_daemon_strassen_binary(item.predicted.held.record.native_executor.as_ref())
-                .or_else(|| plan.executor_binary.clone());
-        let plan_node_daemon_pid = daemon_key.as_deref().and_then(|key| {
-            let entry = self.node_daemons.lock().unwrap().get(key).cloned()?;
-            let state = entry.state.lock().unwrap();
-            match state.as_ref() {
-                Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => {
-                    Some(control.birth.pid)
-                }
-                _ => None,
-            }
-        });
+        let plan_node_daemon_pid =
+            self.active_node_daemon_pid(plan, item.predicted.held.record.native_executor.as_ref());
         let displaced_peers = item.state.lock().unwrap().displaced_peers.clone();
         let devices: Vec<(usize, Option<u64>, u64)> = lane
             .clone()
@@ -1147,6 +1244,16 @@ impl Pool {
                     let last = session.user.as_ref().and_then(|usage| usage.last_invoked.as_ref());
                     if let Some(held) = last.filter(|key| constructions.contains(*key)) {
                         warm.insert(held.clone());
+                    }
+                    // Owner decision (2026-12-17): on multi-GPU hosts, keep interactive prompt
+                    // enhancers (standalone `cozy-llama`) resident on their GPU instead of letting
+                    // a speculative `prepare` preload for another executor evict them.
+                    if self.devices.len() > 1 && session.is_standalone_cozy_llama() {
+                        for c in &constructions {
+                            if lane_gpu_constructions.contains(c) {
+                                warm.insert(c.clone());
+                            }
+                        }
                     }
                 }
                 IdleSessionSnapshot {
@@ -1379,30 +1486,42 @@ fn session_holds_ram_build(
 
 /// Rank candidate starting GPU indices for `load_ahead`:
 /// 1. Lane already hosting this exact construction (`loaded == true`),
-/// 2. Most free VRAM (with a 1 GiB `IDLE_USE` virtual bonus for an existing compatible executor so
+/// 2. Lanes without a conflicting warm executor (so a `cozy-runtime` preload never targets a GPU
+///    holding standalone `cozy-llama` `qwen4/ask`, and vice versa),
+/// 3. Most free VRAM (with a 1 GiB `IDLE_USE` virtual bonus for an existing compatible executor so
 ///    an idle ~500 MiB CUDA context with no models loaded is reused rather than spawning a second
 ///    empty process, while any GPU actually holding models spreads the next preload to a freer GPU),
-/// 3. Existing compatible executor environment (`same_env`),
-/// 4. Exact free VRAM, then lowest GPU index.
+/// 4. Existing compatible executor environment (`same_env`),
+/// 5. Exact free VRAM, then highest GPU index when `prefer_high_gpu` (`NativeExecutor::Llm` on
+///    multi-GPU hosts) else lowest GPU index.
 fn rank_load_ahead_starts(
     candidates: impl IntoIterator<Item = usize>,
     hosting: &[(usize, bool)],
     free_by_start: &BTreeMap<usize, u64>,
+    conflicting_starts: &BTreeSet<usize>,
+    prefer_high_gpu: bool,
 ) -> Vec<usize> {
     let mut starts: Vec<usize> = candidates.into_iter().collect();
     starts.sort_by(|&a, &b| {
         let key = |start: usize| {
             let host = hosting.iter().find(|&&(s, _)| s == start);
             let loaded_here = host.is_some_and(|&(_, loaded)| loaded);
+            let no_conflict = !conflicting_starts.contains(&start);
             let same_env = host.is_some();
             let free_exact = free_by_start.get(&start).copied().unwrap_or(0);
             let effective_free = free_exact.saturating_add(if same_env { IDLE_USE } else { 0 });
+            let gpu_tie = if prefer_high_gpu {
+                start as isize
+            } else {
+                -(start as isize)
+            };
             (
                 loaded_here,
+                no_conflict,
                 effective_free,
                 same_env,
                 free_exact,
-                std::cmp::Reverse(start),
+                gpu_tie,
             )
         };
         key(b).cmp(&key(a))
@@ -1737,33 +1856,118 @@ mod tests {
     #[test]
     fn rank_load_ahead_starts_spreads_across_multi_gpu_by_free_vram() {
         let gib = 1u64 << 30;
+        let no_conflicts = BTreeSet::new();
 
         // 2x H100 `luluka` scenario: GPU 0 hosts the unified `cozy-runtime` executor with 4 other
         // models loaded (28.3 GiB free), while GPU 1 is empty (80 GiB free). Must pick GPU 1!
         let free = BTreeMap::from([(0, 28 * gib), (1, 80 * gib)]);
-        assert_eq!(rank_load_ahead_starts(0..2, &[(0, false)], &free), vec![1, 0]);
+        assert_eq!(
+            rank_load_ahead_starts(0..2, &[(0, false)], &free, &no_conflicts, false),
+            vec![1, 0]
+        );
 
         // Both GPUs host unified executors with models loaded: pick the freer GPU (GPU 1: 60 GiB vs GPU 0: 35 GiB).
         let free = BTreeMap::from([(0, 35 * gib), (1, 60 * gib)]);
         assert_eq!(
-            rank_load_ahead_starts(0..2, &[(0, false), (1, false)], &free),
+            rank_load_ahead_starts(0..2, &[(0, false), (1, false)], &free, &no_conflicts, false),
             vec![1, 0]
         );
 
         // Construction is already loaded on GPU 0 (`loaded = true`): keep affinity on GPU 0.
         let free = BTreeMap::from([(0, 28 * gib), (1, 80 * gib)]);
-        assert_eq!(rank_load_ahead_starts(0..2, &[(0, true)], &free), vec![0, 1]);
+        assert_eq!(
+            rank_load_ahead_starts(0..2, &[(0, true)], &free, &no_conflicts, false),
+            vec![0, 1]
+        );
 
         // Both GPUs empty, GPU 0 only holds an idle ~500 MiB CUDA context (`same_env = true`):
         // reuse GPU 0 rather than spawning an unnecessary duplicate process on GPU 1.
         let free = BTreeMap::from([(0, 80 * gib - (512 << 20)), (1, 80 * gib)]);
-        assert_eq!(rank_load_ahead_starts(0..2, &[(0, false)], &free), vec![0, 1]);
+        assert_eq!(
+            rank_load_ahead_starts(0..2, &[(0, false)], &free, &no_conflicts, false),
+            vec![0, 1]
+        );
 
         // Free VRAM unknown: fall back to compatible executor, then lowest GPU index.
         assert_eq!(
-            rank_load_ahead_starts(0..3, &[(1, false)], &BTreeMap::new()),
+            rank_load_ahead_starts(0..3, &[(1, false)], &BTreeMap::new(), &no_conflicts, false),
             vec![1, 0, 2]
         );
+
+        // 2x H100 `kamiomi` separation:
+        // - Cold standalone LLM (`prefer_high_gpu = true`) lands on GPU 1 instead of GPU 0.
+        let equal_free = BTreeMap::from([(0, 80 * gib), (1, 80 * gib)]);
+        assert_eq!(
+            rank_load_ahead_starts(0..2, &[], &equal_free, &no_conflicts, true),
+            vec![1, 0]
+        );
+        // - Diffusion preload (`prefer_high_gpu = false`) avoids GPU 1 holding conflicting
+        //   standalone `cozy-llama` (60 GiB free) and stays on `cozy-runtime` GPU 0 (46 GiB free).
+        let free_with_qwen4 = BTreeMap::from([(0, 46 * gib), (1, 60 * gib)]);
+        let llm_on_gpu1 = BTreeSet::from([1usize]);
+        assert_eq!(
+            rank_load_ahead_starts(0..2, &[(0, false)], &free_with_qwen4, &llm_on_gpu1, false),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn gpu_settled_parks_lazy_map_gpu_until_executor_exits() {
+        // Reproduces live `kamiomi` 120 Hz spin-loop: `cozy-runtime` accepts `Map(Level::Gpu)`
+        // (`ok: true`) in 3 ms while leaving an uninvoked/demoted construction at `Cold`/`Ram`
+        // (`cr-358`/`RT-4`). Recording `gpu_settled = Some((pid, start))` must park retries while
+        // that executor lane stays alive and clear automatically once the lane exits.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(crate::storage::Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+        let own_birth = platform::process::Birth::own().expect("own birth");
+        let pid = own_birth.pid;
+
+        // Live lane leader on GPU 0 -> `executor_lane_alive` returns true, keeping `gpu_settled` parked.
+        pool.lane_leaders.lock().unwrap().insert(
+            session_key("env-strassen-1", 0),
+            Leader {
+                private_project: None,
+                birth: own_birth.clone(),
+                env: "env-strassen-1".into(),
+                constructions: BTreeSet::from(["gpu-model".to_owned()]),
+                start: 0,
+                lookahead: None,
+                prewarm: None,
+            },
+        );
+        assert!(pool.executor_lane_alive("env-strassen-1", pid, 0));
+        // Sibling GPU 1 on the same daemon PID is distinct from settled GPU 0.
+        assert!(!pool.executor_lane_alive("env-strassen-1", pid, 1));
+
+        // Retiring the lane clears `executor_lane_alive`, allowing a fresh executor to prepare.
+        pool.lane_leaders
+            .lock()
+            .unwrap()
+            .remove(&session_key("env-strassen-1", 0));
+        assert!(!pool.executor_lane_alive("env-strassen-1", pid, 0));
+
+        // Standalone leader on GPU 1 is also tracked by `executor_lane_alive`.
+        pool.leaders.lock().unwrap().insert(
+            pid,
+            Leader {
+                private_project: None,
+                birth: own_birth,
+                env: "env-qwen4".into(),
+                constructions: BTreeSet::from(["qwen4-ask".to_owned()]),
+                start: 1,
+                lookahead: None,
+                prewarm: None,
+            },
+        );
+        assert!(pool.executor_lane_alive("env-qwen4", pid, 1));
+        assert!(!pool.executor_lane_alive("env-qwen4", pid, 0));
+        pool.leaders.lock().unwrap().remove(&pid);
+        assert!(!pool.executor_lane_alive("env-qwen4", pid, 1));
+
+        pool.stop().expect("stop pool");
     }
 
     #[test]

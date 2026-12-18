@@ -960,9 +960,12 @@ fn affinity_from_levels<'a>(
 
 /// Rank candidate starting GPU indices for placing a `degree`-wide call:
 /// 1. Target construction warm in GPU VRAM (exact lane, then overlap count),
-/// 2. Target construction warm in host RAM (exact lane, then overlap count),
-/// 3. Cold / empty GPUs (fewest GPUs holding other models in VRAM, then host RAM),
-/// 4. Existing executor of the same environment, then most free VRAM room, then lowest GPU index.
+/// 2. Avoid lanes holding a warm model in a conflicting executor family (e.g. don't evict
+///    standalone `cozy-llama` on GPU 1 when GPU 0 hosts `cozy-runtime`, and vice versa),
+/// 3. Target construction warm in host RAM (exact lane, then overlap count),
+/// 4. Cold / empty GPUs (fewest GPUs holding other models in VRAM, then host RAM),
+/// 5. Existing executor of the same environment, then most free VRAM room, then highest GPU index
+///    when `affinity.prefer_high_gpu` (interactive LLM/VLM) else lowest GPU index.
 fn rank_placement_starts(
     starts: std::ops::Range<usize>,
     degree: usize,
@@ -973,20 +976,29 @@ fn rank_placement_starts(
     let mut candidates: Vec<usize> = starts.collect();
     candidates.sort_by(|&a, &b| {
         let key = |start: usize| {
-            let (exact_vram, vram_hits, exact_ram, ram_hits, other_vram, other_ram, rev_start) =
-                affinity.score(start..start + degree);
+            let (
+                exact_vram,
+                vram_hits,
+                no_conflict,
+                exact_ram,
+                ram_hits,
+                other_vram,
+                other_ram,
+                gpu_tie,
+            ) = affinity.score(start..start + degree);
             let same_env = hosts.contains(&start);
             let free_room = room.get(&start).copied().unwrap_or(0);
             (
                 exact_vram,
                 vram_hits,
+                no_conflict,
                 exact_ram,
                 ram_hits,
                 other_vram,
                 other_ram,
                 same_env,
                 free_room,
-                rev_start,
+                gpu_tie,
             )
         };
         key(b).cmp(&key(a))
@@ -3369,7 +3381,13 @@ impl Pool {
         } else if self.level(&plan.construction).is_some_and(|holds| holds >= level) {
             return "";
         }
-        let Some((start, _permit)) = self.place(plan, (None, None), None, &mut vec![None; self.width()]) else {
+        let Some((start, _permit)) = self.place_with_executor(
+            plan,
+            (None, None),
+            None,
+            held.record.native_executor.as_ref(),
+            &mut vec![None; self.width()],
+        ) else {
             return "a request holds the GPU; it loads when that ends";
         };
         // A request queued for the GPU goes first; the member comes back after it.
@@ -5118,6 +5136,111 @@ impl Pool {
         self.allocations.free_devices()
     }
 
+    /// Whether `native_executor` should prefer higher GPU indices (e.g. GPU `N-1`) on multi-GPU
+    /// hosts when cold/tied (`Owner decision 2026-12-17`: keep interactive standalone `cozy-llama`
+    /// prompt enhancers like `qwen4/ask` on a separate GPU from diffusion models that default to GPU 0).
+    fn prefer_high_gpu_for_executor(
+        &self,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+    ) -> bool {
+        self.devices.len() > 1
+            && matches!(
+                native_executor,
+                Some(crate::native_executor::NativeExecutor::Llm(_))
+            )
+    }
+
+    /// PID of the active shared multi-lane `cozy-runtime` node daemon serving `plan`, if any.
+    fn active_node_daemon_pid(
+        &self,
+        plan: &Plan,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+    ) -> Option<u32> {
+        let daemon_key = node_daemon_strassen_binary(native_executor)
+            .or_else(|| plan.executor_binary.clone())?;
+        let entry = self.node_daemons.lock().unwrap().get(&daemon_key).cloned()?;
+        let state = entry.state.lock().unwrap();
+        match state.as_ref() {
+            Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => {
+                Some(control.birth.pid)
+            }
+            _ => None,
+        }
+    }
+
+    /// GPU lanes currently holding a warm (`Level::Host` or `Level::Gpu`) model in a *conflicting*
+    /// executor family (e.g. standalone `cozy-llama` when `plan` targets `cozy-runtime`, or
+    /// `cozy-runtime` when `plan` targets standalone `cozy-llama`), excluding `plan.construction`
+    /// itself and runtime-owned `sidecar-llm:*` entries.
+    fn conflicting_executor_lanes(
+        &self,
+        plan: &Plan,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+    ) -> Vec<std::ops::Range<usize>> {
+        let incoming_daemon_pid = self.active_node_daemon_pid(plan, native_executor);
+        let mut owners: std::collections::HashMap<(Birth, usize), (String, bool)> =
+            std::collections::HashMap::new();
+        {
+            let leaders = self.leaders.lock().unwrap();
+            for leader in leaders.values() {
+                owners.insert(
+                    (leader.birth.clone(), leader.start),
+                    (leader.env.clone(), false),
+                );
+            }
+        }
+        {
+            let lane_leaders = self.lane_leaders.lock().unwrap();
+            for leader in lane_leaders.values() {
+                owners.insert(
+                    (leader.birth.clone(), leader.start),
+                    (leader.env.clone(), true),
+                );
+            }
+        }
+        // Lock order: `self.sessions` -> `self.levels` (matching `keep_idle` and
+        // `reconcile_resident_models`).
+        let sessions = self.sessions.lock().unwrap();
+        for session in sessions.values() {
+            if session.degree == 0 {
+                continue;
+            }
+            owners.insert(
+                (session.executor.birth.clone(), session.start),
+                (session.env.clone(), session.executor.is_lane_attached()),
+            );
+        }
+        let levels = self.levels.lock().unwrap();
+        let mut lanes: Vec<std::ops::Range<usize>> = Vec::new();
+        for (key, entry) in levels.iter() {
+            if entry.level < Level::Host {
+                continue;
+            }
+            let (construction, start) = parse_session_key(key);
+            if construction == plan.construction || construction.starts_with(SIDECAR_LLM_PREFIX) {
+                continue;
+            }
+            let Some((owner_env, owner_lane_attached)) =
+                owners.get(&(entry.owner.clone(), start))
+            else {
+                continue;
+            };
+            if *owner_env == plan.executor {
+                continue;
+            }
+            if *owner_lane_attached
+                && incoming_daemon_pid.is_some_and(|daemon_pid| daemon_pid == entry.owner.pid)
+            {
+                continue;
+            }
+            let lane = start..start + entry.width.max(1);
+            if !lanes.contains(&lane) {
+                lanes.push(lane);
+            }
+        }
+        lanes
+    }
+
     /// Per-GPU warm affinity hint for `construction`, distinguishing VRAM (`Level::Gpu`) and host
     /// RAM (`Level::Host`) residency across all live GPU lanes.
     pub(crate) fn gpu_affinity(&self, construction: &str) -> crate::gpu_allocation::GpuAffinity {
@@ -5132,15 +5255,19 @@ impl Pool {
         )
     }
 
-    /// Enriches [`Self::gpu_affinity`] with soonest-finish load-time estimates (`cold_load_ms`,
-    /// `ram_load_ms`) and per-GPU active remaining time (`busy_remaining_ms`) on multi-GPU
-    /// machines (`xs-262`, 11-17 rule).
+    /// Enriches [`Self::gpu_affinity`] with conflicting-executor awareness, multi-GPU high-index
+    /// LLM placement preference, soonest-finish load-time estimates (`cold_load_ms`, `ram_load_ms`),
+    /// and per-GPU active remaining time (`busy_remaining_ms`) on multi-GPU machines (`xs-262`).
     pub(crate) fn gpu_affinity_for_plan(
         &self,
         engine: &Engine,
         plan: &Plan,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
     ) -> crate::gpu_allocation::GpuAffinity {
         let mut affinity = self.gpu_affinity(&plan.construction);
+        affinity.conflicting_executor_lanes =
+            self.conflicting_executor_lanes(plan, native_executor);
+        affinity.prefer_high_gpu = self.prefer_high_gpu_for_executor(native_executor);
         let model_bytes = plan_gpu_bytes(plan);
         affinity.cold_load_ms = estimate_load_ms(model_bytes, SOONEST_COLD_LOAD_BYTES_PER_SEC);
         affinity.ram_load_ms = estimate_load_ms(model_bytes, SOONEST_RAM_LOAD_BYTES_PER_SEC);
@@ -5265,6 +5392,17 @@ impl Pool {
         lane: Option<std::ops::Range<usize>>,
         claims: &mut Claims,
     ) -> Option<(usize, Permit)> {
+        self.place_with_executor(plan, (root, family), lane, None, claims)
+    }
+
+    fn place_with_executor(
+        self: &Arc<Self>,
+        plan: &Plan,
+        (root, family): (Option<u64>, Option<&str>),
+        lane: Option<std::ops::Range<usize>>,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+        claims: &mut Claims,
+    ) -> Option<(usize, Permit)> {
         let range = lane.clone().unwrap_or(0..self.devices.len());
         let degree = plan.degree as usize;
         let starts = range.start..(range.end + 1).saturating_sub(degree);
@@ -5272,7 +5410,10 @@ impl Pool {
             self.permit(root, family, start..start + degree, claims).map(|permit| (start, permit))
         };
         let hosts: Vec<usize> = self.hosting(plan).into_iter().map(|(start, _)| start).filter(|s| starts.contains(s)).collect();
-        let affinity = self.gpu_affinity(&plan.construction);
+        let mut affinity = self.gpu_affinity(&plan.construction);
+        affinity.conflicting_executor_lanes =
+            self.conflicting_executor_lanes(plan, native_executor);
+        affinity.prefer_high_gpu = self.prefer_high_gpu_for_executor(native_executor);
         let room: BTreeMap<usize, u64> = match starts.len() > 1 {
             true => starts.clone().map(|start| (start, self.lane_room(start..start + degree))).collect(),
             false => BTreeMap::new(),
@@ -5469,7 +5610,7 @@ impl Pool {
             .map(|(start, _)| start)
             .filter(|s| starts.contains(s))
             .collect();
-        let affinity = self.gpu_affinity_for_plan(engine, plan);
+        let affinity = self.gpu_affinity_for_plan(engine, plan, native_executor);
         let room: BTreeMap<usize, u64> = match starts.len() > 1 {
             true => starts
                 .clone()
@@ -5631,7 +5772,11 @@ impl Pool {
                 } else {
                     plan.clone()
                 };
-                let affinity = self.gpu_affinity_for_plan(engine, &affinity_plan);
+                let affinity = self.gpu_affinity_for_plan(
+                    engine,
+                    &affinity_plan,
+                    held.record.native_executor.as_ref(),
+                );
                 match self.root_lane(engine, root, claims, &affinity) {
                     Ok(lane) => Some(lane),
                     Err(None) => return Ok(false),
@@ -8852,6 +8997,118 @@ mod gpu_affinity_tests {
         assert_eq!(rank_placement_starts(0..2, 1, &empty, &[], &room), vec![1, 0]);
         // When all else is equal, lowest GPU index wins.
         assert_eq!(rank_placement_starts(0..3, 1, &empty, &[], &BTreeMap::new()), vec![0, 1, 2]);
+        // Interactive LLM (`prefer_high_gpu = true`) picks the highest cold GPU index first.
+        let llm_cold = crate::gpu_allocation::GpuAffinity {
+            prefer_high_gpu: true,
+            ..Default::default()
+        };
+        assert_eq!(rank_placement_starts(0..2, 1, &llm_cold, &[], &BTreeMap::new()), vec![1, 0]);
+        assert_eq!(rank_placement_starts(0..3, 1, &llm_cold, &[], &BTreeMap::new()), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn multi_gpu_qwen4_and_diffusion_stay_on_separate_gpus_without_flip_flopping() {
+        let (_dir, pool) = make_pool("0,1");
+        let llm_exec = crate::native_executor::NativeExecutor::Llm(std::path::PathBuf::from(
+            "/usr/local/bin/cozy-llama",
+        ));
+        let strassen_exec = crate::native_executor::NativeExecutor::Strassen(
+            std::path::PathBuf::from("/usr/local/bin/cozy-runtime"),
+        );
+
+        let plan_qwen4 = test_plan("qwen4-ask", "env-qwen4", 1);
+        let plan_flux2 = test_plan("flux2-gen", "env-strassen-1", 1);
+        let plan_zimage = test_plan("zimage-gen", "env-strassen-1", 1);
+
+        // 1. Cold 2x H100 boot: `qwen4/ask` lands on GPU 1 while `flux2` lands on GPU 0.
+        let (qwen_start, qwen_permit) = pool
+            .place_with_executor(&plan_qwen4, (Some(1), None), None, Some(&llm_exec), &mut vec![None; 2])
+            .expect("place cold qwen4");
+        assert_eq!(qwen_start, 1, "cold standalone LLM must prefer highest GPU (GPU 1)");
+        drop(qwen_permit);
+
+        // Record `qwen4-ask` resident on GPU 1 in `levels` + `leaders`.
+        pool.levels
+            .lock()
+            .unwrap()
+            .insert(session_key("qwen4-ask", 1), resident(Level::Gpu, 1, 5001));
+        pool.leaders.lock().unwrap().insert(
+            5001,
+            Leader {
+                private_project: None,
+                birth: fake_birth(5001),
+                env: "env-qwen4".into(),
+                constructions: std::collections::BTreeSet::from(["qwen4-ask".to_owned()]),
+                start: 1,
+                lookahead: None,
+                prewarm: None,
+            },
+        );
+
+        // 2. First diffusion model `flux2` lands on GPU 0 (leaving `qwen4` untouched on GPU 1).
+        let (flux_start, flux_permit) = pool
+            .place_with_executor(&plan_flux2, (Some(2), None), None, Some(&strassen_exec), &mut vec![None; 2])
+            .expect("place flux2");
+        assert_eq!(flux_start, 0, "diffusion model must land on GPU 0 while qwen4 holds GPU 1");
+        drop(flux_permit);
+
+        // Record `flux2-gen` (VRAM) + demoted `sdxl-gen` (Host RAM) on GPU 0 in `cozy-runtime`.
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.insert(session_key("flux2-gen", 0), resident(Level::Gpu, 1, 6001));
+            levels.insert(session_key("sdxl-gen", 0), resident(Level::Host, 1, 6001));
+        }
+        pool.lane_leaders.lock().unwrap().insert(
+            session_key("env-strassen-1", 0),
+            Leader {
+                private_project: None,
+                birth: fake_birth(6001),
+                env: "env-strassen-1".into(),
+                constructions: std::collections::BTreeSet::from([
+                    "flux2-gen".to_owned(),
+                    "sdxl-gen".to_owned(),
+                ]),
+                start: 0,
+                lookahead: None,
+                prewarm: None,
+            },
+        );
+
+        // 3. Second diffusion model `zimage` arrives: GPU 0 has `flux2` (VRAM) + `sdxl` (Host RAM),
+        //    GPU 1 has `qwen4` (VRAM, conflicting standalone `cozy-llama`). `zimage` MUST stay on
+        //    GPU 0 (same `cozy-runtime` executor) instead of evicting `qwen4` on GPU 1!
+        let conflicts_zimage = pool.conflicting_executor_lanes(&plan_zimage, Some(&strassen_exec));
+        assert_eq!(conflicts_zimage, vec![1..2]);
+        let (zimage_start, zimage_permit) = pool
+            .place_with_executor(&plan_zimage, (Some(3), None), None, Some(&strassen_exec), &mut vec![None; 2])
+            .expect("place zimage");
+        assert_eq!(
+            zimage_start, 0,
+            "new diffusion model must stay on cozy-runtime GPU 0 instead of evicting qwen4 on GPU 1"
+        );
+        drop(zimage_permit);
+
+        // 4. Subsequent `qwen4/ask` hits warm GPU 1 every time.
+        let (qwen_warm_start, qwen_warm_permit) = pool
+            .place_with_executor(&plan_qwen4, (Some(4), None), None, Some(&llm_exec), &mut vec![None; 2])
+            .expect("place warm qwen4");
+        assert_eq!(qwen_warm_start, 1, "subsequent qwen4/ask must stay pinned to warm GPU 1");
+        drop(qwen_warm_permit);
+
+        // 5. Runtime-owned `sidecar-llm:*` on GPU 1 must NOT be treated as a conflicting
+        //    `cozy-runtime` lane against `qwen4/ask`.
+        pool.levels.lock().unwrap().insert(
+            session_key("sidecar-llm:sha256:te-qwen", 1),
+            resident(Level::Gpu, 1, 6001),
+        );
+        let conflicts_qwen4 = pool.conflicting_executor_lanes(&plan_qwen4, Some(&llm_exec));
+        assert_eq!(
+            conflicts_qwen4,
+            vec![0..1],
+            "sidecar-llm on GPU 1 must not falsely flag GPU 1 as conflicting for qwen4"
+        );
+
+        pool.stop().expect("stop pool");
     }
 
     fn spawn_test_sleeper() -> std::process::Child {
