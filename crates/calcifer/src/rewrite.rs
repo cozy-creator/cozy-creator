@@ -414,16 +414,93 @@ pub(crate) fn reference_labels(iface: Option<&::api::interface::Interface>, req:
     image_labels(iface, req, &images)
 }
 
+/// Extracts positive integer image indices listed in plural natural-positional phrases such as
+/// `"images 1 and 2"`, `"images 1, 2, and 3"`, or `"images 1, 2 & 3"` (lowercase `text`).
+fn natural_image_list_numbers(text: &str) -> HashSet<u64> {
+    let mut found = HashSet::new();
+    let bytes = text.as_bytes();
+    for (at, _) in text.match_indices("images ") {
+        if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let mut rest = &text[at + "images ".len()..];
+        let mut saw_any = false;
+        loop {
+            rest = rest.trim_start();
+            let digits = rest
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if digits == 0 {
+                break;
+            }
+            if let Ok(n) = rest[..digits].parse::<u64>() {
+                found.insert(n);
+                saw_any = true;
+            }
+            rest = &rest[digits..];
+            let trimmed = rest.trim_start();
+            if let Some(after) = trimmed.strip_prefix(',') {
+                let after_ws = after.trim_start();
+                if let Some(after_and) = after_ws
+                    .strip_prefix("and")
+                    .filter(|s| s.starts_with(char::is_whitespace))
+                {
+                    rest = after_and;
+                } else if let Some(after_amp) = after_ws.strip_prefix('&') {
+                    rest = after_amp;
+                } else {
+                    rest = after_ws;
+                }
+            } else if let Some(after_and) = trimmed
+                .strip_prefix("and")
+                .filter(|s| s.starts_with(char::is_whitespace))
+            {
+                rest = after_and;
+            } else if let Some(after_amp) = trimmed.strip_prefix('&') {
+                rest = after_amp;
+            } else {
+                break;
+            }
+        }
+        if !saw_any {
+            continue;
+        }
+    }
+    found
+}
+
 /// The labels of `labels` that `rewritten` drops, then any label of theirs it numbers past them (`<Picture 6>` of five): a rewrite
 /// with either cites the wrong pictures. Case is ignored; `image 1` doesn't match inside `image 10`.
+/// Plural natural-positional groups (`images 1, 2, and 3`) satisfy `image 1`, `image 2`, `image 3`
+/// while still rejecting missing numbers (e.g. `images 2 and 3` drops `image 1`) and out-of-range
+/// numbers (e.g. `images 1, 2, and 9` when only 2 images exist).
 pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
     let text = rewritten.to_lowercase();
     let at_label_end = |end: usize| !text[end..].starts_with(|c: char| c.is_ascii_digit());
+    let plural_image_nums = natural_image_list_numbers(&text);
     let mut lost: Vec<String> = labels
         .iter()
         .filter(|label| {
             let want = label.to_lowercase();
-            !want.is_empty() && !text.match_indices(&want).any(|(at, _)| at_label_end(at + want.len()))
+            if want.is_empty() {
+                return false;
+            }
+            if text
+                .match_indices(&want)
+                .any(|(at, _)| at_label_end(at + want.len()))
+            {
+                return false;
+            }
+            if let Some(num_str) = want.strip_prefix("image ")
+                && !num_str.is_empty()
+                && num_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = num_str.parse::<u64>()
+                && plural_image_nums.contains(&n)
+            {
+                return false;
+            }
+            true
         })
         .cloned()
         .collect();
@@ -456,6 +533,16 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
                 let stray = format!("{head}{number}{tail}");
                 if !lost.contains(&stray) {
                     lost.push(stray);
+                }
+            }
+        }
+        if head == "image " && tail.is_empty() {
+            for &number in &plural_image_nums {
+                if !numbers.contains(&number) {
+                    let stray = format!("image {number}");
+                    if !lost.contains(&stray) {
+                        lost.push(stray);
+                    }
                 }
             }
         }
@@ -597,10 +684,28 @@ pub(crate) fn is_positional_image_mention(m: &RewriteMention) -> bool {
 }
 
 pub(crate) fn push_mention_line(out: &mut String, head: &str, m: &RewriteMention) {
+    push_mention_line_with_slot(out, head, None, m);
+}
+
+fn push_mention_line_with_slot(
+    out: &mut String,
+    head: &str,
+    input_slot_one_based: Option<usize>,
+    m: &RewriteMention,
+) {
     out.push_str("- ");
     out.push_str(head);
     out.push_str(" (");
     out.push_str(&format!("kind={}, role={}", m.kind, m.role));
+    if let Some(n) = input_slot_one_based {
+        let uniform = format!("Image {n}");
+        if !head.eq_ignore_ascii_case(&uniform) {
+            out.push_str(&format!(", input={uniform}"));
+        }
+    }
+    if m.role.eq_ignore_ascii_case("edit") {
+        out.push_str(", BASE IMAGE BEING EDITED IN PLACE");
+    }
     if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(", asset_type={asset_type}"));
     }
@@ -644,12 +749,15 @@ pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMen
     refs
 }
 
-/// Orders positional image mentions aligned 1-to-1 with `req.image_slots` when present (so
+/// Orders positional image mentions aligned 1-to-1 with `image_slots` when present (so
 /// duplicate-SHA asset aliases share the same image slot index as `image_targets` after edit
 /// promotion), returning `(ordered_refs, canonical_key_to_label_idx)`.
-fn ordered_image_refs_for(req: &RewriteRequest) -> (Vec<&RewriteMention>, BTreeMap<String, usize>) {
-    if req.image_slots.is_empty() {
-        let refs = ordered_image_refs(&req.mentions);
+fn ordered_image_refs_with_slots<'a>(
+    mentions: &'a [RewriteMention],
+    image_slots: &BTreeMap<String, usize>,
+) -> (Vec<&'a RewriteMention>, BTreeMap<String, usize>) {
+    if image_slots.is_empty() {
+        let refs = ordered_image_refs(mentions);
         let key_to_idx = refs
             .iter()
             .enumerate()
@@ -658,10 +766,10 @@ fn ordered_image_refs_for(req: &RewriteRequest) -> (Vec<&RewriteMention>, BTreeM
         return (refs, key_to_idx);
     }
 
-    let mut by_slot: BTreeMap<usize, &RewriteMention> = BTreeMap::new();
-    for m in req.mentions.iter().filter(|m| is_positional_image_mention(m)) {
+    let mut by_slot: BTreeMap<usize, &'a RewriteMention> = BTreeMap::new();
+    for m in mentions.iter().filter(|m| is_positional_image_mention(m)) {
         let key = canonical_media_key(&m.key);
-        let Some(&slot) = req.image_slots.get(&key) else {
+        let Some(&slot) = image_slots.get(&key) else {
             continue;
         };
         match by_slot.get_mut(&slot) {
@@ -678,19 +786,93 @@ fn ordered_image_refs_for(req: &RewriteRequest) -> (Vec<&RewriteMention>, BTreeM
         }
     }
 
-    let mut refs: Vec<&RewriteMention> = Vec::with_capacity(by_slot.len());
+    let mut refs: Vec<&'a RewriteMention> = Vec::with_capacity(by_slot.len());
     let mut slot_to_label_idx: BTreeMap<usize, usize> = BTreeMap::new();
     for (slot, m) in by_slot {
         slot_to_label_idx.insert(slot, refs.len());
         refs.push(m);
     }
     let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-    for (key, &slot) in &req.image_slots {
+    for (key, &slot) in image_slots {
         if let Some(&label_idx) = slot_to_label_idx.get(&slot) {
             key_to_idx.insert(key.clone(), label_idx);
         }
     }
     (refs, key_to_idx)
+}
+
+fn ordered_image_refs_for(req: &RewriteRequest) -> (Vec<&RewriteMention>, BTreeMap<String, usize>) {
+    ordered_image_refs_with_slots(&req.mentions, &req.image_slots)
+}
+
+/// Uniform, model-agnostic Layer-1 translation of Cozy mention syntax (`<edit:name>`, `<name>`)
+/// into language-neutral positional references (`Image 1`, `Image 2`, ...) before handing a draft
+/// to any prompt enhancer (Qwen-4, official native expanders, or Auto router).
+///
+/// Owner decision (2026-12-18, cl-1409):
+/// - Orders referenced image assets uniformly (promoting `<edit:name>` to slot 1 and honoring
+///   `image_slots` when present).
+/// - Replaces positional image mentions uniformly with `Image 1`, `Image 2`, ... without any
+///   per-model `ReferenceStyle` branching.
+/// - Preserves `<edit:...>` edit intent explicitly (`Edit Image 1: ...`) while avoiding
+///   `"Edit Image 1: Image 1 ..."` doubling when `<edit:...>` appears as a bare leading tag.
+pub(crate) fn replace_cozy_mentions(
+    prompt: &str,
+    mentions: &[RewriteMention],
+    image_slots: &BTreeMap<String, usize>,
+) -> String {
+    if mentions.is_empty() {
+        return prompt.trim().to_owned();
+    }
+    let (images, key_to_idx) = ordered_image_refs_with_slots(mentions, image_slots);
+    let has_edit = images
+        .first()
+        .is_some_and(|m| m.role.eq_ignore_ascii_case("edit"));
+
+    let replaced = graph::mentions_replaced(prompt, &mut |inner| {
+        let parsed = graph::mention(inner)?;
+        let key = parsed
+            .spelled(&graph::name_key(parsed.name))
+            .to_ascii_lowercase();
+        if let Some(&i) = key_to_idx.get(&key) {
+            return Some(format!("Image {}", i + 1));
+        }
+        let m = mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
+        if m.kind == "unknown" {
+            return None;
+        }
+        Some(m.key.clone())
+    });
+    let trimmed = replaced.trim();
+    if !has_edit {
+        return trimmed.to_owned();
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("edit image 1") {
+        let after = &trimmed["edit image 1".len()..];
+        if after.is_empty() || !after.as_bytes()[0].is_ascii_digit() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(after) = trimmed.strip_prefix("Image 1") {
+        let is_bare_prefix = after.is_empty()
+            || matches!(
+                after.as_bytes()[0],
+                b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' | b'-'
+            );
+        if is_bare_prefix {
+            let rest = after
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-'))
+                .trim_start();
+            return if rest.is_empty() {
+                "Edit Image 1".to_owned()
+            } else {
+                format!("Edit Image 1: {rest}")
+            };
+        }
+    }
+    format!("Edit Image 1: {trimmed}")
 }
 
 /// Extracts the canonical base box name from a mention key (stripping `.version`, `.part`, and
@@ -760,10 +942,16 @@ const T2I_FAITHFULNESS_RULE: &str = "- Creative faithfulness: do NOT invent unre
 /// Shared multi-photo same-subject grounding rule injected whenever 2+ reference images are
 /// attached so VLMs never drop attached images or split multiple photos of the same person/object
 /// into distinct subjects or bogus attribute transfers.
-fn same_subject_multi_ref_rule(image_ref_count: usize) -> String {
-    format!(
-        "- Multi-reference subject identity (mandatory): Compare all {image_ref_count} attached photographs carefully. When the user's draft refers to a single person or subject (e.g. \"she\", \"her\", \"this woman\", \"he\", \"the character\"), DEFAULT to treating multiple photos of that person as views of ONE single subject — NEVER split out a photo of the same person into a second subject just because it has a wider framing, different lighting/pose, lower facial detail (such as small piercings or makeup being less visible at a distance), or shows the requested outfit/clothing. Only introduce a second distinct subject when the draft explicitly calls for a second person/entity, a standalone garment/object photo (with no person), or a clearly different individual. Preserve each subject's identity, describe requested clothing/pose consistently, and never transfer attributes between different people.\n"
-    )
+fn same_subject_multi_ref_rule(image_ref_count: usize, edit_label: Option<&str>) -> String {
+    if let Some(base_label) = edit_label {
+        format!(
+            "- Multi-reference subject identity (mandatory): `{base_label}` IS the base image being edited in place; the other attached photograph(s) are secondary references. Compare all {image_ref_count} attached photographs carefully: preserve `{base_label}` as the base composition/scene being modified, and when multiple secondary reference photos show the SAME person or object (e.g. \"she\", \"her\", \"this woman\", \"he\", \"the character\"), DEFAULT to treating those views as ONE single reference subject rather than splitting them into separate people. NEVER drop `{base_label}`, NEVER collapse the edit into recreating a secondary reference photo, and never transfer attributes between different people unless explicitly requested by the edit.\n"
+        )
+    } else {
+        format!(
+            "- Multi-reference subject identity (mandatory): Compare all {image_ref_count} attached photographs carefully. When the user's draft refers to a single person or subject (e.g. \"she\", \"her\", \"this woman\", \"he\", \"the character\"), DEFAULT to treating multiple photos of that person as views of ONE single subject — NEVER split out a photo of the same person into a second subject just because it has a wider framing, different lighting/pose, lower facial detail (such as small piercings or makeup being less visible at a distance), or shows the requested outfit/clothing. Only introduce a second distinct subject when the draft explicitly calls for a second person/entity, a standalone garment/object photo (with no person), or a clearly different individual. Preserve each subject's identity, describe requested clothing/pose consistently, and never transfer attributes between different people.\n"
+        )
+    }
 }
 
 /// Returns `true` when the request edits an existing target (`<edit:name>` mention or token, or an
@@ -942,23 +1130,33 @@ pub(crate) fn build_messages_for_source(
         system.push_str(t2v_tpl);
     }
 
+    let (images, _key_to_label_idx) = ordered_image_refs_for(req);
+    let image_ref_count = if images.is_empty() { token_image_ref_count } else { images.len() };
+    let labels = image_labels(iface, req, &images);
+    let edit_target_label = (has_edit && !profile.visual_traits_only)
+        .then(|| labels.first().map(String::as_str))
+        .flatten();
+
     // 2. Mode, target field, and aspect ratio.
     let mode_line = match req.mode {
-        RewriteMode::Auto if has_edit => {
-            "Edit mode: describe the requested edits clearly while preserving all untouched parts."
-        }
+        RewriteMode::Auto if has_edit => match edit_target_label {
+            Some(base_label) => format!(
+                "Edit mode: `{base_label}` (input Image 1) is the BASE IMAGE BEING EDITED IN PLACE. Anchor the rewritten prompt on `{base_label}`, describe the requested edits to `{base_label}` clearly, and preserve all untouched parts of `{base_label}` (never discard `{base_label}` or replace it with a secondary reference image)."
+            ),
+            None => "Edit mode: describe the requested edits clearly while preserving all untouched parts.".to_owned(),
+        },
         RewriteMode::Auto | RewriteMode::Expand => {
-            "Expand the user's draft into a concrete, production-ready prompt faithful to their intent."
+            "Expand the user's draft into a concrete, production-ready prompt faithful to their intent.".to_owned()
         }
         RewriteMode::Polish => {
-            "Polish phrasing, visual clarity, and camera/lighting specificity while keeping roughly the same length."
+            "Polish phrasing, visual clarity, and camera/lighting specificity while keeping roughly the same length.".to_owned()
         }
         RewriteMode::Shorten => {
-            "Shorten and tighten into a crisp, high-impact prompt preserving every essential visual detail."
+            "Shorten and tighten into a crisp, high-impact prompt preserving every essential visual detail.".to_owned()
         }
     };
     system.push_str("\n\nREWRITE MODE:\n");
-    system.push_str(mode_line);
+    system.push_str(&mode_line);
     if !req.field.trim().is_empty() {
         system.push_str(&format!("\nTARGET FIELD: `{}`", req.field.trim()));
     }
@@ -983,29 +1181,18 @@ pub(crate) fn build_messages_for_source(
         }
     }
 
-    let (images, key_to_label_idx) = ordered_image_refs_for(req);
-    let image_ref_count = if images.is_empty() { token_image_ref_count } else { images.len() };
-    let labels = image_labels(iface, req, &images);
+    // Owner decision (2026-12-18, cl-1409): uniform, model-agnostic Layer-1 mention translation
+    // (`Image 1`, `Image 2`, ... with explicit `Edit Image 1: ...` framing) shared across Qwen-4
+    // and all official native enhancers.
     let draft = if enhanced {
         req.prompt.clone()
     } else {
-        graph::mentions_replaced(&req.prompt, &mut |inner| {
-            let parsed = graph::mention(inner)?;
-            let key = parsed.spelled(&graph::name_key(parsed.name)).to_ascii_lowercase();
-            if let Some(&i) = key_to_label_idx.get(&key) {
-                return Some(labels[i].clone());
-            }
-            let m = req.mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
-            if m.kind == "unknown" {
-                return None;
-            }
-            Some(m.key.clone())
-        })
+        replace_cozy_mentions(&req.prompt, &req.mentions, &req.image_slots)
     };
     if !req.mentions.is_empty() {
         system.push_str("\n\nATTACHED MEDIA IN REQUEST ORDER:\n");
-        for (label, m) in labels.iter().zip(&images) {
-            push_mention_line(&mut system, label, m);
+        for (idx, (label, m)) in labels.iter().zip(&images).enumerate() {
+            push_mention_line_with_slot(&mut system, label, Some(idx + 1), m);
         }
         for (group_labels, is_character) in shared_subject_groups(&labels, &images) {
             let joined = join_natural_list(&group_labels);
@@ -1031,8 +1218,17 @@ pub(crate) fn build_messages_for_source(
     if profile.id == "kandinsky-6" {
         system.push_str("- Use only official `<S>spoken words<E>` tags for spoken dialogue.\n");
     }
+    if let Some(base_label) = edit_target_label {
+        system.push_str(&format!(
+            "- Edit target preservation (mandatory): `{base_label}` (input Image 1) IS the base image being edited in place; any other attached image is a secondary reference donor. You MUST explicitly name and anchor `{base_label}` as the base image/scene being modified, specify what changes on `{base_label}` and what stays preserved from `{base_label}`, and NEVER omit `{base_label}` or replace/collapse it with a secondary reference image.\n"
+        ));
+    } else if has_edit && !profile.edit_mode {
+        system.push_str(
+            "- Specify what changes and what stays preserved on the edit target.\n",
+        );
+    }
     if image_ref_count >= 2 {
-        system.push_str(&same_subject_multi_ref_rule(image_ref_count));
+        system.push_str(&same_subject_multi_ref_rule(image_ref_count, edit_target_label));
     }
     if has_image_refs {
         system.push_str(REFERENCE_FAITHFULNESS_RULE);
@@ -1042,11 +1238,6 @@ pub(crate) fn build_messages_for_source(
     system.push_str(
         "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting (e.g., never turn \"at night\" into dusk or daytime).\n",
     );
-    if has_edit && !profile.edit_mode {
-        system.push_str(
-            "- Specify what changes and what stays preserved on the edit target.\n",
-        );
-    }
     if thinking_enabled_for(&profile) {
         system.push_str(
             "- Keep your internal thinking brief and focused (a few short lines to verify subject identity across photos and key constraints) before outputting the final prompt.\n",
@@ -2667,7 +2858,10 @@ mod tests {
             sys.contains("Keep your internal thinking brief and focused"),
             "expected concise thinking guidance when thinking is enabled: {sys}"
         );
-        assert!(user.contains("<Picture 5>"));
+        // Owner decision (2026-12-18, cl-1409): Layer-1 user draft translates mentions uniformly
+        // to `Image 1..N`, while the system prompt maps them to the target model's `<Picture N>`.
+        assert!(user.contains("Image 5"));
+        assert!(sys.contains("- <Picture 5> (kind=image, role=reference, input=Image 5"));
 
         // Distinct character boxes must NOT be merged into a Same-subject group.
         let distinct_req = RewriteRequest {
@@ -2880,7 +3074,8 @@ mod tests {
             suggest_aspect_ratio: false,
         };
         let (sys_h3, h3_draft, _) = build_messages(&h3_req);
-        assert!(h3_draft.contains("Place <alice> inside <cafe>"));
+        // Owner decision (2026-12-18, cl-1409): uniform Layer-1 `Edit Image 1: Place Image 2 inside Image 1`.
+        assert!(h3_draft.contains("Edit Image 1: Place Image 2 inside Image 1"));
         assert!(sys_h3.contains("- <cafe> (kind=image, role=edit"));
         assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
 
@@ -2891,7 +3086,7 @@ mod tests {
         };
         let (sys_qwen, draft, prof_qwen) = build_messages(&qwen_req);
         assert_eq!(prof_qwen.id, "qwen-image-2-edit");
-        assert!(draft.contains("Place <image2> inside <image1>"));
+        assert!(draft.contains("Edit Image 1: Place Image 2 inside Image 1"));
         assert!(!sys_qwen.contains("<edit:cafe>"));
         let edit_pos = sys_qwen.find("- <image1> (kind=image, role=edit").unwrap();
         let ref_pos = sys_qwen.find("- <image2> (kind=image, role=reference").unwrap();
@@ -3355,4 +3550,111 @@ mod tests {
         assert!(!sys_edit.contains("ASPECT_RATIO: W:H"));
     }
 
+    #[test]
+    fn uniform_replace_cozy_mentions_preserves_edit_intent_and_anchors_ideogram_edit_mode() {
+        let mentions = vec![
+            RewriteMention {
+                key: "self.52".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Woman standing in a sunlit studio.".into()),
+            },
+            RewriteMention {
+                key: "ash3".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Portrait of Ash looking forward.".into()),
+            },
+            RewriteMention {
+                key: "ash4".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Side profile of Ash.".into()),
+            },
+        ];
+
+        // Bare leading `<edit:...>` becomes `Edit Image 1: ...` without doubling `Image 1`.
+        assert_eq!(
+            replace_cozy_mentions(
+                "<edit:self.52> this woman, replace her face with <ash3> <ash4>",
+                &mentions,
+                &BTreeMap::new(),
+            ),
+            "Edit Image 1: this woman, replace her face with Image 2 Image 3"
+        );
+        // Existing `Edit <edit:...>` does not double `Edit Image 1`.
+        assert_eq!(
+            replace_cozy_mentions(
+                "Edit <edit:self.52> to use the face from <ash3>",
+                &mentions,
+                &BTreeMap::new(),
+            ),
+            "Edit Image 1 to use the face from Image 2"
+        );
+        // Possessive `<edit:...>'s` keeps `Image 1's` intact under `Edit Image 1:`.
+        assert_eq!(
+            replace_cozy_mentions(
+                "<edit:self.52>'s jacket should be forest green",
+                &mentions[..1],
+                &BTreeMap::new(),
+            ),
+            "Edit Image 1: Image 1's jacket should be forest green"
+        );
+        // Non-edit references never receive an `Edit ` prefix.
+        assert_eq!(
+            replace_cozy_mentions(
+                "Show <ash3> and <ash4> walking on a beach",
+                &mentions[1..],
+                &BTreeMap::new(),
+            ),
+            "Show Image 1 and Image 2 walking on a beach"
+        );
+
+        // Ideogram 4.6 edit-mode prompt construction anchors `image 1` as BASE IMAGE BEING EDITED IN PLACE.
+        let ideo_req = RewriteRequest {
+            tool: "ideogram-4-6/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "<edit:self.52> this woman, replace her face with <ash3> <ash4>".into(),
+            mentions,
+            image_slots: BTreeMap::new(),
+            mode: RewriteMode::Auto,
+            aspect_ratio: None,
+            supports_negative: false,
+            suggest_aspect_ratio: false,
+        };
+        let (sys, user, prof) = build_messages(&ideo_req);
+        assert_eq!(prof.id, "ideogram-4-6-edit");
+        assert!(sys.contains("- image 1 (kind=image, role=edit, BASE IMAGE BEING EDITED IN PLACE"));
+        assert!(sys.contains("Edit target preservation (mandatory): `image 1`"));
+        assert!(user.contains("Edit Image 1: this woman, replace her face with Image 2 Image 3"));
+
+        // `lost_labels` rejects Ideogram 4.6 JSON that dropped `image 1` and only cited `image 2`/`image 3`.
+        let labels = reference_labels(None, &ideo_req);
+        assert_eq!(labels, vec!["image 1", "image 2", "image 3"]);
+        let dropped_target = r#"{"instruction_caption":{"high_level_instruction":"Portrait of the woman from image 2 and image 3","content_change_instructions":[],"content_that_stay_the_same":[],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#;
+        assert_eq!(lost_labels(&labels, dropped_target), vec!["image 1"]);
+
+        // Plural `images 2 and 3` still flags `image 1` as missing.
+        assert_eq!(
+            lost_labels(&labels, "Portrait of the woman shown across images 2 and 3"),
+            vec!["image 1"]
+        );
+        // Plural `images 1, 2, and 3` satisfies all three labels cleanly, and flags out-of-range `image 4`.
+        assert!(
+            lost_labels(&labels, "The woman shown across images 1, 2, and 3").is_empty()
+        );
+        assert_eq!(
+            lost_labels(&labels, "The woman shown across images 1, 2, 3, and 4"),
+            vec!["image 4"]
+        );
+        // Properly anchored Ideogram 4.6 edit JSON passes cleanly.
+        let anchored = r#"{"instruction_caption":{"high_level_instruction":"Replace the face of the woman in image 1 with the face from images 2 and 3","content_change_instructions":[{"type":"character_reference:character_modify","desc":"Replace the face in image 1 with the facial features shown across images 2 and 3"}],"content_that_stay_the_same":[{"type":"background_reference","desc":"Keep the sunlit studio background and outfit from image 1 unchanged"}],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#;
+        assert!(lost_labels(&labels, anchored).is_empty());
+    }
 }

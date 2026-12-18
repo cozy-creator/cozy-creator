@@ -871,7 +871,12 @@ fn model_choices(
         let held = |raw: &str| model_ref::checkpoint(raw.trim()).ok();
         let mut choice = match (&chosen["ref"], &artifact["checkpoint"]) {
             (Value::String(raw), Value::Null) if held(raw).is_some() => api::machine::ModelChoice { parameter, manifest: held(raw).unwrap_or_default(), ..Default::default() },
-            (Value::String(raw), Value::Null) => ModelRef::parse(raw).map_err(invalid)?.choice(&parameter),
+            (Value::String(raw), Value::Null) => {
+                let (base, components) = model_ref::components(raw.trim());
+                let mut parsed = ModelRef::parse(base).map_err(invalid)?.choice(&parameter);
+                parsed.components = components;
+                parsed
+            }
             (Value::Object(_) | Value::Null, Value::String(digest)) => api::machine::ModelChoice {
                 parameter,
                 manifest: model_ref::checkpoint(digest).map_err(invalid)?,

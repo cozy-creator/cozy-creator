@@ -75,6 +75,8 @@ pub(crate) struct ModelChoice {
     pub profiles: Vec<String>,
     /// The base component a LoRA source was trained on, as its uploader says (`--trained-on`).
     pub trained_on: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<String>,
     pub adapters: Vec<DownloadAdapterRef>,
 }
 

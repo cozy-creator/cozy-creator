@@ -224,7 +224,9 @@ impl VlmBackend {
     }
 }
 
-/// Strips `<think>...</think>` reasoning blocks cleanly across arbitrary streaming chunk boundaries.
+/// Strips `<think>...</think>` and Gemma-4 `<|channel>thought...<channel|>` reasoning blocks
+/// cleanly across arbitrary streaming chunk boundaries, including pre-opened reasoning blocks that
+/// emit an unmatched closing `</think>` / `<channel|>` without a preceding opening tag.
 #[derive(Debug, Default)]
 pub(crate) struct ThinkStripper {
     in_think: bool,
@@ -235,6 +237,8 @@ pub(crate) struct ThinkStripper {
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
+const CHANNEL_OPEN: &str = "<|channel>";
+const CHANNEL_CLOSE: &str = "<channel|>";
 
 impl ThinkStripper {
     /// Feeds a streamed delta chunk and returns any visible text safe to emit immediately.
@@ -247,15 +251,15 @@ impl ThinkStripper {
 
         loop {
             if self.in_think {
-                if let Some(idx) = find_ascii_ci(&self.pending, THINK_CLOSE) {
-                    self.pending.drain(..idx + THINK_CLOSE.len());
+                if let Some((idx, close_len)) = find_first_close_tag(&self.pending) {
+                    self.pending.drain(..idx + close_len);
                     self.in_think = false;
                     if !self.emitted_any {
                         self.trim_after_think = true;
                     }
                     continue;
                 }
-                let keep = trailing_prefix_len(&self.pending, THINK_CLOSE);
+                let keep = trailing_prefix_len_any(&self.pending, &[THINK_CLOSE, CHANNEL_CLOSE]);
                 let drop_len = self.pending.len() - keep;
                 if drop_len > 0 {
                     self.pending.drain(..drop_len);
@@ -276,19 +280,39 @@ impl ThinkStripper {
                 }
             }
 
-            if let Some(idx) = find_ascii_ci(&self.pending, THINK_OPEN) {
+            let open_match = find_first_open_tag(&self.pending);
+            let close_match = find_first_close_tag(&self.pending);
+
+            // An unmatched `</think>` / `<channel|>` before any opening tag means the chat
+            // template pre-opened thinking in the prompt; discard everything buffered before it
+            // (and clear anything collected in this `push` call) so reasoning never leaks.
+            if let Some((close_idx, close_len)) = close_match
+                && open_match.is_none_or(|(open_idx, _)| close_idx < open_idx)
+            {
+                out.clear();
+                self.pending.drain(..close_idx + close_len);
+                self.in_think = false;
+                self.emitted_any = false;
+                self.trim_after_think = true;
+                continue;
+            }
+
+            if let Some((idx, open_len)) = open_match {
                 let visible = &self.pending[..idx];
                 if !visible.is_empty() {
                     out.push_str(visible);
                     self.emitted_any = true;
                     self.trim_after_think = false;
                 }
-                self.pending.drain(..idx + THINK_OPEN.len());
+                self.pending.drain(..idx + open_len);
                 self.in_think = true;
                 continue;
             }
 
-            let keep = trailing_prefix_len(&self.pending, THINK_OPEN);
+            let keep = trailing_prefix_len_any(
+                &self.pending,
+                &[THINK_OPEN, THINK_CLOSE, CHANNEL_OPEN, CHANNEL_CLOSE],
+            );
             let emit_len = self.pending.len() - keep;
             if emit_len > 0 {
                 out.push_str(&self.pending[..emit_len]);
@@ -317,12 +341,53 @@ impl ThinkStripper {
     }
 }
 
-/// Strips all `<think>...</think>` blocks from a complete non-streamed response.
+/// Strips all `<think>...</think>` and Gemma-4 `<|channel>thought...<channel|>` reasoning blocks
+/// from a complete non-streamed response (parity with `crates/llm/src/engine.rs::split_thinking`:
+/// any text preceding an unmatched `</think>` or `<channel|>` is discarded completely).
 pub(crate) fn strip_think_blocks(text: &str) -> String {
+    let mut slice = text;
+    loop {
+        let open_match = find_first_open_tag(slice);
+        let close_match = find_first_close_tag(slice);
+        if let Some((close_idx, close_len)) = close_match
+            && open_match.is_none_or(|(open_idx, _)| close_idx < open_idx)
+        {
+            slice = slice[close_idx + close_len..].trim_start();
+            continue;
+        }
+        break;
+    }
     let mut stripper = ThinkStripper::default();
-    let mut out = stripper.push(text);
+    let mut out = stripper.push(slice);
     out.push_str(&stripper.finish());
     out
+}
+
+fn find_first_open_tag(haystack: &str) -> Option<(usize, usize)> {
+    [
+        (THINK_OPEN, THINK_OPEN.len()),
+        (CHANNEL_OPEN, CHANNEL_OPEN.len()),
+    ]
+    .into_iter()
+    .filter_map(|(tag, len)| find_ascii_ci(haystack, tag).map(|idx| (idx, len)))
+    .min_by_key(|&(idx, _)| idx)
+}
+
+fn find_first_close_tag(haystack: &str) -> Option<(usize, usize)> {
+    [
+        (THINK_CLOSE, THINK_CLOSE.len()),
+        (CHANNEL_CLOSE, CHANNEL_CLOSE.len()),
+    ]
+    .into_iter()
+    .filter_map(|(tag, len)| find_ascii_ci(haystack, tag).map(|idx| (idx, len)))
+    .min_by_key(|&(idx, _)| idx)
+}
+
+fn trailing_prefix_len_any(text: &str, tags: &[&str]) -> usize {
+    tags.iter()
+        .map(|tag| trailing_prefix_len(text, tag))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Finds the first ASCII case-insensitive occurrence of pure-ASCII `needle` inside `haystack`.
@@ -1035,6 +1100,25 @@ mod tests {
             strip_think_blocks("Keep <edit:mara> holding <sword>"),
             "Keep <edit:mara> holding <sword>"
         );
+
+        // Pre-opened thinking where completion starts directly inside thinking and emits `</think>`
+        // without an opening `<think>` must discard everything before `</think>` (cl-1408).
+        assert_eq!(
+            strip_think_blocks(
+                "Let me analyze the three reference images:\n- <Picture 1>: portrait\n</think>\n\nThe target image shows <Picture 1>."
+            ),
+            "The target image shows <Picture 1>."
+        );
+        // Same for Gemma-4 `<channel|>` closing without a preceding `<|channel>`.
+        assert_eq!(
+            strip_think_blocks("thought\nStep 1: inspect frame<channel|>\nA wide shot of a train."),
+            "A wide shot of a train."
+        );
+        // Split closing tag without opening tag inside one `ThinkStripper::push`.
+        let mut preopened = ThinkStripper::default();
+        let mut streamed = preopened.push("Let me analyze...\n</think>\n\nClean final prompt.");
+        streamed.push_str(&preopened.finish());
+        assert_eq!(streamed, "Clean final prompt.");
     }
 
     // Note: select_vlm_machine and its tests were removed in cl-1382; VLM runs are now

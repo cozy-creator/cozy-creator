@@ -812,9 +812,10 @@ pub(crate) fn build_catalog_digest(
 /// Builds the `(system, user)` messages sent to Qwen4-35B for structured Auto routing.
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
     let images = rewrite::ordered_image_refs(&input.mentions);
-    let draft = crate::rewrite_native::replace_cozy_mentions_for_native(
-        &input.original_prompt, &input.mentions, images.len(),
-        crate::rewrite_native::ReferenceStyle::NaturalPositional,
+    let draft = rewrite::replace_cozy_mentions(
+        &input.original_prompt,
+        &input.mentions,
+        &BTreeMap::new(),
     );
     let mut system = String::from(
         "You are Cozy's expert AI creative director and model router. \
