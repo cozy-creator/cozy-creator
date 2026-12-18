@@ -26,6 +26,8 @@ pub(crate) mod arena;
 pub(crate) mod bench;
 pub(crate) mod compare;
 pub(crate) mod distribution;
+pub(crate) mod edit_probe;
+pub(crate) mod identity_probe;
 pub(crate) mod list_models;
 pub(crate) mod null_control;
 pub(crate) mod prompt_expander;

@@ -58,6 +58,14 @@ enum Commands {
     /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
     #[command(name = "prompt-expander", visible_alias = "pe-bench")]
     PromptExpander(cmd::prompt_expander::PromptExpanderArgs),
+    /// Pure-Rust edit-fidelity, global alignment `(dx, dy, scale)`, anti-copy-paste guard,
+    /// unchanged-region Lab ΔE preservation, and Laplacian sharpness ratio probe (`xs-265` R9).
+    #[command(name = "edit-probe")]
+    EditProbe(cmd::edit_probe::EditProbeArgs),
+    /// Pure-Rust multi-reference identity anchor, held-out photo similarity, copy-paste guard,
+    /// match-rate curve (`[0.4..=0.8]`), and 16-frame video motion-amplitude probe (`xs-265` R9).
+    #[command(name = "identity-probe")]
+    IdentityProbe(cmd::identity_probe::IdentityProbeArgs),
     /// General-purpose cached benchmark & checking system (`seed-cache`, `status`, `run`, `report`, `serve`).
     Bench(cmd::bench::BenchArgs),
 }
@@ -75,6 +83,8 @@ impl Commands {
             Self::Arena(args) => args.run(),
             Self::Distribution(args) => args.run(),
             Self::PromptExpander(args) => args.run(),
+            Self::EditProbe(args) => args.run(),
+            Self::IdentityProbe(args) => args.run(),
             Self::Bench(args) => args.run(),
         }
     }

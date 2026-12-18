@@ -3056,6 +3056,10 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                 temporal_flicker,
                 subject_consistency: 0.95,
                 face_id_consistency: Some(face_cons),
+                face_detection_coverage: None,
+                face_missed_frames: None,
+                face_extra_frames: None,
+                motion_amplitude: None,
                 dinov2_subject_consistency: None,
                 audio: Some(AudioQualityMetrics {
                     has_audio: true,
@@ -4472,6 +4476,10 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
         temporal_flicker: 0.01,
         subject_consistency: 0.92,
         face_id_consistency: Some(0.88),
+        face_detection_coverage: None,
+        face_missed_frames: None,
+        face_extra_frames: None,
+        motion_amplitude: None,
         dinov2_subject_consistency: None,
         audio: Some(AudioQualityMetrics {
             has_audio: true,
@@ -5279,6 +5287,10 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
             blank_frame_ratio: 0.0,
             subject_consistency: 0.90,
             face_id_consistency: None,
+            face_detection_coverage: None,
+            face_missed_frames: None,
+            face_extra_frames: None,
+            motion_amplitude: None,
             dinov2_subject_consistency: Some(dinov2_cons_val),
             audio: None,
         });
@@ -6865,6 +6877,10 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
         temporal_flicker: 0.0,
         subject_consistency: 1.0,
         face_id_consistency: None,
+        face_detection_coverage: None,
+        face_missed_frames: None,
+        face_extra_frames: None,
+        motion_amplitude: None,
         dinov2_subject_consistency: None,
         audio: None,
     });

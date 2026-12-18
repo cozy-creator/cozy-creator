@@ -32,13 +32,17 @@ use super::schema::{
     default_prompt_cases, fallback_ref_paths_for_case, find_kernel_setting, gpu_profile,
     normalize_gpu_id, normalize_kernel_setting_id,
 };
-use crate::metrics::clip::NativeClipScorer;
+use crate::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use crate::metrics::dinov2::NativeDinov2Scorer;
+use crate::metrics::edit_probe::{EditProbeConfig, probe_copy_paste_against_refs};
 use crate::metrics::face_id::NativeFaceIdScorer;
 use crate::metrics::ssim::{
-    CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats,
+    CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
 };
-use crate::metrics::video::{VideoEvalConfig, VideoExtractionOutcome, extract_video_data};
+use crate::metrics::video::{
+    VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, VideoExtractionOutcome,
+    compute_video_face_id_report_multi_ref, extract_video_data,
+};
 use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
 use crate::Result;
@@ -182,7 +186,8 @@ pub fn score_record_if_needed(
     }
 
     let is_video = rec.media_kind.eq_ignore_ascii_case("video");
-    if is_video && scorers.vlm_judge.is_none() {
+    let is_human_case = case.is_some_and(|c| c.is_human);
+    if is_video && scorers.vlm_judge.is_none() && !(is_human_case && scorers.face_id.is_some()) {
         return Ok(None);
     }
 
@@ -227,9 +232,44 @@ pub fn score_record_if_needed(
         return Ok(Some((cached, false)));
     }
 
-    // Native VLM judging for video blobs (e.g. MiniMax H3 video kernel sweeps).
+    // Decode available reference images once for both video and image scoring paths.
+    let mut ref_imgs = Vec::new();
+    for p in &resolved_ref_paths {
+        if let Ok((rw, rh, rrgb)) = decode_image_file_rgb(p)
+            && let Ok(img) = RgbImage::new(rw as usize, rh as usize, rrgb)
+        {
+            ref_imgs.push(img);
+        }
+    }
+
+    // Native VLM judging + 16-frame multi-ref FaceID & motion check for video blobs.
     if is_video {
         let mut score = BenchEvalScore::default();
+        let is_human = case.is_some_and(|c| c.is_human);
+        if is_human
+            && let Some(ref face) = scorers.face_id
+        {
+            let vcfg = VideoEvalConfig {
+                keyframe_count: VIDEO_IDENTITY_PROTOCOL_FRAMES,
+                ..VideoEvalConfig::default()
+            };
+            if let Ok(VideoExtractionOutcome::Extracted(vdata)) =
+                extract_video_data(&blob_path, &vcfg)
+            {
+                let vf = compute_video_face_id_report_multi_ref(&vdata.keyframes, &ref_imgs, face);
+                score.face_id = vf.coverage_weighted_similarity;
+                score.face_detection_coverage = Some(vf.face_detection_coverage);
+                score.video_motion_amplitude = Some(vf.motion_amplitude);
+                if vf.is_static_video {
+                    score.failure_flags.push("static_video".to_owned());
+                }
+                if vf.sampled_frames > 0 && vf.face_detection_coverage < 0.5 {
+                    score
+                        .failure_flags
+                        .push("low_face_detection_coverage".to_owned());
+                }
+            }
+        }
         if let Some(ref judge) = scorers.vlm_judge {
             let synthetic_case;
             let eval_case = match case {
@@ -242,7 +282,10 @@ pub fn score_record_if_needed(
                         media_kind: "video".to_owned(),
                         prompt: prompt_orig.to_owned(),
                         cozy_prompt: None,
-                        ref_paths: rec.ref_paths.clone(),
+                        ref_paths: resolved_ref_paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect(),
                         ref_roles: Vec::new(),
                         seed: rec.seed.unwrap_or(42),
                         width: rec.width,
@@ -258,10 +301,11 @@ pub fn score_record_if_needed(
                 }
             };
             let eval_item = eval_case.to_eval_item();
+            let ref_refs: Vec<&RgbImage> = ref_imgs.iter().collect();
             let batch = [VlmBatchItem {
                 item: &eval_item,
                 media: VlmBatchMedia::VideoFile(&blob_path),
-                references: Vec::new(),
+                references: ref_refs,
             }];
             if let Ok(outcomes) = judge.judge_batch_results_with_components(&batch)
                 && let Some(Ok((vie, _components))) = outcomes.into_iter().next()
@@ -271,7 +315,12 @@ pub fn score_record_if_needed(
                 score.viescore_o = Some(round2(vie.overall));
                 score.vlm_rationale = Some(vie.rationale);
                 score.copy_paste_detected = Some(vie.copy_paste_detected);
-                if vie.copy_paste_detected {
+                if vie.copy_paste_detected
+                    && !score
+                        .failure_flags
+                        .iter()
+                        .any(|f| f == "copy_paste_detected")
+                {
                     score.failure_flags.push("copy_paste_detected".to_owned());
                 }
             }
@@ -295,28 +344,42 @@ pub fn score_record_if_needed(
         score.failure_flags.push("degenerate_signal".to_owned());
     }
 
-    // 2. Decode available reference images for Wang-2004 SSIM / 5-scale MS-SSIM / PSNR /
-    //    copy-paste preservation guard / FaceID / CLIP-I / DINOv2-I / VLM.
-    let mut ref_imgs = Vec::new();
-    for p in &resolved_ref_paths {
-        if let Ok((rw, rh, rrgb)) = decode_image_file_rgb(p)
-            && let Ok(img) = RgbImage::new(rw as usize, rh as usize, rrgb)
-        {
-            ref_imgs.push(img);
-        }
-    }
-
+    // 2. Evaluate Wang-2004 SSIM / 5-scale MS-SSIM / PSNR / anti-copy-paste guard /
+    //    multi-ref FaceID / CLIP-I / DINOv2-I across ALL reference images.
     let check_copy_paste_guard = case.is_some_and(|c| {
         c.expect_scene_change || c.category.eq_ignore_ascii_case("edit")
     });
-    if let Some(first_ref) = ref_imgs.first() {
-        if let Ok(cp) = compute_copy_paste_report(first_ref, &out_img, &CopyPasteConfig::default())
-        {
+    if !ref_imgs.is_empty() {
+        let cp_cfg = CopyPasteConfig::default();
+        let mut worst_cp: Option<CopyPasteReport> = None;
+        for r_img in &ref_imgs {
+            if let Ok(cp) = compute_copy_paste_report(r_img, &out_img, &cp_cfg) {
+                let replace = worst_cp.as_ref().is_none_or(|w| {
+                    cp.ssim_luma
+                        .total_cmp(&w.ssim_luma)
+                        .then_with(|| cp.ms_ssim.total_cmp(&w.ms_ssim))
+                        .then_with(|| w.norm_l1.total_cmp(&cp.norm_l1))
+                        .then_with(|| cp.psnr_db.total_cmp(&w.psnr_db))
+                        .is_gt()
+                });
+                if replace {
+                    worst_cp = Some(cp);
+                }
+            }
+        }
+        if let Some(cp) = worst_cp {
             score.ssim = Some(round4(cp.ssim_luma));
             score.ms_ssim = Some(round4(cp.ms_ssim));
             score.psnr_db = Some(round2(cp.psnr_db));
             if check_copy_paste_guard {
-                let verbatim_copy = cp.ssim_luma >= 0.96 && cp.frac_changed <= 0.03;
+                let probe_hit = probe_copy_paste_against_refs(
+                    &ref_imgs,
+                    &out_img,
+                    &EditProbeConfig::default(),
+                )
+                .is_ok_and(|summary| summary.is_copy_paste);
+                let verbatim_copy =
+                    probe_hit || (cp.ssim_luma >= 0.96 && cp.frac_changed <= 0.03);
                 score.copy_paste_detected = Some(verbatim_copy);
                 if verbatim_copy
                     && !score
@@ -328,22 +391,58 @@ pub fn score_record_if_needed(
                 }
             }
         }
-        let is_human = case.map(|c| c.is_human).unwrap_or(false);
+        let is_human = case.is_some_and(|c| c.is_human);
         if is_human
             && let Some(ref face) = scorers.face_id
         {
-            let fid = face.score_pair(first_ref, &out_img);
+            let fid = face.score_multi_ref(&ref_imgs, &out_img);
             score.face_id = fid.similarity.map(round4);
         }
-        if let Some(ref clip) = scorers.clip
-            && let Ok(sim) = clip.clip_image_similarity(first_ref, &out_img)
-        {
-            score.clip_i = Some(round4(sim));
+        if let Some(ref clip) = scorers.clip {
+            if ref_imgs.len() == 1 {
+                if let Ok(sim) = clip.clip_image_similarity(&ref_imgs[0], &out_img) {
+                    score.clip_i = Some(round4(sim));
+                }
+            } else if let Ok(emb_out) = clip.encode_image_projected(&out_img) {
+                let mut sum = 0.0_f64;
+                let mut ok_n = 0usize;
+                for r_img in &ref_imgs {
+                    if let Ok(emb_ref) = clip.encode_image_projected(r_img)
+                        && let Ok(sim) = clip_cosine_similarity(&emb_ref, &emb_out)
+                    {
+                        sum += sim;
+                        ok_n += 1;
+                    }
+                }
+                if ok_n > 0 {
+                    score.clip_i = Some(round4(sum / (ok_n as f64)));
+                }
+            }
         }
-        if let Some(ref dino) = scorers.dinov2
-            && let Ok(sim) = dino.dinov2_i(first_ref, &out_img)
-        {
-            score.dinov2_i = Some(round4(sim));
+        if let Some(ref dino) = scorers.dinov2 {
+            if ref_imgs.len() == 1 {
+                if let Ok(sim) = dino.dinov2_i(&ref_imgs[0], &out_img) {
+                    score.dinov2_i = Some(round4(sim));
+                }
+            } else if let Ok(ctx) = dino.new_step_ctx()
+                && let Ok(out_f32) = dino.extract_features_with_ctx(&ctx, &out_img)
+            {
+                let emb_out: Vec<f64> = out_f32.into_iter().map(f64::from).collect();
+                let mut sum = 0.0_f64;
+                let mut ok_n = 0usize;
+                for r_img in &ref_imgs {
+                    if let Ok(ref_f32) = dino.extract_features_with_ctx(&ctx, r_img) {
+                        let emb_ref: Vec<f64> = ref_f32.into_iter().map(f64::from).collect();
+                        if let Ok(sim) = clip_cosine_similarity(&emb_ref, &emb_out) {
+                            sum += sim;
+                            ok_n += 1;
+                        }
+                    }
+                }
+                if ok_n > 0 {
+                    score.dinov2_i = Some(round4(sum / (ok_n as f64)));
+                }
+            }
         }
     }
 
@@ -396,8 +495,9 @@ pub fn score_record_if_needed(
             score.viescore_pq = vie.pq.map(round2);
             score.viescore_o = Some(round2(vie.overall));
             score.vlm_rationale = Some(vie.rationale);
-            score.copy_paste_detected = Some(vie.copy_paste_detected);
-            if vie.copy_paste_detected
+            let detected = vie.copy_paste_detected || score.copy_paste_detected.unwrap_or(false);
+            score.copy_paste_detected = Some(detected);
+            if detected
                 && !score
                     .failure_flags
                     .iter()
