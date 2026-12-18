@@ -1760,7 +1760,7 @@ impl Machines {
                     locked: false,
                 });
             }
-            status.activity = merged(activity).iter().filter_map(|operation| self.operation(operation, projects, &waiters)).collect();
+            status.activity = merged(activity).iter().filter_map(|operation| self.operation(&row.name, operation, projects, &waiters)).collect();
             // Every other client's runs there, as the machine says them (cl-1193): counted with this computer's.
             status.others = queue.iter().filter(|root| !self.sent_here(root)).map(client_run).collect();
             let going = status.others.iter().filter(|run| run.running).count() as u32;
@@ -1884,7 +1884,7 @@ impl Machines {
     /// cl-1218); a local package's install is its project's, in its private scope (`resource_key`): only its views read it.
     /// `waiters`: the runs of `projects` that say they wait on downloads or installs, which this computer's machine counts and names only
     /// in their project's scope.
-    fn operation(&self,operation:&v1::Operation,projects:&[String],waiters:&[Waiter])->Option<wire::Operation> {
+    fn operation(&self,machine:&str,operation:&v1::Operation,projects:&[String],waiters:&[Waiter])->Option<wire::Operation> {
         let mut project=None;
         let (mut runs,mut names,mut unnamed)=(vec![],vec![],operation.unnamed);
         let mut named=HashSet::new();
@@ -1940,11 +1940,26 @@ impl Machines {
             unnamed=unnamed.saturating_sub(1);
         }
         let speculative=has_speculative&&!has_non_speculative;
+        let label=if speculative {
+            let described=operation.runs.iter()
+                .find(|id| id.starts_with(crate::prefetch::PREPARE))
+                .map(|id| self.lists.describe(machine, id, std::slice::from_ref(operation)).0)
+                .unwrap_or_default();
+            if !described.is_empty() {
+                described
+            } else if operation.kind == "install" {
+                crate::prefetch::human_preload_label(&operation.subject, "")
+            } else {
+                crate::prefetch::human_preload_label("", &operation.subject)
+            }
+        } else {
+            String::new()
+        };
         Some(wire::Operation {
             id:operation.id.clone(),kind:operation.kind.clone(),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
             bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,
+            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,
         })
     }
 

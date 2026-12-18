@@ -7,7 +7,7 @@ import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
 import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
-import { say } from "../ui/notes"
+import { say, setNoteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
 import { rewriteStore } from "../canvas/rewriteStore"
@@ -481,6 +481,10 @@ export function Shell() {
   const { client, stream, bridge, outbox, canvases, retireProject, privateViewEpoch } = useConnection()
   const privateEpoch = useSignal(privateViewEpoch)
   const id = useProjectId()
+  useLayoutEffect(() => {
+    setNoteProject(id ?? undefined)
+    return () => setNoteProject(undefined)
+  }, [id])
   const prevProjectId = useRef<string | null>(id)
   useEffect(() => {
     const prev = prevProjectId.current

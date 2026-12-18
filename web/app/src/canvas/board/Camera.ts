@@ -34,7 +34,7 @@ export function clampCardBox<T extends { x: number; y: number; w?: number | null
   return { ...box, x, y }
 }
 
-export function clampViewport(view: Viewport, rectWidth: number, rectHeight: number): Viewport {
+function clampViewport(view: Viewport, rectWidth: number, rectHeight: number): Viewport {
   const zoom = Number.isFinite(view.zoom) && view.zoom > 0 ? view.zoom : 1
   let x = Number.isFinite(view.x) ? view.x : 0
   let y = Number.isFinite(view.y) ? view.y : 0
@@ -391,7 +391,7 @@ function findSweepCluster(
  * When every box fits comfortably or `pruneOutliers` is false, frames the full union. When spatial outliers
  * force extreme zoom-out, prunes outliers and frames the densest nexus cluster cleanly.
  */
-export function computeFitViewport({
+function computeFitViewport({
   bounds,
   rectWidth,
   rectHeight,

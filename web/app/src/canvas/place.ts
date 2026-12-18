@@ -163,7 +163,7 @@ export class Placer {
     const body = { tool: tool ?? "", name: wanted, fields, kind }
     // Made here, it holds none of what its tool's rules choose yet: they're brought in (cl-1281).
     const row: Asset = { name: "", standing: text ? "current" : "missing", kind, noun: kind === "video" ? "take" : "version", tool, versions: 0, status: "", fields, timeline, chosen: [] }
-    return this.store.place(wanted, { asset: row }, at, async (clear, write, pushes) => this.client.newAsset(await this.project(), key, { ...body, at: clear, moves: pushes.moves, placed: pushes.placed }, write), (error) => say(failed, error), undefined, edit)
+    return this.store.place(wanted, { asset: row }, at, async (clear, write, pushes) => this.client.newAsset(await this.project(), key, { ...body, at: clear, moves: pushes.moves, placed: pushes.placed }, write), (error) => say(failed, error, { project: this.store.projectId ?? undefined }), undefined, edit)
   }
 
   /**
@@ -214,7 +214,7 @@ export class Placer {
         const asked = boxes.map(({ from }, i) => ({ from: this.store.servedName(from), at: ats[i] }))
         return this.client.copies(await this.project(), key, { boxes: asked, moves: pushes.moves, placed: pushes.placed }, write)
       },
-      (error) => say(`Couldn't copy ${said}`, error),
+      (error) => say(`Couldn't copy ${said}`, error, { project: this.store.projectId ?? undefined }),
       undefined,
       edit,
     )
@@ -242,7 +242,7 @@ export class Placer {
   }
 
   private pasted(names: string[], edit: string, verb = "Pasted") {
-    say(`${verb} ${names.length === 1 ? names[0] : `${names.length} boxes`}`, undefined, { action: { label: "Undo", run: () => this.store.undo({ edit }) } })
+    say(`${verb} ${names.length === 1 ? names[0] : `${names.length} boxes`}`, undefined, { action: { label: "Undo", run: () => this.store.undo({ edit }) }, project: this.store.projectId ?? undefined })
   }
 
   /** Files dropped on a box with no tool: each its next version, with its slot in the row until it's there. Its bytes upload
@@ -254,7 +254,7 @@ export class Placer {
     const signal = this.store.signal
     for (const file of files) {
       if (kind && file.type && file.type.split("/")[0] !== kind) {
-        say(`${name} is ${an(kind)} ${kind} box, so it can't take ${file.name}`)
+        say(`${name} is ${an(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
         continue
       }
       const held = inLine(async () => {
@@ -284,7 +284,7 @@ export class Placer {
       { landed: { sha256: file.sha256, field: file.field } },
       at,
       async (clear, write, pushes) => this.client.import(await this.project(), key, { source: file.sha256, name: file.name, at: clear, description, moves: pushes.moves, placed: pushes.placed }, write),
-      (error) => say(`Couldn't move ${file.name} out onto the canvas`, error),
+      (error) => say(`Couldn't move ${file.name} out onto the canvas`, error, { project: this.store.projectId ?? undefined }),
       (name, _, made) => !file.copy && from !== undefined && number !== undefined && this.store.movedOut(from, number, name, made),
       edit,
     )
@@ -320,7 +320,7 @@ export class Placer {
         then?.(name)
       }
     } catch (error) {
-      if (!signal.aborted) say(file.name, error)
+      if (!signal.aborted) say(file.name, error, { project: this.store.projectId ?? undefined })
       if (!signal.aborted || queued) this.store.cancel(key, edit)
       // Its step was made, and nothing of it landed: there's nothing to undo.
       if (queued && own) this.store.history.forget(edit)
@@ -410,7 +410,7 @@ export class Placer {
       ({ id, code, said }) => {
         if (!this.store.active) throw projectRetired()
         this.store.projectId = id
-        for (const line of said ?? []) say(line)
+        for (const line of said ?? []) say(line, undefined, { project: this.store.projectId ?? undefined })
         this.hooks.adopt(id, code ?? "")
         return id
       },

@@ -20,11 +20,6 @@ export function useReloadHold(held: boolean) {
   }, [held])
 }
 
-/** Structural reload hold for any form with unsent user input (cl-1361). */
-export function useFormHold(hasUnsentValues: boolean) {
-  useReloadHold(hasUnsentValues)
-}
-
 /** A field the person may be typing in. */
 function editing(): boolean {
   const field = document.activeElement

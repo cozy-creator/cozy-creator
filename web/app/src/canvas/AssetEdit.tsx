@@ -203,12 +203,31 @@ function ToggleField({ field, bound, label }: Drawn) {
   )
 }
 
+/** Neat 1/2/5 × 10^k step near `(max - min) / 100` for float sliders that declare no `step`. */
+function defaultFloatStep(min: number | null | undefined, max: number | null | undefined): number {
+  const span = min != null && max != null && Number.isFinite(min) && Number.isFinite(max) && max > min ? max - min : 1
+  const raw = span / 100
+  const mag = 10 ** Math.floor(Math.log10(raw))
+  const norm = raw / mag
+  const nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10
+  return Number((nice * mag).toPrecision(6))
+}
+
+function roundToStep(value: number, step: number): number {
+  if (!Number.isFinite(value) || !Number.isFinite(step) || step <= 0) return value
+  const decimals = Math.min(6, Math.max(0, -Math.floor(Math.log10(step)) + 1))
+  return Number(value.toFixed(decimals))
+}
+
 /** A slider and its value, written as it's let go. With Auto, unset is Auto. */
 function NumberField({ field, bound, label }: Drawn) {
   const held = typeof bound.value === "number" ? bound.value : undefined
   const fallback = typeof field.default === "number" ? field.default : (field.min ?? 0)
   const [moving, setMoving] = useState<number | null>(null)
   const shown = moving ?? held ?? fallback
+  const max = Math.max(field.max ?? 0, shown)
+  const step = field.step ?? (field.integer ? 1 : defaultFloatStep(field.min, max))
+  const display = field.integer ? shown : roundToStep(shown, step)
   const auto = field.auto && held === undefined && moving === null
   const done = () => {
     if (moving !== null && moving !== held) bound.write(moving)
@@ -222,14 +241,17 @@ function NumberField({ field, bound, label }: Drawn) {
         type="range"
         aria-label={label}
         min={field.min ?? undefined}
-        max={Math.max(field.max ?? 0, shown)}
-        step={field.step ?? (field.integer ? 1 : "any")}
+        max={max}
+        step={step}
         value={shown}
-        onChange={(event) => setMoving(Number(event.target.value))}
+        onChange={(event) => {
+          const parsed = Number(event.target.value)
+          setMoving(field.integer ? parsed : roundToStep(parsed, step))
+        }}
         onPointerUp={done}
         onKeyUp={done}
       />
-      <span className="num">{auto ? "Auto" : `${shown}${field.unit ? ` ${field.unit}` : ""}`}</span>
+      <span className="num">{auto ? "Auto" : `${display}${field.unit ? ` ${field.unit}` : ""}`}</span>
       {field.auto && held !== undefined ? (
         <button type="button" className="reset canvas-control" aria-label={`${field.label}: Auto`} title="Auto" onClick={bound.unset}>
           Auto

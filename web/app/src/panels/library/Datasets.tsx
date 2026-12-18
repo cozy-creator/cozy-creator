@@ -7,20 +7,23 @@ import { Tags } from "../../ui/Tags"
 import { Failure, Section } from "../common"
 import { bytes, shown, stamp } from "../format"
 import { LibraryFrame } from "./Library"
+import { useOffsetList } from "./usePagedList"
+
+const DATASETS_PAGE = 50
 
 export function Datasets() {
   const { client } = useConnection()
   const to = useTo()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
-  const [limit, setLimit] = useState(50)
-  const { data, error } = useQuery({
-    queryKey: ["datasets", q, limit],
-    queryFn: ({ signal }) => client.datasets(q, limit, signal),
-    staleTime: 60_000,
+  const { items: datasets, loaded, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+    queryKey: ["datasets", q],
+    pageSize: DATASETS_PAGE,
+    fetchPage: (offset, signal) => client.datasets(q, DATASETS_PAGE, signal, offset),
+    itemsOf: (page) => page.datasets,
+    remainingOf: (page, count) => Math.max(0, page.search.total - count),
+    keyOf: (ds) => `${ds.org}/${ds.name}`,
   })
-  const datasets = data?.datasets ?? []
-  const older = Math.max(0, (data?.search.total ?? 0) - datasets.length)
   return (
     <LibraryFrame on="datasets">
       <div className="row center">
@@ -57,10 +60,10 @@ export function Datasets() {
           )
         })}
       </ul>
-      {data && !datasets.length && <p className="muted">{q ? `No datasets match “${q}”.` : "No datasets to show."}</p>}
-      {older > 0 && (
-        <button type="button" className="tb" onClick={() => setLimit(Math.min(100, limit + 25))}>
-          Show {older} more
+      {loaded && !datasets.length && <p className="muted">{q ? `No datasets match “${q}”.` : "No datasets to show."}</p>}
+      {hasMore && (
+        <button type="button" className="tb" disabled={loadingMore} onClick={loadMore}>
+          {loadingMore ? "Loading…" : `Show ${remaining} more`}
         </button>
       )}
     </LibraryFrame>

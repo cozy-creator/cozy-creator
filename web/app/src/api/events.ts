@@ -30,26 +30,73 @@ const SILENT_MS = 45_000
 // Keep tab liveness, media/log locks and ordinary storage shared across page generations.
 const COORDINATION = "cozy-events-presence-v1"
 
-/** Server-sent events off a `fetch` body, so one parser serves every transport. */
-export async function readEvents(body: ReadableStream<Uint8Array<ArrayBuffer>>, onData: (data: string) => void, onBytes?: () => void) {
+/** Server-sent events off a `fetch` body, so one parser serves every transport. Return `false` from `onData` to stop reading. */
+export async function readEvents(
+  body: ReadableStream<Uint8Array<ArrayBuffer>>,
+  onData: (data: string, event: string) => boolean | void,
+  onBytes?: () => void,
+  signal?: AbortSignal,
+) {
   const reader = body.pipeThrough(new TextDecoderStream()).getReader()
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => {})
+  }
+  if (signal) {
+    if (signal.aborted) {
+      onAbort()
+      reader.releaseLock()
+      throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+  }
   let buffer = ""
+  let event = ""
   let data: string[] = []
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) return
-    onBytes?.()
-    buffer += value
-    for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
-      const line = buffer.slice(0, end).replace(/\r$/, "")
-      buffer = buffer.slice(end + 1)
-      if (line === "") {
-        if (data.length) onData(data.join("\n"))
-        data = []
-      } else if (line.startsWith("data:")) {
-        data.push(line.slice(5).replace(/^ /, ""))
+  const flushFrame = (): boolean => {
+    const keepGoing = data.length ? onData(data.join("\n"), event) !== false : true
+    event = ""
+    data = []
+    return keepGoing
+  }
+  const handleLine = (rawLine: string): boolean => {
+    const line = rawLine.replace(/\r$/, "")
+    if (line === "") return flushFrame()
+    if (line.startsWith(":")) return true
+    if (line.startsWith("event:")) {
+      event = line.slice(6).replace(/^ /, "")
+    } else if (line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""))
+    }
+    return true
+  }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+      }
+      if (done) {
+        if (buffer.length && !handleLine(buffer)) return
+        flushFrame()
+        return
+      }
+      onBytes?.()
+      buffer += value
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end)
+        buffer = buffer.slice(end + 1)
+        if (!handleLine(line)) {
+          if (signal?.aborted) {
+            throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+          }
+          void reader.cancel().catch(() => {})
+          return
+        }
       }
     }
+  } finally {
+    signal?.removeEventListener("abort", onAbort)
+    reader.releaseLock()
   }
 }
 

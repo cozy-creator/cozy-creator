@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
+    body::Body,
     extract::{Path, Request, State},
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
@@ -29,20 +30,6 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/", get(index))
         .route("/__cozy_hmr", get(development::upgrade))
         .route("/assets/{file}", get(asset))
-        .route("/p/{code}", get(index))
-        .route("/p/{code}/{*rest}", get(index))
-        // The Projects drawer. A project's only address is `/p/<code>` (cl-1171).
-        .route("/projects", get(index))
-        .route("/runs", get(index))
-        .route("/runs/{number}", get(index))
-        .route("/machines", get(index))
-        .route("/machines/{name}", get(index))
-        .route("/packages", get(index))
-        .route("/packages/{name}", get(index))
-        .route("/models", get(index))
-        .route("/models/{name}", get(index))
-        .route("/account", get(index))
-        .route("/settings", get(index))
 }
 
 fn not_built() -> Refusal {
@@ -60,7 +47,18 @@ fn answer(body: &'static [u8], media_type: &'static str) -> Response {
     (headers, body).into_response()
 }
 
+fn answer_head(len: usize, media_type: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static(media_type)),
+        (header::CONTENT_LENGTH, HeaderValue::from(len as u64)),
+        (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY)),
+        (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+    ];
+    (headers, Body::empty()).into_response()
+}
+
 async fn index(State(api): State<Arc<Api>>, request: Request) -> Result<Response, Refusal> {
+    let is_head = *request.method() == axum::http::Method::HEAD;
     let built = FILES.iter().find(|(name, ..)| *name == "index.html");
     if let Some(address) = api.development_web.get() {
         // Vite not answering: the page built into this cozy stands in, said once (cl-1087; Paul 11-16).
@@ -75,7 +73,7 @@ async fn index(State(api): State<Arc<Api>>, request: Request) -> Result<Response
         }
     }
     let (_, body, media_type) = built.ok_or_else(not_built)?;
-    Ok(answer(body, media_type))
+    Ok(if is_head { answer_head(body.len(), media_type) } else { answer(body, media_type) })
 }
 
 /// A file Vite names by its hash: the built page's when this cozy holds it (the built page standing in for Vite, cl-1087), else
@@ -95,12 +93,26 @@ async fn asset(State(api): State<Arc<Api>>, Path(file): Path<String>, request: R
     Ok(response)
 }
 
-/// Only development web resources reach the selected Vite backend. Every API path stays local.
+/// Non-`/v1` GET/HEAD routes outside `/assets/*` serve the SPA shell (`index.html`), so the page's router is the
+/// single source of client routes (including `/datasets` and `/datasets/<org>/<name>`). In dev mode, Vite resource
+/// paths still forward to the configured Vite backend. Every API path stays local.
 pub(crate) async fn fallback(State(api): State<Arc<Api>>, request: Request) -> Response {
-    if !request.uri().path().starts_with("/v1") && matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+    let is_page = !request.uri().path().starts_with("/v1")
+        && !request.uri().path().starts_with("/assets/")
+        && matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    if is_page {
         if let Some(address) = api.development_web.get() {
-            return match development::http(&api, *address, request, false).await { Ok(response) => response, Err(error) => error.into_response() };
+            if development::resource(request.uri().path()) {
+                return match development::http(&api, *address, request, false).await {
+                    Ok(response) => response,
+                    Err(error) => error.into_response(),
+                };
+            }
         }
+        return match index(State(api), request).await {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
     }
     crate::api::unknown_route(request.method().clone(), request.uri().clone()).await.into_response()
 }

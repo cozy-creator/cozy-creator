@@ -341,7 +341,7 @@ export class RewriteStore {
               done: null,
               ...failPatch(),
             })
-            say("Prompt Enhancer returned an empty prompt.")
+            say("Prompt Enhancer returned an empty prompt.", undefined, { project: projectId })
             return
           }
           const activeTarget = entry.target
@@ -380,7 +380,7 @@ export class RewriteStore {
             status: "idle",
             ...failPatch(),
           })
-          say(formatVlmError(err), err)
+          say(formatVlmError(err), err, { project: projectId })
         },
       })
     } catch (caught) {
@@ -396,7 +396,7 @@ export class RewriteStore {
               ? caught.message
               : "Prompt enhancement failed."
         this.updateState(entry, { status: "idle", ...failPatch() })
-        say(message, caught)
+        say(message, caught, { project: projectId })
       }
     } finally {
       if (entry.requestId === reqId && (entry.controller === controller || entry.state.status === "rewriting")) {

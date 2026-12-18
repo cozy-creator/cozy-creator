@@ -10,6 +10,9 @@ import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../c
 import { bytes, shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { LibraryFrame } from "./Library"
+import { useOffsetList } from "./usePagedList"
+
+const MODELS_PAGE = 50
 
 /** Follows what the ask became: a project's run (an upload of its run's output), else a job, which its machine shows (cl-1028). */
 function useFollowRun() {
@@ -23,12 +26,14 @@ export function Models() {
   const to = useTo()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
-  const [limit, setLimit] = useState(50)
   const [showNsfw] = useShowNsfw()
-  const { data, error } = useQuery({
-    queryKey: ["models", q, limit, showNsfw],
-    queryFn: ({ signal }) => client.models(q, limit, signal, { noTag: showNsfw ? undefined : NSFW }),
-    staleTime: 60_000,
+  const { items: models, loaded, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+    queryKey: ["models", q, showNsfw],
+    pageSize: MODELS_PAGE,
+    fetchPage: (offset, signal) => client.models(q, MODELS_PAGE, signal, { noTag: showNsfw ? undefined : NSFW, offset }),
+    itemsOf: (page) => page.models,
+    remainingOf: (page) => page.older,
+    keyOf: (found) => found.model,
   })
   return (
     <LibraryFrame on="models">
@@ -37,7 +42,7 @@ export function Models() {
       </div>
       <Failure error={error} lead="Couldn't search models" />
       <ul className="list">
-        {data?.models
+        {models
           .filter((found) => showNsfw || !isNsfw(found.tags))
           .map((found) => (
             <li key={found.model}>
@@ -51,10 +56,10 @@ export function Models() {
             </li>
           ))}
       </ul>
-      {data && !data.models.length && <p className="muted">{q ? `No models match “${q}”.` : "No models to show."}</p>}
-      {Boolean(data?.older) && (
-        <button type="button" className="tb" onClick={() => setLimit(Math.min(100, limit + 25))}>
-          Show {data?.older} more
+      {loaded && !models.length && <p className="muted">{q ? `No models match “${q}”.` : "No models to show."}</p>}
+      {hasMore && (
+        <button type="button" className="tb" disabled={loadingMore} onClick={loadMore}>
+          {loadingMore ? "Loading…" : `Show ${remaining} more`}
         </button>
       )}
     </LibraryFrame>

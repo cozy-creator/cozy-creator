@@ -34,14 +34,7 @@ export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
 export const operationName = (operation: Operation) => (operation.kind === "download" ? modelWords(operation.subject) : packageWords(operation.subject))
 
-/** Human-readable name for a speculative preload target (`Qwen-4` for Qwen-4 checkpoints, else model/package name). */
-export function preloadLabel(subject: string, kind: "download" | "install" = "download"): string {
-  const cleaned = subject.trim().replace(/^hf:\/\//, "").split("@")[0] ?? ""
-  if (/^(_\/)?qwen-?4(\b|[-_])/i.test(cleaned) || /\/qwen-?4(\b|[-_])/i.test(cleaned)) return "Qwen-4"
-  return kind === "download" ? modelWords(subject) : packageWords(subject)
-}
-
-/** An active speculative preload (`PUT /v1/prepare`, e.g. Qwen-4 auto-prefetch): shown in the machine card dropdown
+/** An active speculative preload (`PUT /v1/prepare`): shown in the machine card dropdown
  *  without counting as an active user run or extending the rental's idle timer. */
 export interface SpeculativePreload {
   key: string
@@ -60,7 +53,7 @@ export interface SpeculativePreload {
 const ACTIVE_SPECULATIVE_STAGES = new Set(["planning", "installing", "downloading", "staging", "loading"])
 
 function isActiveSpeculativeAhead(item: Readied): boolean {
-  if (!item.speculative && !item.id.startsWith("cozy:prepare:")) return false
+  if (!item.speculative) return false
   const stage = item.readiness?.stage
   if (stage) return ACTIVE_SPECULATIVE_STAGES.has(stage)
   return item.state === "queued" || item.state === "preparing" || item.state === "running"
@@ -99,7 +92,7 @@ export function speculativeOf(machine: Machine | undefined, project: string | nu
     if (op) matchedOps.add(op.id)
     const subject = op?.subject || model || item.label || ""
     const kind: "download" | "install" = op?.kind === "install" || stage === "installing" ? "install" : "download"
-    const label = item.label || (subject ? preloadLabel(subject, kind) : "Model")
+    const label = item.label || op?.label || (subject ? (kind === "download" ? modelWords(subject) : packageWords(subject)) : "Model")
     const bytesDone = op ? op.bytes_done : (item.readiness?.done ?? 0)
     const bytesTotal = op ? op.bytes_total : (item.readiness?.total ?? 0)
     out.push({
@@ -122,7 +115,7 @@ export function speculativeOf(machine: Machine | undefined, project: string | nu
     const kind: "download" | "install" = op.kind === "install" ? "install" : "download"
     out.push({
       key: op.id,
-      label: preloadLabel(op.subject, kind),
+      label: op.label || operationName(op),
       subject: op.subject,
       stage: kind === "install" ? "installing" : "downloading",
       bytesDone: op.bytes_done,

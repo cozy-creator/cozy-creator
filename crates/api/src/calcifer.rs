@@ -1859,6 +1859,9 @@ pub struct Operation {
     /// True when every waiter is speculative (`cozy:prepare:*`: never counts as activity against the idle timer).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub speculative: bool,
+    /// Human-readable label for a speculative preload (e.g. `Qwen-4`, or a model/package name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 /// A run a machine holds for this controller, beside this controller's record of it.
