@@ -1578,8 +1578,12 @@ pub fn apply_image_conditioning_crf_rgb8(
         return Ok(rgb.to_vec());
     }
 
-    let enc_w = width + (width & 1);
-    let enc_h = height + (height & 1);
+    let enc_w = width
+        .checked_add(width & 1)
+        .ok_or_else(|| MediaError::Geometry("apply_image_conditioning_crf_rgb8 width overflow".into()))?;
+    let enc_h = height
+        .checked_add(height & 1)
+        .ok_or_else(|| MediaError::Geometry("apply_image_conditioning_crf_rgb8 height overflow".into()))?;
     let padded_storage: Vec<u8>;
     let enc_rgb: &[u8] = if enc_w == width && enc_h == height {
         rgb
@@ -1588,7 +1592,13 @@ pub fn apply_image_conditioning_crf_rgb8(
         let h = height as usize;
         let ew = enc_w as usize;
         let eh = enc_h as usize;
-        let mut buf = vec![0u8; ew * eh * 3];
+        let padded_len = ew
+            .checked_mul(eh)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| {
+                MediaError::Geometry("apply_image_conditioning_crf_rgb8 padded size overflow".into())
+            })?;
+        let mut buf = vec![0u8; padded_len];
         for y in 0..eh {
             let sy = y.min(h - 1);
             let src_row = &rgb[sy * w * 3..(sy + 1) * w * 3];
@@ -1693,6 +1703,8 @@ pub fn apply_image_conditioning_crf_rgb8(
     .args([
         "-frames:v",
         "1",
+        "-sws_flags",
+        "bicubic+accurate_rnd+full_chroma_int",
         "-f",
         "image2pipe",
         "-vcodec",
@@ -2408,8 +2420,11 @@ impl Mp4Reader {
 #[cfg(feature = "ffmpeg")]
 fn parse_stream_rotation_cw(video: &serde_json::Value) -> i32 {
     let normalize_cw = |deg: f64| -> i32 {
+        if !deg.is_finite() {
+            return 0;
+        }
         let rounded = deg.round() as i64;
-        let q = ((rounded + 45).rem_euclid(360) / 90) * 90;
+        let q = (rounded.saturating_add(45).rem_euclid(360) / 90) * 90;
         (q % 360) as i32
     };
     if let Some(side_data) = video["side_data_list"].as_array() {
@@ -2417,7 +2432,11 @@ fn parse_stream_rotation_cw(video: &serde_json::Value) -> i32 {
             let is_dm = entry["side_data_type"]
                 .as_str()
                 .is_some_and(|t| t.eq_ignore_ascii_case("Display Matrix"));
-            if is_dm && let Some(rot) = entry["rotation"].as_f64() {
+            if is_dm
+                && let Some(rot) = entry["rotation"]
+                    .as_f64()
+                    .or_else(|| entry["rotation"].as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            {
                 return normalize_cw(-rot);
             }
         }
@@ -2675,6 +2694,45 @@ mod tests {
             !dir_path.exists(),
             "TempDirGuard must remove its directory on Drop"
         );
+
+        // Rotation, SAR, rational FPS, and multi-frame PAM stream parsing work purely in Rust.
+        let dm_90 = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": -90 }]
+        });
+        assert_eq!(parse_stream_rotation_cw(&dm_90), 90);
+        let dm_270 = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": "90" }]
+        });
+        assert_eq!(parse_stream_rotation_cw(&dm_270), 270);
+        let tag_180 = serde_json::json!({ "tags": { "rotate": "180" } });
+        assert_eq!(parse_stream_rotation_cw(&tag_180), 180);
+
+        assert_eq!(parse_sar_pair(Some("4:3")), Some((4, 3)));
+        assert_eq!(parse_sar_pair(Some("0:1")), None);
+        assert_eq!(parse_rate_pair("30000/1001"), (30000, 1001));
+        assert_eq!(parse_rate_pair("0/1"), (24, 1));
+
+        let mut pam_stream = Vec::new();
+        pam_stream.extend_from_slice(
+            b"P7\n# comment line\nMAXVAL 255\nDEPTH 3\nHEIGHT 1\nWIDTH 2\nTUPLTYPE RGB\nENDHDR\n",
+        );
+        pam_stream.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        pam_stream.extend_from_slice(
+            b"P7\r\nWIDTH 2\r\nHEIGHT 1\r\nDEPTH 3\r\nMAXVAL 255\r\nENDHDR\r\n",
+        );
+        pam_stream.extend_from_slice(&[7, 8, 9, 10, 11, 12]);
+        let parsed = parse_pam_rgb24_stream(&pam_stream, 2, 1, "test").unwrap();
+        assert_eq!((parsed.width, parsed.height, parsed.frame_count), (2, 1, 2));
+        assert_eq!(parsed.data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert!(parse_pam_rgb24_stream(&pam_stream[..pam_stream.len() - 1], 2, 1, "trunc").is_err());
+
+        let ntsc = Mp4StreamWriterConfig::new(dir.path().join("ntsc.mp4"), 16, 16)
+            .with_fps_rational(30000, 1001);
+        assert_eq!(ntsc.ffmpeg_fps_arg(), "30000/1001");
+        assert!(ntsc.validate().is_ok());
+        let bad_rat = Mp4StreamWriterConfig::new(dir.path().join("bad.mp4"), 16, 16)
+            .with_fps_rational(0, 1001);
+        assert!(bad_rat.validate().is_err());
     }
 
     #[cfg(feature = "ffmpeg")]

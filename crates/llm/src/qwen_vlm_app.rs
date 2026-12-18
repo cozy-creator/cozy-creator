@@ -2789,6 +2789,13 @@ mod tests {
         let mut unclosed = ThinkStreamFilter::new(true);
         assert_eq!(unclosed.push("still thinking"), "");
         assert_eq!(unclosed.finish(), "still thinking");
+
+        // Gemma-4 `<|channel>thought...<channel|>` streaming filter parity.
+        let mut gemma_filter = ThinkStreamFilter::new(true);
+        assert_eq!(gemma_filter.push("<|channel>thought\nstep 1<chan"), "");
+        assert_eq!(gemma_filter.push("nel|>\nFinal"), "Final");
+        assert_eq!(gemma_filter.push(" answer"), " answer");
+        assert_eq!(gemma_filter.finish(), "");
     }
 
     #[test]

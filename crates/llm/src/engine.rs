@@ -917,12 +917,6 @@ pub fn split_thinking(text: &str) -> SplitThinking<'_> {
             answer: after.trim(),
         };
     }
-    if let Some((_, inner)) = text.split_once("<think>") {
-        return SplitThinking {
-            thought: inner.trim(),
-            answer: "",
-        };
-    }
     if let Some((before, after)) = text.split_once("<channel|>") {
         let thought = match before.split_once("<|channel>thought") {
             Some((_, inner)) => inner.trim(),
@@ -934,6 +928,12 @@ pub fn split_thinking(text: &str) -> SplitThinking<'_> {
         return SplitThinking {
             thought,
             answer: after.trim(),
+        };
+    }
+    if let Some((_, inner)) = text.split_once("<think>") {
+        return SplitThinking {
+            thought: inner.trim(),
+            answer: "",
         };
     }
     if let Some((_, inner)) = text.split_once("<|channel>thought") {
@@ -6721,6 +6721,25 @@ mod tests {
         );
         let parsed_inch = extract_last_json_object(inch_prose).expect("json after unmatched quote");
         assert_eq!(parsed_inch["rewritten_prompt"], "glowing");
+
+        // 6. Gemma-4 `<|channel>thought...<channel|>` reasoning (closed, unclosed, and thought
+        //    body mentioning `<think>` in prose).
+        let gemma_closed = "<|channel>thought\nConsider <think> delimiters carefully.\n<channel|>Final answer.";
+        assert_eq!(
+            split_thinking(gemma_closed),
+            SplitThinking {
+                thought: "Consider <think> delimiters carefully.",
+                answer: "Final answer.",
+            }
+        );
+        let gemma_unclosed = "<|channel>thought\nstill reasoning without closing tag";
+        assert_eq!(
+            split_thinking(gemma_unclosed),
+            SplitThinking {
+                thought: "still reasoning without closing tag",
+                answer: "",
+            }
+        );
     }
 
     #[test]

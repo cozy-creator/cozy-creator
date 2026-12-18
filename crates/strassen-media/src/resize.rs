@@ -1161,6 +1161,9 @@ pub fn resize_lanczos_rgba8_premultiplied(
                 drow[out_off + 2] = 0;
                 drow[out_off + 3] = 0;
             } else {
+                // Divide by raw `pa` (guaranteed >= 0.5 since `a_u8 != 0`) so constant RGB
+                // ratios stay exact even on Lanczos alpha overshoot (`pa > 255`); `round_f64_to_u8`
+                // clamps any unpremultiplied overshoot/undershoot cleanly into `0..=255`.
                 let inv_a = 255.0 / pa;
                 drow[out_off] = rounding.round_f64_to_u8(pr * inv_a);
                 drow[out_off + 1] = rounding.round_f64_to_u8(pg * inv_a);
@@ -1438,6 +1441,42 @@ mod tests {
         let b_rgb =
             resize_bilinear_rgb8(&solid, 4, 4, 8, 6, RoundingMode::HalfAwayFromZero).unwrap();
         assert_eq!(b_rgb, [42u8, 128, 200].repeat(8 * 6));
+
+        // Antialiased bilinear downscale averages alternating high-frequency stripes instead of
+        // point-sampling only one stripe.
+        let mut stripes = Vec::with_capacity(8 * 2 * 3);
+        for _y in 0..2 {
+            for x in 0..8usize {
+                let v = if x.is_multiple_of(2) { 0u8 } else { 200u8 };
+                stripes.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let down_b =
+            resize_bilinear_rgb8(&stripes, 8, 2, 2, 1, RoundingMode::HalfAwayFromZero).unwrap();
+        assert!(down_b.iter().all(|&v| (80..=120).contains(&v)));
+
+        // Premultiplied RGBA Lanczos prevents transparent black `(0, 0, 0, 0)` from bleeding
+        // dark fringes into adjacent pure-red opaque pixels `(255, 0, 0, 255)`.
+        let mut red_alpha = Vec::with_capacity(8 * 2 * 4);
+        for _y in 0..2 {
+            for x in 0..8 {
+                if x < 4 {
+                    red_alpha.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    red_alpha.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let out_premul =
+            resize_lanczos_rgba8_premultiplied(&red_alpha, 8, 2, 4, 1, RoundingMode::TiesToEven)
+                .unwrap();
+        for px in out_premul.chunks_exact(4) {
+            if px[3] > 0 {
+                assert!(px[0] >= 250 && px[1] == 0 && px[2] == 0, "dark fringe in {px:?}");
+            } else {
+                assert_eq!(px, &[0u8, 0, 0, 0][..]);
+            }
+        }
 
         let plane = vec![77u8; 4 * 4];
         let l_p = resize_lanczos3_plane_u8(&plane, 4, 4, 6, 5, RoundingMode::TiesToEven).unwrap();
