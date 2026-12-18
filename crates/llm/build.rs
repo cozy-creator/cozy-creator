@@ -8,7 +8,33 @@ enum MtmdLinkKind {
     Static,
 }
 
+/// Sources whose code decides the bytes of a transcoded `.gguf` or a synthesized `mmproj`.
+const TRANSCODER_SOURCES: &[&str] = &[
+    "src/loader.rs",
+    "src/mmproj.rs",
+    "src/hf_gguf.rs",
+    "src/lora.rs",
+    "src/gguf_cache.rs",
+    "llama.pin",
+];
+
+/// `COZY_LLM_TRANSCODER`: a digest of [`TRANSCODER_SOURCES`], so the disk caches it keys miss as
+/// soon as the code that writes them changes.
+fn emit_transcoder_version() {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for path in TRANSCODER_SOURCES {
+        println!("cargo:rerun-if-changed={path}");
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        for byte in path.bytes().chain([0]).chain(bytes) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    println!("cargo:rustc-env=COZY_LLM_TRANSCODER={hash:016x}");
+}
+
 fn main() {
+    emit_transcoder_version();
     println!("cargo::rustc-check-cfg=cfg(cozy_llama_shim)");
     println!("cargo::rustc-check-cfg=cfg(cozy_llama_mtmd)");
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_DIR");

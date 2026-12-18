@@ -354,10 +354,6 @@ pub struct AppBinding<'a> {
     pub tokenizer: Option<Arc<Tokenizer>>,
     pub tokenizer_2: Option<Arc<Tokenizer>>,
     pub face_identity_bindings: &'a FaceIdentityBindings,
-    pub upsampler_binding: Option<&'a (PathBuf, Option<PathBuf>, String)>,
-    pub edit_upsampler_binding: Option<&'a (PathBuf, Option<PathBuf>, String)>,
-    pub expander_binding: Option<&'a (PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
-    pub magic_prompt_lora_binding: Option<&'a (PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
     pub store_root: Option<&'a Path>,
     pub invoke_sources: &'a BTreeMap<String, String>,
     pub invoke_store: Option<&'a Path>,
@@ -456,33 +452,8 @@ impl AppBinding<'_> {
         self.slot_store_paths.get(slot_name).copied().flatten()
     }
 
-    /// Return the first available TensorFS store path from any bound slot.
-    pub fn any_slot_store_path(&self) -> Option<&Path> {
-        self.slot_store_paths.values().copied().flatten().next()
-    }
-
-    /// Return the `(snapshot_path, store_path)` recorded for the bound slot backing
-    /// `self.primary_checkpoint`, if any (used by embedded prompt-upsampler fallbacks such as
-    /// `p-h3-image`).
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-    pub fn primary_snapshot_and_store(&self) -> Option<(PathBuf, Option<PathBuf>)> {
-        self.slots.iter().find_map(|(k, ck)| {
-            let same_ckpt = Arc::ptr_eq(ck, &self.primary_checkpoint)
-                || ck.id().sha256 == self.primary_checkpoint.id().sha256;
-            if !same_ckpt {
-                return None;
-            }
-            let snap = self.slot_snapshot_paths.get(k).copied().flatten()?;
-            let store = self
-                .slot_store_path(k)
-                .or(self.store_root)
-                .map(Path::to_path_buf);
-            Some((snap.to_path_buf(), store))
-        })
-    }
-
-    /// Lazily open any bound per-invoke `weights: true` checkpoints delivered in `invoke_sources`
-    /// (such as `on_demand` prompt expanders), skipping slots already bound or marked unbound.
+    /// Lazily open any bound per-invoke `weights: true` checkpoints delivered in `invoke_sources`,
+    /// skipping slots already bound or marked unbound.
     #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
     pub fn open_invoke_source_checkpoints(&self) -> Result<Vec<(String, Arc<Checkpoint>)>> {
         crate::server::open_invoke_source_checkpoints_from_binding(self)
@@ -849,6 +820,8 @@ pub enum AppOutputs {
         steps: usize,
         guidance_scale: f32,
         seed: u64,
+        /// Each picture the model read, in its order (`result.references`).
+        references: Vec<crate::media_io::BoundReference>,
         peak_vram_bytes: u64,
     },
     /// Encoded video artifact (`<spool>/video-0`) with optional sidecar artifacts and exact
@@ -1421,6 +1394,7 @@ mod tests {
                 steps: 1,
                 guidance_scale: 1.0,
                 seed: base_seed,
+                references: Vec::new(),
                 peak_vram_bytes: 0,
             })
         }
@@ -1599,10 +1573,6 @@ mod tests {
             tokenizer: None,
             tokenizer_2: None,
             face_identity_bindings: &empty_face,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1775,8 +1745,7 @@ mod tests {
                             {"name": "steps"},
                             {"name": "guidance"},
                             {"name": "turbo"},
-                            {"name": "edit_frame"},
-                            {"name": "prompt_upsampling"}
+                            {"name": "edit_frame"}
                         ]
                     }
                 },
@@ -1788,8 +1757,7 @@ mod tests {
                             {"name": "prompt"},
                             {"name": "denoise"},
                             {"name": "megapixels"},
-                            {"name": "edit_frame"},
-                            {"name": "prompt_upsampling"}
+                            {"name": "edit_frame"}
                         ]
                     }
                 }
@@ -1886,10 +1854,6 @@ mod tests {
             tokenizer: None,
             tokenizer_2: None,
             face_identity_bindings: &empty_face,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1952,10 +1916,6 @@ mod tests {
                 tokenizer: None,
                 tokenizer_2: None,
                 face_identity_bindings: &empty_face,
-                upsampler_binding: None,
-                edit_upsampler_binding: None,
-                expander_binding: None,
-                magic_prompt_lora_binding: None,
                 store_root: None,
                 invoke_sources: &empty_sources,
                 invoke_store: None,
@@ -2454,8 +2414,8 @@ mod tests {
             );
         }
 
-        // 2. Ideogram 4.6: preserves `edit_frame`, disables `pre_encode_query` when
-        //    `magic_prompt=true`, and refuses retired `snapback` / `diff_snapback` (Rule #2).
+        // 2. Ideogram 4.6: preserves `edit_frame` and refuses retired `snapback` /
+        //    `diff_snapback` (Rule #2).
         let ideo = reg.get("ideogram-4-6").expect("ideogram-4-6 registered");
         let ideo_meta = PrepareMeta {
             application: "ideogram_4_6:app",
@@ -2469,17 +2429,12 @@ mod tests {
                 "generate",
                 &json!({
                     "prompt": "editorial portrait",
-                    "magic_prompt": true,
                     "edit_frame": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.5}
                 }),
                 &staged,
                 &ideo_meta,
             )
-            .expect("ideogram-4-6 edit_frame + magic_prompt");
-        assert!(
-            ideo_prep.pre_encode_query.is_none(),
-            "ideogram-4-6 must skip pre-encode when magic_prompt=true"
-        );
+            .expect("ideogram-4-6 edit_frame");
         let ideo_req = ideo_prep
             .request
             .downcast_ref::<crate::ideogram_4_6_app::Ideogram46AppRequest>()
@@ -2568,8 +2523,7 @@ mod tests {
         assert_eq!(moss_req.params.steps, 30);
         assert!((moss_req.params.guidance_scale - 4.0).abs() < 1e-6);
 
-        // 5. P-H3-Image & Minimax-H3-Image: preserve `edit_frame`, skip pre-encode when
-        //    `prompt_upsampling=true`, and report `parallel_degrees` accurately.
+        // 5. P-H3-Image & Minimax-H3-Image: preserve `edit_frame` and report `parallel_degrees`.
         let ph3 = reg.get("p-h3-image").expect("p-h3-image registered");
         let ph3_meta = PrepareMeta {
             application: "p_h3_image:app",
@@ -2583,14 +2537,12 @@ mod tests {
                 "generate",
                 &json!({
                     "prompt": "sunlit botanical garden",
-                    "prompt_upsampling": true,
                     "edit_frame": {"x": 0.0, "y": 0.0, "w": 0.8, "h": 0.8}
                 }),
                 &staged,
                 &ph3_meta,
             )
-            .expect("p-h3-image prompt_upsampling + edit_frame");
-        assert!(ph3_prep.pre_encode_query.is_none());
+            .expect("p-h3-image edit_frame");
         let ph3_req = ph3_prep
             .request
             .downcast_ref::<crate::p_h3_image_app::PH3ImageRequest>()
@@ -2611,14 +2563,12 @@ mod tests {
                 "generate",
                 &json!({
                     "prompt": "editorial fashion studio shot",
-                    "prompt_upsampling": true,
                     "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.6}
                 }),
                 &staged,
                 &mh3_meta,
             )
-            .expect("minimax-h3-image prompt_upsampling + edit_frame");
-        assert!(mh3_prep.pre_encode_query.is_none());
+            .expect("minimax-h3-image edit_frame");
         let mh3_req = mh3_prep
             .request
             .downcast_ref::<crate::minimax_h3_image_app::MinimaxH3ImageRequest>()

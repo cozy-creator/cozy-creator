@@ -35,7 +35,7 @@ awk -v source="$SOURCE" '
 cozy restart > "$OUT/restart.txt" 2>&1 || fail "cozy restart: $(tail -c 300 "$OUT/restart.txt")"
 say "a dev home on cozy $V (fix) and base Engine $BV, its packages from $TREE $(git -C "$SOURCE" rev-parse --short HEAD 2> /dev/null)"
 qwen() { jq -nc --argjson seed "$1" '{instructions: "a red lighthouse on a cliff at dusk, waves below, photo", turbo: true,
-  prompt_upsampling: false, megapixels: 1, aspect_ratio: "1:1", seed: $seed}'; }
+  megapixels: 1, aspect_ratio: "1:1", seed: $seed}'; }
 run_page add pier --tool qwen-image-2/image --fields "$(qwen 7)" > "$OUT/box-pier.json" 2>&1 || fail "the Qwen box: $(tail -c 300 "$OUT/box-pier.json")"
 
 quote "$(param seconds 900)"

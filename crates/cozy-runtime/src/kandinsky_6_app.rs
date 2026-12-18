@@ -32,8 +32,8 @@ use kandinsky_6::{
     KANDINSKY6_AUDIO_SAMPLE_RATE, KANDINSKY6_DEFAULT_FRAMES, KANDINSKY6_DEFAULT_HEIGHT,
     KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_FPS, KANDINSKY6_SPATIAL_STRIDE,
     KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
-    KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT, Kandinsky6ExpandMode,
-    Kandinsky6Mode, format_kandinsky6_expand_prompt, looks_like_kandinsky6_sr_component,
+    KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT,
+    Kandinsky6Mode, looks_like_kandinsky6_sr_component,
     snap_video_frames,
 };
 #[cfg(feature = "cuda")]
@@ -48,8 +48,8 @@ use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage,
-    SharedLlmClientCache, resolve_hidden_states_cached, resolve_kandinsky6_expanded_prompt,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::{ImageInputSource, StagedFileRef, StagedInputError, StagedInputs};
 use crate::model_app::{
@@ -115,7 +115,6 @@ pub struct Kandinsky6Request {
     pub guidance_scale: Option<f32>,
     pub seed: u64,
     pub generate_audio: bool,
-    pub expand_prompts: bool,
     pub upscale: bool,
     pub resolution_scale: f64,
     pub lq_noise_scale: f64,
@@ -337,15 +336,6 @@ impl Kandinsky6Request {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let expand_prompts = match obj
-            .get("expand_prompts")
-            .or_else(|| obj.get("prompt_upsampling"))
-        {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err("`expand_prompts` must be a boolean".into()),
-        };
-
         let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
             || match obj.get("upscale") {
                 None | Some(Value::Null) => false,
@@ -438,7 +428,6 @@ impl Kandinsky6Request {
             guidance_scale,
             seed,
             generate_audio,
-            expand_prompts,
             upscale,
             resolution_scale,
             lq_noise_scale,
@@ -487,7 +476,6 @@ impl Kandinsky6Request {
         features.insert("fps".into(), Value::from(self.fps));
         features.insert("seed".into(), Value::from(self.seed));
         features.insert("audio".into(), Value::from(self.generate_audio));
-        features.insert("expand_prompts".into(), Value::from(self.expand_prompts));
         features.insert("upscale".into(), Value::from(self.upscale));
         if self.upscale {
             features.insert("resolution_scale".into(), Value::from(self.resolution_scale));
@@ -846,67 +834,6 @@ fn packed_rgb8_to_5d_tensor(
     } else {
         ctx.from_host_f32(&ncthw, [1, 3, snapped_frames, h, w])
     }
-}
-
-/// Expand a Kandinsky 6.0 prompt using the already-loaded `Qwen2.5-VL-7B` text encoder via
-/// `cozy-llama` IPC (`kandinskylab/kandinsky-6` `beautifier_qwen25.py` verbatim templates).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn maybe_expand_kandinsky6_prompt<W: Write + Send + ?Sized>(
-    request_id: &str,
-    req: &Kandinsky6Request,
-    mode: Kandinsky6Mode,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    writer: &mut W,
-) -> Result<String> {
-    if !req.expand_prompts || req.prompt.trim().is_empty() {
-        return Ok(req.prompt.clone());
-    }
-    let t0 = std::time::Instant::now();
-    let (expand_mode, images) = if let Some(ref ff) = req.first_frame {
-        let (width, height, rgb) = ff.decode_rgb()?;
-        (
-            Kandinsky6ExpandMode::I2va,
-            vec![LlmRgbImage::new(width, height, rgb)?],
-        )
-    } else if req.generate_audio && mode != Kandinsky6Mode::T2v {
-        (Kandinsky6ExpandMode::T2va, Vec::new())
-    } else {
-        (Kandinsky6ExpandMode::T2v, Vec::new())
-    };
-    let chat_prompt = format_kandinsky6_expand_prompt(&req.prompt, expand_mode, !images.is_empty());
-    let expanded = match resolve_kandinsky6_expanded_prompt(
-        llm_cfg,
-        llm_cache,
-        &chat_prompt,
-        &images,
-        req.seed,
-    ) {
-        Ok(Some(text)) if !text.trim().is_empty() => text,
-        Ok(_) => {
-            tracing::warn!(
-                "kandinsky-6 expand_prompts returned empty caption; rendering prompt as written"
-            );
-            req.prompt.clone()
-        }
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(err) => {
-            tracing::warn!(
-                "kandinsky-6 expand_prompts failed ({err}); rendering prompt as written"
-            );
-            req.prompt.clone()
-        }
-    };
-    send_progress_frame(
-        writer,
-        request_id,
-        "expanding prompt",
-        1,
-        1,
-        t0.elapsed().as_secs_f64() * 1000.0,
-        0,
-    )?;
-    Ok(expanded)
 }
 
 #[cfg(feature = "cuda")]
@@ -1523,10 +1450,6 @@ struct Kandinsky6WireRequest {
     #[serde(default)]
     decode_audio: Option<Value>,
     #[serde(default)]
-    expand_prompts: Option<Value>,
-    #[serde(default)]
-    prompt_upsampling: Option<Value>,
-    #[serde(default)]
     upscale: Option<Value>,
     #[serde(default)]
     resolution_scale: Option<Value>,
@@ -1580,8 +1503,6 @@ const KANDINSKY6_GENERATE_FIELDS: &[&str] = &[
     "seed",
     "audio",
     "decode_audio",
-    "expand_prompts",
-    "prompt_upsampling",
     "upscale",
     "resolution_scale",
     "scale",
@@ -2239,8 +2160,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
         .unwrap_or_else(|| cfg.variant.default_guidance());
     let mode = req.inferred_mode();
 
-    let effective_prompt =
-        maybe_expand_kandinsky6_prompt(request_id, req, mode, llm_cfg, llm_cache, writer)?;
+    let effective_prompt = req.prompt.clone();
 
     let encode_t0 = Instant::now();
     let qwen_hs = prepare_kandinsky6_qwen_conditioning_cached(
@@ -2832,26 +2752,8 @@ mod tests {
     }
 
     #[test]
-    fn kandinsky6_expand_prompts_and_vsr_upscale_parsing() {
+    fn kandinsky6_vsr_upscale_parsing() {
         let empty = StagedInputs::empty();
-        let exp = Kandinsky6Request::from_payload(
-            &json!({ "prompt": "a dog barking", "expand_prompts": true }),
-            "generate",
-            &empty,
-        )
-        .expect("expand_prompts valid");
-        assert!(exp.expand_prompts);
-        assert!(!exp.upscale);
-
-        // Non-boolean expand_prompts fails loudly.
-        assert!(
-            Kandinsky6Request::from_payload(
-                &json!({ "prompt": "hi", "expand_prompts": "yes" }),
-                "generate",
-                &empty,
-            )
-            .is_err()
-        );
 
         // VSR upscale entrypoint requires `video` and validates scale in {2, 2.25, 4}.
         assert!(
@@ -2892,19 +2794,6 @@ mod tests {
             )
             .is_err()
         );
-
-        // Verbatim upstream Qwen2.5-VL prompt expander formatting.
-        let p_t2v = format_kandinsky6_expand_prompt("ocean waves", Kandinsky6ExpandMode::T2v, false);
-        assert!(p_t2v.contains("IImportantly!"));
-        assert!(p_t2v.contains("ocean waves"));
-        assert!(p_t2v.ends_with("<|im_start|>assistant\n"));
-        let p_t2va =
-            format_kandinsky6_expand_prompt("ocean waves", Kandinsky6ExpandMode::T2va, false);
-        assert!(p_t2va.contains("<AUDCAP>"));
-        assert!(p_t2va.contains("ocean waves"));
-        let p_i2va = format_kandinsky6_expand_prompt("pan left", Kandinsky6ExpandMode::I2va, true);
-        assert!(p_i2va.contains("<__media__>"));
-        assert!(p_i2va.contains("pan left"));
     }
 
     #[test]

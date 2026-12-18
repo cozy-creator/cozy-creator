@@ -131,6 +131,41 @@ pub enum ReferenceRole {
     Edit,
 }
 
+impl ReferenceRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Edit => "edit",
+        }
+    }
+}
+
+/// A picture as it reached the model: the digest of the bytes decoded and its role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundReference {
+    pub digest: String,
+    pub role: ReferenceRole,
+}
+
+/// `sources` in the order the model reads them; Picture 1 is the edit target when `edit_first`.
+pub fn bound_references<'a>(
+    sources: impl IntoIterator<Item = &'a ImageInputSource>,
+    edit_first: bool,
+) -> Result<Vec<BoundReference>> {
+    sources
+        .into_iter()
+        .enumerate()
+        .map(|(idx, src)| {
+            let role = if edit_first && idx == 0 {
+                ReferenceRole::Edit
+            } else {
+                ReferenceRole::Reference
+            };
+            Ok(BoundReference { digest: src.digest()?, role })
+        })
+        .collect()
+}
+
 /// Parse an optional `"role"` field (`"reference"` | `"ref"` | `"edit"`) on a JSON reference entry.
 /// Bare strings and objects without `"role"` default to [`ReferenceRole::Reference`].
 pub fn parse_reference_role_field(item: &Value) -> std::result::Result<ReferenceRole, String> {
@@ -541,6 +576,25 @@ impl ImageInputSource {
                 Err(Error::Config(StagedInputError::new(field, value).to_string()))
             }
         }
+    }
+
+    /// `sha256:<hex>` of the bytes this source decodes from: the staged file, or inline pixels.
+    pub fn digest(&self) -> Result<String> {
+        let hex = match self {
+            Self::Staged(path) => {
+                precheck_image_input_file(path, path, "reference")?;
+                let bytes = std::fs::read(path).map_err(|e| {
+                    Error::Media(format!("read image input {}: {e}", path.display()))
+                })?;
+                tensorfs::sha256::hex_digest(&bytes)
+            }
+            Self::InlineRgb { rgb, .. } => tensorfs::sha256::hex_digest(rgb),
+            Self::InlineRgba { rgba, .. } => tensorfs::sha256::hex_digest(rgba),
+            Self::Ref { field, value } => {
+                return Err(Error::Config(StagedInputError::new(field, value).to_string()));
+            }
+        };
+        Ok(format!("sha256:{hex}"))
     }
 }
 

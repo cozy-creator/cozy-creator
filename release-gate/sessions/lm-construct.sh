@@ -69,7 +69,7 @@ run_page import "$PICTURE" --name photo > "$OUT/import-photo.json" 2>&1 || fail 
 photo=$(jq -r '.sha256 // empty' "$OUT/import-photo.json"); [ -n "$photo" ] || fail "the import holds no file"
 ON_PHOTO=$(jq -cn --arg f "sha256:${photo#sha256:}" '{text: "What is in <photo>? Answer in two sentences.", references: [{key: "photo", type: "image", file: $f}]}')
 # Each image row its own seed: a call answered from the memo (the same code and inputs) would time nothing.
-qimg() { jq -n --argjson s "$1" '{prompt: {text: "a lighthouse keeper'"'"'s desk at dawn, watercolor"}, megapixels: 1, prompt_upsampling: false, seed: $s}' > "$OUT/qimg-$1.json"; echo "$OUT/qimg-$1.json"; }
+qimg() { jq -n --argjson s "$1" '{prompt: {text: "a lighthouse keeper'"'"'s desk at dawn, watercolor"}, megapixels: 1, seed: $s}' > "$OUT/qimg-$1.json"; echo "$OUT/qimg-$1.json"; }
 sdxl() { jq -n --argjson s "$1" '{prompt: "a lighthouse keeper'"'"'s desk at dawn, watercolor", megapixels: 1.0, aspect_ratio: "1:1", steps: 20, seed: $s}' > "$OUT/sdxl-$1.json"; echo "$OUT/sdxl-$1.json"; }
 RECORDS=()
 # record <label>: the run its step named, its whole record as <label>.json.

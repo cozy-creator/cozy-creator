@@ -32,7 +32,8 @@ use serde_json::{Value, json};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_effective_edit_frame,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery,
@@ -433,18 +434,6 @@ impl Flux2RequestExtras {
         };
         let edit_frame = EditFrame::parse_field(obj)?;
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
-        if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
-            let enabled = pu_val
-                .as_bool()
-                .ok_or_else(|| "FLUX.2 `prompt_upsampling` must be a boolean".to_owned())?;
-            if enabled {
-                return Err(
-                    "FLUX.2 does not support built-in `prompt_upsampling: true`; \
-                     use the universal prompt enhancer or omit `prompt_upsampling` (or pass `false`)"
-                        .to_owned(),
-                );
-            }
-        }
         Ok(Self {
             references,
             reference_keys,
@@ -759,8 +748,6 @@ struct Flux2WireRequest {
     #[serde(default)]
     batch_size: Option<Value>,
     #[serde(default)]
-    prompt_upsampling: Option<Value>,
-    #[serde(default)]
     edit_frame: Option<Value>,
     #[serde(default)]
     denoise: Option<Value>,
@@ -838,7 +825,6 @@ const FLUX2_GENERATE_FIELDS: &[&str] = &[
     "seed",
     "guidance",
     "guidance_scale",
-    "prompt_upsampling",
     "steps",
     "num_inference_steps",
     "turbo",
@@ -871,7 +857,6 @@ const FLUX2_GENERATE_TURBO_FIELDS: &[&str] = &[
     "guidance",
     "guidance_scale",
     "turbo",
-    "prompt_upsampling",
     "num_images",
     "batch_size",
     "edit_frame",
@@ -904,7 +889,6 @@ const FLUX2_IMAGE_FIELDS: &[&str] = &[
     "guidance_scale",
     "num_images",
     "batch_size",
-    "prompt_upsampling",
     "edit_frame",
     "denoise",
     "strength",
@@ -940,7 +924,6 @@ const FLUX2_UPSCALE_FIELDS: &[&str] = &[
     "guidance",
     "guidance_scale",
     "turbo",
-    "prompt_upsampling",
     "edit_frame",
     "output_format",
     "profile",
@@ -1207,6 +1190,7 @@ impl ModelApp for Flux2App {
             }
             let out_w = images.first().map_or(req.params.width, |i| i.width);
             let out_h = images.first().map_or(req.params.height, |i| i.height);
+            let references = crate::media_io::bound_references(&req.extras.references, req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
@@ -1216,6 +1200,7 @@ impl ModelApp for Flux2App {
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }
@@ -1296,7 +1281,8 @@ pub(crate) fn flux2_allows_coresident_vae(vram_budget_bytes: u64) -> bool {
 /// Decode `extras.references` to RGB8, resolve the effective FLUX.2 canvas dimensions, and apply
 /// `prepare_edit_frame` crop/outpaint to the primary edit target once up front so both
 /// `coresident_vae` (>= 20 GiB) and constrained-VRAM (`!coresident_vae`, < 20 GiB) execution paths
-/// share the exact same prepared `decoded_refs` and `outpaint_mask`.
+/// share the exact same prepared `decoded_refs`. The mask returned is the explicit outpaint's,
+/// only when the original may go back inside its region ([`outpaint_paste_allowed`]).
 #[cfg_attr(not(any(test, feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn prepare_flux2_decoded_references(
     params_w: u32,
@@ -1325,7 +1311,18 @@ pub(crate) fn prepare_flux2_decoded_references(
         if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
             let prepared = prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, eff_w, eff_h)
                 .map_err(Error::Config)?;
-            outpaint_mask = prepared.mask_gray;
+            if extras.edit_frame.is_some()
+                && outpaint_paste_allowed(
+                    prepared.mask_gray.as_deref(),
+                    &effective_frame,
+                    *w0,
+                    *h0,
+                    eff_w,
+                    eff_h,
+                )
+            {
+                outpaint_mask = prepared.mask_gray;
+            }
             *w0 = prepared.width;
             *h0 = prepared.height;
             *rgb0 = prepared.rgb;
@@ -1393,7 +1390,7 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
     effective_params.steps = eff_steps;
     effective_params.guidance_scale = eff_guidance;
     let params = &effective_params;
-    let raw_edit_source = if extras.has_edit_target && !extras.upscale {
+    let raw_edit_source = if extras.has_edit_target && !extras.upscale && outpaint_mask.is_some() {
         decoded_refs
             .first()
             .map(|(w, h, rgb)| {
@@ -1531,6 +1528,7 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
             runner.dominant_lane(),
         )?;
         runner.set_attn_policy(attn_policy);
+        runner.engine().set_planned_denoise_steps(Some(params.steps.max(1)));
         let ref_grids: &[(u32, u32)] = encoded_refs.map_or(&[], |enc| enc.per_ref_grids.as_slice());
         let rebound = runner
             .ensure_geometry(params.width, params.height, txt_tokens as usize, ref_grids)
@@ -2486,42 +2484,7 @@ mod tests {
     }
 
     #[test]
-    fn flux2_prepare_decoded_references_applies_edit_frame_and_rejects_prompt_upsampling_true() {
-        use serde_json::json;
-
-        // 1. `prompt_upsampling`: omitted, null, and false are accepted; true and non-boolean fail loudly.
-        assert!(Flux2RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).is_ok());
-        assert!(
-            Flux2RequestExtras::from_payload(
-                &json!({"prompt_upsampling": null}),
-                &StagedInputs::empty()
-            )
-            .is_ok()
-        );
-        assert!(
-            Flux2RequestExtras::from_payload(
-                &json!({"prompt_upsampling": false}),
-                &StagedInputs::empty()
-            )
-            .is_ok()
-        );
-        let err_true = Flux2RequestExtras::from_payload(
-            &json!({"prompt_upsampling": true}),
-            &StagedInputs::empty(),
-        )
-        .unwrap_err();
-        assert!(
-            err_true.contains("prompt_upsampling"),
-            "expected explicit prompt_upsampling refusal, got: {err_true}"
-        );
-        assert!(
-            Flux2RequestExtras::from_payload(
-                &json!({"prompt_upsampling": "yes"}),
-                &StagedInputs::empty()
-            )
-            .is_err()
-        );
-
+    fn flux2_prepare_decoded_references_applies_edit_frame() {
         // 2. `prepare_flux2_decoded_references` applies `edit_frame` crop/outpaint once up front
         //    (shared by both `coresident_vae` and constrained-VRAM `!coresident_vae` paths so
         //    `< 20 GiB` GPUs never discard crop/outpaint via a shadowing re-decode!).
@@ -2563,10 +2526,8 @@ mod tests {
             (64, 32),
             "decoded_refs[0] must carry the prepared 64x32 outpaint frame, not raw 16x16"
         );
-        let mask = outpaint_mask.expect("outpaint edit_frame must produce outpaint mask");
-        assert_eq!(mask.len(), 64 * 32);
-        assert!(mask.contains(&0), "source interior must be preserved (mask == 0)");
-        assert!(mask.contains(&255), "outpainted wings must be marked editable (mask == 255)");
+        // The 16 px picture sits 2x enlarged in the canvas: nothing is pasted back (ED-1).
+        assert!(outpaint_mask.is_none());
     }
 
     #[test]

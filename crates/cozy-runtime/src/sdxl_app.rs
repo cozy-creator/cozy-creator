@@ -2024,6 +2024,7 @@ impl ModelApp for SdxlApp {
             }
             let out_w = images.first().map_or(req.params.width, |i| i.width);
             let out_h = images.first().map_or(req.params.height, |i| i.height);
+            let references = crate::media_io::bound_references(&req.extras.reference_images, req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
@@ -2033,6 +2034,7 @@ impl ModelApp for SdxlApp {
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }

@@ -1648,6 +1648,7 @@ impl ModelApp for MossImageApp {
                 .map_or((req.params.width, req.params.height), |img| {
                     (img.width, img.height)
                 });
+            let references = crate::media_io::bound_references(req.extras.references.iter().map(|(_, src)| src), req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
@@ -1657,6 +1658,7 @@ impl ModelApp for MossImageApp {
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }

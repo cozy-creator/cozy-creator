@@ -12,18 +12,16 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use flux_3_klein::{
     FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_MAX_REFERENCES,
-    FLUX3_PUP_SYSTEM_PROMPTS_ASSET, FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE,
-    Flux3KleinGenerateRequest, Flux3KleinPipeline, Flux3PupSystemPrompts, build_flux3_pup_plan,
-    canvas_box,
-    detect_layout_table, flux3_pup_reference_size, is_finished_layout_caption,
-    reconcile_layout_table, valid_box, with_layout_table,
+    FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinGenerateRequest,
+    Flux3KleinPipeline, canvas_box, detect_layout_table, reconcile_layout_table, valid_box,
+    with_layout_table,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -34,16 +32,14 @@ use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use crate::dispatch::ModelFamily;
 use strassen::tensor::DType;
 use strassen::{DenoiseGeometry, Error, Result};
-use tensorfs::store::Checkpoint;
 
-use crate::edit_frame::{EditFrame, prepare_edit_frame};
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
-    resolve_flux3_klein_upsampler_caption, resolve_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, StagedInputError, StagedInputs,
-    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
+    encode_rgba_with_format, parse_reference_role_field,
     record_edit_reference_index,
 };
 use crate::model_app::{
@@ -52,7 +48,6 @@ use crate::model_app::{
 };
 use crate::server::{
     GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
-    send_stage_frame,
 };
 use crate::warm_cache::{SharedVaeKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
@@ -104,8 +99,6 @@ pub struct Flux3KleinRequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
-    /// Opt-in official FLUX.3 Klein Prompt Upsampler (`black-forest-labs/flux-3-klein-upsampler`).
-    pub prompt_upsampling: bool,
 }
 
 impl Default for Flux3KleinRequestExtras {
@@ -126,7 +119,6 @@ impl Default for Flux3KleinRequestExtras {
             attention_backend: None,
             megapixels: None,
             explicit_dimensions: true,
-            prompt_upsampling: false,
         }
     }
 }
@@ -181,72 +173,6 @@ fn parse_flux3_normalized_box(val: &Value, field: &str) -> std::result::Result<[
         ));
     }
     Ok([x0, y0, x1, y1])
-}
-
-/// Optional lazy `black-forest-labs/flux-3-klein-upsampler` (`models.expander`) binding plus its
-/// 4 verbatim mode system prompts (`t2i`, `i2i`, `t2i_bbox`, `i2i_bbox`).
-#[derive(Debug, Clone)]
-pub struct Flux3KleinExpanderSlot {
-    pub snapshot: PathBuf,
-    pub store: Option<PathBuf>,
-    pub component: String,
-    pub estimated_weight_bytes: u64,
-    pub system_prompts: Flux3PupSystemPrompts,
-}
-
-impl Flux3KleinExpanderSlot {
-    /// Load FLUX.3 Klein Prompt Upsampler metadata from an opened expander [`Checkpoint`].
-    /// Reads checkpoint-embedded `system_prompts.json` when present, falling back to the exact
-    /// verbatim upstream prompts from `black-forest-labs/flux-3-image-klein-pup`.
-    pub fn from_checkpoint(
-        snapshot: PathBuf,
-        store: Option<PathBuf>,
-        component: String,
-        checkpoint: &Checkpoint,
-    ) -> Result<Self> {
-        let mut system_prompts = Flux3PupSystemPrompts::canonical();
-        if let Ok(bytes) = checkpoint.asset(&component, FLUX3_PUP_SYSTEM_PROMPTS_ASSET) {
-            system_prompts = Flux3PupSystemPrompts::from_json_bytes(&bytes)?;
-        } else {
-            for (comp_name, asset_name, _) in checkpoint.header().assets() {
-                if asset_name == FLUX3_PUP_SYSTEM_PROMPTS_ASSET
-                    || asset_name.ends_with(FLUX3_PUP_SYSTEM_PROMPTS_ASSET)
-                {
-                    let bytes = checkpoint.asset(comp_name, asset_name).map_err(|e| {
-                        Error::Weights(format!("read flux3 expander asset `{asset_name}`: {e}"))
-                    })?;
-                    system_prompts = Flux3PupSystemPrompts::from_json_bytes(&bytes)?;
-                    break;
-                }
-            }
-        }
-        let estimated_weight_bytes =
-            crate::llm_client::estimate_llm_component_stored_bytes(checkpoint, Some(&component));
-        Ok(Self {
-            snapshot,
-            store,
-            component,
-            estimated_weight_bytes,
-            system_prompts,
-        })
-    }
-}
-
-pub(crate) fn flux3_klein_expander_llm_config(
-    base: &LlmClientConfig,
-    slot: &Flux3KleinExpanderSlot,
-) -> LlmClientConfig {
-    let mut cfg = base.clone();
-    cfg.model_snapshot = Some(slot.snapshot.clone());
-    cfg.model_store = slot.store.clone();
-    cfg.model_component = Some(slot.component.clone());
-    // Clear inherited text-encoder fingerprint & footprint so switching between Qwen3.5-9B PUP
-    // and Qwen3-VL-4B text encoder cleanly sizes pre-LLM VRAM relief.
-    cfg.weights_fingerprint = None;
-    cfg.estimated_weight_bytes =
-        (slot.estimated_weight_bytes > 0).then_some(slot.estimated_weight_bytes);
-    cfg.construction = "flux-3-klein-pup".to_owned();
-    cfg
 }
 
 /// Mirror `packages/flux-3-klein/flux_3_klein/klein.py::reference_canvas` (lines 139-148):
@@ -611,19 +537,6 @@ impl Flux3KleinRequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
-        let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
-            None => false,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| "FLUX.3 Klein `prompt_upsampling` must be a boolean".to_owned())?,
-        };
-        if upscale && prompt_upsampling {
-            return Err(
-                "FLUX.3 Klein `upscale` does not support `prompt_upsampling: true`; omit it or pass `false`"
-                    .to_owned(),
-            );
-        }
-
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -642,7 +555,6 @@ impl Flux3KleinRequestExtras {
             attention_backend,
             megapixels,
             explicit_dimensions,
-            prompt_upsampling,
         })
     }
 
@@ -759,113 +671,10 @@ pub fn prepare_flux3_klein_conditioning_cached(
     Ok(hs)
 }
 
-/// Optionally expand `raw_prompt` through `black-forest-labs/flux-3-klein-upsampler`
-/// (`models.expander`), using the exact verbatim upstream 4-mode (`t2i`, `i2i`, `t2i_bbox`,
-/// `i2i_bbox`) templates, ordinal / `ref_image_N` mention rewriting, `TARGET CANVAS: W:H` header,
-/// locked layout rows from `boxes`/`regions`, and decoding hyperparameters.
-/// Propagates `Err(Error::Cancelled)` immediately while gracefully falling back to `Ok(None)` on
-/// non-cancellation expander failures.
-#[allow(clippy::too_many_arguments)]
-fn maybe_expand_flux3_klein_prompt(
-    raw_prompt: &str,
-    seed: u64,
-    extras: &Flux3KleinRequestExtras,
-    ref_images_rgb: &[(u32, u32, Vec<u8>)],
-    target_canvas: Option<(u32, u32)>,
-    llm_cfg: &LlmClientConfig,
-    expander_slot: Option<&Flux3KleinExpanderSlot>,
-    llm_cache: Option<&SharedLlmClientCache>,
-) -> Result<Option<String>> {
-    if !extras.prompt_upsampling
-        || extras.upscale
-        || raw_prompt.trim().is_empty()
-    {
-        return Ok(None);
-    }
-    let layout_rows = extras.build_layout_rows();
-    if layout_rows.is_empty() && is_finished_layout_caption(raw_prompt) {
-        return Ok(None);
-    }
-    let Some(slot) = expander_slot else {
-        tracing::warn!(
-            "flux-3-klein prompt_upsampling=true requested but no expander slot was bound; rendering prompt as written"
-        );
-        return Ok(None);
-    };
-    let explicit_boxes = (!layout_rows.is_empty()).then_some(layout_rows.as_slice());
-    let plan = build_flux3_pup_plan(
-        raw_prompt,
-        ref_images_rgb.len(),
-        explicit_boxes,
-        ref_images_rgb.is_empty().then_some(target_canvas).flatten(),
-        &slot.system_prompts,
-    );
-    let mut pup_images = Vec::with_capacity(ref_images_rgb.len());
-    let n_refs = ref_images_rgb.len();
-    for (w, h, rgb) in ref_images_rgb {
-        let (pw, ph) = match flux3_pup_reference_size(*w, *h, n_refs) {
-            Ok(dims) => dims,
-            Err(err) => {
-                tracing::warn!(
-                    "flux-3-klein prompt upsampler image sizing failed ({err}); rendering prompt as written"
-                );
-                return Ok(None);
-            }
-        };
-        let resized = if pw == *w && ph == *h {
-            rgb.clone()
-        } else {
-            match prepare_edit_frame(rgb, *w, *h, &EditFrame::identity(), pw, ph) {
-                Ok(prepared) => prepared.rgb,
-                Err(err) => {
-                    tracing::warn!(
-                        "flux-3-klein prompt upsampler image resize failed ({err}); rendering prompt as written"
-                    );
-                    return Ok(None);
-                }
-            }
-        };
-        match LlmRgbImage::new(pw, ph, resized) {
-            Ok(img) => pup_images.push(img),
-            Err(err) => {
-                tracing::warn!(
-                    "flux-3-klein prompt upsampler image prep failed ({err}); rendering prompt as written"
-                );
-                return Ok(None);
-            }
-        }
-    }
-    let exp_cfg = flux3_klein_expander_llm_config(llm_cfg, slot);
-    match resolve_flux3_klein_upsampler_caption(
-        &exp_cfg,
-        llm_cache,
-        &plan,
-        &pup_images,
-        seed,
-    ) {
-        Ok(Some(expanded)) => Ok(Some(expanded)),
-        Ok(None) => {
-            tracing::warn!(
-                mode = plan.mode.as_str(),
-                "flux-3-klein prompt upsampler returned empty caption; rendering prompt as written"
-            );
-            Ok(None)
-        }
-        Err(Error::Cancelled) => Err(Error::Cancelled),
-        Err(err) => {
-            tracing::warn!(
-                mode = plan.mode.as_str(),
-                "flux-3-klein prompt upsampler failed ({err}); rendering prompt as written"
-            );
-            Ok(None)
-        }
-    }
-}
-
 /// Execute FLUX.3 Klein end-to-end against an already-constructed [`Flux3KleinPipeline`]
 /// (with wired [`flux_3_klein::Flux2Vae`]). Works identically on both CPU and CUDA engines.
 ///
-/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
+/// Returns `(images, encoded_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
@@ -875,48 +684,31 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
     llm_cfg: &LlmClientConfig,
-    expander_slot: Option<&Flux3KleinExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, String, bool, u64)> {
     let cfg = pipeline.transformer().config.clone();
     let expected_dim = cfg.joint_attention_dim;
 
-    // 1. Decode optional reference images & StartFrame upfront so the optional Qwen3.5-9B prompt
-    //    upsampler (`i2i` / `i2i_bbox`) sees the exact reference images before text encoding.
+    // 1. Decode optional reference images & StartFrame.
     let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
         extras.references.len() + usize::from(extras.init_image.is_some()),
     );
     let mut first_media_dims: Option<(u32, u32)> = None;
-    let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
-    let mut pup_ref_images: Vec<(u32, u32, Vec<u8>)> =
-        Vec::with_capacity(extras.references.len() + usize::from(extras.init_image.is_some()));
     if let Some(ref init_src) = extras.init_image {
         let (w, h, rgb) = init_src.decode_rgb()?;
         if first_media_dims.is_none() {
             first_media_dims = Some((w, h));
         }
-        if extras.prompt_upsampling && !extras.upscale && expander_slot.is_some() {
-            pup_ref_images.push((w, h, rgb.clone()));
-        }
         let mut media = ReferenceMedia::image(ReferenceRole::StartFrame, rgb, w, h);
         media.weight = extras.denoise as f32;
         ref_media.push(media);
     }
-    for (idx, src) in extras.references.iter().enumerate() {
+    for src in &extras.references {
         let (w, h, rgb) = src.decode_rgb()?;
         if first_media_dims.is_none() {
             first_media_dims = Some((w, h));
-        }
-        if idx == 0 && extras.has_edit_target && !extras.upscale {
-            raw_edit_source = Some(
-                qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
-                    .map_err(|e| Error::Config(e.to_string()))?,
-            );
-        }
-        if extras.prompt_upsampling && !extras.upscale && expander_slot.is_some() {
-            pup_ref_images.push((w, h, rgb.clone()));
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
@@ -930,34 +722,11 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
     )
     .map_err(Error::Config)?;
 
-    // 1b. Optionally expand the prompt via official `flux-3-klein-upsampler` (`prompt_upsampling: true`).
     let base_prompt = resolve_flux3_klein_effective_prompt(&params.prompt, extras);
-    let skip_finished_layout =
-        extras.build_layout_rows().is_empty() && is_finished_layout_caption(&params.prompt);
-    if extras.prompt_upsampling
-        && !extras.upscale
-        && !params.prompt.trim().is_empty()
-        && !skip_finished_layout
-        && expander_slot.is_some()
-    {
-        let _ = send_stage_frame(writer, request_id, "expanding prompt");
-    }
-    let rewritten_prompt = maybe_expand_flux3_klein_prompt(
-        &params.prompt,
-        params.seed,
-        extras,
-        &pup_ref_images,
-        Some((effective_w, effective_h)),
-        llm_cfg,
-        expander_slot,
-        llm_cache,
-    )?;
     if cancel_flag.load(Ordering::Acquire) {
-        return Ok((Vec::new(), rewritten_prompt, true, 0));
+        return Ok((Vec::new(), String::new(), true, 0));
     }
-    let effective_prompt = rewritten_prompt
-        .as_deref()
-        .unwrap_or(base_prompt.as_str());
+    let effective_prompt = base_prompt.as_str();
 
     // 2. Extract positive (and optional negative for base CFG) Qwen3-VL-4B conditioning.
     let pos_hs = prepare_flux3_klein_conditioning_cached(
@@ -1005,13 +774,14 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
 
     let num_images = params.num_images.max(1);
     let steps_per_img = params.steps.max(1) as u64;
+    engine.set_planned_denoise_steps(Some(steps_per_img as usize));
     let total_steps_all = steps_per_img * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
 
     for img_idx in 0..num_images {
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
+            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let mut gen_req = Flux3KleinGenerateRequest::text_to_image(
@@ -1055,7 +825,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
             return Err(Error::Io(io_err));
         }
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
+            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
         }
         let out = gen_res?;
         peak_vram_bytes = peak_vram_bytes.max(out.telemetry.scratch_high_water_bytes as u64);
@@ -1080,13 +850,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
         let rgba = io_ctx.to_host_bytes(img)?;
         let out_h = shape[0] as u32;
         let out_w = shape[1] as u32;
-        let rgba = maybe_preserve_edit_rgba8(
-            raw_edit_source.as_ref(),
-            rgba,
-            out_w,
-            out_h,
-            "flux-3-klein",
-        )?;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
@@ -1106,7 +869,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
         });
     }
 
-    Ok((images, rewritten_prompt, false, peak_vram_bytes))
+    Ok((images, base_prompt, false, peak_vram_bytes))
 }
 
 /// Build the exact [`WarmRunnerKey`] for FLUX.3 Klein (`Flux3KleinPipeline` + `Flux2Vae`).
@@ -1209,98 +972,6 @@ impl Runner for WarmFlux3KleinRunner {
     }
 }
 
-/// Resolve the optional FLUX.3 Klein official prompt upsampler (`flux-3-image-klein-pup`) slot
-/// strictly when `prompt_upsampling == true` so cold runs never trigger on-demand downloads.
-#[cfg(feature = "cuda")]
-fn resolve_flux3_klein_expander_from_binding(
-    bind: &AppBinding<'_>,
-    prompt_upsampling: bool,
-) -> Option<Flux3KleinExpanderSlot> {
-    if !prompt_upsampling {
-        return None;
-    }
-    if let Some((snap, store, comp, ck)) = bind
-        .expander_binding
-        .filter(|_| !bind.is_slot_leaf_unbound("expander"))
-    {
-        let comp_name = ck
-            .header()
-            .component("model")
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| comp.clone());
-        match Flux3KleinExpanderSlot::from_checkpoint(
-            snap.clone(),
-            store.clone(),
-            comp_name,
-            ck,
-        ) {
-            Ok(slot) => return Some(slot),
-            Err(err) => {
-                tracing::warn!(
-                    "flux.3-klein expander asset load failed ({err}); rendering prompt as written"
-                );
-                return None;
-            }
-        }
-    }
-    if let Some((snap, store, comp)) = bind
-        .upsampler_binding
-        .filter(|_| !bind.is_slot_leaf_unbound("upsampler"))
-    {
-        return Some(Flux3KleinExpanderSlot {
-            snapshot: snap.clone(),
-            store: store.clone(),
-            component: comp.clone(),
-            estimated_weight_bytes: 0,
-            system_prompts: Flux3PupSystemPrompts::canonical(),
-        });
-    }
-    match bind.open_invoke_source_checkpoints() {
-        Ok(source_slots) => {
-            for (param, ck) in source_slots {
-                let leaf = param.rsplit('.').next().unwrap_or(param.as_str());
-                if leaf != "expander" && leaf != "upsampler" {
-                    continue;
-                }
-                let Some(manifest) = bind.invoke_sources.get(&param) else {
-                    continue;
-                };
-                let Some(comp) = ck
-                    .header()
-                    .component("model")
-                    .or_else(|| ck.header().components().first())
-                else {
-                    continue;
-                };
-                let store = bind
-                    .invoke_store
-                    .or_else(|| bind.any_slot_store_path())
-                    .or(bind.store_root)
-                    .map(Path::to_path_buf);
-                match Flux3KleinExpanderSlot::from_checkpoint(
-                    PathBuf::from(manifest.trim()),
-                    store,
-                    comp.name.clone(),
-                    &ck,
-                ) {
-                    Ok(slot) => return Some(slot),
-                    Err(err) => {
-                        tracing::warn!(
-                            "flux.3-klein on_demand expander asset load failed ({err}); rendering prompt as written"
-                        );
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                "flux.3-klein on_demand expander open failed ({err}); rendering prompt as written"
-            );
-        }
-    }
-    None
-}
-
 /// Strict serde wire schema for `flux3-klein` (`#[serde(deny_unknown_fields)]`, `cr-362`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1342,8 +1013,6 @@ struct Flux3KleinWireRequest {
     regions: Option<Value>,
     #[serde(default)]
     prompt_drafting: Option<Value>,
-    #[serde(default)]
-    prompt_upsampling: Option<Value>,
     #[serde(default)]
     image: Option<Value>,
     #[serde(default)]
@@ -1432,7 +1101,6 @@ const FLUX3_KLEIN_COMMON_FIELDS: &[&str] = &[
     "boxes",
     "regions",
     "prompt_drafting",
-    "prompt_upsampling",
     "image",
     "init_image",
     "references",
@@ -1511,12 +1179,9 @@ impl ModelApp for Flux3KleinApp {
                 entrypoint, params.num_images
             ));
         }
-        let pre_encode_query = if extras.prompt_upsampling {
-            None
-        } else {
-            let effective_prompt = resolve_flux3_klein_effective_prompt(&params.prompt, &extras);
-            Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(&effective_prompt, None))
-        };
+        let effective_prompt = resolve_flux3_klein_effective_prompt(&params.prompt, &extras);
+        let pre_encode_query =
+            Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(&effective_prompt, None));
         let adjustments = params.adjustments.clone();
         Ok((
             Flux3KleinAppRequest { params, extras },
@@ -1578,10 +1243,6 @@ impl ModelApp for Flux3KleinApp {
         if req.extras.has_edit_target {
             features.insert("edit_preserve".into(), Value::from(true));
         }
-        features.insert(
-            "prompt_upsampling".into(),
-            Value::from(req.extras.prompt_upsampling),
-        );
         features
     }
 
@@ -1736,8 +1397,6 @@ impl ModelApp for Flux3KleinApp {
                 );
             }
 
-            let active_expander =
-                resolve_flux3_klein_expander_from_binding(bind, req.extras.prompt_upsampling);
             let llm_cfg = ctx
                 .llm_cfg()
                 .ok_or_else(|| Error::Config("FLUX.3 Klein RunCtx missing llm_cfg".into()))?
@@ -1748,7 +1407,7 @@ impl ModelApp for Flux3KleinApp {
 
             let request_id = ctx.request_id().to_owned();
             let cancel = ctx.cancel_token();
-            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
+            let (images, encoded_prompt, cancelled, peak_vram_bytes) =
                 execute_flux3_klein_with_pipeline(
                     &request_id,
                     Arc::clone(&runner.engine),
@@ -1756,7 +1415,6 @@ impl ModelApp for Flux3KleinApp {
                     &req.params,
                     &req.extras,
                     &llm_cfg,
-                    active_expander.as_ref(),
                     llm_cache,
                     cancel,
                     ctx.writer_mut(),
@@ -1766,15 +1424,17 @@ impl ModelApp for Flux3KleinApp {
             }
             let out_w = images.first().map_or(req.params.width, |i| i.width);
             let out_h = images.first().map_or(req.params.height, |i| i.height);
+            let references = crate::media_io::bound_references(&req.extras.references, req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
-                prompt: rewritten_prompt.unwrap_or(req.params.prompt),
+                prompt: encoded_prompt,
                 width: out_w,
                 height: out_h,
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }
@@ -1910,90 +1570,6 @@ mod tests {
             resolve_flux3_klein_canvas_dimensions(2048, 2048, &explicit, Some((1280, 720)), 1)
                 .unwrap(),
             (2048, 2048)
-        );
-    }
-
-    #[test]
-    fn flux3_klein_prompt_upsampling_parsing_and_four_mode_planner() {
-        let def = Flux3KleinRequestExtras::from_payload(&json!({}), "generate", &StagedInputs::empty())
-            .unwrap();
-        assert!(!def.prompt_upsampling);
-        let null_val = Flux3KleinRequestExtras::from_payload(
-            &json!({"prompt_upsampling": null}),
-            "generate",
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(!null_val.prompt_upsampling);
-        let off = Flux3KleinRequestExtras::from_payload(
-            &json!({"prompt_upsampling": false}),
-            "image",
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(!off.prompt_upsampling);
-        let on = Flux3KleinRequestExtras::from_payload(
-            &json!({"prompt_upsampling": true}),
-            "generate",
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(on.prompt_upsampling);
-        // Non-boolean and upscale + prompt_upsampling: true must still be refused.
-        assert!(
-            Flux3KleinRequestExtras::from_payload(
-                &json!({"prompt_upsampling": 1}),
-                "generate",
-                &StagedInputs::empty(),
-            )
-            .is_err()
-        );
-        assert!(
-            Flux3KleinRequestExtras::from_payload(
-                &json!({"prompt_upsampling": true}),
-                "upscale",
-                &StagedInputs::empty(),
-            )
-            .is_err()
-        );
-
-        // Verify all 4 verbatim upstream modes (t2i, i2i, t2i_bbox, i2i_bbox), TARGET CANVAS,
-        // ordinal / ref_image_N mention rewriting, and Qwen3.5 non-thinking suffix.
-        let sys = Flux3PupSystemPrompts::canonical();
-        let t2i = build_flux3_pup_plan(
-            "A man walking with his dog",
-            0,
-            None,
-            Some((1920, 1080)),
-            &sys,
-        );
-        assert_eq!(t2i.mode, flux_3_klein::Flux3PupMode::T2i);
-        assert!(t2i.chat_prompt.contains("TARGET CANVAS: 16:9\nA man walking with his dog"));
-        assert!(t2i.chat_prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        assert_eq!(t2i.mode.presence_penalty(), 1.5);
-
-        let i2i_text = "Put the second image on the first image";
-        let i2i = build_flux3_pup_plan(i2i_text, 2, None, None, &sys);
-        assert_eq!(i2i.mode, flux_3_klein::Flux3PupMode::I2i);
-        assert!(i2i.chat_prompt.contains("<__media__><__media__>Reference images follow in order"));
-        assert_eq!(i2i.mode.presence_penalty(), 0.0);
-
-        let i2i_bbox_text = "Put ref_image_1 on ref_image_0";
-        let parsed_boxes = flux_3_klein::parse_flux3_pup_boxes(&json!([
-            {"id": "balloon_1", "bbox": [0.1, 0.2, 0.5, 0.6], "desc": "red balloon"}
-        ]))
-        .unwrap();
-        let t2i_bbox = build_flux3_pup_plan("party scene", 0, Some(&parsed_boxes), Some((1024, 1024)), &sys);
-        assert_eq!(t2i_bbox.mode, flux_3_klein::Flux3PupMode::T2iBbox);
-        assert!(t2i_bbox.chat_prompt.contains("TARGET CANVAS: 1:1\nORIGINAL PROMPT:\nparty scene"));
-        assert!(t2i_bbox.chat_prompt.contains("LOCKED BOUNDING-BOX ANNOTATIONS"));
-
-        let i2i_bbox = build_flux3_pup_plan(i2i_bbox_text, 2, Some(&parsed_boxes), None, &sys);
-        assert_eq!(i2i_bbox.mode, flux_3_klein::Flux3PupMode::I2iBbox);
-        assert!(
-            i2i_bbox
-                .chat_prompt
-                .contains("Reference images follow in attachment order: ref_image_0")
         );
     }
 

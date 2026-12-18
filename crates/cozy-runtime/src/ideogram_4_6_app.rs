@@ -13,9 +13,6 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-#[cfg(any(feature = "cuda", test))]
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -26,8 +23,7 @@ use ideogram_4_6::{Flux2Vae, Ideogram46Config, Ideogram46Flux2VaeBnStats, Ideogr
 use ideogram_4_6::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
     IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_IN_CHANNELS, IDEOGRAM46_PIXEL_STRIDE,
-    Ideogram46DenoiseConditioning, Ideogram46GenerateParams, Ideogram46MagicPromptSystems,
-    Ideogram46Pipeline, SnapbackParams,
+    Ideogram46DenoiseConditioning, Ideogram46GenerateParams, Ideogram46Pipeline, SnapbackParams,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,11 +41,10 @@ use crate::edit_frame::{
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
-    resolve_ideogram46_magic_prompt_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
-    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
+    parse_reference_role_field, record_edit_reference_index,
 };
 use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
@@ -149,10 +144,6 @@ pub struct Ideogram46RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
-    /// Whether Magic Prompt expansion via `magic_prompt_lora` is enabled (default `false`).
-    /// Opt-in (`true`) runs Ideogram's 2-step Magic Prompt LoRA expansion; default `false` sends
-    /// prompts verbatim (preferring the live Prompt Rewriter).
-    pub magic_prompt: bool,
     /// Optional logit-normal schedule mean `mu` override (default `1.25`).
     pub mu: f64,
     /// Optional logit-normal schedule `std` override (default `2.25`).
@@ -174,7 +165,6 @@ impl Default for Ideogram46RequestExtras {
             edit_frame: None,
             megapixels: None,
             explicit_dimensions: true,
-            magic_prompt: false,
             mu: IDEOGRAM46_DEFAULT_MU,
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
@@ -286,10 +276,6 @@ impl Ideogram46RequestExtras {
             .map(|v| ImageInputSource::from_json(v, staged, "mask"))
             .transpose()?;
 
-        let magic_prompt = obj
-            .get("magic_prompt")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let mu = obj
             .get("mu")
             .and_then(Value::as_f64)
@@ -341,7 +327,6 @@ impl Ideogram46RequestExtras {
             edit_frame,
             megapixels,
             explicit_dimensions,
-            magic_prompt,
             mu,
             std,
             alpha,
@@ -478,114 +463,8 @@ fn read_flux2_vae_bn_stats(vae_checkpoint: &Checkpoint) -> Result<Ideogram46Flux
     })
 }
 
-/// Optional bound `magic_prompt_lora` slot (`ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0`)
-/// baked onto `qwen/qwen3-vl-8b-instruct@0.1.1` inside `cozy-llama` during prompt expansion.
-#[derive(Debug, Clone)]
-pub(crate) struct Ideogram46MagicPromptSlot {
-    pub(crate) snapshot: PathBuf,
-    pub(crate) store: Option<PathBuf>,
-    pub(crate) component: String,
-    pub(crate) systems: Ideogram46MagicPromptSystems,
-}
-
-impl Ideogram46MagicPromptSlot {
-    /// Load system prompts from `system_prompts.json` inside `ck` when present, falling back to
-    /// the verbatim upstream [`Ideogram46MagicPromptSystems::default`].
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-    pub(crate) fn from_checkpoint(
-        snapshot: PathBuf,
-        store: Option<PathBuf>,
-        component: String,
-        ck: &tensorfs::store::Checkpoint,
-    ) -> Self {
-        let qualified = format!("{component}/system_prompts.json");
-        let systems = ["system_prompts.json", qualified.as_str()]
-            .into_iter()
-            .find_map(|name| ck.asset(&component, name).ok())
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|raw| match Ideogram46MagicPromptSystems::from_system_prompts_json(&raw) {
-                Ok(parsed) => Some(parsed),
-                Err(err) => {
-                    tracing::warn!(
-                        "ideogram-4-6 magic_prompt_lora system_prompts.json parse failed ({err}); using built-in upstream prompts"
-                    );
-                    None
-                }
-            })
-            .unwrap_or_default();
-        Self {
-            snapshot,
-            store,
-            component,
-            systems,
-        }
-    }
-}
-
-/// Build an [`LlmClientConfig`] for Ideogram 4.6 Magic Prompt generation, baking `slot` onto the
-/// base `text_encoder` under a dedicated `"ideogram-4-6-magic-prompt"` construction so it never
-/// aliases unmodified `text_encoder` weights.
-pub(crate) fn magic_prompt_llm_config(
-    base_llm_cfg: &LlmClientConfig,
-    slot: &Ideogram46MagicPromptSlot,
-) -> LlmClientConfig {
-    let mut cfg = base_llm_cfg.clone();
-    cfg.construction = "ideogram-4-6-magic-prompt".to_owned();
-    cfg.lora_snapshot = Some(slot.snapshot.clone());
-    cfg.lora_store = slot
-        .store
-        .clone()
-        .or_else(|| base_llm_cfg.model_store.clone());
-    cfg.lora_component = Some(slot.component.clone());
-    // Distinct LoRA-baked weights must never reuse unmodified `text_encoder` resident weights.
-    cfg.weights_fingerprint = None;
-    cfg.precomputed_safetensors = None;
-    cfg
-}
-
-/// Optionally expand `params.prompt` via `magic_prompt_lora` (`extras.magic_prompt == true`).
-/// Gracefully warns and falls back to `Ok(None)` (prompt as written) on non-cancellation failures,
-/// while propagating `Err(Error::Cancelled)` immediately.
-fn maybe_expand_ideogram46_prompt(
-    params: &GenerationParams,
-    extras: &Ideogram46RequestExtras,
-    ref_images: &[RgbImage],
-    llm_cfg: &LlmClientConfig,
-    magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
-    llm_cache: Option<&SharedLlmClientCache>,
-) -> Result<Option<String>> {
-    if !extras.magic_prompt || params.prompt.trim().is_empty() {
-        return Ok(None);
-    }
-    let Some(slot) = magic_prompt_slot else {
-        return Ok(None);
-    };
-    let mp_cfg = magic_prompt_llm_config(llm_cfg, slot);
-    let ref_slices: Vec<(u32, u32, &[u8])> = ref_images
-        .iter()
-        .map(|img| (img.width as u32, img.height as u32, img.data.as_slice()))
-        .collect();
-    match resolve_ideogram46_magic_prompt_caption(
-        &mp_cfg,
-        llm_cache,
-        &params.prompt,
-        params.width,
-        params.height,
-        &ref_slices,
-        &slot.systems,
-        params.seed,
-    ) {
-        Ok(expanded) => Ok(Some(expanded)),
-        Err(Error::Cancelled) => Err(Error::Cancelled),
-        Err(err) => {
-            tracing::warn!("ideogram-4-6 magic prompt failed ({err}); rendering prompt as written");
-            Ok(None)
-        }
-    }
-}
-
-/// Zero-GPU prepared inputs for Ideogram 4.6 (decoded references/mask + Magic Prompt expansion +
-/// Qwen3-VL 13-layer text hidden states).
+/// Zero-GPU prepared inputs for Ideogram 4.6 (decoded references/mask + Qwen3-VL 13-layer text
+/// hidden states).
 ///
 /// Running this phase BEFORE cold-loading the ~20 GiB Ideogram DiT + `Flux2Vae` eliminates cold
 /// VRAM overlap between `cozy-llama` (16 GiB) and the DiT, preserves full GPU offload in
@@ -593,7 +472,6 @@ fn maybe_expand_ideogram46_prompt(
 /// blocking behind cold DiT weight loading.
 pub(crate) struct PreparedIdeogram46Inputs {
     ref_images: Vec<RgbImage>,
-    raw_edit_source: Option<qwen_image_2::SourceImage>,
     effective_width: u32,
     effective_height: u32,
     mask_gray: Option<(Vec<u8>, usize, usize)>,
@@ -608,12 +486,10 @@ fn default_edit_megapixels(width: u32, height: u32) -> f64 {
     (f64::from(width) * f64::from(height) / 1_048_576.0).clamp(1.0, 16.0)
 }
 
-/// Resolve effective output `(width, height)` when reference image(s) are attached and the caller
-/// omitted `width`, `height`, and `aspect_ratio`:
-/// - Edit target (`has_edit_target` or `edit_frame`): preserves framed source aspect ratio at
-///   `extras.megapixels` or source area clamped to `1.0..=16.0` MP.
-/// - Plain reference(s): preserves `ref_images[0]` aspect ratio at `extras.megapixels` or
-///   [`IDEOGRAM46_DEFAULT_MEGAPIXELS`] (`4.0` MP).
+/// Output `(width, height)` when the caller omitted `width`, `height` and `aspect_ratio`: an edit
+/// target (`has_edit_target` or `edit_frame`) keeps its framed ratio at `extras.megapixels` or its
+/// own area clamped to `1.0..=16.0` MP; plain references never set the shape (owner decision
+/// 2026-12-17), so the request's default canvas stands.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn resolve_ideogram46_effective_dimensions(
     params_w: u32,
@@ -623,18 +499,15 @@ fn resolve_ideogram46_effective_dimensions(
 ) -> std::result::Result<(u32, u32), String> {
     if !extras.explicit_dimensions
         && let Some((rw, rh)) = first_ref_dims
+        && (extras.has_edit_target || extras.edit_frame.is_some())
     {
-        if extras.has_edit_target || extras.edit_frame.is_some() {
-            let (fw, fh) = extras
-                .edit_frame
-                .map_or((rw, rh), |f| f.framed_dimensions(rw, rh));
-            let target_mp = extras
-                .megapixels
-                .unwrap_or_else(|| default_edit_megapixels(fw, fh));
-            return resolve_ideogram_4_6_size(fw, fh, target_mp);
-        }
-        let target_mp = extras.megapixels.unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS);
-        return resolve_ideogram_4_6_size(rw, rh, target_mp);
+        let (fw, fh) = extras
+            .edit_frame
+            .map_or((rw, rh), |f| f.framed_dimensions(rw, rh));
+        let target_mp = extras
+            .megapixels
+            .unwrap_or_else(|| default_edit_megapixels(fw, fh));
+        return resolve_ideogram_4_6_size(fw, fh, target_mp);
     }
     Ok((params_w, params_h))
 }
@@ -646,12 +519,11 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
     llm_cfg: &LlmClientConfig,
-    magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     llm_dim: usize,
     cancel_flag: &AtomicBool,
     writer: &mut W,
-) -> Result<(Option<PreparedIdeogram46Inputs>, Option<String>, bool)> {
+) -> Result<(Option<PreparedIdeogram46Inputs>, bool)> {
     // 1. Decode any reference images and optional mask.
     let mut ref_images: Vec<RgbImage> = Vec::with_capacity(extras.references.len());
     for src in &extras.references {
@@ -711,18 +583,6 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
         }
     }
 
-    let raw_edit_source = if extras.has_edit_target {
-        ref_images
-            .first()
-            .map(|img| {
-                qwen_image_2::SourceImage::from_rgb8(img.width, img.height, img.data.clone())
-            })
-            .transpose()
-            .map_err(|e| Error::Config(e.to_string()))?
-    } else {
-        None
-    };
-
     let mask_gray: Option<(Vec<u8>, usize, usize)> = match (extras.mask.as_ref(), outpaint_mask) {
         (Some(m), Some(om)) => {
             let (w, h, rgb) = m.decode_rgb()?;
@@ -753,29 +613,9 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
 
     let has_references = !ref_images.is_empty();
 
-    // 1b. Optionally expand the prompt via `magic_prompt_lora` (`magic_prompt: true`, opt-in).
-    //     Emit a stage-only frame (zero `step_ms`, no synthetic `position` counts) so pre-DiT
-    //     prompt expansion never prematurely triggers `pool.stepped()` or misreports token counts.
-    if extras.magic_prompt
-        && !effective_params.prompt.trim().is_empty()
-        && magic_prompt_slot.is_some()
-    {
-        let _ = send_stage_frame(writer, request_id, "expanding prompt");
-    }
-    let rewritten_prompt = maybe_expand_ideogram46_prompt(
-        &effective_params,
-        extras,
-        &ref_images,
-        llm_cfg,
-        magic_prompt_slot,
-        llm_cache,
-    )?;
-    let effective_prompt = rewritten_prompt
-        .as_deref()
-        .unwrap_or(effective_params.prompt.as_str());
-
+    let effective_prompt = effective_params.prompt.as_str();
     if cancel_flag.load(Ordering::Acquire) {
-        return Ok((None, rewritten_prompt, true));
+        return Ok((None, true));
     }
 
     // 2. Encode prompt via unmodified Qwen3-VL-8B-Instruct 13-layer `GemmaInterleaved` extraction
@@ -792,19 +632,17 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
     )?;
 
     if cancel_flag.load(Ordering::Acquire) {
-        return Ok((None, rewritten_prompt, true));
+        return Ok((None, true));
     }
 
     Ok((
         Some(PreparedIdeogram46Inputs {
             ref_images,
-            raw_edit_source,
             effective_width,
             effective_height,
             mask_gray,
             hs,
         }),
-        rewritten_prompt,
         false,
     ))
 }
@@ -817,18 +655,16 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
     prepared: PreparedIdeogram46Inputs,
-    rewritten_prompt: Option<String>,
     t_start: Instant,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     if cancel_flag.load(Ordering::Acquire) {
-        return Ok((Vec::new(), rewritten_prompt, true, 0));
+        return Ok((Vec::new(), true, 0));
     }
 
     let PreparedIdeogram46Inputs {
         ref_images,
-        raw_edit_source,
         effective_width,
         effective_height,
         mask_gray,
@@ -850,7 +686,6 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
     let grid_w = (effective_width / IDEOGRAM46_PIXEL_STRIDE) as usize;
     let latent_elems = grid_h * grid_w * IDEOGRAM46_IN_CHANNELS;
 
-    let use_shared_edit_preserve = mask_gray.is_none() && raw_edit_source.is_some();
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
     for img_idx in 0..num_images {
@@ -910,22 +745,12 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
         )?;
 
         if out.cancelled {
-            return Ok((Vec::new(), rewritten_prompt, true, 0));
+            return Ok((Vec::new(), true, 0));
         }
 
         let out_w = out.image.width;
         let out_h = out.image.height;
-        let rgba = if use_shared_edit_preserve {
-            maybe_preserve_edit_rgba8(
-                raw_edit_source.as_ref(),
-                out.image.rgba8,
-                out_w,
-                out_h,
-                "ideogram-4-6",
-            )?
-        } else {
-            out.image.rgba8
-        };
+        let rgba = out.image.rgba8;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
             png_bytes: encoded,
@@ -941,18 +766,17 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
         height = effective_height,
         steps = params.steps,
         refs = ref_images.len(),
-        edit_preserve = use_shared_edit_preserve,
         elapsed_ms = t_start.elapsed().as_millis() as u64,
         "ideogram-4-6 generation complete"
     );
 
-    Ok((images, rewritten_prompt, false, 0))
+    Ok((images, false, 0))
 }
 
 /// Execute Ideogram 4.6 dev generation against any caller-provided [`Ideogram46Pipeline`]
 /// (CPU or CUDA).
 ///
-/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
+/// Returns `(images, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send + ?Sized>(
@@ -961,26 +785,24 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send + ?Sized>(
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
     llm_cfg: &LlmClientConfig,
-    magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     let t_start = Instant::now();
     let llm_dim = pipeline.transformer().config.llm_features_dim;
-    let (prepared, rewritten_prompt, cancelled) = prepare_ideogram46_inputs(
+    let (prepared, cancelled) = prepare_ideogram46_inputs(
         request_id,
         params,
         extras,
         llm_cfg,
-        magic_prompt_slot,
         llm_cache,
         llm_dim,
         &cancel_flag,
         writer,
     )?;
     let Some(prepared) = prepared else {
-        return Ok((Vec::new(), rewritten_prompt, cancelled, 0));
+        return Ok((Vec::new(), cancelled, 0));
     };
     execute_ideogram46_denoise_with_pipeline(
         request_id,
@@ -988,7 +810,6 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send + ?Sized>(
         params,
         extras,
         prepared,
-        rewritten_prompt,
         t_start,
         cancel_flag,
         writer,
@@ -1102,68 +923,6 @@ impl Runner for WarmIdeogram46Runner {
     }
 }
 
-/// Resolve the optional Ideogram 4.6 `magic_prompt_lora` slot from an [`AppBinding`] ONLY when
-/// `magic_prompt` is explicitly enabled, so cold `magic_prompt = false` runs never read
-/// `system_prompts.json` and fire `Request::ModelNeed` for an unused LoRA checkpoint.
-#[cfg(any(feature = "cuda", test))]
-pub(crate) fn resolve_ideogram46_magic_prompt_from_binding(
-    bind: &AppBinding<'_>,
-    magic_prompt: bool,
-) -> Option<Ideogram46MagicPromptSlot> {
-    if !magic_prompt || bind.is_slot_leaf_unbound("magic_prompt_lora") {
-        return None;
-    }
-    let active_magic_prompt =
-        bind.magic_prompt_lora_binding
-            .map(|(snap, store, comp, ck)| {
-                Ideogram46MagicPromptSlot::from_checkpoint(
-                    snap.clone(),
-                    store.clone(),
-                    comp.clone(),
-                    ck,
-                )
-            });
-    if active_magic_prompt.is_some() {
-        return active_magic_prompt;
-    }
-    match bind.open_invoke_source_checkpoints() {
-        Ok(source_slots) => {
-            for (param, ck) in source_slots {
-                if param.rsplit('.').next().unwrap_or(param.as_str()) != "magic_prompt_lora" {
-                    continue;
-                }
-                let Some(manifest) = bind.invoke_sources.get(&param) else {
-                    continue;
-                };
-                let Some(comp) = ck
-                    .header()
-                    .component("model")
-                    .or_else(|| ck.header().components().first())
-                else {
-                    continue;
-                };
-                let store = bind
-                    .invoke_store
-                    .or_else(|| bind.any_slot_store_path())
-                    .or(bind.store_root)
-                    .map(Path::to_path_buf);
-                return Some(Ideogram46MagicPromptSlot::from_checkpoint(
-                    PathBuf::from(manifest.trim()),
-                    store,
-                    comp.name.clone(),
-                    &ck,
-                ));
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                "ideogram-4-6 on_demand magic_prompt_lora open failed ({err}); rendering prompt as written"
-            );
-        }
-    }
-    None
-}
-
 /// Strict serde wire schema for `ideogram-4-6` (`#[serde(deny_unknown_fields)]`, `cr-362`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1199,8 +958,6 @@ struct Ideogram46WireRequest {
     num_images: Option<Value>,
     #[serde(default)]
     batch_size: Option<Value>,
-    #[serde(default)]
-    magic_prompt: Option<Value>,
     #[serde(default)]
     edit_frame: Option<Value>,
     #[serde(default)]
@@ -1306,7 +1063,6 @@ const IDEOGRAM46_COMMON_FIELDS: &[&str] = &[
     "turbo",
     "num_images",
     "batch_size",
-    "magic_prompt",
     "edit_frame",
     "mask",
     "mask_image",
@@ -1378,15 +1134,11 @@ impl ModelApp for Ideogram46App {
                 entrypoint, params.num_images
             ));
         }
-        let pre_encode_query = if !extras.magic_prompt {
-            Some(LlmHiddenStateQuery::ideogram_4_6(
-                &params.prompt,
-                !extras.references.is_empty(),
-                None,
-            ))
-        } else {
-            None
-        };
+        let pre_encode_query = Some(LlmHiddenStateQuery::ideogram_4_6(
+            &params.prompt,
+            !extras.references.is_empty(),
+            None,
+        ));
         let adjustments = params.adjustments.clone();
         Ok((
             Ideogram46AppRequest { params, extras },
@@ -1627,8 +1379,6 @@ impl ModelApp for Ideogram46App {
                 runner.active_adapters = requested_adapters;
             }
 
-            let active_magic_prompt =
-                resolve_ideogram46_magic_prompt_from_binding(bind, req.extras.magic_prompt);
             let llm_cfg = ctx
                 .llm_cfg()
                 .ok_or_else(|| Error::Config("Ideogram 4.6 RunCtx missing llm_cfg".into()))?
@@ -1644,16 +1394,16 @@ impl ModelApp for Ideogram46App {
                 runner.dit_lane,
             )?;
             runner.pipeline.set_attn_policy(attn_policy);
+            runner.engine.set_planned_denoise_steps(Some(req.params.steps.max(1)));
 
             let request_id = ctx.request_id().to_owned();
             let cancel_flag = ctx.cancel_token();
-            let (images, rewritten_prompt, cancelled, _) = execute_ideogram46_with_pipeline(
+            let (images, cancelled, _) = execute_ideogram46_with_pipeline(
                 &request_id,
                 &mut runner.pipeline,
                 &req.params,
                 &req.extras,
                 &llm_cfg,
-                active_magic_prompt.as_ref(),
                 llm_cache,
                 cancel_flag,
                 ctx.writer_mut(),
@@ -1662,21 +1412,22 @@ impl ModelApp for Ideogram46App {
             if cancelled {
                 return Ok(AppOutputs::Cancelled { peak_vram_bytes });
             }
-            let final_prompt = rewritten_prompt.unwrap_or(req.params.prompt);
             let (out_w, out_h) = images
                 .first()
                 .map_or((req.params.width, req.params.height), |img| {
                     (img.width, img.height)
                 });
+            let references = crate::media_io::bound_references(&req.extras.references, req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
-                prompt: final_prompt,
+                prompt: req.params.prompt,
                 width: out_w,
                 height: out_h,
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }
@@ -1708,6 +1459,8 @@ pub(crate) fn ideogram46_activation_headroom_bytes(width: u32, height: u32) -> u
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use serde_json::json;
 
     use super::*;
@@ -1791,126 +1544,6 @@ mod tests {
         let q_i2i = LlmHiddenStateQuery::ideogram_4_6("add snow", true, Some(53248));
         assert_eq!(q_i2i.prompt, "<|im_start|>user\nadd snow<|im_end|>\n");
         assert!(!q_i2i.prompt.contains("assistant"));
-    }
-
-    #[test]
-    fn ideogram46_extras_magic_prompt_defaults_false_and_toggles_on() {
-        let def =
-            Ideogram46RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).unwrap();
-        assert!(!def.magic_prompt, "magic_prompt must default to false");
-
-        let null_val = Ideogram46RequestExtras::from_payload(
-            &json!({"magic_prompt": null}),
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(
-            !null_val.magic_prompt,
-            "null magic_prompt must default to false"
-        );
-
-        let off = Ideogram46RequestExtras::from_payload(
-            &json!({"magic_prompt": false}),
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(!off.magic_prompt);
-
-        let on = Ideogram46RequestExtras::from_payload(
-            &json!({"magic_prompt": true}),
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(on.magic_prompt);
-    }
-
-    #[test]
-    fn ideogram46_magic_prompt_llm_config_isolates_construction_and_attaches_lora() {
-        let base_cfg = LlmClientConfig {
-            endpoint: Some(PathBuf::from("/tmp/mock.ipc")),
-            construction: "qwen3-vl-8b".into(),
-            model_snapshot: Some(PathBuf::from("sha256:base_qwen")),
-            model_store: Some(PathBuf::from("/tmp/store")),
-            model_component: Some("model".into()),
-            weights_fingerprint: Some("fp_base_qwen".into()),
-            ..Default::default()
-        };
-        let slot = Ideogram46MagicPromptSlot {
-            snapshot: PathBuf::from("sha256:magic_lora"),
-            store: None,
-            component: "model".into(),
-            systems: Ideogram46MagicPromptSystems::default(),
-        };
-        let mp_cfg = magic_prompt_llm_config(&base_cfg, &slot);
-        assert_eq!(mp_cfg.construction, "ideogram-4-6-magic-prompt");
-        assert_eq!(
-            mp_cfg.model_snapshot.as_deref(),
-            Some(std::path::Path::new("sha256:base_qwen"))
-        );
-        assert_eq!(
-            mp_cfg.lora_snapshot.as_deref(),
-            Some(std::path::Path::new("sha256:magic_lora"))
-        );
-        assert_eq!(
-            mp_cfg.lora_store.as_deref(),
-            Some(std::path::Path::new("/tmp/store"))
-        );
-        assert_eq!(mp_cfg.lora_component.as_deref(), Some("model"));
-        assert!(
-            mp_cfg.weights_fingerprint.is_none(),
-            "LoRA-baked config must clear base weights_fingerprint to prevent aliasing"
-        );
-    }
-
-    #[test]
-    fn ideogram46_magic_prompt_slot_loads_system_prompts_asset_and_companion_guard() {
-        use tensorfs::format::{ClassRef, Component, Config, Header};
-        use tensorfs::store::Store;
-
-        assert!(
-            crate::server::is_optional_companion_slot("generate.models.magic_prompt_lora"),
-            "magic_prompt_lora must be excluded from DiT LoRA auto-attachment"
-        );
-        assert!(crate::server::is_optional_companion_slot(
-            "magic_prompt_lora"
-        ));
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        let prompts_json = br#"{
-            "text_to_image_brief": {"text": "ASSET_BRIEF"},
-            "text_to_image_caption": {"text": "ASSET_CAPTION"},
-            "image_to_image": {"text": "ASSET_I2I"}
-        }"#;
-        let asset_ref = store.put_bytes(prompts_json).unwrap();
-        let mut assets = BTreeMap::new();
-        assets.insert("system_prompts.json".to_owned(), asset_ref);
-        let header = Header::new(
-            vec![],
-            None,
-            vec![Component {
-                name: "model".into(),
-                class: ClassRef::default(),
-                config: Config::new(),
-                tensors: vec![],
-                assets,
-                config_file: Some("adapter_config.json".into()),
-            }],
-            BTreeMap::new(),
-        )
-        .unwrap();
-        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
-        let ck = store.checkpoint(&header_ref).unwrap();
-
-        let slot = Ideogram46MagicPromptSlot::from_checkpoint(
-            PathBuf::from(format!("sha256:{}", header_ref.sha256)),
-            Some(dir.path().to_path_buf()),
-            "model".into(),
-            &ck,
-        );
-        assert_eq!(slot.systems.t2i_brief, "ASSET_BRIEF");
-        assert_eq!(slot.systems.t2i_caption, "ASSET_CAPTION");
-        assert_eq!(slot.systems.image_to_image, "ASSET_I2I");
     }
 
     #[test]
@@ -2049,8 +1682,7 @@ mod tests {
         assert!((default_edit_megapixels(2048, 2048) - 4.0).abs() < 1e-12);
         assert!((default_edit_megapixels(6000, 4000) - 16.0).abs() < 1e-12);
 
-        // Plain `<ref>` (no edit target, omitted aspect_ratio/width/height) inherits the first
-        // reference's aspect ratio at 4 MP default instead of squishing to 2048x2048.
+        // A plain `<ref>` never sets the canvas shape.
         let ref_extras = Ideogram46RequestExtras {
             explicit_dimensions: false,
             has_edit_target: false,
@@ -2059,7 +1691,7 @@ mod tests {
         assert_eq!(
             resolve_ideogram46_effective_dimensions(2048, 2048, &ref_extras, Some((1920, 1080)))
                 .unwrap(),
-            (2736, 1536)
+            (2048, 2048)
         );
         // Explicit dimensions always win over reference aspect ratio.
         let explicit_extras = Ideogram46RequestExtras {

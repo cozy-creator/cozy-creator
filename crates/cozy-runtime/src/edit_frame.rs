@@ -163,6 +163,26 @@ impl EditFrame {
     }
 }
 
+/// Whether an explicit outpaint may paste the original back inside its region: only with an
+/// outpaint mask, and only when the canvas holds the picture at no more than
+/// [`qwen_image_2::KEEP_MAX_UPSCALE`] its own size. An enlarged copy is softer than the model's
+/// pixels (quality audit ED-1). Every other edit keeps the model's output as decoded.
+pub fn outpaint_paste_allowed(
+    outpaint_mask: Option<&[u8]>,
+    frame: &EditFrame,
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> bool {
+    if outpaint_mask.is_none() || src_w == 0 || src_h == 0 || frame.w <= 0.0 || frame.h <= 0.0 {
+        return false;
+    }
+    let sx = f64::from(target_w) / (frame.w * f64::from(src_w));
+    let sy = f64::from(target_h) / (frame.h * f64::from(src_h));
+    sx.max(sy) <= qwen_image_2::KEEP_MAX_UPSCALE
+}
+
 /// Returns `true` when `(src_w, src_h)` and `(dst_w, dst_h)` differ in aspect ratio by more than
 /// the grid-snapping tolerance (`5%`).
 pub fn aspect_ratio_mismatches(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {

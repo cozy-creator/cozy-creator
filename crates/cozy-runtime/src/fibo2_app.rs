@@ -6,10 +6,8 @@
 //!   21,23,26,28,30,32,34}`, `max_layer = 35`) with exact float32 per-layer unit-RMSNorm
 //!   (`eps = 1e-6`) -> 6 BF16 bundles `[6, S, 7680]` via [`crate::llm_client`], or precomputed
 //!   `.safetensors` override (refusing silent fallback!).
-//! - Optional lazy `briaai/fibo-vlm` & `briaai/fibo-edit-vlm` structured-JSON prompt upsampling
-//!   via `cozy-llama` `generate` mode + [`fibo_2::clean_upsampler_caption`].
 //! - Multi-slot `model` (Edit Turbo) / `full` (Dev) selection for the `image` canvas box,
-//!   `text_encoder`, lazy `upsampler`/`edit_upsampler`, and caller PEFT `loras` (`LoraSet`).
+//!   `text_encoder`, and caller PEFT `loras` (`LoraSet`).
 //! - [`fibo_2::Fibo2Pipeline`] (783-tensor `BriaFibo2Transformer2DModel`, 2-pass CFG, T2I
 //!   text-image noise gate `t <= 0.9`, multi-ref editing, pure-Rust 20px `text_render` glyph
 //!   strips) + shared `AutoencoderKLFlux2` (`Flux2Vae`) + PNG / lossless WebP output encoding.
@@ -27,7 +25,7 @@ use fibo_2::{
     FIBO2_DEV_DEFAULT_STEPS, FIBO2_HIRES_TRIGGER_PIXELS, FIBO2_MAX_EDIT_PICTURES,
     FIBO2_MAX_MEGAPIXELS, FIBO2_MIN_MEGAPIXELS, FIBO2_MTMD_MEDIA_MARKER, FIBO2_PIXEL_STRIDE,
     FIBO2_T2I_NEGATIVE_PROMPT, FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL, FIBO2_TEXT_LAYER_DIM,
-    FIBO2_TURBO_DEFAULT_GUIDANCE, FIBO2_TURBO_DEFAULT_STEPS, FIBO2_UPSAMPLER_IMAGE_SIZE,
+    FIBO2_TURBO_DEFAULT_GUIDANCE, FIBO2_TURBO_DEFAULT_STEPS,
     Fibo2DenoiseConditioning, Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles,
     draw_text_image, extract_text_render_strings, fibo2_hires_base_size,
     prepare_edit_prompt, prepare_t2i_prompt,
@@ -45,11 +43,12 @@ use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_effective_edit_frame,
 };
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
-    resolve_fibo2_bundles_cached, resolve_fibo2_upsampler_caption,
+    resolve_fibo2_bundles_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, ReferenceRole, StagedInputError, StagedInputs,
@@ -216,8 +215,6 @@ pub struct Fibo2RequestExtras {
     pub has_edit_target: bool,
     /// Optional binary inpaint/edit mask (only valid with exactly 1 edit image).
     pub mask: Option<ImageInputSource>,
-    /// Whether to run optional `fibo-vlm` / `fibo-edit-vlm` prompt-to-JSON upsampling when bound.
-    pub prompt_upsampling: bool,
     /// Whether to render 20px `text_render` glyph strips for Qwen3-VL.
     pub render_text_images: bool,
     /// Whether this invocation targets the `image` canvas box (`model` = Turbo, `full` = Dev).
@@ -244,7 +241,6 @@ impl Default for Fibo2RequestExtras {
             reference_keys: Vec::new(),
             has_edit_target: false,
             mask: None,
-            prompt_upsampling: false,
             render_text_images: true,
             is_canvas_box: false,
             output_format: ImageFormat::Webp,
@@ -334,7 +330,6 @@ impl Fibo2RequestExtras {
                 reference_keys: Vec::new(),
                 has_edit_target: false,
                 mask: None,
-                prompt_upsampling: false,
                 render_text_images: false,
                 is_canvas_box: false,
                 output_format,
@@ -362,8 +357,7 @@ impl Fibo2RequestExtras {
         let mut has_edit_target = false;
 
         // 1. Structured `Prompt[Image]` object on `prompt` or `instructions`:
-        //    promotes `<edit:name>` (`role == "edit"`) to index `0` BEFORE mention rewriting and
-        //    before truncating to `FIBO2_MAX_EDIT_PICTURES` (4).
+        //    promotes `<edit:name>` (`role == "edit"`) to index `0`.
         let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
         if !extracted.image_references.is_empty() {
             has_edit_target = extracted.promote_edit_to_front();
@@ -421,16 +415,12 @@ impl Fibo2RequestExtras {
             }
         }
 
-        // Truncate excess pictures beyond `FIBO2_MAX_EDIT_PICTURES` (4) matching `packages/fibo-2`.
+        // A picture past the limit is refused, never dropped.
         if images.len() > FIBO2_MAX_EDIT_PICTURES {
-            tracing::warn!(
-                "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures (got {}); keeping first {FIBO2_MAX_EDIT_PICTURES}",
+            return Err(format!(
+                "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures; this request has {}",
                 images.len()
-            );
-            images.truncate(FIBO2_MAX_EDIT_PICTURES);
-            if reference_keys.len() > FIBO2_MAX_EDIT_PICTURES {
-                reference_keys.truncate(FIBO2_MAX_EDIT_PICTURES);
-            }
+            ));
         }
 
         let mask = obj
@@ -443,10 +433,6 @@ impl Fibo2RequestExtras {
             return Err("Fibo 2.0 `mask` requires exactly one edit image".into());
         }
 
-        let prompt_upsampling = obj
-            .get("prompt_upsampling")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let render_text_images = obj
             .get("render_text_images")
             .and_then(Value::as_bool)
@@ -483,7 +469,6 @@ impl Fibo2RequestExtras {
             reference_keys,
             has_edit_target,
             mask,
-            prompt_upsampling,
             render_text_images,
             is_canvas_box,
             output_format,
@@ -525,9 +510,6 @@ impl Fibo2RequestExtras {
         }
     }
 }
-
-/// Optional lazy VLM upsampler slot binding `(snapshot, store, component)`.
-pub(crate) type UpsamplerSlotBinding = (PathBuf, Option<PathBuf>, String);
 
 /// Bound TensorFS PEFT LoRA slot resolved from `Load.models` for a Fibo 2.0 invocation.
 #[cfg(feature = "cuda")]
@@ -598,101 +580,19 @@ fn to_llm_rgb(img: &RgbImage) -> Result<LlmRgbImage> {
     LlmRgbImage::new(img.width as u32, img.height as u32, img.data.clone())
 }
 
-fn upsampler_llm_config(
-    base: &LlmClientConfig,
-    binding: &UpsamplerSlotBinding,
-    tag: &str,
-) -> LlmClientConfig {
-    let mut cfg = base.clone();
-    cfg.model_snapshot = Some(binding.0.clone());
-    cfg.model_store = binding.1.clone();
-    cfg.model_component = Some(binding.2.clone());
-    // Clear any inherited text-encoder `weights_fingerprint` and `estimated_weight_bytes` so
-    // switching between the text encoder and an upsampler VLM never falsely treats them as
-    // sharing weights or mis-sizes pre-LLM VRAM relief.
-    cfg.weights_fingerprint = None;
-    cfg.estimated_weight_bytes = None;
-    cfg.construction = format!("fibo2-{tag}");
-    cfg
-}
-
-/// Resolve the prompt caption Fibo 2.0 encodes (exact port of `packages/fibo-2/fibo_2/__init__.py::_caption`),
-/// invoking optional bound `upsampler` / `edit_upsampler` VLMs via `cozy-llama` `generate` mode.
-///
-/// Returns `(caption, rewritten_prompt)` where `rewritten_prompt` is `Some(caption)` strictly when
-/// the VLM prompt upsampler expanded the user's raw prompt into structured Fibo JSON.
-#[allow(clippy::too_many_arguments)]
-fn resolve_caption(
-    raw_prompt: &str,
-    edit_images: &[RgbImage],
-    extras: &Fibo2RequestExtras,
-    seed: u64,
-    llm_cfg: &LlmClientConfig,
-    upsampler_binding: Option<&UpsamplerSlotBinding>,
-    edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
-    llm_cache: Option<&SharedLlmClientCache>,
-) -> Result<(String, Option<String>)> {
-    let rewritten = raw_prompt.to_owned();
-
-    // Already a JSON object? Validate edit_instruction when editing.
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&rewritten) {
-        if !edit_images.is_empty() && !map.contains_key("edit_instruction") {
-            return Err(Error::Config(
-                r#"an edit's JSON prompt needs an "edit_instruction": add one saying what to change, or send plain text"#
-                    .into(),
-            ));
-        }
-        return Ok((rewritten, None));
+/// The caption Fibo 2.0 encodes (`packages/fibo-2/fibo_2/__init__.py::_caption`): the prompt as
+/// written; a JSON prompt for an edit must carry an `edit_instruction`.
+fn resolve_caption(raw_prompt: &str, edit_images: &[RgbImage]) -> Result<String> {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_prompt)
+        && !edit_images.is_empty()
+        && !map.contains_key("edit_instruction")
+    {
+        return Err(Error::Config(
+            r#"an edit's JSON prompt needs an "edit_instruction": add one saying what to change, or send plain text"#
+                .into(),
+        ));
     }
-
-    if !extras.prompt_upsampling || edit_images.len() > 1 {
-        return Ok((rewritten, None));
-    }
-
-    if edit_images.is_empty() {
-        let Some(binding) = upsampler_binding else {
-            return Ok((rewritten, None));
-        };
-        let cfg = upsampler_llm_config(llm_cfg, binding, "upsampler");
-        match resolve_fibo2_upsampler_caption(&cfg, llm_cache, &rewritten, None, seed) {
-            Ok(cleaned) => {
-                let expanded = (!cleaned.trim().is_empty()).then(|| cleaned.clone());
-                Ok((cleaned, expanded))
-            }
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(err) => {
-                tracing::warn!("fibo-2 prompt upsampler failed ({err}); sending prompt as typed");
-                Ok((rewritten, None))
-            }
-        }
-    } else {
-        let Some(binding) = edit_upsampler_binding else {
-            return Ok((rewritten, None));
-        };
-        let thumb =
-            BriaFibo2ImageProcessor::thumbnail_max_side(&edit_images[0], FIBO2_UPSAMPLER_IMAGE_SIZE)?;
-        let llm_img = to_llm_rgb(&thumb)?;
-        let cfg = upsampler_llm_config(llm_cfg, binding, "edit-upsampler");
-        match resolve_fibo2_upsampler_caption(
-            &cfg,
-            llm_cache,
-            &rewritten,
-            Some(llm_img),
-            seed,
-        ) {
-            Ok(cleaned) => {
-                let expanded = (!cleaned.trim().is_empty()).then(|| cleaned.clone());
-                Ok((cleaned, expanded))
-            }
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(err) => {
-                tracing::warn!(
-                    "fibo-2 edit prompt upsampler failed ({err}); sending prompt as typed"
-                );
-                Ok((rewritten, None))
-            }
-        }
-    }
+    Ok(raw_prompt.to_owned())
 }
 
 /// Maximum number of assembled BF16 [`Fibo2TextBundles`] retained in [`Fibo2BundleCache`].
@@ -816,7 +716,7 @@ impl Fibo2BundleCache {
 
 /// Shared Fibo 2.0 execution helper for both live CUDA GPU pipelines and CPU unit tests.
 ///
-/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
+/// Returns `(images, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
@@ -825,13 +725,11 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
     params: &GenerationParams,
     extras: &Fibo2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    upsampler_binding: Option<&UpsamplerSlotBinding>,
-    edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
     llm_cache: Option<&SharedLlmClientCache>,
     mut bundle_cache: Option<&mut Fibo2BundleCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     let t_start = Instant::now();
     let layer_dim = pipeline.transformer().config.cap_feat_dim / 3;
     if layer_dim == 0 || !pipeline.transformer().config.cap_feat_dim.is_multiple_of(3) {
@@ -868,6 +766,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
         (params.width, params.height)
     };
     let mut outpaint_mask: Option<Vec<u8>> = None;
+    let mut paste_allowed = false;
     if (extras.has_edit_target || extras.edit_frame.is_some())
         && let Some(edit0) = edit_images.first_mut()
     {
@@ -888,6 +787,15 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             )
             .map_err(Error::Config)?;
             outpaint_mask = prepared.mask_gray;
+            paste_allowed = extras.edit_frame.is_some()
+                && outpaint_paste_allowed(
+                    outpaint_mask.as_deref(),
+                    &effective_frame,
+                    rw,
+                    rh,
+                    effective_w,
+                    effective_h,
+                );
             *edit0 = RgbImage::new(
                 prepared.width as usize,
                 prepared.height as usize,
@@ -896,7 +804,8 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             .map_err(|e| Error::Media(format!("edit image: {e}")))?;
         }
     }
-    let raw_edit_source = if extras.has_edit_target {
+    // The original goes back only inside an explicit outpaint's own region at native scale.
+    let raw_edit_source = if extras.has_edit_target && paste_allowed {
         edit_images
             .first()
             .map(|img| {
@@ -918,28 +827,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
         None => None,
     };
 
-    // 2. Resolve optional VLM caption upsampling (per first seed).
-    let will_upsample = extras.prompt_upsampling
-        && edit_images.len() <= 1
-        && ((edit_images.is_empty() && upsampler_binding.is_some())
-            || (!edit_images.is_empty() && edit_upsampler_binding.is_some()));
-    if will_upsample {
-        let _ = send_stage_frame(writer, request_id, "upsampling prompt");
-    }
-    let (caption, rewritten_prompt) = resolve_caption(
-        &params.prompt,
-        &edit_images,
-        extras,
-        params.seed,
-        llm_cfg,
-        upsampler_binding,
-        edit_upsampler_binding,
-        llm_cache,
-    )?;
-
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok((Vec::new(), rewritten_prompt, true, 0));
-    }
+    let caption = resolve_caption(&params.prompt, &edit_images)?;
 
     // 3. Preprocess edit images into VAE crops + 768px Qwen3-VL copies. When routing >1.25 MiP
     //    targets through two-stage hires, keep edit reference crops at Pass-1 1 MP so Pass-2
@@ -1083,7 +971,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
     };
 
     if cancel_flag.load(Ordering::Acquire) {
-        return Ok((Vec::new(), rewritten_prompt, true, 0));
+        return Ok((Vec::new(), true, 0));
     }
 
     // 6. Encode edit reference crops through shared `Flux2Vae`.
@@ -1095,7 +983,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
     };
 
     if cancel_flag.load(Ordering::Acquire) {
-        return Ok((Vec::new(), rewritten_prompt, true, 0));
+        return Ok((Vec::new(), true, 0));
     }
 
     let cond = Fibo2DenoiseConditioning {
@@ -1194,7 +1082,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             )?
         };
         if out.cancelled {
-            return Ok((images, rewritten_prompt, true, 0));
+            return Ok((images, true, 0));
         }
 
         let out_w = out.image.width;
@@ -1258,7 +1146,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
 
     let peak_vram_bytes = 0u64;
     let _ = FIBO2_TEXT_LAYER_DIM;
-    Ok((images, rewritten_prompt, false, peak_vram_bytes))
+    Ok((images, false, peak_vram_bytes))
 }
 
 /// Build the deterministic runtime adapter fingerprint list for hot-swapping `Arc<LoraSet>` on a
@@ -1438,8 +1326,6 @@ struct Fibo2WireRequest {
     #[serde(default)]
     batch_size: Option<Value>,
     #[serde(default)]
-    prompt_upsampling: Option<Value>,
-    #[serde(default)]
     render_text_images: Option<Value>,
     #[serde(default)]
     edit_frame: Option<Value>,
@@ -1553,7 +1439,6 @@ const FIBO2_COMMON_FIELDS: &[&str] = &[
     "turbo",
     "num_images",
     "batch_size",
-    "prompt_upsampling",
     "render_text_images",
     "edit_frame",
     "mask",
@@ -1729,10 +1614,6 @@ impl ModelApp for Fibo2App {
             "reference_count".into(),
             Value::from(req.extras.images.len()),
         );
-        features.insert(
-            "prompt_upsampling".into(),
-            Value::from(req.extras.prompt_upsampling),
-        );
         if req.extras.has_edit_target {
             features.insert("edit_preserve".into(), Value::from(true));
         }
@@ -1896,12 +1777,6 @@ impl ModelApp for Fibo2App {
                 );
             }
 
-            let active_upsampler = bind
-                .upsampler_binding
-                .filter(|_| !bind.is_slot_leaf_unbound("upsampler"));
-            let active_edit_upsampler = bind
-                .edit_upsampler_binding
-                .filter(|_| !bind.is_slot_leaf_unbound("edit_upsampler"));
             let llm_cfg = ctx
                 .llm_cfg()
                 .ok_or_else(|| Error::Config("Fibo 2.0 RunCtx missing llm_cfg".into()))?
@@ -1917,17 +1792,16 @@ impl ModelApp for Fibo2App {
                 runner.dit_lane,
             )?;
             runner.pipeline.set_attn_policy(attn_policy);
+            runner.engine.set_planned_denoise_steps(Some(req.params.steps.max(1)));
 
             let request_id = ctx.request_id().to_owned();
             let cancel = ctx.cancel_token();
-            let (images, rewritten_prompt, cancelled, _) = execute_fibo2_with_pipeline(
+            let (images, cancelled, _) = execute_fibo2_with_pipeline(
                 &request_id,
                 &mut runner.pipeline,
                 &req.params,
                 &req.extras,
                 &llm_cfg,
-                active_upsampler,
-                active_edit_upsampler,
                 llm_cache,
                 Some(&mut runner.bundle_cache),
                 cancel,
@@ -1939,15 +1813,17 @@ impl ModelApp for Fibo2App {
             }
             let out_w = images.first().map_or(req.params.width, |i| i.width);
             let out_h = images.first().map_or(req.params.height, |i| i.height);
+            let references = crate::media_io::bound_references(&req.extras.images, req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
-                prompt: rewritten_prompt.unwrap_or(req.params.prompt),
+                prompt: req.params.prompt,
                 width: out_w,
                 height: out_h,
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }
@@ -2025,7 +1901,7 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_request_parsing_staged_inputs_and_upsampler_config() {
+    fn fibo2_request_parsing_staged_inputs() {
         // 1. Parse canvas box `image` payload with structured `Prompt[Image]` references
         let extras = Fibo2RequestExtras::from_payload(
             &json!({
@@ -2037,7 +1913,6 @@ mod tests {
                     }
                 },
                 "turbo": false,
-                "prompt_upsampling": true,
                 "output_format": "png"
             }),
             "image",
@@ -2061,8 +1936,7 @@ mod tests {
                         {"key": "snow", "type": "image"}
                     ]
                 },
-                "megapixels": 0.25,
-                "prompt_upsampling": false
+                "megapixels": 0.25
             }),
             "generate_turbo",
             &StagedInputs::empty(),
@@ -2114,92 +1988,6 @@ mod tests {
             &box_array.images[0],
             ImageInputSource::Staged(p) if p == Path::new("/tmp/box_fox.png")
         ));
-
-        // 2. `upsampler_llm_config` must clear any inherited text-encoder `weights_fingerprint` so
-        //    switching between upsampler VLM and text_encoder always releases the prior model.
-        let upsampler_slot = (
-            PathBuf::from("sha256:upsampler"),
-            None,
-            "model".to_owned(),
-        );
-        let mut te_cfg = LlmClientConfig::default();
-        te_cfg.weights_fingerprint = Some("text-encoder-weight-fp".into());
-        let up_cfg = upsampler_llm_config(&te_cfg, &upsampler_slot, "upsampler");
-        assert!(
-            up_cfg.weights_fingerprint.is_none(),
-            "upsampler_llm_config must not inherit text_encoder weights_fingerprint"
-        );
-        assert_eq!(up_cfg.construction, "fibo2-upsampler");
-    }
-
-    #[test]
-    fn fibo2_resolve_caption_omits_rewritten_prompt_when_upsampling_skipped() {
-        let llm_cfg = LlmClientConfig::default();
-        let upsampler_slot = (
-            PathBuf::from("sha256:upsampler"),
-            None,
-            "model".to_owned(),
-        );
-
-        // 1. `prompt_upsampling = false` leaves `rewritten_prompt` as `None`.
-        let no_upsample = Fibo2RequestExtras {
-            prompt_upsampling: false,
-            ..Fibo2RequestExtras::default()
-        };
-        let (caption, rewritten) = resolve_caption(
-            "a red barn in snow",
-            &[],
-            &no_upsample,
-            42,
-            &llm_cfg,
-            Some(&upsampler_slot),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(caption, "a red barn in snow");
-        assert_eq!(rewritten, None);
-
-        // 2. `prompt_upsampling = true` without a bound upsampler leaves `rewritten_prompt` as `None`.
-        let default_extras = Fibo2RequestExtras {
-            prompt_upsampling: true,
-            ..Fibo2RequestExtras::default()
-        };
-        assert!(!Fibo2RequestExtras::default().prompt_upsampling);
-        assert!(
-            !Fibo2RequestExtras::from_payload(&json!({}), "image", &StagedInputs::empty())
-                .unwrap()
-                .prompt_upsampling
-        );
-        let (caption, rewritten) = resolve_caption(
-            "a red barn in snow",
-            &[],
-            &default_extras,
-            42,
-            &llm_cfg,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(caption, "a red barn in snow");
-        assert_eq!(rewritten, None);
-
-        // 3. Pre-structured JSON prompt skips VLM upsampling and leaves `rewritten_prompt` as `None`.
-        let raw_json = r#"{"short_description":"A red barn in snow"}"#;
-        let (caption, rewritten) = resolve_caption(
-            raw_json,
-            &[],
-            &default_extras,
-            42,
-            &llm_cfg,
-            Some(&upsampler_slot),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(caption, raw_json);
-        assert_eq!(rewritten, None);
     }
 
     #[test]
@@ -2256,14 +2044,8 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_edit_preserves_reference_aspect_ratio_and_matches_upstream_bria_upsampler_temperature() {
-        // 1. Official Bria upsampler temperatures (`briaai/FIBO-VLM-prompt-to-JSON@986ca8c4`,
-        //    `briaai/FIBO-edit-prompt-to-JSON@6d815165`, `packages` `rc/0.29.0` `xs-222`):
-        //    `0.2` for T2I and `0.4` for edits, seeded from the render's seed.
-        assert_eq!(fibo_2::FIBO2_UPSAMPLER_TEMPERATURE, 0.2);
-        assert_eq!(fibo_2::FIBO2_EDIT_UPSAMPLER_TEMPERATURE, 0.4);
-
-        // 2. Editing without explicit `aspect_ratio`/`width`/`height` preserves `references[0]`
+    fn fibo2_edit_preserves_reference_aspect_ratio() {
+        // Editing without explicit `aspect_ratio`/`width`/`height` preserves `references[0]`
         //    aspect ratio at requested/default megapixels (1.0 MP) instead of forcing 1024x1024.
         let edit_extras = Fibo2RequestExtras::from_payload(
             &serde_json::json!({
@@ -2388,7 +2170,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.rmbg3_mode, Some(Rmbg3OutputMode::RgbaCutout));
-        assert!(!req.prompt_upsampling);
         assert!(!req.render_text_images);
         assert_eq!(req.images.len(), 1);
         assert_eq!(req.output_format, ImageFormat::Png);

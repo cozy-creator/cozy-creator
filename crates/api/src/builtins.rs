@@ -636,126 +636,6 @@ mod tests {
     }
 
     #[test]
-    fn ideogram_4_6_builtin_exposes_magic_prompt_toggle_and_on_demand_lora_slot() {
-        let builtin = find("ideogram-4-6").expect("ideogram-4-6 builtin");
-        let parsed: serde_json::Value =
-            serde_json::from_str(builtin.interface_json).expect("valid ideogram-4-6.json");
-        let entrypoints = parsed["functions"]
-            .as_array()
-            .expect("entrypoints array");
-        for ep_name in ["generate", "image"] {
-            let ep = entrypoints
-                .iter()
-                .find(|e| e["name"] == ep_name)
-                .unwrap_or_else(|| panic!("missing entrypoint {ep_name}"));
-            assert_eq!(ep["invocable"]["defaults"]["request/magic_prompt"], false);
-            assert!(
-                ep["invocable"]["parameters"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|p| p == "magic_prompt"),
-                "{ep_name} missing magic_prompt parameter"
-            );
-            let field = ep["request"]["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|f| f["name"] == "magic_prompt")
-                .unwrap_or_else(|| panic!("{ep_name} missing magic_prompt field"));
-            assert_eq!(field["default"], false);
-            assert_eq!(field["type"], "bool");
-
-            let expected_path = format!("{ep_name}.models.magic_prompt_lora");
-            let slot = ep["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["path"] == expected_path)
-                .unwrap_or_else(|| panic!("{ep_name} missing magic_prompt_lora slot"));
-            assert_eq!(
-                slot["default"],
-                "ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"
-            );
-            assert_eq!(slot["on_demand"], true);
-            assert_eq!(slot["needs"], "request.magic_prompt == true");
-            assert_eq!(slot["components"], serde_json::json!(["model"]));
-        }
-    }
-
-    #[test]
-    fn builtin_image_models_default_hidden_prompt_upsamplers_off_except_fibo_2() {
-        // Owner decision (2026-12-13): default slow hidden per-model prompt upsamplers off in
-        // favor of the universal live Prompt Rewriter, keeping them opt-in (`true`). Fibo 2.0
-        // remains default-on because it requires structured JSON prompts from its VLM.
-        let check_toggle = |pkg: &str, ep_name: &str, field_name: &str, expected: bool| {
-            let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
-            let parsed: serde_json::Value =
-                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let ep = parsed["functions"]
-                .as_array()
-                .expect("entrypoints array")
-                .iter()
-                .find(|e| e["name"] == ep_name)
-                .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
-            let default_key = format!("request/{field_name}");
-            assert_eq!(
-                ep["invocable"]["defaults"][&default_key], expected,
-                "{pkg}/{ep_name} invocable default {default_key} mismatch"
-            );
-            let field = ep["request"]["fields"]
-                .as_array()
-                .expect("request fields")
-                .iter()
-                .find(|f| f["name"] == field_name)
-                .unwrap_or_else(|| panic!("{pkg}/{ep_name} missing {field_name} field"));
-            assert_eq!(
-                field["default"], expected,
-                "{pkg}/{ep_name} field default {field_name} mismatch"
-            );
-        };
-
-        check_toggle("ideogram-4-6", "generate", "magic_prompt", false);
-        check_toggle("ideogram-4-6", "image", "magic_prompt", false);
-        check_toggle("minimax-h3-image", "generate", "prompt_upsampling", false);
-        check_toggle("hunyuan-image-3", "image", "prompt_upsampling", false);
-        check_toggle("qwen-image-2", "generate", "prompt_upsampling", false);
-        check_toggle("qwen-image-2", "generate_turbo", "prompt_upsampling", false);
-        check_toggle("qwen-image-2", "image", "prompt_upsampling", false);
-        check_toggle("p-h3-image", "generate", "prompt_upsampling", false);
-        check_toggle("flux-2", "image", "prompt_upsampling", false);
-        check_toggle("flux.3-klein", "image", "prompt_upsampling", false);
-
-        check_toggle("fibo-2", "generate", "prompt_upsampling", false);
-        check_toggle("fibo-2", "generate_turbo", "prompt_upsampling", false);
-        check_toggle("fibo-2", "image", "prompt_upsampling", false);
-
-        for (tool_id, field_name, expected_default) in [
-            ("ideogram-4-6/image", "magic_prompt", false),
-            ("minimax-h3-image/generate", "prompt_upsampling", false),
-            ("hunyuan-image-3/image", "prompt_upsampling", false),
-            ("qwen-image-2/image", "prompt_upsampling", false),
-            ("p-h3-image/generate", "prompt_upsampling", false),
-            ("flux-2/image", "prompt_upsampling", false),
-            ("flux.3-klein/image", "prompt_upsampling", false),
-            ("fibo-2/image", "prompt_upsampling", false),
-        ] {
-            let tool = tool_of(tool_id).unwrap_or_else(|| panic!("missing builtin tool {tool_id}"));
-            let field = tool
-                .fields
-                .iter()
-                .find(|f| f.field == field_name)
-                .unwrap_or_else(|| panic!("{tool_id} missing ToolField {field_name}"));
-            assert!(field.hidden, "{tool_id}.{field_name} must be hidden from Focus UI");
-            assert_eq!(
-                field.default,
-                Some(serde_json::Value::Bool(expected_default)),
-                "{tool_id}.{field_name} default mismatch"
-            );
-        }
-    }
-
-    #[test]
     fn builtin_image_models_expose_owner_approved_default_megapixels() {
         let check_default = |pkg: &str, ep_name: &str, expected: serde_json::Value| {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
@@ -1310,7 +1190,7 @@ mod tests {
             .find(|m| m["path"] == "generate.models.expander")
             .expect("p-h3-image/generate missing expander slot");
         assert_eq!(ph3_exp["on_demand"], true);
-        assert_eq!(ph3_exp["needs"], "request.prompt_upsampling == true");
+        assert_eq!(ph3_exp["needs"], "false");
         assert_eq!(ph3_exp["components"], serde_json::json!(["prompt_upsampler"]));
 
         let f3 = find("flux.3-klein").expect("flux.3-klein builtin");
@@ -1331,7 +1211,7 @@ mod tests {
                 .find(|m| m["path"] == exp_path)
                 .unwrap_or_else(|| panic!("flux.3-klein/{ep_name} missing expander slot"));
             assert_eq!(slot["on_demand"], true);
-            assert_eq!(slot["needs"], "request.prompt_upsampling == true");
+            assert_eq!(slot["needs"], "false");
             assert_eq!(
                 slot["default"],
                 "black-forest-labs/flux-3-klein-upsampler@0.2.0"
@@ -1348,7 +1228,6 @@ mod tests {
             .find(|e| e["name"] == "generate")
             .expect("kandinsky-6/generate");
         assert_eq!(k6_gen["models"][0]["loras"], serde_json::json!(["transformer"]));
-        assert_eq!(k6_gen["invocable"]["defaults"]["request/expand_prompts"], false);
         let k6_up = k6_doc["functions"]
             .as_array()
             .unwrap()
@@ -1622,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn ltx25_builtin_exposes_loras_keyframes_a2vid_ic_lora_4k_dfr_and_prompt_upsampling() {
+    fn ltx25_builtin_exposes_loras_keyframes_a2vid_ic_lora_4k_dfr() {
         let builtin = find("ltx-2.5").expect("ltx-2.5 builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid ltx-2.5.json");
@@ -1660,7 +1539,6 @@ mod tests {
             "audio_input",
             "video_input",
             "dfr",
-            "prompt_upsampling",
         ] {
             assert!(
                 fields.iter().any(|f| f["name"] == name),
@@ -1676,10 +1554,6 @@ mod tests {
             serde_json::json!(["720p", "1080p", "4k"])
         );
         assert_eq!(generate_ep["invocable"]["defaults"]["request/dfr"], false);
-        assert_eq!(
-            generate_ep["invocable"]["defaults"]["request/prompt_upsampling"],
-            false
-        );
         // Ensure full `Interface` parser accepts the updated builtin cleanly.
         let iface = builtin.interface();
         assert!(iface.callables.iter().any(|c| c.name == "generate"));

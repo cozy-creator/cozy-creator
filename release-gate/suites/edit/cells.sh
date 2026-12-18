@@ -47,7 +47,7 @@ if [ "$EDIT_READY" = 0 ]; then
   for g in "${!CHAIN[@]}"; do
     c=edit-chain-g$((g + 1))
     cell "$c" "$(pkg qwen-image-2 generate_turbo)" prompt="${CHAIN[$g]}" caption="${SHOWS[$g]}" "references:=$(ref "${edit_chain[-1]}")" \
-      seed:=$((1551 + g)) prompt_upsampling:=false
+      seed:=$((1551 + g))
     grep -q "^$c"$'\t' cells.tsv || { unrun="$c not run here (--only, --skip-unchanged or known-failing.json)"; break; }
     picture=$(output "$c" 'webp|png')
     [ -n "$picture" ] || { unmade="$c made no picture"; log "$c: no picture"; break; }
