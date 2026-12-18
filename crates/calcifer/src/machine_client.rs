@@ -726,6 +726,11 @@ impl Machine {
         json(self.send_control(|| self.request(Method::POST, path::KEEPALIVE, &[])).await?).await
     }
 
+    /// Halts speculative load-ahead and terminates idle GPU executors/daemons (`POST /v1/evict`).
+    pub(crate) async fn evict(&self) -> Result<api::machine::Evicted, Error> {
+        json(self.send_control(|| self.request(Method::POST, path::EVICT, &[])).await?).await
+    }
+
     pub(crate) async fn remove_model(&self, asked: &api::machine::RemoveModel) -> Result<api::machine::RemovedModel, Error> {
         json(self.send_control(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }

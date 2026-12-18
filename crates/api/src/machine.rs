@@ -180,6 +180,9 @@ pub mod path {
     pub const STATUS: &str = "/v1/status";
     /// `POST`: renews a rental's idle deadline; answers the frame.
     pub const KEEPALIVE: &str = "/v1/keepalive";
+    /// `POST`: halts speculative load-ahead and terminates idle GPU executors/daemons without
+    /// restarting the machine or disturbing active foreground runs (`ev-025`).
+    pub const EVICT: &str = "/v1/evict";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
     /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
@@ -267,6 +270,16 @@ pub const PREVIEW_STEP: &str = "cozy-preview-step";
 #[serde(deny_unknown_fields)]
 pub struct ViewGone {
     pub view: std::path::PathBuf,
+}
+
+/// Result of `POST /v1/evict`: counts of idle executors and supervised daemons terminated to
+/// release GPU VRAM back to the system while leaving any active foreground runs untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Evicted {
+    pub evicted_executors: u32,
+    pub evicted_daemons: u32,
+    pub active_runs: u32,
 }
 
 /// Remove all locally cached releases and lanes of one model repository.

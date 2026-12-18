@@ -246,6 +246,11 @@ impl Link {
         Ok(self.machine.keepalive().await?)
     }
 
+    /// Halts speculative load-ahead and terminates idle GPU executors/daemons (`POST /v1/evict`).
+    pub(crate) async fn evict(&self) -> Result<v1::Evicted, LinkError> {
+        Ok(self.machine.evict().await?)
+    }
+
     pub(crate) async fn remove_model(&self, asked: &v1::RemoveModel) -> Result<v1::RemovedModel, LinkError> {
         Ok(self.machine.remove_model(asked).await?)
     }

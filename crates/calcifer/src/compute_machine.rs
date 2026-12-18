@@ -104,6 +104,9 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Renews a rental's idle clock and returns the updated status frame.
     fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>>;
 
+    /// Halts speculative load-ahead and terminates idle GPU executors/daemons without restarting.
+    fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>>;
+
     /// Removes a cached model from the machine's store.
     fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>>;
 
@@ -406,6 +409,10 @@ impl ComputeMachine for RemoteMachine {
 
     fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
         Box::pin(self.machine.keepalive())
+    }
+
+    fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>> {
+        Box::pin(self.machine.evict())
     }
 
     fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
@@ -824,6 +831,10 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.keepalive().await.map_err(map_in_process_error) })
     }
 
+    fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>> {
+        Box::pin(async move { self.inner.evict().await.map_err(map_in_process_error) })
+    }
+
     fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
         let asked = asked.clone();
         Box::pin(async move { self.inner.remove_model(asked).await.map_err(map_in_process_error) })
@@ -1198,6 +1209,10 @@ mod tests {
 
         fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
             self.status()
+        }
+
+        fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>> {
+            Box::pin(async { Ok(v1::Evicted::default()) })
         }
 
         fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {

@@ -88,6 +88,14 @@ enum Verb {
         /// Rental name or ID.
         name: String
     },
+    /// Evict idle GPU executors/daemons and pause speculative prewarm (or `--resume` prewarm).
+    Evict {
+        /// Machine name or rental ID.
+        name: String,
+        /// Resume speculative prewarm on this machine instead of evicting idle executors.
+        #[arg(long)]
+        resume: bool,
+    },
     /// Open a root SSH session on a rental, or run a command.
     Ssh {
         /// Rental name or ID.
@@ -166,6 +174,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::Rent(rent) => rent::exec(ctx, rent).await,
         Verb::End { name, force } => end::end(ctx, &name, force).await,
         Verb::Keepalive { name } => end::keepalive(ctx, &name).await,
+        Verb::Evict { name, resume } => end::evict(ctx, &name, resume).await,
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
         Verb::Update {
             name,
@@ -646,5 +655,20 @@ mod tests {
         ));
 
         assert!(MachineCli::try_parse_from(["machine", "join", "cozy-pair://v1/abc"]).is_err());
+    }
+
+    #[test]
+    fn machine_evict_parses_default_and_resume_flags() {
+        let evict = MachineCli::try_parse_from(["machine", "evict", "tonton"]).unwrap();
+        assert!(matches!(
+            evict.args.verb,
+            Verb::Evict { ref name, resume: false } if name == "tonton"
+        ));
+
+        let resume = MachineCli::try_parse_from(["machine", "evict", "tonton", "--resume"]).unwrap();
+        assert!(matches!(
+            resume.args.verb,
+            Verb::Evict { ref name, resume: true } if name == "tonton"
+        ));
     }
 }

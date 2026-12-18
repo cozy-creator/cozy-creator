@@ -159,6 +159,10 @@ pub(crate) struct Lists {
     tries: Mutex<HashMap<(String, String), Tries>>,
     /// Active remote rentals (`>= 24 GiB` VRAM) eligible for background `qwen4` prompt-rewriter prefetch.
     rental_qwen4: Mutex<HashSet<String>>,
+    /// Machines whose speculative prewarm/prefetch is explicitly paused (e.g. via `cozy machine evict`
+    /// or `cozy prefetch --cancel`) so Calcifer never re-pushes `qwen4` or background guesses while
+    /// an external GPU workload owns the card (`ev-025`).
+    prewarm_paused: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -243,9 +247,12 @@ impl Lists {
         on.iter().any(|machine| machines.live_frame(machine).is_none())
     }
 
-    /// Clears all planned, guessed, and pinned prefetch items for `machine` so `DELETE /v1/upcoming`
-    /// stops in-progress background downloads cleanly without immediately re-sending them.
+    /// Clears all planned, guessed, and pinned prefetch items for `machine` and pauses speculative
+    /// prewarm so `DELETE /v1/upcoming` or `POST /v1/machines/{name}/evict` stops in-progress
+    /// background downloads cleanly without `Lists::seen()` immediately re-sending `qwen4` (`ev-025`).
     pub(crate) fn clear_machine(&self, machine: &str) {
+        lock(&self.prewarm_paused).insert(machine.to_owned());
+        lock(&self.rental_qwen4).remove(machine);
         lock(&self.planned).remove(machine);
         {
             let mut guessed = lock(&self.guessed);
@@ -258,6 +265,25 @@ impl Lists {
         lock(&self.keys).retain(|(m, _), _| m != machine);
         lock(&self.tries).retain(|(m, _), _| m != machine);
         lock(&self.sent).remove(machine);
+    }
+
+    /// Whether speculative prewarm/prefetch is currently paused on `machine`.
+    pub(crate) fn is_prewarm_paused(&self, machine: &str) -> bool {
+        lock(&self.prewarm_paused).contains(machine)
+    }
+
+    /// Clears the prewarm pause on `machine` without immediately triggering a send (used when an
+    /// explicit `PUT /v1/upcoming` request re-enables prefetch on that machine).
+    pub(crate) fn unpause_prewarm(&self, machine: &str) {
+        lock(&self.prewarm_paused).remove(machine);
+    }
+
+    /// Resumes speculative prewarm on `machine` and immediately re-evaluates its lists against its
+    /// latest status frame (`cozy machine evict <NAME> --resume`, `ev-025`).
+    pub(crate) fn resume_prewarm(&self, machines: &Arc<Machines>, machine: &str) {
+        lock(&self.prewarm_paused).remove(machine);
+        lock(&self.sent).remove(machine);
+        self.seen(machines, machine);
     }
 
     /// `project` closed: its guesses end, unless it opened again since and guesses anew.
@@ -436,7 +462,9 @@ impl Lists {
             self.send(machines);
         }
         let Some(frame) = machines.frame(machine) else { return };
-        let qwen4_eligible = machines.rental_hub(machine).is_some()
+        let paused = self.is_prewarm_paused(machine);
+        let qwen4_eligible = !paused
+            && machines.rental_hub(machine).is_some()
             && eligible_for_qwen4_prefetch(true, &frame);
         let qwen4_changed = {
             let mut rentals = lock(&self.rental_qwen4);
@@ -446,6 +474,9 @@ impl Lists {
                 rentals.remove(machine)
             }
         };
+        if paused {
+            return;
+        }
         let concerned = qwen4_eligible || {
             let planned = lock(&self.planned);
             planned.contains_key(machine)
@@ -522,6 +553,9 @@ impl Lists {
             withheld(&folder, &asset, &machine, &why);
         }
         for name in names {
+            if self.is_prewarm_paused(&name) {
+                continue;
+            }
             let Some(frame) = frames.get(&name) else { continue };
             let planned_here = if name == "local" { &planned_local } else { &planned };
             let mut upcoming: Vec<&Listed> = planned_here.get(&name).into_iter().flat_map(|lists| lists.values().flatten()).collect();
@@ -1123,6 +1157,7 @@ pub(crate) fn eligible_for_qwen4_prefetch(is_rental: bool, frame: &v1::StatusFra
         || frame.broken.is_some()
         || frame.booting.is_some()
         || frame.node.phase != v1::NodePhase::Ready
+        || frame.node.mode.eq_ignore_ascii_case("shared")
     {
         return false;
     }
@@ -1249,7 +1284,9 @@ fn plan_demand(
             let upcoming_empty = planned.get(name.as_str()).is_none_or(|lists| lists.values().all(Vec::is_empty));
             let has_explicit_prepare = guessed.iter().any(|g| g.machine == *name)
                 || pinned.iter().any(|((machine, _), _)| machine == name);
-            let live = machines.live_frame(name).is_some() && machines.gone(name).is_none();
+            let live = machines.live_frame(name).is_some()
+                && machines.gone(name).is_none()
+                && !machines.lists.is_prewarm_paused(name);
             Some(DemandMachine {
                 name: name.as_str(),
                 frame,
@@ -1302,6 +1339,7 @@ fn select_demand(
         let healthy = machine.frame.broken.is_none()
             && machine.frame.booting.is_none()
             && matches!(machine.frame.node.phase, v1::NodePhase::Unknown | v1::NodePhase::Ready)
+            && !machine.frame.node.mode.eq_ignore_ascii_case("shared")
             && !machine.frame.gpus.iter().any(|g| g.memory_limit_bytes > 0);
         if !healthy || serving == 0 || busy >= serving {
             continue;
@@ -1706,6 +1744,66 @@ mod demand_tests {
         oos.gpus[0].out_of_service = "fault".into();
         oos.serving_gpus = 0;
         assert!(!eligible_for_qwen4_prefetch(true, &oos));
+
+        // Rentals switched to `shared` mode (e.g. sharing a GPU with ComfyUI benchmarks) never
+        // receive speculative Qwen4 auto-prefetch (`ev-025`).
+        let mut shared = h100.clone();
+        shared.node.mode = "shared".into();
+        assert!(!eligible_for_qwen4_prefetch(true, &shared));
+        let mut dedicated = h100.clone();
+        dedicated.node.mode = "dedicated".into();
+        assert!(eligible_for_qwen4_prefetch(true, &dedicated));
+    }
+
+    #[test]
+    fn shared_mode_peer_does_not_receive_speculative_walk_demand() {
+        let keena = ready_frame(1, &[1]);
+        let mut shared_peer = ready_frame(2, &[]);
+        shared_peer.node.mode = "shared".into();
+        let dedicated_peer = ready_frame(1, &[]);
+        let machines = vec![
+            DemandMachine { name: "keena", frame: &keena, live: true, upcoming_empty: false, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "shared-pod", frame: &shared_peer, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+            DemandMachine { name: "ded-pod", frame: &dedicated_peer, live: true, upcoming_empty: true, has_explicit_prepare: false, sealed: None },
+        ];
+        let item = release_item("_/minimax-h3", "generate");
+        let fits = vec!["keena".into(), "shared-pod".into(), "ded-pod".into()];
+        let sources = vec![DemandSource {
+            planned_on: "keena",
+            folder: "/proj",
+            asset: "shot_1",
+            encrypted: false,
+            hub: "https://hub",
+            item: &item,
+            fits: &fits,
+        }];
+        let (assigned, _) = select_demand(&machines, &sources);
+        assert_eq!(assigned.len(), 1);
+        assert!(assigned.contains_key("ded-pod"));
+        assert!(!assigned.contains_key("shared-pod"));
+    }
+
+    #[test]
+    fn clear_machine_pauses_prewarm_and_clears_rental_qwen4_until_unpaused() {
+        let lists = Lists::default();
+        lock(&lists.rental_qwen4).insert("tonton".to_owned());
+        lock(&lists.sent).insert(
+            "tonton".to_owned(),
+            Sent {
+                boot: "boot@1".to_owned(),
+                upcoming: vec![],
+                prepare: vec![],
+            },
+        );
+        assert!(!lists.is_prewarm_paused("tonton"));
+
+        lists.clear_machine("tonton");
+        assert!(lists.is_prewarm_paused("tonton"));
+        assert!(!lock(&lists.rental_qwen4).contains("tonton"));
+        assert!(!lock(&lists.sent).contains_key("tonton"));
+
+        lists.unpause_prewarm("tonton");
+        assert!(!lists.is_prewarm_paused("tonton"));
     }
 
     #[test]

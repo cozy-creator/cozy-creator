@@ -2162,6 +2162,7 @@ pub(crate) async fn prefetch_upcoming(
             job.spec.hub = Some(hub_access.clone());
         }
     }
+    api.machines.lists.unpause_prewarm(&row.name);
     link.upcoming(&v1::Upcoming { jobs })
         .await
         .map_err(|e| Refusal(Error::new(Kind::Unavailable, "prefetch_failed", format!("Could not send prefetch list to {}: {e}", row.name))))?;

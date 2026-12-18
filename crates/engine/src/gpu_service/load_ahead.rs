@@ -175,6 +175,31 @@ impl Pool {
         self.ahead.planned.lock().unwrap().retain(|(of, caller)| of != actor || crate::ahead::rank(actor, caller).is_some());
     }
 
+    /// Halts any in-flight speculative `load_ahead` and staging reads and clears all queued
+    /// ahead items (`POST /v1/evict`). Never touches active foreground runs.
+    pub(crate) fn halt_all_ahead(&self) {
+        let items = std::mem::take(&mut *self.ahead.items.lock().unwrap());
+        self.ahead.planned.lock().unwrap().clear();
+        for item in &items {
+            if let Some(stage) = item.state.lock().unwrap().staged.clone() {
+                if !stage.ended() && !stage.stopped() {
+                    stage.stop();
+                }
+            }
+        }
+        let (stop, permit) = {
+            let mut loading = self.ahead.loading.lock().unwrap();
+            let Some(loading) = loading.as_mut().filter(|l| l.halted.is_none()) else {
+                return;
+            };
+            loading.halted = Some(Instant::now());
+            (loading.stop.clone(), loading.permit.take())
+        };
+        stop.halt();
+        drop(permit);
+        tracing::info!(run = %stop.id(), "load ahead: halted by explicit GPU eviction");
+    }
+
     /// `actor`'s item `caller`, whose run made it ready, was never planned for its load since this machine started or since its
     /// list last named it: it is to be, once (`Runs::replan`). Never on a machine that doesn't load ahead.
     pub(crate) fn plans_again(&self, actor: &str, caller: &str) -> bool {
