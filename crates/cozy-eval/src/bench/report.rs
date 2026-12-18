@@ -29,8 +29,7 @@ use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
     KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
     LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec, PromptCase, default_model_specs,
-    default_prompt_cases, fallback_ref_paths_for_case, find_kernel_setting, gpu_profile,
-    normalize_gpu_id, normalize_kernel_setting_id,
+    find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use crate::metrics::dinov2::NativeDinov2Scorer;
@@ -100,7 +99,7 @@ impl Default for BenchReportConfig {
             old_version: None,
             skip_eval: false,
             rescore: false,
-            cases: default_prompt_cases(None),
+            cases: Vec::new(),
         }
     }
 }
@@ -121,11 +120,13 @@ pub struct GeneratedReportSummary {
     pub kernel_alerts: usize,
     pub kernel_sweep_groups: usize,
     pub kernel_sweep_runs: usize,
+    #[serde(default)]
+    pub integrity_warnings: Vec<String>,
 }
 
 /// Resolve existing reference image paths for `rec`, checking cache-relative `blobs/...` paths
-/// and absolute paths on `rec.ref_paths` first, then falling back cleanly to `case.ref_paths` and
-/// [`fallback_ref_paths_for_case`] whenever any recorded path is missing or stale.
+/// and absolute paths on `rec.ref_paths` first, then falling back cleanly to `case.ref_paths`
+/// (loaded from the benchmark dataset/suite) whenever any recorded path is missing or stale.
 pub fn resolve_record_ref_paths(
     cache: &BenchCache,
     rec: &CacheRecord,
@@ -153,10 +154,6 @@ pub fn resolve_record_ref_paths(
     if let Some(c) = case
         && let Some(found) = resolve_all(&c.ref_paths)
     {
-        return found;
-    }
-    let fb = fallback_ref_paths_for_case(&rec.case_id, None, None);
-    if let Some(found) = resolve_all(&fb) {
         return found;
     }
     rec.ref_paths
@@ -211,14 +208,31 @@ pub fn score_record_if_needed(
             .collect()
     };
 
+    let resolved_target_paths: Vec<PathBuf> = case
+        .map(|c| {
+            c.expected_outputs
+                .iter()
+                .map(|p| cache.blob_abs_path(p))
+                .filter(|p| p.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let has_seeded_ocr = scorers.vlm_judge.is_none()
         && case.is_some_and(|c| !c.expected_text.is_empty())
         && rec.metadata.contains_key("v010_ocr_text");
-    let judge_tag = if has_seeded_ocr {
+    let mut judge_tag = if has_seeded_ocr {
         format!("{}|ocr-meta", scorers.judge_tag())
     } else {
         scorers.judge_tag()
     };
+    if !resolved_target_paths.is_empty() {
+        let target_shas: Vec<String> = resolved_target_paths
+            .iter()
+            .map(|p| BenchCache::file_sha256(p))
+            .collect();
+        judge_tag = format!("{judge_tag}|targets={}", target_shas.join(","));
+    }
     let ekey = eval_cache_key(
         sha,
         &rec.case_id,
@@ -296,6 +310,7 @@ pub fn score_record_if_needed(
                         is_human: false,
                         expect_scene_change: false,
                         expected_text: Vec::new(),
+                        expected_outputs: Vec::new(),
                     };
                     &synthetic_case
                 }
@@ -446,6 +461,35 @@ pub fn score_record_if_needed(
         }
     }
 
+    // 2b. Grade generated output against desired/expected target outputs (`expected_outputs`)
+    //     when supplied by the benchmark dataset.
+    if !resolved_target_paths.is_empty() {
+        let cp_cfg = CopyPasteConfig::default();
+        let mut best_target: Option<CopyPasteReport> = None;
+        for tp in &resolved_target_paths {
+            if let Ok((tw, th, trgb)) = decode_image_file_rgb(tp)
+                && let Ok(t_img) = RgbImage::new(tw as usize, th as usize, trgb)
+                && let Ok(cp) = compute_copy_paste_report(&t_img, &out_img, &cp_cfg)
+            {
+                let replace = best_target.as_ref().is_none_or(|b| {
+                    cp.ssim_luma
+                        .total_cmp(&b.ssim_luma)
+                        .then_with(|| cp.ms_ssim.total_cmp(&b.ms_ssim))
+                        .then_with(|| cp.psnr_db.total_cmp(&b.psnr_db))
+                        .is_gt()
+                });
+                if replace {
+                    best_target = Some(cp);
+                }
+            }
+        }
+        if let Some(cp) = best_target {
+            score.target_ssim = Some(round4(cp.ssim_luma));
+            score.target_ms_ssim = Some(round4(cp.ms_ssim));
+            score.target_psnr = Some(round2(cp.psnr_db));
+        }
+    }
+
     // 3. Optional VLM VIEScore + OCR grading.
     if let Some(ref judge) = scorers.vlm_judge {
         let synthetic_case;
@@ -477,6 +521,7 @@ pub fn score_record_if_needed(
                     is_human: false,
                     expect_scene_change: false,
                     expected_text: Vec::new(),
+                    expected_outputs: Vec::new(),
                 };
                 &synthetic_case
             }
@@ -779,6 +824,54 @@ pub fn generate_report(
         }
     }
 
+    // Exclude any `current_version` record lacking an output blob from image/video comparison
+    // cards, and run a built-in integrity check flagging any `current_version` edit/reference
+    // record missing `ref_paths`.
+    let mut dropped_current_no_blob = 0usize;
+    let mut integrity_warnings: Vec<String> = Vec::new();
+    let card_cozy_records: Vec<CacheRecord> = cozy_records
+        .iter()
+        .filter(|rec| {
+            if rec.cozy_version.as_deref() == Some(current_version.as_str())
+                && rec.output_blob.is_none()
+            {
+                dropped_current_no_blob += 1;
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    if dropped_current_no_blob > 0 {
+        let msg = format!(
+            "excluded {dropped_current_no_blob} `{current_version}` record(s) with no output blob from image/video comparison cards"
+        );
+        eprintln!("warning: [bench integrity] {msg}");
+        integrity_warnings.push(msg);
+    }
+    for rec in &card_cozy_records {
+        if rec.cozy_version.as_deref() != Some(current_version.as_str()) {
+            continue;
+        }
+        let case = case_map.get(&rec.case_id);
+        let expects_refs = matches!(rec.case_id.as_str(), "edit" | "multi_char" | "same_subject")
+            || case.is_some_and(PromptCase::requires_references);
+        if expects_refs && rec.ref_paths.is_empty() {
+            let msg = format!(
+                "`{current_version}` record {}/{} ({}, key={}) lacks `ref_paths` — reference images may have been dropped",
+                rec.model, rec.case_id, rec.arm, rec.cache_key
+            );
+            eprintln!("warning: [bench integrity] {msg}");
+            integrity_warnings.push(msg);
+        }
+    }
+    if !integrity_warnings.is_empty() {
+        eprintln!(
+            "warning: [bench integrity] {} integrity issue(s) detected for `{current_version}`",
+            integrity_warnings.len()
+        );
+    }
+
     // ---- Tab 2: Cozy vs fal.ai rows ----
     let mut fal_by_pair: BTreeMap<(String, String), &CacheRecord> = BTreeMap::new();
     for rec in &fal_records {
@@ -788,7 +881,7 @@ pub fn generate_report(
     let mut fal_rows: Vec<Value> = Vec::new();
     for ((model, case_id), fal_rec) in &fal_by_pair {
         let cozy_rec = pick_cozy_record(
-            &cozy_records,
+            &card_cozy_records,
             model,
             case_id,
             "raw",
@@ -797,7 +890,7 @@ pub fn generate_report(
         )
         .or_else(|| {
             pick_cozy_record(
-                &cozy_records,
+                &card_cozy_records,
                 model,
                 case_id,
                 "raw",
@@ -805,7 +898,7 @@ pub fn generate_report(
                 None,
             )
         })
-        .or_else(|| pick_cozy_record(&cozy_records, model, case_id, "raw", None, None));
+        .or_else(|| pick_cozy_record(&card_cozy_records, model, case_id, "raw", None, None));
 
         let speed_ratio = match (
             fal_rec.primary_time_s(),
@@ -837,19 +930,26 @@ pub fn generate_report(
 
     // ---- Tab 3: Old Cozy vs Current Cozy & 3-Arm Prompt Enhancers ----
     let mut reg_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for rec in &cozy_records {
+    for rec in &card_cozy_records {
         if rec.kernel_setting.is_none() && !rec.case_id.starts_with("perf_") {
             reg_pairs.insert((rec.model.clone(), rec.case_id.clone()));
         }
     }
     let mut reg_rows: Vec<Value> = Vec::new();
     for (model, case_id) in &reg_pairs {
-        let old_raw = pick_cozy_record(&cozy_records, model, case_id, "raw", Some(&old_version), None);
+        let old_raw = pick_cozy_record(
+            &card_cozy_records,
+            model,
+            case_id,
+            "raw",
+            Some(&old_version),
+            None,
+        );
         let preferred_gpu = old_raw
             .and_then(|r| r.gpu_sku.as_deref())
             .or(Some("h100-sxm5-80gb"));
         let cur_raw = pick_cozy_record(
-            &cozy_records,
+            &card_cozy_records,
             model,
             case_id,
             "raw",
@@ -858,7 +958,7 @@ pub fn generate_report(
         )
         .or_else(|| {
             pick_cozy_record(
-                &cozy_records,
+                &card_cozy_records,
                 model,
                 case_id,
                 "raw",
@@ -868,7 +968,7 @@ pub fn generate_report(
         })
         .or(old_raw);
         let official_pe = pick_cozy_record(
-            &cozy_records,
+            &card_cozy_records,
             model,
             case_id,
             "official",
@@ -877,7 +977,7 @@ pub fn generate_report(
         )
         .or_else(|| {
             pick_cozy_record(
-                &cozy_records,
+                &card_cozy_records,
                 model,
                 case_id,
                 "official",
@@ -885,9 +985,9 @@ pub fn generate_report(
                 None,
             )
         })
-        .or_else(|| pick_cozy_record(&cozy_records, model, case_id, "official", None, None));
+        .or_else(|| pick_cozy_record(&card_cozy_records, model, case_id, "official", None, None));
         let qwen4_pe = pick_cozy_record(
-            &cozy_records,
+            &card_cozy_records,
             model,
             case_id,
             "qwen4",
@@ -896,7 +996,7 @@ pub fn generate_report(
         )
         .or_else(|| {
             pick_cozy_record(
-                &cozy_records,
+                &card_cozy_records,
                 model,
                 case_id,
                 "qwen4",
@@ -904,7 +1004,7 @@ pub fn generate_report(
                 None,
             )
         })
-        .or_else(|| pick_cozy_record(&cozy_records, model, case_id, "qwen4", None, None));
+        .or_else(|| pick_cozy_record(&card_cozy_records, model, case_id, "qwen4", None, None));
 
         let sample = cur_raw.or(old_raw).or(qwen4_pe).or(official_pe);
         let case = case_map.get(case_id);
@@ -960,7 +1060,7 @@ pub fn generate_report(
         // comparing against `current_version` — mismatched old builds produced bogus losses and
         // text-only placeholder cards on Tab 1 / Tab 4.
         let cozy_rec = pick_cozy_record(
-            &cozy_records,
+            &card_cozy_records,
             model,
             case_id,
             "raw",
@@ -1036,7 +1136,7 @@ pub fn generate_report(
     // ---- Tab 5: Kernel Matrix (Speed × Quality) ----
     let mut kernel_groups_map: BTreeMap<(String, String, String), BTreeMap<String, &CacheRecord>> =
         BTreeMap::new();
-    for rec in &cozy_records {
+    for rec in &card_cozy_records {
         let Some(ref raw_ks) = rec.kernel_setting else {
             continue;
         };
@@ -1332,8 +1432,10 @@ pub fn generate_report(
             "kernel_alerts": kernel_alerts.len(),
             "kernel_sweep_groups": kernel_rows.len(),
             "kernel_sweep_runs": kernel_sweep_runs,
+            "integrity_warnings": integrity_warnings.len(),
             "cache": refreshed_status,
         },
+        "integrity_warnings": integrity_warnings,
         "kernel_alerts": kernel_alerts,
         "fal_rows": fal_rows,
         "reg_rows": reg_rows,
@@ -1364,6 +1466,7 @@ pub fn generate_report(
         kernel_alerts: kernel_alerts.len(),
         kernel_sweep_groups: kernel_rows.len(),
         kernel_sweep_runs,
+        integrity_warnings,
     })
 }
 
@@ -1685,6 +1788,8 @@ function renderEvalChips(ev) {
   if (ev.clip_i != null) chips.push(`<span class="chip">CLIP-I: <b>${fmtNum(ev.clip_i,3)}</b></span>`);
   if (ev.ocr_exact != null) chips.push(`<span class="chip">OCR: <b>${Math.round(ev.ocr_exact*100)}%</b></span>`);
   if (ev.ssim != null) chips.push(`<span class="chip">SSIM: <b>${fmtNum(ev.ssim,3)}</b></span>`);
+  if (ev.target_ssim != null) chips.push(`<span class="chip">Target SSIM: <b>${fmtNum(ev.target_ssim,3)}</b></span>`);
+  if (ev.target_psnr != null) chips.push(`<span class="chip">Target PSNR: <b>${fmtNum(ev.target_psnr,1)} dB</b></span>`);
   if (ev.copy_paste_detected) chips.push(`<span class="badge loss">COPY-PASTE</span>`);
   (ev.failure_flags || []).forEach(f => chips.push(`<span class="badge loss">${esc(f)}</span>`));
   if (!chips.length) chips.push(`<span class="chip">cozy-eval: checked</span>`);
@@ -2008,3 +2113,159 @@ function renderArmCard(label, rec) {
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::schema::KernelTelemetry;
+
+    fn make_test_png(seed: u8) -> Vec<u8> {
+        let mut rgb = vec![0u8; 32 * 32 * 3];
+        for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
+            px[0] = seed.wrapping_add((i % 251) as u8);
+            px[1] = seed.wrapping_add(((i * 3) % 251) as u8);
+            px[2] = seed.wrapping_add(((i * 7) % 251) as u8);
+        }
+        strassen_media::encode_png_rgb(&rgb, 32, 32).unwrap()
+    }
+
+    fn base_record(cache_key: &str, case_id: &str, version: &str) -> CacheRecord {
+        CacheRecord {
+            arm: "raw".to_owned(),
+            cache_key: cache_key.to_owned(),
+            case_id: case_id.to_owned(),
+            cold_s: None,
+            comfy_fingerprint: BTreeMap::new(),
+            cozy_version: Some(version.to_owned()),
+            created_at: "2026-12-18T00:00:00Z".to_owned(),
+            error: None,
+            execution_s: Some(1.0),
+            fal_endpoint: None,
+            gpu_sku: Some("h100-sxm5-80gb".to_owned()),
+            height: Some(32),
+            kernel_setting: None,
+            lane: None,
+            media_kind: "image".to_owned(),
+            metadata: BTreeMap::new(),
+            model: "flux-2".to_owned(),
+            notes: String::new(),
+            output_blob: None,
+            output_sha256: None,
+            precision: None,
+            prompt_original: "synthetic prompt".to_owned(),
+            prompt_sent: "synthetic prompt".to_owned(),
+            ref_paths: Vec::new(),
+            ref_sha256s: Vec::new(),
+            rewrite_s: None,
+            run_id: None,
+            seed: Some(42),
+            source: "live".to_owned(),
+            status: "ok".to_owned(),
+            steps: None,
+            telemetry: KernelTelemetry::default(),
+            track: "cozy".to_owned(),
+            wall_s: Some(1.0),
+            warm_median_s: Some(1.0),
+            warm_times_s: vec![1.0],
+            width: Some(32),
+            worker_sha: None,
+        }
+    }
+
+    #[test]
+    fn report_excludes_current_no_blob_flags_missing_refs_and_grades_expected_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        let out_dir = tmp.path().join("report");
+
+        // 1. Blob-backed `t2i` record with matching `expected_outputs` target image.
+        let t2i_bytes = make_test_png(17);
+        let (t2i_sha, t2i_blob) = cache.put_blob_bytes(&t2i_bytes, "png").unwrap();
+        let expected_path = tmp.path().join("desired_t2i.png");
+        fs::write(&expected_path, &t2i_bytes).unwrap();
+        let mut t2i_rec = base_record("cozy-t2i-ok", "t2i", "rc/0.29.0");
+        t2i_rec.output_blob = Some(t2i_blob);
+        t2i_rec.output_sha256 = Some(t2i_sha);
+        cache.put_record(&t2i_rec).unwrap();
+
+        // 2. Blobless (`NO_BLOB`) `poster` record for `current_version`: must be excluded from cards.
+        let no_blob_rec = base_record("cozy-poster-noblob", "poster", "rc/0.29.0");
+        cache.put_record(&no_blob_rec).unwrap();
+
+        // 3. Blob-backed `edit` record for `current_version` with empty `ref_paths`: triggers integrity warning.
+        let edit_bytes = make_test_png(99);
+        let (edit_sha, edit_blob) = cache.put_blob_bytes(&edit_bytes, "png").unwrap();
+        let mut edit_rec = base_record("cozy-edit-missing-ref", "edit", "rc/0.29.0");
+        edit_rec.output_blob = Some(edit_blob);
+        edit_rec.output_sha256 = Some(edit_sha);
+        cache.put_record(&edit_rec).unwrap();
+
+        let t2i_case = PromptCase {
+            id: "t2i".to_owned(),
+            title: "Synthetic T2I".to_owned(),
+            category: "t2i".to_owned(),
+            media_kind: "image".to_owned(),
+            prompt: "synthetic prompt".to_owned(),
+            cozy_prompt: None,
+            ref_paths: Vec::new(),
+            ref_roles: Vec::new(),
+            seed: 42,
+            width: Some(32),
+            height: Some(32),
+            aspect_ratio: Some("1:1".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: false,
+            expected_text: Vec::new(),
+            expected_outputs: vec![expected_path.to_string_lossy().into_owned()],
+        };
+
+        let cfg = BenchReportConfig {
+            title: "Test Report".to_owned(),
+            current_version: Some("rc/0.29.0".to_owned()),
+            old_version: Some("v0.1.0".to_owned()),
+            skip_eval: false,
+            rescore: false,
+            cases: vec![t2i_case],
+        };
+
+        let summary = generate_report(&cache, &out_dir, &cfg, &BenchScorers::none()).unwrap();
+        // `poster` (NO_BLOB) excluded -> only `t2i` and `edit` remain in reg_rows.
+        assert_eq!(summary.regression_cases, 2);
+        assert!(
+            summary
+                .integrity_warnings
+                .iter()
+                .any(|w| w.contains("no output blob")),
+            "expected NO_BLOB exclusion warning, got: {:?}",
+            summary.integrity_warnings
+        );
+        assert!(
+            summary
+                .integrity_warnings
+                .iter()
+                .any(|w| w.contains("flux-2/edit") && w.contains("ref_paths")),
+            "expected missing ref_paths integrity warning, got: {:?}",
+            summary.integrity_warnings
+        );
+
+        let report_data: Value =
+            serde_json::from_str(&fs::read_to_string(&summary.data_json).unwrap()).unwrap();
+        let reg_rows = report_data["reg_rows"].as_array().unwrap();
+        assert!(
+            !reg_rows.iter().any(|r| r["case_id"] == "poster"),
+            "NO_BLOB current_version record must not appear in reg_rows"
+        );
+        let t2i_row = reg_rows.iter().find(|r| r["case_id"] == "t2i").unwrap();
+        let target_ssim = t2i_row["cur_raw"]["eval"]["target_ssim"].as_f64().unwrap();
+        let target_ms_ssim = t2i_row["cur_raw"]["eval"]["target_ms_ssim"].as_f64().unwrap();
+        let target_psnr = t2i_row["cur_raw"]["eval"]["target_psnr"].as_f64().unwrap();
+        assert!((target_ssim - 1.0).abs() < 1e-4, "target_ssim={target_ssim}");
+        assert!(
+            (target_ms_ssim - 1.0).abs() < 1e-4,
+            "target_ms_ssim={target_ms_ssim}"
+        );
+        assert!(target_psnr >= 40.0, "target_psnr={target_psnr}");
+    }
+}

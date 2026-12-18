@@ -394,14 +394,9 @@ impl CozyRunner {
         rewriter: Option<&PromptRewriter>,
     ) -> Result<CacheRecord> {
         let base_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
-        let requires_refs = matches!(
-            case.category.to_ascii_lowercase().as_str(),
-            "edit" | "ref" | "multi_ref" | "character_sheet"
-        ) || base_prompt.contains("<ref1>")
-            || base_prompt.contains("<edit:ref1>");
-        if requires_refs && case.ref_paths.is_empty() {
+        if case.requires_references() && case.ref_paths.is_empty() {
             return Err(EvalError::Runner(format!(
-                "case `{}` (category `{}`) requires reference images, but `ref_paths` is empty — pass `--refs-dir <dir>` or `--suite <path>` so references are never silently dropped",
+                "case `{}` (category `{}`) requires reference images, but `ref_paths` is empty — pass `--dataset <org/name[@rev]>` or `--suite <path>` so references are never silently dropped",
                 case.id, case.category
             )));
         }
@@ -1945,6 +1940,46 @@ impl PodManager {
     }
 }
 
+/// Auto-detect the canonical GPU SKU slug for a Cozy machine/pod by calling
+/// `cozy machine show <pod> --json` and inspecting `rental.sku`, `rental.accelerator`,
+/// and `status.gpus[0].name`.
+pub fn detect_machine_gpu(cozy_bin: &Path, pod_name: &str) -> Option<String> {
+    let out = cozy_cmd(cozy_bin)
+        .args(["machine", "show", pod_name, "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    extract_gpu_sku_from_machine_json(&val)
+}
+
+fn extract_gpu_sku_from_machine_json(val: &Value) -> Option<String> {
+    let candidates = [
+        val.pointer("/rental/sku").and_then(Value::as_str),
+        val.pointer("/rental/accelerator").and_then(Value::as_str),
+        val.pointer("/status/gpus/0/name").and_then(Value::as_str),
+        val.pointer("/gpu").and_then(Value::as_str),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_gpu_id(trimmed);
+        if gpu_profile(&norm).is_some() {
+            return Some(norm);
+        }
+    }
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(normalize_gpu_id)
+}
+
 fn verify_pod_ended(cozy_bin: &Path, pod_name: &str) -> Result<()> {
     const MAX_ATTEMPTS: usize = 12;
     let mut last_state = String::new();
@@ -2476,7 +2511,135 @@ fn parse_comfy_timing_stdout(stdout: &str) -> (Option<f64>, Vec<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::schema::{default_model_specs, default_prompt_cases, find_model_spec};
+    use crate::bench::schema::{default_model_specs, find_model_spec};
+
+    fn synthetic_test_cases() -> Vec<PromptCase> {
+        vec![
+            PromptCase {
+                id: "t2i".to_owned(),
+                title: "Synthetic T2I".to_owned(),
+                category: "t2i".to_owned(),
+                media_kind: "image".to_owned(),
+                prompt: "synthetic test image prompt".to_owned(),
+                cozy_prompt: None,
+                ref_paths: Vec::new(),
+                ref_roles: Vec::new(),
+                seed: 42,
+                width: Some(1024),
+                height: Some(1024),
+                aspect_ratio: Some("1:1".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                is_human: false,
+                expect_scene_change: false,
+                expected_text: Vec::new(),
+                expected_outputs: Vec::new(),
+            },
+            PromptCase {
+                id: "poster".to_owned(),
+                title: "Synthetic OCR".to_owned(),
+                category: "ocr".to_owned(),
+                media_kind: "image".to_owned(),
+                prompt: "synthetic test poster with HELLO text".to_owned(),
+                cozy_prompt: None,
+                ref_paths: Vec::new(),
+                ref_roles: Vec::new(),
+                seed: 42,
+                width: Some(1024),
+                height: Some(1024),
+                aspect_ratio: Some("1:1".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                is_human: false,
+                expect_scene_change: false,
+                expected_text: vec!["HELLO".to_owned()],
+                expected_outputs: Vec::new(),
+            },
+            PromptCase {
+                id: "edit".to_owned(),
+                title: "Synthetic 1-Ref Edit".to_owned(),
+                category: "edit".to_owned(),
+                media_kind: "image".to_owned(),
+                prompt: "edit the input image".to_owned(),
+                cozy_prompt: Some("edit <edit:ref1>".to_owned()),
+                ref_paths: vec!["/tmp/synthetic_ref1.jpg".to_owned()],
+                ref_roles: vec!["edit".to_owned()],
+                seed: 42,
+                width: Some(1248),
+                height: Some(832),
+                aspect_ratio: Some("3:2".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                is_human: true,
+                expect_scene_change: true,
+                expected_text: Vec::new(),
+                expected_outputs: Vec::new(),
+            },
+            PromptCase {
+                id: "multi_char".to_owned(),
+                title: "Synthetic 2-Ref Multi-Character".to_owned(),
+                category: "multi_ref".to_owned(),
+                media_kind: "image".to_owned(),
+                prompt: "combine two synthetic subjects".to_owned(),
+                cozy_prompt: Some("combine <ref1> and <ref2>".to_owned()),
+                ref_paths: vec![
+                    "/tmp/synthetic_multi1.jpg".to_owned(),
+                    "/tmp/synthetic_multi2.jpg".to_owned(),
+                ],
+                ref_roles: vec!["ref".to_owned(), "ref".to_owned()],
+                seed: 42,
+                width: Some(832),
+                height: Some(1248),
+                aspect_ratio: Some("2:3".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                is_human: true,
+                expect_scene_change: true,
+                expected_text: Vec::new(),
+                expected_outputs: Vec::new(),
+            },
+            PromptCase {
+                id: "same_subject".to_owned(),
+                title: "Synthetic 1-Ref Character Sheet".to_owned(),
+                category: "character_sheet".to_owned(),
+                media_kind: "image".to_owned(),
+                prompt: "character sheet of the subject".to_owned(),
+                cozy_prompt: Some("character sheet of <ref1>".to_owned()),
+                ref_paths: vec!["/tmp/synthetic_char1.jpg".to_owned()],
+                ref_roles: vec!["ref".to_owned()],
+                seed: 42,
+                width: Some(896),
+                height: Some(1200),
+                aspect_ratio: Some("3:4".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                is_human: true,
+                expect_scene_change: true,
+                expected_text: Vec::new(),
+                expected_outputs: Vec::new(),
+            },
+            PromptCase {
+                id: "h3_turbo_15s".to_owned(),
+                title: "Synthetic 15s Video".to_owned(),
+                category: "video".to_owned(),
+                media_kind: "video".to_owned(),
+                prompt: "synthetic test 15s video prompt".to_owned(),
+                cozy_prompt: None,
+                ref_paths: Vec::new(),
+                ref_roles: Vec::new(),
+                seed: 42,
+                width: Some(1280),
+                height: Some(720),
+                aspect_ratio: Some("16:9".to_owned()),
+                duration_s: Some(15.0),
+                expect_audio: true,
+                is_human: false,
+                expect_scene_change: false,
+                expected_text: Vec::new(),
+                expected_outputs: Vec::new(),
+            },
+        ]
+    }
 
     fn load_builtin_entrypoint(builtins_dir: &Path, target: &str) -> Value {
         let (pkg, ep_name) = target
@@ -2515,7 +2678,7 @@ mod tests {
             builtins_dir.display()
         );
 
-        let cases = default_prompt_cases(Some(Path::new("/tmp/cozy_bench_refs")));
+        let cases = synthetic_test_cases();
         let t2i_case = cases.iter().find(|c| c.id == "t2i").unwrap();
         let poster_case = cases.iter().find(|c| c.id == "poster").unwrap();
         let edit_case = cases.iter().find(|c| c.id == "edit").unwrap();
@@ -2529,7 +2692,7 @@ mod tests {
             media_kind: "video".to_owned(),
             prompt: String::new(),
             cozy_prompt: None,
-            ref_paths: vec!["/tmp/cozy_bench_refs/input.mp4".to_owned()],
+            ref_paths: vec!["/tmp/synthetic_input.mp4".to_owned()],
             ref_roles: vec!["video".to_owned()],
             seed: 42,
             width: Some(1920),
@@ -2540,6 +2703,7 @@ mod tests {
             is_human: false,
             expect_scene_change: false,
             expected_text: Vec::new(),
+            expected_outputs: Vec::new(),
         };
 
         for spec in default_model_specs() {
@@ -2782,7 +2946,7 @@ mod tests {
 
     #[test]
     fn live_benchmark_targets_and_payloads_match_builtins() {
-        let cases = default_prompt_cases(Some(Path::new("/tmp/cozy_bench_refs")));
+        let cases = synthetic_test_cases();
         let t2i = cases.iter().find(|c| c.id == "t2i").unwrap();
         let edit = cases.iter().find(|c| c.id == "edit").unwrap();
         let h3_case = cases.iter().find(|c| c.id == "h3_turbo_15s").unwrap();
@@ -2896,6 +3060,34 @@ mod tests {
         assert_eq!(
             primary_prompt_field_for_target("minimax-h3/generate"),
             "summary"
+        );
+    }
+
+    #[test]
+    fn extract_gpu_sku_from_machine_show_json() {
+        assert_eq!(
+            extract_gpu_sku_from_machine_json(&json!({
+                "rental": { "sku": "h100-sxm5-80gb", "accelerator": "H100" }
+            })),
+            Some("h100-sxm5-80gb".to_owned())
+        );
+        assert_eq!(
+            extract_gpu_sku_from_machine_json(&json!({
+                "status": { "gpus": [{ "name": "NVIDIA GeForce RTX 5090" }] }
+            })),
+            Some("rtx-5090".to_owned())
+        );
+        assert_eq!(
+            extract_gpu_sku_from_machine_json(&json!({
+                "status": { "gpus": [{ "name": "NVIDIA H100 80GB HBM3" }] }
+            })),
+            Some("h100-sxm5-80gb".to_owned())
+        );
+        assert_eq!(
+            extract_gpu_sku_from_machine_json(&json!({
+                "rental": { "accelerator": "NVIDIA B200" }
+            })),
+            Some("b200".to_owned())
         );
     }
 }

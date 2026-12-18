@@ -997,9 +997,21 @@ pub(crate) async fn pull_hub_dataset_via_calcifer(
         api::hub::datasets::validate_dataset_path(rel_path)
             .map_err(|e| EvalError::Manifest(format!("invalid dataset file path `{rel_path}`: {e}")))?;
         let dest = mat_dir.join(rel_path);
+        if dest.is_file() && verify_file_sha256(&dest, &entry.sha256).is_ok() {
+            continue;
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| EvalError::Manifest(format!("create {}: {e}", parent.display())))?;
+        }
+        if let Ok(cas_path) = cas.blob_path(&entry.sha256)
+            && cas_path.is_file()
+            && verify_file_sha256(&cas_path, &entry.sha256).is_ok()
+        {
+            fs::copy(&cas_path, &dest)
+                .map_err(|e| EvalError::Manifest(format!("copying cached blob to {}: {e}", dest.display())))?;
+            copied += 1;
+            continue;
         }
         let blob_url = format!(
             "{}/v1/datasets/blobs/{}",

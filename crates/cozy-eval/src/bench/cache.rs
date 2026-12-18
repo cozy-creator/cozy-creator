@@ -12,8 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::schema::{
     BenchEvalScore, CacheRecord, KernelRefComparison, KernelTelemetry, TARGET_GPU_IDS,
-    default_prompt_cases, fallback_ref_paths_for_case, normalize_gpu_id,
-    normalize_kernel_setting_id,
+    normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::Result;
 
@@ -302,14 +301,20 @@ impl BenchCache {
         })
     }
 
-    /// Import existing verified v0.1.0 outputs from
-    /// `<v010_dir>/{live/contract.json,live/ocr.json,perf/live-tables.md,perf/fixtures/}` into this
-    /// cache, copying reference images into `blobs/` so `cozy-eval bench report` can compute real
-    /// SSIM, MS-SSIM, PSNR, copy-paste guard, and OCR scores automatically.
+    /// Import existing verified v0.1.0 outputs from `<v010_dir>/live/{contract.json,ocr.json}` into
+    /// this cache, copying reference images into `blobs/` so `cozy-eval bench report` can compute
+    /// real SSIM, MS-SSIM, PSNR, copy-paste guard, and OCR scores automatically.
+    ///
+    /// Text-only `NO_BLOB` rows from `perf/live-tables.md` (and any `live/contract.json` row
+    /// missing its media blob) are skipped unless `include_text_only_perf` is explicitly `true`.
     ///
     /// Idempotent: skips already-complete entries and repairs stale records whose `ref_sha256s`
     /// contain `"missing:..."` or lack reference blobs / precision / OCR metadata.
-    pub fn seed_from_v010(&self, v010_dir: &Path) -> Result<SeedSummary> {
+    pub fn seed_from_v010(
+        &self,
+        v010_dir: &Path,
+        include_text_only_perf: bool,
+    ) -> Result<SeedSummary> {
         let mut summary = SeedSummary::default();
         let mut existing_by_logical: BTreeMap<String, CacheRecord> = BTreeMap::new();
         for track in ["fal", "cozy", "comfyui"] {
@@ -318,10 +323,6 @@ impl BenchCache {
             }
         }
 
-        let prompt_map: BTreeMap<String, String> = default_prompt_cases(None)
-            .into_iter()
-            .map(|c| (c.id, c.prompt))
-            .collect();
         let now = Timestamp::now().to_string();
 
         // Load pre-extracted v0.1.0 OCR strings (`live/ocr.json`) keyed by relative path
@@ -394,26 +395,30 @@ impl BenchCache {
                             summary.blobs_written += 1;
                         }
                         (Some(sha), Some(rel))
-                    } else {
+                    } else if include_text_only_perf {
                         (
                             row.get("sha256").and_then(Value::as_str).map(str::to_owned),
                             None,
                         )
+                    } else {
+                        continue;
                     };
 
                     let (width, height) = parse_resolution_pair(
                         row.get("resolution").and_then(Value::as_str),
                         detail.as_ref(),
                     );
-                    let prompt_original = prompt_map
-                        .get(case_id)
-                        .cloned()
-                        .unwrap_or_default();
                     let prompt_sent = detail
                         .as_ref()
                         .and_then(|d| d.get("prompt").and_then(Value::as_str))
+                        .or_else(|| row.get("prompt").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let prompt_original = detail
+                        .as_ref()
+                        .and_then(|d| d.get("prompt_original").and_then(Value::as_str))
                         .map(str::to_owned)
-                        .unwrap_or_else(|| prompt_original.clone());
+                        .unwrap_or_else(|| prompt_sent.clone());
 
                     let raw_refs: Vec<String> = detail
                         .as_ref()
@@ -425,9 +430,8 @@ impl BenchCache {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir), None);
                     let (ref_paths, ref_sha256s) =
-                        self.import_ref_blobs(&raw_refs, v010_dir, &fallback_refs, &mut summary)?;
+                        self.import_ref_blobs(&raw_refs, v010_dir, &[], &mut summary)?;
 
                     let wall_s = row.get("seconds").and_then(Value::as_f64);
                     let execution_s = row.get("execution_s").and_then(Value::as_f64);
@@ -571,18 +575,19 @@ impl BenchCache {
             }
         }
 
-        // 2. Seed perf/live-tables.md (Cozy settlement vs ComfyUI locally + first integration).
-        let tables_path = v010_dir.join("perf").join("live-tables.md");
-        if tables_path.is_file() {
-            let md = fs::read_to_string(&tables_path)?;
-            seed_perf_tables_md(
-                self,
-                v010_dir,
-                &md,
-                &now,
-                &mut existing_by_logical,
-                &mut summary,
-            )?;
+        // 2. Optionally seed text-only perf/live-tables.md rows (`NO_BLOB`) only when explicitly requested.
+        if include_text_only_perf {
+            let tables_path = v010_dir.join("perf").join("live-tables.md");
+            if tables_path.is_file() {
+                let md = fs::read_to_string(&tables_path)?;
+                seed_perf_tables_md(
+                    self,
+                    &md,
+                    &now,
+                    &mut existing_by_logical,
+                    &mut summary,
+                )?;
+            }
         }
 
         Ok(summary)
@@ -1054,7 +1059,6 @@ fn historical_perf_precision(
 
 fn seed_perf_tables_md(
     cache: &BenchCache,
-    v010_dir: &Path,
     md: &str,
     now: &str,
     existing_by_logical: &mut BTreeMap<String, CacheRecord>,
@@ -1099,12 +1103,7 @@ fn seed_perf_tables_md(
             continue;
         };
 
-        let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir), None);
-        let (perf_ref_paths, perf_ref_shas) = if fallback_refs.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            cache.import_ref_blobs(&[], v010_dir, &fallback_refs, summary)?
-        };
+        let (perf_ref_paths, perf_ref_shas): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
 
         for (idx, gpu_sku) in header_gpus.iter().enumerate() {
             let Some(cell) = cells.get(idx + 1) else {
@@ -1306,4 +1305,62 @@ fn seed_perf_tables_md(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_from_v010_skips_text_only_no_blob_rows_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v010_dir = tmp.path().join("v010");
+        let live_model = v010_dir.join("live/flux-2");
+        let perf_dir = v010_dir.join("perf");
+        fs::create_dir_all(&live_model).unwrap();
+        fs::create_dir_all(&perf_dir).unwrap();
+
+        let png = strassen_media::encode_png_rgb(&vec![128u8; 16 * 16 * 3], 16, 16).unwrap();
+        fs::write(live_model.join("t2i_cozy.png"), &png).unwrap();
+        fs::write(
+            live_model.join("t2i_cozy.json"),
+            r#"{"prompt":"synthetic live prompt","seed":42}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            v010_dir.join("live/contract.json"),
+            serde_json::to_string_pretty(&json!({
+                "rows": [
+                    { "model": "flux-2", "case": "t2i", "arm": "cozy", "seconds": 1.25 },
+                    { "model": "flux-2", "case": "poster", "arm": "cozy", "seconds": 2.50 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            perf_dir.join("live-tables.md"),
+            "## Cozy vs ComfyUI\n| Workload | H100 |\n| --- | --- |\n| FLUX.2 Dev Turbo | 1.2s / 2.4s |\n",
+        )
+        .unwrap();
+
+        // Default (`include_text_only_perf = false`): only blob-backed live row is seeded.
+        let cache_default = BenchCache::open(tmp.path().join("cache_default")).unwrap();
+        let summary = cache_default.seed_from_v010(&v010_dir, false).unwrap();
+        assert_eq!(summary.cozy_added, 1);
+        assert_eq!(summary.comfyui_added, 0);
+        let cozy_recs = cache_default.list_records("cozy").unwrap();
+        assert_eq!(cozy_recs.len(), 1);
+        assert!(cozy_recs[0].output_blob.is_some());
+        assert_eq!(cozy_recs[0].case_id, "t2i");
+        assert!(cache_default.list_records("comfyui").unwrap().is_empty());
+
+        // Opt-in (`include_text_only_perf = true`): also seeds text-only perf rows.
+        let cache_full = BenchCache::open(tmp.path().join("cache_full")).unwrap();
+        let summary_full = cache_full.seed_from_v010(&v010_dir, true).unwrap();
+        assert_eq!(summary_full.cozy_added, 3); // live t2i + live poster (no blob) + perf flux-2
+        assert_eq!(summary_full.comfyui_added, 1);
+    }
 }
