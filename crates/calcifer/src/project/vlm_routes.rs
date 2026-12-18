@@ -824,6 +824,7 @@ pub(super) async fn prepare_asset_enhancement(
         stand,
         Some(asset_idx),
         &source_refs,
+        tags,
         true,
     );
     let mut request = prepared.request;
