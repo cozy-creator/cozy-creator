@@ -565,6 +565,10 @@ pub struct NodeDaemonState {
     cuda_poisoned_reason: Mutex<Option<String>>,
     /// Encrypted/private project scopes that have touched this daemon (`cl-1416` / RB-3).
     touched_projects: Mutex<BTreeSet<String>>,
+    /// Per-lane callbacks invoked by [`Self::forget_project`] so a `Command::ForgetProject`
+    /// arriving on the control lane also clears queued/idle `prepared_apps` / `prepared_quantize`
+    /// / `wasm_prepared` entries across every live lane in the daemon (`cl-1416` / RB-3).
+    lane_forget_hooks: Mutex<BTreeMap<u64, Arc<dyn Fn(&str) -> usize + Send + Sync>>>,
 }
 
 impl NodeDaemonState {
@@ -633,6 +637,7 @@ impl NodeDaemonState {
                 cuda_poisoned_all: AtomicBool::new(false),
                 cuda_poisoned_reason: Mutex::new(None),
                 touched_projects: Mutex::new(BTreeSet::new()),
+                lane_forget_hooks: Mutex::new(BTreeMap::new()),
             }
         })
     }
@@ -756,16 +761,48 @@ impl NodeDaemonState {
         }
     }
 
-    /// Evict all Tier-0 stage-memo entries and pre-encode cache entries tagged with `project`
-    /// (`cl-1416` / RB-3). Returns `(stage_memo_dropped, pre_encode_dropped)`.
-    pub fn forget_project(&self, project: &str) -> (usize, usize) {
+    /// Register a per-lane hook that evicts project-scoped prepared requests on `ForgetProject`.
+    pub fn register_lane_forget_hook(
+        &self,
+        lane_id: u64,
+        hook: Arc<dyn Fn(&str) -> usize + Send + Sync>,
+    ) {
+        self.lane_forget_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(lane_id, hook);
+    }
+
+    /// Unregister a lane's `ForgetProject` hook when the lane session drops.
+    pub fn unregister_lane_forget_hook(&self, lane_id: u64) {
+        self.lane_forget_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&lane_id);
+    }
+
+    /// Evict all Tier-0 stage-memo entries, pre-encode cache entries, and per-lane prepared
+    /// requests tagged with `project` across the entire daemon (`cl-1416` / RB-3).
+    /// Returns `(stage_memo_dropped, pre_encode_dropped, prepared_dropped)`.
+    pub fn forget_project(&self, project: &str) -> (usize, usize, usize) {
         self.touched_projects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(project);
         let stage_dropped = self.stage_memo_cache.forget_project(project);
         let pre_dropped = self.pre_encode_cache.forget_project(project);
-        (stage_dropped, pre_dropped)
+        let hooks: Vec<Arc<dyn Fn(&str) -> usize + Send + Sync>> = self
+            .lane_forget_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut prepared_dropped = 0usize;
+        for hook in hooks {
+            prepared_dropped += hook(project);
+        }
+        (stage_dropped, pre_dropped, prepared_dropped)
     }
 
     /// Allocate a unique monotonic lane identifier inside this daemon process.

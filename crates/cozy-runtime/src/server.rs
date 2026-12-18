@@ -1351,6 +1351,56 @@ struct PreparedWasmCall {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Per-lane prepared request state shared with [`NodeDaemonState`]'s `ForgetProject` hook so
+/// a `Command::ForgetProject` arriving on the daemon control stream immediately evicts queued
+/// or idle prepared requests belonging to that project across every live lane (`cl-1416` / RB-3).
+#[derive(Default)]
+struct PreparedState {
+    apps: BTreeMap<String, PreparedModelAppCall>,
+    quantize: BTreeMap<String, PreparedQuantize>,
+    wasm: BTreeMap<String, PreparedWasmCall>,
+    project_scopes: BTreeMap<String, String>,
+}
+
+impl PreparedState {
+    fn clear_all(&mut self) {
+        self.apps.clear();
+        self.quantize.clear();
+        self.wasm.clear();
+        self.project_scopes.clear();
+    }
+
+    fn remove_request(&mut self, request_id: &str) {
+        self.apps.remove(request_id);
+        self.quantize.remove(request_id);
+        self.wasm.remove(request_id);
+        self.project_scopes.remove(request_id);
+    }
+
+    fn retain_excluding_construction(&mut self, name: &str) {
+        self.apps.retain(|_, p| p.construction != name);
+        self.quantize.retain(|_, p| p.construction != name);
+        self.wasm.retain(|_, p| p.construction != name);
+        self.project_scopes.retain(|req_id, _| {
+            self.apps.contains_key(req_id)
+                || self.quantize.contains_key(req_id)
+                || self.wasm.contains_key(req_id)
+        });
+    }
+
+    fn forget_project(&mut self, project: &str) -> usize {
+        let doomed_reqs: Vec<String> = self
+            .project_scopes
+            .iter()
+            .filter_map(|(req_id, scope)| (scope == project).then_some(req_id.clone()))
+            .collect();
+        for req_id in &doomed_reqs {
+            self.remove_request(req_id);
+        }
+        doomed_reqs.len()
+    }
+}
+
 /// Metadata for a loaded weightless construction (e.g. `cozy model quantize` recipes) inside a
 /// unified multi-package `cozy-runtime` process.
 struct WeightlessConstruction {
@@ -2150,14 +2200,11 @@ pub struct ExecutorSession {
     shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
-    prepared_apps: BTreeMap<String, PreparedModelAppCall>,
-    prepared_quantize: BTreeMap<String, PreparedQuantize>,
-    prepared_project_scopes: BTreeMap<String, String>,
+    prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
     app_registry: AppRegistry,
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
     wasm_constructions: BTreeSet<String>,
-    wasm_prepared: BTreeMap<String, PreparedWasmCall>,
     request_seq: Arc<AtomicU64>,
     child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
@@ -2190,7 +2237,8 @@ impl Drop for ExecutorSession {
     fn drop(&mut self) {
         let cuda_poisoned = self.is_cuda_poisoned();
         let any_daemon_poisoned = self.node_state.is_cuda_poisoned();
-        // Unregister this lane's cross-lane demotion hooks and cooperative donors first.
+        // Unregister this lane's cross-lane demotion hooks, forget hooks, and cooperative donors first.
+        self.node_state.unregister_lane_forget_hook(self.lane_id);
         self.node_state.unregister_lane_models(self.lane_id);
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
             Vec::new()
@@ -2349,6 +2397,17 @@ impl ExecutorSession {
         let vram_authority = node_state.vram_authority();
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let shared_flux2_vae = node_state.shared_flux2_vae();
+        let prepared = Arc::new(Mutex::new(PreparedState::default()));
+        let prepared_for_forget = Arc::clone(&prepared);
+        node_state.register_lane_forget_hook(
+            lane_id,
+            Arc::new(move |project: &str| {
+                prepared_for_forget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forget_project(project)
+            }),
+        );
         Self {
             config,
             started: false,
@@ -2362,14 +2421,11 @@ impl ExecutorSession {
             shared_gpu: false,
             constructions: BTreeMap::new(),
             weightless_constructions: BTreeMap::new(),
-            prepared_apps: BTreeMap::new(),
-            prepared_quantize: BTreeMap::new(),
-            prepared_project_scopes: BTreeMap::new(),
+            prepared,
             requested_attention_pins: BTreeMap::new(),
             app_registry: AppRegistry::default_builtin(),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
-            wasm_prepared: BTreeMap::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
             child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
@@ -2863,9 +2919,10 @@ impl ExecutorSession {
     /// `cuda_context_poisoned` IPC reply frame (`cl-1415` / RB-1).
     fn poison_cuda_context_for(&mut self, devices: &[i32], reason: &str) {
         self.node_state.mark_devices_cuda_poisoned(devices, reason);
-        self.prepared_apps.clear();
-        self.prepared_quantize.clear();
-        self.prepared_project_scopes.clear();
+        self.prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
         self.prewarm.stop_without_join();
         tracing::error!(
             lane_id = self.lane_id,
@@ -2998,25 +3055,15 @@ impl ExecutorSession {
     }
 
     fn on_forget_project(&mut self, project: &str) -> Frame {
-        let (stage_memo_dropped, pre_encode_dropped) = self.node_state.forget_project(project);
-        let doomed_reqs: Vec<String> = self
-            .prepared_project_scopes
-            .iter()
-            .filter_map(|(req_id, scope)| (scope == project).then_some(req_id.clone()))
-            .collect();
-        for req_id in &doomed_reqs {
-            self.prepared_project_scopes.remove(req_id);
-            self.prepared_apps.remove(req_id);
-            self.prepared_quantize.remove(req_id);
-            self.wasm_prepared.remove(req_id);
-        }
+        let (stage_memo_dropped, pre_encode_dropped, prepared_dropped) =
+            self.node_state.forget_project(project);
         tracing::info!(
             lane_id = self.lane_id,
             project = %project,
             stage_memo_dropped,
             pre_encode_dropped,
-            prepared_dropped = doomed_reqs.len(),
-            "evicted project-scoped daemon caches on ForgetProject"
+            prepared_dropped,
+            "evicted project-scoped daemon caches and lane preparations on ForgetProject"
         );
         Frame {
             reply: "forget_project".into(),
@@ -3026,7 +3073,7 @@ impl ExecutorSession {
                 "project": project,
                 "stage_memo_dropped": stage_memo_dropped,
                 "pre_encode_dropped": pre_encode_dropped,
-                "prepared_dropped": doomed_reqs.len(),
+                "prepared_dropped": prepared_dropped,
             }),
             ..Frame::default()
         }
@@ -3248,7 +3295,11 @@ impl ExecutorSession {
             .or_else(|| self.config.wasm_sha256.clone());
         self.wasm_plugin = None;
         self.wasm_constructions.clear();
-        self.wasm_prepared.clear();
+        self.prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wasm
+            .clear();
         if self.config.isolated_custom_gpu_kernel_worker && wasm_path.is_none() {
             self.started = false;
             return refusal(
@@ -4009,7 +4060,10 @@ impl ExecutorSession {
         if let Some(scope) = prep.project_scope.as_deref().filter(|s| !s.is_empty()) {
             self.node_state.record_project_scope(scope);
             if !prep.request_id.is_empty() {
-                self.prepared_project_scopes
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .project_scopes
                     .insert(prep.request_id.clone(), scope.to_owned());
             }
         }
@@ -4041,19 +4095,23 @@ impl ExecutorSession {
             }
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
             let request_id = prep.request_id;
-            self.wasm_prepared.insert(
-                request_id.clone(),
-                PreparedWasmCall {
-                    construction: prep.construction,
-                    entrypoint: prep.entrypoint,
-                    payload: if prep.payload.0.is_null() {
-                        json!({})
-                    } else {
-                        prep.payload.0
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wasm
+                .insert(
+                    request_id.clone(),
+                    PreparedWasmCall {
+                        construction: prep.construction,
+                        entrypoint: prep.entrypoint,
+                        payload: if prep.payload.0.is_null() {
+                            json!({})
+                        } else {
+                            prep.payload.0
+                        },
+                        cancelled,
                     },
-                    cancelled,
-                },
-            );
+                );
             return Frame {
                 reply: "prepare_request".into(),
                 ok: true,
@@ -4122,14 +4180,18 @@ impl ExecutorSession {
             if !req.recipe.is_empty() {
                 features.insert("recipe".into(), Value::from(req.recipe.clone()));
             }
-            self.prepared_quantize.insert(
-                prep.request_id.clone(),
-                PreparedQuantize {
-                    construction: prep.construction,
-                    req,
-                    cancelled,
-                },
-            );
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quantize
+                .insert(
+                    prep.request_id.clone(),
+                    PreparedQuantize {
+                        construction: prep.construction,
+                        req,
+                        cancelled,
+                    },
+                );
             return Frame {
                 reply: "prepare_request".into(),
                 ok: true,
@@ -4217,18 +4279,22 @@ impl ExecutorSession {
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            self.prepared_apps.insert(
-                prep.request_id.clone(),
-                PreparedModelAppCall {
-                    construction: prep.construction,
-                    request: prep_req.request,
-                    geometry: prep_req.geometry,
-                    adjustments: prep_req.adjustments,
-                    pre_encode_query: prep_req.pre_encode_query,
-                    variant_name: prep_req.variant_name,
-                    cancelled,
-                },
-            );
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .insert(
+                    prep.request_id.clone(),
+                    PreparedModelAppCall {
+                        construction: prep.construction,
+                        request: prep_req.request,
+                        geometry: prep_req.geometry,
+                        adjustments: prep_req.adjustments,
+                        pre_encode_query: prep_req.pre_encode_query,
+                        variant_name: prep_req.variant_name,
+                        cancelled,
+                    },
+                );
             return make_prepare_ok(prep.request_id, prep_req.features);
         }
 
@@ -4249,7 +4315,12 @@ impl ExecutorSession {
     ) -> io::Result<Frame> {
         let t0 = Instant::now();
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let prepared = self.wasm_prepared.remove(&invoke.request_id);
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wasm
+            .remove(&invoke.request_id);
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
@@ -4792,36 +4863,34 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        let mut cancelled_construction = None;
-        if let Some(prep) = self.prepared_apps.remove(request_id) {
-            cancelled_construction = Some(prep.construction);
-        }
+        let clear_construction_handover = {
+            let mut prep = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cancelled_construction = None;
+            if let Some(p) = prep.apps.remove(request_id) {
+                cancelled_construction = Some(p.construction);
+            }
+            if let Some(p) = prep.quantize.remove(request_id) {
+                cancelled_construction.get_or_insert(p.construction);
+            }
+            if let Some(p) = prep.wasm.remove(request_id) {
+                cancelled_construction.get_or_insert(p.construction);
+            }
+            prep.project_scopes.remove(request_id);
+            cancelled_construction.filter(|construction| {
+                !prep.apps.values().any(|p| p.construction == *construction)
+                    && !prep
+                        .quantize
+                        .values()
+                        .any(|p| p.construction == *construction)
+                    && !prep.wasm.values().any(|p| p.construction == *construction)
+            })
+        };
         self.requested_attention_pins.remove(request_id);
-        if let Some(prep) = self.prepared_quantize.remove(request_id) {
-            cancelled_construction.get_or_insert(prep.construction);
-        }
-        if let Some(prep) = self.wasm_prepared.remove(request_id) {
-            cancelled_construction.get_or_insert(prep.construction);
-        }
         self.preview_deadlines.remove(request_id);
         self.prewarm.clear_handover_for_request(request_id);
-        if let Some(construction) = cancelled_construction {
-            let still_prepared = self
-                .prepared_apps
-                .values()
-                .any(|p| p.construction == construction)
-                || self
-                    .prepared_quantize
-                    .values()
-                    .any(|p| p.construction == construction)
-                || self
-                    .wasm_prepared
-                    .values()
-                    .any(|p| p.construction == construction);
-            if !still_prepared {
-                self.prewarm
-                    .clear_handover_for_request(&format!("construction:{construction}"));
-            }
+        if let Some(construction) = clear_construction_handover {
+            self.prewarm
+                .clear_handover_for_request(&format!("construction:{construction}"));
         }
     }
 
@@ -5706,9 +5775,10 @@ impl ExecutorSession {
             }
             self.weightless_constructions.remove(name);
             self.wasm_constructions.remove(name);
-            self.prepared_apps.retain(|_, p| p.construction != *name);
-            self.prepared_quantize.retain(|_, p| p.construction != *name);
-            self.wasm_prepared.retain(|_, p| p.construction != *name);
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_excluding_construction(name);
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if self.constructions.is_empty() {
@@ -6033,7 +6103,12 @@ impl ExecutorSession {
         // compiled-in Ulysses multi-rank pipeline (`unsupported_multi_gpu`, checking raw
         // `Start.devices` token count before collapsing against `CUDA_VISIBLE_DEVICES`).
         let is_quantize = invoke.entrypoint == api::interface::RECIPES
-            || self.prepared_quantize.contains_key(&invoke.request_id);
+            || self
+                .prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quantize
+                .contains_key(&invoke.request_id);
         let target_family: Option<&str> = if self.wasm_plugin.is_some() || is_quantize {
             None
         } else {
@@ -6061,8 +6136,10 @@ impl ExecutorSession {
         ) {
             Ok(resolved) => resolved,
             Err(err) => {
-                self.prepared_apps.remove(&invoke.request_id);
-                self.prepared_quantize.remove(&invoke.request_id);
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_request(&invoke.request_id);
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 let (code, message) = match err {
                     InvokeDeviceError::InvalidTargetDevices(msg) => ("invalid_target_devices", msg),
@@ -6092,13 +6169,21 @@ impl ExecutorSession {
             .project_scope
             .clone()
             .filter(|s| !s.is_empty())
-            .or_else(|| self.prepared_project_scopes.remove(&invoke.request_id));
+            .or_else(|| {
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .project_scopes
+                    .remove(&invoke.request_id)
+            });
         if let Some(ref scope) = invoke_project_scope {
             self.node_state.record_project_scope(scope);
         }
         if !target_devs.is_empty() && self.node_state.any_device_cuda_poisoned(&target_devs) {
-            self.prepared_apps.remove(&invoke.request_id);
-            self.prepared_quantize.remove(&invoke.request_id);
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_request(&invoke.request_id);
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let reason = self
                 .node_state
@@ -6127,8 +6212,13 @@ impl ExecutorSession {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let prepared_app = self.prepared_apps.remove(&invoke.request_id);
-        let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
+        let (prepared_app, prepared_quantize) = {
+            let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            let app = prepared.apps.remove(&invoke.request_id);
+            let quantize = prepared.quantize.remove(&invoke.request_id);
+            prepared.project_scopes.remove(&invoke.request_id);
+            (app, quantize)
+        };
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
@@ -12980,8 +13070,9 @@ mod tests {
             ))
             .unwrap();
         assert!(prep.ok, "prepare upscale failed: {prep:?}");
-        let prepared = session
-            .prepared_apps
+        let prepared_guard = session.prepared.lock().unwrap();
+        let prepared = prepared_guard
+            .apps
             .get("req-h3-up-1")
             .expect("prepared upscale entry");
         let up_req = match prepared
@@ -13004,6 +13095,7 @@ mod tests {
                 .len(),
             2
         );
+        drop(prepared_guard);
 
         // 2. PrepareRequest with entrypoint="upscale" rejects missing `video` loudly.
         let bad_prep = session
@@ -17977,6 +18069,80 @@ mod tests {
             coord.retained_count(),
             0,
             "explicit VRAM-pressure cancellation must clear handover grace and drop retained slabs"
+        );
+    }
+
+    #[test]
+    fn forget_project_on_control_session_evicts_sibling_lane_prepared_requests() {
+        let node_state = crate::node_daemon::NodeDaemonState::new(&[0, 1]);
+        let mut control = ExecutorSession::new_in_daemon(
+            ServerConfig::default(),
+            Arc::clone(&node_state),
+            0,
+            None,
+        );
+        let child_lane_id = node_state.allocate_lane_id();
+        let child_lane = ExecutorSession::new_in_daemon(
+            ServerConfig::default(),
+            Arc::clone(&node_state),
+            child_lane_id,
+            Some("cuda:0".into()),
+        );
+        // Simulate two prepared requests queued on the idle child lane: one for `proj-secret`
+        // and one for `proj-keep`.
+        {
+            let mut prep = child_lane.prepared.lock().unwrap();
+            prep.project_scopes
+                .insert("req-secret".into(), "proj-secret".into());
+            prep.apps.insert(
+                "req-secret".into(),
+                PreparedModelAppCall {
+                    construction: "flux2".into(),
+                    request: Box::new(42u32),
+                    geometry: None,
+                    adjustments: Vec::new(),
+                    pre_encode_query: None,
+                    variant_name: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            prep.project_scopes
+                .insert("req-keep".into(), "proj-keep".into());
+            prep.apps.insert(
+                "req-keep".into(),
+                PreparedModelAppCall {
+                    construction: "flux2".into(),
+                    request: Box::new(99u32),
+                    geometry: None,
+                    adjustments: Vec::new(),
+                    pre_encode_query: None,
+                    variant_name: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+            );
+        }
+        node_state.record_project_scope("proj-secret");
+        node_state.record_project_scope("proj-keep");
+
+        // Sending ForgetProject on the daemon CONTROL session must evict the child lane's
+        // `proj-secret` prepared state while preserving `proj-keep`.
+        let reply = control.on_forget_project("proj-secret");
+        assert!(reply.ok && reply.quiescent);
+        assert_eq!(reply.fields["prepared_dropped"], 1);
+
+        let prep = child_lane.prepared.lock().unwrap();
+        assert!(
+            !prep.apps.contains_key("req-secret"),
+            "proj-secret prepared_apps entry on child lane must be evicted"
+        );
+        assert!(!prep.project_scopes.contains_key("req-secret"));
+        assert!(
+            prep.apps.contains_key("req-keep"),
+            "unrelated project's prepared_apps entry must remain intact"
+        );
+        assert_eq!(
+            prep.project_scopes.get("req-keep").map(String::as_str),
+            Some("proj-keep")
         );
     }
 }
