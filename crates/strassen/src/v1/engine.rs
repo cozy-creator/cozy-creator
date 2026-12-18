@@ -22,34 +22,39 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
-use crate::kernels::SmArch;
+use crate::kernels::{QuantLane, SmArch};
+#[cfg(any(feature = "cuda", test))]
+use crate::models::BlockGroupKind;
+use crate::raw_weights::BlockRegionLayout;
 use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::v1::adapter::{
+    LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
+    choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
+};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
+use crate::cuda_ffi::varena_bridge::{
+    VarenaUploadContext, commit_completed, map_varena_err, prefetch_region_on, release_pin_fenced,
+    use_region_on,
+};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
-    CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, PinnedDtoHBatch, StrassenConvVaeOps,
-    StrassenKernelOps, StreamHandle, VmmScratchSlab,
+    CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, PinnedDtoHBatch, PinnedHostBuf,
+    StrassenConvVaeOps, StrassenKernelOps, StreamHandle, VmmScratchSlab,
 };
-#[cfg(feature = "cuda")]
-use crate::kernels::QuantLane;
 #[cfg(feature = "cuda")]
 use crate::v1::adapter::{LoraDelta, QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
 use crate::nccl_ffi::{NcclDataType, NcclWorld};
-#[cfg(feature = "cuda")]
-use crate::models::BlockGroupKind;
 #[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
@@ -861,6 +866,530 @@ impl VmmPlanRegistry {
     }
 }
 
+/// Copy-on-write quantized-LoRA VRAM profile for a single model + GPU tier with 1-for-1 base-slab
+/// host-RAM eviction (`perf/cow-lora-host-evict`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CowBakeVramProfile {
+    /// Net steady-state extra VRAM above the un-adapted base model (always `0` once shadowed
+    /// base `varena::Region`s are evicted immediately after baking).
+    pub steady_state_net_extra_bytes: u64,
+    /// Peak transient extra VRAM while baking one block (`R_base[i]` + `R_baked[i]` coexist only
+    /// until `R_base[i].evict_idle(true)` immediately after sync).
+    pub transient_bake_overhead_bytes: u64,
+    /// Resident weight VRAM during steady-state denoise (`min(model_bytes, weight_window)`).
+    pub steady_state_weight_vram_bytes: u64,
+    /// Whether 100% of baked blocks stay simultaneously resident during denoise (zero streaming
+    /// evictions) vs streaming cleanly through `varena`'s Belady + host-RAM capture loop.
+    pub full_resident_during_denoise: bool,
+    /// Whether 100% of all LoRA-targeted quantized layers bake (true whenever a single bake pair
+    /// `2 * max_block_bytes` fits inside the available VRAM weight window).
+    pub all_layers_bake: bool,
+}
+
+/// Compute the deterministic CoW quantized-LoRA VRAM profile for any GPU tier (`12..192 GiB`).
+#[allow(dead_code)]
+pub(crate) fn compute_cow_bake_vram_profile(
+    total_vram_bytes: u64,
+    driver_context_bytes: u64,
+    activation_scratch_bytes: u64,
+    total_model_weight_bytes: u64,
+    max_block_bytes: u64,
+) -> CowBakeVramProfile {
+    let weight_window = total_vram_bytes
+        .saturating_sub(driver_context_bytes)
+        .saturating_sub(activation_scratch_bytes);
+    let all_layers_bake = weight_window >= max_block_bytes.saturating_mul(2);
+    let full_resident_during_denoise =
+        weight_window >= total_model_weight_bytes.saturating_add(max_block_bytes);
+    CowBakeVramProfile {
+        steady_state_net_extra_bytes: 0,
+        transient_bake_overhead_bytes: max_block_bytes,
+        steady_state_weight_vram_bytes: total_model_weight_bytes.min(weight_window),
+        full_resident_during_denoise,
+        all_layers_bake,
+    }
+}
+
+/// Canonical active-LoRA fingerprint (`0` reserved strictly for empty `LoraSet`).
+#[inline]
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn active_lora_overlay_fingerprint(loras: &LoraSet) -> u64 {
+    if loras.is_empty() {
+        0
+    } else {
+        let fp = loras.fingerprint();
+        if fp == 0 { 1 } else { fp }
+    }
+}
+
+/// One validated quantizable tensor inside a `BlockRegionLayout` eligible for CoW GPU LoRA baking.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BakedTensorTargetSpec {
+    pub key: String,
+    pub lora_target: String,
+    pub lane: QuantLane,
+    pub n: usize,
+    pub k: usize,
+    pub weight_offset: u64,
+    pub scale_offset: u64,
+    pub scale2_offset: Option<u64>,
+}
+
+/// Inspect `layout` and select every 2D quantizable tensor eligible for copy-on-write quantized
+/// LoRA baking (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) under `(loras, policy, arch, support)`.
+///
+/// Pure, deterministic validation shared by live CUDA baking and offline unit tests:
+/// - Non-linear tensors (RMSNorm/LayerNorm/bias) are skipped here and preserved verbatim via D2D
+///   copy into the CoW `varena::Region`.
+/// - DoRA deltas, unsupported lanes, or unaligned `k` dimensions are skipped cleanly so those
+///   specific tensors fall back to `LiveLowRank` without aborting sibling tensors in the block.
+/// - Mismatched adapter shapes or non-finite scales fail loudly with `Error::Weights`.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn select_baked_overlay_targets(
+    layout: &BlockRegionLayout,
+    loras: &LoraSet,
+    policy: &QuantPolicy,
+    arch: SmArch,
+    support: QuantBakeSupport,
+) -> Result<Vec<BakedTensorTargetSpec>> {
+    if loras.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut targets = Vec::new();
+    for t in &layout.tensors {
+        if t.logical_shape.len() != 2 {
+            continue;
+        }
+        let n = usize::try_from(t.logical_shape[0]).unwrap_or(0);
+        let k = usize::try_from(t.logical_shape[1]).unwrap_or(0);
+        if n == 0 || k == 0 {
+            continue;
+        }
+        let effective_lane = policy.resolve_lane(&t.key, t.lane, arch);
+        if !support.supports_lane(effective_lane) {
+            continue;
+        }
+        let mode = choose_lora_execution_mode(effective_lane, loras.has_dora(), 20, 1, support);
+        if mode != LoraExecutionMode::EagerBake {
+            continue;
+        }
+        match effective_lane {
+            QuantLane::Fp8Rowwise => {}
+            QuantLane::Int8ConvRot => {
+                if !k.is_multiple_of(256) {
+                    continue;
+                }
+            }
+            QuantLane::Nvfp4 => {
+                if !k.is_multiple_of(16) {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        let lora_target = canonicalize_module_key(&t.key);
+        let deltas = loras.unbaked_deltas_for(&lora_target);
+        if deltas.is_empty() {
+            continue;
+        }
+        let mut has_dora_delta = false;
+        for delta in &deltas {
+            if delta.dora_magnitude.is_some() {
+                has_dora_delta = true;
+                break;
+            }
+            if delta.in_features != k || delta.out_features != n {
+                return Err(Error::Weights(format!(
+                    "quantized LoRA bake {:?} shape [{}, {}] does not match weight {:?} [{n}, {k}]",
+                    delta.adapter_name, delta.out_features, delta.in_features, t.key
+                )));
+            }
+            if !delta.effective_scale.is_finite() {
+                return Err(Error::Weights(format!(
+                    "quantized LoRA bake {:?} has non-finite effective_scale {}",
+                    delta.adapter_name, delta.effective_scale
+                )));
+            }
+        }
+        if has_dora_delta {
+            continue;
+        }
+        let Some(weight_part) = t
+            .parts
+            .iter()
+            .find(|p| p.role.is_empty() || p.role == "weight")
+            .or_else(|| t.parts.first())
+        else {
+            continue;
+        };
+        let Some(scale_part) = t.parts.iter().find(|p| p.role == "scale") else {
+            continue;
+        };
+        let scale2_offset = if effective_lane == QuantLane::Nvfp4 {
+            let Some(s2) = t.parts.iter().find(|p| p.role == "scale_2") else {
+                continue;
+            };
+            Some(s2.region_offset)
+        } else {
+            None
+        };
+        targets.push(BakedTensorTargetSpec {
+            key: t.key.clone(),
+            lora_target,
+            lane: effective_lane,
+            n,
+            k,
+            weight_offset: weight_part.region_offset,
+            scale_offset: scale_part.region_offset,
+            scale2_offset,
+        });
+    }
+    Ok(targets)
+}
+
+/// Active residency guard for either a base `BoundBlockRegion` or a copy-on-write
+/// `BakedBlockOverlay` `varena::Region`, releasing via stream-fenced `release_pin_fenced` on drop.
+#[cfg(feature = "cuda")]
+pub struct ActiveWeightPin(ActiveWeightPinInner);
+
+#[cfg(feature = "cuda")]
+enum ActiveWeightPinInner {
+    Base(#[allow(dead_code)] ActiveRegionPin),
+    Baked {
+        pin: Option<varena::Pin>,
+        stream: StreamHandle,
+    },
+}
+
+#[cfg(feature = "cuda")]
+impl ActiveWeightPin {
+    #[inline]
+    pub(crate) fn from_base(pin: ActiveRegionPin) -> Self {
+        Self(ActiveWeightPinInner::Base(pin))
+    }
+
+    #[inline]
+    pub(crate) fn from_baked_pin(pin: varena::Pin, stream: StreamHandle) -> Self {
+        Self(ActiveWeightPinInner::Baked {
+            pin: Some(pin),
+            stream,
+        })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for ActiveWeightPin {
+    fn drop(&mut self) {
+        if let ActiveWeightPinInner::Baked { pin, stream } = &mut self.0
+            && let Some(p) = pin.take()
+        {
+            release_pin_fenced(p, *stream);
+        }
+    }
+}
+
+/// Host-RAM backing for a copy-on-write GPU-baked `varena::Region` overlay, populated lazily
+/// strictly before first eviction (0 B host RAM when the model fits in VRAM!).
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+enum BakedOverlayHostBuf {
+    /// Budgeted page-locked host RAM (`GlobalPinnedHostBudget`, ~50 GB/s async `Fill::into_async`).
+    Pinned(Arc<PinnedHostBuf>),
+    /// Host-admitted pageable fallback (~30-40 GB/s via `VarenaUploadContext` double-buffered staging).
+    Pageable(Arc<Vec<u8>>),
+}
+
+#[cfg(feature = "cuda")]
+struct BakedOverlayHostState {
+    host_buf: Mutex<Option<BakedOverlayHostBuf>>,
+    has_host_buf: AtomicBool,
+    initial_gpu_populate: AtomicBool,
+    unbacked_evicted: AtomicBool,
+}
+
+#[cfg(feature = "cuda")]
+impl BakedOverlayHostState {
+    fn new() -> Self {
+        Self {
+            host_buf: Mutex::new(None),
+            has_host_buf: AtomicBool::new(false),
+            initial_gpu_populate: AtomicBool::new(true),
+            unbacked_evicted: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn has_host_buf(&self) -> bool {
+        self.has_host_buf.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_unbacked_evicted(&self) -> bool {
+        self.unbacked_evicted.load(Ordering::Acquire)
+    }
+
+    fn set_host_buf(&self, buf: BakedOverlayHostBuf) {
+        let mut guard = self.host_buf.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(buf);
+        self.has_host_buf.store(true, Ordering::Release);
+        self.unbacked_evicted.store(false, Ordering::Release);
+    }
+
+    fn get_host_buf(&self) -> Option<BakedOverlayHostBuf> {
+        self.host_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// `varena::Source` backing a copy-on-write GPU-baked weight block (`BakedBlockOverlay`).
+///
+/// - On initial populate (`initial_gpu_populate == true`): commits the freshly mapped VMM region
+///   immediately so the caller populates it directly on GPU via `dtod_on_stream` +
+///   `strassen_lora_bake_*` (0 B host RAM allocated on large VRAM cards).
+/// - On first eviction (either via `varena::reclaim` during 12-24 GiB streaming or via
+///   `Engine::reclaim_own_vmm_weights_deficit` during DiT<->VAE swaps): lazily D2H-captures the
+///   baked bytes into budgeted `PinnedHostBuf` (evicting stale shadowed base slabs first), falling
+///   back to host-admitted pageable `Vec<u8>` or clean on-demand re-bake if host RAM is critically
+///   tight.
+/// - On subsequent refills: streams asynchronously over PCIe H2D DMA (`fill_from_pinned` /
+///   `fill_from_pageable`) with full `varena-ahead` overlap and zero re-baking.
+#[cfg(feature = "cuda")]
+struct BakedOverlaySource {
+    upload: Arc<VarenaUploadContext>,
+    driver: Arc<CudaDriver>,
+    context: ContextHandle,
+    copy_stream: StreamHandle,
+    state: Arc<BakedOverlayHostState>,
+    alloc_len: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl varena::Source for BakedOverlaySource {
+    fn fill(
+        &self,
+        fill: varena::Fill,
+        consumer: Option<u64>,
+    ) -> varena::Result<Option<varena::Pin>> {
+        if self.state.initial_gpu_populate.swap(false, Ordering::AcqRel) {
+            let pin = commit_completed(fill)?;
+            return Ok(Some(pin));
+        }
+        match self.state.get_host_buf() {
+            Some(BakedOverlayHostBuf::Pinned(buf)) => {
+                self.upload.fill_from_pinned(fill, buf, consumer)
+            }
+            Some(BakedOverlayHostBuf::Pageable(bytes)) => {
+                self.upload.fill_from_pageable(fill, &bytes)
+            }
+            None => Err(varena::Error::Source {
+                status: -1,
+                detail: "copy-on-write baked overlay was evicted without host backing".into(),
+                bytes: self.alloc_len as u64,
+            }),
+        }
+    }
+
+    fn ahead(&self) -> bool {
+        self.upload.is_ahead_enabled() && self.state.has_host_buf()
+    }
+
+    fn capture_before_evict(&self, pin: &varena::Pin) -> varena::Result<()> {
+        if self.state.has_host_buf() {
+            return Ok(());
+        }
+        let bytes = pin.len();
+        if bytes == 0 {
+            return Ok(());
+        }
+        let pinned_budget = crate::raw_weights::global_pinned_host_budget();
+        if pinned_budget.remaining_bytes() < bytes {
+            let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(bytes, None);
+        }
+        if crate::raw_weights::live_host_admission_allows_pin(bytes) {
+            if let Ok(_ctx) = self.driver.push_context(self.context) {
+                let mut batch = PinnedDtoHBatch::new(Arc::clone(&self.driver), self.copy_stream);
+                if let Ok(true) =
+                    batch.alloc_and_enqueue_budgeted(pin.ptr(), bytes, pinned_budget, ())
+                    && let Ok(mut captured) = batch.finish()
+                    && let Some((buf, ())) = captured.pop()
+                {
+                    self.state.set_host_buf(BakedOverlayHostBuf::Pinned(Arc::new(buf)));
+                    return Ok(());
+                }
+            }
+            // Fallback when GlobalPinnedHostBudget (<=16 GiB) is full but host RAM still has
+            // >= 6 GiB free headroom: spill baked block into pageable host RAM (30-40 GB/s via
+            // double-buffered staging) so 12-24 GiB streaming never has to re-bake per step.
+            let mut pageable = vec![0u8; bytes];
+            if pin
+                .copy_to_host_on_stream(&mut pageable, self.copy_stream.as_u64())
+                .is_ok()
+            {
+                self.state
+                    .set_host_buf(BakedOverlayHostBuf::Pageable(Arc::new(pageable)));
+                return Ok(());
+            }
+        }
+        // Extreme low-host-RAM safety floor: allow eviction without host OOM; next access will
+        // re-bake cleanly into the same stable VA from immutable base weights.
+        self.state.unbacked_evicted.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Copy-on-write `varena::Region` overlay shadowing an immutable base `BoundBlockRegion` for one
+/// active `LoraSet::fingerprint()`.
+///
+/// Mirrors the exact `BlockRegionLayout` and byte offsets of the base region (preserving norms,
+/// biases, and unbaked tensors verbatim via fast GPU D2D copy while baking all EagerBake-eligible
+/// quantized linears in-place inside this private `varena::Region`). Immediately after baking, the
+/// shadowed base `varena::Region`'s GPU physical pages are evicted (`1-for-1` swap -> `~0 B` net
+/// extra VRAM), while base host/disk backing stays 100% pure for lossless `0 ULP` LoRA detach.
+#[cfg(feature = "cuda")]
+pub(crate) struct BakedBlockOverlay {
+    pub(crate) group: String,
+    pub(crate) lora_fingerprint: u64,
+    pub(crate) layout: BlockRegionLayout,
+    pub(crate) region: Arc<varena::Region>,
+    pub(crate) baked_tensors: HashSet<(String, QuantLane)>,
+    host_state: Arc<BakedOverlayHostState>,
+    tensor_offsets: BTreeMap<String, u64>,
+    tensor_part_offsets: BTreeMap<(String, String), u64>,
+    tensor_lanes: BTreeMap<String, QuantLane>,
+    pub(crate) is_pinned_shared: bool,
+    alloc_len: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl BakedBlockOverlay {
+    fn build_maps(
+        layout: &BlockRegionLayout,
+    ) -> (
+        BTreeMap<String, u64>,
+        BTreeMap<(String, String), u64>,
+        BTreeMap<String, QuantLane>,
+    ) {
+        let mut primary = BTreeMap::new();
+        let mut parts = BTreeMap::new();
+        let mut lanes = BTreeMap::new();
+        for t in &layout.tensors {
+            lanes.insert(t.key.clone(), t.lane);
+            for p in &t.parts {
+                parts.insert((t.key.clone(), p.role.clone()), p.region_offset);
+            }
+            if let Some(p) = t
+                .parts
+                .iter()
+                .find(|p| p.role.is_empty() || p.role == "weight")
+            {
+                primary.insert(t.key.clone(), p.region_offset);
+            } else if let Some(p) = t.parts.first() {
+                primary.insert(t.key.clone(), p.region_offset);
+            }
+        }
+        (primary, parts, lanes)
+    }
+
+    #[inline]
+    pub(crate) fn stable_va(&self) -> CuDevicePtr {
+        self.region.ptr()
+    }
+
+    #[inline]
+    pub(crate) fn alloc_len(&self) -> usize {
+        self.alloc_len
+    }
+
+    #[inline]
+    pub(crate) fn is_tensor_baked(&self, key: &str, lane: QuantLane) -> bool {
+        self.baked_tensors.contains(&(key.to_owned(), lane))
+    }
+
+    #[inline]
+    pub(crate) fn has_host_buf(&self) -> bool {
+        self.host_state.has_host_buf()
+    }
+
+    #[inline]
+    pub(crate) fn is_unbacked_evicted(&self) -> bool {
+        self.host_state.is_unbacked_evicted()
+    }
+
+    #[inline]
+    pub(crate) fn is_pinned_ready(&self) -> bool {
+        self.region.is_pinned_ready()
+    }
+
+    pub(crate) fn needs_pinned_host_capture(&self) -> Option<usize> {
+        if self.host_state.has_host_buf() {
+            return None;
+        }
+        if !self.region.holds_contents() {
+            return None;
+        }
+        Some(self.alloc_len)
+    }
+
+    pub(crate) fn attach_captured_pinned_buf(&self, buf: PinnedHostBuf) {
+        self.host_state
+            .set_host_buf(BakedOverlayHostBuf::Pinned(Arc::new(buf)));
+        self.region.set_evict_capture_needed(false);
+    }
+
+    pub(crate) fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
+        let off = self.tensor_offsets.get(key).copied().ok_or_else(|| {
+            Error::Weights(format!(
+                "tensor {key:?} not bound in baked overlay {:?}",
+                self.group
+            ))
+        })?;
+        Ok(self.stable_va() + off)
+    }
+
+    pub(crate) fn tensor_part_va(&self, key: &str, role: &str) -> Result<CuDevicePtr> {
+        let off = self
+            .tensor_part_offsets
+            .get(&(key.to_owned(), role.to_owned()))
+            .copied()
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "tensor {key:?} part {role:?} not bound in baked overlay {:?}",
+                    self.group
+                ))
+            })?;
+        Ok(self.stable_va() + off)
+    }
+
+    pub(crate) fn tensor_lane(&self, key: &str) -> Option<QuantLane> {
+        self.tensor_lanes.get(key).copied()
+    }
+
+    pub(crate) fn tensor_primary_bytes(&self, key: &str) -> Option<u64> {
+        let t = self.layout.tensors.iter().find(|t| t.key == key)?;
+        t.parts
+            .iter()
+            .find(|p| p.role.is_empty() || p.role == "weight")
+            .or_else(|| t.parts.first())
+            .map(|p| p.length)
+    }
+
+    pub(crate) fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveWeightPin> {
+        let pin = use_region_on(&self.region, stream)?;
+        Ok(ActiveWeightPin::from_baked_pin(pin, stream))
+    }
+
+    pub(crate) fn try_prefetch_pin(&self, stream: StreamHandle) -> Result<Option<ActiveWeightPin>> {
+        let Some(pin) = prefetch_region_on(&self.region, stream)? else {
+            return Ok(None);
+        };
+        Ok(Some(ActiveWeightPin::from_baked_pin(pin, stream)))
+    }
+}
+
 /// Copy-on-write baked quantized weight overlay (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) held in
 /// private `DeviceBuf` allocations so immutable/shared `varena` base weight regions are NEVER
 /// mutated in place. Dropping this entry reverts cleanly to base weights with `0` ULP drift.
@@ -920,14 +1449,24 @@ pub(crate) struct CudaEngineInner {
     /// Centralized step/engine-scoped VMM pins acquired automatically by `resolve_va` /
     /// `resolve_weight_part_va` whenever an unpinned `BoundBlockRegion` (e.g. a `PinnedModule`
     /// that did not explicitly call `.acquire_pin(ctx)`) is accessed after `reclaim_own_vmm_weights`.
-    /// Declared strictly BEFORE `weight_regions` and `runtime` for safe teardown order.
-    auto_pinned_regions: Mutex<HashMap<String, ActiveRegionPin>>,
+    /// Declared strictly BEFORE `baked_block_overlays`, `weight_regions`, and `runtime` for safe
+    /// teardown order.
+    auto_pinned_regions: Mutex<HashMap<String, ActiveWeightPin>>,
     /// Weight group names whose auto-pins were released by `release_ephemeral_buffers`
     /// or `reclaim_own_vmm_weights` while captured graphs may still exist;
     /// re-pinned automatically by `launch_graph` before `cuGraphLaunch`.
     evicted_auto_pin_groups: Mutex<HashSet<String>>,
     auto_pins_evicted: AtomicBool,
     capturing: AtomicBool,
+    /// Active `LoraSet` fingerprint (`0` when no runtime LoRAs are active) governing
+    /// `baked_block_overlays`. Checked lock-free via 1 atomic load on `resolve_va` hot path.
+    active_baked_fp: AtomicU64,
+    /// Copy-on-write `varena::Region` overlays shadowing base `weight_regions` with quantized
+    /// LoRAs baked in-place so shadowed base regions evict immediately (`~0 B` net extra VRAM)
+    /// and stable VAs survive DiT<->VAE transitions without graph recapture.
+    baked_block_overlays: Mutex<HashMap<String, Arc<BakedBlockOverlay>>>,
+    /// Negative cache of `(group, lora_fingerprint)` pairs verified to have zero EagerBake targets.
+    baked_block_no_targets: Mutex<HashSet<(String, u64)>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
     vmm_plans: VmmPlanRegistry,
     graph_slots: Mutex<GraphSlotTable>,
@@ -958,6 +1497,12 @@ impl Drop for CudaEngineInner {
             rt.destroy_block_graphs();
         }
         self.release_auto_pinned_regions(false);
+        if let Ok(mut overlays) = self.baked_block_overlays.lock() {
+            for overlay in overlays.values() {
+                overlay.region.set_evict_capture_needed(false);
+            }
+            overlays.clear();
+        }
         self.varena_upload.set_ahead_enabled(false);
         let _ = self.varena_upload.sync_copy_stream();
     }
@@ -1302,6 +1847,9 @@ impl Engine {
                 evicted_auto_pin_groups: Mutex::new(HashSet::new()),
                 auto_pins_evicted: AtomicBool::new(false),
                 capturing: AtomicBool::new(false),
+                active_baked_fp: AtomicU64::new(0),
+                baked_block_overlays: Mutex::new(HashMap::new()),
+                baked_block_no_targets: Mutex::new(HashSet::new()),
                 weight_regions: Mutex::new(HashMap::new()),
                 vmm_plans: VmmPlanRegistry::default(),
                 graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
@@ -1837,46 +2385,84 @@ impl Engine {
             let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
             let _ = cuda.varena_upload.sync_copy_stream();
             cuda.release_auto_pinned_regions(true);
-            let bounds: Vec<Arc<BoundBlockRegion>> = {
+            enum EvictableRegion {
+                Base(Arc<BoundBlockRegion>),
+                Baked(Arc<BakedBlockOverlay>),
+            }
+
+            let mut evictables: Vec<EvictableRegion> = {
                 let map = cuda
                     .weight_regions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                map.values().cloned().collect()
+                map.values().cloned().map(EvictableRegion::Base).collect()
             };
-            if bounds.is_empty() {
+            {
+                let overlays = cuda
+                    .baked_block_overlays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                evictables.extend(overlays.values().cloned().map(EvictableRegion::Baked));
+            }
+            if evictables.is_empty() {
                 return 0;
             }
 
             let full_reclaim = initial_shortfall == usize::MAX;
-            let mut candidates: Vec<VmmEvictCandidate> = Vec::with_capacity(bounds.len());
-            for (index, bound) in bounds.iter().enumerate() {
-                let Some(region) = bound.varena_region() else {
-                    continue;
-                };
-                let is_resident = region.is_resident().unwrap_or(false);
-                let holds = region.holds_contents();
-                let resident_bytes = if is_resident {
-                    region.allocated_bytes()
-                } else if holds {
-                    region.allocated_bytes().max(bound.layout.aligned_bytes as usize)
-                } else {
-                    0
-                };
-                if !full_reclaim && resident_bytes == 0 {
-                    continue;
+            let mut candidates: Vec<VmmEvictCandidate> = Vec::with_capacity(evictables.len());
+            for (index, item) in evictables.iter().enumerate() {
+                match item {
+                    EvictableRegion::Base(bound) => {
+                        let Some(region) = bound.varena_region() else {
+                            continue;
+                        };
+                        let is_resident = region.is_resident().unwrap_or(false);
+                        let holds = region.holds_contents();
+                        let resident_bytes = if is_resident {
+                            region.allocated_bytes()
+                        } else if holds {
+                            region.allocated_bytes().max(bound.layout.aligned_bytes as usize)
+                        } else {
+                            0
+                        };
+                        if !full_reclaim && resident_bytes == 0 {
+                            continue;
+                        }
+                        if bound.needs_pinned_host_capture().is_some() {
+                            let _ = bound.try_attach_existing_pool_pinned();
+                        }
+                        candidates.push(VmmEvictCandidate {
+                            index,
+                            region_id: region.id(),
+                            name: bound.layout.name.clone(),
+                            is_pinned_shared: bound.layout.kind == BlockGroupKind::PinnedShared,
+                            has_host_backing: bound.needs_pinned_host_capture().is_none(),
+                            resident_bytes,
+                        });
+                    }
+                    EvictableRegion::Baked(overlay) => {
+                        let is_resident = overlay.region.is_resident().unwrap_or(false);
+                        let holds = overlay.region.holds_contents();
+                        let resident_bytes = if is_resident {
+                            overlay.region.allocated_bytes()
+                        } else if holds {
+                            overlay.region.allocated_bytes().max(overlay.alloc_len())
+                        } else {
+                            0
+                        };
+                        if !full_reclaim && resident_bytes == 0 {
+                            continue;
+                        }
+                        candidates.push(VmmEvictCandidate {
+                            index,
+                            region_id: overlay.region.id(),
+                            name: overlay.group.clone(),
+                            is_pinned_shared: overlay.is_pinned_shared,
+                            has_host_backing: overlay.has_host_buf(),
+                            resident_bytes,
+                        });
+                    }
                 }
-                if bound.needs_pinned_host_capture().is_some() {
-                    let _ = bound.try_attach_existing_pool_pinned();
-                }
-                candidates.push(VmmEvictCandidate {
-                    index,
-                    region_id: region.id(),
-                    name: bound.layout.name.clone(),
-                    is_pinned_shared: bound.layout.kind == BlockGroupKind::PinnedShared,
-                    has_host_backing: bound.needs_pinned_host_capture().is_none(),
-                    resident_bytes,
-                });
             }
             if candidates.is_empty() {
                 return 0;
@@ -1900,58 +2486,99 @@ impl Engine {
                     }
                 },
                 |batch_candidates| {
-                    // Trigger 2 (Fast D2H Capture before demotion): for resident Direct-backed VMM
-                    // regions in THIS batch that do not yet hold a cached pinned slab, copy them
-                    // from VRAM -> pinned host RAM via one batched `cuMemcpyDtoHAsync_v2` pass on
-                    // `copy_stream` (one `stream_synchronize` per batch), gated strictly by
+                    // Trigger 2 (Fast D2H Capture before demotion): for resident Direct-backed or
+                    // CoW-baked VMM regions in THIS batch that do not yet hold a cached host slab,
+                    // copy them from VRAM -> pinned host RAM via one batched `cuMemcpyDtoHAsync_v2`
+                    // pass on `copy_stream` (one `stream_synchronize` per batch), gated strictly by
                     // GlobalPinnedHostBudget AND live `host::admission >= alloc_len + 6 GiB`.
                     let batch_ids: Vec<u64> =
                         batch_candidates.iter().map(|c| c.region_id).collect();
                     let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
                     for cand in batch_candidates {
-                        let bound = &bounds[cand.index];
-                        let Some(alloc_len) = bound.needs_pinned_host_capture() else {
-                            continue;
-                        };
-                        if bound.try_attach_existing_pool_pinned() {
-                            continue;
-                        }
-                        if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                            let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                alloc_len,
-                                bound.pinned_owner_tag(),
-                            );
-                            if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                                break;
+                        match &evictables[cand.index] {
+                            EvictableRegion::Base(bound) => {
+                                let Some(alloc_len) = bound.needs_pinned_host_capture() else {
+                                    continue;
+                                };
+                                if bound.try_attach_existing_pool_pinned() {
+                                    continue;
+                                }
+                                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
+                                        alloc_len,
+                                        bound.pinned_owner_tag(),
+                                    );
+                                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                                        break;
+                                    }
+                                }
+                                if pinned_budget.remaining_bytes() < alloc_len {
+                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
+                                        alloc_len,
+                                        bound.pinned_owner_tag(),
+                                    );
+                                }
+                                let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
+                                    continue;
+                                };
+                                match batch.alloc_and_enqueue_budgeted(
+                                    bound.stable_va,
+                                    alloc_len,
+                                    pinned_budget,
+                                    (EvictableRegion::Base(Arc::clone(bound)), ActiveWeightPin::from_base(pin)),
+                                ) {
+                                    Ok(true) => {}
+                                    Ok(false) => break,
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            region = %bound.layout.name,
+                                            error = %err,
+                                            "skipping remaining D2H pinned captures on demotion"
+                                        );
+                                        break;
+                                    }
+                                }
                             }
-                        }
-                        if pinned_budget.remaining_bytes() < alloc_len {
-                            let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                                alloc_len,
-                                bound.pinned_owner_tag(),
-                            );
-                        }
-                        let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
-                            continue;
-                        };
-                        match batch.alloc_and_enqueue_budgeted(
-                            bound.stable_va,
-                            alloc_len,
-                            pinned_budget,
-                            (Arc::clone(bound), pin),
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                // Budget or host-RAM safety floor reached; stop capturing further blocks.
-                                break;
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    region = %bound.layout.name,
-                                    error = %err,
-                                    "skipping remaining D2H pinned captures on demotion"
-                                );
-                                break;
+                            EvictableRegion::Baked(overlay) => {
+                                let Some(alloc_len) = overlay.needs_pinned_host_capture() else {
+                                    continue;
+                                };
+                                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
+                                        alloc_len,
+                                        None,
+                                    );
+                                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                                        break;
+                                    }
+                                }
+                                if pinned_budget.remaining_bytes() < alloc_len {
+                                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
+                                        alloc_len,
+                                        None,
+                                    );
+                                }
+                                let Some(raw_pin) = overlay.region.try_pin().ok().flatten() else {
+                                    continue;
+                                };
+                                let pin = ActiveWeightPin::from_baked_pin(raw_pin, cuda.copy_stream);
+                                match batch.alloc_and_enqueue_budgeted(
+                                    overlay.stable_va(),
+                                    alloc_len,
+                                    pinned_budget,
+                                    (EvictableRegion::Baked(Arc::clone(overlay)), pin),
+                                ) {
+                                    Ok(true) => {}
+                                    Ok(false) => break,
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            region = %overlay.group,
+                                            error = %err,
+                                            "skipping remaining D2H pinned captures on baked overlay demotion"
+                                        );
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1960,9 +2587,16 @@ impl Engine {
                             Ok(captured) => {
                                 let captured_regions = captured.len();
                                 let mut captured_bytes = 0usize;
-                                for (buf, (bound, pin)) in captured {
+                                for (buf, (item, pin)) in captured {
                                     captured_bytes = captured_bytes.saturating_add(buf.len());
-                                    bound.attach_captured_pinned_buf(buf);
+                                    match item {
+                                        EvictableRegion::Base(bound) => {
+                                            bound.attach_captured_pinned_buf(buf);
+                                        }
+                                        EvictableRegion::Baked(overlay) => {
+                                            overlay.attach_captured_pinned_buf(buf);
+                                        }
+                                    }
                                     drop(pin);
                                 }
                                 tracing::debug!(
@@ -2023,8 +2657,8 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
             let _ctx = cuda.driver.push_context(cuda.context).ok();
-            let _ = cuda.sync_compute_stream();
-            let dropped = {
+            let dropped_overlays = cuda.reset_baked_block_overlays(0);
+            let dropped_legacy = {
                 let mut baked = cuda
                     .baked_quant_cache
                     .lock()
@@ -2033,7 +2667,8 @@ impl Engine {
                 baked.clear();
                 n
             };
-            if dropped > 0 {
+            if dropped_legacy > 0 && dropped_overlays == 0 {
+                let _ = cuda.sync_compute_stream();
                 if let Ok(mut rt) = cuda.runtime.lock() {
                     rt.destroy_block_graphs();
                 }
@@ -2041,8 +2676,9 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
-            return dropped;
+            return dropped_overlays.saturating_add(dropped_legacy);
         }
         0
     }
@@ -2156,28 +2792,46 @@ impl Engine {
     }
 
     /// Exact live GPU weight bytes currently resident in VRAM for this engine's registered
-    /// `weight_regions` (counting `varena::Region`s currently `is_resident() == Ok(true)` plus
-    /// standalone `DeviceBuf`-backed regions).
+    /// `weight_regions` and copy-on-write `baked_block_overlays` (counting `varena::Region`s
+    /// currently `is_resident() == Ok(true)` plus standalone `DeviceBuf`-backed regions).
     pub fn vmm_weight_vram_bytes(&self) -> u64 {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
-            let map = cuda
-                .weight_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            return map
-                .values()
-                .map(|bound| match bound.varena_region() {
-                    Some(region) => {
-                        if region.is_resident().unwrap_or(false) {
-                            region.allocated_bytes() as u64
+            let base_bytes = {
+                let map = cuda
+                    .weight_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.values()
+                    .map(|bound| match bound.varena_region() {
+                        Some(region) => {
+                            if region.is_resident().unwrap_or(false) {
+                                region.allocated_bytes() as u64
+                            } else {
+                                0
+                            }
+                        }
+                        None => bound.layout.aligned_bytes,
+                    })
+                    .fold(0u64, u64::saturating_add)
+            };
+            let baked_bytes = {
+                let overlays = cuda
+                    .baked_block_overlays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                overlays
+                    .values()
+                    .map(|overlay| {
+                        if overlay.region.is_resident().unwrap_or(false) {
+                            overlay.region.allocated_bytes() as u64
                         } else {
                             0
                         }
-                    }
-                    None => bound.layout.aligned_bytes,
-                })
-                .fold(0u64, u64::saturating_add);
+                    })
+                    .fold(0u64, u64::saturating_add)
+            };
+            return base_bytes.saturating_add(baked_bytes);
         }
         0
     }
@@ -2189,19 +2843,37 @@ impl Engine {
     pub fn unpinned_vmm_weight_vram_bytes(&self) -> u64 {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
-            let map = cuda
-                .weight_regions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            return map
-                .values()
-                .map(|bound| match bound.varena_region() {
-                    Some(region) if region.is_resident().unwrap_or(false) => {
-                        bound.needs_pinned_host_capture().unwrap_or(0) as u64
-                    }
-                    _ => 0,
-                })
-                .fold(0u64, u64::saturating_add);
+            let base_unpinned = {
+                let map = cuda
+                    .weight_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.values()
+                    .map(|bound| match bound.varena_region() {
+                        Some(region) if region.is_resident().unwrap_or(false) => {
+                            bound.needs_pinned_host_capture().unwrap_or(0) as u64
+                        }
+                        _ => 0,
+                    })
+                    .fold(0u64, u64::saturating_add)
+            };
+            let baked_unpinned = {
+                let overlays = cuda
+                    .baked_block_overlays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                overlays
+                    .values()
+                    .map(|overlay| {
+                        if overlay.region.is_resident().unwrap_or(false) {
+                            overlay.needs_pinned_host_capture().unwrap_or(0) as u64
+                        } else {
+                            0
+                        }
+                    })
+                    .fold(0u64, u64::saturating_add)
+            };
+            return base_unpinned.saturating_add(baked_unpinned);
         }
         0
     }
@@ -2476,6 +3148,29 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                {
+                    let drained_overlays: Vec<Arc<BakedBlockOverlay>> = {
+                        let mut overlays = cuda
+                            .baked_block_overlays
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        overlays.drain().map(|(_, v)| v).collect()
+                    };
+                    cuda.baked_block_no_targets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    cuda.active_baked_fp.store(0, Ordering::Release);
+                    let mut ids = Vec::with_capacity(drained_overlays.len());
+                    for overlay in &drained_overlays {
+                        overlay.region.set_evict_capture_needed(false);
+                        ids.push(overlay.region.id());
+                    }
+                    if !ids.is_empty() {
+                        let _ = varena::reclaim_regions(cuda.device, &ids, true);
+                    }
+                    drop(drained_overlays);
+                }
                 cuda.conv_ohwi_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2597,6 +3292,20 @@ impl Engine {
                     let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                     let _ = cuda.varena_upload.sync_copy_stream();
                     cuda.release_auto_pinned_group(group);
+                    let removed_overlay = cuda
+                        .baked_block_overlays
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(group);
+                    cuda.baked_block_no_targets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|(g, _)| g != group);
+                    if let Some(overlay) = removed_overlay {
+                        overlay.region.set_evict_capture_needed(false);
+                        let _ = varena::reclaim_regions(cuda.device, &[overlay.region.id()], true);
+                        drop(overlay);
+                    }
                     let mut ohwi = cuda
                         .conv_ohwi_cache
                         .lock()
@@ -3757,6 +4466,34 @@ impl CudaEngineInner {
                 buf.ptr_at(view_off)
             }
             StorageRef::Weight(slice) => {
+                if let Some(overlay) = self.active_baked_overlay(&slice.group) {
+                    self.ensure_baked_overlay_pinned(&slice.group, &overlay)?;
+                    let base = overlay.tensor_va(&slice.key)?;
+                    let rel = base.checked_sub(overlay.stable_va()).ok_or_else(|| {
+                        Error::Weights(format!(
+                            "weight {:?} VA {base:#x} precedes baked overlay base {:#x}",
+                            slice.key,
+                            overlay.stable_va()
+                        ))
+                    })?;
+                    let is_quantized = overlay
+                        .tensor_lane(&slice.key)
+                        .and_then(crate::kernels::QuantLane::scheme_name)
+                        .is_some();
+                    let phys_bytes = overlay.tensor_primary_bytes(&slice.key);
+                    let region_cap = overlay.layout.aligned_bytes.max(256);
+                    validate_weight_region_span(
+                        &slice.key,
+                        &slice.group,
+                        rel,
+                        view_off,
+                        span_bytes,
+                        is_quantized,
+                        phys_bytes,
+                        region_cap,
+                    )?;
+                    return Ok(base + view_off as u64);
+                }
                 let region = {
                     let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
                     Arc::clone(map.get(&slice.group).ok_or_else(|| {
@@ -3801,6 +4538,10 @@ impl CudaEngineInner {
 
     /// Resolve a named encoded part (e.g. `"scale"`, `"wscales"`, `"down"`, `"up"`) of a bound weight.
     pub(crate) fn resolve_weight_part_va(&self, w: &WeightTensor, role: &str) -> Result<CuDevicePtr> {
+        if let Some(overlay) = self.active_baked_overlay(&w.group) {
+            self.ensure_baked_overlay_pinned(&w.group, &overlay)?;
+            return overlay.tensor_part_va(&w.key, role);
+        }
         let region = {
             let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(map.get(&w.group).ok_or_else(|| {
@@ -3820,8 +4561,8 @@ impl CudaEngineInner {
     ///
     /// - Fast path: two atomic loads (`region.is_pinned_ready()`) with zero mutex locks (~1 ns).
     /// - Slow path (unpinned / demoted region): fails closed during active CUDA graph capture;
-    ///   otherwise acquires a fenced `ActiveRegionPin` outside all Engine locks and retains it in
-    ///   `self.auto_pinned_regions` until step/engine teardown or explicit VMM reclaim.
+    ///   otherwise acquires a fenced `ActiveWeightPin::Base` outside all Engine locks and retains
+    ///   it in `self.auto_pinned_regions` until step/engine teardown or explicit VMM reclaim.
     fn ensure_weight_region_pinned(&self, group: &str, region: &Arc<BoundBlockRegion>) -> Result<()> {
         if region.is_pinned_ready() {
             return Ok(());
@@ -3832,7 +4573,35 @@ impl CudaEngineInner {
                  acquire_pin before capture or run an eager warmup step first"
             )));
         }
-        let pin = region.acquire_pin(self.compute_stream)?;
+        let pin = ActiveWeightPin::from_base(region.acquire_pin(self.compute_stream)?);
+        let prev = {
+            let mut pins = self
+                .auto_pinned_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pins.insert(group.to_owned(), pin)
+        };
+        drop(prev);
+        Ok(())
+    }
+
+    /// Guarantee a copy-on-write `BakedBlockOverlay` is physically mapped & pinned on
+    /// `compute_stream` before returning its VA to any GPU kernel.
+    fn ensure_baked_overlay_pinned(
+        &self,
+        group: &str,
+        overlay: &Arc<BakedBlockOverlay>,
+    ) -> Result<()> {
+        if overlay.is_pinned_ready() {
+            return Ok(());
+        }
+        if self.capturing.load(Ordering::Acquire) {
+            return Err(Error::Schedule(format!(
+                "VMM baked weight overlay {group:?} is not pinned/resident during CUDA graph capture; \
+                 acquire_pin before capture or run an eager warmup step first"
+            )));
+        }
+        let pin = overlay.acquire_pin(self.compute_stream)?;
         let prev = {
             let mut pins = self
                 .auto_pinned_regions
@@ -3914,6 +4683,10 @@ impl CudaEngineInner {
             evicted.iter().cloned().collect()
         };
         for group in &groups {
+            if let Some(overlay) = self.active_baked_overlay(group) {
+                self.ensure_baked_overlay_pinned(group, &overlay)?;
+                continue;
+            }
             let region = {
                 let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
                 map.get(group).cloned()
@@ -4251,6 +5024,698 @@ impl CudaEngineInner {
         Ok(pair)
     }
 
+    /// Synchronize `self.active_baked_fp` against `loras`, dropping stale copy-on-write
+    /// `BakedBlockOverlay` regions and invalidating any captured `CUgraphExec`s pointing to old
+    /// weight VAs whenever a LoRA is attached, switched, or detached.
+    ///
+    /// Hot path (unchanged `LoraSet` fingerprint): single atomic `Acquire` load (~1 ns).
+    pub(crate) fn sync_active_lora_fingerprint(&self, loras: &LoraSet, is_capturing: bool) {
+        let fp = active_lora_overlay_fingerprint(loras);
+        if self.active_baked_fp.load(Ordering::Acquire) == fp {
+            return;
+        }
+        if is_capturing {
+            return;
+        }
+        let _ = self.reset_baked_block_overlays(fp);
+    }
+
+    /// Drop every active `BakedBlockOverlay` (immediately releasing 100% of their physical VRAM
+    /// without D2H capture), update `active_baked_fp` to `next_fp`, and invalidate any captured
+    /// graphs referencing prior weight VAs. Returns the number of dropped overlay regions.
+    pub(crate) fn reset_baked_block_overlays(&self, next_fp: u64) -> usize {
+        let prev_fp = self.active_baked_fp.load(Ordering::Acquire);
+        let has_overlays = !self
+            .baked_block_overlays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if prev_fp == next_fp && !has_overlays {
+            return 0;
+        }
+        self.deactivate_vmm_plans();
+        let _ = self.sync_compute_stream();
+        let _ = self.driver.synchronize_stream(self.copy_stream);
+        let _ = self.varena_upload.sync_copy_stream();
+        self.release_auto_pinned_regions(false);
+        let drained: Vec<Arc<BakedBlockOverlay>> = {
+            let mut overlays = self
+                .baked_block_overlays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            overlays.drain().map(|(_, v)| v).collect()
+        };
+        self.baked_block_no_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let dropped = drained.len();
+        let mut ids = Vec::with_capacity(dropped);
+        for overlay in &drained {
+            overlay.region.set_evict_capture_needed(false);
+            ids.push(overlay.region.id());
+        }
+        if !ids.is_empty() {
+            let _ = varena::reclaim_regions(self.device, &ids, true);
+        }
+        drop(drained);
+        let had_graphs = {
+            let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
+            let had = !slots.slots.is_empty();
+            if had || dropped > 0 {
+                slots.clear();
+            }
+            had
+        };
+        if dropped > 0 || had_graphs {
+            if let Ok(mut rt) = self.runtime.lock() {
+                rt.destroy_block_graphs();
+            }
+            self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        self.active_baked_fp.store(next_fp, Ordering::Release);
+        dropped
+    }
+
+    /// Lock-free-guarded lookup of the active copy-on-write `BakedBlockOverlay` for `group`.
+    #[inline]
+    pub(crate) fn active_baked_overlay(&self, group: &str) -> Option<Arc<BakedBlockOverlay>> {
+        let fp = self.active_baked_fp.load(Ordering::Acquire);
+        if fp == 0 {
+            return None;
+        }
+        let overlays = self
+            .baked_block_overlays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overlays
+            .get(group)
+            .filter(|o| o.lora_fingerprint == fp)
+            .cloned()
+    }
+
+    /// Whether tensor `key` in `group` was baked for `(lane, loras.fingerprint())` inside the
+    /// active copy-on-write `BakedBlockOverlay`.
+    pub(crate) fn is_tensor_baked_in_group(
+        &self,
+        group: &str,
+        key: &str,
+        lane: QuantLane,
+        loras: &LoraSet,
+    ) -> bool {
+        let fp = active_lora_overlay_fingerprint(loras);
+        if fp == 0 || self.active_baked_fp.load(Ordering::Acquire) != fp {
+            return false;
+        }
+        let overlays = self
+            .baked_block_overlays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overlays
+            .get(group)
+            .is_some_and(|o| o.lora_fingerprint == fp && o.is_tensor_baked(key, lane))
+    }
+
+    /// Return the active `varena::Region` for `group`: the copy-on-write `BakedBlockOverlay`
+    /// region when active for the current LoRA fingerprint, else the immutable base `Region`.
+    pub(crate) fn effective_region_for_group(
+        &self,
+        group: &str,
+        base: &Arc<BoundBlockRegion>,
+    ) -> Option<Arc<varena::Region>> {
+        if let Some(overlay) = self.active_baked_overlay(group) {
+            return Some(Arc::clone(&overlay.region));
+        }
+        base.varena_region()
+    }
+
+    /// Whether any group in `groups` currently has a live `BakedBlockOverlay` for `loras`.
+    pub(crate) fn has_any_baked_overlay_for_groups(
+        &self,
+        groups: &[String],
+        loras: &LoraSet,
+    ) -> bool {
+        let fp = active_lora_overlay_fingerprint(loras);
+        if fp == 0 || self.active_baked_fp.load(Ordering::Acquire) != fp {
+            return false;
+        }
+        let overlays = self
+            .baked_block_overlays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        groups
+            .iter()
+            .any(|g| overlays.get(g).is_some_and(|o| o.lora_fingerprint == fp))
+    }
+
+    /// Opportunistically prefetch the active region (baked overlay if present, else base) for
+    /// `group` on `stream` outside CUDA graph capture.
+    pub(crate) fn try_prefetch_group_pin(
+        &self,
+        group: &str,
+        base: &Arc<BoundBlockRegion>,
+        stream: StreamHandle,
+    ) -> Result<Option<ActiveWeightPin>> {
+        if let Some(overlay) = self.active_baked_overlay(group) {
+            if overlay.region.holds_contents() || overlay.is_unbacked_evicted() {
+                return Ok(None);
+            }
+            return overlay.try_prefetch_pin(stream);
+        }
+        if base.holds_contents() {
+            return Ok(None);
+        }
+        Ok(base.try_prefetch_pin(stream)?.map(ActiveWeightPin::from_base))
+    }
+
+    /// Evict any active `BakedBlockOverlay` for `group`, returning physical VRAM bytes released.
+    pub(crate) fn evict_group_overlay(&self, group: &str) -> usize {
+        if let Some(overlay) = self.active_baked_overlay(group) {
+            return varena::reclaim_regions(self.device, &[overlay.region.id()], true).unwrap_or(0);
+        }
+        0
+    }
+
+    /// Ensure a copy-on-write `BakedBlockOverlay` exists and is resident/auto-pinned for `group`
+    /// when `loras` has EagerBake-eligible quantized targets in `group`.
+    ///
+    /// Called at the entry of `nn::Linear` BEFORE resolving `bias`, `prologue`, or weight VAs so
+    /// every tensor pointer inside `group` resolves coherently to the baked overlay after the
+    /// shadowed base region is evicted (`0 B` net extra VRAM).
+    pub(crate) fn ensure_block_overlay_for_group(
+        &self,
+        group: &str,
+        loras: &LoraSet,
+        policy: &QuantPolicy,
+        arch: SmArch,
+        is_capturing: bool,
+    ) -> Result<Option<Arc<BakedBlockOverlay>>> {
+        self.sync_active_lora_fingerprint(loras, is_capturing);
+        let fp = active_lora_overlay_fingerprint(loras);
+        if fp == 0 {
+            return Ok(None);
+        }
+        let base = {
+            let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(group).cloned()
+        };
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        let Some((overlay, pin_opt)) = self.get_or_bake_block_overlay_inner(
+            group,
+            &base,
+            loras,
+            policy,
+            arch,
+            is_capturing,
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some(pin) = pin_opt {
+            let prev = {
+                let mut pins = self
+                    .auto_pinned_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pins.insert(group.to_owned(), pin)
+            };
+            drop(prev);
+        }
+        Ok(Some(overlay))
+    }
+
+    /// Pin `group` for execution on `compute_stream`, lazily baking a copy-on-write
+    /// `BakedBlockOverlay` `varena::Region` and immediately evicting the shadowed base
+    /// `varena::Region`'s GPU physical pages (`1-for-1` swap -> `~0 B` net extra VRAM) whenever
+    /// `loras` targets quantizable layers in `group`.
+    pub(crate) fn acquire_group_pin_with_cow_bake(
+        &self,
+        group: &str,
+        base: &Arc<BoundBlockRegion>,
+        loras: &LoraSet,
+        policy: &QuantPolicy,
+        arch: SmArch,
+        is_capturing: bool,
+    ) -> Result<ActiveWeightPin> {
+        self.sync_active_lora_fingerprint(loras, is_capturing);
+        let fp = active_lora_overlay_fingerprint(loras);
+        if fp == 0 {
+            return Ok(ActiveWeightPin::from_base(base.acquire_pin(self.compute_stream)?));
+        }
+        if let Some((overlay, pin_opt)) = self.get_or_bake_block_overlay_inner(
+            group,
+            base,
+            loras,
+            policy,
+            arch,
+            is_capturing,
+            true,
+        )? {
+            if let Some(pin) = pin_opt {
+                return Ok(pin);
+            }
+            return overlay.acquire_pin(self.compute_stream);
+        }
+        Ok(ActiveWeightPin::from_base(base.acquire_pin(self.compute_stream)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_bake_block_overlay_inner(
+        &self,
+        group: &str,
+        base: &Arc<BoundBlockRegion>,
+        loras: &LoraSet,
+        policy: &QuantPolicy,
+        arch: SmArch,
+        is_capturing: bool,
+        want_pin: bool,
+    ) -> Result<Option<(Arc<BakedBlockOverlay>, Option<ActiveWeightPin>)>> {
+        let fp = active_lora_overlay_fingerprint(loras);
+        if fp == 0 {
+            return Ok(None);
+        }
+        // Fast hit check.
+        let existing = {
+            let overlays = self
+                .baked_block_overlays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            overlays
+                .get(group)
+                .filter(|o| o.lora_fingerprint == fp)
+                .cloned()
+        };
+        if let Some(overlay) = existing {
+            if !overlay.is_unbacked_evicted() {
+                if want_pin {
+                    let pin = overlay.acquire_pin(self.compute_stream)?;
+                    return Ok(Some((overlay, Some(pin))));
+                }
+                return Ok(Some((overlay, None)));
+            }
+            // Ultra-low-host-RAM edge case: overlay was evicted without host backing. Re-bake
+            // directly into the EXACT SAME `overlay.region` VA so captured graphs remain valid!
+            if is_capturing {
+                return Ok(None);
+            }
+            let support = self.ops.quant_bake_support(true);
+            let targets =
+                select_baked_overlay_targets(&base.layout, loras, policy, arch, support)?;
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            let Some(pin) = self.bake_block_overlay_into_region(
+                base,
+                &overlay.region,
+                &overlay.host_state,
+                fp,
+                loras,
+                &targets,
+            )?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some((overlay, Some(pin))));
+        }
+
+        // Negative-cache fast path for groups with zero EagerBake targets.
+        {
+            let no_targets = self
+                .baked_block_no_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if no_targets.contains(&(group.to_owned(), fp)) {
+                return Ok(None);
+            }
+        }
+        if is_capturing {
+            return Ok(None);
+        }
+
+        let support = self.ops.quant_bake_support(true);
+        let targets = select_baked_overlay_targets(&base.layout, loras, policy, arch, support)?;
+        if targets.is_empty() {
+            self.baked_block_no_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((group.to_owned(), fp));
+            return Ok(None);
+        }
+
+        let alloc_len = usize::try_from(base.layout.aligned_bytes)
+            .map_err(|_| {
+                Error::Weights(format!(
+                    "baked overlay {group:?} size {} exceeds usize",
+                    base.layout.aligned_bytes
+                ))
+            })?
+            .max(256);
+        let is_pinned_shared = base.layout.kind == BlockGroupKind::PinnedShared;
+        let host_state = Arc::new(BakedOverlayHostState::new());
+        let source = Arc::new(BakedOverlaySource {
+            upload: Arc::clone(&self.varena_upload),
+            driver: Arc::clone(&self.driver),
+            context: self.context,
+            copy_stream: self.copy_stream,
+            state: Arc::clone(&host_state),
+            alloc_len,
+        });
+        let set_name = if is_pinned_shared {
+            "pinned_baked"
+        } else {
+            "denoise_baked"
+        };
+        let baked_region = match self
+            .varena_device
+            .region_in(alloc_len, source, Some(set_name))
+        {
+            Ok(r) => r,
+            Err(
+                varena::Error::OutOfMemory { .. }
+                | varena::Error::Exhausted { .. }
+                | varena::Error::InsufficientPhysicalVram { .. },
+            ) => return Ok(None),
+            Err(err) => return Err(map_varena_err(err)),
+        };
+        if is_pinned_shared {
+            let _ = baked_region.set_high(true);
+        }
+
+        let Some(pin) = self.bake_block_overlay_into_region(
+            base,
+            &baked_region,
+            &host_state,
+            fp,
+            loras,
+            &targets,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+            BakedBlockOverlay::build_maps(&base.layout);
+        let baked_tensors: HashSet<(String, QuantLane)> = targets
+            .iter()
+            .map(|t| (t.key.clone(), t.lane))
+            .collect();
+        let overlay = Arc::new(BakedBlockOverlay {
+            group: group.to_owned(),
+            lora_fingerprint: fp,
+            layout: base.layout.clone(),
+            region: baked_region,
+            baked_tensors,
+            host_state,
+            tensor_offsets,
+            tensor_part_offsets,
+            tensor_lanes,
+            is_pinned_shared,
+            alloc_len,
+        });
+        self.baked_block_overlays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(group.to_owned(), Arc::clone(&overlay));
+        Ok(Some((overlay, Some(pin))))
+    }
+
+    /// Populate `baked_region` directly on GPU from immutable `base`, bake every validated
+    /// quantized LoRA target in-place inside `baked_region`, sync `compute_stream`, and
+    /// immediately evict `base`'s physical VRAM pages (`1-for-1` swap -> `~0 B` net extra VRAM).
+    fn bake_block_overlay_into_region(
+        &self,
+        base: &Arc<BoundBlockRegion>,
+        baked_region: &Arc<varena::Region>,
+        host_state: &Arc<BakedOverlayHostState>,
+        lora_fingerprint: u64,
+        loras: &LoraSet,
+        targets: &[BakedTensorTargetSpec],
+    ) -> Result<Option<ActiveWeightPin>> {
+        let alloc_len = baked_region.len();
+        // 1. Pin immutable base region so its physical pages cannot be evicted while we read them.
+        let base_pin = base.acquire_pin(self.compute_stream)?;
+
+        // 2. Map & pin destination `varena::Region` (triggers `varena`'s unified Belady reclaim +
+        //    lazy `capture_before_evict` automatically on 12-24 GiB consumer GPUs!).
+        host_state
+            .initial_gpu_populate
+            .store(true, Ordering::Release);
+        let baked_pin = match use_region_on(baked_region, self.compute_stream) {
+            Ok(p) => p,
+            Err(err) if err.is_oom() => {
+                host_state
+                    .initial_gpu_populate
+                    .store(false, Ordering::Release);
+                return Ok(None);
+            }
+            Err(err) => {
+                host_state
+                    .initial_gpu_populate
+                    .store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
+
+        let abort_overlay = |baked_pin: varena::Pin| {
+            let _ = self.sync_compute_stream();
+            host_state.unbacked_evicted.store(true, Ordering::Release);
+            baked_region.set_evict_capture_needed(false);
+            release_pin_fenced(baked_pin, self.compute_stream);
+            let _ = baked_region.evict_idle(true);
+        };
+
+        // 3. Copy the full base region verbatim via single GPU D2D memcpy (~0.2 ms at 1.8 TB/s),
+        //    preserving every norm, bias, BF16 linear, and untouched slice identically.
+        if let Err(err) = self.driver.dtod_on_stream(
+            baked_region.ptr(),
+            base.stable_va,
+            alloc_len,
+            self.compute_stream,
+        ) {
+            abort_overlay(baked_pin);
+            return Err(err);
+        }
+
+        // 4. Bake each validated quantized linear target from untouched `base` into `baked_region`.
+        for target in targets {
+            let deltas = loras.unbaked_deltas_for(&target.lora_target);
+            if deltas.is_empty() {
+                continue;
+            }
+            let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
+            if total_rank == 0 {
+                continue;
+            }
+            let n = target.n;
+            let k = target.k;
+            let n_i32 = match i32::try_from(n) {
+                Ok(v) => v,
+                Err(_) => {
+                    abort_overlay(baked_pin);
+                    return Err(Error::Config(format!(
+                        "quantized bake n={n} exceeds i32::MAX"
+                    )));
+                }
+            };
+            let k_i32 = match i32::try_from(k) {
+                Ok(v) => v,
+                Err(_) => {
+                    abort_overlay(baked_pin);
+                    return Err(Error::Config(format!(
+                        "quantized bake k={k} exceeds i32::MAX"
+                    )));
+                }
+            };
+            let total_rank_i32 = match i32::try_from(total_rank) {
+                Ok(v) => v,
+                Err(_) => {
+                    abort_overlay(baked_pin);
+                    return Err(Error::Config(format!(
+                        "quantized bake rank={total_rank} exceeds i32::MAX"
+                    )));
+                }
+            };
+
+            let mut up_stacked = vec![0.0f32; n * total_rank];
+            let mut down_stacked = vec![0.0f32; total_rank * k];
+            let mut r_cursor = 0usize;
+            for delta in &deltas {
+                let r = delta.rank;
+                let s = delta.effective_scale;
+                for o in 0..n {
+                    let dst_row =
+                        &mut up_stacked[o * total_rank + r_cursor..o * total_rank + r_cursor + r];
+                    let src_row = &delta.up[o * r..(o + 1) * r];
+                    for (dst_v, &src_v) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *dst_v = src_v * s;
+                    }
+                }
+                let d_start = r_cursor * k;
+                down_stacked[d_start..d_start + r * k].copy_from_slice(delta.down);
+                r_cursor += r;
+            }
+            let up_bytes = match encode_f32_to_bytes(&up_stacked, DType::F32) {
+                Ok(b) => b,
+                Err(err) => {
+                    abort_overlay(baked_pin);
+                    return Err(err);
+                }
+            };
+            let down_bytes = match encode_f32_to_bytes(&down_stacked, DType::F32) {
+                Ok(b) => b,
+                Err(err) => {
+                    abort_overlay(baked_pin);
+                    return Err(err);
+                }
+            };
+            let up_buf = match DeviceBuf::alloc_on_stream(
+                Arc::clone(&self.driver),
+                self.device,
+                up_bytes.len().max(256),
+                self.compute_stream,
+            ) {
+                Ok(b) => b,
+                Err(err) if err.is_oom() => {
+                    abort_overlay(baked_pin);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    abort_overlay(baked_pin);
+                    return Err(err);
+                }
+            };
+            let down_buf = match DeviceBuf::alloc_on_stream(
+                Arc::clone(&self.driver),
+                self.device,
+                down_bytes.len().max(256),
+                self.compute_stream,
+            ) {
+                Ok(b) => b,
+                Err(err) if err.is_oom() => {
+                    abort_overlay(baked_pin);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    abort_overlay(baked_pin);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = up_buf.upload_sync(&up_bytes, self.compute_stream) {
+                abort_overlay(baked_pin);
+                return Err(err);
+            }
+            if let Err(err) = down_buf.upload_sync(&down_bytes, self.compute_stream) {
+                abort_overlay(baked_pin);
+                return Err(err);
+            }
+            let grid = match target.lane {
+                QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => QuantBakeGrid::Refit,
+                QuantLane::Nvfp4 => QuantBakeGrid::Keep,
+                _ => unreachable!(),
+            };
+            let args = LoraBakeDeltaArgs {
+                up: Some(up_buf.ptr()),
+                down: Some(down_buf.ptr()),
+                rank: total_rank_i32,
+                alpha: 1.0,
+                rounding: QuantBakeRounding::Feedback,
+                grid,
+                seed: (lora_fingerprint & 0x7FFF_FFFF) as u32,
+                ..LoraBakeDeltaArgs::default()
+            };
+
+            let src_w = base.stable_va + target.weight_offset;
+            let src_s = base.stable_va + target.scale_offset;
+            let dst_w = baked_region.ptr() + target.weight_offset;
+            let dst_s = baked_region.ptr() + target.scale_offset;
+            let launch_res = match target.lane {
+                QuantLane::Fp8Rowwise => self.ops.lora_bake_fp8_rowwise(
+                    src_w,
+                    src_s,
+                    dst_w,
+                    dst_s,
+                    n_i32,
+                    k_i32,
+                    &args,
+                    self.compute_stream,
+                ),
+                QuantLane::Int8ConvRot => self.ops.lora_bake_int8_convrot(
+                    src_w,
+                    src_s,
+                    dst_w,
+                    dst_s,
+                    n_i32,
+                    k_i32,
+                    &args,
+                    self.compute_stream,
+                ),
+                QuantLane::Nvfp4 => {
+                    let s2_off = target.scale2_offset.ok_or_else(|| {
+                        Error::Weights(format!(
+                            "NVFP4 CoW bake {:?} missing scale_2 offset",
+                            target.key
+                        ))
+                    });
+                    match s2_off {
+                        Ok(off) => self.ops.lora_bake_nvfp4(
+                            src_w,
+                            src_s,
+                            base.stable_va + off,
+                            dst_w,
+                            dst_s,
+                            baked_region.ptr() + off,
+                            None,
+                            n_i32,
+                            k_i32,
+                            &args,
+                            self.compute_stream,
+                        ),
+                        Err(err) => Err(err),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let sync_res = self.sync_compute_stream();
+            drop(up_buf);
+            drop(down_buf);
+            if let Err(err) = launch_res.and(sync_res) {
+                abort_overlay(baked_pin);
+                return Err(err);
+            }
+        }
+
+        // 5. Ensure all GPU bake writes have completed, arm lazy pre-eviction D2H capture on
+        //    `baked_region`, and IMMEDIATELY evict the shadowed base `varena::Region`'s GPU
+        //    physical pages (`1-for-1` swap -> `~0 B` net extra VRAM!).
+        if let Err(err) = self.sync_compute_stream() {
+            abort_overlay(baked_pin);
+            return Err(err);
+        }
+        host_state.unbacked_evicted.store(false, Ordering::Release);
+        baked_region.set_evict_capture_needed(!host_state.has_host_buf());
+
+        drop(base_pin);
+        self.release_auto_pinned_group(&base.layout.name);
+        if let Some(base_vr) = base.varena_region() {
+            let released = base_vr.evict_idle(true).unwrap_or(0);
+            tracing::debug!(
+                group = %base.layout.name,
+                baked_layers = targets.len(),
+                baked_mib = alloc_len >> 20,
+                base_evicted_mib = released >> 20,
+                "CoW quantized LoRA overlay baked in varena; shadowed base slab evicted"
+            );
+        }
+
+        Ok(Some(ActiveWeightPin::from_baked_pin(
+            baked_pin,
+            self.compute_stream,
+        )))
+    }
+
     /// Fetch or lazily build a copy-on-write baked quantized weight overlay (`Fp8Rowwise`,
     /// `Int8ConvRot`, or `Nvfp4`) for `(cache_key, lane, lora_fingerprint)`.
     ///
@@ -4263,7 +5728,7 @@ impl CudaEngineInner {
     ///   misses return `Ok(None)` without allocating or syncing.
     /// - Returns `Ok(None)` cleanly on unsupported lanes, DoRA deltas, or tight-VRAM OOM so
     ///   `nn::Linear` falls back gracefully to `LiveLowRank`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn get_or_bake_quant_weight(
         &self,
         cache_key: &str,
@@ -6423,5 +7888,226 @@ mod tests {
         let cpu = Engine::cpu(SmArch::Sm90);
         assert_eq!(cpu.reclaim_own_vmm_weights_up_to(0), 0);
         assert_eq!(cpu.reclaim_own_vmm_weights_up_to(5 * GIB), 0);
+    }
+
+    #[test]
+    fn cow_bake_vram_profile_fits_all_gpu_tiers_with_zero_net_extra_vram() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        // MiniMax H3 Turbo FP8/INT8: 50 blocks * 385 MiB + pinned_shared = 19.3 GiB total.
+        let h3_total_weights = (19_300u64) * MIB;
+        let h3_max_block = 386 * MIB;
+        let driver_ctx = 1536 * MIB;
+
+        for &(gpu_gib, scratch_gib, expect_full_resident) in &[
+            (12u64, 3u64, false),
+            (16u64, 3u64, false),
+            (24u64, 4u64, false),
+            (32u64, 5u64, true),
+            (80u64, 5u64, true),
+            (96u64, 5u64, true),
+            (192u64, 5u64, true),
+        ] {
+            let prof = compute_cow_bake_vram_profile(
+                gpu_gib * GIB,
+                driver_ctx,
+                scratch_gib * GIB,
+                h3_total_weights,
+                h3_max_block,
+            );
+            assert_eq!(
+                prof.steady_state_net_extra_bytes, 0,
+                "{gpu_gib} GiB GPU must have 0 net extra VRAM after shadowed base eviction"
+            );
+            assert_eq!(prof.transient_bake_overhead_bytes, h3_max_block);
+            assert!(
+                prof.all_layers_bake,
+                "100% of all 320 H3 Turbo layers must bake on {gpu_gib} GiB GPU"
+            );
+            assert_eq!(
+                prof.full_resident_during_denoise, expect_full_resident,
+                "unexpected full_resident_during_denoise on {gpu_gib} GiB GPU"
+            );
+        }
+    }
+
+    #[test]
+    fn select_baked_overlay_targets_handles_shared_block_norms_dora_and_revert_safely() {
+        use crate::raw_weights::{BoundPart, BoundTensor};
+        use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+
+        let make_part = |role: &str, offset: u64, length: u64| BoundPart {
+            role: role.into(),
+            dtype: "u8".into(),
+            shape: vec![length],
+            region_offset: offset,
+            length,
+            chunk: 0,
+            chunk_offset: 0,
+        };
+
+        // Shared transformer block packing 1D RMSNorm + FP8 + INT8 (256-aligned) + NVFP4 +
+        // unaligned INT8 + BF16 linear inside ONE `varena::Region` (matching MiniMax H3).
+        let layout = BlockRegionLayout {
+            name: "transformer_blocks.0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 16 * 1024 * 1024,
+            raw_stored_bytes: 16 * 1024 * 1024,
+            logical_bytes: 16 * 1024 * 1024,
+            dominant_lane: QuantLane::Fp8Rowwise,
+            tensors: vec![
+                BoundTensor {
+                    key: "transformer_blocks.0.norm1.weight".into(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: vec![512],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 1024,
+                    logical_bytes: 1024,
+                    parts: vec![make_part("", 0, 1024)],
+                },
+                BoundTensor {
+                    key: "transformer_blocks.0.attn.to_q.weight".into(),
+                    logical_dtype: "fp8_e4m3".into(),
+                    logical_shape: vec![64, 256],
+                    lane: QuantLane::Fp8Rowwise,
+                    stored_bytes: 64 * 256 + 256,
+                    logical_bytes: 64 * 256 * 2,
+                    parts: vec![
+                        make_part("weight", 1024, 64 * 256),
+                        make_part("scale", 1024 + 64 * 256, 64 * 4),
+                    ],
+                },
+                BoundTensor {
+                    key: "transformer_blocks.0.attn.to_k.weight".into(),
+                    logical_dtype: "i8".into(),
+                    logical_shape: vec![64, 256],
+                    lane: QuantLane::Int8ConvRot,
+                    stored_bytes: 64 * 256 + 256,
+                    logical_bytes: 64 * 256 * 2,
+                    parts: vec![
+                        make_part("weight", 32768, 64 * 256),
+                        make_part("scale", 32768 + 64 * 256, 64 * 4),
+                    ],
+                },
+                BoundTensor {
+                    key: "transformer_blocks.0.attn.to_v.weight".into(),
+                    logical_dtype: "u8".into(),
+                    logical_shape: vec![64, 256],
+                    lane: QuantLane::Nvfp4,
+                    stored_bytes: 64 * 128 + 64 * 16 + 4,
+                    logical_bytes: 64 * 256 * 2,
+                    parts: vec![
+                        make_part("weight", 65536, 64 * 128),
+                        make_part("scale", 65536 + 64 * 128, 64 * 16),
+                        make_part("scale_2", 65536 + 64 * 128 + 64 * 16, 4),
+                    ],
+                },
+                BoundTensor {
+                    key: "transformer_blocks.0.attn.odd_int8.weight".into(),
+                    logical_dtype: "i8".into(),
+                    logical_shape: vec![64, 128],
+                    lane: QuantLane::Int8ConvRot,
+                    stored_bytes: 64 * 128 + 256,
+                    logical_bytes: 64 * 128 * 2,
+                    parts: vec![
+                        make_part("weight", 98304, 64 * 128),
+                        make_part("scale", 98304 + 64 * 128, 64 * 4),
+                    ],
+                },
+                BoundTensor {
+                    key: "transformer_blocks.0.attn.bf16_proj.weight".into(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: vec![64, 256],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 64 * 256 * 2,
+                    logical_bytes: 64 * 256 * 2,
+                    parts: vec![make_part("", 131072, 64 * 256 * 2)],
+                },
+            ],
+        };
+
+        let policy = QuantPolicy::default();
+        let support = QuantBakeSupport::all_copy_on_write();
+
+        // Empty LoraSet maps to canonical fingerprint 0 (clean revert state) with 0 bake targets.
+        let empty = LoraSet::empty();
+        assert_eq!(active_lora_overlay_fingerprint(&empty), 0);
+        assert!(
+            select_baked_overlay_targets(&layout, &empty, &policy, SmArch::Sm120, support)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mk_delta = |name: &str, k: usize, n: usize, dora: Option<Vec<f32>>| {
+            LoraLayerDelta::new(
+                name,
+                k,
+                n,
+                4,
+                4.0,
+                vec![0.01f32; 4 * k],
+                vec![0.02f32; n * 4],
+                dora,
+                LoraFormat::StandardLora,
+            )
+            .unwrap()
+        };
+
+        let adapter = LoraAdapter::from_layers(
+            "h3_turbo",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![
+                mk_delta("transformer_blocks.0.attn.to_q", 256, 64, None),
+                mk_delta("transformer_blocks.0.attn.to_k", 256, 64, None),
+                // DoRA on `to_v` must skip baking `to_v` without breaking `to_q` / `to_k`.
+                mk_delta("transformer_blocks.0.attn.to_v", 256, 64, Some(vec![1.0; 64])),
+                // Non-256-aligned INT8 must skip cleanly to LiveLowRank.
+                mk_delta("transformer_blocks.0.attn.odd_int8", 128, 64, None),
+                // BF16 linear stays untouched in the CoW region and runs BF16 runtime LoRA.
+                mk_delta("transformer_blocks.0.attn.bf16_proj", 256, 64, None),
+            ],
+        );
+        let loras = LoraSet::empty().with_adapter(adapter);
+        assert_ne!(active_lora_overlay_fingerprint(&loras), 0);
+
+        let targets =
+            select_baked_overlay_targets(&layout, &loras, &policy, SmArch::Sm120, support).unwrap();
+        let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "transformer_blocks.0.attn.to_q.weight",
+                "transformer_blocks.0.attn.to_k.weight",
+            ]
+        );
+        assert_eq!(targets[0].lane, QuantLane::Fp8Rowwise);
+        assert_eq!(targets[1].lane, QuantLane::Int8ConvRot);
+
+        // Non-DoRA NVFP4 target includes exact `scale_2` offset.
+        let nvfp4_loras = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "nvfp4_only",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![mk_delta("transformer_blocks.0.attn.to_v", 256, 64, None)],
+        ));
+        let nvfp4_targets =
+            select_baked_overlay_targets(&layout, &nvfp4_loras, &policy, SmArch::Sm120, support)
+                .unwrap();
+        assert_eq!(nvfp4_targets.len(), 1);
+        assert_eq!(nvfp4_targets[0].lane, QuantLane::Nvfp4);
+        assert_eq!(nvfp4_targets[0].scale2_offset, Some(65536 + 64 * 128 + 64 * 16));
+
+        // Shape mismatch fails loudly with Error::Weights.
+        let bad_shape = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "bad_shape",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![mk_delta("transformer_blocks.0.attn.to_q", 256, 32, None)],
+        ));
+        assert!(matches!(
+            select_baked_overlay_targets(&layout, &bad_shape, &policy, SmArch::Sm120, support),
+            Err(Error::Weights(_))
+        ));
     }
 }

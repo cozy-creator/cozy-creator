@@ -309,11 +309,24 @@ impl Drop for EventLease {
 struct Pass {
     events: EventLease,
     unjoined: bool,
+    capture_pins: Vec<crate::Pin>,
 }
 
 impl Pass {
     fn new(gpu: &'static Device) -> Self {
-        Self { events: EventLease::new(gpu), unjoined: false }
+        Self {
+            events: EventLease::new(gpu),
+            unjoined: false,
+            capture_pins: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        for pin in self.capture_pins.drain(..) {
+            pin.release_unused();
+        }
     }
 }
 
@@ -415,7 +428,7 @@ impl<'a> Sequence<'a> {
                 wait_outside(self.gpu, &[], true)?;
                 drop(hold);
                 self.working(want)?;
-                self.weight_pass(want, &classes)?;
+                self.weight_pass(want, &classes, false)?;
                 Ok(true)
             }
             Step::OwnerCaches if self.wait == Wait::Yes => self.recovery.owner_caches(self.device, want),
@@ -435,29 +448,54 @@ impl<'a> Sequence<'a> {
     /// `join` also covers unknown consumers.
     fn weights(&mut self, want: usize, classes: RangeInclusive<u8>, wait: bool, join: bool) -> Result<bool> {
         let released = self.released;
-        let first = self.weight_pass(want, &classes)?;
+        let mut first = self.weight_pass(want, &classes, wait)?;
         if self.released > released {
             return Ok(true);
         }
         let joining = join && first.unjoined;
-        if (!wait || first.events.events.is_empty()) && !joining {
+        let has_captures = wait && !first.capture_pins.is_empty();
+        if (!wait || first.events.events.is_empty()) && !joining && !has_captures {
             return Ok(false);
         }
         let hold = crate::enter_producer(self.device)?;
-        let events = if wait { first.events.events.as_slice() } else { &[] };
-        wait_outside(self.gpu, events, joining)?;
+        if (wait && !first.events.events.is_empty()) || joining {
+            let events = if wait { first.events.events.as_slice() } else { &[] };
+            wait_outside(self.gpu, events, joining)?;
+        }
+        if has_captures {
+            for pin in first.capture_pins.drain(..) {
+                let _ = pin.run_evict_capture();
+            }
+        }
         // Release wait leases before re-polling so completed events can return to the idle pool.
         drop(first);
         drop(hold);
-        self.weight_pass(want, &classes)?;
+        let mut second = self.weight_pass(want, &classes, wait)?;
+        if self.released == released && wait && !second.capture_pins.is_empty() {
+            let hold = crate::enter_producer(self.device)?;
+            for pin in second.capture_pins.drain(..) {
+                let _ = pin.run_evict_capture();
+            }
+            drop(second);
+            drop(hold);
+            self.weight_pass(want, &classes, false)?;
+        }
         Ok(true)
     }
 
-    fn weight_pass(&mut self, want: usize, classes: &RangeInclusive<u8>) -> Result<Pass> {
+    fn weight_pass(
+        &mut self,
+        want: usize,
+        classes: &RangeInclusive<u8>,
+        collect_captures: bool,
+    ) -> Result<Pass> {
         // Plan data precedes the gate: a Plan's last drop reaches Regions, which need it.
         let order = plan::order(self.device)?;
         let gate = crate::gate(self.device)?;
         gate.not_capturing()?;
+        // Declared strictly BEFORE `state` so any upgraded `Arc<Region>` drops AFTER `state`
+        // releases its mutex (preventing `Region::drop` re-entrancy under the lock).
+        let mut drop_outside: Vec<std::sync::Arc<crate::Region>> = Vec::new();
         let mut state = self.gpu.lock()?;
         self.gpu.poll_fences(&mut state)?;
         let start = self.released;
@@ -490,29 +528,48 @@ impl<'a> Sequence<'a> {
         candidates.sort_unstable();
         let mut pass = Pass::new(self.gpu);
         let mut pending: Vec<(u64, u8, u64, usize)> = Vec::new();
+        let mut deferred_class: Option<u8> = None;
+        let mut capture_bytes = 0usize;
         for ((class, _), id, bytes) in candidates {
             if self.released - start >= want {
                 break;
             }
-            // A costlier class goes only once this one's uses have finished.
-            if pending.last().is_some_and(|&(_, other, ..)| other != class) {
+            // A costlier class goes only once this one's uses or captures have finished.
+            if deferred_class.is_some_and(|other| other != class) {
                 break;
             }
             match self.gpu.completion(&state, id) {
                 Completion::Done => {
-                    if bytes <= self.maximum.saturating_sub(self.released) {
+                    if state.entries[&id].needs_evict_capture_ready() {
+                        deferred_class.get_or_insert(class);
+                        if collect_captures
+                            && bytes <= self.maximum.saturating_sub(self.released)
+                            && (self.released - start).saturating_add(capture_bytes) < want
+                            && let Some(pin) = self.gpu.pin_for_evict_capture(
+                                &mut state,
+                                id,
+                                &mut drop_outside,
+                            )?
+                        {
+                            pass.capture_pins.push(pin);
+                            capture_bytes = capture_bytes.saturating_add(bytes);
+                        }
+                    } else if bytes <= self.maximum.saturating_sub(self.released) {
                         let _context = self.gpu.driver().enter()?;
                         self.gpu.evict(&mut state, id, self.reason, &mut self.released, self.protect.into)?;
                         self.evicted += 1;
                     }
                 }
-                Completion::Pending => pending.push((state.entries[&id].last_use, class, id, bytes)),
+                Completion::Pending => {
+                    deferred_class.get_or_insert(class);
+                    pending.push((state.entries[&id].last_use, class, id, bytes));
+                }
                 Completion::Unjoined => pass.unjoined = true,
             }
         }
         // Uses run in order on the GPU: the oldest finishes first.
         pending.sort_unstable();
-        let mut short = want.saturating_sub(self.released - start);
+        let mut short = want.saturating_sub((self.released - start).saturating_add(capture_bytes));
         for (_, _, id, bytes) in pending {
             if short == 0 {
                 break;
@@ -875,16 +932,38 @@ pub(crate) fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: boo
     }
 
     let mut total_released = 0usize;
-    let evict_pass = |total_released: &mut usize| -> Result<Pass> {
+    let evict_pass = |total_released: &mut usize, collect_captures: bool| -> Result<Pass> {
         let gate = crate::gate(device)?;
         gate.not_capturing()?;
+        // Declared strictly BEFORE `state` so upgraded `Arc<Region>`s drop AFTER `state` unlocks.
+        let mut drop_outside: Vec<std::sync::Arc<crate::Region>> = Vec::new();
         let mut state = gpu.lock()?;
         gpu.poll_fences(&mut state)?;
-        let (released, pending_ids, has_unjoined) =
-            gpu.reclaim_target_regions_with(&mut state, &targets, |gpu, state, id, count| {
+        let mut evictable = BTreeSet::new();
+        let mut capture_ids = Vec::new();
+        let mut capture_pending = Vec::new();
+        let mut capture_unjoined = false;
+        for &id in &targets {
+            let Some(entry) = state.entries.get(&id) else {
+                continue;
+            };
+            if entry.idle() && entry.needs_evict_capture_ready() {
+                match gpu.completion(&state, id) {
+                    Completion::Done => capture_ids.push(id),
+                    Completion::Pending => capture_pending.push(id),
+                    Completion::Unjoined => capture_unjoined = true,
+                }
+            } else {
+                evictable.insert(id);
+            }
+        }
+        let (released, mut pending_ids, mut has_unjoined) =
+            gpu.reclaim_target_regions_with(&mut state, &evictable, |gpu, state, id, count| {
                 let _context = gpu.driver().enter()?;
                 gpu.evict(state, id, ReclaimReason::Room, count, None)
             })?;
+        pending_ids.extend(capture_pending);
+        has_unjoined |= capture_unjoined;
         *total_released += released;
         if state.packs.spare_len() > 0 {
             let _context = gpu.driver().enter()?;
@@ -901,16 +980,37 @@ pub(crate) fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: boo
                 gpu.fences().begin_wait(&entry.uses.waits(), &mut pass.events.events);
             }
         }
+        if collect_captures {
+            for id in capture_ids {
+                if let Some(pin) = gpu.pin_for_evict_capture(&mut state, id, &mut drop_outside)? {
+                    pass.capture_pins.push(pin);
+                }
+            }
+        }
         Ok(pass)
     };
 
-    let first = evict_pass(&mut total_released)?;
-    if wait_retired && (!first.events.is_empty() || first.unjoined) {
+    let mut first = evict_pass(&mut total_released, wait_retired)?;
+    if wait_retired && (!first.events.is_empty() || first.unjoined || !first.capture_pins.is_empty()) {
         let hold = crate::enter_producer(device)?;
-        wait_outside(gpu, first.events.as_slice(), first.unjoined)?;
+        if !first.events.is_empty() || first.unjoined {
+            wait_outside(gpu, first.events.as_slice(), first.unjoined)?;
+        }
+        for pin in first.capture_pins.drain(..) {
+            let _ = pin.run_evict_capture();
+        }
         drop(first);
         drop(hold);
-        let _ = evict_pass(&mut total_released)?;
+        let mut second = evict_pass(&mut total_released, wait_retired)?;
+        if !second.capture_pins.is_empty() {
+            let hold = crate::enter_producer(device)?;
+            for pin in second.capture_pins.drain(..) {
+                let _ = pin.run_evict_capture();
+            }
+            drop(second);
+            drop(hold);
+            let _ = evict_pass(&mut total_released, false)?;
+        }
     }
     Ok(total_released)
 }
@@ -1029,7 +1129,9 @@ fn ahead(device: i32, group: &BTreeSet<u64>, want: usize, into: Option<u64>, evi
         if !later {
             continue;
         }
-        if gpu.completion(&state, id) == Completion::Done {
+        if gpu.completion(&state, id) == Completion::Done
+            && !state.entries[&id].needs_evict_capture_ready()
+        {
             victims.push(id);
             found += bytes;
         } else {
