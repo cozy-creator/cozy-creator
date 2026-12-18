@@ -139,7 +139,8 @@ test('gpu-gauges', { tag: '@solo' }, async ({ page, project, calcifer, cli, calc
     await expect(gpu0.getByRole('img', { name: /^GPU 0 busy over the last minute/ })).toBeVisible();
     await expect(gpu0.locator('.gpu-use b').nth(1)).toHaveText(/^[\d.]+GB of 24GB$/);
     await expect(gpu0.locator('.gpu-heat')).toHaveText(/^\d+°C · clock [\d,]+ of 3,105 MHz$/);
-    await expect(gpu0.locator('.gpu-limit', { hasText: 'Power-limited now:' })).toBeVisible({ timeout: 15_000 });
+    // cl-1429: live throttle badges render inline in `.gpu-line` so 1s power-cap oscillation never bounces height.
+    await expect(gpu0.locator('.gpu-line .gpu-limit', { hasText: 'Power-limited' })).toBeVisible({ timeout: 15_000 });
     for (const [width, height, theme] of LOOKS) {
       await page.setViewportSize({ width, height });
       await project.look(theme);

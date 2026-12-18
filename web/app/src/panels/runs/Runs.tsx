@@ -66,9 +66,11 @@ export function Runs() {
   const [params, setParams] = useSearchParams()
   const status = params.get("status") ?? ""
   const machine = params.get("machine") ?? ""
-  const { data, error, hasNextPage, isFetchingNextPage, fetchNextPage } = useInfiniteQuery({
+  const { data, error, hasNextPage, isFetchingNextPage, isPlaceholderData, fetchNextPage } = useInfiniteQuery({
     ...runsInfiniteQuery(client, id ?? "", { status, machine }, PAGE),
     enabled: Boolean(id),
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === (id ?? "") ? previousData : undefined,
   })
   const { data: machines } = useQuery(machinesQuery(client))
   const runs = useMemo(() => {
@@ -134,12 +136,12 @@ export function Runs() {
         </select>
       </div>
       <Failure error={error} lead="Couldn't load runs" />
-      <ul className="rows">
+      <ul className={isPlaceholderData ? "rows is-updating" : "rows"}>
         {runs.map((run) => (
           <RunRow key={run.id} run={run} now={now} box={run.project_id === id ? boxes.get(run.number) : undefined} />
         ))}
       </ul>
-      {data && !runs.length && (
+      {data && !isPlaceholderData && !runs.length && (
         <p className="muted">
           {status || machine ? "No runs match these filters." : "No runs in this project yet."}
           {!status && !machine && (

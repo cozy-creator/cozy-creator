@@ -11,20 +11,17 @@ const byName = (a: Environment, b: Environment) => a.package.localeCompare(b.pac
 /** The packages it holds installed, each release once, live from its Status: whoever's run put them there (Paul, 11-13). */
 export function Packages({ status }: { status: MachineStatus }) {
   const packages = [...(status.environments ?? [])].sort(byName)
+  if (!packages.length) return null
   return (
-    <Section title="Packages" actions={packages.length ? <small className="count">{packages.length}</small> : undefined}>
-      {packages.length ? (
-        <ul className="rows held">
-          {packages.map((held) => (
-            <li className="heldrow" key={held.installation || `${held.package}@${held.release}`} data-package={held.package}>
-              <span className="nm">{packageWords(shown(held.package))}</span>
-              <span className="what">{[held.release, LEVEL[held.level], held.hub ? "" : "local code"].filter(Boolean).join(" · ")}</span>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="muted">This machine runs native models directly — no Python packages are needed.</p>
-      )}
+    <Section title="Packages" actions={<small className="count">{packages.length}</small>}>
+      <ul className="rows held">
+        {packages.map((held) => (
+          <li className="heldrow" key={held.installation || `${held.package}@${held.release}`} data-package={held.package}>
+            <span className="nm">{packageWords(shown(held.package))}</span>
+            <span className="what">{[held.release, LEVEL[held.level], held.hub ? "" : "local code"].filter(Boolean).join(" · ")}</span>
+          </li>
+        ))}
+      </ul>
     </Section>
   )
 }

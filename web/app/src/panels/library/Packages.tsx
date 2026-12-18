@@ -135,7 +135,7 @@ function BrowseInstallTab() {
   const [localWasmPath, setLocalWasmPath] = useState("")
   const [localInterfacePath, setLocalInterfacePath] = useState("")
   const [localVersion, setLocalVersion] = useState("")
-  const { items: browsed, loaded, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+  const { items: browsed, loaded, updating, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
     queryKey: ["tools-browse", q],
     pageSize: BROWSE_PAGE,
     fetchPage: (offset, signal) => client.browseTools(q, BROWSE_PAGE, signal, offset),
@@ -203,7 +203,7 @@ function BrowseInstallTab() {
 
       <Section title={dev ? "TensorHub .wasm packages" : "Available tools"}>
         {wasmCatalog.length > 0 ? (
-          <ul className="rows choose">
+          <ul className={updating ? "rows choose is-updating" : "rows choose"}>
             {wasmCatalog.map((found) => (
               <li className="heldrow" key={found.package}>
                 <div>
@@ -232,7 +232,7 @@ function BrowseInstallTab() {
             ))}
           </ul>
         ) : (
-          loaded && (
+          loaded && !updating && (
             <p className="muted">
               {q
                 ? dev

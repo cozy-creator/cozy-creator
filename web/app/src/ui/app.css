@@ -2300,6 +2300,7 @@ video.preview.on {
   list-style: none;
   margin: 12px 0 0;
   padding: 0;
+  transition: opacity 150ms ease;
 }
 .list a {
   display: block;
@@ -2409,6 +2410,11 @@ button:disabled {
   list-style: none;
   margin: 0;
   padding: 0;
+  transition: opacity 150ms ease;
+}
+.list.is-updating,
+.rows.is-updating {
+  opacity: 0.6;
 }
 .runrow a {
   display: block;
@@ -2431,7 +2437,12 @@ button:disabled {
 .outputs small {
   color: var(--faint);
   font-size: var(--small);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.runrow .line small:last-child {
+  min-width: 5ch;
+  text-align: right;
 }
 .runrow .under {
   display: block;
@@ -2494,6 +2505,7 @@ button:disabled {
   flex-wrap: wrap;
   gap: 4px 12px;
   margin: 6px 0;
+  font-variant-numeric: tabular-nums;
 }
 .machine-actions {
   display: flex;

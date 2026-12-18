@@ -8,7 +8,7 @@ import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { CopyPromptButton } from "./CopyPromptButton"
 import { useClosesInPlace } from "./RenderOnNew"
-import { canHaveTakeDetails, extractTakeDetails } from "./takeDetailsData"
+import { canHaveTakeDetails, extractTakeDetails, sameNodeTakePlaceholder } from "./takeDetailsData"
 import "./TakeDetails.css"
 
 /**
@@ -30,6 +30,8 @@ export function useNodeTake(
     enabled: Boolean(enabled && projectId && versionNumber !== undefined),
     staleTime: 60_000,
     retry: false,
+    placeholderData: (previousData, previousQuery) =>
+      sameNodeTakePlaceholder(projectId, servedName, previousData, previousQuery?.queryKey),
   })
 }
 
@@ -68,7 +70,7 @@ export function TakeDetails({
     () => setOpen(false),
   )
 
-  const { data: take, isLoading, isError } = useNodeTake(projectId, servedName, versionNumber, eligible && open)
+  const { data: take, isLoading, isPlaceholderData, isError } = useNodeTake(projectId, servedName, versionNumber, eligible && open)
 
   if (!eligible || versionNumber === undefined) return null
 
@@ -140,7 +142,7 @@ export function TakeDetails({
             </div>
           </div>
 
-          {isLoading ? (
+          {isLoading || isPlaceholderData ? (
             <p className="take-details-empty" role="status">
               Loading take details…
             </p>
