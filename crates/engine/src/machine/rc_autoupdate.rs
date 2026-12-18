@@ -2759,7 +2759,7 @@ mod tests {
             &transport,
             real_verify_sums,
             real_verify_build,
-            super::binary::check,
+            super::super::binary::check,
             |_, _, _| Ok(()),
         )
         .unwrap_err();
@@ -2782,7 +2782,7 @@ mod tests {
             &transport,
             real_verify_sums,
             real_verify_build,
-            super::binary::check,
+            super::super::binary::check,
             |_, _, _| Ok(()),
         )
         .unwrap_err();
@@ -2800,7 +2800,7 @@ mod tests {
             &transport,
             |_rc, _s, _u, _l| Ok("mock-sums".into()),
             real_verify_build,
-            super::binary::check,
+            super::super::binary::check,
             |_, _, _| Ok(()),
         )
         .unwrap_err();
@@ -2822,7 +2822,7 @@ mod tests {
             &transport,
             |_rc, _s, _u, _l| Ok("mock-sums".into()),
             real_verify_build,
-            super::binary::check,
+            super::super::binary::check,
             |_, _, _| Ok(()),
         )
         .unwrap_err();
