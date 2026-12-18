@@ -148,7 +148,7 @@ pub struct MossControlInput {
 /// MOSS-Image request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct MossImageRequestExtras {
-    /// Ordered `(key, source)` reference conditioning images (up to [`MOSS_MAX_REFERENCES`] = 4).
+    /// Ordered `(key, source)` reference conditioning images (up to [`MOSS_MAX_REFERENCES`] = 10).
     /// Preserves each reference's `<key>` identifier for [`rewrite_moss_prompt_mentions`].
     pub references: Vec<(String, ImageInputSource)>,
     /// Active control map inputs (`strength > 0.0`) routed to `MossEndpoint::Control` + control LoRA slots.
@@ -1984,12 +1984,12 @@ mod tests {
             (1360, 768)
         );
 
-        // Exceeding MOSS_MAX_REFERENCES (4) is rejected loudly.
-        let five_refs = json!({
-            "references": ["r0", "r1", "r2", "r3", "r4"]
+        // Exceeding MOSS_MAX_REFERENCES (10) is rejected loudly.
+        let too_many_refs = json!({
+            "references": ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"]
         });
         assert!(
-            MossImageRequestExtras::from_payload(&five_refs, "generate", &StagedInputs::empty()).is_err()
+            MossImageRequestExtras::from_payload(&too_many_refs, "generate", &StagedInputs::empty()).is_err()
         );
     }
 

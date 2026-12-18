@@ -692,7 +692,7 @@ fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
 
 #[test]
 fn moss_edit_defaults_match_contract() {
-    assert_eq!(MOSS_MAX_REFERENCES, 4);
+    assert_eq!(MOSS_MAX_REFERENCES, 10);
     assert_eq!(MOSS_EDIT_DEFAULT_STEPS, 30);
     assert_eq!(MOSS_EDIT_DEFAULT_GUIDANCE, 4.0);
 }

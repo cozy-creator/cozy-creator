@@ -43,8 +43,9 @@ use crate::vae::{HunyuanVaeDecoder, HunyuanVaeEncoder};
 /// Minimum supported output area in binary megapixels (`0.25 MP`).
 pub const HUNYUAN_MIN_MEGAPIXELS: f64 = 0.25;
 
-/// Maximum supported output area in binary megapixels (`4.0 MP`).
-pub const HUNYUAN_MAX_MEGAPIXELS: f64 = 4.0;
+/// Maximum supported output area in binary megapixels (`16.0 MP`, via tiled MultiDiffusion Pass 2
+/// and tiled 3D VAE encode/decode).
+pub const HUNYUAN_MAX_MEGAPIXELS: f64 = 16.0;
 
 /// Threshold above which 2-stage Pass-2 high-resolution refinement activates (`> 1.25 MP`).
 pub const HUNYUAN_HIRES_THRESHOLD_MP: f64 = 1.25;
@@ -84,7 +85,7 @@ pub const HUNYUAN_HIRES_HIFLOW_T_END: f64 = 0.12;
 const PASS2_SEED_SALT: u64 = 0x517C_C1B7_2722_0A95;
 
 /// Compute Pass-2 high-resolution `(width, height)` preserving Pass-1 `(base_w, base_h)` aspect
-/// ratio at `target_mp * 1_048_576` binary megapixels (`0.25..=4.0`), aligned to `align` pixels
+/// ratio at `target_mp * 1_048_576` binary megapixels (`0.25..=16.0`), aligned to `align` pixels
 /// (16 px for HunyuanImage 3.0's 16× DCAE VAE).
 pub fn compute_hires_canvas_size(
     base_w: usize,

@@ -760,7 +760,7 @@ fn gpus_watched(shown: &HashMap<String, Shows>) {
 const SHOWN_MOST: usize = 64;
 
 /// Maximum buffered events per SSE watcher before collapsing to `StreamEvent::Resync`.
-const PENDING_MAX: usize = 512;
+const PENDING_MAX: usize = 4096;
 
 /// One subscriber: what it owes, and the machine list as it last told it.
 struct Watch {

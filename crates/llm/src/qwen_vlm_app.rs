@@ -38,21 +38,25 @@ pub const DEFAULT_CAPTION_PROMPT: &str =
 /// demuxers such as `concat`, `hls`, or `tty` can never be triggered by crafted media blobs.
 pub const SAFE_MEDIA_FORMAT_WHITELIST: &str = "png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif,ppm_pipe,pam_pipe,image2,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg";
 
-const MAX_PROMPTS_PER_BATCH: usize = 16;
+const MAX_PROMPTS_PER_BATCH: usize = 64;
 const MAX_IMAGES_PER_TURN: usize = 16;
-const MAX_VIDEOS_PER_TURN: usize = 4;
-const MAX_TEXT_LEN: usize = 65_536;
+const MAX_VIDEOS_PER_TURN: usize = 16;
+const MAX_TEXT_LEN: usize = 1_048_576;
 const MAX_TOKENS_LIMIT: u32 = 32_768;
-const MAX_STOP_SEQUENCES: usize = 8;
+const MAX_STOP_SEQUENCES: usize = 32;
 const MAX_VIDEO_FRAMES: usize = 768;
 const MIN_VIDEO_FRAMES: usize = 2;
 const DEFAULT_MAX_VIDEO_FRAMES: usize = 64;
 const DEFAULT_VIDEO_MAX_EDGE: u32 = 1024;
 const MIN_MAX_EDGE: u32 = 32;
 const MAX_MAX_EDGE: u32 = 4096;
+/// Default longest-edge downscale cap for `ffmpeg`-decoded still images when the caller omits
+/// `max_edge`, preventing 8K/24MP+ DSLR images from overflowing raw RGB24 decode buffers while
+/// preserving exact pixel dimensions for smaller images.
+const DEFAULT_IMAGE_MAX_EDGE: u32 = MAX_MAX_EDGE;
 const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
-const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_VIDEO_STREAM_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DECODED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_VIDEO_STREAM_BYTES: usize = 2_147_483_648;
 const MAX_FFPROBE_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
 const MAX_CALC_SEED: u64 = 9_007_199_254_740_991; // JS Number.MAX_SAFE_INTEGER
@@ -1757,13 +1761,14 @@ fn decode_image_rgb_via_ffmpeg(
         "-i".into(),
         ffmpeg_file_arg(path),
     ];
-    if let Some(limit) = max_edge {
-        args.push("-vf".into());
-        args.push(
-            format!("scale='if(gt(iw,ih),min(iw,{limit}),-2)':'if(gt(iw,ih),-2,min(ih,{limit}))'")
-                .into(),
-        );
-    }
+    let limit = max_edge.unwrap_or(DEFAULT_IMAGE_MAX_EDGE);
+    args.push("-vf".into());
+    args.push(
+        format!(
+            "scale='if(lte(max(iw,ih),{limit}),iw,if(gt(iw,ih),{limit},-2))':'if(lte(max(iw,ih),{limit}),ih,if(gt(iw,ih),-2,{limit}))'"
+        )
+        .into(),
+    );
     args.extend([
         OsString::from("-frames:v"),
         OsString::from("1"),

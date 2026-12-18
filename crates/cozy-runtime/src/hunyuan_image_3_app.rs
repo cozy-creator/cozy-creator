@@ -1286,7 +1286,7 @@ mod tests {
         .unwrap();
         assert_eq!(mp_low.megapixels, Some(HUNYUAN_MIN_MEGAPIXELS));
         let mp_high = HunyuanImage3RequestExtras::from_payload(
-            &json!({"prompt": "hi", "megapixels": 16.0}),
+            &json!({"prompt": "hi", "megapixels": 32.0}),
             &StagedInputs::empty(),
         )
         .unwrap();
