@@ -940,43 +940,52 @@ export class CanvasStore {
     return null
   }
 
-  writeNext(name: string, lead = false) {
+  openDraft(name: string) {
     const rec = this.get(name)
-    const asset = rec?.asset
-    if (!rec || !asset?.tool) return
+    if (!rec?.asset?.tool) return
     if (this.inPlace?.name === rec.localName) this.ports.focusFit?.()
-    const { field, slot } = this.selfOf(asset)
-    const said = this.valueOf(rec.localName, field)
-    const words = typeof said === "string" ? said : ""
-    const number = shownOf(rec)?.number
-    const hasSelf = /<(?:edit:)?self\.\d+>/i.test(words)
-    const upgradeToEdit = lead && !slot && this.editTargetOf(rec.localName) == null
-    const freshSelf = slot || this.editTargetOf(rec.localName) != null ? `<${SELF}.${number}>` : `<edit:${SELF}.${number}>`
-    const replaced = words.replace(
-      /<((?:edit:)?)self\.\d+>/gi,
-      (_, prefix: string) => `<${prefix || upgradeToEdit ? "edit:" : ""}${SELF}.${number}>`,
-    )
-    const next = slot
-      ? !words.trim() || /^\s*<self\.\d+>\s*$/i.test(words) || lead
-        ? `<${SELF}.${number}>`
-        : words
-      : !words.trim()
-        ? `${freshSelf} `
-        : /^\s*<(?:edit:)?self\.\d+>\s*$/i.test(words)
-          ? `${replaced.trim()} `
-          : hasSelf
-            ? replaced
-            : lead
-              ? `${freshSelf} ${words}`
-              : words
-    if (lead) rewriteStore.abortNode(this.projectId, rec.id)
-    if (number !== undefined && next !== words) this.setDraft(rec.localName, field, next)
+    const alreadyOnDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     this.focusing = rec.localName
     this.updateRecord(rec.id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true },
+      ui: {
+        ...cur.ui,
+        hereWords: true,
+        ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
+      },
     }))
+  }
+
+  editFrom(name: string, number: number) {
+    const rec = this.get(name)
+    const asset = rec?.asset
+    if (!rec || !asset?.tool) return
+    const { field, slot } = this.selfOf(asset)
+    const said = this.valueOf(rec.localName, field)
+    const words = typeof said === "string" ? said : ""
+    let next: string
+    if (slot) {
+      next = `<${SELF}.${number}>`
+    } else {
+      const hasEditTarget = this.editTargetOf(rec.localName) != null
+      const editMention = `<edit:${SELF}.${number}>`
+      const freshSelf = hasEditTarget ? `<${SELF}.${number}>` : editMention
+      if (!words.trim()) {
+        next = `${freshSelf} `
+      } else if (/<edit:self\.\d+>/i.test(words)) {
+        const replaced = words.replace(/<edit:self\.\d+>/i, editMention)
+        next = /^\s*<edit:self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
+      } else if (/<self\.\d+>/i.test(words)) {
+        const replaced = words.replace(/<self\.\d+>/i, freshSelf)
+        next = /^\s*<self\.\d+>\s*$/i.test(words) ? `${replaced.trim()} ` : replaced
+      } else {
+        next = `${freshSelf} ${words}`
+      }
+    }
+    rewriteStore.abortNode(this.projectId, rec.id)
+    if (next !== words) this.setDraft(rec.localName, field, next)
+    this.openDraft(rec.localName)
   }
 
   private mentionsOf(rec: NodeRecord): string[] {
@@ -2188,16 +2197,6 @@ export class CanvasStore {
       },
     }))
     this.view(rec.localName, number === asset.version ? undefined : number)
-    const picked = asset.prefixes?.find((held) => held.number === number)
-    if (picked?.failure || asset.kind === "image" || !asset.tool || asset.timeline) return
-    const { field } = this.selfOf(asset)
-    const words = this.valueOf(rec.localName, field)
-    if (typeof words !== "string") return
-    const next = words.replace(
-      /<(edit:)?(self)\.\d+>/i,
-      (_, prefix, self) => `<${prefix ? "edit:" : ""}${self}.${number}>`,
-    )
-    if (next !== words) this.setDraft(rec.localName, field, next)
   }
 
   selectVersion(name: string, number: number) {
@@ -2222,26 +2221,18 @@ export class CanvasStore {
       "select that version of",
       edit,
     )
-    if (rec.ui.hereWords && asset.tool) {
-      const { field } = this.selfOf(asset)
-      const words = this.valueOf(key, field)
-      if (typeof words === "string") {
-        const next = words.replace(
-          /<(edit:)?(self)\.\d+>/i,
-          (_, prefix, self) => `<${prefix ? "edit:" : ""}${self}.${number}>`,
-        )
-        if (next !== words) this.setDraft(key, field, next)
-      }
-    }
   }
 
-  beginImageEdit(name: string) {
+  beginImageEdit(name: string, number?: number) {
     const rec = this.get(name)
     if (!rec?.asset?.tool) return
     const key = rec.localName
     if (rec.asset.kind === "image" && this.inPlace?.name === key) this.inPlace.moved = true
-    if (rec.ui.here) this.writeNext(key, true)
-    else {
+    if (rec.ui.here) {
+      const target = number ?? shownOf(rec)?.number
+      if (target !== undefined) this.editFrom(key, target)
+      else this.openDraft(key)
+    } else {
       this.writeOnOpen = key
       this.ports.openHere(key)
     }
