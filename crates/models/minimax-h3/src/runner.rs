@@ -914,21 +914,17 @@ impl MinimaxH3Block {
             // Phase 1 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA.
             // Scoped so `q_full`, `k_full`, `v_full` are reclaimed IMMEDIATELY after SDPA before
             // `to_out` and FFN begin!
-            // NVIDIA Sol policy (`packages/minimax-h3/minimax_h3/official.py:165-170`):
+            // Owner decision (2026-12-17): Follow official upstream exact-layer protection
+            // (`packages/p-h3-image/p_h3_image/model.py`, `packages/minimax-h3/minimax_h3/official.py`):
             // - `dense_paths`: blocks 0 and 1 are always dense (never sparse Sol).
-            // - `exact_paths`: outlier-key blocks (45, 48, 49 via `KEY_GAIN_CREST = 3.0`)
-            //   always run 16-bit exact, and block 1 also runs 16-bit exact when the active
-            //   dense attention kernel quantizes coarser than INT8 (FP8 / FP4); on consumer
-            //   INT8 routes (`Int8Dense`), blocks 0 and 1 run dense Kitchen INT8.
+            // - `exact_paths`: outlier-key blocks (45, 48, 49 via `KEY_GAIN_CREST = 3.0`) AND
+            //   BOTH block 0 and block 1 stay exact 16-bit whenever the active dense attention
+            //   kernel is quantized (including `Int8Dense`), because block 1 has activation key
+            //   outliers invisible to `norm_k.weight`.
             let is_dense_layer = idx <= 1;
             let attn_policy = s.attn_policy();
-            let active_dense_is_coarser = if attn_policy.backend.is_sparse() {
-                attn_policy.dense_step_backend.is_coarser_than_int8()
-            } else {
-                attn_policy.backend.is_coarser_than_int8()
-            };
             let is_exact_layer =
-                self.attn.has_outlier_keys || (idx == 1 && active_dense_is_coarser);
+                crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, attn_policy);
             let attn_out = if let Some(ub) = ulysses_bufs {
                 s.scope_mut(|s_attn| {
                     s_attn.chunked(s_r, eff_chunk, |cs, range| {
@@ -1271,6 +1267,11 @@ impl MinimaxH3Weights {
             })
         })?;
 
+        let norm_k_keys: Vec<String> = (0..cfg.num_layers)
+            .map(|i| format!("transformer_blocks.{i}.attn.norm_k.weight"))
+            .collect();
+        let preloaded_norm_k = loader.read_checkpoint_weights_f32_batch(&norm_k_keys);
+
         let blocks = loader.streamed_blocks(
             cfg.num_layers,
             |i| format!("transformer_blocks.{i}"),
@@ -1279,11 +1280,17 @@ impl MinimaxH3Weights {
                 let attn = b.sub_phase("attn", |p| {
                     let a = p.pp("attn");
                     let norm_k = a.rms_norm("norm_k", hd, cfg.qk_norm_eps)?;
-                    let has_outlier_keys = norm_k
-                        .weight
-                        .as_ref()
-                        .and_then(|w| p.read_weight_f32(w))
-                        .is_some_and(|vals| has_outlier_key_gain(&vals));
+                    let has_outlier_keys = match preloaded_norm_k.as_ref() {
+                        Some(batch) => batch
+                            .get(i)
+                            .and_then(|v| v.as_deref())
+                            .is_some_and(has_outlier_key_gain),
+                        None => norm_k
+                            .weight
+                            .as_ref()
+                            .and_then(|w| p.read_weight_f32(w))
+                            .is_some_and(|vals| has_outlier_key_gain(&vals)),
+                    };
                     Ok(H3AttnPhase {
                         norm1: p.rms_norm("norm1", h, cfg.norm_eps)?,
                         norm_q: a.rms_norm("norm_q", hd, cfg.qk_norm_eps)?,

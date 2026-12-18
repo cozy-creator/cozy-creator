@@ -1170,15 +1170,40 @@ pub struct DirectChunkSpan {
     pub length: usize,
 }
 
-/// Pre-validated direct-streaming plan for a transform-free [`BlockRegionLayout`].
+/// Maximum total converted output bytes materialized inline as [`DirectInlinePatch`] overlays
+/// inside a single [`DirectChunkPlan`] region before falling back to [`PackedHostRegion`].
+///
+/// Small 1D norms/biases/scales (e.g. ~22 KiB of `F32 -> BF16` RMSNorm weights in a 380 MiB
+/// quantized DiT block, or ~16 KiB of `BF16 -> F32` LayerScale vectors in a ViT VAE decoder
+/// block) are patched inline so 99.99% of the block streams directly from TensorFS chunk files
+/// with zero synchronous `cuMemHostAlloc` at load time, while bulk converted/dequantized regions
+/// (> 8 MiB converted) still fall back to parallel `PackedHostRegion` conversion.
+pub const MAX_DIRECT_PATCH_BYTES_PER_REGION: usize = 8 * 1024 * 1024;
+
+/// One pre-converted inline tensor overlay inside a [`DirectChunkPlan`], disjoint from all
+/// [`DirectChunkSpan`] ranges and overlaid onto matching destination windows during `fill_window`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectInlinePatch {
+    /// Byte offset inside the owning `varena::Region`.
+    pub region_offset: usize,
+    /// Pre-converted payload bytes (`len == planned part length`).
+    pub bytes: Vec<u8>,
+}
+
+/// Pre-validated direct-streaming plan for a transform-free (or mostly transform-free with small
+/// inline converted patches) [`BlockRegionLayout`].
 ///
 /// Spans are non-overlapping, sorted by `region_offset`, and coalesced whenever adjacent spans
-/// are contiguous in both the source chunk file and destination `varena::Region`.
+/// are contiguous in both the source chunk file and destination `varena::Region`. Any
+/// [`DirectInlinePatch`] entries are sorted by `region_offset` and proven disjoint from every
+/// span and from each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectChunkPlan {
     pub region_len: usize,
     pub total_data_bytes: u64,
     pub spans: Vec<DirectChunkSpan>,
+    /// Small pre-converted tensors overlaid on top of zeroed inter-span gaps during `fill_window`.
+    pub patches: Vec<DirectInlinePatch>,
     /// First `(tensor_key, part_role)` owning each referenced chunk index, for actionable errors.
     chunk_owners: BTreeMap<usize, (String, String)>,
 }
@@ -1298,8 +1323,235 @@ impl DirectChunkPlan {
             region_len: alloc_len,
             total_data_bytes,
             spans: coalesced,
+            patches: Vec::new(),
             chunk_owners,
         }))
+    }
+
+    /// Build a direct chunk-file streaming plan for `layout` against `checkpoint`, allowing small
+    /// converted tensors (`decoded_bf16`, `convert_bf16`, `convert_f32` totaling at most
+    /// [`MAX_DIRECT_PATCH_BYTES_PER_REGION`] alongside at least one direct-copy span) to be
+    /// pre-converted inline into [`DirectInlinePatch`] overlays while all bulk raw tensors stream
+    /// directly from TensorFS chunk files with zero host slab pinning.
+    ///
+    /// Returns `Ok(Some((plan, patch_disk_bytes_read)))`, or `Ok(None)` when converted payloads
+    /// exceed [`MAX_DIRECT_PATCH_BYTES_PER_REGION`] or the region has no direct-copy spans
+    /// (falling back cleanly to `PackedHostRegion`).
+    pub fn try_from_checkpoint_layout(
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        layout: &BlockRegionLayout,
+        alloc_len: usize,
+    ) -> Result<Option<(Self, u64)>> {
+        struct PendingPatch<'a> {
+            off: usize,
+            expected_len: u64,
+            key: &'a str,
+            role: &'a str,
+            src_dtype: &'a str,
+            src_shape: &'a [u64],
+            dst_shape: &'a [u64],
+        }
+
+        let header = checkpoint.header();
+        let comp_header = header.component(component);
+        let mut raw_spans: Vec<DirectChunkSpan> = Vec::new();
+        let mut pending_patches: Vec<PendingPatch<'_>> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut chunk_owners: BTreeMap<usize, (String, String)> = BTreeMap::new();
+        let mut total_direct_bytes = 0u64;
+        let mut total_patch_bytes = 0usize;
+
+        for tensor in &layout.tensors {
+            let single_role = if tensor.parts.len() == 1 {
+                tensor.parts[0].role.as_str()
+            } else {
+                ""
+            };
+            if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
+                let part = &tensor.parts[0];
+                let off = usize::try_from(part.region_offset).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
+                })?;
+                let len = usize::try_from(part.length).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} decoded length overflow", tensor.key))
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    Error::Weights(format!("tensor {:?} decoded range overflow", tensor.key))
+                })?;
+                if end > alloc_len {
+                    return Err(Error::Weights(format!(
+                        "tensor {:?} decoded bytes [{off}..{end}] exceed region {alloc_len}",
+                        tensor.key
+                    )));
+                }
+                total_patch_bytes = match total_patch_bytes.checked_add(len) {
+                    Some(v) if v <= MAX_DIRECT_PATCH_BYTES_PER_REGION => v,
+                    _ => return Ok(None),
+                };
+                ranges.push((off, end));
+                if part.length == 0 {
+                    continue;
+                }
+                let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+                let physical_key = hdr_tensor
+                    .map(|t| t.key.as_str())
+                    .unwrap_or(tensor.key.as_str());
+                let src_dtype = hdr_tensor.map(|t| t.dtype.name()).unwrap_or("BF16");
+                let src_shape: &[u64] = hdr_tensor
+                    .map(|t| t.shape.as_slice())
+                    .unwrap_or(tensor.logical_shape.as_slice());
+                pending_patches.push(PendingPatch {
+                    off,
+                    expected_len: part.length,
+                    key: physical_key,
+                    role: single_role,
+                    src_dtype,
+                    src_shape,
+                    dst_shape: tensor.logical_shape.as_slice(),
+                });
+                continue;
+            }
+
+            for part in &tensor.parts {
+                let off = usize::try_from(part.region_offset).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part offset overflow", tensor.key))
+                })?;
+                let len = usize::try_from(part.length).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part length overflow", tensor.key))
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    Error::Weights(format!("tensor {:?} part range overflow", tensor.key))
+                })?;
+                if end > alloc_len {
+                    return Err(Error::Weights(format!(
+                        "tensor {:?} part {:?} [{off}..{end}] exceeds region {alloc_len}",
+                        tensor.key, part.role
+                    )));
+                }
+                ranges.push((off, end));
+                if part.length == 0 {
+                    continue;
+                }
+                let loc = Location {
+                    chunk: part.chunk,
+                    offset: part.chunk_offset,
+                    length: part.length,
+                };
+                if !validate_location_bounds(header, &loc) {
+                    return Err(Error::Weights(format!(
+                        "tensor {:?} part {:?} location (chunk={}, offset={}, len={}) exceeds header chunks ({})",
+                        tensor.key,
+                        part.role,
+                        loc.chunk,
+                        loc.offset,
+                        loc.length,
+                        header.chunks.len()
+                    )));
+                }
+                let mut dst_cursor = off;
+                for span in header.spans(&loc) {
+                    let span_len = usize::try_from(span.length).map_err(|_| {
+                        Error::Weights(format!("tensor {:?} span length overflow", tensor.key))
+                    })?;
+                    chunk_owners
+                        .entry(span.chunk)
+                        .or_insert_with(|| (tensor.key.clone(), part.role.clone()));
+                    raw_spans.push(DirectChunkSpan {
+                        chunk_index: span.chunk,
+                        file_offset: span.start,
+                        region_offset: dst_cursor,
+                        length: span_len,
+                    });
+                    dst_cursor += span_len;
+                }
+                total_direct_bytes = total_direct_bytes.saturating_add(part.length);
+            }
+        }
+
+        // If the region has converted tensors and ZERO direct-copy spans, fall back cleanly to
+        // `PackedHostRegion` so purely-converted small regions don't pay windowed-reader overhead.
+        if !pending_patches.is_empty() && total_direct_bytes == 0 {
+            return Ok(None);
+        }
+
+        // Validate mutual non-overlap across BOTH direct spans and converted patches before any I/O.
+        if ranges.len() > 1 {
+            ranges.sort_unstable_by_key(|&(off, end)| (off, end));
+            let mut prev_end = 0usize;
+            for &(off, end) in &ranges {
+                if off < prev_end {
+                    return Err(Error::Weights(format!(
+                        "region {:?} has overlapping part ranges: previous end {prev_end} > next offset {off} ([{off}..{end}])",
+                        layout.name
+                    )));
+                }
+                prev_end = end;
+            }
+        }
+
+        // Materialize small converted tensors inline into sorted `DirectInlinePatch` overlays.
+        let mut patches: Vec<DirectInlinePatch> = Vec::with_capacity(pending_patches.len());
+        let mut patch_disk_bytes_read = 0u64;
+        for job in pending_patches {
+            let raw = checkpoint.read(component, job.key).map_err(|e| {
+                describe_checkpoint_read_error(
+                    checkpoint,
+                    component,
+                    Some(&layout.name),
+                    Some(job.key),
+                    None,
+                    e,
+                )
+            })?;
+            patch_disk_bytes_read = patch_disk_bytes_read.saturating_add(raw.len() as u64);
+            let bytes = convert_packed_tensor_bytes(
+                job.role,
+                job.src_dtype,
+                raw,
+                job.expected_len,
+                job.key,
+            )?;
+            let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+            let bytes = permute_channels_last_conv_weight_bytes(
+                bytes,
+                job.src_shape,
+                job.dst_shape,
+                elem_bytes,
+            );
+            patches.push(DirectInlinePatch {
+                region_offset: job.off,
+                bytes,
+            });
+        }
+        patches.sort_unstable_by_key(|p| p.region_offset);
+
+        // Sort by destination region offset and coalesce spans contiguous in both file and region.
+        raw_spans.sort_unstable_by_key(|s| s.region_offset);
+        let mut coalesced: Vec<DirectChunkSpan> = Vec::with_capacity(raw_spans.len());
+        for span in raw_spans {
+            if let Some(prev) = coalesced.last_mut()
+                && prev.chunk_index == span.chunk_index
+                && prev.file_offset + prev.length as u64 == span.file_offset
+                && prev.region_offset + prev.length == span.region_offset
+            {
+                prev.length += span.length;
+                continue;
+            }
+            coalesced.push(span);
+        }
+
+        let total_data_bytes = total_direct_bytes.saturating_add(total_patch_bytes as u64);
+        Ok(Some((
+            Self {
+                region_len: alloc_len,
+                total_data_bytes,
+                spans: coalesced,
+                patches,
+                chunk_owners,
+            },
+            patch_disk_bytes_read,
+        )))
     }
 
     /// Number of distinct TensorFS chunks referenced by this direct-streaming plan.
@@ -1343,12 +1595,59 @@ impl DirectChunkPlan {
 
     /// Fill `dst` representing `[window_start .. window_start + dst.len())` of this region by
     /// reading directly from TensorFS chunk files via `pread` (`read_exact_at` on Unix), zeroing
-    /// inter-span alignment padding gaps.
+    /// inter-span alignment padding gaps, and overlaying any pre-converted [`DirectInlinePatch`]
+    /// entries overlapping this window.
     ///
     /// On Unix, windows reading `>= 8 MiB` fan out non-overlapping `2–4 MiB` `pread` slices across
     /// up to 8 scoped worker threads (`std::thread::scope`, zero `unsafe`) so cold NVMe saturates
     /// multi-queue bandwidth and warm OS page-cache reads keep pace with PCIe Gen5 H2D DMA.
     pub fn fill_window(
+        &self,
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        region_name: &str,
+        open_files: &mut BTreeMap<usize, std::fs::File>,
+        window_start: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.fill_spans_window(
+            checkpoint,
+            component,
+            region_name,
+            open_files,
+            window_start,
+            dst,
+        )?;
+        self.apply_patches_to_window(window_start, dst);
+        Ok(())
+    }
+
+    fn apply_patches_to_window(&self, window_start: usize, dst: &mut [u8]) {
+        if self.patches.is_empty() || dst.is_empty() {
+            return;
+        }
+        let window_end = window_start.saturating_add(dst.len());
+        let first_patch = self
+            .patches
+            .partition_point(|p| p.region_offset + p.bytes.len() <= window_start);
+        for patch in &self.patches[first_patch..] {
+            if patch.region_offset >= window_end {
+                break;
+            }
+            let patch_end = patch.region_offset + patch.bytes.len();
+            let ov_start = patch.region_offset.max(window_start);
+            let ov_end = patch_end.min(window_end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            let src_off = ov_start - patch.region_offset;
+            let dst_off = ov_start - window_start;
+            let len = ov_end - ov_start;
+            dst[dst_off..dst_off + len].copy_from_slice(&patch.bytes[src_off..src_off + len]);
+        }
+    }
+
+    fn fill_spans_window(
         &self,
         checkpoint: &tensorfs::store::Checkpoint,
         component: &str,
@@ -2308,14 +2607,17 @@ pub mod varena_bind {
 
             let content_sha = compute_region_content_sha256(checkpoint, component, &layout, alloc_len);
 
-            // Fast path: when this region requires zero structural transform (no dequant, dtype
-            // cast, or conv transpose), stream directly from TensorFS's on-disk chunk files via
+            // Fast path: when this region requires zero structural transform (or only small inline
+            // converted tensors such as 1D norms/biases/scales <= MAX_DIRECT_PATCH_BYTES_PER_REGION),
+            // stream bulk raw weights directly from TensorFS's on-disk chunk files via
             // `VarenaUploadContext`'s bounded pinned staging buffer on cold FullResident load —
             // pinning 0 bytes until refill, streaming, or pre-reclaim D2H capture promotes it into
             // an evictable budgeted `PinnedHostBuf`!
             let (host_backing, disk_bytes_read, direct_pinned_capture) =
-                if let Some(plan) =
-                    DirectChunkPlan::try_from_layout(checkpoint.header(), &layout, alloc_len)?
+                if let Some((plan, patch_bytes_read)) =
+                    DirectChunkPlan::try_from_checkpoint_layout(
+                        checkpoint, component, &layout, alloc_len,
+                    )?
                 {
                     plan.validate_chunks_present(checkpoint, component, &layout.name)?;
                     let owner_tag =
@@ -2331,7 +2633,7 @@ pub mod varena_bind {
                             fill_count: AtomicU64::new(0),
                             capture: Arc::clone(&capture),
                         }),
-                        0u64,
+                        patch_bytes_read,
                         Some(capture),
                     )
                 } else {
@@ -5009,6 +5311,196 @@ mod tests {
                 "role {role:?} must fall back to PackedHostRegion"
             );
         }
+    }
+
+    #[test]
+    fn direct_chunk_plan_with_small_converted_patches_matches_packed_bytes_across_window_sizes() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Location, Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+
+        // Chunk 0: 256 F32 norm weights (1024 B) + raw BF16 linear weights (4096 B) + 128 BF16 scales (256 B)
+        let mut c0 = Vec::new();
+        for i in 0..256usize {
+            let v = (i as f32 - 128.0) * 0.125;
+            c0.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_len = c0.len() as u64; // 1024 B F32 -> 512 B BF16
+        c0.resize(4096, 0);
+        let raw_off = c0.len() as u64;
+        for i in 0..4096usize {
+            c0.push(((i * 37 + 13) & 0xff) as u8);
+        }
+        c0.resize(12288, 0);
+        let scale_off = c0.len() as u64;
+        for i in 0..128usize {
+            let bits = (0x3F80u16).wrapping_add((i as u16) & 0x3F);
+            c0.extend_from_slice(&bits.to_le_bytes());
+        }
+        let scale_src_len = 256u64; // 128 BF16 -> 512 B F32
+        let obj0 = store.put_bytes(&c0).expect("put c0");
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::default(),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "blocks.0.norm1.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![256],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: norm_len,
+                    }),
+                },
+                TfTensor {
+                    key: "blocks.0.attn.to_q.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![2048],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: raw_off,
+                        length: 4096,
+                    }),
+                },
+                TfTensor {
+                    key: "blocks.0.scale1".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![128],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: scale_off,
+                        length: scale_src_len,
+                    }),
+                },
+            ],
+            ..Component::default()
+        };
+        let hdr = Header::new(vec![obj0], None, vec![comp], Default::default()).unwrap();
+        let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        let layout = pack_region(
+            "blocks.0",
+            BlockGroupKind::StreamedBlock,
+            vec![
+                BoundTensor {
+                    key: "blocks.0.norm1.weight".into(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: vec![256],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 512,
+                    logical_bytes: 512,
+                    parts: vec![BoundPart {
+                        role: "convert_bf16".into(),
+                        dtype: "bf16".into(),
+                        shape: vec![256],
+                        region_offset: 0,
+                        length: 512,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+                BoundTensor {
+                    key: "blocks.0.attn.to_q.weight".into(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: vec![2048],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 4096,
+                    logical_bytes: 4096,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "bf16".into(),
+                        shape: vec![2048],
+                        region_offset: 0,
+                        length: 4096,
+                        chunk: 0,
+                        chunk_offset: raw_off,
+                    }],
+                },
+                BoundTensor {
+                    key: "blocks.0.scale1".into(),
+                    logical_dtype: "f32".into(),
+                    logical_shape: vec![128],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 512,
+                    logical_bytes: 512,
+                    parts: vec![BoundPart {
+                        role: "convert_f32".into(),
+                        dtype: "f32".into(),
+                        shape: vec![128],
+                        region_offset: 0,
+                        length: 512,
+                        chunk: 0,
+                        chunk_offset: scale_off,
+                    }],
+                },
+            ],
+        );
+        let alloc_len = (layout.aligned_bytes as usize).max(256);
+
+        let mut expected = vec![0u8; alloc_len];
+        pack_checkpoint_region_bytes(&ck, "transformer", &layout, &mut expected).unwrap();
+
+        let (plan, patch_read) =
+            DirectChunkPlan::try_from_checkpoint_layout(&ck, "transformer", &layout, alloc_len)
+                .unwrap()
+                .expect("mixed layout with small converted norms/scales must use DirectChunkPlan");
+        assert_eq!(plan.patches.len(), 2);
+        assert_eq!(patch_read, norm_len + scale_src_len);
+        assert_eq!(plan.total_data_bytes, 512 + 4096 + 512);
+        plan.validate_chunks_present(&ck, "transformer", "blocks.0")
+            .unwrap();
+
+        // Stream across tiny/odd/full windows (including windows overlapping ONLY a patch,
+        // splitting mid-patch, and crossing alignment gaps) and assert bit-exact parity.
+        for window_size in [17usize, 256, 333, 1024, alloc_len] {
+            let mut streamed = vec![0xA5u8; alloc_len];
+            let mut open_files = BTreeMap::new();
+            let mut off = 0usize;
+            while off < alloc_len {
+                let n = (alloc_len - off).min(window_size);
+                plan.fill_window(
+                    &ck,
+                    "transformer",
+                    "blocks.0",
+                    &mut open_files,
+                    off,
+                    &mut streamed[off..off + n],
+                )
+                .unwrap();
+                off += n;
+            }
+            assert_eq!(
+                streamed, expected,
+                "patched direct chunk streaming mismatch at window_size={window_size}"
+            );
+        }
+
+        // Regions containing ONLY converted tensors (zero direct-copy spans) fall back to PackedHostRegion.
+        let converted_only = pack_region(
+            "converted_only",
+            BlockGroupKind::PinnedShared,
+            vec![layout.tensors[0].clone()],
+        );
+        let conv_alloc = (converted_only.aligned_bytes as usize).max(256);
+        assert!(
+            DirectChunkPlan::try_from_checkpoint_layout(
+                &ck,
+                "transformer",
+                &converted_only,
+                conv_alloc,
+            )
+            .unwrap()
+            .is_none(),
+            "converted-only layout with zero direct spans must fall back to PackedHostRegion"
+        );
     }
 
     #[test]

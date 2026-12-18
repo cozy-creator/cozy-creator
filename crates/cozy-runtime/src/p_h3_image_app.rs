@@ -46,12 +46,10 @@ use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
-use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
-};
+use crate::edit_frame::{EditFrame, aspect_ratio_mismatches, prepare_edit_frame};
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
-    resolve_p_h3_image_hidden_states_cached, resolve_p_h3_image_upsampler_caption,
+    resolve_p_h3_image_hidden_states_cached_with_stage, resolve_p_h3_image_upsampler_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, StagedInputError, StagedInputs,
@@ -500,7 +498,7 @@ impl PH3ImageRequest {
         f.insert("seed".into(), Value::from(self.seed));
         f.insert("num_images".into(), Value::from(self.num_images));
         f.insert("reference_count".into(), Value::from(self.references.len()));
-        if self.has_edit_target {
+        if !self.upscale && self.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint) {
             f.insert("edit_preserve".into(), Value::from(true));
         }
         f.insert(
@@ -523,11 +521,13 @@ impl PH3ImageRequest {
 fn prepare_p_h3_image_conditioning_inner(
     prompt: &str,
     ref_images_rgb: &[(u32, u32, Vec<u8>)],
+    is_edit_target: bool,
     connector: &TextConnector,
     gpu_ctx: Option<&StepCtx>,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
+    emit: impl FnMut(&str),
 ) -> Result<(Vec<u8>, Vec<u8>, usize)> {
     let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
     for (w, h, rgb) in ref_images_rgb {
@@ -554,13 +554,15 @@ fn prepare_p_h3_image_conditioning_inner(
     }
 
     let expected_in_dim = connector.config.input_dim();
-    let hs = resolve_p_h3_image_hidden_states_cached(
+    let hs = resolve_p_h3_image_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
         precomputed_override,
         prompt,
         llm_refs,
+        is_edit_target,
         expected_in_dim,
+        emit,
     )?;
     if hs.hidden_dim != expected_in_dim {
         return Err(Error::Config(format!(
@@ -617,6 +619,7 @@ fn prepare_p_h3_image_conditioning_inner(
 pub fn prepare_p_h3_image_conditioning_cached(
     prompt: &str,
     ref_images_rgb: &[(u32, u32, Vec<u8>)],
+    is_edit_target: bool,
     connector: &TextConnector,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -625,11 +628,13 @@ pub fn prepare_p_h3_image_conditioning_cached(
     prepare_p_h3_image_conditioning_inner(
         prompt,
         ref_images_rgb,
+        is_edit_target,
         connector,
         None,
         llm_cfg,
         llm_cache,
         precomputed_override,
+        |_| {},
     )
 }
 
@@ -761,8 +766,13 @@ fn maybe_expand_p_h3_image_prompt(
         );
         return Ok(None);
     };
-    let chat_prompt =
-        format_ph3_upsampler_prompt(&req.prompt, target_width, target_height, ref_decoded.len());
+    let chat_prompt = format_ph3_upsampler_prompt(
+        &req.prompt,
+        target_width,
+        target_height,
+        ref_decoded.len(),
+        req.has_edit_target,
+    );
     let mut pup_images = Vec::with_capacity(ref_decoded.len());
     for (w, h, rgb) in ref_decoded {
         let (pw, ph) = if *w >= PH3_IMAGE_GRID && *h >= PH3_IMAGE_GRID {
@@ -826,6 +836,37 @@ fn maybe_expand_p_h3_image_prompt(
     }
 }
 
+/// Apply explicit Dual-Box Crop/Outpaint framing (`req.edit_frame`) to Picture 1.
+///
+/// Matches `#4696` (`minimax_h3_image_app::apply_explicit_h3_image_edit_frame`): plain
+/// `<edit:name>` (`has_edit_target == true`, `edit_frame == None`) keeps Picture 1 at its native
+/// aspect ratio and produces no `outpaint_mask` or CIE76 pixel paste-over.
+fn apply_explicit_ph3_image_edit_frame(
+    req: &PH3ImageRequest,
+    ref_decoded: &mut [(u32, u32, Vec<u8>)],
+    target_width: u32,
+    target_height: u32,
+) -> Result<Option<Vec<u8>>> {
+    if req.upscale {
+        return Ok(None);
+    }
+    let Some(frame) = req.edit_frame else {
+        return Ok(None);
+    };
+    let mut outpaint_mask = None;
+    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
+        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
+    {
+        let prepared = prepare_edit_frame(rgb0, *w0, *h0, &frame, target_width, target_height)
+            .map_err(Error::Config)?;
+        outpaint_mask = prepared.mask_gray;
+        *w0 = prepared.width;
+        *h0 = prepared.height;
+        *rgb0 = prepared.rgb;
+    }
+    Ok(outpaint_mask)
+}
+
 /// Execute `p-h3-image` end-to-end against pre-built [`MinimaxH3Pipeline`], [`TextConnector`], and
 /// [`PH3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
 ///
@@ -875,27 +916,10 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
         vae_grid,
     )?;
 
-    let mut outpaint_mask: Option<Vec<u8>> = None;
-    if !req.upscale
-        && (req.has_edit_target || req.edit_frame.is_some())
-        && let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
-    {
-        let effective_frame =
-            resolve_effective_edit_frame(req.edit_frame, *w0, *h0, target_width, target_height);
-        if !effective_frame.is_identity()
-            || aspect_ratio_mismatches(*w0, *h0, target_width, target_height)
-        {
-            let prepared =
-                prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, target_width, target_height)
-                    .map_err(Error::Config)?;
-            outpaint_mask = prepared.mask_gray;
-            *w0 = prepared.width;
-            *h0 = prepared.height;
-            *rgb0 = prepared.rgb;
-        }
-    }
+    let outpaint_mask =
+        apply_explicit_ph3_image_edit_frame(req, &mut ref_decoded, target_width, target_height)?;
 
-    let raw_edit_source = if req.has_edit_target && !req.upscale {
+    let raw_edit_source = if !req.upscale && req.edit_frame.is_some() && outpaint_mask.is_some() {
         ref_decoded
             .first()
             .map(|(w, h, rgb)| {
@@ -981,15 +1005,22 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
     let (projected_prompt_bf16, text_tags, _seq_len) = prepare_p_h3_image_conditioning_inner(
         effective_prompt,
         &ref_decoded,
+        req.has_edit_target || req.upscale,
         connector,
         Some(&vae_ctx),
         llm_cfg,
         llm_cache,
         None,
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
     )?;
 
     // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`, FP16 round-trip),
     //    wrapping each encode inside `vae_ctx.scope(...)` so scratch never leaks across references!
+    if !ref_vae_resized.is_empty() {
+        let _ = send_stage_frame(writer, request_id, "encoding reference images");
+    }
     let mut ref_latents_owned: Vec<(u32, u32, Vec<f32>)> =
         Vec::with_capacity(ref_vae_resized.len());
     let mut ref_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
@@ -1228,14 +1259,18 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
             }
             Err(err) => return Err(err),
         };
-        let rgb = maybe_preserve_edit_rgb8_masked(
-            raw_edit_source.as_ref(),
-            outpaint_mask.as_deref(),
-            chunk.data,
-            chunk.width as u32,
-            chunk.height as u32,
-            "p-h3-image",
-        )?;
+        let rgb = if raw_edit_source.is_some() && outpaint_mask.is_some() {
+            maybe_preserve_edit_rgb8_masked(
+                raw_edit_source.as_ref(),
+                outpaint_mask.as_deref(),
+                chunk.data,
+                chunk.width as u32,
+                chunk.height as u32,
+                "p-h3-image",
+            )?
+        } else {
+            chunk.data
+        };
         let encoded = encode_rgb_with_format(
             &rgb,
             chunk.width as u32,
@@ -1662,6 +1697,7 @@ impl ModelApp for PH3ImageApp {
             Some(LlmHiddenStateQuery::p_h3_image_qwen3_vl(
                 &req.prompt,
                 Vec::new(),
+                false,
                 None,
             ))
         } else {
@@ -1754,20 +1790,25 @@ impl ModelApp for PH3ImageApp {
                     Error::Config(format!("p-h3-image VAE PH3Image3d decoder config: {e}"))
                 })?;
 
-            let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name).map_err(|e| {
-                Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
+            let conn_comp = conn_ck.component(&conn_name).map_err(|e| {
+                Error::Weights(format!("p-h3-image TextConnector component `{conn_name}`: {e}"))
             })?;
+            let _ = minimax_h3::p_h3_image::TextConnectorConfig::from_component(conn_comp)
+                .map_err(|e| Error::Config(format!("p-h3-image TextConnector config: {e}")))?;
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(ctx.device)
                     .with_sidecar_path(ctx.sidecar_path)
                     .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
-            let _ = connector
-                .preupload_on_engine(Arc::clone(&engine))
-                .map_err(|e| {
-                    Error::Weights(format!("p-h3-image TextConnector GPU upload failed: {e}"))
-                })?;
+            let connector = TextConnector::from_checkpoint_on_engine(
+                Arc::clone(&conn_ck),
+                &conn_name,
+                Arc::clone(&engine),
+            )
+            .map_err(|e| {
+                Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
+            })?;
 
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
@@ -2001,6 +2042,7 @@ mod tests {
             prepare_p_h3_image_conditioning_cached(
                 "missing llm",
                 &[],
+                false,
                 &connector,
                 &LlmClientConfig::default(),
                 None,
@@ -2358,18 +2400,29 @@ mod tests {
         // Verbatim PrunaAI/P-Image-OSS prompt upsampler chat format & parser.
         assert_eq!(ph3_upsampler_aspect_ratio_label(2912, 2912), "1:1");
         assert_eq!(ph3_upsampler_aspect_ratio_label(3840, 2160), "16:9");
-        let t2i_chat = format_ph3_upsampler_prompt("a brass lantern", 3840, 2160, 0);
+        let t2i_chat = format_ph3_upsampler_prompt("a brass lantern", 3840, 2160, 0, false);
         assert_eq!(
             t2i_chat,
             "<|im_start|>user\nAspect ratio: 16:9\nRequest: a brass lantern<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
-        let edit_chat = format_ph3_upsampler_prompt("make the sky sunset", 2048, 2048, 2);
+        let edit_chat = format_ph3_upsampler_prompt("make the sky sunset", 2048, 2048, 2, true);
         assert_eq!(
             edit_chat,
             "<|im_start|>user\n<Picture 1>: <__media__><Picture 2>: <__media__>Edit <Picture 1>. make the sky sunset<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
+        let ref_only_chat = format_ph3_upsampler_prompt(
+            "put <Picture 1> in front of <Picture 2>",
+            2048,
+            2048,
+            2,
+            false,
+        );
+        assert_eq!(
+            ref_only_chat,
+            "<|im_start|>user\n<Picture 1>: <__media__><Picture 2>: <__media__>put <Picture 1> in front of <Picture 2><|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
         let already_prefixed =
-            format_ph3_upsampler_prompt("Edit <Picture 1>. make the sky sunset", 2048, 2048, 2);
+            format_ph3_upsampler_prompt("Edit <Picture 1>. make the sky sunset", 2048, 2048, 2, true);
         assert_eq!(already_prefixed, edit_chat);
         assert_eq!(
             parse_ph3_upsampler_answer(
@@ -2524,5 +2577,90 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn plain_edit_target_preserves_native_reference_aspect_and_skips_pixel_paste_over() {
+        let portrait_rgb = vec![42u8; 8 * 16 * 3];
+        let mut plain_edit_refs = vec![(8u32, 16u32, portrait_rgb.clone())];
+        let plain_edit_req = PH3ImageRequest {
+            prompt: "place <Picture 1> on a wide sunlit terrace".into(),
+            width: 2720,
+            height: 1536,
+            explicit_dimensions: false,
+            megapixels: 4.0,
+            aspect_ratio: Some("16:9".into()),
+            references: Vec::new(),
+            has_edit_target: true,
+            edit_frame: None,
+            prompt_upsampling: false,
+            upscale: false,
+            denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
+            seed: 42,
+            num_images: 1,
+            output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
+        };
+        let mask = apply_explicit_ph3_image_edit_frame(
+            &plain_edit_req,
+            &mut plain_edit_refs,
+            2720,
+            1536,
+        )
+        .unwrap();
+        assert!(mask.is_none());
+        assert_eq!((plain_edit_refs[0].0, plain_edit_refs[0].1), (8, 16));
+        assert_eq!(plain_edit_refs[0].2, portrait_rgb);
+        assert!(plain_edit_req.summary_features().get("edit_preserve").is_none());
+
+        // Explicit Dual-Box Outpaint `edit_frame` still prepares Picture 1 and produces an outpaint mask.
+        let mut outpaint_refs = vec![(32u32, 32u32, vec![120u8; 32 * 32 * 3])];
+        let outpaint_req = PH3ImageRequest {
+            width: 64,
+            height: 32,
+            explicit_dimensions: true,
+            aspect_ratio: None,
+            edit_frame: Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            }),
+            ..plain_edit_req.clone()
+        };
+        let outpaint_mask =
+            apply_explicit_ph3_image_edit_frame(&outpaint_req, &mut outpaint_refs, 64, 32)
+                .unwrap()
+                .expect("explicit outpaint edit_frame must emit outpaint_mask");
+        assert_eq!((outpaint_refs[0].0, outpaint_refs[0].1), (64, 32));
+        assert_eq!(outpaint_mask.len(), 64 * 32);
+        assert!(outpaint_mask.contains(&0));
+        assert!(outpaint_mask.contains(&255));
+        assert_eq!(
+            outpaint_req.summary_features().get("edit_preserve"),
+            Some(&Value::Bool(true))
+        );
+
+        // Explicit pure-crop `edit_frame` crops Picture 1 without generating an outpaint paste-over mask.
+        let mut crop_refs = vec![(32u32, 32u32, vec![90u8; 32 * 32 * 3])];
+        let crop_req = PH3ImageRequest {
+            width: 16,
+            height: 16,
+            explicit_dimensions: true,
+            aspect_ratio: None,
+            edit_frame: Some(EditFrame {
+                x: 0.25,
+                y: 0.25,
+                w: 0.5,
+                h: 0.5,
+            }),
+            ..plain_edit_req
+        };
+        let crop_mask =
+            apply_explicit_ph3_image_edit_frame(&crop_req, &mut crop_refs, 16, 16).unwrap();
+        assert_eq!((crop_refs[0].0, crop_refs[0].1), (16, 16));
+        assert!(crop_mask.is_none());
+        assert!(crop_req.summary_features().get("edit_preserve").is_none());
     }
 }

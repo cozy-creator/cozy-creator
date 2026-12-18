@@ -2105,6 +2105,84 @@ impl WeightLoader {
         None
     }
 
+    /// Batch-read a slice of small checkpoint weight keys (such as all 50 `norm_k.weight`
+    /// vectors for outlier-key classification) in parallel across up to 8 scoped worker threads
+    /// when backed by a live `tensorfs` `Checkpoint`. Returns `None` on non-live / CPU / synthetic
+    /// loaders so callers fall back cleanly to [`Self::read_weight_f32`].
+    pub fn read_checkpoint_weights_f32_batch(&self, keys: &[String]) -> Option<Vec<Option<Vec<f32>>>> {
+        #[cfg(feature = "cuda")]
+        {
+            let mode = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.mode.clone()
+            };
+            if let LoaderMode::Checkpoint {
+                spec,
+                live_checkpoint: Some(ck),
+                ..
+            } = mode
+                && let Some(comp) = ck.header().component(&spec.component)
+            {
+                let plan: Vec<Option<(String, DType)>> = keys
+                    .iter()
+                    .map(|key| {
+                        let t_hdr = crate::raw_weights::resolve_component_tensor(comp, key)?;
+                        let src_dtype = match t_hdr.dtype.name().to_ascii_uppercase().as_str() {
+                            "BF16" => DType::Bf16,
+                            "F16" | "FP16" => DType::Fp16,
+                            "F32" => DType::F32,
+                            _ => return None,
+                        };
+                        Some((t_hdr.key.clone(), src_dtype))
+                    })
+                    .collect();
+
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(8)
+                    .min(plan.len())
+                    .max(1);
+                if workers <= 1 {
+                    return Some(
+                        plan.into_iter()
+                            .map(|entry| {
+                                let (phys_key, src_dtype) = entry?;
+                                let raw = ck.read(&spec.component, &phys_key).ok()?;
+                                crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype).ok()
+                            })
+                            .collect(),
+                    );
+                }
+
+                let mut out: Vec<Option<Vec<f32>>> = vec![None; plan.len()];
+                let chunk_size = plan.len().div_ceil(workers);
+                let comp_name = spec.component.as_str();
+                std::thread::scope(|s| {
+                    for (plan_chunk, out_chunk) in
+                        plan.chunks(chunk_size).zip(out.chunks_mut(chunk_size))
+                    {
+                        let ck_ref = &ck;
+                        s.spawn(move || {
+                            for (entry, slot) in plan_chunk.iter().zip(out_chunk.iter_mut()) {
+                                if let Some((phys_key, src_dtype)) = entry
+                                    && let Ok(raw) = ck_ref.read(comp_name, phys_key)
+                                    && let Ok(vals) =
+                                        crate::v1::engine::decode_bytes_to_f32(&raw, *src_dtype)
+                                {
+                                    *slot = Some(vals);
+                                }
+                            }
+                        });
+                    }
+                });
+                return Some(out);
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = keys;
+        None
+    }
+
     /// Declare an RMSNorm weight `[dim]` with an explicit [`DType`] (e.g. `DType::F32` for
     /// 4-for-1 H3 ViT Decoder affine FP32 RMSNorm).
     pub fn rms_norm_dtype(

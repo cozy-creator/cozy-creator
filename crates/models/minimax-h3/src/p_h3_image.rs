@@ -616,6 +616,12 @@ impl TextConnector {
         }
         let in_dim = self.config.input_dim();
         let out_dim = self.config.out_channels;
+        if self.proj_weight.len() != out_dim * in_dim {
+            return Err(MinimaxH3Error::Config(format!(
+                "TextConnector host proj_weight len ({}) != [{out_dim}, {in_dim}]; cannot re-upload onto a different engine without host weights",
+                self.proj_weight.len()
+            )));
+        }
         let mut bytes = Vec::with_capacity(self.proj_weight.len() * 4);
         for &v in &self.proj_weight {
             bytes.extend_from_slice(&v.to_le_bytes());
@@ -714,6 +720,12 @@ impl TextConnector {
         }
 
         // Exact CPU fallback.
+        if self.proj_weight.len() != out_dim * in_dim {
+            return Err(MinimaxH3Error::Config(format!(
+                "TextConnector was loaded GPU-only without host proj_weight (len {} != [{out_dim}, {in_dim}]); run on CUDA StepCtx or load via TextConnector::from_checkpoint",
+                self.proj_weight.len()
+            )));
+        }
         for t in 0..tail_tokens {
             let std_row = &std_rows[t * in_dim..(t + 1) * in_dim];
             let dst = &mut out[(t + 1) * out_dim..(t + 2) * out_dim];
@@ -785,6 +797,115 @@ impl TextConnector {
         Self::from_f32_map(config, &map)
     }
 
+    /// Load a strict-FP32 [`TextConnector`] directly from a `cozytensors/1` [`Checkpoint`]
+    /// component onto `engine`.
+    ///
+    /// On CUDA engines (`engine.is_cuda()`), reads only the five small 1D stats vectors (~140 KiB)
+    /// on CPU and binds the ~262 MiB `proj.weight` directly onto `engine` via
+    /// [`WeightLoader::from_checkpoint_live`] (`DirectChunkPlan`), avoiding triple-copying 262 MiB
+    /// through `Vec<u8> -> Vec<f32> -> Vec<u8> -> PinnedHostBuf` during cold model load.
+    pub fn from_checkpoint_on_engine(
+        checkpoint: Arc<Checkpoint>,
+        component_name: &str,
+        engine: Arc<Engine>,
+    ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if engine.is_cuda() {
+            let comp = checkpoint.component(component_name).map_err(|e| {
+                MinimaxH3Error::Config(format!(
+                    "TextConnector missing component {component_name:?}: {e}"
+                ))
+            })?;
+            let config = TextConnectorConfig::from_component(comp)?;
+            config.validate()?;
+            let in_dim = config.input_dim();
+            let out_dim = config.out_channels;
+
+            let read_vec = |key: &str, expected_len: usize| -> Result<Vec<f32>> {
+                let meta = comp
+                    .tensors
+                    .iter()
+                    .find(|t| t.key == key)
+                    .ok_or_else(|| {
+                        MinimaxH3Error::Config(format!("TextConnector missing {key:?}"))
+                    })?;
+                let raw = checkpoint.read(component_name, key).map_err(|e| {
+                    MinimaxH3Error::Config(format!(
+                        "TextConnector failed to read {component_name}.{key}: {e}"
+                    ))
+                })?;
+                let vals = decode_tensorfs_bytes_to_f32(&meta.dtype, &raw, key)?;
+                if vals.len() != expected_len {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "TextConnector {key} len {} != expected {expected_len}",
+                        vals.len()
+                    )));
+                }
+                Ok(vals)
+            };
+
+            let input_mean = read_vec("input_mean", in_dim)?;
+            let input_std = read_vec("input_std", in_dim)?;
+            if input_std.iter().any(|&s| !s.is_finite() || s == 0.0) {
+                return Err(MinimaxH3Error::Config(
+                    "TextConnector input_std must be finite and non-zero".into(),
+                ));
+            }
+            let output_mean = read_vec("output_mean", out_dim)?;
+            let output_std = read_vec("output_std", out_dim)?;
+            let sink_embedding = read_vec("sink_embedding", out_dim)?;
+
+            if !comp.tensors.iter().any(|t| t.key == "proj.weight") {
+                return Err(MinimaxH3Error::Config(
+                    "TextConnector missing \"proj.weight\"".into(),
+                ));
+            }
+
+            let gid = NEXT_TEXT_CONNECTOR_GROUP_ID.fetch_add(1, Ordering::Relaxed);
+            let group_name = format!("ph3_text_connector_proj_{gid}");
+            let loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&checkpoint),
+                component_name,
+                strassen::adapter::QuantPolicy::auto(),
+            )?;
+            let proj = loader.pinned_group(&group_name, |g| {
+                let weight = g
+                    .pp("proj")
+                    .tensor_dtype("weight", [out_dim, in_dim], DType::F32)?;
+                Ok(Linear {
+                    weight,
+                    bias: None,
+                    in_features: in_dim,
+                    out_features: out_dim,
+                    quantizable: false,
+                    lora_target: "__ph3_text_connector_proj".to_owned(),
+                })
+            })?;
+            let release_token = engine.mark_weight_group(&group_name);
+            let bound = Arc::new(BoundTextConnectorProj {
+                proj,
+                engine: Arc::clone(&engine),
+                group_name,
+                release_token,
+            });
+            return Ok(Self {
+                config,
+                input_mean,
+                input_std,
+                proj_weight: Vec::new(),
+                output_mean,
+                output_std,
+                sink_embedding,
+                gpu_proj: Mutex::new(Some((Arc::downgrade(&engine), bound))),
+            });
+        }
+
+        let conn = Self::from_checkpoint(&checkpoint, component_name)?;
+        let _ = conn.preupload_on_engine(engine)?;
+        Ok(conn)
+    }
+
     /// Forward over the pre-selected layer hidden states (`selected_layers.len() == config.text_layers.len()`,
     /// each slice shaped `[seq_len, text_hidden_size]`), returning `[seq_len, out_channels]` in FP32
     /// with **token `0` replaced by `self.sink_embedding`**.
@@ -818,6 +939,12 @@ impl TextConnector {
 
         let in_dim = self.config.input_dim();
         let out_dim = self.config.out_channels;
+        if self.proj_weight.len() != out_dim * in_dim {
+            return Err(MinimaxH3Error::Config(format!(
+                "TextConnector was loaded GPU-only without host proj_weight (len {} != [{out_dim}, {in_dim}]); run on CUDA StepCtx or load via TextConnector::from_checkpoint",
+                self.proj_weight.len()
+            )));
+        }
         let mut out = vec![0.0f32; seq_len * out_dim];
 
         // Token 0 is an attention sink replaced verbatim by `sink_embedding`!
@@ -1583,11 +1710,16 @@ pub fn ph3_upsampler_aspect_ratio_label(width: u32, height: u32) -> &'static str
 /// Format the exact Qwen3.5 (`enable_thinking=True`) chat prompt for `PrunaAI/P-Image-OSS`
 /// `prompt_upsampler` (`diffusers/modular_pipelines/p_image_oss/prompt_upsampler.py::upsample_prompt`
 /// + `prompt_upsampler_processor/chat_template.jinja`).
+///
+/// Only auto-prepends `"Edit <Picture 1>. "` when `is_edit_target` is `true` (an explicit
+/// `<edit:name>` target); plain reference attachments (`<name>` without `<edit:name>`) keep the
+/// prompt verbatim unless the prompt itself already starts with `"Edit <Picture 1>."`.
 pub fn format_ph3_upsampler_prompt(
     request: &str,
     width: u32,
     height: u32,
     num_images: usize,
+    is_edit_target: bool,
 ) -> String {
     let trimmed = request.trim();
     let user_content = if num_images > 0 {
@@ -1598,10 +1730,10 @@ pub fn format_ph3_upsampler_prompt(
                 idx + 1
             ));
         }
-        if trimmed.starts_with("Edit <Picture 1>.") {
-            out.push_str(trimmed);
-        } else {
+        if is_edit_target && !trimmed.starts_with("Edit <Picture 1>.") {
             out.push_str(&format!("Edit <Picture 1>. {trimmed}"));
+        } else {
+            out.push_str(trimmed);
         }
         out
     } else {

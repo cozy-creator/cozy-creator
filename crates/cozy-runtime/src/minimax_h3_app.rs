@@ -2201,40 +2201,9 @@ pub fn load_base_adaln_tables_from_checkpoint(
         ))
     })?;
 
-    let mut header = BTreeMap::<String, Value>::new();
-    let mut payload = Vec::new();
-    let mut cursor = 0usize;
-    for tensor in &comp.tensors {
-        if tensor.key != "norm_out.table" && !tensor.key.ends_with(".adaln_proj.table") {
-            continue;
-        }
-        let raw = checkpoint
-            .read(comp_name, &tensor.key)
-            .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", tensor.key)))?;
-        let start = cursor;
-        cursor = cursor
-            .checked_add(raw.len())
-            .ok_or_else(|| Error::Weights("base AdaLN safetensors payload overflow".into()))?;
-        header.insert(
-            tensor.key.clone(),
-            json!({
-                "dtype": tensor.dtype.name(),
-                "shape": tensor.shape,
-                "data_offsets": [start, cursor],
-            }),
-        );
-        payload.extend_from_slice(&raw);
-    }
-
-    let header_bytes = serde_json::to_vec(&header)?;
-    let mut st_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
-    st_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-    st_bytes.extend_from_slice(&header_bytes);
-    st_bytes.extend_from_slice(&payload);
-
-    let tables = AdalnPrunedHostTables::from_safetensors_bytes(
+    let tables = AdalnPrunedHostTables::from_checkpoint_component(
+        checkpoint,
         comp_name,
-        &st_bytes,
         layout,
         cfg.num_layers,
         cfg.hidden_size as usize,
