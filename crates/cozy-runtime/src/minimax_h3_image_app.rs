@@ -898,10 +898,18 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                     },
                 );
                 pipeline.set_dist(None);
-                if cancel_flag.load(Ordering::Acquire) {
-                    return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+                match rows_res {
+                    Ok(rows) => {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+                        }
+                        rows
+                    }
+                    Err(Error::Cancelled) => {
+                        return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+                    }
+                    Err(err) => return Err(err),
                 }
-                rows_res?
             } else {
                 let _ = mg_active;
                 pipeline.set_dist(None);

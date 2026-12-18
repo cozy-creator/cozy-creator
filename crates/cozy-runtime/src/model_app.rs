@@ -2691,7 +2691,7 @@ mod tests {
         // 3. Kandinsky 6 (`kandinsky-6`): supports `generate` & `upscale`, exposes multi-GPU
         //    Ulysses `parallel_degrees`, enforces HOST_ENVELOPE_FIELDS & deny_unknown_fields.
         let k6 = reg.get("kandinsky-6").expect("kandinsky-6 registered");
-        assert_eq!(k6.info().parallel_degrees, &[1, 2, 3, 4, 7, 8]);
+        assert_eq!(k6.info().parallel_degrees, &[1, 2, 4, 7, 8]);
         let k6_meta = PrepareMeta {
             application: "kandinsky_6:app",
             variant_name: "kandinsky-6",
@@ -2743,7 +2743,7 @@ mod tests {
         // 4. LTX-2.5 (`ltx25`): preserves 1080p default (`cl-1384`), multi-GPU Ulysses
         //    `parallel_degrees`, Rule #2 retired `negative_prompt` refusal, and deny_unknown_fields.
         let ltx = reg.get("ltx25").expect("ltx25 registered");
-        assert_eq!(ltx.info().parallel_degrees, &[1, 2, 3, 4, 7, 8]);
+        assert_eq!(ltx.info().parallel_degrees, &[1, 2, 4, 7, 8]);
         let ltx_meta = PrepareMeta {
             application: "ltx_2_5:app",
             variant_name: "ltx-2.5",
@@ -2807,7 +2807,7 @@ mod tests {
         //      ORBIT_GENERATED_FRAMES geometry
         //    - Legacy Python diagnostic helpers (`latent_upscale`, etc.) are refused explicitly.
         let h3 = reg.get("minimax-h3").expect("minimax-h3 registered");
-        assert_eq!(h3.info().parallel_degrees, &[1, 2, 3, 4, 7, 8]);
+        assert_eq!(h3.info().parallel_degrees, &[1, 2, 4, 7, 8]);
         let h3_meta = PrepareMeta {
             application: "minimax_h3:app",
             variant_name: "minimax-h3-fl2va",

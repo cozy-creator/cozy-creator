@@ -36,9 +36,9 @@ use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerCache};
 
-/// Supported Ulysses parallelism degrees across all 4 wired DiT families (`strassen::dist::UlyssesPlan`
-/// supports arbitrary balanced head & sequence splits including `P = 3` and `P = 7` with zero padding).
-pub const DEFAULT_ULYSSES_DEGREES: &[u32] = &[1, 2, 3, 4, 7, 8];
+/// Supported Ulysses parallelism degrees across all 4 wired DiT families
+/// (Owner decision (2026-12-18): drop degree 3 to match the 11-17 ruling `[1, 2, 4, 7, 8]`).
+pub const DEFAULT_ULYSSES_DEGREES: &[u32] = &[1, 2, 4, 7, 8];
 
 /// Default minimum packed sequence token count before engaging Ulysses on NVLink/NVSwitch.
 pub const DEFAULT_MIN_TOKENS_NVLINK: usize = 10_000;
@@ -52,18 +52,67 @@ const CLIQUE_REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval for the cancel/error watcher thread during active multi-rank collectives.
 const CANCEL_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Return `true` iff CUDA is compiled in AND the cached startup NCCL probe confirms `libnccl.so.2`
+/// loaded cleanly and exports `ncclCommRevoke` (NCCL >= 2.28).
+///
+/// Logs once when CUDA is compiled in but multi-GPU degrees are disabled due to missing NCCL or
+/// missing `ncclCommRevoke`.
+pub fn nccl_multi_gpu_ready() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        let probe = strassen::internal::nccl_ffi::probe_nccl();
+        if !probe.supports_multi_gpu() {
+            LOGGED.call_once(|| {
+                let reason = probe
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("NCCL or ncclCommRevoke unavailable");
+                tracing::warn!(
+                    nccl_available = probe.available,
+                    nccl_version = ?probe.version,
+                    has_comm_revoke = probe.has_comm_revoke,
+                    "disabling multi-GPU Ulysses degrees (>1); advertising only [1]: {reason}"
+                );
+            });
+            return false;
+        }
+        true
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
 /// Return the truthful, compiled-in multi-GPU [`ParallelCapability`] list advertised in `Hello`.
 ///
-/// Strictly returns an empty list when compiled without `--features cuda` (fail closed).
+/// - Strictly returns an empty list when compiled without `--features cuda` (fail closed).
+/// - Under `--features cuda`, advertises degrees `> 1` (`DEFAULT_ULYSSES_DEGREES`) ONLY when
+///   the cached startup NCCL probe reports `libnccl.so.2` loaded AND `has_comm_revoke() == true`;
+///   otherwise advertises only `[1]`.
 pub fn compiled_parallel_capabilities() -> Vec<ParallelCapability> {
-    parallel_capabilities_for(cfg!(feature = "cuda"))
+    parallel_capabilities_for_probe(cfg!(feature = "cuda"), nccl_multi_gpu_ready())
 }
 
 /// Deterministic capability registry builder parameterized by `cuda_compiled` (for offline tests).
 pub fn parallel_capabilities_for(cuda_compiled: bool) -> Vec<ParallelCapability> {
+    parallel_capabilities_for_probe(cuda_compiled, cuda_compiled)
+}
+
+/// Deterministic capability registry builder parameterized by `(cuda_compiled, nccl_revoke_ready)`.
+pub fn parallel_capabilities_for_probe(
+    cuda_compiled: bool,
+    nccl_revoke_ready: bool,
+) -> Vec<ParallelCapability> {
     if !cuda_compiled {
         return Vec::new();
     }
+    let supported_degrees = if nccl_revoke_ready {
+        DEFAULT_ULYSSES_DEGREES.to_vec()
+    } else {
+        vec![1]
+    };
     vec![
         ParallelCapability {
             family: "minimax-h3".to_owned(),
@@ -76,28 +125,28 @@ pub fn parallel_capabilities_for(cuda_compiled: bool) -> Vec<ParallelCapability>
                 "regenerate_shot".to_owned(),
                 "orbit".to_owned(),
             ],
-            supported_degrees: DEFAULT_ULYSSES_DEGREES.to_vec(),
+            supported_degrees: supported_degrees.clone(),
             min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
             min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
         },
         ParallelCapability {
             family: "minimax-h3-image".to_owned(),
             entrypoints: vec!["generate".to_owned(), "edit".to_owned()],
-            supported_degrees: DEFAULT_ULYSSES_DEGREES.to_vec(),
+            supported_degrees: supported_degrees.clone(),
             min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
             min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
         },
         ParallelCapability {
             family: "ltx25".to_owned(),
             entrypoints: vec!["generate".to_owned(), "retake".to_owned()],
-            supported_degrees: DEFAULT_ULYSSES_DEGREES.to_vec(),
+            supported_degrees: supported_degrees.clone(),
             min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
             min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
         },
         ParallelCapability {
             family: "kandinsky-6".to_owned(),
             entrypoints: vec!["generate".to_owned()],
-            supported_degrees: DEFAULT_ULYSSES_DEGREES.to_vec(),
+            supported_degrees,
             min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
             min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
         },
@@ -367,7 +416,21 @@ impl Drop for CliqueCancelGuard {
 
 type RankJob = Box<dyn FnOnce() + Send + 'static>;
 
+/// RAII drop guard holding a [`RankWorker`]'s `busy` reservation while a rank job executes.
+/// Cleared deterministically on normal exit (strictly before notifying the caller) AND on panic
+/// unwind so a crashed worker never leaks a stuck reservation, while a genuinely wedged rank
+/// keeps `busy == true` so subsequent gang dispatches fail fast instead of queueing forever.
+struct WorkerBusyGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct RankWorker {
+    device: i32,
+    busy: Arc<AtomicBool>,
     tx: Mutex<Option<mpsc::Sender<RankJob>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -388,19 +451,86 @@ impl RankWorker {
                 ))
             })?;
         Ok(Self {
+            device,
+            busy: Arc::new(AtomicBool::new(false)),
             tx: Mutex::new(Some(tx)),
             handle: Mutex::new(Some(handle)),
         })
     }
 
-    fn send(&self, job: RankJob) -> Result<()> {
+    /// Atomically reserve this worker thread for one gang rank job, failing fast if a previous
+    /// stuck rank is still occupying the worker thread.
+    fn try_reserve(&self) -> Result<WorkerBusyGuard> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::Schedule(format!(
+                "Ulysses rank worker for GPU {} is still busy executing a previous stuck rank; refusing to queue behind wedged GPU {}",
+                self.device, self.device
+            )));
+        }
+        Ok(WorkerBusyGuard(Arc::clone(&self.busy)))
+    }
+
+    fn send_reserved<F>(&self, reservation: WorkerBusyGuard, job: F) -> Result<()>
+    where
+        F: FnOnce(WorkerBusyGuard) + Send + 'static,
+    {
         let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.as_ref().ok_or_else(|| {
-            Error::Schedule("Ulysses RankWorker channel already shut down".into())
+            Error::Schedule(format!(
+                "Ulysses RankWorker channel for GPU {} already shut down",
+                self.device
+            ))
         })?;
-        tx.send(job).map_err(|_| {
-            Error::Schedule("Ulysses RankWorker thread exited unexpectedly".into())
+        tx.send(Box::new(move || {
+            job(reservation);
+        }))
+        .map_err(|_| {
+            Error::Schedule(format!(
+                "Ulysses RankWorker thread for GPU {} exited unexpectedly",
+                self.device
+            ))
         })
+    }
+}
+
+/// First failure/cancellation that won `abort_triggered.swap(true)` during a multi-rank gang run.
+struct InitiatingFailure {
+    error: Error,
+    cancelled_before: bool,
+}
+
+enum RankOutcome<T> {
+    Ok(T),
+    Err(Error),
+    InitiatingErrRecorded,
+}
+
+/// Preserve the exact typed `strassen::Error` variant while ensuring multi-rank failures identify
+/// the originating rank and logical GPU ordinal.
+fn annotate_rank_error(rank: usize, device: i32, err: Error) -> Error {
+    let tag = format!("Ulysses rank {rank} (GPU {device})");
+    let wrap = |msg: String| {
+        if msg.contains(&tag) || msg.contains(&format!("GPU {device}")) {
+            msg
+        } else {
+            format!("{tag}: {msg}")
+        }
+    };
+    match err {
+        Error::OutOfMemory(m) => Error::OutOfMemory(wrap(m)),
+        Error::DeviceFault(m) => Error::DeviceFault(wrap(m)),
+        Error::Kernel(m) => Error::Kernel(wrap(m)),
+        Error::Schedule(m) => Error::Schedule(wrap(m)),
+        Error::Runtime(m) => Error::Runtime(wrap(m)),
+        Error::Config(m) => Error::Config(wrap(m)),
+        Error::Weights(m) => Error::Weights(wrap(m)),
+        Error::Unsupported(m) => Error::Unsupported(wrap(m)),
+        Error::CudaUnavailable(m) => Error::CudaUnavailable(wrap(m)),
+        other => other,
     }
 }
 
@@ -469,33 +599,40 @@ impl RankPool {
             return Ok(vec![out]);
         }
 
+        // Pre-acquire AND reserve ALL worker handles before arming the clique guard or dispatching
+        // ANY rank job so a spawn error or wedged GPU fails fast cleanly without poisoning a
+        // healthy clique or stranding peer ranks inside NCCL.
+        let mut workers = Vec::with_capacity(world_size);
+        for &device in devices {
+            let worker = self.worker_for(device)?;
+            let reservation = worker.try_reserve()?;
+            workers.push((worker, reservation));
+        }
+
         let guard = Arc::new(CliqueCancelGuard::new(
             Arc::clone(clique_cache),
             Arc::clone(clique),
         ));
         let active_run = CliqueRunGuard::new(clique);
-        // Pre-acquire ALL worker handles before dispatching ANY rank job so a worker spawn error
-        // can never leave a subset of ranks dispatched and deadlocked inside NCCL.
-        let mut workers = Vec::with_capacity(world_size);
-        for &device in devices {
-            workers.push(self.worker_for(device)?);
-        }
 
         let f_arc = Arc::new(f);
         let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let abort_triggered = Arc::new(AtomicBool::new(false));
+        let initiating_err: Arc<Mutex<Option<InitiatingFailure>>> = Arc::new(Mutex::new(None));
 
         let mut receivers = Vec::with_capacity(world_size);
         let mut dispatch_err: Option<Error> = None;
-        for (rank, worker) in workers.into_iter().enumerate() {
+        for (rank, (worker, reservation)) in workers.into_iter().enumerate() {
             let device = devices[rank];
             let pg = Arc::clone(&groups[rank]);
             let f_cloned = Arc::clone(&f_arc);
             let guard_cloned = Arc::clone(&guard);
             let abort_cloned = Arc::clone(&abort_triggered);
-            let (res_tx, res_rx) = mpsc::sync_channel::<Result<T>>(1);
+            let cancel_cloned = Arc::clone(cancel_flag);
+            let initiating_cloned = Arc::clone(&initiating_err);
+            let (res_tx, res_rx) = mpsc::sync_channel::<RankOutcome<T>>(1);
 
-            if let Err(err) = worker.send(Box::new(move || {
+            if let Err(err) = worker.send_reserved(reservation, move |busy_guard| {
                 let pg_for_call = Arc::clone(&pg);
                 let res = match catch_unwind(AssertUnwindSafe(|| {
                     f_cloned(rank, device, pg_for_call)
@@ -514,19 +651,49 @@ impl RankPool {
                         )))
                     }
                 };
-                if res.is_err() && !abort_cloned.swap(true, Ordering::AcqRel) {
-                    // Unblock peer ranks waiting inside NCCL collectives immediately!
-                    guard_cloned.revoke_now();
-                }
-                if res.is_err() || pg.is_poisoned() {
-                    // Abort ONLY this rank's own NCCL communicator on its owning thread if
-                    // revocation marked it for abort (never aborting peer ranks cross-thread).
-                    pg.abort_own_rank();
-                }
+                let outcome = match res {
+                    Ok(val) => {
+                        if pg.is_poisoned() {
+                            pg.abort_own_rank();
+                        }
+                        RankOutcome::Ok(val)
+                    }
+                    Err(raw_err) => {
+                        let err = annotate_rank_error(rank, device, raw_err);
+                        let cancelled_before = cancel_cloned.load(Ordering::Acquire);
+                        let out = if !abort_cloned.swap(true, Ordering::AcqRel) {
+                            tracing::warn!(
+                                rank,
+                                device,
+                                cancelled_before,
+                                error = %err,
+                                "Ulysses rank initiated gang failure; revoking peer ranks"
+                            );
+                            *initiating_cloned
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(InitiatingFailure {
+                                error: err,
+                                cancelled_before,
+                            });
+                            // Unblock peer ranks waiting inside NCCL collectives immediately!
+                            guard_cloned.revoke_now();
+                            RankOutcome::InitiatingErrRecorded
+                        } else {
+                            RankOutcome::Err(err)
+                        };
+                        // Abort ONLY this rank's own NCCL communicator on its owning thread if
+                        // revocation marked it for abort (never aborting peer ranks cross-thread).
+                        pg.abort_own_rank();
+                        out
+                    }
+                };
                 drop(pg);
                 drop(guard_cloned);
-                let _ = res_tx.send(res);
-            })) {
+                // Release `busy` strictly BEFORE notifying the caller so immediate back-to-back
+                // gang runs on the same GPU never race with worker thread epilogue.
+                drop(busy_guard);
+                let _ = res_tx.send(outcome);
+            }) {
                 if !abort_triggered.swap(true, Ordering::AcqRel) {
                     guard.revoke_now();
                 }
@@ -548,19 +715,26 @@ impl RankPool {
 
         // Scoped cancel watcher wakes immediately on completion or polls `cancel_flag` every 20ms.
         let mut results: Vec<Option<T>> = (0..world_size).map(|_| None).collect();
-        let mut first_err: Option<Error> = None;
+        let mut fallback_err: Option<Error> = None;
+        let mut all_ranks_ok = true;
 
         thread::scope(|s| {
             let done_w = Arc::clone(&done_pair);
             let cancel_w = Arc::clone(cancel_flag);
             let guard_w = Arc::clone(&guard);
             let abort_w = Arc::clone(&abort_triggered);
+            let initiating_w = Arc::clone(&initiating_err);
             let watcher = s.spawn(move || {
                 let (lock, cv) = &*done_w;
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*done {
                     if cancel_w.load(Ordering::Acquire) {
                         if !abort_w.swap(true, Ordering::AcqRel) {
+                            *initiating_w.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(InitiatingFailure {
+                                    error: Error::Cancelled,
+                                    cancelled_before: true,
+                                });
                             guard_w.revoke_now();
                         }
                         break;
@@ -574,27 +748,43 @@ impl RankPool {
 
             for (rank, device, rx) in receivers {
                 match rx.recv() {
-                    Ok(Ok(val)) => {
+                    Ok(RankOutcome::Ok(val)) => {
                         results[rank] = Some(val);
                     }
-                    Ok(Err(err)) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
+                    Ok(RankOutcome::InitiatingErrRecorded) => {
+                        all_ranks_ok = false;
+                    }
+                    Ok(RankOutcome::Err(err)) => {
+                        all_ranks_ok = false;
+                        if fallback_err.is_none() {
+                            fallback_err = Some(err);
                         }
                     }
                     Err(_) => {
+                        all_ranks_ok = false;
+                        let closed_err = Error::Schedule(format!(
+                            "Ulysses rank {rank} (GPU {device}) channel closed before replying"
+                        ));
+                        let cancelled_before = cancel_flag.load(Ordering::Acquire);
                         if !abort_triggered.swap(true, Ordering::AcqRel) {
+                            *initiating_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(InitiatingFailure {
+                                    error: closed_err,
+                                    cancelled_before,
+                                });
                             guard.revoke_now();
-                        }
-                        if first_err.is_none() {
-                            first_err = Some(Error::Schedule(format!(
-                                "Ulysses rank {rank} (GPU {device}) channel closed before replying"
-                            )));
+                        } else if fallback_err.is_none() {
+                            fallback_err = Some(closed_err);
                         }
                     }
                 }
             }
 
+            // If all ranks finished `Ok`, claim `abort_triggered` before waking the watcher so a
+            // late cancel cannot fire a spurious revocation on an already-completed clique.
+            if all_ranks_ok {
+                let _ = abort_triggered.swap(true, Ordering::AcqRel);
+            }
             {
                 let (lock, cv) = &*done_pair;
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -609,13 +799,23 @@ impl RankPool {
         drop(active_run);
         clique.clear_workspaces();
 
-        if let Some(err) = first_err {
+        if let Some(init) = initiating_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if init.cancelled_before {
+                return Err(Error::Cancelled);
+            }
+            return Err(init.error);
+        }
+        if let Some(err) = fallback_err {
             return Err(err);
         }
-        if cancel_flag.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
 
+        // All ranks completed `Ok` without triggering abort/revocation: disarm the guard BEFORE
+        // returning so a late cancel after completion never discards a finished result or revokes
+        // a healthy clique.
         guard.disarm();
         Ok(results
             .into_iter()
@@ -655,34 +855,41 @@ impl RankPool {
             return rank0_fn(devices[0], Arc::clone(&groups[0]));
         }
 
+        // Pre-acquire AND reserve ALL follower worker handles before arming the clique guard or
+        // dispatching ANY follower job so a spawn error or wedged GPU fails fast cleanly without
+        // poisoning a healthy clique or stranding earlier followers inside NCCL.
+        let mut follower_workers = Vec::with_capacity(world_size - 1);
+        for &device in &devices[1..] {
+            let worker = self.worker_for(device)?;
+            let reservation = worker.try_reserve()?;
+            follower_workers.push((worker, reservation));
+        }
+
         let guard = Arc::new(CliqueCancelGuard::new(
             Arc::clone(clique_cache),
             Arc::clone(clique),
         ));
         let active_run = CliqueRunGuard::new(clique);
-        // Pre-acquire ALL follower worker handles before dispatching ANY follower job so a
-        // worker spawn error can never strand earlier followers inside NCCL.
-        let mut follower_workers = Vec::with_capacity(world_size - 1);
-        for &device in &devices[1..] {
-            follower_workers.push(self.worker_for(device)?);
-        }
 
         let ff_arc = Arc::new(follower_fn);
         let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let abort_triggered = Arc::new(AtomicBool::new(false));
+        let initiating_err: Arc<Mutex<Option<InitiatingFailure>>> = Arc::new(Mutex::new(None));
 
         let mut follower_rxs = Vec::with_capacity(world_size - 1);
         let mut dispatch_err: Option<Error> = None;
-        for (offset, worker) in follower_workers.into_iter().enumerate() {
+        for (offset, (worker, reservation)) in follower_workers.into_iter().enumerate() {
             let rank = offset + 1;
             let device = devices[rank];
             let pg = Arc::clone(&groups[rank]);
             let ff_cloned = Arc::clone(&ff_arc);
             let guard_cloned = Arc::clone(&guard);
             let abort_cloned = Arc::clone(&abort_triggered);
-            let (res_tx, res_rx) = mpsc::sync_channel::<Result<()>>(1);
+            let cancel_cloned = Arc::clone(cancel_flag);
+            let initiating_cloned = Arc::clone(&initiating_err);
+            let (res_tx, res_rx) = mpsc::sync_channel::<RankOutcome<()>>(1);
 
-            if let Err(err) = worker.send(Box::new(move || {
+            if let Err(err) = worker.send_reserved(reservation, move |busy_guard| {
                 let pg_for_call = Arc::clone(&pg);
                 let res = match catch_unwind(AssertUnwindSafe(|| {
                     ff_cloned(rank, device, pg_for_call)
@@ -701,16 +908,46 @@ impl RankPool {
                         )))
                     }
                 };
-                if res.is_err() && !abort_cloned.swap(true, Ordering::AcqRel) {
-                    guard_cloned.revoke_now();
-                }
-                if res.is_err() || pg.is_poisoned() {
-                    pg.abort_own_rank();
-                }
+                let outcome = match res {
+                    Ok(()) => {
+                        if pg.is_poisoned() {
+                            pg.abort_own_rank();
+                        }
+                        RankOutcome::Ok(())
+                    }
+                    Err(raw_err) => {
+                        let err = annotate_rank_error(rank, device, raw_err);
+                        let cancelled_before = cancel_cloned.load(Ordering::Acquire);
+                        let out = if !abort_cloned.swap(true, Ordering::AcqRel) {
+                            tracing::warn!(
+                                rank,
+                                device,
+                                cancelled_before,
+                                error = %err,
+                                "Ulysses follower rank initiated gang failure; revoking peer ranks"
+                            );
+                            *initiating_cloned
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(InitiatingFailure {
+                                error: err,
+                                cancelled_before,
+                            });
+                            guard_cloned.revoke_now();
+                            RankOutcome::InitiatingErrRecorded
+                        } else {
+                            RankOutcome::Err(err)
+                        };
+                        pg.abort_own_rank();
+                        out
+                    }
+                };
                 drop(pg);
                 drop(guard_cloned);
-                let _ = res_tx.send(res);
-            })) {
+                // Release `busy` strictly BEFORE notifying the caller so immediate back-to-back
+                // gang runs on the same GPU never race with worker thread epilogue.
+                drop(busy_guard);
+                let _ = res_tx.send(outcome);
+            }) {
                 if !abort_triggered.swap(true, Ordering::AcqRel) {
                     guard.revoke_now();
                 }
@@ -729,20 +966,27 @@ impl RankPool {
             return Err(err);
         }
 
-        let mut rank0_out: Option<Result<R0>> = None;
+        let mut rank0_out: Option<RankOutcome<R0>> = None;
         let mut follower_err: Option<Error> = None;
+        let mut all_ranks_ok = true;
 
         thread::scope(|s| {
             let done_w = Arc::clone(&done_pair);
             let cancel_w = Arc::clone(cancel_flag);
             let guard_w = Arc::clone(&guard);
             let abort_w = Arc::clone(&abort_triggered);
+            let initiating_w = Arc::clone(&initiating_err);
             let watcher = s.spawn(move || {
                 let (lock, cv) = &*done_w;
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*done {
                     if cancel_w.load(Ordering::Acquire) {
                         if !abort_w.swap(true, Ordering::AcqRel) {
+                            *initiating_w.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(InitiatingFailure {
+                                    error: Error::Cancelled,
+                                    cancelled_before: true,
+                                });
                             guard_w.revoke_now();
                         }
                         break;
@@ -772,35 +1016,77 @@ impl RankPool {
                     )))
                 }
             };
-            if r0.is_err() && !abort_triggered.swap(true, Ordering::AcqRel) {
-                guard.revoke_now();
-            }
-            if r0.is_err() || groups[0].is_poisoned() {
-                groups[0].abort_own_rank();
-            }
-            rank0_out = Some(r0);
+            rank0_out = Some(match r0 {
+                Ok(val) => {
+                    if groups[0].is_poisoned() {
+                        groups[0].abort_own_rank();
+                    }
+                    RankOutcome::Ok(val)
+                }
+                Err(raw_err) => {
+                    all_ranks_ok = false;
+                    let err = annotate_rank_error(0, devices[0], raw_err);
+                    let cancelled_before = cancel_flag.load(Ordering::Acquire);
+                    let out = if !abort_triggered.swap(true, Ordering::AcqRel) {
+                        tracing::warn!(
+                            rank = 0usize,
+                            device = devices[0],
+                            cancelled_before,
+                            error = %err,
+                            "Ulysses rank 0 initiated gang failure; revoking peer ranks"
+                        );
+                        *initiating_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(InitiatingFailure {
+                                error: err,
+                                cancelled_before,
+                            });
+                        guard.revoke_now();
+                        RankOutcome::InitiatingErrRecorded
+                    } else {
+                        RankOutcome::Err(err)
+                    };
+                    groups[0].abort_own_rank();
+                    out
+                }
+            });
 
             for (rank, device, rx) in follower_rxs {
                 match rx.recv() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
+                    Ok(RankOutcome::Ok(())) => {}
+                    Ok(RankOutcome::InitiatingErrRecorded) => {
+                        all_ranks_ok = false;
+                    }
+                    Ok(RankOutcome::Err(err)) => {
+                        all_ranks_ok = false;
                         if follower_err.is_none() {
                             follower_err = Some(err);
                         }
                     }
                     Err(_) => {
+                        all_ranks_ok = false;
+                        let closed_err = Error::Schedule(format!(
+                            "Ulysses follower rank {rank} (GPU {device}) channel closed before replying"
+                        ));
+                        let cancelled_before = cancel_flag.load(Ordering::Acquire);
                         if !abort_triggered.swap(true, Ordering::AcqRel) {
+                            *initiating_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(InitiatingFailure {
+                                    error: closed_err,
+                                    cancelled_before,
+                                });
                             guard.revoke_now();
-                        }
-                        if follower_err.is_none() {
-                            follower_err = Some(Error::Schedule(format!(
-                                "Ulysses follower rank {rank} (GPU {device}) channel closed before replying"
-                            )));
+                        } else if follower_err.is_none() {
+                            follower_err = Some(closed_err);
                         }
                     }
                 }
             }
 
+            // If all ranks finished `Ok`, claim `abort_triggered` before waking the watcher so a
+            // late cancel cannot fire a spurious revocation on an already-completed clique.
+            if all_ranks_ok {
+                let _ = abort_triggered.swap(true, Ordering::AcqRel);
+            }
             {
                 let (lock, cv) = &*done_pair;
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -818,15 +1104,32 @@ impl RankPool {
         drop(active_run);
         clique.clear_workspaces();
 
-        let r0_val = rank0_out.expect("rank0 executed")?;
-        if let Some(err) = follower_err {
-            return Err(err);
+        if let Some(init) = initiating_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if init.cancelled_before {
+                return Err(Error::Cancelled);
+            }
+            return Err(init.error);
         }
-        if cancel_flag.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
+        match rank0_out.expect("rank0 executed") {
+            RankOutcome::Ok(r0_val) => {
+                if let Some(err) = follower_err {
+                    return Err(err);
+                }
+                // All ranks completed `Ok` without triggering abort/revocation: disarm the guard
+                // BEFORE returning so a late cancel after completion never discards a finished
+                // result or revokes a healthy clique.
+                guard.disarm();
+                Ok(r0_val)
+            }
+            RankOutcome::Err(err) => Err(err),
+            RankOutcome::InitiatingErrRecorded => {
+                unreachable!("InitiatingErrRecorded always populates initiating_err")
+            }
         }
-        guard.disarm();
-        Ok(r0_val)
     }
 }
 

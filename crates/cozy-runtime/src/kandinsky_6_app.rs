@@ -1589,7 +1589,7 @@ impl ModelApp for Kandinsky6App {
             family: Self::FAMILY,
             entrypoints: KANDINSKY6_ENTRYPOINTS,
             supports_host_ram_demotion: true,
-            parallel_degrees: &[1, 2, 3, 4, 7, 8],
+            parallel_degrees: &[1, 2, 4, 7, 8],
             latent_space: None,
         }
     }

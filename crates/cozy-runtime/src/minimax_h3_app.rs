@@ -4099,12 +4099,21 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                     res
                 },
             );
-            if cancel_flag.load(Ordering::Acquire) {
-                return Ok(cancelled_h3_output(req));
-            }
-            let gathered = rank0_gather_res?.ok_or_else(|| {
-                Error::Schedule("MiniMax-H3 rank 0 gather returned None".into())
-            })?;
+            let gathered = match rank0_gather_res {
+                Ok(Some(gathered)) => gathered,
+                Ok(None) if cancel_flag.load(Ordering::Acquire) => {
+                    return Ok(cancelled_h3_output(req));
+                }
+                Ok(None) => {
+                    return Err(Error::Schedule(
+                        "MiniMax-H3 rank 0 gather returned None".into(),
+                    ));
+                }
+                Err(Error::Cancelled) => {
+                    return Ok(cancelled_h3_output(req));
+                }
+                Err(err) => return Err(err),
+            };
             gathered
         } else {
             let _ = multi_gpu_active;
@@ -8944,7 +8953,7 @@ impl ModelApp for MinimaxH3App {
             family: Self::FAMILY,
             entrypoints: MINIMAX_H3_ENTRYPOINTS,
             supports_host_ram_demotion: true,
-            parallel_degrees: &[1, 2, 3, 4, 7, 8],
+            parallel_degrees: &[1, 2, 4, 7, 8],
             latent_space: None,
         }
     }
