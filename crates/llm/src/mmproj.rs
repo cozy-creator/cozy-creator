@@ -594,9 +594,40 @@ fn validate_cache_root_and_digest<'a>(root: &Path, ck: &'a Checkpoint) -> Result
     Ok(digest)
 }
 
+/// Disk-cache key of a synthesized projector: the transcoder's version, the checkpoint, the
+/// component, any baked LoRA and the whole encoded header.
+fn mmproj_cache_key(
+    digest: &str,
+    component: &str,
+    lora_fingerprint: Option<&str>,
+    header_bytes: &[u8],
+) -> String {
+    let mut hasher = tensorfs::sha256::Sha256::new();
+    for part in [
+        b"cozy-llm-mmproj-cache".as_slice(),
+        crate::gguf_cache::TRANSCODER_VERSION.as_bytes(),
+        digest.as_bytes(),
+        component.as_bytes(),
+        lora_fingerprint.unwrap_or("").as_bytes(),
+        header_bytes,
+    ] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    tensorfs::sha256::hex(&hasher.finish())
+}
+
+/// Whether the file at `canonical` starts with exactly `header`.
+fn cached_header_matches(canonical: &Path, header: &[u8]) -> bool {
+    let Ok(mut f) = File::open(canonical) else { return false };
+    let mut on_disk = vec![0u8; header.len()];
+    f.read_exact(&mut on_disk).is_ok() && on_disk == header
+}
+
 fn try_validate_cached_bundled_file(
     dest: &Path,
     expected_len: u64,
+    expected_header: Option<&[u8]>,
     source_label: &str,
 ) -> Option<BundledMmprojResult> {
     let canonical = MtmdVisionContext::validate_mmproj_path(dest).ok()?;
@@ -608,6 +639,11 @@ fn try_validate_cached_bundled_file(
     let mut prefix = [0u8; 24];
     f.read_exact(&mut prefix).ok()?;
     validate_gguf_magic_header(&prefix).ok()?;
+    if let Some(header) = expected_header
+        && !cached_header_matches(&canonical, header)
+    {
+        return None;
+    }
     touch_mmproj_lru_mtime(&canonical);
     Some(BundledMmprojResult {
         path: canonical,
@@ -748,7 +784,7 @@ pub fn ensure_cached_bundled_mmproj(
             let source_label = format!("{component}/{asset_name}");
             let cache_cfg = MmprojCacheConfig::default();
 
-            if let Some(hit) = try_validate_cached_bundled_file(&dest, length, &source_label) {
+            if let Some(hit) = try_validate_cached_bundled_file(&dest, length, None, &source_label) {
                 let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
                 return Ok(hit);
             }
@@ -844,13 +880,17 @@ pub fn ensure_cached_bundled_mmproj(
 
             let safe_comp = sanitize_component_name(component);
             let cache_dir = root.join(MMPROJ_CACHE_DIR);
-            let dest = cache_dir.join(format!("{digest}_bundled_comp_{safe_comp}.gguf"));
+            let key = mmproj_cache_key(digest, component, None, &layout.header_bytes);
+            let dest = cache_dir.join(format!("{key}_bundled_comp_{safe_comp}.gguf"));
             let source_label = format!("component:{component}");
             let cache_cfg = MmprojCacheConfig::default();
 
-            if let Some(hit) =
-                try_validate_cached_bundled_file(&dest, layout.expected_total_len, &source_label)
-            {
+            if let Some(hit) = try_validate_cached_bundled_file(
+                &dest,
+                layout.expected_total_len,
+                Some(&layout.header_bytes),
+                &source_label,
+            ) {
                 let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
                 return Ok(hit);
             }
@@ -1159,18 +1199,22 @@ pub fn sanitize_component_name(name: &str) -> String {
     }
 }
 
-/// Compute the deterministic cache file path under `<root>/mmproj-cache/<header_sha256_hex>_<component>.gguf`.
+/// Cache path `<root>/mmproj-cache/<key>_<component>.gguf` for `ck`'s projector, keyed by
+/// [`mmproj_cache_key`].
 pub fn mmproj_cache_path(root: &Path, ck: &Checkpoint, component_name: &str) -> Result<PathBuf> {
-    mmproj_cache_path_with_lora(root, ck, component_name, None)
+    let plan = build_mmproj_plan(ck, Some(component_name))?;
+    let header_bytes = encode_mmproj_header(&plan)?;
+    mmproj_cache_path_with_lora(root, ck, &plan.component_name, None, &header_bytes)
 }
 
-/// Compute the deterministic cache file path under `<root>/mmproj-cache/`, incorporating an
-/// optional LoRA weights fingerprint suffix when vision-tower LoRA deltas are baked in.
+/// Cache path under `<root>/mmproj-cache/` for a projector with `header_bytes`, keyed by
+/// [`mmproj_cache_key`] (an optional baked vision-tower LoRA included).
 pub fn mmproj_cache_path_with_lora(
     root: &Path,
     ck: &Checkpoint,
     component_name: &str,
     lora_fingerprint: Option<&str>,
+    header_bytes: &[u8],
 ) -> Result<PathBuf> {
     if root.as_os_str().is_empty() {
         return Err(MmprojError::Io("executor root path must not be empty".into()));
@@ -1190,20 +1234,16 @@ pub fn mmproj_cache_path_with_lora(
             "checkpoint id sha256 `{digest}` is not valid hexadecimal"
         )));
     }
+    if let Some(fp) = lora_fingerprint
+        && (fp.is_empty() || !fp.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(MmprojError::Metadata(format!(
+            "LoRA fingerprint `{fp}` is not valid hexadecimal"
+        )));
+    }
+    let key = mmproj_cache_key(digest, component_name, lora_fingerprint, header_bytes);
     let safe_comp = sanitize_component_name(component_name);
-    let filename = match lora_fingerprint {
-        Some(fp) if !fp.is_empty() && fp.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            let short = &fp[..fp.len().min(16)];
-            format!("{digest}_{safe_comp}_lora_{short}.gguf")
-        }
-        Some(fp) => {
-            return Err(MmprojError::Metadata(format!(
-                "LoRA fingerprint `{fp}` is not valid hexadecimal"
-            )));
-        }
-        None => format!("{digest}_{safe_comp}.gguf"),
-    };
-    Ok(root.join(MMPROJ_CACHE_DIR).join(filename))
+    Ok(root.join(MMPROJ_CACHE_DIR).join(format!("{key}_{safe_comp}.gguf")))
 }
 
 // --------------------------------------------------------------------------- Planning
@@ -2225,13 +2265,14 @@ pub fn ensure_cached_mmproj_with_lora(
             .iter()
             .any(|spec| overlay.matches_key(&spec.source_key))
     });
+    let header_bytes = encode_mmproj_header(&plan)?;
     let dest = mmproj_cache_path_with_lora(
         root,
         ck,
         &plan.component_name,
         active_lora.map(crate::lora::LoraOverlay::weights_fingerprint),
+        &header_bytes,
     )?;
-    let header_bytes = encode_mmproj_header(&plan)?;
     let expected_total_len = (header_bytes.len() as u64)
         .checked_add(plan.total_data_bytes)
         .ok_or_else(|| MmprojError::Metadata("mmproj total file length overflow".into()))?;
@@ -2239,7 +2280,7 @@ pub fn ensure_cached_mmproj_with_lora(
     let cache_dir = root.join(MMPROJ_CACHE_DIR);
     let cache_cfg = MmprojCacheConfig::default();
 
-    if let Some(hit) = try_validate_cached_file(&dest, &plan, expected_total_len) {
+    if let Some(hit) = try_validate_cached_file(&dest, &plan, &header_bytes, expected_total_len) {
         let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
         return Ok(hit);
     }
@@ -2293,26 +2334,12 @@ pub fn synthesize_mmproj_file(
 fn try_validate_cached_file(
     dest: &Path,
     plan: &MmprojPlan,
+    header_bytes: &[u8],
     expected_total_len: u64,
 ) -> Option<MmprojSynthesisResult> {
     let canonical = MtmdVisionContext::validate_mmproj_path(dest).ok()?;
     let meta = fs::metadata(&canonical).ok()?;
-    if meta.len() != expected_total_len {
-        return None;
-    }
-    let mut f = File::open(&canonical).ok()?;
-    let mut prefix = [0u8; 24];
-    f.read_exact(&mut prefix).ok()?;
-    if &prefix[0..4] != b"GGUF" {
-        return None;
-    }
-    let version = u32::from_le_bytes(prefix[4..8].try_into().ok()?);
-    let n_tensors = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
-    let n_kv = u64::from_le_bytes(prefix[16..24].try_into().ok()?);
-    if version != GGUF_VERSION
-        || n_tensors != plan.tensors.len() as u64
-        || n_kv != plan.kv.len() as u64
-    {
+    if meta.len() != expected_total_len || !cached_header_matches(&canonical, header_bytes) {
         return None;
     }
     touch_mmproj_lru_mtime(&canonical);

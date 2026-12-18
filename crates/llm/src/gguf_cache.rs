@@ -40,6 +40,10 @@ pub const GGUF_CACHE_DIR: &str = "gguf-cache";
 /// On-disk cache schema version embedded in both the SHA-256 key and filename suffix (`_v1.gguf`).
 pub const GGUF_CACHE_SCHEMA_VERSION: u32 = 1;
 
+/// Digest of the code that writes transcoded `.gguf` and `mmproj` bytes (`build.rs`): part of
+/// every disk-cache key, so a transcoder fix reaches machines that cached the old bytes.
+pub const TRANSCODER_VERSION: &str = env!("COZY_LLM_TRANSCODER");
+
 /// Default minimum free disk headroom preserved after writing a cached `.gguf` (8 GiB).
 ///
 /// By default, `<root>/gguf-cache/` has no arbitrary fixed GiB ceiling and is governed dynamically
@@ -124,7 +128,7 @@ fn hash_dtype(hasher: &mut Sha256, dtype: &Dtype) {
 }
 
 /// Compute a deterministic, collision-resistant SHA-256 hex cache key from:
-/// - cache schema version (`v1`)
+/// - cache schema version (`v1`) and [`TRANSCODER_VERSION`]
 /// - `weights_fingerprint` (hashes component weights / chunks / LoRA overrides)
 /// - exact encoded GGUF header bytes (GGUF version, all KVs, `max_layer`/`skip_lm_head`
 ///   truncation, tensor names, shapes, target ggml types/quantization, and aligned offsets)
@@ -147,6 +151,7 @@ pub(crate) fn gguf_cache_key_with_schema(
     let mut hasher = Sha256::new();
     hasher.update(b"cozy-llm-gguf-cache\0");
     hasher.update(&schema_version.to_le_bytes());
+    hash_bytes(&mut hasher, TRANSCODER_VERSION.as_bytes());
     hash_bytes(&mut hasher, weights_fingerprint.as_bytes());
     hasher.update(&layout.alignment.to_le_bytes());
     hasher.update(&layout.expected_total_len.to_le_bytes());
