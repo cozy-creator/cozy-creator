@@ -334,8 +334,11 @@
 .prompt-accordion-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
   margin-left: auto;
 }
 .prompt-accordion-actions .prompt-rewrite-btn {
