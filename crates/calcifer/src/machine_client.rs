@@ -2992,7 +2992,7 @@ mod tests {
         let vk_for_route = expected_vk.clone();
 
         let router = Router::new().route(
-            path::STATUS,
+            "/v1/status",
             get(move |headers: HeaderMap| {
                 let verified_flag = verified_flag.clone();
                 let vk_for_route = vk_for_route.clone();
