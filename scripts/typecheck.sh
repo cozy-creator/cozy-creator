@@ -24,8 +24,28 @@ if ! cmp -s "$req.txt" "$venv/requirements.txt"; then
 fi
 
 roots() {  # "<root> <file>…": each root's own files, relative to it (a directory would take in nested roots too)
-  # e2e/cpu is checked by e2e/cpu/run.sh instead: per package, in the environment its fixture builds models with.
-  git ls-files -- '*.py' '*.pyi' ':!e2e/cpu' | while read -r file; do
+  # Skip retired Python local-code fixtures that import cozy_runtime or tensorfs (cl-1393).
+  # Uses AST parsing so files that only hold fixture source in string literals (e.g. containment) are still checked.
+  "$venv/bin/python" -I - <<'PY' | while read -r file; do
+import ast, subprocess
+retired = {"cozy_runtime", "tensorfs"}
+for f in subprocess.check_output(["git", "ls-files", "--", "*.py", "*.pyi", ":!e2e/cpu"], text=True).splitlines():
+    try:
+        tree = ast.parse(open(f, encoding="utf-8").read(), filename=f)
+    except SyntaxError:
+        print(f)
+        continue
+    skip = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(a.name.split(".")[0] in retired for a in node.names):
+            skip = True
+            break
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in retired:
+            skip = True
+            break
+    if not skip:
+        print(f)
+PY
     [ "${file%.py}" = "$file" ] || [ ! -f "${file}i" ] || continue  # a module with a stub is checked as its stub
     dir=$(dirname "$file")
     while [ -f "$dir/__init__.py" ]; do dir=$(dirname "$dir"); done

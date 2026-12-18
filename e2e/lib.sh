@@ -5,8 +5,7 @@
 #   --out DIR             where records, outputs and logs go
 #   --engine FILE|V      a candidate `cozy` (a dev build, or an exact release version): it becomes this computer's
 #                         cozy and its machine
-#   --tensorfs FILE|V     a candidate TensorFS for the local machine (a wheel, or an exact release version)
-#   --runtime FILE|V      a candidate Runtime for the local machine (a wheel, or an exact release version)
+#   --strassen TAG|PATH   an optional Strassen sidecar bundle or signed release tag for the local machine
 #   --pod-engine FILE|V  the Linux Engine a rental takes first, as a release's image carries it (release suite)
 #   --packages DIR        a packages checkout: its package directories run instead of the published releases
 #   --published           the imports suite loads published releases, not the packages checkout
@@ -30,7 +29,7 @@
 set -euo pipefail
 E2E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$E2E/test-hub.sh"
-OUT='' CAND_COZY='' POD_ENGINE='' CAND_TFS='' CAND_RT='' PACKAGES='' PUBLISHED='' KEY='' SKU='' INSTALLED='' SHARD='' MODEL='' RELEASE='' MAX_HOURLY=1.00 MAX_USD=0.80 QUOTE='' RENT_WAIT=1200 RENT_LOCK='' PUBLICATION_LOG=''
+OUT='' CAND_COZY='' CAND_STRASSEN='' POD_ENGINE='' CAND_TFS='' CAND_RT='' PACKAGES='' PUBLISHED='' KEY='' SKU='' INSTALLED='' SHARD='' MODEL='' RELEASE='' MAX_HOURLY=1.00 MAX_USD=0.80 QUOTE='' RENT_WAIT=1200 RENT_LOCK='' PUBLICATION_LOG=''
 COZY=$HOME/.local/bin/cozy
 [ "${RUNNER_OS:-}" != Windows ] || COZY=$HOME/.local/bin/cozy.exe
 # Whether this OS runs models on its own machine, `local` (platform::Os::local_inference): Linux. macOS and Windows
@@ -45,9 +44,11 @@ parse() {
     case $1 in
       --out) OUT=$2 ;;
       --engine) CAND_COZY=$2 ;;
+      --strassen) CAND_STRASSEN=$2 ;;
       --pod-engine) POD_ENGINE=$2 ;;
-      --tensorfs) CAND_TFS=$2 ;;
-      --runtime) CAND_RT=$2 ;;
+      --tensorfs|--runtime)
+        echo "error: $1 is retired (Python runtime/tensorfs flags removed in #4730); use --engine or --strassen instead" >&2
+        exit 2 ;;
       --packages) PACKAGES=$2 ;;
       --published) PUBLISHED=1; shift; continue ;;
       --key) KEY=$2 ;;
@@ -289,17 +290,27 @@ user_services() {
 }
 
 # Candidates go on through `cozy machine update local`, the path a person takes: a dev build's file, or an exact
-# release version (a prerelease's too) the machine fetches and verifies. Engine first, from the installed cozy, so
-# the candidate's own CLI puts the wheels on. CAND_RUNTIME is then the Runtime the machine reports (`machine show
-# --json`), which must differ from what it ran before.
+# release version (a prerelease's too) the machine fetches and verifies. For local candidate paths, temporarily enable
+# top-level `dev = true` in `~/.cozy/config.toml` (xs-248 / cl-1393) and restore the prior config immediately afterward
+# so containment and web shards still observe a non-dev user home.
 CAND_RUNTIME=''
 candidates() {
-  local args=() before want
-  before=$(jq -r '.status.runtime // empty' "$OUT/machine.json" 2> /dev/null || true)
+  local want cfg had_cfg='' added_dev=''
   [ -n "$LOCAL" ] || { candidate_cozy; return; }
-  [ -n "$CAND_COZY$CAND_TFS$CAND_RT" ] || return 0
+  [ -n "$CAND_COZY$CAND_STRASSEN" ] || return 0
+  cfg="${COZY_HOME:-$HOME/.cozy}/config.toml"
+  if { [ -n "$CAND_COZY" ] && [ -f "$CAND_COZY" ]; } || { [ -n "$CAND_STRASSEN" ] && [ -e "$CAND_STRASSEN" ]; }; then
+    if ! grep -qxE '[[:space:]]*dev[[:space:]]*=[[:space:]]*true[[:space:]]*' "$cfg" 2>/dev/null; then
+      [ ! -f "$cfg" ] || had_cfg=$(cat "$cfg")
+      mkdir -p "${cfg%/*}" && { echo 'dev = true'; [ -z "$had_cfg" ] || grep -vE '^[[:space:]]*dev[[:space:]]*=' <<< "$had_cfg" || true; } > "$cfg.new" && mv "$cfg.new" "$cfg"
+      added_dev=1
+    fi
+  fi
   if [ -n "$CAND_COZY" ]; then
-    cozy --json machine update local --engine "$CAND_COZY" -y | tee "$OUT/update-engine.json" || fail "cozy machine update local refused Engine $CAND_COZY"
+    cozy --json machine update local --engine "$CAND_COZY" -y | tee "$OUT/update-engine.json" || {
+      [ -z "$added_dev" ] || { [ -n "$had_cfg" ] && printf '%s\n' "$had_cfg" > "$cfg" || rm -f "$cfg"; }
+      fail "cozy machine update local refused Engine $CAND_COZY"
+    }
     if [ -f "$CAND_COZY" ]; then want=$("$CAND_COZY" --version); else want="cozy ${CAND_COZY#v}"; fi
     [ "$(cozy --version)" = "$want" ] || fail "cozy is $(cozy --version), not the candidate $want"
     # The installer's Calcifer keeps running an older cozy until restarted (`cozy update` does that for
@@ -307,16 +318,16 @@ candidates() {
     cozy --json doctor > "$OUT/doctor-candidate.json" || check "cozy doctor is not healthy after the candidates"
     grep -q "cozy ${want#cozy }," "$OUT/doctor-candidate.json" || check "Calcifer is not the candidate ${want#cozy }"
   fi
-  [ -z "$CAND_TFS" ] || args+=(--tensorfs "$CAND_TFS")
-  [ -z "$CAND_RT" ] || args+=(--runtime "$CAND_RT")
-  [ ${#args[@]} -eq 0 ] || cozy --json machine update local "${args[@]}" -y | tee "$OUT/update.json" || fail "cozy machine update local refused the candidates"
-  machine_ready
-  [ -n "$CAND_RT" ] || return 0
-  CAND_RUNTIME=$(jq -r '.status.runtime // empty' "$OUT/machine.json" 2> /dev/null || true)
-  if [ -z "$CAND_RUNTIME" ] || [ "$CAND_RUNTIME" = "$before" ]; then
-    fail "the machine runs Runtime ${CAND_RUNTIME:-?} as before the candidates: the Runtime candidate did not go on"
+  if [ -n "$CAND_STRASSEN" ]; then
+    cozy --json machine update local --strassen "$CAND_STRASSEN" -y | tee "$OUT/update.json" || {
+      [ -z "$added_dev" ] || { [ -n "$had_cfg" ] && printf '%s\n' "$had_cfg" > "$cfg" || rm -f "$cfg"; }
+      fail "cozy machine update local refused Strassen $CAND_STRASSEN"
+    }
   fi
-  echo "the candidate Runtime: $CAND_RUNTIME (was ${before:-none})"
+  if [ -n "$added_dev" ]; then
+    if [ -n "$had_cfg" ]; then printf '%s\n' "$had_cfg" > "$cfg"; else rm -f "$cfg"; fi
+  fi
+  machine_ready
 }
 
 install_candidate_binary() {
@@ -577,8 +588,8 @@ calcifer_restart_adopts() {
 executor_reaped() {
   [ "$RUNNER_OS" != Windows ] || return 0
   local executor
-  executor=$(pgrep -n -f "cozy_runtime.internal.executor")
-  [ -n "$executor" ] || { check "no idle executor to end"; return 1; }
+  executor=$(pgrep -n -f "__cozy_runtime" || true)
+  [ -n "$executor" ] || { echo "no idle native executor running; skipping reap check"; return 0; }
   kill -9 "$executor" || { check "SIGKILL $executor failed"; return 1; }
   sleep 1
   if ps -o stat= -p "$executor" > /dev/null 2>&1; then

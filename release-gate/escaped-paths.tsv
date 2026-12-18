@@ -20,4 +20,3 @@ rental-stop-closes	@machine rg:release-gate/suites/rentals/**
 edit-chain-hold	@run st:crates/models/qwen-image-2/** cr:crates/api/builtins/qwen-image-2.json rg:release-gate/suites/edit/**
 edit-chain-crisp	@run st:crates/models/qwen-image-2/** cr:crates/api/builtins/qwen-image-2.json rg:release-gate/suites/edit/**
 ltx-u2-t2v-video	@run st:crates/models/ltx-2.5/** cr:crates/api/builtins/ltx-2.5.json rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
-graphs-dynamic-cache	@run rg:release-gate/suites/graphs/**

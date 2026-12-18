@@ -36,6 +36,35 @@ def check(gate: GateRuns) -> tuple[list[str], list[str]]:
     fails: list[str]
     notes: list[str]
     fails, notes, runs = [], [], gate['runs']
+    native_path = os.path.join(gate['out'], 'kernels-inventory.json')
+    if os.path.isfile(native_path):
+        try:
+            with open(native_path) as fh:
+                raw: object = json.load(fh)
+        except (OSError, ValueError) as exc:
+            fails.append(f'kernels-inventory: unreadable native inventory: {exc}')
+            return fails, notes
+        if not isinstance(raw, dict):
+            fails.append('kernels-inventory: native inventory is not a JSON object')
+            return fails, notes
+        native = cast(dict[str, object], raw)
+        kernels_obj = native.get('kernels')
+        supported = native.get('supported_on_arch')
+        sidecar = native.get('sidecar_filename')
+        arch = native.get('target_arch')
+        if (
+            not isinstance(kernels_obj, list)
+            or not isinstance(supported, int)
+            or isinstance(supported, bool)
+            or supported <= 0
+            or len(kernels_obj) != supported
+            or not isinstance(sidecar, str)
+            or not sidecar
+        ):
+            fails.append(f'kernels-inventory: invalid native inventory for {arch!r}')
+        else:
+            notes.append(f'kernels-inventory: {arch} ({sidecar}), {supported} native kernels')
+        return fails, notes
     if 'kernels-inventory' not in runs:
         return fails, notes
     found = cast(Inventory, _detail(runs['kernels-inventory']))  # the inventory cell's document

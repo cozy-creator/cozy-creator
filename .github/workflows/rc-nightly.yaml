@@ -49,14 +49,14 @@ jobs:
             fi
           fi
           if [ "$run_e2e" = true ]; then
-            gh workflow run rc-e2e.yaml -R "$GITHUB_REPOSITORY" --ref "$rc" -f select='cli imports cpu model'
+            gh workflow run rc-e2e.yaml -R "$GITHUB_REPOSITORY" --ref "$rc" -f select='cli model skew-candidate'
             gh workflow run rc-os.yaml -R "$GITHUB_REPOSITORY" --ref "$rc"
             dispatched+=(rc-e2e.yaml rc-os.yaml)
           fi
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$RUN_GPU_SMOKE" = true ]; then
             gh workflow run release-gate.yml -R "$GITHUB_REPOSITORY" --ref "$rc" \
               -f hub=prod -f suites="$GPU_SUITES" -f skus="$GPU_SKU" \
-              -f cozy="rc-${rc#rc/}" -f strassen=strassen-rc-dev
+              -f cozy="rc-${rc#rc/}"
             dispatched+=("release-gate.yml(${GPU_SKU}:${GPU_SUITES})")
           fi
           if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/advisories.yaml" >/dev/null 2>&1; then

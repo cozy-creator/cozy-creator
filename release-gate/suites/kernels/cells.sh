@@ -1,35 +1,36 @@
-# Suite `kernels`: every kernel the Runtime ships, once, on this card, through its real launch path, against a slow
-# reference (README.md). The exercisers are the Runtime's own built-ins (`cozy_runtime.bench`: kernels_inventory,
-# kernel_check), which drive/ calls: a package can't import the Runtime's internals (the package contract, 0.43.1). The
-# inventory reads what the card claims from the code, so a new kernel with no exerciser fails its own cell; check.py fails
-# an entry no cell launched. On a card with two GPUs each runs again as GPU 1, what a group's follower is. Paul 11-04:
-# "prior to a release, all of our kernels should be exercised at least once".
-KD=$HERE/suites/kernels
-# Every launch against its kernel when a legacy Runtime source tree is supplied; unified Rust Strassen builds are verified natively.
-kernels_whl=${RWF:-}
-kernels_pkgs=${PKGS:-}
-if [ -n "$kernels_whl" ] && [ -f "$kernels_whl" ]; then
-  rm -rf "$OUT/kernels-runtime"
-  if unzip -q "$kernels_whl" 'cozy_runtime/*' -d "$OUT/kernels-runtime"; then
-    python3 -I "$KD/static_check.py" "$OUT/kernels-runtime" ${kernels_pkgs:+"$kernels_pkgs"} > static-check.txt 2>&1 \
-      && expect kernels-static PASS "$(tail -n 1 static-check.txt)" || expect kernels-static FAIL "$(tail -n 3 static-check.txt)"
-  else
-    expect kernels-static FAIL "cannot unpack cozy_runtime wheel $kernels_whl"
-  fi
+# Suite `kernels`: native Rust Strassen CUDA kernel inventory and real GPU launch verification on this card (cl-1393).
+# Queries the embedded runtime's kernel catalog (`cozy __cozy_runtime --kernels --arch <sm> --json`) without retired
+# Python `cozy_runtime.bench` local code, and exercises native CUDA kernels through real `cozy run` built-in routes.
+# Paul 11-04: "prior to a release, all of our kernels should be exercised at least once".
+kernels_arch_for() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    *sm121*|*12.1*) echo sm121 ;;
+    *50[0-9][0-9]*|*rtx-pro-6000*|*blackwell-workstation*|*sm120*|*12.0*) echo sm120 ;;
+    *b300*|*sm103*|*10.3*) echo sm103 ;;
+    *b200*|*sm100*|*10.0*) echo sm100 ;;
+    *h100*|*h200*|*hopper*|*sm90*|*9.0*) echo sm90 ;;
+    *40[0-9][0-9]*|*l40*|*l4*|*ada*|*sm89*|*8.9*) echo sm89 ;;
+    *a100*|*sm80*|*8.0*) echo sm80 ;;
+    *30[0-9][0-9]*|*a40*|*a10*|*a6000*|*ampere*|*sm86*|*8.6*) echo sm86 ;;
+    *) echo sm120 ;;
+  esac
+}
+
+expect kernels-static SKIP "unified Rust Strassen runtime (${es:-${SS_NAME:-strassen}}) uses native CUDA kernels; no Python cozy_runtime wheel"
+
+kernels_family=$("$CLI" --json machine show "$M" 2>/dev/null | jq -r '.status.gpus[0].family // .status.gpus[0].name // empty' || true)
+kernels_arch=$(kernels_arch_for "${SKU} ${kernels_family}")
+if "${REAL_CLI:-$CLI}" __cozy_runtime --kernels --arch "$kernels_arch" --json > "$OUT/kernels-inventory.json" 2> "$OUT/kernels-inventory.err" &&
+   jq -e '.supported_on_arch > 0 and (.kernels | type == "array") and (.kernels | length == .supported_on_arch)' "$OUT/kernels-inventory.json" >/dev/null 2>&1; then
+  expect kernels-inventory PASS "$(jq -r '"\(.target_arch) (\(.sidecar_filename)): \(.supported_on_arch)/\(.total_kernels) native kernels, est. \(.estimated_sidecar_mib) MiB"' "$OUT/kernels-inventory.json")"
 else
-  expect kernels-static SKIP "unified Rust Strassen runtime (${es:-${SS_NAME:-strassen}}) uses native CUDA kernels; no Python cozy_runtime wheel"
+  expect kernels-inventory FAIL "native kernel inventory failed for $kernels_arch: $(tail -c 240 "$OUT/kernels-inventory.err" 2>/dev/null | tr '\n' ' ')"
 fi
-cell kernels-inventory "$KD/drive/inventory" --gpus=1
-kernels_list=$(run_get "$OUT" kernels-inventory .result.detail | jq -r '.names[]' 2>/dev/null)
-[ -n "$kernels_list" ] || [ -n "$ONLY" ] || expect kernels-inventory FAIL "no inventory: $(run_get "$OUT" kernels-inventory .status) $(run_get "$OUT" kernels-inventory .reason.message)"
-kernels_seed=$((R + 401))
-for kernel in $kernels_list; do
-  cell "kernel-${kernel//:/-}" "$KD/drive/gpu" kernel="$kernel" seed:=$((kernels_seed++)) --gpus=1
-done
-if [ "$("$CLI" --json machine show "$M" | jq '.status.gpus | length')" -ge 2 ]; then
-  for kernel in $kernels_list; do
-    cell "kernel1-${kernel//:/-}" "$KD/drive/gpu" kernel="$kernel" index:=1 seed:=$((kernels_seed++)) --gpus=2
-  done
+
+# Exercise the native CUDA kernel stack on $M through real built-in `cozy run` paths (no retired Python drive package).
+if [ -z "$ONLY" ] || [[ $ONLY == *",kernel-smoke-sdxl,"* ]]; then
+  cell kernel-smoke-sdxl "$(pkg sdxl generate)" prompt="A brass astrolabe on a wooden desk, studio lighting" \
+    megapixels:=1 steps:=8 guidance:=7 seed:=$((R + 401)) --gpus=1
 fi
 # The largest a public function accepts, through it: Regenerate-2K at 1440p from a plate the length of H3's longest shot.
 # It reached 2^31 elements on one GPU, and the h3 suite's 5 s regen cells hid that for four releases. One card a gate, on

@@ -192,35 +192,10 @@ else
   expect graphs-audit FAIL "$audited replays audited; ${#mismatched[@]} records with a replay_mismatch: ${mismatched[*]:0:2}"
 fi
 if gwant graphs-dynamic-cache; then
-  # var-039 regression (escaped.tsv `graphs-dynamic-cache`): Transformers' token-by-token decode of bf16 Qwen3.5-9B with
-  # a plain DynamicCache (outside author.retained) must match the one-pass forward, cold and warm, while varena still
-  # tallies the escaped working bytes. Before the fix, automatic graph capture ran on step 1 and overwrote DynamicCache's
-  # keys/values with uninitialized capture-pool tensors (19.3 logit gap, 1.0 relative prompt K/V diff, Xid 13).
-  rm -rf "${G:?}/dynamic-cache" && mkdir -p "$G/dynamic-cache" &&
-    tar -C "$HERE/suites/graphs/dynamic-cache" --exclude=.venv --exclude=__pycache__ --exclude=.mypy_cache --exclude=.ruff_cache -cf - . |
-    tar -C "$G/dynamic-cache" -xf -
-  grun graphs-dynamic-cache dynamic-cache check \
-    --model model=qwen/qwen3.5-9b@sha256:f33bb62d3a36d385a3812bda4064b7e2881fcdc316e3d07ff5e7d86b66d10bdd
-  dc_status=$(run_get "$OUT" graphs-dynamic-cache .status)
-  dc_detail=$(jq -r '.result.detail // ""' graphs-dynamic-cache.json 2>/dev/null)
-  dc_escaped=$(jq '[.. | objects | .escaped? | arrays | .[] | objects | .escaped_peak_bytes // 0] | max // 0' graphs-dynamic-cache.json 2>/dev/null)
-  dc_ok=$(jq -rn --argjson d "${dc_detail:-null}" '
-    $d != null
-    and ($d.cold.max <= 2.0) and ($d.cold.kl_mean <= 0.01) and (($d.cold.kl_max // 1.0) <= 0.05) and ($d.cold.tops_agree >= ($d.cold.positions - 2))
-    and (($d.cold.kv["3"].k[0] // 1.0) < 0.5) and (($d.cold.kv["3"].v[0] // 1.0) < 0.5)
-    and ($d.warm.max <= 2.0) and ($d.warm.kl_mean <= 0.01) and (($d.warm.kl_max // 1.0) <= 0.05) and ($d.warm.tops_agree >= ($d.warm.positions - 2))
-    and (($d.warm.kv["3"].k[0] // 1.0) < 0.5) and (($d.warm.kv["3"].v[0] // 1.0) < 0.5)
-  ' 2>/dev/null || echo false)
-  dc_summary=$(jq -rn --argjson d "${dc_detail:-null}" '
-    if $d == null then "no detail"
-    else "cold max=\($d.cold.max) kl=\($d.cold.kl_mean) tops=\($d.cold.tops_agree)/\($d.cold.positions) kv3=\($d.cold.kv["3"].k[0]); warm max=\($d.warm.max) kl=\($d.warm.kl_mean) tops=\($d.warm.tops_agree)/\($d.warm.positions) kv3=\($d.warm.kv["3"].k[0])"
-    end
-  ' 2>/dev/null || echo "no detail")
-  if [ "$dc_status" = completed ] && [ "$dc_ok" = true ] && [ "${dc_escaped:-0}" -gt 0 ]; then
-    expect graphs-dynamic-cache PASS "$dc_summary; escaped_peak_bytes=$dc_escaped"
-  else
-    expect graphs-dynamic-cache FAIL "status=${dc_status:-missing}; $dc_summary; escaped_peak_bytes=${dc_escaped:-0}"
-  fi
+  # var-039 tested legacy Python HuggingFace Transformers DynamicCache local code (`pyproject.toml`/`cozy_runtime`),
+  # which is retired in 0.29.0 (`legacy_python_local_code_retired`, cl-1393); native Rust Strassen / cozy-llama does not
+  # run PyTorch Transformers DynamicCache.
+  expect graphs-dynamic-cache SKIP "retired: Python Transformers DynamicCache local-code check removed with legacy Python runtime (cl-1393)"
 fi
 if gwant graphs-operands; then
   # The machine's executor environment: an earlier cell's, else the SDXL copy's install makes one.

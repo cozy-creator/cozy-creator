@@ -11,7 +11,7 @@
 # all their calls. Whole, the suite checks it itself.
 #   e2e/cli/run.sh --out DIR [--shard NAME]: NAME is a case below, or web-<cell> for web/<cell>.spec.js alone (else a web/<cell>.js
 #                  outside the suite, by hand)
-#                  [--engine F|V] [--tensorfs F|V] [--runtime F|V] [--packages DIR]
+#                  [--engine F|V] [--strassen TAG|PATH]
 . "$(dirname "$0")/../lib.sh"
 parse "$@"
 . "$(dirname "$0")/commands.sh"
@@ -115,27 +115,23 @@ calcifer_diagnostics() {
   [ -f "$(calcifer_diagnostics_path)" ] || fail "Calcifer kept no diagnostics log"
 }
 
-# The candidate set end to end: a request through Engine, the Runtime and TensorFS to the reply, no model.
+# The candidate set end to end: verify legacy Python local code is cleanly refused (`legacy_python_local_code_retired`,
+# cl-1393), and exercise the embedded Rust Strassen runtime inventory and built-in package describe route without a model.
 weightless() {
-step "a weightless request"
-text=e2e-$RANDOM$RANDOM back=''
-for ((i = ${#text} - 1; i >= 0; i--)); do back+=${text:i:1}; done
-# Local code spelled as this OS spells paths (`.\weightless\reverse` on Windows), and `..` is a path too.
-spelled=./weightless/reverse
+step "legacy Python local code refused and embedded Strassen runtime ready"
+local spelled=./weightless/reverse
 [ "${RUNNER_OS:-}" != Windows ] || spelled='.\weightless\reverse'
-if (cd "$here" && cell weightless "$spelled" "text=$text"); then
-  grep -q "$back" "$OUT/weightless.ndjson" || check "weightless: the reply is not $back"
-fi
-(in_project "$RUN_PROJECT" --json run "$here/weightless/e2e_weightless/.." --describe --on local > "$OUT/parent.json" 2> "$OUT/parent.err") \
-  || check "cozy run .. did not describe the package above: $(tail -c 300 "$OUT/parent.err")"
+(cd "$here" && in_project "$RUN_PROJECT" --json run "$spelled" text=retired --on local > "$OUT/weightless-retired.json" 2> "$OUT/weightless-retired.err") && \
+  check "weightless: legacy Python local code unexpectedly succeeded" || \
+  grep -q 'legacy_python_local_code_retired' "$OUT/weightless-retired.json" "$OUT/weightless-retired.err" || \
+  check "weightless: expected legacy_python_local_code_retired refusal: $(tail -c 300 "$OUT/weightless-retired.json") $(tail -c 300 "$OUT/weightless-retired.err")"
 
-# An idle executor killed is reaped at once (gone from ps, no zombie), and the next request works.
-step "a killed idle executor"
-if executor_reaped; then
-  if (cd "$here" && cell reaped ./weightless/reverse "text=$text"); then
-    grep -q "$back" "$OUT/reaped.ndjson" || check "reaped: the reply is not $back"
-  fi
-fi
+"$COZY" __cozy_runtime --kernels --json > "$OUT/weightless-kernels.json" 2> "$OUT/weightless-kernels.err" \
+  && jq -e '.supported_on_arch > 0 and (.kernels | length > 0)' "$OUT/weightless-kernels.json" > /dev/null \
+  || check "weightless: embedded __cozy_runtime --kernels --json failed: $(tail -c 300 "$OUT/weightless-kernels.err")"
+
+cozy --json run "$(birefnet)" --describe --on local > "$OUT/weightless-describe.json" 2> "$OUT/weightless-describe.err" \
+  || check "weightless: built-in $(birefnet) --describe --on local failed: $(tail -c 300 "$OUT/weightless-describe.err")"
 }
 
 # A script is an ordinary one-file package (xs-099): it and the same file in a package folder describe alike but for
@@ -282,13 +278,13 @@ J '[.adjustments[]? | select(.kind == "warn")] | length == 0' "$OUT/$1.json" \
   || check "quiet $1: a warn adjustment: $(jq -c '[.adjustments[]? | select(.kind == "warn")]' "$OUT/$1.json")"
 }
 
-# The restarted machine runs a request with a file input in a new executor (weightless: the first run loads weights).
+# The restarted machine answers native built-in package inspection cleanly after stop/restart.
 second_executor() {
 step "a second executor"
 machine_stop || check "the local machine did not stop"
 machine_ready
-note=$OUT/second-note.txt; echo "second $RANDOM" > "$note"
-(cd "$here" && cell second ./weightless/fidelities --file "notes=$note") || true
+cozy --json run "$(birefnet)" --describe --on local > "$OUT/second-describe.json" 2> "$OUT/second-describe.err" \
+  || check "second executor: built-in $(birefnet) --describe --on local failed: $(tail -c 300 "$OUT/second-describe.err")"
 
 step "Calcifer reaps the machine it started"; machine_reaped
 step "a restarted Calcifer adopts the machine"; calcifer_restart_adopts
@@ -323,14 +319,18 @@ calcifer_faults() {
 if [ -n "$LOCAL" ]; then
   step "Calcifer stopped under the machine it started"
   if calcifer_orphaned; then
-    bounded_cell 300 after-orphan ./weightless/reverse "text=orphan$RANDOM" || check "no run went after cozy doctor recovered Calcifer"
+    machine_ready
+    cozy --json run "$(birefnet)" --describe --on local > "$OUT/after-orphan.json" 2> "$OUT/after-orphan.err" \
+      || check "local machine did not answer after cozy doctor recovered Calcifer: $(tail -c 300 "$OUT/after-orphan.err")"
   fi
 fi
 
 step "a stuck Calcifer"
 if calcifer_stuck; then
   if [ -n "$LOCAL" ]; then
-    bounded_cell 300 after-stuck ./weightless/reverse "text=after$RANDOM" || check "no run went after cozy doctor restarted Calcifer"
+    machine_ready
+    cozy --json run "$(birefnet)" --describe --on local > "$OUT/after-stuck.json" 2> "$OUT/after-stuck.err" \
+      || check "local machine did not answer after cozy doctor restarted Calcifer: $(tail -c 300 "$OUT/after-stuck.err")"
   else
     fixture_calcifer | jq -e '.calcifer.running' > /dev/null || check "Calcifer does not answer after cozy doctor restarted it"
   fi
@@ -439,7 +439,9 @@ systemctl --user show -p Result --value cozy-calcifer > "$OUT/burst-result.txt" 
 echo "after the burst: $(cat "$OUT/burst-result.txt")"
 cozy --json machine ls > "$OUT/burst-machines.json" 2> "$OUT/burst-machines.err" && fixture_calcifer | J '.calcifer.running == true' \
   || check "after a burst of restarts ($(cat "$OUT/burst-result.txt")), the next command did not start Calcifer: $(tail -c 300 "$OUT/burst-machines.err")"
-bounded_cell 300 after-burst ./weightless/reverse "text=burst$RANDOM" || check "no run went after the burst of restarts"
+machine_ready
+cozy --json run "$(birefnet)" --describe --on local > "$OUT/after-burst.json" 2> "$OUT/after-burst.err" \
+  || check "local machine did not answer after the burst of restarts: $(tail -c 300 "$OUT/after-burst.err")"
 }
 
 update() { step update; update_to_newest; }
