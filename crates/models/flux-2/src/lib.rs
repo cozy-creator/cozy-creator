@@ -39,6 +39,7 @@ use strassen::internal::models::{
 use strassen::nn::{
     self, AttnSpec, Attention, GateMode, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
 };
+#[cfg(test)]
 use strassen::scheduler::{FlowScheduleKind, build_schedule};
 use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key,
@@ -986,21 +987,6 @@ pub fn validate_turbo_lora_target(cfg: &Flux2Config) -> strassen::Result<()> {
     Ok(())
 }
 
-/// Load fal's FLUX.2 `[dev]` Turbo PEFT LoRA (`transformer.<path>.lora_A/B.weight`)
-/// from a `.safetensors` byte buffer into a [`LoraAdapter`].
-pub fn load_flux2_turbo_lora_from_safetensors(
-    bytes: &[u8],
-    strength: f32,
-) -> strassen::Result<LoraAdapter> {
-    let adapter = LoraAdapter::from_safetensors_bytes(FLUX2_TURBO_LORA_REPO, bytes, strength)?;
-    if adapter.is_empty() {
-        return Err(strassen::Error::Weights(format!(
-            "{FLUX2_TURBO_LORA_REPO}: safetensors contained no LoRA layers"
-        )));
-    }
-    Ok(adapter)
-}
-
 /// Load fal's FLUX.2 `[dev]` Turbo PEFT LoRA from a TensorFS [`Checkpoint`]'s `"transformer"`
 /// or `"model"` component (`flux2.lora`, `packages/flux-2/flux_2/turbo.py::TurboGraph`).
 pub fn load_flux2_turbo_lora_from_checkpoint(
@@ -1143,17 +1129,6 @@ pub fn bake_flux2_lora_into_bf16_weights(
         }
     }
     Ok(baked)
-}
-
-/// Validate `[dev]` target and eagerly bake fal's Turbo LoRA [`LoraSet`] into BF16 transformer
-/// linear weights (`transformer.<path>.lora_A/B.weight`).
-pub fn bake_flux2_turbo_lora_into_bf16_weights(
-    cfg: &Flux2Config,
-    loras: &LoraSet,
-    weights: &BTreeMap<String, Vec<u8>>,
-) -> strassen::Result<BTreeMap<String, Vec<u8>>> {
-    validate_turbo_lora_target(cfg)?;
-    bake_flux2_lora_into_bf16_weights(cfg, loras, weights)
 }
 
 /// Persistent fixed-VA step buffers so [`StepGraph`] captures once and replays cleanly.
@@ -1840,17 +1815,6 @@ impl DitArchitecture for Flux2Model {
             self,
             geom.batch,
             geom.total_sequence_tokens(FLUX2_PATCH_PX),
-        )
-    }
-
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        let image_tokens = geom.latent_tokens(FLUX2_PATCH_PX);
-        build_schedule(
-            FlowScheduleKind::Flux2Empirical {
-                image_tokens,
-                turbo,
-            },
-            steps,
         )
     }
 

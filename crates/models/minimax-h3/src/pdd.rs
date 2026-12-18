@@ -28,8 +28,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use strassen::adapter::LoraDelta;
 use strassen::adapter::{
-    LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, LoraSet, f16_bits_to_f32,
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, f16_bits_to_f32,
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -1799,6 +1801,7 @@ pub fn chunked_lora_accumulate_f32(
 }
 
 /// Apply all matching [`LoraDelta`]s from a [`LoraSet`] onto `out` in `4096`-row chunks.
+#[cfg(test)]
 pub fn chunked_lora_set_accumulate_f32(
     deltas: &[LoraDelta<'_>],
     x: &[f32],
@@ -2001,6 +2004,7 @@ impl Pdd8TurboOverlay {
 
 /// Build a synthetic PDD-8 rank-`r` [`LoraAdapter`] covering every site of `config`
 /// (useful for deterministic parity tests and dry-run wiring).
+#[cfg(test)]
 pub fn build_synthetic_pdd8_lora(
     name: impl Into<String>,
     config: &MinimaxH3Config,

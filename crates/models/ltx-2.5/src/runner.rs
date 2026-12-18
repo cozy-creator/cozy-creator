@@ -3,11 +3,9 @@
 //! benchmark runner.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
@@ -19,8 +17,6 @@ use strassen::nn::{
     RopeTable, UlyssesMode, add_in_place, affine_modulate, copy_into, euler_step_in_place,
     gate_residual_in_place, mul, scale_in_place, silu, to_dtype,
 };
-use strassen::scheduler::f32_to_bf16_bits;
-use strassen::internal::tensor::LatentStats;
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
@@ -41,8 +37,8 @@ use crate::{
     build_cross_attn_video_rope_tables, build_cross_attn_video_rope_tables_from_coords,
     build_video_rope_tables, build_video_rope_tables_from_coords,
 };
-#[cfg(any(feature = "cuda", test))]
-use crate::{LTX25_FPS, Ltx25ScheduleKind, build_ltx25_schedule};
+#[cfg(test)]
+use crate::{Ltx25ScheduleKind, build_ltx25_schedule};
 
 // ============================================================================
 // Declarative v1 Model Weights & 48-Block Dual-Stream Audio+Video Forward Pass
@@ -3236,77 +3232,6 @@ impl Ltx25Pipeline {
 // Benchmark & Parity Configuration, Helpers, and CUDA Entry Point
 // ============================================================================
 
-#[derive(Debug, Clone)]
-pub struct Ltx25BenchConfig {
-    pub store_path: Option<PathBuf>,
-    pub synthetic: bool,
-    pub load_inputs: Option<PathBuf>,
-    pub sidecar_path: PathBuf,
-    pub device: i32,
-    pub width: u32,
-    pub height: u32,
-    pub frames: u32,
-    pub fps: f64,
-    pub text_tokens: u32,
-    pub steps: Option<usize>,
-    pub refine: bool,
-    pub i2v: bool,
-    pub seed: u64,
-    pub vram_limit_bytes: Option<u64>,
-    pub use_vmm: bool,
-    pub use_graphs: bool,
-    pub dump_latent: Option<PathBuf>,
-    pub dump_audio_latent: Option<PathBuf>,
-    pub process_init_ms: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Ltx25BenchReport {
-    pub variant: String,
-    pub sm_code: u32,
-    pub synthetic_weights: bool,
-    pub use_vmm: bool,
-    pub use_graphs: bool,
-    pub i2v_per_frame: bool,
-    pub width: u32,
-    pub height: u32,
-    pub frames: u32,
-    pub fps: f64,
-    pub video_tokens: usize,
-    pub audio_tokens: usize,
-    pub text_tokens: usize,
-    pub mod_frames: usize,
-    pub steps: usize,
-    pub blocks: usize,
-    pub weight_bytes: u64,
-    pub activation_bytes: u64,
-    pub process_init_ms: f64,
-    pub disk_load_ms: f64,
-    pub disk_bytes_read: u64,
-    pub disk_gbps: f64,
-    pub initial_upload_ms: f64,
-    pub graph_capture_ms: f64,
-    pub per_step_ms: Vec<f64>,
-    pub step0_ms: f64,
-    pub steady_step_ms: f64,
-    pub mean_block_ms: f64,
-    pub h2d_bytes_moved: u64,
-    pub h2d_bytes_per_step: Vec<u64>,
-    pub evictions: u64,
-    pub prefetch_stall_ms: f64,
-    pub peak_vram_bytes: u64,
-    pub peak_vram_gib: f64,
-    pub peak_host_rss_bytes: u64,
-    pub non_finite_count: usize,
-    pub latent_l2_norm: f64,
-    pub total_denoise_ms: f64,
-    pub audio_latent_l2_norm: f64,
-    pub video_latent_stats: LatentStats,
-    pub audio_latent_stats: LatentStats,
-    pub dumped_latent_path: Option<String>,
-    pub dumped_audio_latent_path: Option<String>,
-}
-
 /// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`.
 pub fn ltx25_timesteps_sinusoidal_bf16(scaled_values: &[f32], dim: usize) -> Vec<u8> {
     sinusoidal_timestep_embedding_bf16(
@@ -3315,245 +3240,6 @@ pub fn ltx25_timesteps_sinusoidal_bf16(scaled_values: &[f32], dim: usize) -> Vec
         SinusoidalTimestepConfig::unscaled_f64(),
     )
     .expect("ltx25_timesteps_sinusoidal_bf16 requires finite timesteps and positive even dim")
-}
-
-pub fn read_peak_host_rss_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    return rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0)
-                        .saturating_mul(1024);
-                }
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
-}
-
-pub fn load_input_tensor_bf16(path: &Path, expected_elems: usize) -> Result<Vec<u8>> {
-    let raw = std::fs::read(path)?;
-    if raw.len() == expected_elems * 2 {
-        return Ok(raw);
-    }
-    if raw.len() == expected_elems * 4 {
-        let mut out = Vec::with_capacity(expected_elems * 2);
-        for &[b0, b1, b2, b3] in raw.as_chunks::<4>().0 {
-            out.extend_from_slice(&f32_to_bf16_bits(f32::from_le_bytes([b0, b1, b2, b3])).to_le_bytes());
-        }
-        return Ok(out);
-    }
-    Err(Ltx25Error::Config(format!(
-        "input file {} has {} bytes, expected {} (bf16) or {} (f32) for {} elements",
-        path.display(),
-        raw.len(),
-        expected_elems * 2,
-        expected_elems * 4,
-        expected_elems
-    )))
-}
-
-#[cfg(feature = "cuda")]
-pub fn run_cuda_benchmark(cfg: &Ltx25BenchConfig) -> Result<Ltx25BenchReport> {
-    use std::fs::File;
-    use std::io::Write;
-
-    use strassen::engine::EngineConfig;
-    use strassen::model::NoopCallbacks;
-    use strassen::internal::tensor::summarize_bf16_latent;
-    use tensorfs::store::Checkpoint;
-
-    if !cfg.synthetic && cfg.store_path.is_none() {
-        return Err(Ltx25Error::Config(
-            "specify either --store <PATH> or --synthetic".into(),
-        ));
-    }
-    let mut eng_cfg = EngineConfig::new()
-        .with_device(cfg.device)
-        .with_sidecar_path(cfg.sidecar_path.clone());
-    if let Some(lim) = cfg.vram_limit_bytes {
-        eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
-    }
-    let engine = Engine::cuda(eng_cfg)?;
-    let load_t0 = Instant::now();
-
-    let (model_cfg, loader) = if let Some(ref store) = cfg.store_path {
-        let ck = Arc::new(Checkpoint::folder(store, None).map_err(strassen::Error::from)?);
-        let comp = ck.component("transformer").map_err(strassen::Error::from)?;
-        let mcfg = Ltx25Config::from_component(comp)?;
-        let ldr = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
-            ck,
-            "transformer",
-            QuantPolicy::auto(),
-        )?;
-        (mcfg, ldr)
-    } else {
-        (
-            Ltx25Config::ltx25_22b(),
-            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, cfg.seed),
-        )
-    };
-    let weights = Ltx25Weights::load(&model_cfg, &loader)?;
-    let manifest = loader.finish_manifest();
-    let initial_upload_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
-
-    let grid = Ltx25LatentGrid::from_pixels(cfg.frames, cfg.height, cfg.width, cfg.fps)?;
-    let (tv, ta, tt) = (grid.video_tokens(), grid.audio_tokens(), cfg.text_tokens as usize);
-    let (vd, ad) = (model_cfg.video_dim() as usize, model_cfg.audio_dim() as usize);
-
-    let (v_in, a_in, tv_in, ta_in) = if let Some(ref dir) = cfg.load_inputs {
-        (
-            load_input_tensor_bf16(&dir.join("video_latents.bin"), tv * model_cfg.in_channels as usize)?,
-            load_input_tensor_bf16(&dir.join("audio_latents.bin"), ta * model_cfg.audio_in_channels as usize)?,
-            load_input_tensor_bf16(&dir.join("video_prompt_embeds.bin"), tt * vd)?,
-            load_input_tensor_bf16(&dir.join("audio_prompt_embeds.bin"), tt * ad)?,
-        )
-    } else {
-        (
-            deterministic_bf16_vec(cfg.seed, tv * model_cfg.in_channels as usize, 1.0),
-            deterministic_bf16_vec(cfg.seed ^ 0x1111, ta * model_cfg.audio_in_channels as usize, 1.0),
-            deterministic_bf16_vec(cfg.seed ^ 0x2222, tt * vd, 0.25),
-            deterministic_bf16_vec(cfg.seed ^ 0x3333, tt * ad, 0.25),
-        )
-    };
-
-    let sigmas = resolve_sigmas(cfg)?;
-    let mut pipe = Ltx25Pipeline::new(Arc::clone(&engine), weights, cfg.use_graphs);
-    let mut cb = NoopCallbacks::new();
-    let (v_lat, a_lat, per_step_ms, telemetry) = pipe.denoise(
-        &grid,
-        &v_in,
-        &a_in,
-        &tv_in,
-        &ta_in,
-        tt,
-        &sigmas,
-        cfg.i2v,
-        QuantPolicy::auto(),
-        AttentionPolicy::auto(),
-        &mut cb,
-    )?;
-
-    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096)?;
-    let (v_f32, video_latent_stats) = summarize_bf16_latent(&v_lat.to_host_bytes(&dl_ctx)?);
-    let (a_f32, audio_latent_stats) = summarize_bf16_latent(&a_lat.to_host_bytes(&dl_ctx)?);
-
-    let write_f32 = |path: &Path, vals: &[f32]| -> Result<String> {
-        let mut f = File::create(path)?;
-        for &v in vals {
-            f.write_all(&v.to_le_bytes())?;
-        }
-        Ok(path.display().to_string())
-    };
-    let dumped_latent_path = cfg
-        .dump_latent
-        .as_ref()
-        .map(|p| write_f32(p, &v_f32))
-        .transpose()?;
-    let dumped_audio_latent_path = cfg
-        .dump_audio_latent
-        .as_ref()
-        .map(|p| write_f32(p, &a_f32))
-        .transpose()?;
-
-    let total_denoise_ms: f64 = per_step_ms.iter().sum();
-    let step0_ms = per_step_ms.first().copied().unwrap_or(0.0);
-    let steady_step_ms = if per_step_ms.len() > 1 {
-        per_step_ms[1..].iter().sum::<f64>() / ((per_step_ms.len() - 1) as f64)
-    } else {
-        step0_ms
-    };
-    let mean_block_ms = steady_step_ms / (model_cfg.num_layers.max(1) as f64);
-    let peak_vram_bytes = telemetry.scratch_high_water_bytes as u64 + manifest.pinned_bytes();
-
-    Ok(Ltx25BenchReport {
-        variant: pipe.variant().to_owned(),
-        sm_code: engine.arch().sm_code(),
-        synthetic_weights: cfg.synthetic,
-        use_vmm: cfg.use_vmm,
-        use_graphs: cfg.use_graphs,
-        i2v_per_frame: cfg.i2v,
-        width: grid.pixel_width,
-        height: grid.pixel_height,
-        frames: grid.pixel_frames,
-        fps: grid.fps,
-        video_tokens: tv,
-        audio_tokens: ta,
-        text_tokens: tt,
-        mod_frames: if cfg.i2v { grid.latent_frames } else { 1 },
-        steps: per_step_ms.len(),
-        blocks: model_cfg.num_layers,
-        weight_bytes: manifest.total_logical_bytes(),
-        activation_bytes: telemetry.scratch_high_water_bytes as u64,
-        process_init_ms: cfg.process_init_ms,
-        disk_load_ms: 0.0,
-        disk_bytes_read: 0,
-        disk_gbps: 0.0,
-        initial_upload_ms,
-        graph_capture_ms: 0.0,
-        per_step_ms,
-        step0_ms,
-        steady_step_ms,
-        mean_block_ms,
-        h2d_bytes_moved: 0,
-        h2d_bytes_per_step: Vec::new(),
-        evictions: 0,
-        prefetch_stall_ms: 0.0,
-        peak_vram_bytes,
-        peak_vram_gib: peak_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        peak_host_rss_bytes: read_peak_host_rss_bytes(),
-        non_finite_count: video_latent_stats.non_finite + audio_latent_stats.non_finite,
-        latent_l2_norm: video_latent_stats.l2_norm,
-        total_denoise_ms,
-        audio_latent_l2_norm: audio_latent_stats.l2_norm,
-        video_latent_stats,
-        audio_latent_stats,
-        dumped_latent_path,
-        dumped_audio_latent_path,
-    })
-}
-
-#[cfg(feature = "cuda")]
-fn resolve_sigmas(config: &Ltx25BenchConfig) -> Result<Vec<f64>> {
-    if let Some(ref dir) = config.load_inputs {
-        let p = dir.join("sigmas.json");
-        if p.exists() {
-            let parsed: Vec<f64> = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
-            if !parsed.is_empty() {
-                return Ok(build_ltx25_schedule(&Ltx25ScheduleKind::Custom {
-                    sigmas: parsed,
-                }));
-            }
-        }
-    }
-    let mut sched = if config.refine {
-        build_ltx25_schedule(&Ltx25ScheduleKind::DistilledRefine)
-    } else {
-        build_ltx25_schedule(&Ltx25ScheduleKind::DistilledStage1)
-    };
-    if let Some(steps) = config.steps {
-        let s = steps.max(1);
-        if s + 1 < sched.len() {
-            sched.truncate(s);
-            sched.push(0.0);
-        } else if s + 1 > sched.len() {
-            sched = build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified {
-                steps: s,
-                shift: 1.0,
-            });
-        }
-    }
-    Ok(sched)
 }
 
 #[cfg(test)]

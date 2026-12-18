@@ -437,16 +437,6 @@ pub fn apply_cfg(uncond: &[f32], cond: &[f32], guidance: f32, out: &mut [f32]) {
     }
 }
 
-/// Krea 2 classifier-free guidance velocity combine (`packages/krea-2/krea_2/model.py::Krea2.denoise`):
-/// `v_cond + guidance * (v_cond - v_uncond)` (identity `v_cond` when `guidance == 0.0`).
-pub fn krea_cfg_combine(v_cond: &[f32], v_uncond: &[f32], guidance: f32, out: &mut [f32]) {
-    assert_eq!(v_cond.len(), v_uncond.len());
-    assert_eq!(v_cond.len(), out.len());
-    for i in 0..out.len() {
-        out[i] = v_cond[i] + guidance * (v_cond[i] - v_uncond[i]);
-    }
-}
-
 /// Rectified-flow img2img / canvas initialization: `(1 - t0) * start + t0 * noise`.
 pub fn img2img_init(start: &[f32], noise: &[f32], t0: f64, out: &mut [f32]) {
     assert_eq!(start.len(), noise.len());
@@ -710,14 +700,5 @@ mod tests {
                 turbo_8[i]
             );
         }
-
-        // Krea 2 CFG combine: `v_cond + guidance * (v_cond - v_uncond)`.
-        let v_cond = [3.0_f32, -1.0, 0.5];
-        let v_uncond = [1.0_f32, -3.0, 0.5];
-        let mut out = [0.0_f32; 3];
-        krea_cfg_combine(&v_cond, &v_uncond, 0.0, &mut out);
-        assert_eq!(out, v_cond);
-        krea_cfg_combine(&v_cond, &v_uncond, 3.5, &mut out);
-        assert_eq!(out, [10.0, 6.0, 0.5]);
     }
 }

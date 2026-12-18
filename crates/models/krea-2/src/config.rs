@@ -8,7 +8,6 @@ use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::scheduler::Krea2ShiftSchedule;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -765,16 +764,6 @@ impl DitArchitecture for Krea2Model {
             geom.batch,
             geom.total_sequence_tokens(KREA2_PIXEL_STRIDE),
         )
-    }
-
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        let distilled = turbo || self.config.variant == Krea2Variant::Turbo;
-        let sched = if distilled {
-            Krea2ShiftSchedule::turbo()
-        } else {
-            Krea2ShiftSchedule::raw(geom.latent_tokens(KREA2_PIXEL_STRIDE))
-        };
-        sched.sigmas(steps.max(1))
     }
 
     fn block_graph_spec(

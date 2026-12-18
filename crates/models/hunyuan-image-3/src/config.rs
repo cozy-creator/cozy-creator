@@ -818,17 +818,6 @@ impl DitArchitecture for HunyuanImage3Model {
         base.max(256 * 1024 * 1024)
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        let steps = steps.max(1);
-        let shift = HUNYUAN_FLOW_SHIFT;
-        (0..steps)
-            .map(|i| {
-                let t = 1.0 - (i as f64) / (steps as f64);
-                (shift * t) / (1.0 + (shift - 1.0) * t)
-            })
-            .collect()
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

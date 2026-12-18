@@ -186,7 +186,6 @@ pub struct InspectPlanReport {
     pub geometry: DenoiseGeometry,
     pub steps: usize,
     pub turbo: bool,
-    pub timesteps: Vec<f64>,
     pub budget: VmmBudget,
     pub schedule_summary: StreamingPlanSummary,
     pub verification: ScheduleVerification,
@@ -221,7 +220,6 @@ pub fn inspect_header_with_architecture(
 
     let schedule: BlockStreamSchedule = build_block_stream_schedule(&block_specs, &budget)?;
     let verification = verify_schedule(&schedule, &block_specs, &budget)?;
-    let timesteps = arch_ref.default_schedule(&geometry, steps, turbo);
 
     let registry = KernelRegistry::native_inventory();
     let attn = registry.select_attention(arch, weights.dominant_lane)?;
@@ -247,7 +245,6 @@ pub fn inspect_header_with_architecture(
         geometry,
         steps,
         turbo,
-        timesteps,
         budget,
         schedule_summary: schedule.summary(),
         verification,

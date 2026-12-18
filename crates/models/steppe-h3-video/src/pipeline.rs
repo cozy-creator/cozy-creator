@@ -198,17 +198,10 @@ pub fn compute_sigma_schedule(steps: usize, shift: f64) -> Result<Vec<f32>> {
             "Steppe sigma shift must be positive and finite, got {shift}"
         )));
     }
-    let mut sigmas = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let u = if i == steps {
-            0.0
-        } else {
-            1.0 - (i as f64) / (steps as f64)
-        };
-        let s = (shift * u) / (1.0 + (shift - 1.0) * u);
-        sigmas.push(s as f32);
-    }
-    Ok(sigmas)
+    Ok(strassen::scheduler::shifted_linear_schedule(steps, shift)
+        .into_iter()
+        .map(|s| s as f32)
+        .collect())
 }
 
 /// Complete options for running [`SteppeH3VideoPipeline::upscale`].

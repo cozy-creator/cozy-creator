@@ -12,7 +12,6 @@ use strassen::Error;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
-use strassen::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
 use strassen::tensor::{DType, StorageRef};
 use strassen::weights::WeightLoader;
 use strassen::{QuantLane, SmArch};
@@ -24,9 +23,10 @@ use tensorfs::format::{
 use crate::model::build_branch_bias_segments;
 use crate::{
     KREA2_EXPECTED_TRANSFORMER_TENSORS, KREA2_EXPECTED_VAE_TENSORS, KREA2_PIXEL_STRIDE,
-    KREA2_RAW_DEFAULT_STEPS, KREA2_TURBO_DEFAULT_GUIDANCE, KREA2_TURBO_DEFAULT_STEPS,
+    KREA2_TURBO_DEFAULT_GUIDANCE, KREA2_TURBO_DEFAULT_STEPS,
     Krea2BuiltinAdapter, Krea2Config, Krea2GenerateParams, Krea2ImgInOverride, Krea2Model,
-    Krea2RefSpec, krea_cfg_combine_tensor, krea2_position_ids, krea2_position_ids_with_specs,
+    Krea2RefSpec, krea_cfg_combine, krea_cfg_combine_tensor, krea2_position_ids,
+    krea2_position_ids_with_specs,
     krea2_tensor_lane, krea2_vae_config, looks_like_krea2_component, pack_krea2_latents,
     sinusoidal_timestep_emb_f32, unpack_krea2_latents, verify_manifest_bijection,
 };
@@ -177,21 +177,6 @@ fn dit_architecture_component_detection_and_schedule_defaults() {
     assert_eq!(inferred.config.text_dim, 2560);
 
     let geom = DenoiseGeometry::image_1024();
-    let raw_sched = inferred.default_schedule(&geom, KREA2_RAW_DEFAULT_STEPS, false);
-    assert_eq!(raw_sched.len(), KREA2_RAW_DEFAULT_STEPS + 1);
-    assert_eq!(
-        raw_sched,
-        Krea2ShiftSchedule::raw(geom.latent_tokens(KREA2_PIXEL_STRIDE))
-            .sigmas(KREA2_RAW_DEFAULT_STEPS)
-    );
-
-    let turbo_sched = inferred.default_schedule(&geom, KREA2_TURBO_DEFAULT_STEPS, true);
-    assert_eq!(turbo_sched.len(), KREA2_TURBO_DEFAULT_STEPS + 1);
-    assert_eq!(
-        turbo_sched,
-        Krea2ShiftSchedule::turbo().sigmas(KREA2_TURBO_DEFAULT_STEPS)
-    );
-
     let spec = inferred.block_graph_spec(0, &geom, QuantLane::Int8ConvRot);
     assert_eq!(spec.block_index, 0);
     assert_eq!(spec.name, "transformer_blocks.0");

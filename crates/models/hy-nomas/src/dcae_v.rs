@@ -940,16 +940,6 @@ impl DcaeV {
             decoder: None,
         })
     }
-
-    /// Load only `decoder.*` (`171` tensors).
-    pub fn load_decoder_only(config: &DcaeVConfig, loader: &WeightLoader) -> Result<Self> {
-        let decoder = DcaeVDecoder::load(config, &loader.pp("decoder"))?;
-        Ok(Self {
-            config: config.clone(),
-            encoder: None,
-            decoder: Some(decoder),
-        })
-    }
 }
 
 // ============================================================================

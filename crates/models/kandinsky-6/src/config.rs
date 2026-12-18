@@ -881,25 +881,6 @@ impl DitArchitecture for Kandinsky6Model {
         (vis_tokens * d_v * 20 + aud_tokens * d_a * 20).max(64 * 1024 * 1024)
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        let effective_steps = if steps == 0 {
-            if turbo || self.config.is_piflow() {
-                KANDINSKY6_DISTILL_DEFAULT_STEPS
-            } else {
-                KANDINSKY6_BASE_DEFAULT_STEPS
-            }
-        } else {
-            steps
-        };
-        if self.config.is_piflow() {
-            crate::scheduler::PiflowScheduler::default_kandinsky6()
-                .sigmas(effective_steps)
-        } else {
-            crate::scheduler::FlowMatchEulerScheduler::default_kandinsky6()
-                .sigmas(effective_steps)
-        }
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

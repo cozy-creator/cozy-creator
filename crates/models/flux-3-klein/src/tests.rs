@@ -310,7 +310,6 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
     assert_eq!(report.family, "flux3-klein");
     assert_eq!(report.total_tensors, 359);
     assert_eq!(report.block_count, 43);
-    assert_eq!(report.timesteps, Flux3AlphaSchedule::default().sigmas(16));
     assert_eq!(report.verification.blocks_launched, 43);
     assert!(report.verification.peak_total_vram_bytes <= report.verification.capacity_bytes);
 }

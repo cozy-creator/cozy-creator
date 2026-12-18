@@ -24,7 +24,8 @@ use crate::camera::{
 };
 use crate::config::{
     DecoderKind, HY_NOMAS_DEFAULT_FRAMES, HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS,
-    HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT, HY_NOMAS_FPS, hy_nomas_distilled_sigmas,
+    HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT, HY_NOMAS_FPS, HY_NOMAS_MAX_FRAMES,
+    HY_NOMAS_MAX_SIDE, hy_nomas_distilled_sigmas,
 };
 use crate::dcae_v::{DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig};
 use crate::dit::{HyNomasDiT, HyNomasForwardInput};
@@ -379,11 +380,29 @@ impl HyNomasPipeline {
         let w = width as usize;
         let h = height as usize;
         let nf = num_frames as usize;
-        if rgb_image.len() != w * h * 3 {
+        if width == 0 || height == 0 || num_frames == 0 {
+            return Err(Error::Config(
+                "I2V reference width, height, and num_frames must be positive".into(),
+            ));
+        }
+        if width > HY_NOMAS_MAX_SIDE || height > HY_NOMAS_MAX_SIDE {
             return Err(Error::Config(format!(
-                "I2V reference image len {} != width*height*3 ({})",
+                "I2V reference geometry ({width}x{height}) exceeds maximum side {HY_NOMAS_MAX_SIDE}"
+            )));
+        }
+        if num_frames > HY_NOMAS_MAX_FRAMES {
+            return Err(Error::Config(format!(
+                "I2V reference num_frames ({num_frames}) exceeds maximum {HY_NOMAS_MAX_FRAMES}"
+            )));
+        }
+        let expected_rgb = w
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| Error::Config("I2V reference image dimensions overflow".into()))?;
+        if rgb_image.len() != expected_rgb {
+            return Err(Error::Config(format!(
+                "I2V reference image len {} != width*height*3 ({expected_rgb})",
                 rgb_image.len(),
-                w * h * 3
             )));
         }
         let s_comp = encoder.config.spatial_compression();
@@ -459,6 +478,18 @@ impl HyNomasPipeline {
             return Err(Error::Config(
                 "HyNomasTurnParams width, height, and num_frames must be positive".into(),
             ));
+        }
+        if params.width > HY_NOMAS_MAX_SIDE || params.height > HY_NOMAS_MAX_SIDE {
+            return Err(Error::Config(format!(
+                "Hy-Nomas geometry ({}x{}) exceeds maximum supported side {HY_NOMAS_MAX_SIDE}",
+                params.width, params.height
+            )));
+        }
+        if params.num_frames > HY_NOMAS_MAX_FRAMES {
+            return Err(Error::Config(format!(
+                "Hy-Nomas num_frames ({}) exceeds maximum supported frame count ({HY_NOMAS_MAX_FRAMES})",
+                params.num_frames
+            )));
         }
         if !w.is_multiple_of(s_comp) || !h.is_multiple_of(s_comp) || !nf.is_multiple_of(t_comp) {
             return Err(Error::Config(format!(

@@ -11,7 +11,7 @@ use crate::{Kandinsky6Error, Result};
 /// Flow-matching time shift: `shift * t / (1 + (shift - 1) * t)`.
 #[inline]
 pub fn shift_timestep(t: f64, shift: f64) -> f64 {
-    (shift * t) / (1.0 + (shift - 1.0) * t)
+    strassen::scheduler::rational_time_shift(shift, t)
 }
 
 /// Inverse of [`shift_timestep`]: `sigma / (shift + (1 - shift) * sigma)`.
@@ -43,13 +43,14 @@ impl FlowMatchEulerScheduler {
 
     /// Generate `steps + 1` shifted sigmas descending from `1.0` to `0.0`.
     pub fn sigmas(&self, steps: usize) -> Vec<f64> {
-        let n = steps.max(1);
-        (0..=n)
-            .map(|i| {
-                let t = 1.0 - (i as f64) / (n as f64);
-                shift_timestep(t, self.shift)
-            })
-            .collect()
+        strassen_components::schedule::FlowMatch {
+            grid: strassen_components::schedule::FlowMatchGrid::Inclusive,
+            shift: strassen_components::schedule::FlowMatchShift::Rational(self.shift),
+            terminal: None,
+            append_zero: false,
+            precision: strassen_components::schedule::FlowMatchPrecision::F64,
+        }
+        .sigmas(steps, 0)
     }
 
     /// DiT conditioning timestep (`sigma * num_train_timesteps`).

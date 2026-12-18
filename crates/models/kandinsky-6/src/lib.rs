@@ -84,14 +84,16 @@ pub use scheduler::{
 pub use sr::{
     KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
     KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_DEFAULT_SHIFT, KANDINSKY6_SR_DEFAULT_STEPS,
-    KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT, KANDINSKY6_SR_TRANSFORMER_TENSOR_COUNT,
+    KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT, KANDINSKY6_SR_MAX_OUTPUT_SIDE,
+    KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES, KANDINSKY6_SR_TRANSFORMER_TENSOR_COUNT,
     KANDINSKY6_SR_VAE_SCALING_FACTOR, KANDINSKY6_SR_VAE_SEGMENT_FRAMES,
     KANDINSKY6_SR_VAE_SPATIAL_STRIDE, KANDINSKY6_SR_VAE_TEMPORAL_STRIDE,
     KANDINSKY6_SR_VAE_TENSOR_COUNT, KANDINSKY6_VSR_DEFAULT_REF, Kandinsky6SRBlock,
     Kandinsky6SRConfig, Kandinsky6SRLatentUpscalerBank, Kandinsky6SRLatentUpscalerConfig,
     Kandinsky6SRModel, Kandinsky6SROutput, Kandinsky6SRParams, Kandinsky6SRPipeline,
     Kandinsky6SRTransformer3DModel, Kandinsky6SRVAE, Kandinsky6SRVaeConfig,
-    looks_like_kandinsky6_sr_component, select_sr_tile_size, sr_hann_window_2d, sr_tile_positions,
+    looks_like_kandinsky6_sr_component, resolve_sr_output_geometry, select_sr_tile_size,
+    sr_hann_window_2d, sr_tile_positions,
 };
 pub use video_vae::{
     AutoencoderKLHunyuanVideo, HUNYUAN_VIDEO_VAE_TENSOR_COUNT, HunyuanVideoVaeConfig,

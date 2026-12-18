@@ -664,11 +664,6 @@ pub mod gpu {
             self.state = None;
         }
 
-        /// Whether persistent `Flux2StepState` device buffers are currently allocated.
-        pub fn has_step_state(&self) -> bool {
-            self.state.is_some()
-        }
-
         /// Return `(width, height, img_tokens, txt_tokens, in_channels, joint_attention_dim)`.
         pub fn dims(&self) -> (u32, u32, usize, usize, u64, u64) {
             (

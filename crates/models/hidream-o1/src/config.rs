@@ -14,7 +14,6 @@ use strassen::{Error, Result};
 use tensorfs::format::Component;
 
 use crate::model::HiDreamO1Weights;
-use crate::sampling::{DEV_TIMESTEPS, unipc_schedule};
 
 /// Primary `cozytensors/1` component name for HiDream-O1.
 pub const HIDREAM_O1_COMPONENT_NAME: &str = "model";
@@ -330,6 +329,7 @@ impl HiDreamO1Config {
     }
 
     /// Small synthetic configuration for fast deterministic CPU end-to-end tests.
+    #[cfg(test)]
     pub fn tiny_for_tests() -> Self {
         Self {
             variant: HiDreamO1Variant::Custom,
@@ -695,19 +695,6 @@ impl DitArchitecture for HiDreamO1Model {
             * 2
             * 2;
         stream_bytes * 6 + ffn_bytes + kv_bytes + 64 * 1024 * 1024
-    }
-
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        if turbo || self.config.variant == HiDreamO1Variant::Dev {
-            DEV_TIMESTEPS
-                .iter()
-                .map(|&t| (t as f64) / 1000.0)
-                .chain(std::iter::once(0.0))
-                .collect()
-        } else {
-            let (_, sigmas) = unipc_schedule(steps.max(1), HIDREAM_O1_FULL_SHIFT);
-            sigmas.into_iter().map(f64::from).collect()
-        }
     }
 
     fn block_graph_spec(

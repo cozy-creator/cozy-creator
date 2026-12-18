@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::graph::{GraphStats, StepGraph};
 use strassen::nn::{self, RopeTable};
-use strassen::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
+use strassen::scheduler::Krea2ShiftSchedule;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::{persist_rope, persist_tensor};
@@ -133,6 +133,16 @@ pub fn unpack_krea2_latents(
         nn::copy_into(s, &permuted, &mut out_6d)
     })
     .map(|t| t.with_layout(Layout::Nchw))
+}
+
+/// Krea 2 classifier-free guidance velocity combine (`packages/krea-2/krea_2/model.py::Krea2.denoise`):
+/// `v_cond + guidance * (v_cond - v_uncond)` (identity `v_cond` when `guidance == 0.0`).
+pub fn krea_cfg_combine(v_cond: &[f32], v_uncond: &[f32], guidance: f32, out: &mut [f32]) {
+    assert_eq!(v_cond.len(), v_uncond.len());
+    assert_eq!(v_cond.len(), out.len());
+    for i in 0..out.len() {
+        out[i] = v_cond[i] + guidance * (v_cond[i] - v_uncond[i]);
+    }
 }
 
 /// Apply Krea 2 classifier-free guidance velocity combine:

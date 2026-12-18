@@ -17,7 +17,6 @@ pub mod inpaint;
 pub mod ip_adapter;
 pub mod options;
 pub mod png;
-pub mod runner;
 pub mod scheduler;
 pub mod vae;
 
@@ -89,19 +88,20 @@ pub use crate::vae::{
     VaeVariant, check_finite_rgb, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32,
 };
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
 use strassen::ctx::StepCtx;
+#[cfg(test)]
 use strassen::engine::Engine;
 use strassen::internal::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_multi_step_schedule,
 };
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::model::{GenerateOutput, RunCallbacks};
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
@@ -114,10 +114,7 @@ use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 use strassen::internal::weights::CheckpointResolver;
 
-use crate::scheduler::{
-    SdxlSchedulerConfig, build_sdxl_schedule, scale_model_input_factor,
-    sdxl_pack_add_embedding_input_bf16, sdxl_sinusoidal_embedding_bf16, sdxl_time_ids,
-};
+use crate::scheduler::{scale_model_input_factor, sdxl_sinusoidal_embedding_bf16};
 
 /// Spatial latent downsample factor of SDXL's AutoencoderKL (`1024 -> 128`).
 pub const SDXL_LATENT_SCALE: u32 = 8;
@@ -1366,6 +1363,7 @@ impl SdxlUnet {
     /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` requires
     /// the residual buffers in `residuals` to occupy deterministic virtual addresses across
     /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step_with_controlnet(
         &mut self,
@@ -1400,6 +1398,7 @@ impl SdxlUnet {
     /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
     /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
     /// steps (e.g. a persistent buffer or identical scratch-arena offset).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step_with_ip_adapter(
         &mut self,
@@ -1962,156 +1961,7 @@ impl SdxlUnet {
     }
 }
 
-/// Typed SDXL text-to-image generation request consumed by [`SdxlPipeline::generate`].
-#[derive(Debug, Clone)]
-pub struct SdxlGenerateRequest {
-    pub width: u32,
-    pub height: u32,
-    pub steps: usize,
-    pub guidance: f32,
-    pub seed: u64,
-    pub prompt_embeds: Option<Tensor>,
-    pub quant_policy: strassen::adapter::QuantPolicy,
-    pub attn_policy: strassen::adapter::AttentionPolicy,
-}
-
-impl SdxlGenerateRequest {
-    pub fn new(width: u32, height: u32, steps: usize) -> Self {
-        Self {
-            width,
-            height,
-            steps,
-            guidance: 7.0,
-            seed: 0,
-            prompt_embeds: None,
-            quant_policy: strassen::adapter::QuantPolicy::auto(),
-            attn_policy: strassen::adapter::AttentionPolicy::auto(),
-        }
-    }
-
-    pub fn with_guidance(mut self, guidance: f32) -> Self {
-        self.guidance = guidance;
-        self
-    }
-
-    pub fn with_prompt_embeds(mut self, embeds: Tensor) -> Self {
-        self.prompt_embeds = Some(embeds);
-        self
-    }
-}
-
-/// Typed inference pipeline for SDXL (`TextToImage`).
-pub struct SdxlPipeline {
-    engine: Arc<Engine>,
-    unet: SdxlUnet,
-    use_graphs: bool,
-}
-
-impl SdxlPipeline {
-    pub fn new(engine: Arc<Engine>, unet: SdxlUnet, use_graphs: bool) -> Self {
-        Self {
-            engine,
-            unet,
-            use_graphs,
-        }
-    }
-
-    pub fn unet(&self) -> &SdxlUnet {
-        &self.unet
-    }
-
-    pub fn family(&self) -> &'static str {
-        "sdxl"
-    }
-
-    pub fn variant(&self) -> &str {
-        "sdxl-base-1.0"
-    }
-
-    pub fn generate(
-        &mut self,
-        req: &SdxlGenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<GenerateOutput> {
-        let mult = SDXL_LATENT_SCALE * 4;
-        if req.width == 0 || req.height == 0 || !req.width.is_multiple_of(mult) || !req.height.is_multiple_of(mult) {
-            return Err(strassen::Error::Config(format!(
-                "SDXL width ({}) and height ({}) must be non-zero multiples of {mult}",
-                req.width, req.height
-            )));
-        }
-        let batch = if req.guidance > 1.0 { 2usize } else { 1usize };
-        let h0 = (req.height / SDXL_LATENT_SCALE) as usize;
-        let w0 = (req.width / SDXL_LATENT_SCALE) as usize;
-        let cfg = self.unet.config.clone();
-        let text_tokens = req
-            .prompt_embeds
-            .as_ref()
-            .and_then(|t| t.dim(0).ok())
-            .map(|r| (r / batch).max(1))
-            .unwrap_or(SDXL_DEFAULT_TEXT_TOKENS as usize);
-
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
-            .with_quant_policy(req.quant_policy.clone())
-            .with_attn_policy(req.attn_policy.clone())
-            .with_cancel(cb.cancel_token());
-        let mut state = SdxlStepState::allocate(&ctx, &cfg, batch, h0, w0, text_tokens)?;
-
-        let sched = build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_base(), req.steps.max(1));
-        let lat_f32 = deterministic_f32_vec(
-            req.seed ^ 0x5344_584c_0001,
-            (cfg.in_channels as usize) * h0 * w0,
-            sched.init_noise_sigma as f32 * 0.5,
-        );
-        ctx.upload_f32_as_bf16_into(&mut state.latent_x, &lat_f32)?;
-
-        if let Some(ref pe) = req.prompt_embeds {
-            nn::copy_into(&ctx, pe, &mut state.prompt_embeds)?;
-        } else {
-            let p_f32 = deterministic_f32_vec(
-                req.seed ^ 0x5344_584c_0002,
-                batch * text_tokens * (cfg.cross_attention_dim as usize),
-                0.1,
-            );
-            ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &p_f32)?;
-        }
-
-        let pooled_dim = (cfg.add_embed_in_dim as usize).saturating_sub(6 * cfg.addition_time_embed_dim);
-        let pooled = deterministic_f32_vec(req.seed ^ 0x5344_584c_0003, batch * pooled_dim, 0.1);
-        let tids = sdxl_time_ids(req.height, req.width);
-        let mut add_bytes = Vec::with_capacity(batch * (cfg.add_embed_in_dim as usize) * 2);
-        for bi in 0..batch {
-            add_bytes.extend_from_slice(&sdxl_pack_add_embedding_input_bf16(
-                &pooled[bi * pooled_dim..(bi + 1) * pooled_dim],
-                tids,
-                cfg.addition_time_embed_dim,
-            ));
-        }
-        ctx.upload_bf16_into(&mut state.add_emb_in, &add_bytes)?;
-
-        let total_steps = sched.timesteps.len();
-        let mut graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
-        let _plan_guard = self.engine.denoise_plan_guard();
-        for (step_idx, &t_val) in sched.timesteps.iter().enumerate() {
-            ctx.check_cancelled()?;
-            self.unet.denoise_step(
-                &mut ctx,
-                &mut state,
-                Some(&mut graph),
-                t_val,
-                sched.sigmas[step_idx],
-                sched.sigmas[step_idx + 1],
-                req.guidance,
-            )?;
-            cb.on_progress(step_idx + 1, total_steps, sched.sigmas[step_idx]);
-        }
-        self.engine.sync_compute()?;
-        let lat_bytes = ctx.to_host_bytes(&state.latent_x)?;
-        let lat_tensor = Tensor::from_host_bf16(&lat_bytes, [1, cfg.out_channels as usize, h0, w0])?;
-        Ok(GenerateOutput::new(ctx.telemetry()).with_latents(lat_tensor))
-    }
-}
-
+#[cfg(test)]
 pub(crate) use strassen_components::fixture::deterministic_f32_vec;
 
 // ============================================================================
@@ -2253,10 +2103,6 @@ impl DitArchitecture for SdxlModel {
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
         self.estimate_activation_bytes_for(geom.width, geom.height, geom.batch)
-    }
-
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_base(), steps).timesteps
     }
 
     fn block_graph_spec(
@@ -2617,38 +2463,6 @@ mod tests {
         let (det_b, _, _, _) = run_unet(55, false);
         assert_eq!(det_a, det_b);
         assert!(det_a.iter().any(|&v| v.abs() > 1e-4));
-
-        // 3. SdxlPipeline on_progress + cancellation
-        struct Cb {
-            seen: Vec<usize>,
-            cancel: Arc<AtomicBool>,
-            cancel_at: Option<usize>,
-        }
-        impl RunCallbacks for Cb {
-            fn on_progress(&mut self, step: usize, _total: usize, _sigma: f64) {
-                self.seen.push(step);
-                if self.cancel_at == Some(step) {
-                    self.cancel.store(true, Ordering::Relaxed);
-                }
-            }
-            fn cancel_token(&self) -> Arc<AtomicBool> {
-                Arc::clone(&self.cancel)
-            }
-        }
-        let engine = Engine::cpu(SmArch::Sm89);
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-        let mut pipe = SdxlPipeline::new(engine, SdxlUnet::load(cfg.clone(), &loader).unwrap(), false);
-        assert_eq!(pipe.family(), "sdxl");
-        let pe = Tensor::from_host_bf16(&[0u8; 2 * 3 * 8 * 2], [6, 8]).unwrap();
-        let req = SdxlGenerateRequest::new(32, 32, 2).with_guidance(7.0).with_prompt_embeds(pe);
-        let mut cb = Cb { seen: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), cancel_at: None };
-        let res = pipe.generate(&req, &mut cb).unwrap();
-        assert_eq!(cb.seen, vec![1, 2]);
-        assert_eq!(res.latents.unwrap().shape(), &[1, 4, 4, 4]);
-
-        let mut cb_cancel = Cb { seen: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), cancel_at: Some(1) };
-        assert!(pipe.generate(&req, &mut cb_cancel).is_err());
-        assert_eq!(cb_cancel.seen, vec![1]);
 
         // 4. Mini Conv2d VAE CPU E2E (SDXL + FLUX.2 unpatchify+BN)
         let mini_vae = VaeConfig {

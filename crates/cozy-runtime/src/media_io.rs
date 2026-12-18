@@ -741,13 +741,13 @@ where
     Ok(rgba)
 }
 
-/// Apply shared smart non-fighting RGB8 pixel preservation (`qwen_image_2::preserve_unchanged_rgb8`)
+/// Apply shared smart non-fighting RGB8 pixel preservation (`strassen_media::preserve_unchanged_rgb8`)
 /// strictly when an `<edit:name>` target image (`edit_source.is_some()`) is present.
 ///
 /// When `edit_source` is `None` (pure T2I, plain `<name>` references, or `upscale`), returns
 /// `output_rgb` untouched with zero overhead.
 pub fn maybe_preserve_edit_rgb8(
-    edit_source: Option<&qwen_image_2::SourceImage>,
+    edit_source: Option<&strassen_media::SourceImage>,
     output_rgb: Vec<u8>,
     width: u32,
     height: u32,
@@ -756,8 +756,8 @@ pub fn maybe_preserve_edit_rgb8(
     let Some(source) = edit_source else {
         return Ok(output_rgb);
     };
-    let cfg = qwen_image_2::KeepUnchangedConfig::default();
-    let (preserved, kept) = qwen_image_2::preserve_unchanged_rgb8(
+    let cfg = strassen_media::KeepUnchangedConfig::default();
+    let (preserved, kept) = strassen_media::preserve_unchanged_rgb8(
         source,
         &output_rgb,
         width as usize,
@@ -824,7 +824,7 @@ pub fn blend_outpaint_mask_rgb8(
 /// Apply shared smart non-fighting RGB8 pixel preservation scoped strictly to the original overlap
 /// when `outpaint_mask` (`0` = keep original overlap, `255` = outpaint margin) is present.
 pub fn maybe_preserve_edit_rgb8_masked(
-    edit_source: Option<&qwen_image_2::SourceImage>,
+    edit_source: Option<&strassen_media::SourceImage>,
     outpaint_mask: Option<&[u8]>,
     output_rgb: Vec<u8>,
     width: u32,
@@ -846,7 +846,7 @@ pub fn maybe_preserve_edit_rgb8_masked(
 /// untouched with zero overhead when `edit_source` is `None`, and preserves exact 8-bit alpha
 /// when edit preservation runs.
 pub fn maybe_preserve_edit_rgba8_masked(
-    edit_source: Option<&qwen_image_2::SourceImage>,
+    edit_source: Option<&strassen_media::SourceImage>,
     outpaint_mask: Option<&[u8]>,
     output_rgba: Vec<u8>,
     width: u32,
@@ -863,7 +863,7 @@ pub fn maybe_preserve_edit_rgba8_masked(
 
 /// Uniform RGBA8 wrapper around [`maybe_preserve_edit_rgb8`].
 pub fn maybe_preserve_edit_rgba8(
-    edit_source: Option<&qwen_image_2::SourceImage>,
+    edit_source: Option<&strassen_media::SourceImage>,
     output_rgba: Vec<u8>,
     width: u32,
     height: u32,

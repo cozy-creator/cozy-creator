@@ -388,16 +388,17 @@ impl FlowMatchDiscreteScheduler {
     pub fn new(steps: usize, shift: f64) -> Self {
         let steps = steps.max(1);
         let num_train = 1000.0f32;
-        let mut sigmas = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let t = 1.0 - (i as f64) / (steps as f64);
-            let shifted = if (shift - 1.0).abs() > 1e-12 {
-                (shift * t) / (1.0 + (shift - 1.0) * t)
-            } else {
-                t
-            };
-            sigmas.push(shifted as f32);
+        let sigmas: Vec<f32> = strassen_components::schedule::FlowMatch {
+            grid: strassen_components::schedule::FlowMatchGrid::Inclusive,
+            shift: strassen_components::schedule::FlowMatchShift::Rational(shift),
+            terminal: None,
+            append_zero: false,
+            precision: strassen_components::schedule::FlowMatchPrecision::F64,
         }
+        .sigmas(steps, 0)
+        .into_iter()
+        .map(|s| s as f32)
+        .collect();
         let timesteps_full: Vec<f32> = sigmas.iter().map(|&s| s * num_train).collect();
         let timesteps = timesteps_full[..steps].to_vec();
         Self {

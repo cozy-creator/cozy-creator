@@ -2047,12 +2047,6 @@ impl DitArchitecture for MinimaxH3Model {
         self.estimate_activation_bytes_for_tokens(geom.batch, tokens)
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        let sched = H3DualSchedule::build(steps.max(1), turbo)
-            .unwrap_or_else(|_| H3DualSchedule::pdd8_turbo().expect("valid pdd8"));
-        sched.video.sigmas.into_iter().map(f64::from).collect()
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

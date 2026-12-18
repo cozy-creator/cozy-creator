@@ -234,6 +234,145 @@ pub fn stretch_shift_to_terminal(sigmas: &mut [f64], shift_terminal: f64) {
     }
 }
 
+/// Base unshifted sigma grid shape for [`FlowMatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlowMatchGrid {
+    /// `t_i = 1.0 - i / n` for `i in 0..=n` (already ends at `0.0`).
+    Inclusive,
+    /// Diffusers `linspace(1.0, 1.0 / n, n)` (`[1.0]` when `n == 1`).
+    DiffusersLinspace,
+}
+
+/// Time-shift transform applied by [`FlowMatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum FlowMatchShift {
+    /// Identity (`t` unchanged).
+    None,
+    /// Rational rectified-flow shift: `shift * t / (1 + (shift - 1) * t)`.
+    Rational(f64),
+    /// Exponential shift: `exp(mu) / (exp(mu) + (1 / t - 1))`.
+    Exponential(f64),
+    /// Linear sequence-length shift `mu = m * seq_len + b` mapped through exponential or rational shift.
+    SeqLinear {
+        base_len: usize,
+        max_len: usize,
+        base: f64,
+        max: f64,
+        exponential: bool,
+    },
+}
+
+/// Floating-point precision for [`FlowMatch`] shift evaluation and rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlowMatchPrecision {
+    /// Evaluate shift in `f64` and keep `f64` outputs.
+    F64,
+    /// Evaluate rational shift in `f32` (casting grid point and shift to `f32`, widening to `f64`).
+    F32,
+    /// Evaluate shift and optional terminal stretch in `f64`, then round outputs to `f32` widened to `f64`.
+    F64RoundedToF32,
+}
+
+/// Declarative flow-matching sigma schedule recipe unifying Diffusers
+/// `FlowMatchEulerDiscreteScheduler.set_timesteps` and img2img truncation across model crates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FlowMatch {
+    pub grid: FlowMatchGrid,
+    pub shift: FlowMatchShift,
+    pub terminal: Option<f64>,
+    pub append_zero: bool,
+    pub precision: FlowMatchPrecision,
+}
+
+impl FlowMatch {
+    /// Generate the shifted sigma schedule for `steps` and `seq_len` (used only by `SeqLinear`).
+    pub fn sigmas(&self, steps: usize, seq_len: usize) -> Vec<f64> {
+        let n = steps.max(1);
+        let mut sigmas: Vec<f64> = match self.grid {
+            FlowMatchGrid::Inclusive => (0..=n)
+                .map(|i| if i == n { 0.0 } else { 1.0 - (i as f64) / (n as f64) })
+                .collect(),
+            FlowMatchGrid::DiffusersLinspace => {
+                if n == 1 {
+                    vec![1.0]
+                } else {
+                    let end = 1.0 / (n as f64);
+                    (0..n)
+                        .map(|i| 1.0 + (end - 1.0) * (i as f64) / ((n - 1) as f64))
+                        .collect()
+                }
+            }
+        };
+
+        let resolved = match self.shift {
+            FlowMatchShift::None => FlowMatchShift::None,
+            FlowMatchShift::Rational(s) => FlowMatchShift::Rational(s),
+            FlowMatchShift::Exponential(mu) => FlowMatchShift::Exponential(mu),
+            FlowMatchShift::SeqLinear {
+                base_len,
+                max_len,
+                base,
+                max,
+                exponential,
+            } => {
+                let mu = linear_seq_shift(seq_len, base_len, max_len, base, max);
+                if exponential {
+                    FlowMatchShift::Exponential(mu)
+                } else {
+                    FlowMatchShift::Rational(mu)
+                }
+            }
+        };
+
+        match resolved {
+            FlowMatchShift::None => {}
+            FlowMatchShift::Rational(shift) => match self.precision {
+                FlowMatchPrecision::F32 => {
+                    let sh = shift as f32;
+                    for s in &mut sigmas {
+                        let s_f32 = *s as f32;
+                        *s = f64::from((sh * s_f32) / (1.0 + (sh - 1.0) * s_f32));
+                    }
+                }
+                FlowMatchPrecision::F64 | FlowMatchPrecision::F64RoundedToF32 => {
+                    if (shift - 1.0).abs() > f64::EPSILON {
+                        for s in &mut sigmas {
+                            *s = rational_time_shift(shift, *s);
+                        }
+                    }
+                }
+            },
+            FlowMatchShift::Exponential(mu) => {
+                for s in &mut sigmas {
+                    *s = exponential_time_shift(mu, *s);
+                }
+            }
+            FlowMatchShift::SeqLinear { .. } => unreachable!(),
+        }
+
+        if let Some(terminal) = self.terminal {
+            stretch_shift_to_terminal(&mut sigmas, terminal);
+        }
+
+        if self.precision == FlowMatchPrecision::F64RoundedToF32 {
+            for s in &mut sigmas {
+                *s = f64::from(*s as f32);
+            }
+        }
+
+        if self.append_zero {
+            sigmas.push(0.0);
+        }
+        sigmas
+    }
+
+    /// Generate the schedule and truncate it for img2img / upscale `strength` (`0 < strength <= 1`).
+    pub fn truncate(&self, steps: usize, seq_len: usize, strength: f64) -> Result<Vec<f64>> {
+        let full = self.sigmas(steps, seq_len);
+        truncate_schedule_for_denoise(&full, strength)
+    }
+}
+
 /// One strict-FP32 masked rectified-flow Euler / ancestral Euler step.
 ///
 /// - When `eta == 0.0`: deterministic rectified-flow Euler step on editable tokens (`mask > 0`),

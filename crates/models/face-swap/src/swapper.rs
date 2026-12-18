@@ -241,36 +241,6 @@ pub struct AdaInSwapperConfig {
 }
 
 impl AdaInSwapperConfig {
-    /// `HyperSwap-256` class architecture (`256×256`, `512-D` identity, 6 AdaIN blocks).
-    pub fn hyperswap_256() -> Self {
-        Self {
-            model_name: "hyperswap-256".to_owned(),
-            input_size: 256,
-            align_template: AlignTemplate::HyperSwap256,
-            embedding_dim: 512,
-            base_channels: 64,
-            max_channels: 512,
-            num_downsamples: 3,
-            num_adain_blocks: 6,
-            adain_eps: 1e-5,
-        }
-    }
-
-    /// `InSwapper-128` class architecture (`128×128`, `512-D` identity, 6 AdaIN blocks).
-    pub fn inswapper_128() -> Self {
-        Self {
-            model_name: "inswapper-128".to_owned(),
-            input_size: 128,
-            align_template: AlignTemplate::InSwapper128,
-            embedding_dim: 512,
-            base_channels: 64,
-            max_channels: 512,
-            num_downsamples: 3,
-            num_adain_blocks: 6,
-            adain_eps: 1e-5,
-        }
-    }
-
     /// Compact `64×64` test configuration for fast CPU unit tests.
     pub fn tiny(model_name: impl Into<String>) -> Self {
         Self {

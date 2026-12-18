@@ -391,6 +391,7 @@ pub fn compute_sensenova_mrope_tables(
 
 /// Apply PixelUMM's split FP32 QK-norm (`norm_t` on `[:half]` + `norm_hw` on `[half:]`)
 /// followed by SenseNova split-half 3D MRoPE `(dt, dh, dw)` strictly in FP32!
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
     x: &mut [f32],

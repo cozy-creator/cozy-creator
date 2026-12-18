@@ -8,10 +8,6 @@ use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::scheduler::{
-    FlowScheduleKind, MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS,
-    MOSS_DEFAULT_TRAINING_SHIFT, build_schedule,
-};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -457,17 +453,6 @@ impl DitArchitecture for MossImageModel {
         let ff = self.config.ffn_dim as u64;
         // Stream + Q/K/V + attn out + SiTU up_gate (2*ff) + bounded BF16 scratch cushion.
         token_elems * (5 * d + 2 * ff) * 2 + 64 * 1024 * 1024
-    }
-
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        build_schedule(
-            FlowScheduleKind::MossSnapped {
-                num_train_timesteps: MOSS_DEFAULT_TRAIN_TIMESTEPS,
-                shift: MOSS_DEFAULT_SHIFT,
-                training_shift: MOSS_DEFAULT_TRAINING_SHIFT,
-            },
-            steps.max(1),
-        )
     }
 
     fn block_graph_spec(

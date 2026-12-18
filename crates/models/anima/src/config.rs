@@ -818,12 +818,6 @@ impl DitArchitecture for AnimaModel {
         main_bytes + text_bytes + 32 * 1024 * 1024
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        crate::pipeline::AnimaSchedule::new(steps.max(1), ANIMA_SCHEDULER_SHIFT)
-            .sigmas()
-            .to_vec()
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

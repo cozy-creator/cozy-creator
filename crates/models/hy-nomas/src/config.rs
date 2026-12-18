@@ -109,6 +109,11 @@ pub const HY_NOMAS_DEFAULT_WIDTH: u32 = 1280;
 pub const HY_NOMAS_DEFAULT_HEIGHT: u32 = 704;
 /// Default 5-second segment pixel frames (`120` frames = `30` latent frames at 24 fps).
 pub const HY_NOMAS_DEFAULT_FRAMES: u32 = 120;
+/// Maximum pixel frame count per Hy-Nomas turn (`480` frames = `20.0` s at 24 fps,
+/// matching `duration_s` max 20 s and `120` latent frames at `t = 4`).
+pub const HY_NOMAS_MAX_FRAMES: u32 = 480;
+/// Maximum supported pixel width or height (`4096`, matching runtime `SizeRule`).
+pub const HY_NOMAS_MAX_SIDE: u32 = 4096;
 /// `DC-AE-V` spatial compression factor (`32`).
 pub const HY_NOMAS_SPATIAL_COMPRESSION: u32 = 32;
 /// `DC-AE-V` temporal compression factor (`4`).
@@ -498,18 +503,14 @@ pub fn looks_like_hy_nomas_component(comp: &Component) -> bool {
 /// For canonical `steps = 8, shift = 5.0`:
 /// `[1.0000, 0.972222, 0.9375, 0.892857, 0.833333, 0.7500, 0.6250, 0.416667, 0.0000]`.
 pub fn hy_nomas_distilled_sigmas(steps: usize, shift: f64) -> Vec<f64> {
-    let n = steps.max(1);
-    let mut sigmas = Vec::with_capacity(n + 1);
-    for k in 0..=n {
-        let t = 1.0 - (k as f64) / (n as f64);
-        let s = if t <= 0.0 {
-            0.0
-        } else {
-            (shift * t) / (1.0 + (shift - 1.0) * t)
-        };
-        sigmas.push(s);
+    strassen_components::schedule::FlowMatch {
+        grid: strassen_components::schedule::FlowMatchGrid::Inclusive,
+        shift: strassen_components::schedule::FlowMatchShift::Rational(shift),
+        terminal: None,
+        append_zero: false,
+        precision: strassen_components::schedule::FlowMatchPrecision::F64,
     }
-    sigmas
+    .sigmas(steps, 0)
 }
 
 /// Action span inside a Hy-Nomas structured JSON segment prompt.
@@ -744,16 +745,6 @@ impl DitArchitecture for HyNomasModel {
         // Activation scratch + transient dequantized KV prefix (`past_frames` history).
         let kv_hist = (self.config.past_frames as u64) * lat_h * lat_w * d * 2 * 2;
         total * d * 2 * 8 + total * ff * 2 + kv_hist + 64 * 1024 * 1024
-    }
-
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        let n = if steps == 0 {
-            self.config.default_steps
-        } else {
-            steps
-        };
-        let sigmas = hy_nomas_distilled_sigmas(n, self.config.flow_shift);
-        sigmas.into_iter().take(n).map(|s| s * 1000.0).collect()
     }
 
     fn block_graph_spec(

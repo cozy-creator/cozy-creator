@@ -235,12 +235,6 @@ impl BiRefNet {
         })
     }
 
-    /// Predict an [`AlphaMatte`] resized back to `image`'s original `(width, height)`.
-    pub fn predict_alpha_matte(&self, ctx: &StepCtx, image: &RgbImage) -> Result<AlphaMatte> {
-        let out = remove_background(self, ctx, image)?;
-        Ok(out.alpha)
-    }
-
     /// Run the full `remove_background` pipeline on an [`RgbImage`].
     pub fn remove_background(
         &self,

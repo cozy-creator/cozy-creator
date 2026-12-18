@@ -47,22 +47,14 @@ impl AnimaSchedule {
     /// Build full T2I schedule from `linspace(1.0, 1.0 / steps, steps)` shifted by
     /// `sigma = shift * s / (1 + (shift - 1) * s)` (matching Diffusers `AnimaSetTimestepsStep`).
     pub fn new(steps: usize, shift: f64) -> Self {
-        let n = steps.max(1);
-        let mut sigmas = Vec::with_capacity(n + 1);
-        for i in 0..n {
-            let s = if n == 1 {
-                1.0f64
-            } else {
-                let start = 1.0f64;
-                let end = 1.0f64 / (n as f64);
-                start + (end - start) * (i as f64) / ((n - 1) as f64)
-            };
-            let s_f32 = s as f32;
-            let sh = shift as f32;
-            let shifted = (sh * s_f32) / (1.0 + (sh - 1.0) * s_f32);
-            sigmas.push(f64::from(shifted));
+        let sigmas = strassen_components::schedule::FlowMatch {
+            grid: strassen_components::schedule::FlowMatchGrid::DiffusersLinspace,
+            shift: strassen_components::schedule::FlowMatchShift::Rational(shift),
+            terminal: None,
+            append_zero: true,
+            precision: strassen_components::schedule::FlowMatchPrecision::F32,
         }
-        sigmas.push(0.0);
+        .sigmas(steps, 0);
         Self { sigmas, shift }
     }
 
@@ -878,7 +870,7 @@ mod tests {
     };
     use serde_json::Value;
     use strassen::{QuantLane, SmArch};
-    use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+    use strassen::internal::models::{BlockGroupKind, DitArchitecture};
     use strassen::weights::WeightLoader;
     use strassen_media::image::encode_webp_rgba;
 
@@ -982,11 +974,6 @@ mod tests {
         assert_eq!(arch.family(), "anima");
         assert_eq!(arch.component_name(), "transformer");
         assert_eq!(arch.class_names(), &["CosmosTransformer3DModel"]);
-        assert_eq!(
-            arch.default_schedule(&DenoiseGeometry::image_1024(), 30, false)
-                .len(),
-            31
-        );
 
         assert!(anima_quantizable_for_lane(
             "transformer_blocks.0.attn1.to_q.weight",
