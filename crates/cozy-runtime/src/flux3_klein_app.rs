@@ -1573,7 +1573,7 @@ mod tests {
             &json!({
                 "prompt": {
                     "text": "make image 1 warmer",
-                    "references": [{"key": "hero", "type": "image", "file": {"path": "/tmp/img0.png"}, "role": "edit"}]
+                    "references": [{"key": "hero", "type": "image", "file": "img0.png", "role": "edit"}]
                 }
             }),
             "generate_turbo",
@@ -1629,8 +1629,8 @@ mod tests {
                 "prompt": {
                     "text": "add image 2 onto image 1",
                     "references": [
-                        {"key": "bg", "type": "image", "file": {"path": "/tmp/img0.png"}, "role": "edit"},
-                        {"key": "hat", "type": "image", "file": {"path": "/tmp/img1.png"}, "role": "reference"}
+                        {"key": "bg", "type": "image", "file": "img0.png", "role": "edit"},
+                        {"key": "hat", "type": "image", "file": "img1.png", "role": "reference"}
                     ]
                 },
                 "megapixels": 4.0
@@ -1652,7 +1652,7 @@ mod tests {
             &json!({
                 "prompt": {
                     "text": "edit image 1",
-                    "references": [{"key": "hero", "type": "image", "file": {"path": "/tmp/img0.png"}, "role": "edit"}]
+                    "references": [{"key": "hero", "type": "image", "file": "img0.png", "role": "edit"}]
                 },
                 "aspect_ratio": "1:1"
             }),
@@ -1674,8 +1674,8 @@ mod tests {
             "prompt": {
                 "text": "Place image 2 on image 1 in the park",
                 "references": [
-                    {"key": "hat", "type": "image", "file": {"path": "/tmp/hat.png"}, "role": "reference"},
-                    {"key": "hero", "type": "image", "file": {"path": "/tmp/hero.png"}, "role": "edit"}
+                    {"key": "hat", "type": "image", "file": "hat.png", "role": "reference"},
+                    {"key": "hero", "type": "image", "file": "hero.png", "role": "edit"}
                 ]
             }
         });

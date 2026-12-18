@@ -1449,7 +1449,10 @@ mod tests {
             blob.extend_from_slice(&v.to_le_bytes());
         }
         let a_len = blob.len() as u64;
-        let b_off = a_len;
+        let align = tensorfs::format::layout::ALIGN as usize;
+        let padded = blob.len().div_ceil(align) * align;
+        blob.resize(padded, 0);
+        let b_off = blob.len() as u64;
         for &v in &b_vals {
             blob.extend_from_slice(&v.to_le_bytes());
         }

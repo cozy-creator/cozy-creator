@@ -549,12 +549,14 @@ impl DitArchitecture for Kandinsky6SRModel {
             name: "pinned_shared".into(),
             kind: BlockGroupKind::PinnedShared,
             tensor_keys: pinned_keys,
+            stage_only: false,
         });
         for (i, keys) in block_keys.into_iter().enumerate() {
             groups.push(BlockGroupSpec {
                 name: format!("visual_transformer_blocks.{i}"),
                 kind: BlockGroupKind::StreamedBlock,
                 tensor_keys: keys,
+                stage_only: false,
             });
         }
         groups

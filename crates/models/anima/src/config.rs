@@ -413,6 +413,7 @@ impl AnimaConfig {
                 "time_embed.t_embedder.linear_1.weight".into(),
                 "time_embed.t_embedder.linear_2.weight".into(),
             ],
+            stage_only: false,
         });
         for i in 0..self.num_layers {
             let p = format!("transformer_blocks.{i}");
@@ -441,6 +442,7 @@ impl AnimaConfig {
                     format!("{p}.norm3.linear_1.weight"),
                     format!("{p}.norm3.linear_2.weight"),
                 ],
+                stage_only: false,
             });
         }
         groups

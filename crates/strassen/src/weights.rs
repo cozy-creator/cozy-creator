@@ -1370,6 +1370,9 @@ impl CheckpointResolver {
 
         let mut pinned_tensors = Vec::new();
         let mut blocks = Vec::new();
+        let mut stage_only_tensors = 0usize;
+        let mut stage_only_stored_bytes = 0u64;
+        let mut stage_only_logical_bytes = 0u64;
 
         for group in arch.block_groups() {
             let mut group_tensors = Vec::new();
@@ -1405,18 +1408,25 @@ impl CheckpointResolver {
             let layout = pack_region(&group.name, group.kind, group_tensors);
             if group.kind == BlockGroupKind::StreamedBlock {
                 blocks.push(layout);
+            } else if group.stage_only {
+                stage_only_tensors += layout.tensors.len();
+                stage_only_stored_bytes += layout.raw_stored_bytes;
+                stage_only_logical_bytes += layout.logical_bytes;
             } else {
                 pinned_tensors.extend(layout.tensors);
             }
         }
 
         let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
-        let total_tensors =
-            pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
-        let total_stored_bytes =
-            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
-        let total_logical_bytes =
-            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+        let total_tensors = pinned.tensors.len()
+            + blocks.iter().map(|b| b.tensors.len()).sum::<usize>()
+            + stage_only_tensors;
+        let total_stored_bytes = pinned.raw_stored_bytes
+            + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>()
+            + stage_only_stored_bytes;
+        let total_logical_bytes = pinned.logical_bytes
+            + blocks.iter().map(|b| b.logical_bytes).sum::<u64>()
+            + stage_only_logical_bytes;
 
         Ok(ResolvedModelWeights {
             component: arch.component_name().to_owned(),
@@ -1439,6 +1449,9 @@ impl CheckpointResolver {
 
         let mut pinned_tensors = Vec::new();
         let mut blocks = Vec::new();
+        let mut stage_only_tensors = 0usize;
+        let mut stage_only_stored_bytes = 0u64;
+        let mut stage_only_logical_bytes = 0u64;
 
         for group in arch.block_groups() {
             let mut group_tensors = Vec::new();
@@ -1513,18 +1526,25 @@ impl CheckpointResolver {
             let layout = pack_region(&group.name, group.kind, group_tensors);
             if group.kind == BlockGroupKind::StreamedBlock {
                 blocks.push(layout);
+            } else if group.stage_only {
+                stage_only_tensors += layout.tensors.len();
+                stage_only_stored_bytes += layout.raw_stored_bytes;
+                stage_only_logical_bytes += layout.logical_bytes;
             } else {
                 pinned_tensors.extend(layout.tensors);
             }
         }
 
         let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
-        let total_tensors =
-            pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
-        let total_stored_bytes =
-            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
-        let total_logical_bytes =
-            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+        let total_tensors = pinned.tensors.len()
+            + blocks.iter().map(|b| b.tensors.len()).sum::<usize>()
+            + stage_only_tensors;
+        let total_stored_bytes = pinned.raw_stored_bytes
+            + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>()
+            + stage_only_stored_bytes;
+        let total_logical_bytes = pinned.logical_bytes
+            + blocks.iter().map(|b| b.logical_bytes).sum::<u64>()
+            + stage_only_logical_bytes;
 
         Ok(ResolvedModelWeights {
             component: arch.component_name().to_owned(),
@@ -1597,6 +1617,9 @@ impl CheckpointResolver {
         // Pack into `BlockRegionLayout`s according to the architecture's block groups.
         let mut pinned_tensors = Vec::new();
         let mut blocks = Vec::new();
+        let mut stage_only_tensors = 0usize;
+        let mut stage_only_stored_bytes = 0u64;
+        let mut stage_only_logical_bytes = 0u64;
         let mut lane_counts: BTreeMap<QuantLane, usize> = BTreeMap::new();
 
         for group in arch.block_groups() {
@@ -1624,6 +1647,10 @@ impl CheckpointResolver {
                     }
                 }
                 blocks.push(layout);
+            } else if group.stage_only {
+                stage_only_tensors += layout.tensors.len();
+                stage_only_stored_bytes += layout.raw_stored_bytes;
+                stage_only_logical_bytes += layout.logical_bytes;
             } else {
                 pinned_tensors.extend(layout.tensors);
             }
@@ -1636,11 +1663,15 @@ impl CheckpointResolver {
             .map(|(lane, _)| lane)
             .unwrap_or(QuantLane::Bf16);
 
-        let total_tensors = pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
-        let total_stored_bytes =
-            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
-        let total_logical_bytes =
-            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+        let total_tensors = pinned.tensors.len()
+            + blocks.iter().map(|b| b.tensors.len()).sum::<usize>()
+            + stage_only_tensors;
+        let total_stored_bytes = pinned.raw_stored_bytes
+            + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>()
+            + stage_only_stored_bytes;
+        let total_logical_bytes = pinned.logical_bytes
+            + blocks.iter().map(|b| b.logical_bytes).sum::<u64>()
+            + stage_only_logical_bytes;
 
         Ok(ResolvedModelWeights {
             component: component_name.to_owned(),
@@ -5558,6 +5589,7 @@ mod tests {
                 name: "pinned_shared".into(),
                 kind: BlockGroupKind::PinnedShared,
                 tensor_keys: vec!["x_embedder.weight".into()],
+                stage_only: false,
             }];
             for i in 0..self.blocks {
                 groups.push(BlockGroupSpec {
@@ -5568,6 +5600,7 @@ mod tests {
                         format!("blocks.{i}.attn.to_out.weight"),
                         format!("blocks.{i}.norm.weight"),
                     ],
+                    stage_only: false,
                 });
             }
             groups
