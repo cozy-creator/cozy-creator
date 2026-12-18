@@ -33,6 +33,7 @@ use crate::dispatch::ModelFamily;
 use strassen::tensor::DType;
 use strassen::{DenoiseGeometry, Error, Result};
 
+use crate::edit_frame::resolve_inherited_canvas_aspect;
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
     resolve_hidden_states_cached,
@@ -248,24 +249,29 @@ pub fn resolve_flux3_klein_size(
 }
 
 /// Resolve the effective FLUX.3 Klein canvas dimensions given decoded reference/init dimensions
-/// and parsed request flags (`explicit_dimensions`, `megapixels`, `upscale`).
+/// and parsed request flags (`explicit_dimensions`, `megapixels`, `upscale`, `has_edit_target`).
+/// Only `upscale`, `<edit:name>` (`has_edit_target`), or `init_image` inherits target aspect ratio;
+/// plain reference-only generations keep the neutral `params_w x params_h` (`1:1`) canvas
+/// (`xs-261`, Owner decision 2026-12-17).
 pub fn resolve_flux3_klein_canvas_dimensions(
     params_w: u32,
     params_h: u32,
     extras: &Flux3KleinRequestExtras,
     first_media_dims: Option<(u32, u32)>,
-    total_media_count: usize,
+    _total_media_count: usize,
 ) -> std::result::Result<(u32, u32), String> {
-    if extras.explicit_dimensions || extras.has_placed_references() {
+    if extras.has_placed_references() {
         return Ok((params_w, params_h));
     }
-    let Some((ref_w, ref_h)) = first_media_dims else {
+    let Some((ref_w, ref_h)) = resolve_inherited_canvas_aspect(
+        extras.explicit_dimensions,
+        extras.upscale || extras.has_edit_target || extras.init_image.is_some(),
+        None,
+        first_media_dims,
+    ) else {
         return Ok((params_w, params_h));
     };
-    if (total_media_count == 1 || extras.has_edit_target)
-        && !extras.upscale
-        && extras.megapixels.is_none()
-    {
+    if !extras.upscale && extras.megapixels.is_none() {
         if u64::from(ref_w).saturating_mul(u64::from(ref_h)) < 1_048_576 {
             let target_mp = (f64::from(ref_w) * f64::from(ref_h) / 1_048_576.0).clamp(1.0, 4.0);
             resolve_flux3_klein_size(ref_w, ref_h, target_mp)
@@ -1492,35 +1498,71 @@ mod tests {
 
     #[test]
     fn flux3_klein_megapixels_and_single_reference_aspect_ratio_preservation() {
-        // 1. Single reference with omitted aspect_ratio/width/height/megapixels preserves its
-        //    aspect ratio with a 1.0 MP minimum floor (`512x512` -> `1024x1024`, `1280x720` ->
-        //    `1376x768`), while >= 1 MP references keep native dimensions via `reference_canvas`.
-        let extras = Flux3KleinRequestExtras::from_payload(
+        // 1a. Plain reference-only (single or multi, without `<edit:>`) keeps the neutral 1:1
+        //     canvas rather than silently inheriting reference 1's aspect ratio (Owner decision 2026-12-17).
+        let plain_single = Flux3KleinRequestExtras::from_payload(
             &json!({"references": ["img0.png"]}),
             "generate_turbo",
             &StagedInputs::empty(),
         )
         .unwrap();
-        assert!(!extras.explicit_dimensions);
-        assert_eq!(extras.megapixels, None);
+        assert!(!plain_single.explicit_dimensions);
+        assert!(!plain_single.has_edit_target);
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((512, 512)), 1)
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &plain_single, Some((1920, 1080)), 1)
+                .unwrap(),
+            (1024, 1024)
+        );
+
+        let plain_multi = Flux3KleinRequestExtras::from_payload(
+            &json!({"references": ["img0.png", "img1.png"]}),
+            "generate_turbo",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(!plain_multi.explicit_dimensions);
+        assert!(!plain_multi.has_edit_target);
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &plain_multi, Some((1280, 720)), 2)
+                .unwrap(),
+            (2048, 2048)
+        );
+
+        // 1b. Explicit `<edit:name>` (`role: "edit"`) with omitted aspect_ratio/width/height/megapixels
+        //     preserves the edit target's aspect ratio with a 1.0 MP minimum floor (`512x512` ->
+        //     `1024x1024`, `1280x720` -> `1376x768`), while >= 1 MP keeps native `reference_canvas`.
+        let edit_single = Flux3KleinRequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "make image 1 warmer",
+                    "references": [{"key": "hero", "type": "image", "file": {"path": "/tmp/img0.png"}, "role": "edit"}]
+                }
+            }),
+            "generate_turbo",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(!edit_single.explicit_dimensions);
+        assert!(edit_single.has_edit_target);
+        assert_eq!(edit_single.megapixels, None);
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((512, 512)), 1)
                 .unwrap(),
             (1024, 1024)
         );
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((1280, 720)), 1)
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((1280, 720)), 1)
                 .unwrap(),
             (1376, 768)
         );
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((1920, 1080)), 1)
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((1920, 1080)), 1)
                 .unwrap(),
             (1920, 1088)
         );
-        // Oversized single reference (> 4 MiP) is fitted down while preserving aspect ratio on 16px grid.
+        // Oversized edit target (> 4 MiP) is fitted down while preserving aspect ratio on 16px grid.
         let (w_big, h_big) =
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((4000, 2000)), 1)
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((4000, 2000)), 1)
                 .unwrap();
         assert!(w_big > h_big);
         assert_eq!(w_big % 16, 0);
@@ -1543,24 +1585,39 @@ mod tests {
         assert_eq!(up_h % 32, 0);
         assert!(u64::from(up_w) * u64::from(up_h) >= 3_500_000);
 
-        // 3. Multi-reference edit with omitted `megapixels` defaults to 4 MP preserving ref0 aspect.
-        let multi = Flux3KleinRequestExtras::from_payload(
-            &json!({"references": ["img0.png", "img1.png"]}),
+        // 3. Multi-reference edit (`role: "edit"`) with explicit `megapixels = 4` preserves edit target aspect.
+        let multi_edit = Flux3KleinRequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "add image 2 onto image 1",
+                    "references": [
+                        {"key": "bg", "type": "image", "file": {"path": "/tmp/img0.png"}, "role": "edit"},
+                        {"key": "hat", "type": "image", "file": {"path": "/tmp/img1.png"}, "role": "reference"}
+                    ]
+                },
+                "megapixels": 4.0
+            }),
             "generate_turbo",
             &StagedInputs::empty(),
         )
         .unwrap();
-        assert!(!multi.explicit_dimensions);
-        assert_eq!(multi.megapixels, None);
+        assert!(!multi_edit.explicit_dimensions);
+        assert!(multi_edit.has_edit_target);
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(2048, 2048, &multi, Some((1280, 720)), 2)
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &multi_edit, Some((1280, 720)), 2)
                 .unwrap(),
             (2720, 1536)
         );
 
-        // 4. Explicit `width`/`height` or `aspect_ratio` overrides reference sizing.
+        // 4. Explicit `width`/`height` or `aspect_ratio` overrides edit target sizing.
         let explicit = Flux3KleinRequestExtras::from_payload(
-            &json!({"references": ["img0.png"], "aspect_ratio": "1:1"}),
+            &json!({
+                "prompt": {
+                    "text": "edit image 1",
+                    "references": [{"key": "hero", "type": "image", "file": {"path": "/tmp/img0.png"}, "role": "edit"}]
+                },
+                "aspect_ratio": "1:1"
+            }),
             "generate_turbo",
             &StagedInputs::empty(),
         )

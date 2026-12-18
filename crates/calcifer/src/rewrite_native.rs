@@ -28,6 +28,15 @@ const GENERIC_JSON_PROMPT_KEYS: &[&str] = &[
     "prompt",
 ];
 
+/// JSON envelope keys carrying an optional recommended `"W:H"` aspect ratio emitted by official
+/// prompt expanders (`MiniMaxH3ImagePe`, `QwenImage2Pe`, `Ideogram46`).
+const JSON_ASPECT_RATIO_KEYS: &[&str] = &[
+    "aspect_ratio",
+    "target_aspect_ratio",
+    "wh_ratio",
+    "target_canvas",
+];
+
 /// Post-processing strategy to unwrap structured envelope responses emitted by native prompt
 /// expanders into the clean prompt text shown in the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -840,35 +849,106 @@ pub(crate) fn resolve_rewriter_override(
     Ok(Some(plan))
 }
 
-fn extract_json_string_field(raw: &str, keys: &[&str]) -> Option<String> {
-    let trimmed = raw.trim();
+/// Validates and normalizes an optional `"W:H"` aspect ratio suggested by a prompt enhancer.
+/// Rejects `"auto"`, non-numeric strings, zero/negative values, and extreme ratios outside `[1:6, 6:1]`.
+pub(crate) fn normalize_recommended_aspect_ratio(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';'));
+    let (w_str, h_str) = trimmed.split_once(':')?;
+    let w_trim = w_str.trim();
+    let h_trim = h_str.trim();
+    if w_trim.is_empty() || h_trim.is_empty() {
+        return None;
+    }
+    let w: f64 = w_trim.parse().ok()?;
+    let h: f64 = h_trim.parse().ok()?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let ratio = w / h;
+    if !(1.0 / 6.0 - 1e-6..=6.0 + 1e-6).contains(&ratio) {
+        return None;
+    }
+    Some(format!("{w_trim}:{h_trim}"))
+}
+
+/// Result of unwrapping a native prompt expander's output: the prompt text plus any optional
+/// recommended `"W:H"` aspect ratio emitted in its JSON envelope (`aspect_ratio`,
+/// `target_aspect_ratio`, `wh_ratio`, or `target_canvas`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnwrappedNativeOutput {
+    pub(crate) text: String,
+    pub(crate) aspect_ratio: Option<String>,
+}
+
+fn parse_json_envelope(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    let no_think = crate::vlm::strip_think_blocks(raw);
+    let trimmed = no_think.trim();
     let stripped = trimmed
         .strip_prefix("```json")
         .or_else(|| trimmed.strip_prefix("```"))
         .map(|rest| rest.trim().trim_end_matches("```").trim())
         .unwrap_or(trimmed);
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(stripped) {
-        for &key in keys {
-            if let Some(val) = map
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(val.to_owned());
-            }
+    match serde_json::from_str::<Value>(stripped) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+fn extract_aspect_ratio_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
+    for &key in JSON_ASPECT_RATIO_KEYS {
+        if let Some(val) = map.get(key).and_then(Value::as_str)
+            && let Some(ratio) = normalize_recommended_aspect_ratio(val)
+        {
+            return Some(ratio);
         }
     }
     None
 }
 
 /// Unwraps native prompt expander envelope formats (JSON string fields or tag-delimited
-/// reasoning blocks) while leaving clean text untouched.
-pub(crate) fn unwrap_native_output(raw: &str, kind: NativeOutputUnwrap) -> String {
+/// reasoning blocks) while preserving any optional recommended `"W:H"` aspect ratio.
+pub(crate) fn unwrap_native_output_with_aspect(
+    raw: &str,
+    kind: NativeOutputUnwrap,
+) -> UnwrappedNativeOutput {
     match kind {
-        NativeOutputUnwrap::None => raw.to_owned(),
+        NativeOutputUnwrap::None => {
+            let aspect_ratio = parse_json_envelope(raw)
+                .as_ref()
+                .and_then(extract_aspect_ratio_from_map);
+            UnwrappedNativeOutput {
+                text: raw.to_owned(),
+                aspect_ratio,
+            }
+        }
         NativeOutputUnwrap::JsonField(keys) => {
-            extract_json_string_field(raw, keys).unwrap_or_else(|| raw.trim().to_owned())
+            if let Some(map) = parse_json_envelope(raw) {
+                let aspect_ratio = extract_aspect_ratio_from_map(&map);
+                for &key in keys {
+                    if let Some(val) = map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return UnwrappedNativeOutput {
+                            text: val.to_owned(),
+                            aspect_ratio,
+                        };
+                    }
+                }
+                return UnwrappedNativeOutput {
+                    text: raw.trim().to_owned(),
+                    aspect_ratio,
+                };
+            }
+            UnwrappedNativeOutput {
+                text: raw.trim().to_owned(),
+                aspect_ratio: None,
+            }
         }
         NativeOutputUnwrap::StripTagPairs { open, close } => {
             let mut stripped = String::with_capacity(raw.len());
@@ -879,9 +959,17 @@ pub(crate) fn unwrap_native_output(raw: &str, kind: NativeOutputUnwrap) -> Strin
                     stripped.push_str(part);
                 }
             }
-            stripped.trim().to_owned()
+            UnwrappedNativeOutput {
+                text: stripped.trim().to_owned(),
+                aspect_ratio: None,
+            }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unwrap_native_output(raw: &str, kind: NativeOutputUnwrap) -> String {
+    unwrap_native_output_with_aspect(raw, kind).text
 }
 
 #[cfg(test)]
@@ -1085,5 +1173,39 @@ mod tests {
             ),
             "Wide shot of a train moving left."
         );
+
+        // MiniMax-H3-Image PE JSON preserves `aspect_ratio` / `target_aspect_ratio`.
+        let mm = unwrap_native_output_with_aspect(
+            r#"{"expanded_caption":"A sunlit harbor","target_aspect_ratio":"16:9"}"#,
+            NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
+        );
+        assert_eq!(mm.text, "A sunlit harbor");
+        assert_eq!(mm.aspect_ratio.as_deref(), Some("16:9"));
+
+        // Qwen-Image 2.1 PE JSON preserves `wh_ratio`.
+        let qwen = unwrap_native_output_with_aspect(
+            "```json\n{\"rewritten_prompt\":\"A misty forest\",\"wh_ratio\":\"3:4\"}\n```",
+            NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
+        );
+        assert_eq!(qwen.text, "A misty forest");
+        assert_eq!(qwen.aspect_ratio.as_deref(), Some("3:4"));
+
+        // Ideogram 4.6 T2I (`aspect_ratio`) and I2I (`target_canvas`) preserve recommended ratio.
+        let ideo_t2i = unwrap_native_output_with_aspect(
+            r#"{"aspect_ratio":"2:3","high_level_description":"Poster"}"#,
+            NativeOutputUnwrap::None,
+        );
+        assert_eq!(ideo_t2i.aspect_ratio.as_deref(), Some("2:3"));
+        let ideo_i2i = unwrap_native_output_with_aspect(
+            r#"{"target_canvas":"16:9","instruction_caption":{"high_level_instruction":"Place hero"}}"#,
+            NativeOutputUnwrap::None,
+        );
+        assert_eq!(ideo_i2i.aspect_ratio.as_deref(), Some("16:9"));
+
+        // Invalid or `"auto"` ratios are cleanly rejected.
+        assert_eq!(normalize_recommended_aspect_ratio("auto"), None);
+        assert_eq!(normalize_recommended_aspect_ratio("0:9"), None);
+        assert_eq!(normalize_recommended_aspect_ratio("10:1"), None);
+        assert_eq!(normalize_recommended_aspect_ratio("16:9."), Some("16:9".to_owned()));
     }
 }

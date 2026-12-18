@@ -44,7 +44,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_effective_edit_frame,
+    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
@@ -267,6 +267,27 @@ pub fn resolve_fibo2_edit_dimensions(
     let area = (mp * 1_048_576.0).round() as u32;
     let aspect = f64::from(ref0_w.max(1)) / f64::from(ref0_h.max(1));
     BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
+}
+
+/// Output `(width, height)` for Fibo 2.0 / RMBG-3.0: inherits `references[0]`'s (framed) aspect
+/// ratio only on `<edit:name>`, explicit `edit_frame`, inpaint `mask`, or `rmbg-3` matting when
+/// `width`, `height`, and `aspect_ratio` were omitted (`xs-261`, Owner decision 2026-12-17).
+/// Plain reference-only generations keep the neutral `params_w x params_h` (`1:1`) canvas.
+pub fn resolve_fibo2_effective_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &Fibo2RequestExtras,
+    first_ref_dims: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+        extras.explicit_dimensions,
+        extras.has_edit_target || extras.rmbg3_mode.is_some() || extras.mask.is_some(),
+        extras.edit_frame,
+        first_ref_dims,
+    ) {
+        return resolve_fibo2_edit_dimensions(fw, fh, extras.megapixels);
+    }
+    (params_w, params_h)
 }
 
 impl Fibo2RequestExtras {
@@ -756,15 +777,11 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             "rmbg-3 requires an input image for soft alpha matting".into(),
         ));
     }
-    let (effective_w, effective_h) = if !edit_images.is_empty() && !extras.explicit_dimensions {
-        let (fw, fh) = extras.edit_frame.map_or(
-            (edit_images[0].width as u32, edit_images[0].height as u32),
-            |f| f.framed_dimensions(edit_images[0].width as u32, edit_images[0].height as u32),
-        );
-        resolve_fibo2_edit_dimensions(fw, fh, extras.megapixels)
-    } else {
-        (params.width, params.height)
-    };
+    let first_ref_dims = edit_images
+        .first()
+        .map(|img| (img.width as u32, img.height as u32));
+    let (effective_w, effective_h) =
+        resolve_fibo2_effective_dimensions(params.width, params.height, extras, first_ref_dims);
     let mut outpaint_mask: Option<Vec<u8>> = None;
     let mut paste_allowed = false;
     if (extras.has_edit_target || extras.edit_frame.is_some())
@@ -2104,6 +2121,55 @@ mod tests {
         assert!(w_4mp_wide.is_multiple_of(FIBO2_PIXEL_STRIDE));
         assert!(h_4mp_wide.is_multiple_of(FIBO2_PIXEL_STRIDE));
         assert!(u64::from(w_4mp_wide) * u64::from(h_4mp_wide) > 3_700_000);
+
+        // 4. Plain reference-only generation (no `<edit:>`, no `edit_frame`, no `rmbg3_mode`)
+        //    must keep neutral 1:1 canvas instead of silently inheriting reference 1's aspect ratio.
+        let ref_only = Fibo2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "place <image_1> in a sunlit studio",
+                    "references": [{"key": "hero", "type": "image", "file": "/tmp/wide.png"}]
+                }
+            }),
+            "image",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(!ref_only.has_edit_target);
+        assert!(!ref_only.explicit_dimensions);
+        assert_eq!(
+            resolve_fibo2_effective_dimensions(1024, 1024, &ref_only, Some((1920, 1080))),
+            (1024, 1024)
+        );
+
+        // Explicit `<edit:name>` (`role: "edit"`) inherits the edit target's 16:9 aspect ratio.
+        let edit_target = Fibo2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "change sky on <image_1>",
+                    "references": [{"key": "hero", "type": "image", "file": "/tmp/wide.png", "role": "edit"}]
+                }
+            }),
+            "image",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(edit_target.has_edit_target);
+        let (ew, eh) =
+            resolve_fibo2_effective_dimensions(1024, 1024, &edit_target, Some((1920, 1080)));
+        assert!(ew > eh, "edit target must inherit 16:9 landscape, got {ew}x{eh}");
+
+        // RMBG-3 matting still inherits the input image's aspect ratio.
+        let rmbg = Fibo2RequestExtras::from_payload_with_app(
+            &serde_json::json!({"image": "/tmp/wide.png"}),
+            "rmbg_3:app",
+            "remove_background",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(rmbg.rmbg3_mode.is_some());
+        let (rw, rh) = resolve_fibo2_effective_dimensions(1024, 1024, &rmbg, Some((1920, 1080)));
+        assert!(rw > rh, "rmbg-3 must inherit input aspect ratio, got {rw}x{rh}");
     }
 
     #[test]

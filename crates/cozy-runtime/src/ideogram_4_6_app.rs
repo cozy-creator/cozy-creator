@@ -38,6 +38,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
@@ -497,13 +498,12 @@ fn resolve_ideogram46_effective_dimensions(
     extras: &Ideogram46RequestExtras,
     first_ref_dims: Option<(u32, u32)>,
 ) -> std::result::Result<(u32, u32), String> {
-    if !extras.explicit_dimensions
-        && let Some((rw, rh)) = first_ref_dims
-        && (extras.has_edit_target || extras.edit_frame.is_some())
-    {
-        let (fw, fh) = extras
-            .edit_frame
-            .map_or((rw, rh), |f| f.framed_dimensions(rw, rh));
+    if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+        extras.explicit_dimensions,
+        extras.has_edit_target,
+        extras.edit_frame,
+        first_ref_dims,
+    ) {
         let target_mp = extras
             .megapixels
             .unwrap_or_else(|| default_edit_megapixels(fw, fh));

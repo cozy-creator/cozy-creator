@@ -6,7 +6,8 @@ import { useSignal } from "../ui/signal"
 import { isAutoTool } from "./autoRoute"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
-import { fieldsOf, fullRows } from "./controls"
+import { fieldsOf, fullRows, shapeNear } from "./controls"
+import { parseEditFrame } from "./cropMath"
 import {
   getEnhancedEntry,
   hasAnyEnhanced,
@@ -31,7 +32,7 @@ import {
   type RewritePromptRequest,
 } from "./rewrite"
 import { rewriteStore, type RewriteTargetAdapter } from "./rewriteStore"
-import { valuesOf } from "./shown"
+import { ratioOf, valuesOf } from "./shown"
 import { rowsIn } from "./text"
 
 export function resolveTargetName(store: CanvasStore, nodeId: string, fallbackName: string): string | null {
@@ -236,14 +237,32 @@ export function PromptRewriteField({
       const current = resolveTargetName(store, nodeId, name)
       return current ? store.get(current)?.asset?.basis : undefined
     },
-    commitEnhanced: (nextMap) => {
+    commitEnhanced: (nextMap, suggestedAspectRatio) => {
       const current = resolveTargetName(store, nodeId, name)
       if (!current) return
-      if (current === name) {
-        void store.setField(name, "enhanced", nextMap)
-      } else {
-        void store.setField(current, "enhanced", nextMap)
+      const rec = store.get(current)
+      // Apply an enhancer-suggested aspect ratio ONLY when the box's shape is currently unset
+      // and it is not editing (`<edit:name>` or `edit_frame`) — Owner decision (2026-12-17).
+      if (
+        suggestedAspectRatio &&
+        rec?.asset &&
+        store.editTargetOf(current) == null &&
+        parseEditFrame(store.valueOf(current, "edit_frame")) == null
+      ) {
+        const fields = fieldsOf(rec.asset, store.tools.get())
+        const shapeField = fields.find((field) => field.type === "shape")
+        if (shapeField && !inferAspectRatioForRewrite(valuesOf(rec), shapeField.field)) {
+          const parsed = ratioOf(suggestedAspectRatio)
+          if (parsed) {
+            store.putOn(current, {
+              enhanced: nextMap,
+              [shapeField.field]: shapeNear(shapeField, parsed),
+            })
+            return
+          }
+        }
       }
+      void store.setField(current, "enhanced", nextMap)
     },
     commitInlineDraft: (text, flush) => {
       const current = resolveTargetName(store, nodeId, name)

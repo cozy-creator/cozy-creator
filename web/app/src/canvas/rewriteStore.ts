@@ -30,7 +30,7 @@ export interface RewriteTargetAdapter {
   readValue: (field: string) => unknown
   /** The box's `basis` now: what a draft stopped part-way was written from. */
   readBasis: () => string | null | undefined
-  commitEnhanced: (nextMap: EnhancedMap) => void
+  commitEnhanced: (nextMap: EnhancedMap, suggestedAspectRatio?: string | null) => void
   commitInlineDraft: (text: string, flush: boolean) => void
 }
 
@@ -297,7 +297,7 @@ export class RewriteStore {
                 finalNeg,
                 result.basis,
               )
-              activeTarget?.commitEnhanced(nextMap)
+              activeTarget?.commitEnhanced(nextMap, result.aspect_ratio)
             }
           } finally {
             clearHandle()

@@ -44,6 +44,7 @@ use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::rope::persist_rope;
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::resolve_inherited_canvas_aspect;
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
     resolve_hidden_states_cached,
@@ -1558,11 +1559,21 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     let expected_concat_dim = cfg.text_num_layers * cfg.text_dim;
 
     // Inherit the edit target's aspect ratio when `width`/`height`/`aspect_ratio` were omitted.
-    let (eff_w, eff_h) = if !extras.explicit_dimensions
+    let edit_target_dims = if !extras.explicit_dimensions
         && extras.has_edit_target
         && let Some(src) = extras.reference_images.first()
     {
         let (sw, sh, _rrgb) = src.decode_rgb()?;
+        Some((sw, sh))
+    } else {
+        None
+    };
+    let (eff_w, eff_h) = if let Some((sw, sh)) = resolve_inherited_canvas_aspect(
+        extras.explicit_dimensions,
+        extras.has_edit_target,
+        None,
+        edit_target_dims,
+    ) {
         let target_mp = extras.megapixels.unwrap_or_else(|| {
             (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
         });

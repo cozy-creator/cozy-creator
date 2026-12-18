@@ -951,9 +951,21 @@ export class CanvasStore {
       }
       return { ratio: heldTo(control, ratioOf(control.default) ?? 16 / 9) }
     }
-    const mentions = this.mentionsOf(rec)
-    const ordered = [...mentions.filter(isEditMention), ...mentions.filter((mention) => !isEditMention(mention))]
-    for (const mention of ordered) {
+    // Inherit aspect ratio on explicit slot inputs (e.g. upscale / remove_background) or `<edit:name>`
+    // targets only; plain `<name>` references stay neutral 1:1 (Owner decision 2026-12-17).
+    const slotTargets = this.slotTargetsOf(rec.localName)
+    for (const slot of fields.filter((held) => held.type === "slot")) {
+      const explicit = textsIn(valueIn(rec, slot.field)).flatMap(mentionsIn)
+      const bound = slotTargets.get(slotFieldKey(slot.field))
+      const candidates = explicit.length ? explicit : bound ? [bound] : []
+      for (const mention of candidates) {
+        if (asset.unused?.some((one) => one.mention === mention)) continue
+        const ratio = shapeOf(mention, [kind])
+        if (ratio) return { ratio: heldTo(control, ratio), from: slot.label.toLowerCase() }
+      }
+    }
+    const editMentions = this.mentionsOf(rec).filter(isEditMention)
+    for (const mention of editMentions) {
       if (asset.unused?.some((one) => one.mention === mention)) continue
       const ratio = shapeOf(mention, [kind])
       if (ratio) return { ratio: heldTo(control, ratio), from: `<${mention}>` }
