@@ -68,27 +68,6 @@ const WRONG_READS: u32 = 3;
 /// An output landing this long after its run ended is said (`calcifer.diagnostics`).
 const LATE_LANDING_MS: i64 = 500;
 
-/// An output Calcifer still owes this computer: its run's number, its name and index, its length
-/// and the bytes of it in place.
-pub(crate) struct Owed {
-    pub number: u64,
-    pub name: String,
-    pub index: u32,
-    pub length: u64,
-    pub moved: u64,
-    pub digest: String,
-}
-
-impl std::fmt::Display for Owed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let length = crate::bytes(self.length as f64);
-        match self.index {
-            0 => write!(f, "run {} {} ({length})", self.number, self.name),
-            i => write!(f, "run {} {}/{i} ({length})", self.number, self.name),
-        }
-    }
-}
-
 /// The exporters at work, and what they share.
 #[derive(Default)]
 pub(crate) struct Exports {
@@ -846,27 +825,6 @@ impl Calcifer {
             at_ms: crate::store::now_ms(),
             ..Default::default()
         })
-    }
-
-    /// The outputs of runs on `machine` that have not landed and are not given up, each with the
-    /// bytes its export has in place.
-    pub(crate) fn owed_on(&self, machine: &str) -> Result<Vec<Owed>, StoreError> {
-        let owed = self.each_store(|store| store.exports_owed_on(machine))?.into_iter().flatten().collect::<Vec<_>>();
-        let moving = lock(&self.exports.moving);
-        let owed = owed.into_iter().map(|owed| {
-            let key = (owed.run, owed.name, owed.index);
-            let moved = (moving.get(&key)).map_or(0, |(moved, _)| moved.load(Ordering::Relaxed));
-            let (_, name, index) = key;
-            Owed {
-                number: owed.number,
-                name,
-                index,
-                length: owed.length,
-                moved,
-                digest: owed.digest,
-            }
-        });
-        Ok(owed.collect())
     }
 
     /// What's measured of a revision about to land, a picture, video or sound, once, as its project measures its files: the run's record

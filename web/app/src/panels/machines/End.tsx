@@ -55,23 +55,14 @@ export function End({ machine }: { machine: Machine }) {
           says={
             order
               ? `Cancel ${machine.placeholder ? "this order" : `the order for ${machine.name}`}? Nothing more will be rented, and anything it already rented will be ended.`
-              : `End ${it}? Cozy downloads any results still on it first, then shuts it down and deletes its files.${hourly ? ` It costs ${hourly}/h until the Hub confirms it has ended.` : ""}`
+              : `End ${it}? This shuts it down immediately and deletes its temporary pod files.${hourly ? ` It costs ${hourly}/h until the Hub confirms it has ended.` : ""}`
           }
           yes={order ? "Cancel order" : "End rental"}
           onYes={() => end(false)}
         />
       )}
       {machine.state === "ending" && machine.ending && (
-        <>
-          <p>Ending once this finishes: {machine.ending}</p>
-          <Confirm
-            label="End now"
-            disabled={ask.busy}
-            says={`End ${it} now? Results that haven't downloaded yet will be lost.`}
-            yes="End now and lose them"
-            onYes={() => end(true)}
-          />
-        </>
+        <p>Ending once this finishes: {machine.ending}</p>
       )}
       {machine.state === "ending" && !machine.ending && (
         <p>Shutting down.{order ? " Nothing more will be rented, and it leaves this list once the Hub confirms." : ` It costs money${hourly ? ` (${hourly}/h)` : ""} until the Hub confirms it has ended. This page shows when it does.`}</p>

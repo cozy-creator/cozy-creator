@@ -568,17 +568,6 @@ pub(crate) enum Acceptance {
     Stale,
 }
 
-/// An output whose newest revision has not landed on this computer, which Calcifer still owes.
-#[derive(Clone, Debug)]
-pub(crate) struct OwedExport {
-    pub run: RunId,
-    pub number: u64,
-    pub name: String,
-    pub index: u32,
-    pub length: u64,
-    pub digest: String,
-}
-
 /// One output item at its newest revision, as its export sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OutputRow {
@@ -1796,41 +1785,20 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// The outputs of runs on `machine` whose file lacks its newest revision and that Calcifer has
-    /// not given up, by run and appearance.
-    fn exports_owed_on(&self, machine: &str) -> Result<Vec<OwedExport>> {
+    /// Whether any run on `machine` has an output whose newest revision has not landed on this
+    /// computer and has not been given up.
+    fn has_exports_owed_on(&self, machine: &str) -> Result<bool> {
         self.journal_read(|conn| {
-            let mut statement = conn.prepare(&format!(
-                "SELECT runs.id, runs.number, outputs.name, outputs.idx, outputs.length, outputs.digest
-                 FROM outputs CROSS JOIN runs ON runs.id = outputs.run
-                 WHERE runs.machine = ?1 AND {OWED} AND (?2 IS NULL OR runs.owner=?2)
-                 ORDER BY runs.number, outputs.created_seq"
-            ))?;
-            let rows = statement
-                .query_map(params![machine,self.journal_owner_id()], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)? as u64,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)? as u32,
-                        r.get::<_, i64>(4)? as u64,
-                        r.get::<_, String>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .map(|(id, number, name, index, length, digest)| {
-                    let run = RunId::try_from(id).map_err(|e| StoreError::Corrupt(e.into()))?;
-                    Ok(OwedExport {
-                        run,
-                        number,
-                        name,
-                        index,
-                        length,
-                        digest,
-                    })
-                })
-                .collect()
+            Ok(conn.query_row(
+                &format!(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM outputs CROSS JOIN runs ON runs.id = outputs.run
+                         WHERE runs.machine = ?1 AND {OWED} AND (?2 IS NULL OR runs.owner=?2)
+                     )"
+                ),
+                params![machine, self.journal_owner_id()],
+                |r| r.get(0),
+            )?)
         })
     }
 

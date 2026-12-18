@@ -2758,35 +2758,42 @@ impl Runs {
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
         let progress_stop = Stop::default();
+        let vault_scope = crate::sealed_vault::current_scope()
+            .or_else(|| engine.vault_scope_for_run(id));
+        let private = crate::private_io::current();
         let fetched = std::thread::scope(|scope| {
             scope.spawn(|| {
-                let root = engine.get(id).ok().map(|record| record.invocation.root).filter(|root| !root.is_empty() && root.as_str() != id);
-                // The machine's download of it, waited on under its root, the run its caller knows (cl-1205).
-                let wait = crate::activity::wait(crate::activity::Kind::Download, &model, &engine.caller_id(root.as_deref().unwrap_or(id)));
-                wait.objects(machine, &remote, &absent);
-                let waits = std::collections::BTreeMap::from([(model.clone(), wait)]);
-                let tell = |waits: Option<crate::journal::Waits>| {
-                    for run in root.iter().map(String::as_str).chain([id]) {
-                        if let Err(error) = engine.observe_waits(run, waits.clone()) {
-                            tracing::warn!("run {run}: what it waits on to read now: {error}");
+                crate::sealed_vault::within_optional_scope(vault_scope, || {
+                    crate::private_io::within(private, || {
+                        let root = engine.get(id).ok().map(|record| record.invocation.root).filter(|root| !root.is_empty() && root.as_str() != id);
+                        // The machine's download of it, waited on under its root, the run its caller knows (cl-1205).
+                        let wait = crate::activity::wait(crate::activity::Kind::Download, &model, &engine.caller_id(root.as_deref().unwrap_or(id)));
+                        wait.objects(machine, &remote, &absent);
+                        let waits = std::collections::BTreeMap::from([(model.clone(), wait)]);
+                        let tell = |waits: Option<crate::journal::Waits>| {
+                            for run in root.iter().map(String::as_str).chain([id]) {
+                                if let Err(error) = engine.observe_waits(run, waits.clone()) {
+                                    tracing::warn!("run {run}: what it waits on to read now: {error}");
+                                }
+                            }
+                        };
+                        loop {
+                            let states = machine.fetching(&remote, &absent);
+                            let done: u64 = (absent.iter().zip(states))
+                                .map(|(object, state)| match store.holds(object) {
+                                    true => object.length,
+                                    false => state.map_or(0, |state| state.reached.min(object.length)),
+                                })
+                                .sum();
+                            waits.values().for_each(crate::activity::Waiting::look);
+                            tell(crate::access::waits_of(&waits, bytes.saturating_sub(done)));
+                            if !progress_stop.sleep(std::time::Duration::from_millis(250)) {
+                                break;
+                            }
                         }
-                    }
-                };
-                loop {
-                    let states = machine.fetching(&remote, &absent);
-                    let done: u64 = (absent.iter().zip(states))
-                        .map(|(object, state)| match store.holds(object) {
-                            true => object.length,
-                            false => state.map_or(0, |state| state.reached.min(object.length)),
-                        })
-                        .sum();
-                    waits.values().for_each(crate::activity::Waiting::look);
-                    tell(crate::access::waits_of(&waits, bytes.saturating_sub(done)));
-                    if !progress_stop.sleep(std::time::Duration::from_millis(250)) {
-                        break;
-                    }
-                }
-                tell(None);
+                        tell(None);
+                    })
+                })
             });
             let mut key_objects: Vec<String> = absent.iter().map(|o| o.sha256.clone()).collect();
             key_objects.sort();

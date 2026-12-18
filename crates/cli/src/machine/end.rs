@@ -13,11 +13,10 @@ use api::{
 use super::{Following, clock, machine, now_ms, route, usd};
 use crate::{Context, calcifer_client::Client, output};
 
-/// Ends a rental, returning once its Hub affirms the pod gone, or removes an added machine
-/// (`DELETE /v1/machines/{name}`). Calcifer carries the end out once the outputs of its runs have
-/// landed here, unless `force`; this follows it on the machine's stream. Ctrl-C stops following,
-/// never the end. Anything short of `ended` is an error: nothing says a pod is gone that its Hub
-/// has not affirmed gone.
+/// Ends a rental immediately, returning once its Hub affirms the pod gone, or removes an added
+/// machine (`DELETE /v1/machines/{name}`). Follows the release on the machine's stream; Ctrl-C
+/// stops following, never the end. Anything short of `ended` is an error: nothing says a pod is
+/// gone that its Hub has not affirmed gone.
 pub(crate) async fn end(ctx: &Context, name: &str, force: bool) -> Result<ExitCode, Error> {
     let calcifer = ctx.calcifer().await?;
     let path = route(name)?;
@@ -72,7 +71,7 @@ pub(crate) async fn end(ctx: &Context, name: &str, force: bool) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-/// How long an end waits for its Hub to affirm the pod gone once it releases it (not while it waits for outputs to land).
+/// How long an end waits for its Hub to affirm the pod gone once it releases it.
 const RELEASE_WAIT: Duration = Duration::from_secs(300);
 
 /// The machine an end was asked of, once its Hub affirms it gone: followed while it ends, and an error naming why for an end
@@ -144,9 +143,8 @@ fn billing(m: &Machine) -> String {
     }
 }
 
-/// Follows an ending machine while it ends: while its end waits for its runs' outputs to land,
-/// what it waits for; then its release, until it is no longer `ending` (its Hub affirmed the pod
-/// gone, or the end failed), or `RELEASE_WAIT` after the release began (`released`).
+/// Follows an ending machine until it is no longer `ending` (its Hub affirmed the pod gone, or
+/// the end failed), or `RELEASE_WAIT` after the release began (`released`).
 async fn ended(
     ctx: &Context,
     calcifer: &Client,
@@ -187,22 +185,13 @@ async fn ended(
                 },
             },
             _ = tokio::signal::ctrl_c() => {
-                let (name, handle, waits) = (machine.called(), machine.handle(), machine.ending.is_some());
-                return Err(match waits {
-                    true => Error::new(
-                        Kind::Unavailable,
-                        "end_waiting",
-                        format!("Stopped watching; {name} will shut down after its outputs are saved"),
-                    )
-                    .remedy("To stop immediately and discard unsaved outputs, use --force")
-                    .next(format!("cozy machine end {handle} --force")),
-                    false => Error::new(
-                        Kind::Unavailable,
-                        "end_unconfirmed",
-                        format!("Stopped watching; {name} is still shutting down"),
-                    )
-                    .next(format!("cozy machine show {handle}")),
-                });
+                let (name, handle) = (machine.called(), machine.handle());
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "end_unconfirmed",
+                    format!("Stopped watching; {name} is still shutting down"),
+                )
+                .next(format!("cozy machine show {handle}")));
             }
         }
     }

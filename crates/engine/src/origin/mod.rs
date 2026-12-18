@@ -524,13 +524,19 @@ impl Machine {
 pub(crate) fn watched<T>(progress: &Progress, report: &(dyn Fn(u64, u64) + Sync), work: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let done = Stop::default();
+    let vault_scope = crate::sealed_vault::current_scope();
+    let private = crate::private_io::current();
     std::thread::scope(|scope| {
-        scope.spawn(|| loop {
-            report(progress.done(), progress.total.load(Relaxed));
-            if !done.sleep(Duration::from_millis(250)) {
-                report(progress.done(), progress.total.load(Relaxed));
-                return;
-            }
+        scope.spawn(|| {
+            crate::sealed_vault::within_optional_scope(vault_scope, || {
+                crate::private_io::within(private, || loop {
+                    report(progress.done(), progress.total.load(Relaxed));
+                    if !done.sleep(Duration::from_millis(250)) {
+                        report(progress.done(), progress.total.load(Relaxed));
+                        return;
+                    }
+                })
+            })
         });
         let answer = work();
         done.cancel();

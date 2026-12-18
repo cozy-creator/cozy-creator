@@ -1775,19 +1775,15 @@ impl Machines {
         }
     }
 
-    /// Ends one of this controller's machines: a rental at its Hub, `ending` until the Hub affirms
-    /// the pod gone, or an added machine. The end is an ask recorded now and carried out once the
-    /// outputs of its runs have landed here, unless `force`; asked again, it is the same end (and
-    /// `force` stops its wait). Its runs' outputs not landed when `force` ends it are given up.
-    pub(crate) fn end_here(self: &Arc<Self>, row: MachineRow, force: bool) -> Result<Ended, Error> {
-        let owed = self.calcifer.owed_on(&row.name).map_err(internal)?;
-        let abandoned = match force {
-            true => owed.iter().map(ToString::to_string).collect(),
-            false => vec![],
-        };
+    /// Ends one of this controller's machines: a rental at its Hub (`ending` until the Hub affirms
+    /// the pod gone), or an added peer machine.
+    ///
+    /// Owner decision (2026-12-18): `cozy machine end` releases rentals immediately without
+    /// blocking on an "outputs not saved" safeguard (`cl-1430`).
+    pub(crate) fn end_here(self: &Arc<Self>, row: MachineRow, _force: bool) -> Result<Ended, Error> {
         let pending = self.pending_end(&row.name)?;
-        // A peer machine nothing holds is removed now: tell the peer and delete our link key.
-        if row.kind == MachineKind::Peer && pending.is_none() && (force || owed.is_empty()) {
+        // A peer machine is removed now: tell the peer and delete our link key.
+        if row.kind == MachineKind::Peer && pending.is_none() {
             let leaving = self.clone();
             let peer_row = row.clone();
             self.spawn(async move {
@@ -1795,7 +1791,7 @@ impl Machines {
             });
             self.ended(&row.name, "removed from this computer");
             let machine = self.picture(&self.row(&row.name)?)?;
-            return Ok(Ended { machine, changed: true, abandoned });
+            return Ok(Ended { machine, changed: true, abandoned: vec![] });
         }
         let key = match pending {
             Some(ask) => ask.key,
@@ -1805,15 +1801,11 @@ impl Machines {
                 None => format!("remove-{}-{}", row.name, crate::store::now_ms()),
             },
         };
-        // For rentals, always enter the output wait when `!force` so `outputs_landed` checks both
-        // this computer's owed list AND the pod's unsaved outputs across all clients (`cl-1374` §5).
-        let wait = !force && (row.kind == MachineKind::Rental || !owed.is_empty());
-        let body = EndBody { wait, ..Default::default() };
-        self.ask_end(&key, &row.hub, row.rental_id.as_deref().unwrap_or_default(), Some(row.name.clone()), body)?;
+        self.ask_end(&key, &row.hub, row.rental_id.as_deref().unwrap_or_default(), Some(row.name.clone()), EndBody::default())?;
         Ok(Ended {
             machine: self.picture(&row)?,
             changed: true,
-            abandoned,
+            abandoned: vec![],
         })
     }
 
@@ -1834,7 +1826,7 @@ impl Machines {
         if self.pending_end(name)?.is_some() {
             return Ok(());
         }
-        self.ask_end(&end_key(id), &row.hub, id, Some(row.name.clone()), EndBody { by_pod: true, ..Default::default() })
+        self.ask_end(&end_key(id), &row.hub, id, Some(row.name.clone()), EndBody { by_pod: true })
     }
 
     /// Why the last end asked of a live rental failed: nothing was ended.
@@ -1846,8 +1838,8 @@ impl Machines {
         Ok(ask.filter(|ask| ask.state == AskState::Failed).map(|ask| ask.reason.unwrap_or_default()))
     }
 
-    /// Records the end under `key` (`end.wait`: once its runs' outputs land) and carries it out; one
-    /// recorded already keeps its course, unless this one stops its wait.
+    /// Records the end under `key` and carries it out immediately; one recorded already keeps its
+    /// course (reopening if a previous attempt failed).
     fn ask_end(
         self: &Arc<Self>,
         key: &str,
@@ -1872,11 +1864,7 @@ impl Machines {
         let reopened = ask.state == AskState::Failed;
         if reopened {
             self.store().reopen_ask(&ask.key).map_err(internal)?;
-        }
-        // Asked again: once more after it failed, or with its wait stopped.
-        if reopened || (!fresh && ask.state != AskState::Done && EndBody::of(&ask).wait && !end.wait) {
             self.store().rewrite_ask(&ask.key, &body).map_err(internal)?;
-            self.end_waits.notify_waiters();
         }
         // A pending end shows the machine `ending`.
         self.calcifer.machine_changed();
@@ -1887,212 +1875,11 @@ impl Machines {
         Ok(())
     }
 
-    /// Whether the end asked under `key` is still waiting for unsaved outputs (false once `--force`
-    /// cleared `wait` or the ask settled).
-    fn end_still_waits(&self, key: &str) -> bool {
-        self.store()
-            .ask(key)
-            .ok()
-            .flatten()
-            .is_some_and(|ask| EndBody::of(&ask).wait)
-    }
-
-    /// While the end asked under `key` waits for them, the outputs `name`'s runs owe this
-    /// computer; none once it no longer waits.
-    pub(crate) fn end_owes(&self, key: &str, name: &str) -> Vec<crate::outputs::Owed> {
-        match self.end_still_waits(key) {
-            true => self.calcifer.owed_on(name).unwrap_or_default(),
-            false => vec![],
-        }
-    }
-
-    /// Queries the pod in one call (`GET /v1/outputs/unsaved`) for non-ephemeral outputs not yet
-    /// marked durably saved by any client (`cl-1374` §5). Distinguishes older pre-`cl-1374` pods
-    /// (`404`/`405`), locked rental vaults (`423`), self-released pods (`machine_released`), and
-    /// unreachable/crashed pods so `cozy machine end` never deadlocks billing a dead/old/locked pod.
-    async fn pod_unsaved_outputs(&self, name: &str) -> PodUnsaved {
-        let Some(link) = self.calcifer.machine(name).ok().and_then(|(_, link, _, _)| link) else {
-            return PodUnsaved::Unreachable;
-        };
-        classify_pod_unsaved_result(link.unsaved_outputs().await)
-    }
-
-    /// Clears `body.wait` on the end ask once nothing is unsaved so `picture()` transitions from
-    /// waiting-for-outputs to shutting down.
-    fn clear_end_wait(&self, key: &str, name: &str) {
-        lock(&self.end_wait_status).remove(name);
-        if let Ok(Some(ask)) = self.store().ask(key) {
-            let mut body = EndBody::of(&ask);
-            if body.wait {
-                body.wait = false;
-                if let Ok(encoded) = serde_json::to_vec(&body) {
-                    let _ = self.store().rewrite_ask(key, &encoded);
-                }
-            }
-        }
-        self.calcifer.machine_changed();
-    }
-
-    /// Waits until nothing is unsaved on `name` (this computer's owed list PLUS the pod's unsaved
-    /// outputs from every client via `GET /v1/outputs/unsaved`), or `--force` stops the wait, or
-    /// the machine has already ended (`cl-1374` §5; Owner decision 2026-12-16, Q9–Q10).
-    ///
-    /// No clock ever destroys outputs: on a download stall or link drop while outputs are known
-    /// unsaved, the rental stays alive, logs/notifies ONCE that it is still billing, and resumes as
-    /// soon as bytes move again. Driven purely by export events and the machine watch (no periodic
-    /// polling).
-    async fn outputs_landed(&self, key: &str, name: &str) {
-        struct ClearWait<'a> {
-            machines: &'a Machines,
-            name: &'a str,
-        }
-        impl Drop for ClearWait<'_> {
-            fn drop(&mut self) {
-                lock(&self.machines.end_wait_status).remove(self.name);
-            }
-        }
-        let _clear = ClearWait { machines: self, name };
-
-        let mut events = self.calcifer.subscribe();
-        let mut machine_watch = self.calcifer.machine(name).ok().map(|(_, _, watch, _)| watch);
-        let mut tracker = EndWaitTracker::new(tokio::time::Instant::now(), END_STALL_NOTICE_AFTER);
-        let mut seen_remote_unsaved = false;
-        let mut last_remote_unsaved: Vec<v1::UnsavedOutput> = Vec::new();
-        let mut last_status_line: Option<String> = None;
-
-        loop {
-            let stopped = self.end_waits.notified();
-            if !self.end_still_waits(key) {
-                return;
-            }
-            if self
-                .store()
-                .machine(name)
-                .ok()
-                .flatten()
-                .is_some_and(|row| row.state == MachineState::Ended)
-            {
-                return;
-            }
-            let local_owed = self.calcifer.owed_on(name).unwrap_or_default();
-            let pod_answer = self.pod_unsaved_outputs(name).await;
-            if let PodUnsaved::List(ref remote) = pod_answer {
-                if !remote.is_empty() {
-                    seen_remote_unsaved = true;
-                }
-                last_remote_unsaved = remote.clone();
-            }
-
-            let (pod_reachable, pod_locked) =
-                match decide_end_wait(local_owed.is_empty(), &pod_answer, seen_remote_unsaved) {
-                    EndWaitDecision::Release => {
-                        self.clear_end_wait(key, name);
-                        return;
-                    }
-                    EndWaitDecision::ReleaseLockedWarning => {
-                        warn!(
-                            machine = name,
-                            "ending machine whose rental vault is locked (423) with no known unsaved outputs; releasing rental"
-                        );
-                        self.clear_end_wait(key, name);
-                        return;
-                    }
-                    EndWaitDecision::KeepWaiting {
-                        pod_reachable,
-                        pod_locked,
-                    } => (pod_reachable, pod_locked),
-                };
-
-            let now = tokio::time::Instant::now();
-            let summary = merge_unsaved_summary(&local_owed, &last_remote_unsaved);
-            let hourly = self.hourly(name);
-            let update = tracker.observe(&summary, pod_reachable && !pod_locked, now);
-            let status_line = match update {
-                EndWaitUpdate::StalledOnce(stalled_for) => {
-                    let line =
-                        format_stall_notice(&summary, stalled_for, pod_reachable, pod_locked, hourly);
-                    warn!(
-                        machine = name,
-                        unsaved = summary.count,
-                        other_clients = summary.other_client_count,
-                        bytes = summary.total_bytes,
-                        pod_reachable,
-                        pod_locked,
-                        "ending: {line}"
-                    );
-                    Some(line)
-                }
-                EndWaitUpdate::Resumed => {
-                    tracing::info!(
-                        machine = name,
-                        unsaved = summary.count,
-                        moved = summary.moved_bytes,
-                        "output transfer resumed while ending machine"
-                    );
-                    format_waiting_status(&local_owed, &summary)
-                }
-                EndWaitUpdate::Waiting => {
-                    if tracker.is_stalled() {
-                        last_status_line.clone()
-                    } else {
-                        format_waiting_status(&local_owed, &summary)
-                    }
-                }
-            };
-            if status_line != last_status_line {
-                match &status_line {
-                    Some(line) => {
-                        lock(&self.end_wait_status).insert(name.to_owned(), line.clone());
-                    }
-                    None => {
-                        lock(&self.end_wait_status).remove(name);
-                    }
-                }
-                last_status_line = status_line;
-                self.calcifer.machine_changed();
-            }
-
-            let notice_at = tracker.next_stall_notice();
-            tokio::select! {
-                _ = stopped => {}
-                _ = async {
-                    match notice_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
-                _ = async {
-                    match machine_watch.as_mut() {
-                        Some(watch) => {
-                            if watch.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
-                _ = async {
-                    loop {
-                        match events.recv().await {
-                            Ok((_, event)) if exports(&event) => return,
-                            Ok(_) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
-                        }
-                    }
-                } => {}
-            }
-        }
-    }
-
     /// Releases the rental at its Hub, then reads it until the Hub says it ended. A Hub that does not answer is asked again. One
     /// that does not know the rental and doesn't list it among the account's live rentals either: it's forgotten here. Else that
     /// proves nothing (`release_unconfirmed`), and one that refuses the release or this computer's sign-in ended nothing: either fails
     /// the ask, and the machine stays, showing why (`end_failed`), asked again on its backoff.
     async fn finish_end(self: Arc<Self>, ask: Ask) {
-        if let Some(name) = &ask.machine {
-            self.outputs_landed(&ask.key, name).await;
-        }
         // A rental whose end failed may still bill: it is asked again, paced, for as long as it stands and nothing else asks
         // (cl-977). An end asked again meanwhile (`machine end`) carries on in its place.
         let mut again = END_AGAIN_FIRST;
@@ -2237,292 +2024,16 @@ const END_AGAIN_FIRST: Duration = Duration::from_secs(60);
 const END_AGAIN_MOST: Duration = Duration::from_secs(30 * 60);
 /// How long a Hub may take, once it took a release, before the end shows `end_unconfirmed`: `cozy machine end`'s own wait.
 const END_UNCONFIRMED: Duration = Duration::from_secs(300);
-/// Result of querying `GET /v1/outputs/unsaved` on a rental during `cozy machine end` (`cl-1374`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PodUnsaved {
-    /// Pod answered with its exact non-ephemeral unsaved outputs across all clients.
-    List(Vec<v1::UnsavedOutput>),
-    /// Older pre-`cl-1374` pod (`404`/`405`): fall back cleanly to this computer's `owed_on`.
-    Unsupported,
-    /// Pod's encrypted rental vault is locked (`423` `machine_locked`/`project_locked`/`vault_locked`).
-    Locked,
-    /// Pod already released itself (`machine_released`).
-    Released,
-    /// Pod could not be reached (link drop, VPN reconnect, crashed/wedged pod, or transient 5xx).
-    Unreachable,
-}
-
-fn classify_pod_unsaved_result(
-    res: Result<v1::UnsavedOutputsResponse, crate::link::LinkError>,
-) -> PodUnsaved {
-    use crate::link::LinkError;
-    match res {
-        Ok(resp) => PodUnsaved::List(resp.outputs),
-        Err(LinkError::NotFound | LinkError::NoRun) => PodUnsaved::Unsupported,
-        Err(LinkError::Refused { code, .. })
-            if matches!(code.as_str(), "method_not_allowed" | "route_not_found") =>
-        {
-            PodUnsaved::Unsupported
-        }
-        Err(LinkError::Refused { code, .. })
-            if matches!(
-                code.as_str(),
-                "machine_locked" | "project_locked" | "vault_locked" | "missing_vault_scope"
-            ) =>
-        {
-            PodUnsaved::Locked
-        }
-        Err(LinkError::Released(_)) => PodUnsaved::Released,
-        Err(_) => PodUnsaved::Unreachable,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EndWaitDecision {
-    /// Release the rental cleanly now.
-    Release,
-    /// Log a warning that the rental vault is locked with no known unsaved outputs, then release.
-    ReleaseLockedWarning,
-    /// Keep the rental alive and keep waiting for unsaved outputs.
-    KeepWaiting {
-        pod_reachable: bool,
-        pod_locked: bool,
-    },
-}
-
-/// Pure decision rule for `outputs_landed` (`cl-1374` §5):
-/// - Releases on `List([])` + empty local owed, `Unsupported` (404/405 pre-`cl-1374` pod) + empty
-///   local owed, `Released`, or `Locked`/`Unreachable` when zero outputs are owed locally AND no
-///   remote unsaved outputs were observed (preventing billing deadlocks on old/locked/dead pods).
-/// - Keeps waiting whenever any output is owed locally OR previously observed unsaved remotely,
-///   even across link drops, VPN reconnects, or transient vault locks.
-fn decide_end_wait(
-    local_owed_empty: bool,
-    pod: &PodUnsaved,
-    seen_remote_unsaved: bool,
-) -> EndWaitDecision {
-    match pod {
-        PodUnsaved::List(remote) => {
-            if local_owed_empty && remote.is_empty() {
-                EndWaitDecision::Release
-            } else {
-                EndWaitDecision::KeepWaiting {
-                    pod_reachable: true,
-                    pod_locked: false,
-                }
-            }
-        }
-        PodUnsaved::Unsupported => {
-            if local_owed_empty {
-                EndWaitDecision::Release
-            } else {
-                EndWaitDecision::KeepWaiting {
-                    pod_reachable: true,
-                    pod_locked: false,
-                }
-            }
-        }
-        PodUnsaved::Released => EndWaitDecision::Release,
-        PodUnsaved::Locked => {
-            if local_owed_empty && !seen_remote_unsaved {
-                EndWaitDecision::ReleaseLockedWarning
-            } else {
-                EndWaitDecision::KeepWaiting {
-                    pod_reachable: true,
-                    pod_locked: true,
-                }
-            }
-        }
-        PodUnsaved::Unreachable => {
-            if local_owed_empty && !seen_remote_unsaved {
-                EndWaitDecision::Release
-            } else {
-                EndWaitDecision::KeepWaiting {
-                    pod_reachable: false,
-                    pod_locked: false,
-                }
-            }
-        }
-    }
-}
-
-/// How long `cozy machine end` observes zero byte progress before logging/notifying ONCE that the
-/// rental is still waiting and billing (`cl-1374` §5). NEVER releases the rental or destroys outputs.
-const END_STALL_NOTICE_AFTER: Duration = Duration::from_secs(60);
-
-/// Merged unsaved-output accounting across this computer's owed list and the pod's
-/// `GET /v1/outputs/unsaved` list (from all clients).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct UnsavedSummary {
-    /// Total unsaved outputs across this computer and other clients (deduplicated by digest).
-    count: usize,
-    /// Unsaved outputs reported by the pod that are not in this computer's owed list.
-    other_client_count: usize,
-    /// Total byte size of all unsaved outputs.
-    total_bytes: u64,
-    /// Bytes already moved into place by this computer's active exporters.
-    moved_bytes: u64,
-}
-
-fn merge_unsaved_summary(
-    local_owed: &[crate::outputs::Owed],
-    remote_unsaved: &[v1::UnsavedOutput],
-) -> UnsavedSummary {
-    let mut local_digests: std::collections::HashSet<&str> =
-        std::collections::HashSet::with_capacity(local_owed.len());
-    let mut total_bytes = 0u64;
-    let mut moved_bytes = 0u64;
-    for item in local_owed {
-        if !item.digest.is_empty() {
-            local_digests.insert(item.digest.as_str());
-        }
-        total_bytes = total_bytes.saturating_add(item.length);
-        moved_bytes = moved_bytes.saturating_add(item.moved);
-    }
-    let mut other_client_count = 0usize;
-    let mut seen_remote: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for item in remote_unsaved {
-        if !item.digest.is_empty()
-            && (local_digests.contains(item.digest.as_str())
-                || !seen_remote.insert(item.digest.as_str()))
-        {
-            continue;
-        }
-        other_client_count += 1;
-        total_bytes = total_bytes.saturating_add(item.length);
-    }
-    UnsavedSummary {
-        count: local_owed.len() + other_client_count,
-        other_client_count,
-        total_bytes,
-        moved_bytes,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EndWaitUpdate {
-    Waiting,
-    StalledOnce(Duration),
-    Resumed,
-}
-
-/// Tracks byte/output progress during `cozy machine end` strictly for logging/notifying ONCE on a
-/// stall and once on resumption (`cl-1374` §5). NEVER releases the rental or gives up outputs.
-struct EndWaitTracker {
-    last_progress_at: tokio::time::Instant,
-    last_snapshot: Option<(usize, u64)>,
-    stall_notice_after: Duration,
-    stall_notified: bool,
-}
-
-impl EndWaitTracker {
-    fn new(now: tokio::time::Instant, stall_notice_after: Duration) -> Self {
-        Self {
-            last_progress_at: now,
-            last_snapshot: None,
-            stall_notice_after,
-            stall_notified: false,
-        }
-    }
-
-    fn is_stalled(&self) -> bool {
-        self.stall_notified
-    }
-
-    fn observe(
-        &mut self,
-        summary: &UnsavedSummary,
-        pod_reachable: bool,
-        now: tokio::time::Instant,
-    ) -> EndWaitUpdate {
-        let snapshot = (summary.count, summary.moved_bytes);
-        let progressed = match self.last_snapshot {
-            None => true,
-            Some((prev_count, prev_moved)) => {
-                summary.count < prev_count
-                    || (summary.count == prev_count && summary.moved_bytes > prev_moved)
-            }
-        };
-        self.last_snapshot = Some(snapshot);
-        if progressed {
-            self.last_progress_at = now;
-            if self.stall_notified {
-                self.stall_notified = false;
-                return EndWaitUpdate::Resumed;
-            }
-        }
-        let silent_for = now.saturating_duration_since(self.last_progress_at);
-        if !self.stall_notified && (!pod_reachable || silent_for >= self.stall_notice_after) {
-            self.stall_notified = true;
-            return EndWaitUpdate::StalledOnce(silent_for);
-        }
-        EndWaitUpdate::Waiting
-    }
-
-    /// One-shot wakeup for the single stall notification; `None` once notified so the wait loop
-    /// performs zero periodic polling while stalled (`cl-1374` §5).
-    fn next_stall_notice(&self) -> Option<tokio::time::Instant> {
-        (!self.stall_notified).then(|| self.last_progress_at + self.stall_notice_after)
-    }
-}
-
-fn format_waiting_status(
-    local_owed: &[crate::outputs::Owed],
-    summary: &UnsavedSummary,
-) -> Option<String> {
-    if summary.other_client_count > 0 && local_owed.is_empty() {
-        let noun = if summary.other_client_count == 1 { "output" } else { "outputs" };
-        return Some(format!(
-            "{} {noun} ({}) from another computer not saved yet; `--force` gives them up",
-            summary.other_client_count,
-            crate::bytes(summary.total_bytes as f64)
-        ));
-    }
-    None
-}
-
-fn format_stall_notice(
-    summary: &UnsavedSummary,
-    stalled_for: Duration,
-    pod_reachable: bool,
-    pod_locked: bool,
-    hourly_micros: Option<i64>,
-) -> String {
-    let noun = if summary.count == 1 { "output" } else { "outputs" };
-    let billing = match hourly_micros {
-        Some(micros) => format!("still billing ${:.2}/h", micros as f64 / 1e6),
-        None => "still billing".to_owned(),
-    };
-    let why = if !pod_reachable {
-        "machine unreachable (reconnecting)".to_owned()
-    } else if pod_locked {
-        "rental vault is locked (waiting for unlock)".to_owned()
-    } else if summary.other_client_count > 0 && summary.other_client_count == summary.count {
-        "waiting for another computer to save them".to_owned()
-    } else {
-        let mins = (stalled_for.as_secs() / 60).max(1);
-        format!("no bytes for {mins} min")
-    };
-    let count = summary.count.max(1);
-    let size = if summary.total_bytes > 0 {
-        format!(" ({})", crate::bytes(summary.total_bytes as f64))
-    } else {
-        String::new()
-    };
-    format!("{count} {noun}{size} not saved, {why}; {billing}; `--force` gives them up")
-}
-
 /// The key a rental's end is asked under: one end per rental, asked again under the same key.
 fn end_key(rental_id: &str) -> String {
     format!("end-{rental_id}")
 }
 
-/// An end ask as recorded: whether it waits for its machine's runs' outputs to land first, and
-/// whether it passes on the machine's own release (`by_pod`) rather than this computer's end. One
-/// recorded before ends waited (an empty body) does neither.
+/// An end ask as recorded: whether it passes on the machine's own release (`by_pod`) rather than
+/// this computer's end. Legacy asks persisted with `"wait": true` deserialize cleanly and are
+/// released immediately (`Owner decision (2026-12-18)`, `cl-1430`).
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct EndBody {
-    wait: bool,
     #[serde(default)]
     by_pod: bool,
 }
@@ -2531,22 +2042,6 @@ impl EndBody {
     fn of(ask: &Ask) -> Self {
         serde_json::from_slice(&ask.body).unwrap_or_default()
     }
-}
-
-/// An event that may change what a machine's runs owe this computer: an output added, done or
-/// landed, or a run settled.
-/// Whether `event` can change an owed output or byte-transfer progress (`outputs_landed`, `cl-1374` §5).
-fn exports(event: &api::calcifer::Event) -> bool {
-    use api::calcifer::Event;
-    !matches!(
-        event,
-        Event::Log { .. }
-            | Event::Call { .. }
-            | Event::Progress { .. }
-            | Event::Waiting { .. }
-            | Event::OutputDelta { .. }
-            | Event::OutputTextDelta { .. }
-    )
 }
 
 /// One job a rental is placed for, as its Hub places it: a published function's `(package, release)` (none: local code, which the Hub
@@ -3304,235 +2799,121 @@ mod tests {
         assert_eq!(wire_explicit["image"], "strassen-cu132-custom");
     }
 
-    fn owed_item(number: u64, length: u64, moved: u64) -> crate::outputs::Owed {
-        crate::outputs::Owed {
-            number,
-            name: "image".into(),
-            index: 0,
-            length,
-            moved,
-            digest: format!("sha256:{number:064x}"),
-        }
-    }
+    /// Regression for `Owner decision (2026-12-18)` (`cl-1430`): `cozy machine end` (even without
+    /// `--force`) must proceed immediately to release a rental without blocking on an "outputs not
+    /// saved" safeguard, and legacy persisted `EndBody { "wait": true }` asks must deserialize
+    /// cleanly without stalling.
+    #[tokio::test]
+    async fn end_here_releases_rental_immediately_without_waiting_for_unsaved_outputs() {
+        use crate::store::RunJournal as _;
 
-    #[test]
-    fn end_wait_tracker_never_releases_at_5m_stall_or_30m_trickle_and_logs_once() {
-        let t0 = tokio::time::Instant::now();
-        let mut tracker = EndWaitTracker::new(t0, Duration::from_secs(60));
-        let stuck = merge_unsaved_summary(&[owed_item(1, 20 << 30, 128)], &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(&dir.path().join("cozy-home"));
+        home.open().unwrap();
+        std::fs::create_dir_all(home.calcifer()).unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let config = api::config::Config {
+            hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+            ..Default::default()
+        };
+        let machines = crate::machines::Machines::start(calcifer.clone(), home, dir.path(), &config);
 
-        // Initial observation: still waiting, schedules single one-shot stall notice.
-        assert_eq!(tracker.observe(&stuck, true, t0), EndWaitUpdate::Waiting);
-        assert_eq!(tracker.next_stall_notice(), Some(t0 + Duration::from_secs(60)));
+        // Seed a live rental machine row.
+        let rental_row = crate::store::MachineRow {
+            name: "rinslet".into(),
+            kind: MachineKind::Rental,
+            trust: crate::store::Trust::Own,
+            hub: "https://hub.example.test".into(),
+            rental_id: Some("rental-rinslet-1".into()),
+            endpoint: None,
+            key: dir.path().join("rinslet.pem"),
+            state: MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: None,
+        };
+        calcifer.store.put_machine(&rental_row).unwrap();
 
-        // At 59s: still waiting.
-        assert_eq!(
-            tracker.observe(&stuck, true, t0 + Duration::from_secs(59)),
-            EndWaitUpdate::Waiting
-        );
-
-        // At 60s: notifies ONCE (never releases!), and disables further timer wakes (zero polling).
-        assert_eq!(
-            tracker.observe(&stuck, true, t0 + Duration::from_secs(60)),
-            EndWaitUpdate::StalledOnce(Duration::from_secs(60))
-        );
-        assert!(tracker.is_stalled());
-        assert_eq!(tracker.next_stall_notice(), None);
-
-        // Even after 5 minutes (old END_OUTPUTS_STALL_TIMEOUT) and 68 minutes (past old
-        // END_OUTPUTS_MAX_WAIT 30m!), keeps waiting quietly without re-notifying or releasing!
-        assert_eq!(
-            tracker.observe(&stuck, true, t0 + Duration::from_secs(5 * 60)),
-            EndWaitUpdate::Waiting
-        );
-        assert_eq!(
-            tracker.observe(&stuck, true, t0 + Duration::from_secs(68 * 60)),
-            EndWaitUpdate::Waiting
-        );
-        assert_eq!(tracker.next_stall_notice(), None);
-
-        // When bytes move again after a 6-minute link drop, emits Resumed and re-arms stall notice.
-        let moving = merge_unsaved_summary(&[owed_item(1, 20 << 30, 4096)], &[]);
-        assert_eq!(
-            tracker.observe(&moving, true, t0 + Duration::from_secs(69 * 60)),
-            EndWaitUpdate::Resumed
-        );
-        assert!(!tracker.is_stalled());
-        assert_eq!(
-            tracker.next_stall_notice(),
-            Some(t0 + Duration::from_secs(69 * 60 + 60))
-        );
-    }
-
-    #[test]
-    fn end_wait_merges_local_and_other_clients_unsaved_outputs_without_double_counting() {
-        let local = vec![owed_item(1, 1000, 250)];
-        let remote = vec![
-            // Same digest as local[0]: deduplicated!
-            v1::UnsavedOutput {
-                run_id: "r1".into(),
-                output: "video".into(),
-                digest: local[0].digest.clone(),
-                length: 1000,
-                target: "ltx-2.5/generate".into(),
-                actor: "device-a".into(),
-            },
-            // Another computer's unsaved output: counted!
-            v1::UnsavedOutput {
-                run_id: "r2".into(),
+        // Seed a settled run on `rinslet` with an unexported (owed) output.
+        let run_id = crate::RunId::mint([0x44u8; 12]);
+        let store = calcifer.maintenance_store();
+        let new = crate::store::NewRun {
+            project: None,
+            id: run_id.clone(),
+            kind: api::calcifer::Kind::Here,
+            target: "_/flux.3/image".into(),
+            hub: None,
+            machine: Some("rinslet".into()),
+            pinned: true,
+            spec: v1::RunSpec::default(),
+            out_dir: dir.path().join("runs"),
+            warnings: vec![],
+            inputs: vec![],
+            wants: None,
+            agreed: None,
+            stays: vec![],
+            batch: String::new(),
+            job: None,
+            task: crate::store::Task::None,
+        };
+        let (_, fresh) = store.submit("idem-rinslet-1", "digest-rinslet-1", new).unwrap();
+        assert!(fresh);
+        assert!(store.mark_sent(run_id.as_str(), "rinslet").unwrap());
+        store
+            .accept(
+                run_id.as_str(),
+                "rinslet",
+                &v1::RunState {
+                    id: run_id.as_str().to_owned(),
+                    number: 1,
+                    state: "running".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let outcome = v1::Outcome {
+            status: "succeeded".into(),
+            outputs: vec![v1::Product {
                 output: "image".into(),
-                digest: format!("sha256:{:064x}", 2),
-                length: 5000,
-                target: "flux.3/image".into(),
-                actor: "device-b".into(),
-            },
-        ];
-        let summary = merge_unsaved_summary(&local, &remote);
-        assert_eq!(summary.count, 2);
-        assert_eq!(summary.other_client_count, 1);
-        assert_eq!(summary.total_bytes, 6000);
-        assert_eq!(summary.moved_bytes, 250);
-
-        let notice = format_stall_notice(&summary, Duration::from_secs(360), true, false, Some(740_000));
-        assert!(notice.contains("2 outputs"), "notice: {notice}");
-        assert!(notice.contains("still billing $0.74/h"), "notice: {notice}");
-        assert!(notice.contains("--force"), "notice: {notice}");
-
-        // Link drop / VPN reconnect (`pod_reachable == false`): notifies ONCE immediately, keeps
-        // waiting with zero periodic timers, and formats an unreachable notice with billing rate.
-        let t0 = tokio::time::Instant::now();
-        let mut tracker = EndWaitTracker::new(t0, Duration::from_secs(60));
-        assert_eq!(
-            tracker.observe(&summary, false, t0),
-            EndWaitUpdate::StalledOnce(Duration::ZERO)
-        );
-        assert_eq!(tracker.next_stall_notice(), None);
-        assert_eq!(
-            tracker.observe(&summary, false, t0 + Duration::from_secs(600)),
-            EndWaitUpdate::Waiting
-        );
-        let drop_notice = format_stall_notice(&summary, Duration::ZERO, false, false, Some(740_000));
-        assert!(drop_notice.contains("unreachable"), "drop_notice: {drop_notice}");
-        assert!(drop_notice.contains("still billing $0.74/h"), "drop_notice: {drop_notice}");
-    }
-
-    #[test]
-    fn end_wait_decision_prevents_billing_deadlocks_on_old_locked_or_dead_pods() {
-        use crate::link::LinkError;
-
-        // 1. Older pre-cl-1374 pod returning 404 or 405 -> Unsupported:
-        //    releases immediately when local_owed is empty, waits while local_owed is non-empty.
-        assert_eq!(
-            classify_pod_unsaved_result(Err(LinkError::NotFound)),
-            PodUnsaved::Unsupported
-        );
-        assert_eq!(
-            classify_pod_unsaved_result(Err(LinkError::Refused {
-                code: "method_not_allowed".into(),
-                message: "405".into(),
-                remedy: None,
-                next: vec![],
-            })),
-            PodUnsaved::Unsupported
-        );
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::Unsupported, false),
-            EndWaitDecision::Release
-        );
-        assert_eq!(
-            decide_end_wait(false, &PodUnsaved::Unsupported, false),
-            EndWaitDecision::KeepWaiting {
-                pod_reachable: true,
-                pod_locked: false,
-            }
+                index: 0,
+                rev: 1,
+                length: 1024,
+                digest: format!("sha256:{}", "c".repeat(64)),
+                media_type: "image/png".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.settle(run_id.as_str(), &outcome, 1).unwrap();
+        assert!(
+            store.has_exports_owed_on("rinslet").unwrap(),
+            "test setup must have an unexported output on rinslet"
         );
 
-        // 2. Locked rental vault returning 423 (`machine_locked` / `project_locked`) -> Locked:
-        //    releases with warning when zero outputs are known unsaved, keeps waiting when outputs
-        //    are owed locally or observed unsaved remotely.
-        assert_eq!(
-            classify_pod_unsaved_result(Err(LinkError::Refused {
-                code: "machine_locked".into(),
-                message: "locked".into(),
-                remedy: None,
-                next: vec![],
-            })),
-            PodUnsaved::Locked
-        );
-        assert_eq!(
-            classify_pod_unsaved_result(Err(LinkError::Refused {
-                code: "missing_vault_scope".into(),
-                message: "missing scope".into(),
-                remedy: None,
-                next: vec![],
-            })),
-            PodUnsaved::Locked
-        );
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::Locked, false),
-            EndWaitDecision::ReleaseLockedWarning
-        );
-        assert_eq!(
-            decide_end_wait(false, &PodUnsaved::Locked, false),
-            EndWaitDecision::KeepWaiting {
-                pod_reachable: true,
-                pod_locked: true,
-            }
-        );
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::Locked, true),
-            EndWaitDecision::KeepWaiting {
-                pod_reachable: true,
-                pod_locked: true,
-            }
+        // Ending without `--force` must NOT enter an output-wait hold!
+        let ended = machines.end_here(rental_row, false).expect("end_here succeeds");
+        assert!(ended.changed);
+        assert!(ended.abandoned.is_empty());
+        assert_eq!(ended.machine.state, MachineState::Ending);
+        assert!(
+            ended.machine.ending.is_none(),
+            "ending rental must not block on unsaved outputs (got: {:?})",
+            ended.machine.ending
         );
 
-        // 3. Crashed/wedged unreachable pod after outputs already landed locally:
-        //    releases immediately when zero outputs are owed locally and no remote unsaved outputs
-        //    were observed; keeps waiting across link drops when outputs ARE owed or observed!
-        assert_eq!(
-            classify_pod_unsaved_result(Err(LinkError::Unreachable("connection refused".into()))),
-            PodUnsaved::Unreachable
-        );
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::Unreachable, false),
-            EndWaitDecision::Release
-        );
-        assert_eq!(
-            decide_end_wait(false, &PodUnsaved::Unreachable, false),
-            EndWaitDecision::KeepWaiting {
-                pod_reachable: false,
-                pod_locked: false,
-            }
-        );
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::Unreachable, true),
-            EndWaitDecision::KeepWaiting {
-                pod_reachable: false,
-                pod_locked: false,
-            }
-        );
-
-        // 4. Live cl-1374 pod with another client's unsaved output waits until list becomes empty.
-        let other = vec![v1::UnsavedOutput {
-            run_id: "r-other".into(),
-            output: "video".into(),
-            digest: format!("sha256:{:064x}", 7),
-            length: 4096,
-            target: "_/ltx-2.5/generate".into(),
-            actor: "device-b".into(),
-        }];
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::List(other), true),
-            EndWaitDecision::KeepWaiting {
-                pod_reachable: true,
-                pod_locked: false,
-            }
-        );
-        assert_eq!(
-            decide_end_wait(true, &PodUnsaved::List(vec![]), true),
-            EndWaitDecision::Release
-        );
+        // Legacy persisted `EndBody` with `"wait": true` deserializes cleanly.
+        let legacy = Ask {
+            key: "end-legacy".into(),
+            kind: AskKind::End,
+            hub: String::new(),
+            digest: String::new(),
+            body: br#"{"wait":true,"by_pod":true}"#.to_vec(),
+            machine: None,
+            run: None,
+            state: AskState::Pending,
+            reason: None,
+        };
+        assert!(EndBody::of(&legacy).by_pod);
     }
 
     #[test]

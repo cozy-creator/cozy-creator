@@ -87,7 +87,7 @@ pub(crate) struct Machines {
     pub(crate) renders: Mutex<HashMap<String, crate::rentals::Over>>,
     /// Told when a rental appears or is ready: `any` runs may fit it.
     pub(crate) placing: Notify,
-    /// Told when an end stops waiting for its machine's outputs (`--force`).
+    /// Told when a pending rental order is stopped.
     pub(crate) end_waits: Notify,
     /// This computer's machine, started when something uses it.
     pub(crate) local: crate::local::Local,
@@ -113,9 +113,6 @@ pub(crate) struct Machines {
     /// In-flight rental key aliases being minted between `write_key` and `begin_ask`, protecting
     /// them from concurrent orphan key sweeps during `list_hubs()`.
     pub(crate) minting_rental_keys: Mutex<HashSet<String>>,
-    /// Live `cozy machine end` output-wait status per machine name (stall notice / cross-client
-    /// unsaved outputs, `cl-1374` §5). Cleared once the wait completes.
-    pub(crate) end_wait_status: Mutex<HashMap<String, String>>,
     /// Remote worker vault scopes whose lock RPC timed out or failed while a rental was unreachable;
     /// retried automatically when the machine's status stream reconnects, cleared once confirmed or ended.
     owed_scope_locks: Mutex<HashMap<String, BTreeSet<String>>>,
@@ -260,7 +257,6 @@ impl Machines {
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
-            end_wait_status: Mutex::default(),
             owed_scope_locks: Mutex::default(),
             calcifer,
         });
@@ -1228,9 +1224,8 @@ impl Machines {
     }
 
     /// Ends a rental at its Hub (`ending` until the Hub affirms it), or removes an added machine
-    /// from this controller, once the outputs of its runs have landed here: the end is recorded
-    /// at once and carried out then (`end_here`). `force` ends it now and names the outputs given
-    /// up. `local` is never ended.
+    /// from this controller immediately (`Owner decision (2026-12-18)`, `cl-1430`). `local` is
+    /// never ended.
     pub(crate) async fn end(self: &Arc<Self>, text: &str, force: bool) -> Result<Ended, Error> {
         if text.eq_ignore_ascii_case("local") {
             return Err(local_refusal());
@@ -1250,20 +1245,15 @@ impl Machines {
             });
         }
         if row.kind == MachineKind::Peer {
-            let owed = self.calcifer.owed_on(&row.name).map_err(internal)?;
             let pending = self.pending_end(&row.name)?;
-            if pending.is_none() && (force || owed.is_empty()) {
+            if pending.is_none() {
                 self.leave_peer(&row).await;
                 self.ended(&row.name, "removed from this computer");
-                let abandoned = match force {
-                    true => owed.iter().map(ToString::to_string).collect(),
-                    false => vec![],
-                };
                 let machine = self.picture(&self.row(&row.name)?)?;
                 return Ok(Ended {
                     machine,
                     changed: true,
-                    abandoned,
+                    abandoned: vec![],
                 });
             }
         }
@@ -1691,9 +1681,6 @@ impl Machines {
             .collect();
         if let Some(ask) = ending.filter(|_| row.state != MachineState::Ended) {
             machine.state = MachineState::Ending;
-            let owed = self.end_owes(&ask.key, &row.name);
-            let wait_note = lock(&self.end_wait_status).get(&row.name).cloned();
-            machine.ending = wait_note.or_else(|| (!owed.is_empty()).then(|| exporting(&owed)));
             machine.end_unconfirmed = ask.reason.clone();
         } else if let Some(failed) = self.failed_end(row)? {
             machine.end_failed = Some(failed);
@@ -3776,20 +3763,6 @@ pub(crate) fn not_found(text: &str) -> Error {
         format!("There's no machine named {text:?}."),
     )
     .next("cozy machine ls")
-}
-
-/// What an ending machine waits for: the outputs of its runs not landed here yet.
-fn exporting(owed: &[crate::outputs::Owed]) -> String {
-    let (moved, length) = (owed.iter()).fold((0, 0), |(m, l), o| (m + o.moved, l + o.length));
-    let outputs = match owed.len() {
-        1 => "1 result".to_owned(),
-        n => format!("{n} results"),
-    };
-    format!(
-        "{outputs} from its runs still downloading to this computer, {} of {}",
-        crate::bytes(moved as f64),
-        crate::bytes(length as f64)
-    )
 }
 
 pub(crate) fn internal(e: impl ToString) -> Error {
