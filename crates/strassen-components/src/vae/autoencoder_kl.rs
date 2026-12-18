@@ -4189,7 +4189,7 @@ mod tests {
             batch_norm_eps: 1e-4,
             patch_size: 2,
         };
-        let engine = Engine::cpu();
+        let engine = Engine::cpu(SmArch::Sm89);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
 
         let enc_fp16 = VaeEncoder::load(
