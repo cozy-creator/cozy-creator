@@ -137,24 +137,32 @@ export function orderTakes<
   }
 
   // Deduplicate `pending` by id and omit takes that already landed in `versions` (by id or run).
-  const activePending: Taking[] = []
+  // Separate slot-anchored pending takes (converted from a specific draft slot `vN`) from
+  // unanchored takes (e.g. CLI runs) so a rendering take NEVER jumps above higher-numbered takes
+  // or drafts (Owner decision 2026-12-18).
+  const unanchoredPending: Taking[] = []
+  const anchoredPending: Array<Taking & { slotNumber: number }> = []
   const seenPendingIds = new Set<string>()
   const pendingRuns = new Set<number>()
   for (const take of pending) {
     if (landedIds.has(take.id) || (isFiniteNumber(take.run) && landedRuns.has(take.run)) || seenPendingIds.has(take.id)) continue
     seenPendingIds.add(take.id)
-    activePending.push(take)
     if (isFiniteNumber(take.run)) pendingRuns.add(take.run)
+    if (isFiniteNumber(take.slotNumber) && take.slotNumber > 0) {
+      anchoredPending.push({ ...take, slotNumber: Math.floor(take.slotNumber) })
+    } else {
+      unanchoredPending.push(take)
+    }
   }
 
-  // `pending` arrives oldest-queued first (index 0 = oldest, last = newest click).
+  // `unanchoredPending` arrives oldest-queued first (index 0 = oldest, last = newest click).
   // Scan right-to-left so any unnumbered take queued BEFORE a later run-assigned take
   // stays anchored below that later take, while unnumbered takes at the head of the
   // queue stay at the very top in LIFO click order.
   let nextRun: number | null = null
   let beforeNextRun = 0
-  for (let i = activePending.length - 1; i >= 0; i--) {
-    const take = activePending[i]
+  for (let i = unanchoredPending.length - 1; i >= 0; i--) {
+    const take = unanchoredPending[i]
     let key: SortKey
     if (isFiniteNumber(take.run)) {
       if (nextRun === null || take.run < nextRun) {
@@ -244,12 +252,13 @@ export function orderTakes<
     }
   }
 
-  if (!drafts.length) return ordered
+  if (!drafts.length && !anchoredPending.length) return ordered
 
-  // Interleave unrendered draft takes strictly in chronological `vN` position alongside
-  // rendered/making/queued takes (Owner decision 2026-12-18): drafts keep their place
-  // instead of always floating to the top. Non-draft takes keep their exact relative order;
-  // each draft sits immediately above the first non-draft take whose floor number is lower.
+  // Interleave both unrendered drafts and slot-anchored rendering takes strictly in logical
+  // descending `vN` position alongside rendered/making/queued takes (Owner decision 2026-12-18):
+  // neither drafts nor rendering shots float above higher-numbered takes. Non-slot-anchored takes
+  // keep their exact relative order; each slot-anchored item sits immediately above the first
+  // non-slot-anchored take whose floor number is strictly lower.
   const floorNumbers = new Array<number>(ordered.length)
   let runningMax = 0
   for (let i = ordered.length - 1; i >= 0; i--) {
@@ -258,23 +267,34 @@ export function orderTakes<
     floorNumbers[i] = runningMax
   }
 
-  const sortedDrafts = [...drafts].sort(
-    (a, b) => (b.number - a.number) || ((b.createdAt ?? 0) - (a.createdAt ?? 0)),
-  )
+  type SlottedItem =
+    | { item: OrderedTake<V, D>; number: number; kindRank: number; createdAt: number }
+  const slotted: SlottedItem[] = [
+    ...anchoredPending.map((take, idx) => ({
+      item: { kind: "pending" as const, take, number: take.slotNumber },
+      number: take.slotNumber,
+      kindRank: 1,
+      createdAt: idx,
+    })),
+    ...drafts.map((draft) => ({
+      item: { kind: "draft" as const, draft, number: draft.number },
+      number: draft.number,
+      kindRank: 0,
+      createdAt: draft.createdAt ?? 0,
+    })),
+  ].sort((a, b) => (b.number - a.number) || (b.kindRank - a.kindRank) || (b.createdAt - a.createdAt))
 
   const merged: OrderedTake<V, D>[] = []
-  let draftIdx = 0
+  let slotIdx = 0
   for (let i = 0; i < ordered.length; i++) {
     const floor = floorNumbers[i]
-    while (draftIdx < sortedDrafts.length && sortedDrafts[draftIdx].number > floor) {
-      const draft = sortedDrafts[draftIdx++]
-      merged.push({ kind: "draft", draft, number: draft.number })
+    while (slotIdx < slotted.length && slotted[slotIdx].number > floor) {
+      merged.push(slotted[slotIdx++].item)
     }
     merged.push(ordered[i])
   }
-  while (draftIdx < sortedDrafts.length) {
-    const draft = sortedDrafts[draftIdx++]
-    merged.push({ kind: "draft", draft, number: draft.number })
+  while (slotIdx < slotted.length) {
+    merged.push(slotted[slotIdx++].item)
   }
 
   return merged

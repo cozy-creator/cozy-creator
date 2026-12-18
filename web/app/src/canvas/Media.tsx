@@ -911,7 +911,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
   // Its take being made, with nothing of it yet: what its words mention is behind its face.
   // An image or video being made at rest says what it's made from, in its frame (cl-940, cl-947), over what it shows; an image too, open on
   // a take of it being made (cl-945).
-  const makingMedia = (!view.ui.here || (asset?.kind === "image" && Boolean(watch && watch.number === undefined) && !view.ui.hereWords)) && (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline && onItsWay && asset.rendering == null && makes(view)
+  const makingMedia = (!view.ui.here || ((asset?.kind === "image" || asset?.kind === "video") && Boolean(watch && watch.number === undefined) && !view.ui.hereWords)) && (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline && onItsWay && asset.rendering == null && makes(view)
   const madeFrom = blank && busy && makes(view) && !asset?.timeline && !view.ui.hereWords && view.ui.viewed === undefined && !glimpse && !makingMedia && writing === undefined
   const glyph = blank && !words && !clips && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
   // On its way, its face says so whole, unless a take is looked at, a glimpse of what it's making shows or its words are being written:

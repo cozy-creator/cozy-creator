@@ -1044,7 +1044,17 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
         : undefined
   const face = faceOf(view)
   const canFlip = asset?.kind !== "image" && makes(view)
-  const editing = here && (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) ? Boolean(view.ui.hereWords) : asset?.timeline ? face === "edit" : Boolean(asset?.tool) || Boolean(view.ui.hereWords))
+  const isWatching = Boolean(watched(view))
+  // Belt-and-suspenders guard (Owner decision 2026-12-18): while watching a rendering/queued take,
+  // prompts and draft parameter controls are NEVER editable.
+  const editing =
+    here &&
+    !isWatching &&
+    (asset?.kind === "image" || (asset?.kind === "video" && !asset.timeline) || canDraftNewTake(asset)
+      ? Boolean(view.ui.hereWords)
+      : asset?.timeline
+        ? face === "edit"
+        : Boolean(asset?.tool) || Boolean(view.ui.hereWords))
   const looking = here && asset?.kind !== "image" && !view.ui.hereWords && paints(view, tools)
   // An Edit is a video editor: its cut playing in the frame, its timeline under it, its versions beside it (cl-957).
   const cut = Boolean(asset?.timeline)
@@ -1052,9 +1062,9 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
   // Asset descriptions are intentionally omitted from the UI for now (Owner decision 2026-12-18).
   const under = here && !cropping && Boolean(asset) && !cut && !failedTake && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)
   // Any other video plays on the same transport and track, its segments on it (cl-965).
-  const plays = asset?.kind === "video" && !asset.timeline && !editing && !failedTake
+  const plays = asset?.kind === "video" && !asset.timeline && !editing && !failedTake && !isWatching
   // Its fields show under it, Render first (cl-938).
-  const fielded = here && !cropping && Boolean(asset?.tool) && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing) && !looking
+  const fielded = here && !cropping && !isWatching && Boolean(asset?.tool) && (canDraftNewTake(asset) ? editing : (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)) && !looking
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
@@ -1120,13 +1130,13 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
         ) : (
           <>
             <Media view={view} name={name} cardWidth={here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
-              {here && view.ui.hereWords && editTargetImg && (
+              {here && editing && editTargetImg && (
                 <EditTargetBackdrop target={editTargetImg} savedFrame={savedEditFrame} />
               )}
-              {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : <InFrame key={activeDraftId ?? "live"} name={name} view={view} />)}
+              {here && (asset?.kind === "text" && !asset.tool ? <TextAsset name={name} view={view} /> : !isWatching ? <InFrame key={activeDraftId ?? "live"} name={name} view={view} /> : null)}
               {here && editing && view.ui.continuing && <LeadIn name={name} view={view} />}
-              {drawn && asset && !placing && view.ui.hereWords && <Corner name={name} view={view} width={width} />}
-              {here && view.ui.hereWords && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (
+              {drawn && asset && !placing && editing && <Corner name={name} view={view} width={width} />}
+              {here && editing && !cropping && savedEditFrame && !isIdentityCrop(savedEditFrame) && (
                 <div className="focus-edit-frame-pill canvas-control" data-edit-frame-active="true">
                   <span>
                     {isOutpaintRect(savedEditFrame) ? "Outpaint frame" : "Crop frame"}
@@ -1183,7 +1193,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
               {asset.kind !== "image" && !editing && <Bar view={view} name={name} />}
               {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
               {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
-              {!looking && (asset.kind !== "image" || editing) && Boolean(asset.tool) && <AssetEdit name={name} view={view} editing={editing} />}
+              {!isWatching && !looking && (canDraftNewTake(asset) ? editing : asset.kind !== "image" || editing) && Boolean(asset.tool) && <AssetEdit name={name} view={view} editing={editing} />}
               {asset.kind !== "image" && !view.ui.hereWords && <TakeName view={view} />}
               {view.ui.warned && warned ? (
                 <div className="warned-lines">

@@ -212,6 +212,8 @@ export interface Taking {
   id: string
   run?: number
   queued?: boolean
+  /** Logical take slot number (vN) inherited when a draft slot converts into a rendering take. */
+  slotNumber?: number
 }
 
 export function takingOf(node: NodeRecord): Taking[] {
@@ -219,15 +221,31 @@ export function takingOf(node: NodeRecord): Taking[] {
     ...(node.asset?.prefixes ?? []).map((held) => held.id).filter(Boolean),
     ...suppressedTakesOf(node),
   ])
+  const slotOf = (id: string) => node.ui.takeSlots?.[id]
   const listed = (node.asset?.takes ?? [])
     .filter((take) => !landed.has(take.id))
-    .map((take) => ({ id: take.id, run: take.run ?? undefined, queued: take.queued }))
+    .map((take) => {
+      const slotNumber = slotOf(take.id)
+      return {
+        id: take.id,
+        run: take.run ?? undefined,
+        queued: take.queued,
+        ...(slotNumber !== undefined ? { slotNumber } : {}),
+      }
+    })
   const known = new Set(listed.map((take) => take.id))
   return [
     ...listed,
     ...optimisticTakesOf(node)
       .filter((take) => !known.has(take.id) && !landed.has(take.id))
-      .map((take) => ({ id: take.id, queued: true })),
+      .map((take) => {
+        const slotNumber = slotOf(take.id)
+        return {
+          id: take.id,
+          queued: true,
+          ...(slotNumber !== undefined ? { slotNumber } : {}),
+        }
+      }),
   ]
 }
 
