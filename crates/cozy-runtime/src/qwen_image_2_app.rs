@@ -2035,7 +2035,9 @@ fn resize_rgba8_and_rgb8(
     for i in 0..dst_pixels {
         let a = resized_chw[dst_pixels * 3 + i].clamp(0.0, 1.0);
         let a_u8 = strassen_media::resize::RoundingMode::TiesToEven.round_f32_to_u8(a * 255.0);
-        let (r_u8, g_u8, b_u8) = if a > 1e-6 {
+        // Guard on `a_u8 > 0` (`a >= 0.5 / 255.0`) so sub-LSB Lanczos ringing on transparent
+        // pixels (`a_u8 == 0`) outputs clean `(0, 0, 0, 0)` instead of amplified RGB noise.
+        let (r_u8, g_u8, b_u8) = if a_u8 > 0 {
             let inv_a = 1.0 / a;
             (
                 strassen_media::resize::RoundingMode::TiesToEven
