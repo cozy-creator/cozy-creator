@@ -2364,9 +2364,11 @@ pub mod gpu {
                     k_seq,
                     v_seq,
                 );
-                let _ = all_done.record(comm_stream);
-                let _ = all_done.wait_on(compute_stream);
+                let rec_res = all_done.record(comm_stream);
+                let wait_res = all_done.wait_on(compute_stream);
                 qkv_res?;
+                rec_res?;
+                wait_res?;
                 let h_r = self.cross_plan.head_count(self.rank);
                 if h_r > 0 {
                     local_sdpa(
@@ -2386,9 +2388,11 @@ pub mod gpu {
                     self.o_heads.ptr(),
                     o_seq,
                 );
-                let _ = all_done.record(comm_stream);
-                let _ = all_done.wait_on(compute_stream);
+                let rec_res = all_done.record(comm_stream);
+                let wait_res = all_done.wait_on(compute_stream);
                 o_res?;
+                rec_res?;
+                wait_res?;
                 if !self
                     .synced_first_call
                     .swap(true, std::sync::atomic::Ordering::AcqRel)

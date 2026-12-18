@@ -5995,18 +5995,9 @@ type RankWorkspaceCache = Vec<(UlyssesWorkspaceKey, UlyssesRankWorkspace)>;
 #[cfg(feature = "cuda")]
 const MAX_CACHED_ULYSSES_WORKSPACES: usize = 8;
 
-/// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
-///
-/// Field declaration order enforces exact safe Rust teardown when the FINAL `Arc<NcclCliqueState>`
-/// drops (strictly after every rank thread has exited):
-/// 1. `world` drops FIRST — destroying/aborting EVERY rank's NCCL communicator while ALL ranks'
-///    `UlyssesRankWorkspace` `DeviceBuf`s and ALL ranks' CUDA primary contexts are still live
-///    (preventing peer GPU page faults / Xid errors when ranks drop in arbitrary order).
-/// 2. `workspaces` drops SECOND — returning every rank's `DeviceBuf`s via stream-ordered
-///    `varena::working::free` (fenced across `compute_stream` and any recorded `comm_stream`)
-///    only after all NCCL communicators have closed.
-/// 3. `engines` drops LAST — releasing every rank's retained CUDA primary context only after all
-///    communicators and workspace device buffers have been freed.
+/// One dedicated normal-priority CUDA stream per rank shared across ALL `UlyssesRankWorkspace`
+/// instances and collective gather calls on this clique's `ncclComm_t`, so NCCL never sees
+/// unsynchronized cross-stream collectives on the same communicator.
 #[cfg(feature = "cuda")]
 struct RankCommStream {
     stream: OwnedStream,
@@ -6014,45 +6005,59 @@ struct RankCommStream {
     all_done: SyncEvent,
 }
 
+/// Per-rank CUDA resources protected by a single mutex to prevent lock-order inversions and
+/// guarantee that `workspaces` never outlive `comm_stream`, and neither outlives `engine`.
+///
+/// Field declaration order enforces safe drop order:
+/// 1. `workspaces` drops FIRST (freeing `DeviceBuf`s while `comm_stream` and `engine` live).
+/// 2. `comm_stream` drops SECOND (sealing/retiring/destroying the stream while `engine` lives).
+/// 3. `engine` drops LAST (releasing the retained CUDA primary context).
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct RankState {
+    workspaces: RankWorkspaceCache,
+    comm_stream: Option<RankCommStream>,
+    engine: Option<Arc<Engine>>,
+}
+
+/// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
+///
+/// Field declaration order enforces exact safe Rust teardown when the FINAL `Arc<NcclCliqueState>`
+/// drops (strictly after every rank thread has exited):
+/// 1. `world` drops FIRST — destroying/aborting EVERY rank's NCCL communicator while ALL ranks'
+///    `UlyssesRankWorkspace` `DeviceBuf`s, `comm_stream`s, and CUDA primary contexts are still live
+///    (preventing peer GPU page faults / Xid errors when ranks drop in arbitrary order).
+/// 2. Each rank's `RankState` drops SECOND in order: `workspaces` → `comm_stream` → `engine`, with
+///    that rank's retained CUDA primary context pushed onto the calling thread.
 #[cfg(feature = "cuda")]
 struct NcclCliqueState {
     world: Option<CliqueWorldHandle>,
-    workspaces: Vec<Mutex<RankWorkspaceCache>>,
-    /// One dedicated normal-priority CUDA stream per rank shared across ALL `UlyssesRankWorkspace`
-    /// instances and collective gather calls on this clique's `ncclComm_t`, so NCCL never sees
-    /// unsynchronized cross-stream collectives on the same communicator.
-    ///
-    /// Declared AFTER `workspaces` (and dropped after `workspaces` in `Drop`) so every workspace
-    /// `DeviceBuf` frees while the shared `comm_stream` is still alive.
-    comm_streams: Vec<Mutex<Option<RankCommStream>>>,
-    engines: Vec<Mutex<Option<Arc<Engine>>>>,
+    ranks: Vec<Mutex<RankState>>,
     poisoned: AtomicBool,
 }
 
 #[cfg(feature = "cuda")]
 impl Drop for NcclCliqueState {
     fn drop(&mut self) {
-        // 1. Close every rank's NCCL communicator FIRST while all workspace buffers & contexts live.
+        // 1. Close every rank's NCCL communicator FIRST while all workspace buffers, streams &
+        //    contexts remain live.
         drop(self.world.take());
-        // 2. Drop each rank's workspace (`DeviceBuf`, `OwnedStream`, `SyncEvent`) BEFORE destroying
-        //    its shared `comm_stream`, with that rank's retained CUDA primary context pushed onto
-        //    the calling thread so `varena::working::free` / `seal_stream`, `cuStreamDestroy_v2`,
-        //    and `cuEventDestroy_v2` target the owning GPU.
-        for ((ws_lock, cs_lock), eng_lock) in self
-            .workspaces
-            .iter()
-            .zip(self.comm_streams.iter())
-            .zip(self.engines.iter())
-        {
-            let eng_guard = eng_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ctx = eng_guard
-                .as_ref()
-                .and_then(|e| e.cuda_inner().ok())
-                .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
-            ws_lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            *cs_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // 2. Drop each rank's workspaces (`DeviceBuf`, `SyncEvent`) BEFORE destroying its shared
+        //    `comm_stream`, and release `engine` LAST, with that rank's retained CUDA primary
+        //    context pushed onto the calling thread.
+        for rank_lock in &self.ranks {
+            let mut rank = rank_lock.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let _ctx = rank
+                    .engine
+                    .as_ref()
+                    .and_then(|e| e.cuda_inner().ok())
+                    .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
+                rank.workspaces.clear();
+                rank.comm_stream = None;
+            }
+            rank.engine = None;
         }
-        // 3. `self.engines` drops LAST, releasing each rank's retained CUDA primary context.
     }
 }
 
@@ -6145,9 +6150,7 @@ impl ProcessGroup {
             let world_size = world.world_size();
             let clique = Arc::new(NcclCliqueState {
                 world: Some(CliqueWorldHandle::Owned(Box::new(world))),
-                workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
-                comm_streams: (0..world_size).map(|_| Mutex::new(None)).collect(),
-                engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
+                ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
                 poisoned: AtomicBool::new(false),
             });
             Ok((0..world_size)
@@ -6181,9 +6184,7 @@ impl ProcessGroup {
         }
         let clique = Arc::new(NcclCliqueState {
             world: Some(CliqueWorldHandle::Shared(world)),
-            workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
-            comm_streams: (0..world_size).map(|_| Mutex::new(None)).collect(),
-            engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
+            ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
             poisoned: AtomicBool::new(false),
         });
         Ok(Arc::new(Self {
@@ -6199,23 +6200,15 @@ impl ProcessGroup {
     pub fn clear_workspaces(&self) {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique {
-            let mut eng_guard = clique.engines[self.rank]
+            let mut rank = clique.ranks[self.rank]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let trim_dev = {
-                let cuda_opt = eng_guard.as_ref().and_then(|e| e.cuda_inner().ok());
+                let cuda_opt = rank.engine.as_ref().and_then(|e| e.cuda_inner().ok());
                 let _ctx = cuda_opt.and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
-                let had_ws = {
-                    let mut ws = clique.workspaces[self.rank]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let non_empty = !ws.is_empty();
-                    ws.clear();
-                    non_empty
-                };
-                *clique.comm_streams[self.rank]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let had_ws = !rank.workspaces.is_empty();
+                rank.workspaces.clear();
+                rank.comm_stream = None;
                 if had_ws {
                     cuda_opt.map(|cuda| cuda.device)
                 } else {
@@ -6225,7 +6218,7 @@ impl ProcessGroup {
             if let Some(dev) = trim_dev {
                 let _ = varena::trim_working(dev);
             }
-            *eng_guard = None;
+            rank.engine = None;
         }
     }
 
@@ -6382,42 +6375,38 @@ impl ProcessGroup {
                     .into(),
             )
         })?;
-        let comm_stream_handle = {
-            let mut cs_slot = clique.comm_streams[self.rank]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cs_slot.is_none() {
-                *cs_slot = Some(RankCommStream {
-                    stream: rt.create_non_blocking_stream()?,
-                    inputs_ready: rt.create_sync_event()?,
-                    all_done: rt.create_sync_event()?,
-                });
-            }
-            cs_slot.as_ref().expect("initialized above").stream.handle()
-        };
-        let mut ws_cache = clique.workspaces[self.rank]
+        let mut rank_state = clique.ranks[self.rank]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let ws_idx = if let Some(pos) = ws_cache.iter().position(|(k, _)| *k == key) {
-            if pos + 1 < ws_cache.len() {
-                let entry = ws_cache.remove(pos);
-                ws_cache.push(entry);
+        if rank_state
+            .engine
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, engine))
+        {
+            rank_state.engine = Some(Arc::clone(engine));
+        }
+        if rank_state.comm_stream.is_none() {
+            rank_state.comm_stream = Some(RankCommStream {
+                stream: rt.create_non_blocking_stream()?,
+                inputs_ready: rt.create_sync_event()?,
+                all_done: rt.create_sync_event()?,
+            });
+        }
+        let comm_stream_handle = rank_state
+            .comm_stream
+            .as_ref()
+            .expect("initialized above")
+            .stream
+            .handle();
+        let ws_idx = if let Some(pos) = rank_state.workspaces.iter().position(|(k, _)| *k == key) {
+            if pos + 1 < rank_state.workspaces.len() {
+                let entry = rank_state.workspaces.remove(pos);
+                rank_state.workspaces.push(entry);
             }
-            ws_cache.len() - 1
+            rank_state.workspaces.len() - 1
         } else {
-            {
-                let mut eng_slot = clique.engines[self.rank]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if eng_slot
-                    .as_ref()
-                    .is_none_or(|prev| !Arc::ptr_eq(prev, engine))
-                {
-                    *eng_slot = Some(Arc::clone(engine));
-                }
-            }
-            if ws_cache.len() >= MAX_CACHED_ULYSSES_WORKSPACES {
-                ws_cache.remove(0);
+            if rank_state.workspaces.len() >= MAX_CACHED_ULYSSES_WORKSPACES {
+                rank_state.workspaces.remove(0);
             }
             let cross_plan = UlyssesCrossPlan::new(
                 self.world_size,
@@ -6438,10 +6427,10 @@ impl ProcessGroup {
             // executing an earlier pipelined exchange.
             cuda.driver.synchronize_stream(comm_stream_handle)?;
             ws.prepare_cudnn_sdpa_bf16(cuda.ops());
-            ws_cache.push((key, ws));
-            ws_cache.len() - 1
+            rank_state.workspaces.push((key, ws));
+            rank_state.workspaces.len() - 1
         };
-        let (_, ref ws) = ws_cache[ws_idx];
+        let (_, ref ws) = rank_state.workspaces[ws_idx];
         ws.ulysses_execute_with_local_sdpa(
             &rt,
             Some(&comm),
@@ -6459,44 +6448,54 @@ impl ProcessGroup {
     fn run_on_rank_comm_stream<F>(
         &self,
         clique: &NcclCliqueState,
+        engine: &Arc<Engine>,
         cuda: &CudaEngineInner,
         f: F,
     ) -> Result<()>
     where
         F: FnOnce(StreamHandle) -> Result<()>,
     {
-        let mut cs_slot = clique.comm_streams[self.rank]
+        let mut rank_state = clique.ranks[self.rank]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if cs_slot.is_none() {
+        if rank_state
+            .engine
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, engine))
+        {
+            rank_state.engine = Some(Arc::clone(engine));
+        }
+        if rank_state.comm_stream.is_none() {
             let rt = cuda.runtime.try_lock().map_err(|_| {
                 Error::Schedule(
                     "cannot initialize NCCL comm_stream while CUDA graph capture holds runtime lock"
                         .into(),
                 )
             })?;
-            *cs_slot = Some(RankCommStream {
+            rank_state.comm_stream = Some(RankCommStream {
                 stream: rt.create_non_blocking_stream()?,
                 inputs_ready: rt.create_sync_event()?,
                 all_done: rt.create_sync_event()?,
             });
         }
-        let rcs = cs_slot.as_ref().expect("initialized above");
+        let rcs = rank_state.comm_stream.as_ref().expect("initialized above");
         let compute_stream = cuda.compute_stream();
         let comm_stream = rcs.stream.handle();
         rcs.inputs_ready.record(compute_stream)?;
         rcs.inputs_ready.wait_on(comm_stream)?;
         let res = f(comm_stream);
-        let _ = rcs.all_done.record(comm_stream);
-        let _ = rcs.all_done.wait_on(compute_stream);
-        res
+        let rec_res = rcs.all_done.record(comm_stream);
+        let wait_res = rcs.all_done.wait_on(compute_stream);
+        res?;
+        rec_res?;
+        wait_res
     }
 
     /// Gather equal-sized per-rank sequence shards on CUDA via `ncclAllGather`.
     #[cfg(feature = "cuda")]
     pub(crate) fn all_gather_bytes(
         &self,
-        engine: &Engine,
+        engine: &Arc<Engine>,
         send_va: CuDevicePtr,
         recv_va: CuDevicePtr,
         send_bytes: usize,
@@ -6504,7 +6503,7 @@ impl ProcessGroup {
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
         let (clique, comm) = self.live_clique_and_comm()?;
-        self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+        self.run_on_rank_comm_stream(&clique, engine, cuda, |stream| {
             comm.all_gather(send_va, recv_va, send_bytes, NcclDataType::Uint8, stream)
         })
     }
@@ -6516,7 +6515,7 @@ impl ProcessGroup {
     #[cfg(feature = "cuda")]
     pub(crate) fn gather_bytes_ragged(
         &self,
-        engine: &Engine,
+        engine: &Arc<Engine>,
         send_va: Option<CuDevicePtr>,
         send_bytes: usize,
         rank_byte_counts: &[usize],
@@ -6572,7 +6571,7 @@ impl ProcessGroup {
                 .enumerate()
                 .any(|(peer, &b)| peer != dst_rank && b > 0);
             if any_peer_recv {
-                self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+                self.run_on_rank_comm_stream(&clique, engine, cuda, |stream| {
                     comm.group(|c| {
                         for (peer, &bytes) in rank_byte_counts.iter().enumerate() {
                             if peer == dst_rank || bytes == 0 {
@@ -6594,7 +6593,7 @@ impl ProcessGroup {
             let src_base = send_va.ok_or_else(|| {
                 Error::Config("gather_bytes_ragged sender rank missing send buffer".into())
             })?;
-            self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+            self.run_on_rank_comm_stream(&clique, engine, cuda, |stream| {
                 comm.group(|c| c.send(src_base, send_bytes, NcclDataType::Uint8, dst_rank, stream))
             })?;
         }
@@ -6606,7 +6605,7 @@ impl ProcessGroup {
     #[cfg(feature = "cuda")]
     pub(crate) fn all_gather_bytes_ragged(
         &self,
-        engine: &Engine,
+        engine: &Arc<Engine>,
         send_va: Option<CuDevicePtr>,
         send_bytes: usize,
         rank_byte_counts: &[usize],
@@ -6652,7 +6651,7 @@ impl ProcessGroup {
                 .enumerate()
                 .any(|(peer, &b)| peer != self.rank && b > 0);
         if any_p2p {
-            self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+            self.run_on_rank_comm_stream(&clique, engine, cuda, |stream| {
                 comm.group(|c| {
                     for (peer, &peer_bytes) in rank_byte_counts.iter().enumerate() {
                         if peer == self.rank {
