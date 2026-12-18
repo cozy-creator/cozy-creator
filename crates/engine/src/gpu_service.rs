@@ -60,6 +60,9 @@ pub(crate) struct ModelGrant {
     pub release: String,
     pub lane: String,
     pub manifest: String,
+    /// Exact resolved commit tree (`sha256:<hex>`), when known, so commit side-file tables are
+    /// bound to the exact commit rather than guessed from refs (`tfs-313` / TV-2).
+    pub tree: Option<String>,
     pub components: Vec<String>,
     /// The LoRAs its model carries, when `manifest` is their adapter view.
     pub adapted: Option<Adapted>,
@@ -4509,6 +4512,7 @@ impl Pool {
                     model_parameter_name: parameter.clone(),
                     components,
                     snapshot: grant.manifest.clone(),
+                    tree: grant.tree.clone(),
                     release: format!("{}@{}", installed.package, installed.release),
                     package: installed.package.clone(),
                     model: format!("{}@{}", grant.model, grant.release),
@@ -11992,6 +11996,7 @@ if __name__ == "__main__":
                     components: vec!["transformer".into()],
                     store: String::new(),
                     snapshot: "sha256:1111".into(),
+                    tree: None,
                     release: "1.0".into(),
                     package: "acme/pkg".into(),
                     model: "acme/model@1.0".into(),

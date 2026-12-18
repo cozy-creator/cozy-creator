@@ -417,16 +417,26 @@ pub(crate) fn chunks_of(id: &str, header: &tensorfs::format::Header, components:
 
 /// The checkpoint `id` names, held here (its structure; chunks may be absent): a header, a
 /// commit's (a run's checkpoint output names its commit), or a view this process keeps.
+///
+/// When `id` names a bare header rather than a commit tree, resolves it once via `Pulled::of` to
+/// its commit tree so commit side-file tables (`tables/index.json`) stay bound to the pulled
+/// commit while `Store::checkpoint(header)` itself attaches no guessed repo files (`tfs-313` /
+/// TV-2).
 pub(crate) fn checkpoint(store: &Store, id: &str) -> io::Result<tensorfs::store::Checkpoint> {
     if let Some(view) = view(id) {
         return store.view(&view.header, &view.own).map_err(io_error);
     }
     let object = held(store, id)?;
     match store.tree(&object) {
-        Ok(_) => store.at_checkpoint(&object),
-        Err(_) => store.checkpoint(&object),
+        Ok(_) => store.at_checkpoint(&object).map_err(io_error),
+        Err(_) => {
+            if let Some(pulled) = crate::held_models::Pulled::of(store, &object)? {
+                store.at_checkpoint(&pulled.tree).map_err(io_error)
+            } else {
+                store.checkpoint(&object).map_err(io_error)
+            }
+        }
     }
-    .map_err(io_error)
 }
 
 /// The chunks and assets `components` read (all components when empty), each once, that the
@@ -796,7 +806,6 @@ mod tests {
         // Roots pins objects with a single TensorFS Hold.
         let mut roots = Roots::default();
         roots.add(&store, std::slice::from_ref(&blob)).unwrap();
-        assert!(store.is_held(&blob.sha256));
 
         // Backdate blob and register a cache lane; engine reclaim::frees MUST refuse to evict it.
         store.used(&blob.sha256, [&blob]).unwrap();
@@ -842,7 +851,16 @@ mod tests {
 
         // Dropping Roots releases its Hold so GC reclaims the blob cleanly.
         drop(roots);
-        assert!(!store.is_held(&blob.sha256));
+        assert!(
+            store
+                .room()
+                .unwrap()
+                .lanes
+                .iter()
+                .find(|l| l.keeps(&blob.sha256))
+                .is_none_or(|l| l.holders.is_empty()),
+            "dropping Roots must release its Hold"
+        );
         platform::durable::set_times(
             &store.root().join("uses").join(&blob.sha256),
             std::fs::FileTimes::new().set_modified(old),

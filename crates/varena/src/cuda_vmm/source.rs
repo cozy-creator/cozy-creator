@@ -34,6 +34,15 @@ pub trait Source: Send + Sync + 'static {
     /// Invoked strictly outside all `varena` locks while `pin` guarantees the region's GPU pages
     /// remain mapped and untouched. Only called for regions with
     /// [`Region::set_evict_capture_needed`] set to `true` (e.g. copy-on-write GPU-baked overlays).
+    ///
+    /// # Synchronization and error contract (`tfs-313` / TV-5)
+    /// - Returning `Ok(())` certifies that every GPU D2H copy or kernel reading `pin` has already
+    ///   completed on the host (e.g., via [`Pin::copy_to_host_on_stream`] or `cuStreamSynchronize`)
+    ///   and that no asynchronous GPU work will continue reading `pin` after this call returns.
+    ///   `varena` immediately clears `evict_capture_needed` and allows the region's physical pages
+    ///   to be unmapped and reused.
+    /// - Returning `Err(_)` preserves `evict_capture_needed` and keeps the region resident (leaving
+    ///   reclaim to select another victim rather than discarding uncaptured live GPU state).
     fn capture_before_evict(&self, _pin: &Pin) -> Result<()> {
         Ok(())
     }

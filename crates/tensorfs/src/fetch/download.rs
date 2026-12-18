@@ -2236,7 +2236,8 @@ impl Shared {
             };
             match &here {
                 Location::File(path) => {
-                    task.write_back.store(true, Ordering::Release);
+                    // Directory/file origins carry no Hub publicity declaration; never write back
+                    // to the shared datacenter volume by default (tfs-309 / TV-8).
                     match self.read_file(task, &admission, path.clone(), None).await {
                         FileRead::Done => {}
                         FileRead::Absent => return refuse(Code::REF_NOT_FOUND, format!("{}: absent", path.display())),
@@ -2246,9 +2247,8 @@ impl Shared {
                 }
                 http => {
                     let http = http.http().expect("a URL location");
-                    if let Some(public) = http.public {
-                        task.write_back.store(public, Ordering::Release);
-                    }
+                    task.write_back
+                        .store(http.public == Some(true), Ordering::Release);
                     self.ranges(task, &admission, &http, &mut permit).await?;
                 }
             }

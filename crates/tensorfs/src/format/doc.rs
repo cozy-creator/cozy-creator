@@ -29,20 +29,22 @@ struct RefWire {
 impl TryFrom<RefWire> for ObjectRef {
     type Error = Error;
     fn try_from(w: RefWire) -> Result<Self> {
-        if !is_digest(&w.sha256) {
-            return invalid(format!(
-                "sha256 {:?} is not 64 lowercase hex digits",
-                w.sha256
-            ));
-        }
-        Ok(ObjectRef {
-            sha256: w.sha256,
-            length: w.length,
-        })
+        ObjectRef::new(w.sha256, w.length)
     }
 }
 
 impl ObjectRef {
+    /// Construct a validated `ObjectRef`, rejecting digests that are not 64 lowercase hex digits.
+    pub fn new(sha256: impl Into<String>, length: u64) -> Result<ObjectRef> {
+        let sha256 = sha256.into();
+        if !is_digest(&sha256) {
+            return invalid(format!(
+                "sha256 {sha256:?} is not 64 lowercase hex digits"
+            ));
+        }
+        Ok(ObjectRef { sha256, length })
+    }
+
     pub fn of(bytes: &[u8]) -> ObjectRef {
         let digest = Sha256::digest(bytes);
         let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -57,10 +59,20 @@ impl ObjectRef {
         format!("sha256:{}", self.sha256)
     }
 
-    /// The object's key in a store or static origin.
-    pub fn key(&self) -> String {
+    /// The object's key in a store or static origin (`blobs/<aa>/<bb>/<sha256>`), rejecting
+    /// malformed digests (`tfs-313` / TV-9).
+    pub fn try_key(&self) -> Result<String> {
         let h = &self.sha256;
-        format!("blobs/{}/{}/{h}", &h[..2], &h[2..4])
+        if !is_digest(h) {
+            return invalid(format!("sha256 {h:?} is not 64 lowercase hex digits"));
+        }
+        Ok(format!("blobs/{}/{}/{h}", &h[..2], &h[2..4]))
+    }
+
+    /// The object's key in a store or static origin. Never panics on malformed digests and never
+    /// emits path-traversal segments (prefer [`ObjectRef::try_key`] in fallible paths).
+    pub fn key(&self) -> String {
+        self.try_key().unwrap_or_else(|_| "blobs/invalid".to_owned())
     }
 }
 

@@ -28,6 +28,8 @@ use crate::format::{Header, ObjectRef, Model};
 
 /// Under `uses/`: the headers of the checkpoints only a guess brought (`Store::guess`).
 pub(super) const GUESSED: &str = ".guessed";
+/// Upper bound for waiting on concurrent readers holding the shared GC fence (`tfs-313` / TV-1).
+const FENCE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Digests kept while a holder is alive (`holds/<pid>-<n>` under an exclusive lock).
 /// Dropping the `Hold` unlinks its hold file cleanly so non-GC stores (`origin`) never leak
@@ -187,8 +189,9 @@ pub(crate) fn try_collect(store: &Store) -> Result<Option<Fence>> {
     }
 }
 
-/// The fence for a collection that bytes wait on: blocks on the lock itself until readers let go
-/// (released by the kernel when a holder exits); never waits on a fence this thread holds itself.
+/// The fence for a collection that bytes wait on: waits up to [`FENCE_DEADLINE`] until readers
+/// let go (released by the kernel when a holder exits); never waits on a fence this thread holds
+/// itself. Returns `Ok(None)` if this thread holds a fence or the deadline expires.
 pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
     lock_fence(store)
 }
@@ -199,11 +202,36 @@ fn lock_fence(store: &Store) -> Result<Option<Fence>> {
     }
     let file = fence_file(store)?;
     let began = Instant::now();
-    file.lock().map_err(fail("lock", store.root()))?;
-    if began.elapsed() >= Duration::from_millis(100) {
-        tracing::info!("tensorfs: making room in {} waited {} ms for its readers", store.root.display(), began.elapsed().as_millis());
+    let mut backoff = Duration::from_millis(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                if began.elapsed() >= Duration::from_millis(100) {
+                    tracing::info!(
+                        "tensorfs: making room in {} waited {} ms for its readers",
+                        store.root.display(),
+                        began.elapsed().as_millis()
+                    );
+                }
+                return Ok(Some(Fence::new(&store.root, file)));
+            }
+            Err(TryLockError::WouldBlock) => {
+                let elapsed = began.elapsed();
+                if elapsed >= FENCE_DEADLINE {
+                    tracing::warn!(
+                        "tensorfs: exclusive GC fence in {} timed out after {} ms",
+                        store.root.display(),
+                        elapsed.as_millis()
+                    );
+                    return Ok(None);
+                }
+                let remaining = FENCE_DEADLINE - elapsed;
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(Duration::from_millis(50));
+            }
+            Err(TryLockError::Error(e)) => return Err(fail("lock", store.root())(e)),
+        }
     }
-    Ok(Some(Fence::new(&store.root, file)))
 }
 
 /// Exclusive collection/removal fence: blocks on concurrent readers until they finish, while a
@@ -265,12 +293,6 @@ pub(super) struct Use {
 impl Store {
     pub fn hold(&self, objects: &[ObjectRef]) -> Result<Arc<Hold>> {
         Hold::new(self, objects.iter().map(|o| o.sha256.clone()))
-    }
-
-    /// True if `sha256` is currently pinned by any live hold, header file root, or `local/` ref.
-    pub fn is_held(&self, sha256: &str) -> bool {
-        let sha = sha256.trim().strip_prefix("sha256:").unwrap_or(sha256.trim());
-        self.holders_except(None, false).is_ok_and(|holders| holders.contains_key(sha))
     }
 
     /// Records a use of `objects` under `name` (a digest): they and `snapshots/<name>/` stay for
@@ -345,7 +367,7 @@ impl Store {
     /// A targeted removal releases its own local ref, but no other retention source.
     /// `reap` MUST only be `true` under the exclusive GC fence; read-only callers (such as
     /// `Store::room`) pass `reap = false` so they never unlink live holds racing `Hold::new`.
-    pub(super) fn holders_except(&self, removed_ref: Option<&str>, reap: bool) -> Result<HashMap<String, BTreeSet<u32>>> {
+    pub(crate) fn holders_except(&self, removed_ref: Option<&str>, reap: bool) -> Result<HashMap<String, BTreeSet<u32>>> {
         let mut roots: HashMap<String, BTreeSet<u32>> = HashMap::new();
         let mut root = |digest: String, pid: u32| {
             roots.entry(digest).or_default().insert(pid);
@@ -447,53 +469,67 @@ impl Store {
         if short()? == 0 {
             return Ok(true);
         }
-        let mut collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
-        // Judged again once another's collection ends: what it freed was for its own bytes.
-        if short()? > 0 {
-            // The machine's garbage goes before any model (`on_short`).
-            let reclaim = || -> Result<bool> {
-                Ok(match (self.reclaim.get(), short()?) {
-                    (Some(reclaim), 1..) => (reclaim.0)(incoming),
-                    _ => false,
-                })
+        // The machine's garbage goes before any model (`on_short`). Runs strictly outside both
+        // `gc.lock` and `self.collections` because `on_short` calls `Store::room()` (shared
+        // `gc.lock`), keeping the lock hierarchy strictly one-way (`gc.lock` -> `self.collections`).
+        let reclaim = || -> Result<bool> {
+            Ok(match (self.reclaim.get(), short()?) {
+                (Some(reclaim), 1..) => (reclaim.0)(incoming),
+                _ => false,
+            })
+        };
+        let ended = reclaim()?;
+        // Acquire the exclusive GC fence BEFORE `self.collections` (never wait on `gc.lock` while
+        // holding `self.collections`, preventing AB-BA deadlocks with concurrent shared-fence
+        // holders; TV-1).
+        let run_upkeep = |wait: bool| -> Result<(bool, bool)> {
+            let fence = if wait { collect_fence(self)? } else { try_collect(self)? };
+            let Some(_gc) = fence else {
+                return Ok((true, short()? == 0));
             };
-            let ended = reclaim()?;
-            // Bytes coming in wait for the fence; a checkpoint's open (none coming) never does.
-            let fence = if incoming > 0 && short()? > 0 { collect_fence(self)? } else { try_collect(self)? };
-            let mut held_off = fence.is_none();
-            if let Some(_gc) = fence {
+            let mut collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
+            // Judged again once another's collection ends: what it freed was for its own bytes.
+            if short()? > 0 {
                 // A store GC cannot walk (a ref or header of another format) keeps all it holds.
                 if let Err(e) = self.upkeep(&short) {
                     tracing::warn!("tensorfs: cache upkeep skipped: {e}");
                 }
+                *collections += 1;
             }
-            // Still short, the last lever: idle executors holding what's left end (`on_short`). It returns once what they
-            // held has left the store's holds (their processes exited), so one collection after it takes all of it.
-            if incoming > 0 && !ended {
-                reclaim()?;
-            }
-            // What let go since that collection (that reclaim's, or an executor's model another's reclaim let go, tfs-303) is
-            // taken once more before bytes coming in are judged (e2e 44076270523: refused 0.3 MiB short beside 1.2 GB nothing held).
-            if incoming > 0 && short()? > 0 {
-                let fence = collect_fence(self)?;
-                held_off = fence.is_none();
-                if fence.is_some() {
-                    if let Err(e) = self.upkeep(&short) {
-                        tracing::warn!("tensorfs: cache upkeep skipped: {e}");
-                    }
-                }
-            }
-            if incoming > 0 && short()? > 0 {
-                let why = if held_off { "its readers held off the collection" } else { "what's left is in use" };
-                tracing::warn!("tensorfs: {} doesn't fit in {} ({} short): {why}", super::gc::size(incoming), self.root.display(), super::gc::size(short()?));
-            }
-            *collections += 1;
+            // Judged under both the fence and `collections` lock, as the collection was: read
+            // after it, another admit's bytes taken meanwhile made a fit that needed nothing
+            // collected look short, and it was refused with an idle model left to go (e2e disk
+            // 43982726077). The next admit collects for what this one takes.
+            let fits = short()? == 0;
+            drop(collections);
+            Ok((false, fits))
+        };
+
+        let mut held_off = false;
+        let mut fits = short()? == 0;
+        if !fits {
+            // Bytes coming in wait for the fence; a checkpoint's open (none coming) never does.
+            let (was_held_off, now_fits) = run_upkeep(incoming > 0)?;
+            held_off = was_held_off;
+            fits = now_fits;
         }
-        // Judged under the lock, as the collection was: read after it, another admit's bytes taken meanwhile made a fit that
-        // needed nothing collected look short, and it was refused with an idle model left to go (e2e disk 43982726077:
-        // 0.2 MiB short, e2e/disk-3 evicted 1.8 s later for the next admit). The next admit collects for what this one takes.
-        let fits = short()? == 0;
-        drop(collections);
+        // Still short, the last lever: idle executors holding what's left end (`on_short`). It returns once what they
+        // held has left the store's holds (their processes exited), so one collection after it takes all of it.
+        if !fits && incoming > 0 && !ended {
+            reclaim()?;
+            fits = short()? == 0;
+        }
+        // What let go since that collection (that reclaim's, or an executor's model another's reclaim let go, tfs-303) is
+        // taken once more before bytes coming in are judged (e2e 44076270523: refused 0.3 MiB short beside 1.2 GB nothing held).
+        if !fits && incoming > 0 {
+            let (was_held_off, now_fits) = run_upkeep(true)?;
+            held_off = was_held_off;
+            fits = now_fits;
+        }
+        if !fits && incoming > 0 {
+            let why = if held_off { "its readers held off the collection" } else { "what's left is in use" };
+            tracing::warn!("tensorfs: {} doesn't fit in {} ({} short): {why}", super::gc::size(incoming), self.root.display(), super::gc::size(short()?));
+        }
         Ok(fits)
     }
 
@@ -505,14 +541,15 @@ impl Store {
             return Ok(Collected::default());
         }
         let short = || shortfall(&self.root, incoming);
-        let mut collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
-        // Blocks on readers taking holds so what they hold is judged; fails only if this thread holds a fence.
+        // Strict lock order: exclusive GC fence BEFORE `self.collections` (TV-1).
+        // Waits on readers taking holds so what they hold is judged; fails if this thread holds a fence.
         let Some(_fence) = collect_fence(self)? else {
             return Err(fail("make room in", self.root())(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "model data is in use on this thread; retry after current work finishes",
             )));
         };
+        let mut collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = Collected::default();
         if short()? > 0 {
             self.drop_partials()?;

@@ -303,13 +303,16 @@ impl Endpoint {
         if object.length > DOCUMENT_BYTES as u64 {
             return refuse(Code::SIZE_CAP, format!("{}: {} B is not a document", object.id(), object.length));
         }
+        let key = object
+            .try_key()
+            .map_err(|e| Refusal { code: Code::MALFORMED_DIGEST, detail: e.to_string() })?;
         let bytes = match &self.at {
             At::Dir(root, _) => {
-                let path = root.join(object.key());
+                let path = root.join(&key);
                 fs::read(&path).map_err(|e| crate::err::classify_io(path.display().to_string(), e))?
             }
             At::Http(base) => {
-                let url = format!("{base}/{}", object.key());
+                let url = format!("{base}/{key}");
                 let mut body = Vec::new();
                 let mut sink = |at: u64, frame: &[u8]| {
                     body.truncate(at as usize);
@@ -338,7 +341,10 @@ impl Endpoint {
     /// reached.
     pub async fn read(&self, object: &ObjectRef, from: u64, sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
         let At::Http(base) = &self.at else { return refuse(Code::SOURCE_NOT_ALLOWED, format!("{}: not an HTTP endpoint", self.url)) };
-        let url = format!("{base}/{}", object.key());
+        let key = object
+            .try_key()
+            .map_err(|e| Refusal { code: Code::MALFORMED_DIGEST, detail: e.to_string() })?;
+        let url = format!("{base}/{key}");
         let range = (from > 0).then_some((from, None));
         let got = ask::get(&self.client, &url, &[], self.token.as_deref(), range, sink).await;
         match got.map_err(GetError::refusal)? {
@@ -358,7 +364,10 @@ impl Endpoint {
         match &self.at {
             At::Dir(..) => self.store()?.reuse(object).map_err(crate::store::Error::refusal),
             At::Http(base) => {
-                let url = format!("{base}/{}", object.key());
+                let key = object
+                    .try_key()
+                    .map_err(|e| Refusal { code: Code::MALFORMED_DIGEST, detail: e.to_string() })?;
+                let url = format!("{base}/{key}");
                 let reply = self.exchange(Ask { method: "HEAD", url: &url, headers: vec![], body: None, payload: None, auth: true }).await?;
                 match reply.status {
                     200 => held(&reply, object).map(|()| true),
@@ -399,7 +408,10 @@ impl Endpoint {
                 return Ok(true);
             }
         };
-        let url = format!("{base}/{}", object.key());
+        let key = object
+            .try_key()
+            .map_err(|e| Refusal { code: Code::MALFORMED_DIGEST, detail: e.to_string() })?;
+        let url = format!("{base}/{key}");
         let head = || Ask { method: "HEAD", url: &url, headers: vec![], body: None, payload: None, auth: true };
         let mut reply = self.exchange(head()).await?;
         // Places the bytes went, without their signatures. A confirming HEAD (where a redirecting
@@ -563,7 +575,7 @@ impl Endpoint {
 impl Origin for Endpoint {
     fn locate<'a>(&'a self, objects: &'a [ObjectRef]) -> Boxed<'a, Result<Vec<Location>>> {
         Box::pin(async move {
-            let Some(grant) = &self.grant else { return Ok(self.located(objects)) };
+            let Some(grant) = &self.grant else { return self.located(objects) };
             match self.granted(grant, None).await? {
                 Some(granted) if !granted.unknown => (objects.iter())
                     .map(|object| match granted.entry(object) {
@@ -572,7 +584,7 @@ impl Origin for Endpoint {
                         None => Err(granted.absent(object)),
                     })
                     .collect(),
-                _ => Ok(self.located(objects)),
+                _ => self.located(objects),
             }
         })
     }
@@ -596,33 +608,72 @@ impl Origin for Endpoint {
 impl Endpoint {
     /// Its grant as it stands, asked of the Hub when there is none or it nears its end, or when storage refused `refused`
     /// (an object and the URL it gave) unless a newer one is here or that one is fresh. None: the Hub has no grants.
+    ///
+    /// Never holds `grant.held` across network I/O; when a still-valid grant nears expiry, only one
+    /// caller attempts renewal while concurrent locates keep serving the valid grant, and a failed
+    /// renewal falls back to the current grant until it actually expires (`tfs-313` / TV-4).
     async fn granted(&self, grant: &Grant, refused: Option<(&ObjectRef, &str)>) -> Result<Option<Arc<Granted>>> {
         let At::Http(base) = &self.at else { return Ok(None) };
         if grant::unrouted(base) {
             return Ok(None);
         }
-        let mut held = grant.held.lock().await;
-        let (want, granted) = &mut *held;
-        let stale = match (granted.as_ref(), refused) {
-            (None, _) => true,
-            (Some(granted), None) => granted.ending(),
-            (Some(granted), Some((object, url))) => granted.url(object) == Some(url) && granted.renewable(),
+        let snapshot = || -> (Wanted, Option<Arc<Granted>>) {
+            let guard = grant.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.0.clone(), guard.1.clone())
         };
-        if stale {
-            match self.ask_grant(base, want).await? {
-                Some(asked) => {
-                    if let Some(renewal) = asked.renewal(want) {
-                        *want = renewal;
+        let is_stale = |current: Option<&Arc<Granted>>| match (current, refused) {
+            (None, _) => true,
+            (Some(g), None) => g.ending(),
+            (Some(g), Some((object, url))) => g.url(object) == Some(url) && g.renewable(),
+        };
+
+        let (_, current) = snapshot();
+        if !is_stale(current.as_ref()) {
+            return Ok(current);
+        }
+
+        let can_keep_existing = refused.is_none() && current.as_ref().is_some_and(|g| !g.expired());
+        let _renew_guard = if can_keep_existing {
+            match grant.renewing.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(current),
+            }
+        } else {
+            grant.renewing.lock().await
+        };
+
+        let (want, current) = snapshot();
+        if !is_stale(current.as_ref()) {
+            return Ok(current);
+        }
+        match self.ask_grant(base, &want).await {
+            Ok(Some(asked)) => {
+                let fresh = Arc::new(asked);
+                let mut guard = grant.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(renewal) = fresh.renewal(&guard.0) {
+                    guard.0 = renewal;
+                }
+                guard.1 = Some(Arc::clone(&fresh));
+                Ok(Some(fresh))
+            }
+            Ok(None) => {
+                grant::without_route(base);
+                Ok(None)
+            }
+            Err(err) => {
+                if refused.is_none() {
+                    if let Some(existing) = current.filter(|g| !g.expired()) {
+                        tracing::warn!(
+                            hub = base,
+                            %err,
+                            "grant renewal failed while current grant is still valid; continuing with current grant"
+                        );
+                        return Ok(Some(existing));
                     }
-                    *granted = Some(Arc::new(asked));
                 }
-                None => {
-                    grant::without_route(base);
-                    return Ok(None);
-                }
+                Err(err)
             }
         }
-        Ok(granted.clone())
     }
 
     /// One grant of `want`, every page; None from a Hub without the route.
@@ -653,13 +704,16 @@ impl Endpoint {
         Ok(Some(granted))
     }
 
-    fn located(&self, objects: &[ObjectRef]) -> Vec<Location> {
+    fn located(&self, objects: &[ObjectRef]) -> Result<Vec<Location>> {
         let mut out = Vec::with_capacity(objects.len());
         for object in objects {
+            let key = object
+                .try_key()
+                .map_err(|e| Refusal { code: Code::MALFORMED_DIGEST, detail: e.to_string() })?;
             out.push(match &self.at {
-                At::Dir(root, _) => Location::File(root.join(object.key())),
+                At::Dir(root, _) => Location::File(root.join(&key)),
                 At::Http(base) => {
-                    let url = format!("{base}/{}", object.key());
+                    let url = format!("{base}/{key}");
                     match &self.token {
                         Some(provider) => Location::Authenticated { url, provider: Arc::clone(provider) },
                         None => Location::Url { url, headers: vec![], public: None },
@@ -667,7 +721,7 @@ impl Endpoint {
                 }
             });
         }
-        out
+        Ok(out)
     }
 }
 

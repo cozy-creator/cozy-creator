@@ -471,17 +471,9 @@ impl Writer {
         if format::is_header(path) {
             return Err(bad(format!("{path:?} names a header, not a repo file")));
         }
-        let object = match &self.dest {
-            Dest::Store(_) => self.dest.put_bytes(&self.dir, bytes, self.hold.as_ref())?,
-            Dest::Upload { store, upload } => {
-                let acquisition = retention::acquire(store)?;
-                let object = store.put_bytes(bytes)?;
-                if let Some(hold) = &self.hold { hold.extend([object.sha256.clone()])?; }
-                drop(acquisition);
-                upload.sealed(store, &object).map_err(sent)?;
-                object
-            }
-        };
+        // Use `Dest::put_bytes` for both Store and Upload so `store.admit(None)` (`maintain(0)`)
+        // runs strictly BEFORE the shared GC fence is acquired in `Admit::finish` (TV-1).
+        let object = self.dest.put_bytes(&self.dir, bytes, self.hold.as_ref())?;
         self.repo.insert(path.to_owned(), object);
         self.retain_referenced()
     }

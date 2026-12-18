@@ -94,15 +94,20 @@ pub struct Listed {
     pub public: bool,
 }
 
-/// An endpoint's want and its grant as it stands (one ask at a time; the rest wait for it). Once a model want resolves,
-/// it is asked again as the commit it resolved to: a renewal never moves to a newer release.
+/// An endpoint's want and its grant as it stands (single-flight renewal; callers with a still-valid
+/// grant never wait on a near-expiry renewal, TV-4). Once a model want resolves, it is asked again
+/// as the commit it resolved to: a renewal never moves to a newer release.
 pub(crate) struct Grant {
-    pub(crate) held: tokio::sync::Mutex<(Wanted, Option<Arc<Granted>>)>,
+    pub(crate) held: Mutex<(Wanted, Option<Arc<Granted>>)>,
+    pub(crate) renewing: tokio::sync::Mutex<()>,
 }
 
 impl Grant {
     pub(crate) fn new(want: Wanted) -> Grant {
-        Grant { held: tokio::sync::Mutex::new((want, None)) }
+        Grant {
+            held: Mutex::new((want, None)),
+            renewing: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -130,6 +135,11 @@ impl Granted {
     pub(crate) fn ending(&self) -> bool {
         let life = self.until.saturating_duration_since(self.asked);
         self.until.saturating_duration_since(Instant::now()) < RENEW.min(life / 4)
+    }
+
+    /// True once the grant's expiry time has passed.
+    pub(crate) fn expired(&self) -> bool {
+        Instant::now() >= self.until
     }
 
     /// Old enough that storage refusing its URL may mean it ran out (or the grant itself expired).
@@ -165,9 +175,13 @@ impl Granted {
             let now = now.map_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64, |t| t.as_second());
             granted.until = granted.until.min(asked + Duration::from_secs(expires.saturating_sub(now).max(0) as u64));
             for listed in answer.objects.unwrap_or_default() {
-                let sha256 = listed.digest.trim_start_matches("sha256:").to_owned();
-                granted.urls.insert(sha256.clone(), (listed.url, listed.public));
-                objects.push(Listed { object: ObjectRef { sha256, length: listed.size }, kind: listed.kind, public: listed.public });
+                let sha256 = listed.digest.strip_prefix("sha256:").unwrap_or(&listed.digest);
+                let object = ObjectRef::new(sha256, listed.size).map_err(|e| Refusal {
+                    code: Code::UNKNOWN_FORMAT,
+                    detail: format!("invalid grant object digest {:?}: {e}", listed.digest),
+                })?;
+                granted.urls.insert(object.sha256.clone(), (listed.url, listed.public));
+                objects.push(Listed { object, kind: listed.kind, public: listed.public });
             }
             let refused = answer.refused.unwrap_or_default();
             granted.refused.extend(refused.iter().map(|r| format!("{}: {}", r.reason, r.detail)));

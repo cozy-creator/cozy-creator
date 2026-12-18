@@ -1200,9 +1200,14 @@ impl Device {
         }
         let outside = total.saturating_sub(free).saturating_sub(self.owned());
         self.outside_floor.fetch_min(outside, Ordering::AcqRel);
-        if outside > self.outside.swap(outside, Ordering::AcqRel) {
+        let prev_outside = self.outside.swap(outside, Ordering::AcqRel);
+        if outside > prev_outside {
             self.room_outside.fetch_add(1, Ordering::Relaxed);
             self.room_shrank();
+        } else if prev_outside.saturating_sub(outside) >= 64 << 20 {
+            // Significant external VRAM release (e.g. a sidecar process exited): advance
+            // `room_epoch` so stepped-down `AdaptiveOp` / split plans reclaim spare VRAM (TV-7).
+            self.room_grew();
         }
         Ok(free)
     }
@@ -1268,7 +1273,26 @@ impl Device {
         self.room.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Which room a decision was made against: it changes only when that room shrinks.
+    /// The room this process can have grew meaningfully (e.g. a peer/sidecar released VRAM).
+    pub(crate) fn room_grew(&self) {
+        self.room.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current estimated free VRAM headroom in bytes, sampling the driver first when initialized
+    /// and outside CUDA graph capture so `AdaptiveOp` observes newly freed headroom (`tfs-313` /
+    /// TV-7).
+    pub(crate) fn adaptive_headroom_bytes(&self) -> usize {
+        if let Some(driver) = self.driver.get() {
+            if gate(self.ordinal).is_ok_and(|g| g.not_capturing().is_ok()) {
+                if let Ok(_ctx) = driver.enter() {
+                    let _ = self.sample();
+                }
+            }
+        }
+        self.headroom()
+    }
+
+    /// Which room a decision was made against: advances when room shrinks or grows meaningfully.
     fn room_epoch(&self) -> u64 {
         self.room.load(Ordering::Acquire) + self.driver.get().map_or(0, |driver| driver.physical_ooms())
     }
@@ -2814,16 +2838,32 @@ impl Pin {
         }
     }
 
-    /// Run `Source::capture_before_evict` while holding this pin, clear the pending capture flag
-    /// (guaranteeing forward progress on reclamation even if host RAM declined capture), and
-    /// release the pin as completed without an unjoined context-join mark.
+    pub(crate) fn region_id(&self) -> u64 {
+        self.region().id
+    }
+
+    /// Run `Source::capture_before_evict` while holding this pin (`tfs-313` / TV-5).
+    ///
+    /// On `Ok(())`, clears the pending capture flag and releases the pin as completed under the
+    /// trait's documented synchronization contract. On `Err`, preserves `evict_capture_needed` so
+    /// the region stays resident (leaving reclaim to pick another victim) and drops the pin safely
+    /// via `Pin::drop` (marking unjoined).
     #[allow(unsafe_code)]
     pub(crate) fn run_evict_capture(self) -> Result<()> {
-        let res = self.region().source.capture_before_evict(&self);
-        self.region().uses.set_evict_capture(false);
-        // SAFETY: `capture_before_evict` completed its D2H synchronization before returning.
-        drop(unsafe { self.into_completed_region() });
-        res
+        match self.region().source.capture_before_evict(&self) {
+            Ok(()) => {
+                self.region().uses.set_evict_capture(false);
+                // SAFETY: `Source::capture_before_evict`'s documented contract requires all GPU
+                // D2H reads of `self` to have completed on the host before returning `Ok(())`.
+                drop(unsafe { self.into_completed_region() });
+                Ok(())
+            }
+            Err(err) => {
+                // Keep `evict_capture_needed == true` so the region stays resident; `self` drops
+                // via `Pin::drop`, marking unjoined and unpinning safely.
+                Err(err)
+            }
+        }
     }
 
     /// Release an unused temporary pin (never submitted to GPU) without marking `unjoined`.

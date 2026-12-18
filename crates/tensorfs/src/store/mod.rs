@@ -20,8 +20,6 @@
 //!   next fetch of the object takes them up, and the object's digest judges them with the rest.
 
 pub mod checkpoint;
-mod borrowed;
-pub use borrowed::BorrowedObjects;
 pub(crate) mod file;
 mod folder;
 pub use folder::{copy_checked, files as folder_files};
@@ -319,11 +317,11 @@ impl Store {
         if !self.cache {
             return Ok(Collected::default());
         }
+        let _fence = retention::exclusive(self)?;
         let mut collections = self
             .collections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _fence = retention::exclusive(self)?;
         let collected = self.collect_locked(need, older_than)?;
         *collections += 1;
         Ok(collected)

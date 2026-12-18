@@ -311,6 +311,14 @@ impl Driver {
         status("cuCtxSynchronize", unsafe { (self.synchronize)() })
     }
 
+    pub(crate) fn stream_synchronize(&self, stream: u64) -> Result<()> {
+        // SAFETY: caller entered this driver's primary context and vouches for a live stream
+        // handle (or 0 for the legacy default stream).
+        status("cuStreamSynchronize", unsafe {
+            (self.stream_synchronize)(stream as usize as Object)
+        })
+    }
+
     pub(crate) fn memory_info(&self) -> Result<(usize, usize)> {
         let (mut free, mut total) = (0, 0);
         // SAFETY: valid output storage; the caller entered this driver's primary context.

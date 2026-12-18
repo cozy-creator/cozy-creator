@@ -123,6 +123,10 @@ enum FetchKey {
         checkpoint_id: String,
         object: String,
     },
+    Objects {
+        checkpoint_id: String,
+        objects: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -212,7 +216,8 @@ impl Drop for InFlightGuard<'_> {
             self.entry.finish(Err(FetchError::Io {
                 checkpoint_id: match &self.key {
                     FetchKey::Component { checkpoint_id, .. }
-                    | FetchKey::Object { checkpoint_id, .. } => checkpoint_id.clone(),
+                    | FetchKey::Object { checkpoint_id, .. }
+                    | FetchKey::Objects { checkpoint_id, .. } => checkpoint_id.clone(),
                 },
                 message: "model_need leader aborted unexpectedly".into(),
             }));
@@ -242,6 +247,7 @@ impl IpcObjectFetcher {
         checkpoint_id: &str,
         component: Option<&str>,
         object: &str,
+        objects: &[String],
     ) -> std::result::Result<(), FetchError> {
         let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let Some(rx) = self.demux.register(seq) else {
@@ -251,7 +257,7 @@ impl IpcObjectFetcher {
             });
         };
         let components: Vec<&str> = component.into_iter().filter(|c| !c.is_empty()).collect();
-        let req = json!({
+        let mut req = json!({
             "event": "request",
             "seq": seq,
             "kind": "model_need",
@@ -259,6 +265,9 @@ impl IpcObjectFetcher {
             "components": components,
             "object": object,
         });
+        if !objects.is_empty() {
+            req["objects"] = json!(objects);
+        }
         if let Err(err) = self.sink.send_frame(&req) {
             self.demux.cancel_waiter(seq);
             return Err(FetchError::Io {
@@ -275,7 +284,15 @@ impl IpcObjectFetcher {
         }
         match answer.code.as_str() {
             "capability_unavailable" | "unavailable" | "model_need_unsupported" => {
-                Err(FetchError::Absent(object.to_owned()))
+                let missing = if !object.is_empty() {
+                    object.to_owned()
+                } else {
+                    objects
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| checkpoint_id.to_owned())
+                };
+                Err(FetchError::Absent(missing))
             }
             "machine_disk_full" => Err(FetchError::Full(checkpoint_id.to_owned())),
             code => Err(FetchError::Io {
@@ -288,26 +305,12 @@ impl IpcObjectFetcher {
             }),
         }
     }
-}
 
-impl ObjectFetcher for IpcObjectFetcher {
-    fn ensure_component(
+    fn single_flight(
         &self,
-        checkpoint_id: &str,
-        component: Option<&str>,
-        object: &str,
+        key: FetchKey,
+        run: impl FnOnce() -> std::result::Result<(), FetchError>,
     ) -> StoreResult<()> {
-        let key = match component.filter(|c| !c.is_empty()) {
-            Some(comp) => FetchKey::Component {
-                checkpoint_id: checkpoint_id.to_owned(),
-                component: comp.to_owned(),
-            },
-            None => FetchKey::Object {
-                checkpoint_id: checkpoint_id.to_owned(),
-                object: object.to_owned(),
-            },
-        };
-
         let (entry, is_leader) = {
             let mut table = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = table.get(&key) {
@@ -329,9 +332,51 @@ impl ObjectFetcher for IpcObjectFetcher {
             entry,
             completed: false,
         };
-        let outcome = self.run_rpc(checkpoint_id, component, object);
+        let outcome = run();
         guard.complete(outcome.clone());
         outcome.map_err(FetchError::into_store_error)
+    }
+}
+
+impl ObjectFetcher for IpcObjectFetcher {
+    fn ensure_component(
+        &self,
+        checkpoint_id: &str,
+        component: Option<&str>,
+        object: &str,
+    ) -> StoreResult<()> {
+        let key = match component.filter(|c| !c.is_empty()) {
+            Some(comp) => FetchKey::Component {
+                checkpoint_id: checkpoint_id.to_owned(),
+                component: comp.to_owned(),
+            },
+            None => FetchKey::Object {
+                checkpoint_id: checkpoint_id.to_owned(),
+                object: object.to_owned(),
+            },
+        };
+        self.single_flight(key, || self.run_rpc(checkpoint_id, component, object, &[]))
+    }
+
+    fn ensure_objects(&self, checkpoint_id: &str, objects: &[String]) -> StoreResult<()> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let mut sorted: Vec<String> = objects
+            .iter()
+            .filter(|o| !o.is_empty())
+            .cloned()
+            .collect();
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        sorted.sort();
+        sorted.dedup();
+        let key = FetchKey::Objects {
+            checkpoint_id: checkpoint_id.to_owned(),
+            objects: sorted.clone(),
+        };
+        self.single_flight(key, || self.run_rpc(checkpoint_id, None, "", &sorted))
     }
 }
 
@@ -389,6 +434,42 @@ impl ObjectFetcher for SwappableObjectFetcher {
         match active {
             Some(fetcher) => fetcher.ensure_component(checkpoint_id, component, object),
             None => Err(StoreError::Absent(object.to_owned())),
+        }
+    }
+
+    fn ensure_components(
+        &self,
+        checkpoint_id: &str,
+        components: &[(String, String)],
+    ) -> StoreResult<()> {
+        let active = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match active {
+            Some(fetcher) => fetcher.ensure_components(checkpoint_id, components),
+            None => Err(StoreError::Absent(
+                components
+                    .first()
+                    .map(|(_, obj)| obj.clone())
+                    .unwrap_or_else(|| checkpoint_id.to_owned()),
+            )),
+        }
+    }
+
+    fn ensure_objects(&self, checkpoint_id: &str, objects: &[String]) -> StoreResult<()> {
+        let active = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match active {
+            Some(fetcher) => fetcher.ensure_objects(checkpoint_id, objects),
+            None => Err(StoreError::Absent(
+                objects
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| checkpoint_id.to_owned()),
+            )),
         }
     }
 }

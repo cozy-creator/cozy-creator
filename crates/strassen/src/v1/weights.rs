@@ -6172,7 +6172,7 @@ mod tests {
             fn ensure_component(&self, _: &str, _: Option<&str>, _: &str) -> tensorfs::store::Result<()> {
                 panic!("full ensure_component must not be called")
             }
-            fn ensure_selection(&self, _: &str, _: &[Selection]) -> tensorfs::store::Result<()> {
+            fn ensure_objects(&self, _: &str, _: &[String]) -> tensorfs::store::Result<()> {
                 self.store.put_bytes(&self.attn_bytes)?;
                 self.store.put_bytes(&self.idx_bytes)?;
                 self.store.put_bytes(&self.st_bytes)?;
