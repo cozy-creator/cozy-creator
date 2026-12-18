@@ -5,7 +5,7 @@
 //! rewritten text streams into UI for inspection/editing -> render) while dispatching to each
 //! tool's native prompt expander checkpoint over Calcifer's unified `VlmBackend` / `cozy-llama`
 //! path.
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use ::api::{
     calcifer::tool::Tool,
@@ -14,10 +14,7 @@ use ::api::{
 };
 use serde_json::Value;
 
-use crate::{
-    project::graph,
-    rewrite::{PromptProfile, RewriteMention},
-};
+use crate::rewrite::{PromptProfile, RewriteMention};
 
 /// Common JSON envelope keys used by native prompt expanders.
 const GENERIC_JSON_PROMPT_KEYS: &[&str] = &[
@@ -241,7 +238,45 @@ fn model_ref_from_entry(entry: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn resolve_slot_components(pkg: &str, slot_leaf_name: &str) -> Vec<String> {
+    let Some(bp) = ::api::builtins::find(pkg) else {
+        return Vec::new();
+    };
+    let iface = bp.interface();
+    for call in &iface.callables {
+        if let Some(slot) = call
+            .models
+            .iter()
+            .find(|m| model_ref::slot_leaf(&m.path).eq_ignore_ascii_case(slot_leaf_name))
+            && !slot.components.is_empty()
+        {
+            return slot.components.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Appends explicit `:component,...` selection from the tool's manifest slot when the ref did not
+/// already select components and the slot uses non-default (`!= ["model"]`) components (e.g.
+/// `prunaai/p-h3-image@0.2.1:prompt_upsampler`, `ltx-2.5` `:text_encoder`, `kandinsky-6`
+/// `:text_encoder,tokenizer`).
+fn append_slot_components(pkg: &str, slot_leaf_name: &str, checkpoint: String) -> String {
+    if !model_ref::components(&checkpoint).1.is_empty() {
+        return checkpoint;
+    }
+    let components: Vec<String> = resolve_slot_components(pkg, slot_leaf_name)
+        .into_iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if components.is_empty() || (components.len() == 1 && components[0] == "model") {
+        return checkpoint;
+    }
+    format!("{checkpoint}:{}", components.join(","))
+}
+
 fn resolve_slot_checkpoint(
+    pkg: &str,
     slot_leaf_name: &str,
     asset_models: Option<&Value>,
     resolved_tool: Option<&Tool>,
@@ -253,7 +288,7 @@ fn resolve_slot_checkpoint(
             .find(|(k, _)| model_ref::slot_leaf(k).eq_ignore_ascii_case(slot_leaf_name))
             .and_then(|(_, v)| model_ref_from_entry(v))
         {
-            return Some(found);
+            return Some(append_slot_components(pkg, slot_leaf_name, found));
         }
     }
     for tool_opt in [resolved_tool, builtin_tool] {
@@ -266,123 +301,14 @@ fn resolve_slot_checkpoint(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            return Some(default_ref.to_owned());
+            return Some(append_slot_components(
+                pkg,
+                slot_leaf_name,
+                default_ref.to_owned(),
+            ));
         }
     }
     None
-}
-
-fn ordered_image_mention_keys(mentions: &[RewriteMention]) -> Vec<String> {
-    let mut keys: Vec<(String, bool)> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
-    for m in mentions {
-        let is_pos = (m.role.eq_ignore_ascii_case("reference")
-            || m.role.eq_ignore_ascii_case("edit")
-            || m.role.trim().is_empty())
-            && m.kind.eq_ignore_ascii_case("image");
-        if !is_pos {
-            continue;
-        }
-        let canon = match graph::mention(&m.key) {
-            Some(parsed) => parsed.spelled(&graph::name_key(parsed.name)).to_ascii_lowercase(),
-            None => graph::name_key(&m.key),
-        };
-        let is_edit = m.role.eq_ignore_ascii_case("edit");
-        if let Some(&idx) = by_key.get(&canon) {
-            if is_edit {
-                keys[idx].1 = true;
-            }
-        } else {
-            by_key.insert(canon.clone(), keys.len());
-            keys.push((canon, is_edit));
-        }
-    }
-    if let Some(pos) = keys.iter().position(|(_, is_edit)| *is_edit)
-        && pos > 0
-    {
-        let edit_item = keys.remove(pos);
-        keys.insert(0, edit_item);
-    }
-    keys.into_iter().map(|(k, _)| k).collect()
-}
-
-/// Reference phrasing styles expected by native prompt expanders (`#4733`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReferenceStyle {
-    PictureNumbered,
-    #[allow(dead_code)]
-    ImageNumbered,
-    ImageUnderscoreNumbered,
-    NaturalPositional,
-    #[allow(dead_code)]
-    CozyMentions,
-    #[allow(dead_code)]
-    VisualTraitsOnly,
-}
-
-/// Replaces raw Cozy `<name>` / `<edit:name>` angle-bracket tokens with a native expander's own
-/// reference phrasing so native expanders never see raw Cozy box names.
-pub(crate) fn replace_cozy_mentions_for_native(
-    prompt: &str,
-    mentions: &[RewriteMention],
-    image_count: usize,
-    style: ReferenceStyle,
-) -> String {
-    if mentions.is_empty() {
-        // Enhanced text may already contain the expander's native labels.
-        return prompt.trim().to_owned();
-    }
-    let ordered = ordered_image_mention_keys(mentions);
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('>') else {
-            out.push_str(&rest[open..]);
-            return out;
-        };
-        let inner = &after_open[..close];
-        if let Some(parsed) = graph::mention(inner) {
-            let key = parsed
-                .spelled(&graph::name_key(parsed.name))
-                .to_ascii_lowercase();
-            if let Some(idx) = ordered.iter().position(|k| k == &key) {
-                let n = idx + 1;
-                let replacement = match style {
-                    ReferenceStyle::PictureNumbered => format!("<Picture {n}>"),
-                    ReferenceStyle::ImageNumbered if image_count <= 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageNumbered => format!("<image{n}>"),
-                    ReferenceStyle::ImageUnderscoreNumbered if image_count <= 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageUnderscoreNumbered => format!("<image_{n}>"),
-                    ReferenceStyle::NaturalPositional if image_count <= 1 => {
-                        "the image".to_owned()
-                    }
-                    ReferenceStyle::NaturalPositional => format!("image {n}"),
-                    ReferenceStyle::CozyMentions => format!("<{inner}>"),
-                    ReferenceStyle::VisualTraitsOnly => parsed.name.replace(['_', '-'], " "),
-                };
-                out.push_str(&replacement);
-            } else {
-                if mentions.iter().any(|m| crate::rewrite::canonical_media_key(&m.key) == key) {
-                    out.push_str(&parsed.name.replace(['_', '-'], " "));
-                } else {
-                    out.push_str(&rest[open..open + close + 2]);
-                }
-            }
-        } else {
-            out.push('<');
-            out.push_str(inner);
-            out.push('>');
-        }
-        rest = &after_open[close + 1..];
-    }
-    out.push_str(rest);
-    out.trim().to_owned()
 }
 
 /// Resolves an optional `rewriter` override (`None` / `"default"` -> `Ok(None)`, `"native"` ->
@@ -489,9 +415,15 @@ pub(crate) fn resolve_rewriter_override(
         )
     };
 
+    // Owner decision (2026-12-18, cl-1409): Layer-1 Cozy mention translation is uniform and
+    // model-agnostic (`Image 1` / `Edit Image 1: ...`, `Image 2`, ...) across Qwen-4 and all
+    // official native prompt enhancers.
+    let clean_draft = || crate::rewrite::replace_cozy_mentions(draft_prompt, mentions, &BTreeMap::new());
+
     let plan = match pkg.as_str() {
         "minimax-h3-image" => {
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 "expander",
                 asset_models,
                 resolved_tool,
@@ -523,18 +455,14 @@ pub(crate) fn resolve_rewriter_override(
         "fibo-2" => {
             let slot = if has_images { "edit_upsampler" } else { "upsampler" };
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 slot,
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
             )
             .ok_or_else(|| missing_checkpoint(slot))?;
-            let clean = replace_cozy_mentions_for_native(
-                draft_prompt,
-                mentions,
-                image_count,
-                ReferenceStyle::ImageUnderscoreNumbered,
-            );
+            let clean = clean_draft();
             let user = if has_images {
                 format!("<edit>\nEditing instructions:\n{clean}")
             } else {
@@ -565,6 +493,7 @@ pub(crate) fn resolve_rewriter_override(
                 "expander_t2i"
             };
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 slot,
                 asset_models,
                 resolved_tool,
@@ -595,18 +524,14 @@ pub(crate) fn resolve_rewriter_override(
         }
         "flux.3-klein" | "flux-3-klein" => {
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 "expander",
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
             )
             .ok_or_else(|| missing_checkpoint("expander"))?;
-            let clean = replace_cozy_mentions_for_native(
-                draft_prompt,
-                mentions,
-                image_count,
-                ReferenceStyle::NaturalPositional,
-            );
+            let clean = clean_draft();
             let user = match (has_images, ratio) {
                 (false, Some(ar)) => format!("TARGET CANVAS: {ar}\n{clean}"),
                 _ => clean,
@@ -635,28 +560,23 @@ pub(crate) fn resolve_rewriter_override(
         }
         "p-h3-image" => {
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 "expander",
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
             )
             .ok_or_else(|| missing_checkpoint("expander"))?;
-            let clean = replace_cozy_mentions_for_native(
-                draft_prompt,
-                mentions,
-                image_count,
-                ReferenceStyle::PictureNumbered,
-            );
+            let clean = clean_draft();
             let user = if has_images {
+                // Keep P-H3-Image's checkpoint-required `<Picture N>: <__media__>` vision header,
+                // followed by the uniform Layer-1 draft (which already adds `Edit Image 1: ...`
+                // ONLY when an `<edit:...>` target is present, never on reference-only calls).
                 let mut out = String::new();
                 for idx in 0..image_count {
                     out.push_str(&format!("<Picture {}>: <__media__>", idx + 1));
                 }
-                if clean.starts_with("Edit <Picture 1>.") {
-                    out.push_str(&clean);
-                } else {
-                    out.push_str(&format!("Edit <Picture 1>. {clean}"));
-                }
+                out.push_str(&clean);
                 out
             } else {
                 format!("Aspect ratio: {}\nRequest: {clean}", ratio.unwrap_or("1:1"))
@@ -681,6 +601,7 @@ pub(crate) fn resolve_rewriter_override(
         }
         "ideogram-4-6" => {
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 "text_encoder",
                 asset_models,
                 resolved_tool,
@@ -688,18 +609,14 @@ pub(crate) fn resolve_rewriter_override(
             )
             .ok_or_else(|| missing_checkpoint("text_encoder"))?;
             let lora = resolve_slot_checkpoint(
+                &pkg,
                 "magic_prompt_lora",
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
             )
             .ok_or_else(|| missing_checkpoint("magic_prompt_lora"))?;
-            let clean = replace_cozy_mentions_for_native(
-                draft_prompt,
-                mentions,
-                image_count,
-                ReferenceStyle::NaturalPositional,
-            );
+            let clean = clean_draft();
             let user = if has_images {
                 format!("USER PROMPT:\n{clean}")
             } else {
@@ -729,18 +646,14 @@ pub(crate) fn resolve_rewriter_override(
         }
         "ltx-2.5" | "ltx-2-5" => {
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 "text_encoder",
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
             )
             .ok_or_else(|| missing_checkpoint("text_encoder"))?;
-            let clean = replace_cozy_mentions_for_native(
-                draft_prompt,
-                mentions,
-                image_count,
-                ReferenceStyle::NaturalPositional,
-            );
+            let clean = clean_draft();
             let user = if has_images {
                 format!("User Raw Input Prompt: {clean}.")
             } else {
@@ -777,18 +690,14 @@ pub(crate) fn resolve_rewriter_override(
         }
         "kandinsky-6" => {
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 "text_encoder",
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
             )
             .ok_or_else(|| missing_checkpoint("text_encoder"))?;
-            let clean = replace_cozy_mentions_for_native(
-                draft_prompt,
-                mentions,
-                image_count,
-                ReferenceStyle::NaturalPositional,
-            );
+            let clean = clean_draft();
             let user = if has_images {
                 kandinsky6_i2va_instruction(&clean)
             } else {
@@ -820,6 +729,7 @@ pub(crate) fn resolve_rewriter_override(
                 .map(String::as_str)
                 .unwrap_or("expander");
             let checkpoint = resolve_slot_checkpoint(
+                &pkg,
                 slot,
                 asset_models,
                 resolved_tool,
@@ -1073,13 +983,16 @@ mod tests {
         )
         .unwrap()
         .expect("fibo-2 edit native plan");
+        // Owner decision (2026-12-18, cl-1409): uniform model-agnostic Layer-1 phrasing preserves
+        // edit intent (`Edit Image 1: ...`) instead of per-model `ReferenceStyle` substitution.
         assert_eq!(fibo_edit.checkpoint, "org/custom-fibo-edit@0.2.0");
         assert_eq!(
             fibo_edit.user,
-            "<edit>\nEditing instructions:\nTurn the input image's coat crimson"
+            "<edit>\nEditing instructions:\nEdit Image 1: Turn Image 1's coat crimson"
         );
 
-        // Ideogram 4.6 attaches Magic Prompt LoRA over Qwen3-VL base.
+        // Ideogram 4.6 attaches Magic Prompt LoRA over Qwen3-VL base, and preserves edit intent in
+        // multi-reference I2I drafts.
         let ideo = resolve_rewriter_override(
             Some("native"),
             "ideogram-4-6/image",
@@ -1103,7 +1016,131 @@ mod tests {
             vec!["model=ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"]
         );
 
-        // LTX-2.5 selects Gemma-4 text encoder with Gemma-4 stop tokens.
+        let ideo_edit = resolve_rewriter_override(
+            Some("native"),
+            "ideogram-4-6/image",
+            None,
+            None,
+            "<edit:self.52> this woman, replace her face with <ash3> <ash4>",
+            &[
+                RewriteMention {
+                    key: "self.52".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "ash3".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "ash4".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            3,
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ideogram edit native plan");
+        assert_eq!(
+            ideo_edit.user,
+            "USER PROMPT:\nEdit Image 1: this woman, replace her face with Image 2 Image 3"
+        );
+
+        // P-H3-Image selects `:prompt_upsampler` component, preserves `<Picture N>: <__media__>`
+        // vision header, and ONLY adds edit framing when `<edit:...>` is present (never on
+        // reference-only multi-image calls).
+        let ph3_ref = resolve_rewriter_override(
+            Some("native"),
+            "p-h3-image/generate",
+            None,
+            None,
+            "<hero> wearing <coat>",
+            &[
+                RewriteMention {
+                    key: "hero".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "coat".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            2,
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("p-h3-image ref plan");
+        assert_eq!(ph3_ref.checkpoint, "prunaai/p-h3-image@0.2.1:prompt_upsampler");
+        assert_eq!(
+            ph3_ref.user,
+            "<Picture 1>: <__media__><Picture 2>: <__media__>Image 1 wearing Image 2"
+        );
+
+        let ph3_edit = resolve_rewriter_override(
+            Some("native"),
+            "p-h3-image/generate",
+            None,
+            None,
+            "<edit:scene> replace the mug with <mug>",
+            &[
+                RewriteMention {
+                    key: "scene".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "mug".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            2,
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("p-h3-image edit plan");
+        assert_eq!(ph3_edit.checkpoint, "prunaai/p-h3-image@0.2.1:prompt_upsampler");
+        assert_eq!(
+            ph3_edit.user,
+            "<Picture 1>: <__media__><Picture 2>: <__media__>Edit Image 1: replace the mug with Image 2"
+        );
+
+        // LTX-2.5 selects Gemma-4 `:text_encoder` component (avoiding empty stub `model`) with
+        // Gemma-4 stop tokens.
         let ltx = resolve_rewriter_override(
             Some("native"),
             "ltx-2.5/generate",
@@ -1123,9 +1160,32 @@ mod tests {
         .expect("ltx native plan");
         assert_eq!(
             ltx.checkpoint,
-            "igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"
+            "igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0:text_encoder"
         );
         assert!(ltx.stop.iter().any(|s| s == "<turn|>"));
+
+        // Kandinsky-6 selects `:text_encoder,tokenizer` components cleanly.
+        let k6 = resolve_rewriter_override(
+            Some("native"),
+            "kandinsky-6/generate",
+            None,
+            None,
+            "A sailboat gliding through fog",
+            &[],
+            0,
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("kandinsky-6 native plan");
+        assert_eq!(
+            k6.checkpoint,
+            "kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0:text_encoder,tokenizer"
+        );
 
         // Unsupported tool fails loudly with `rewriter_unsupported`.
         let err = resolve_rewriter_override(

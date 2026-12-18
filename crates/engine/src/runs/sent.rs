@@ -30,6 +30,7 @@ pub(crate) fn choices(sent: Vec<v1::ModelChoice>) -> Result<Vec<stored::ModelCho
                 source: choice.source,
                 profiles: choice.profiles,
                 trained_on: choice.trained_on,
+                components: choice.components,
                 adapters: choice
                     .adapters
                     .into_iter()

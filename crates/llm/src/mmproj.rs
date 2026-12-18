@@ -1082,10 +1082,18 @@ where
 }
 
 fn has_any_tensor(component: &Component, candidates: &[&str]) -> bool {
-    component
-        .tensors
-        .iter()
-        .any(|t| candidates.contains(&t.key.as_str()))
+    let has_composed_adapters = component
+        .assets
+        .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
+    component.tensors.iter().any(|t| {
+        if candidates.contains(&t.key.as_str()) {
+            return true;
+        }
+        has_composed_adapters
+            && crate::lora::strip_base_layer_alias_key(&t.key)
+                .as_deref()
+                .is_some_and(|logical| candidates.contains(&logical))
+    })
 }
 
 fn architecture_hint(
@@ -1136,10 +1144,18 @@ fn find_embed_tokens_tensor(component: &Component) -> Option<&Tensor> {
         "model.embed_tokens.weight",
         "token_embd.weight",
     ];
-    component
-        .tensors
-        .iter()
-        .find(|t| CANDIDATES.contains(&t.key.as_str()))
+    let has_composed_adapters = component
+        .assets
+        .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
+    component.tensors.iter().find(|t| {
+        if CANDIDATES.contains(&t.key.as_str()) {
+            return true;
+        }
+        has_composed_adapters
+            && crate::lora::strip_base_layer_alias_key(&t.key)
+                .as_deref()
+                .is_some_and(|logical| CANDIDATES.contains(&logical))
+    })
 }
 
 fn resolve_pixtral_img_break_token_id(component: &Component) -> Option<u64> {
@@ -1372,18 +1388,22 @@ fn load_preprocessor_config(ck: &Checkpoint, component: &Component) -> Option<se
     if let Some(map) = search_component(component) {
         return Some(map);
     }
-    // 2. Fallback to sibling components, prioritizing a dedicated `"processor"` component first.
+    // 2. Fallback to sibling components, prioritizing `<component>_processor` then `"processor"`.
+    let scoped_processor = format!("{}_processor", component.name);
     for sibling in ck
         .header()
         .components()
         .iter()
-        .filter(|c| c.name != component.name && c.name == "processor")
+        .filter(|c| c.name != component.name && c.name == scoped_processor)
         .chain(
             ck.header()
                 .components()
                 .iter()
-                .filter(|c| c.name != component.name && c.name != "processor"),
+                .filter(|c| c.name != component.name && c.name == "processor"),
         )
+        .chain(ck.header().components().iter().filter(|c| {
+            c.name != component.name && c.name != scoped_processor && c.name != "processor"
+        }))
     {
         if let Some(map) = search_component(sibling) {
             return Some(map);
@@ -1621,12 +1641,24 @@ fn build_qwen3vl_plan(
     let mut specs: Vec<MmprojTensorSpec> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut data_offset = 0u64;
+    let has_composed_adapters = component
+        .assets
+        .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
 
     for tensor in &component.tensors {
         if is_auxiliary_scale_key(&tensor.key) {
             continue;
         }
-        let Some(mapped) = map_qwen3vl_tensor_key(&tensor.key, &deepstack_indexes)? else {
+        if has_composed_adapters && crate::lora::is_composed_adapter_factor_key(&tensor.key) {
+            continue;
+        }
+        let logical_owned = if has_composed_adapters {
+            crate::lora::strip_base_layer_alias_key(&tensor.key)
+        } else {
+            None
+        };
+        let logical_key = logical_owned.as_deref().unwrap_or(tensor.key.as_str());
+        let Some(mapped) = map_qwen3vl_tensor_key(logical_key, &deepstack_indexes)? else {
             continue;
         };
 
@@ -1884,12 +1916,24 @@ fn build_pixtral_plan(
     let mut specs: Vec<MmprojTensorSpec> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut data_offset = 0u64;
+    let has_composed_adapters = component
+        .assets
+        .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
 
     for tensor in &component.tensors {
         if is_auxiliary_scale_key(&tensor.key) {
             continue;
         }
-        let Some((gguf_name, needs_qk_permute)) = map_pixtral_tensor_key(&tensor.key) else {
+        if has_composed_adapters && crate::lora::is_composed_adapter_factor_key(&tensor.key) {
+            continue;
+        }
+        let logical_owned = if has_composed_adapters {
+            crate::lora::strip_base_layer_alias_key(&tensor.key)
+        } else {
+            None
+        };
+        let logical_key = logical_owned.as_deref().unwrap_or(tensor.key.as_str());
+        let Some((gguf_name, needs_qk_permute)) = map_pixtral_tensor_key(logical_key) else {
             continue;
         };
         if tensor.shape.is_empty() || tensor.shape.len() > 4 {
@@ -2225,10 +2269,13 @@ fn find_companion_scale_key(
         return None;
     }
     let stem = tensor.key.strip_suffix(".weight")?;
-    for suffix in [".weight_scale", ".weight_scale_inv", ".scale_weight"] {
-        let cand = format!("{stem}{suffix}");
-        if lookup.contains_key(cand.as_str()) {
-            return Some(cand);
+    let logical_stem = stem.strip_suffix(".base_layer");
+    for base in std::iter::once(stem).chain(logical_stem) {
+        for suffix in [".weight_scale", ".weight_scale_inv", ".scale_weight"] {
+            let cand = format!("{base}{suffix}");
+            if lookup.contains_key(cand.as_str()) {
+                return Some(cand);
+            }
         }
     }
     None
@@ -4122,6 +4169,198 @@ mod tests {
             assert!(
                 ((lv - bv) - 0.5).abs() < 1e-2,
                 "expected +0.5 LoRA delta on vision qkv, got base={bv}, lora={lv}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_cached_mmproj_handles_composed_peft_view_with_base_layer_merger_and_lora() {
+        // Reproduce Ideogram 4.6 Magic Prompt composed view (`engine::adapter::compose`):
+        // base `model.visual.merger.linear_fc1.{weight,bias}` and `blocks.0.attn.qkv.{weight,bias}`
+        // are renamed to `.base_layer.{weight,bias}`, LoRA factors are grafted as
+        // `.lora_{A,B}.adapter_0.weight`, and `model_adapters.json` is attached to the component.
+        let (_base_dir, base_ck) =
+            make_qwen3vl_fixture("Qwen3VLForConditionalGeneration", 1, &[], false);
+        let base_comp = base_ck.component("text_encoder").unwrap();
+
+        let view_dir = tempfile::tempdir().unwrap();
+        let view_store = Store::open(view_dir.path()).unwrap();
+        let mut cb = ChunkBuilder::new();
+
+        for t in &base_comp.tensors {
+            let raw = base_ck.read("text_encoder", &t.key).unwrap();
+            let floats: Vec<f32> = match t.dtype {
+                Dtype::BF16 => raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| bf16_to_f32(u16::from_le_bytes(b)))
+                    .collect(),
+                Dtype::F32 => raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect(),
+                other => panic!("unexpected fixture dtype {other:?}"),
+            };
+            let new_key = match t.key.as_str() {
+                "model.visual.merger.linear_fc1.weight" => {
+                    "model.visual.merger.linear_fc1.base_layer.weight".to_owned()
+                }
+                "model.visual.merger.linear_fc1.bias" => {
+                    "model.visual.merger.linear_fc1.base_layer.bias".to_owned()
+                }
+                "model.visual.merger.linear_fc2.weight" => {
+                    "model.visual.merger.linear_fc2.base_layer.weight".to_owned()
+                }
+                "model.visual.merger.linear_fc2.bias" => {
+                    "model.visual.merger.linear_fc2.base_layer.bias".to_owned()
+                }
+                "model.visual.blocks.0.attn.qkv.weight" => {
+                    "model.visual.blocks.0.attn.qkv.base_layer.weight".to_owned()
+                }
+                "model.visual.blocks.0.attn.qkv.bias" => {
+                    "model.visual.blocks.0.attn.qkv.base_layer.bias".to_owned()
+                }
+                other => other.to_owned(),
+            };
+            match t.dtype {
+                Dtype::BF16 => cb.push_bf16(&new_key, t.shape.clone(), &floats),
+                Dtype::F32 => cb.push_f32(&new_key, t.shape.clone(), &floats),
+                _ => unreachable!(),
+            }
+        }
+
+        // Graft LoRA factors on `model.visual.merger.linear_fc1` ([16, 16]) and
+        // `model.visual.blocks.0.attn.qkv` ([12, 4]) with r=2, alpha=0.5, strength=1.0 -> +0.5.
+        let fc1_shape = base_ck
+            .tensor("text_encoder", "model.visual.merger.linear_fc1.weight")
+            .unwrap()
+            .shape
+            .clone();
+        let (fc1_out, fc1_in) = (fc1_shape[0] as usize, fc1_shape[1] as usize);
+        cb.push_f32(
+            "model.visual.merger.linear_fc1.lora_A.adapter_0.weight",
+            vec![2, fc1_in as u64],
+            &vec![1.0; 2 * fc1_in],
+        );
+        cb.push_f32(
+            "model.visual.merger.linear_fc1.lora_B.adapter_0.weight",
+            vec![fc1_out as u64, 2],
+            &vec![1.0; fc1_out * 2],
+        );
+        cb.push_f32(
+            "model.visual.blocks.0.attn.qkv.lora_A.adapter_0.weight",
+            vec![2, 4],
+            &[1.0; 8],
+        );
+        cb.push_f32(
+            "model.visual.blocks.0.attn.qkv.lora_B.adapter_0.weight",
+            vec![12, 2],
+            &[1.0; 24],
+        );
+
+        let chunk_ref = view_store.put_bytes(&cb.buf).unwrap();
+        let graph_bytes = serde_json::to_vec(&serde_json::json!({
+            "format": "cozy.model.lora/1",
+            "layers": [
+                {
+                    "component": "model",
+                    "target": "model.visual.merger.linear_fc1",
+                    "adapter": "adapter_0",
+                    "rank": 2,
+                    "alpha": 0.5,
+                    "strength": 1.0,
+                    "dtype": "F32"
+                },
+                {
+                    "component": "model",
+                    "target": "model.visual.blocks.0.attn.qkv",
+                    "adapter": "adapter_0",
+                    "rank": 2,
+                    "alpha": 0.5,
+                    "strength": 1.0,
+                    "dtype": "F32"
+                }
+            ],
+            "adapters": []
+        }))
+        .unwrap();
+        let graph_ref = view_store.put_bytes(&graph_bytes).unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            graph_ref,
+        );
+
+        let view_hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: base_comp.class.clone(),
+                config: base_comp.config.clone(),
+                config_file: base_comp.config_file.clone(),
+                tensors: cb.tensors,
+                assets,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let view_ref = view_store.put_bytes(&view_hdr.to_cbor().unwrap()).unwrap();
+        let view_ck = view_store.checkpoint(&view_ref).unwrap();
+
+        assert!(checkpoint_has_vision_encoder(&view_ck, Some("model")));
+        let plan = build_mmproj_plan(&view_ck, Some("model"))
+            .expect("composed view mmproj plan must resolve mm.0.weight via .base_layer.weight");
+        let mm0 = plan
+            .tensors
+            .iter()
+            .find(|t| t.gguf_name == "mm.0.weight")
+            .expect("mm.0.weight present");
+        assert_eq!(
+            mm0.source_key,
+            "model.visual.merger.linear_fc1.base_layer.weight"
+        );
+        assert!(
+            !plan
+                .tensors
+                .iter()
+                .any(|t| t.source_key.contains(".lora_A.") || t.source_key.contains(".lora_B.")),
+            "grafted LoRA factor tensors must never be emitted into mmproj"
+        );
+
+        let overlay = crate::lora::LoraOverlay::from_composed_view(&view_ck, Some("model"))
+            .unwrap()
+            .expect("composed LoRA overlay");
+        let root = tempfile::tempdir().unwrap();
+        let base_res = ensure_cached_mmproj(&base_ck, Some("text_encoder"), root.path()).unwrap();
+        let view_res = ensure_cached_mmproj_with_lora(
+            &view_ck,
+            Some("model"),
+            Some(&overlay),
+            root.path(),
+        )
+        .unwrap();
+
+        let base_gguf = parse_gguf_v3(&fs::read(&base_res.path).unwrap());
+        let view_gguf = parse_gguf_v3(&fs::read(&view_res.path).unwrap());
+        let base_mm0 = base_gguf.tensors.get("mm.0.weight").unwrap();
+        let view_mm0 = view_gguf.tensors.get("mm.0.weight").unwrap();
+        assert_eq!(base_mm0.bytes.len(), view_mm0.bytes.len());
+        for (b_pair, v_pair) in base_mm0
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(view_mm0.bytes.as_chunks::<2>().0.iter())
+        {
+            let bv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*b_pair));
+            let vv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*v_pair));
+            assert!(
+                ((vv - bv) - 0.5).abs() < 1e-2,
+                "expected +0.5 composed LoRA delta on mm.0.weight, got base={bv}, view={vv}"
             );
         }
     }

@@ -306,7 +306,12 @@ pub fn wire(models: &[Choice]) -> Result<Vec<ModelChoice>, Error> {
         .iter()
         .map(|choice| {
             let mut out = match &choice.reference {
-                Some(reference) => ModelRef::parse(reference)?.choice(&choice.slot),
+                Some(reference) => {
+                    let (base, components) = model_ref::components(reference.trim());
+                    let mut parsed = ModelRef::parse(base)?.choice(&choice.slot);
+                    parsed.components = components;
+                    parsed
+                }
                 None => ModelChoice { parameter: choice.slot.clone(), ..Default::default() },
             };
             for adapter in &choice.adapters {
@@ -403,4 +408,24 @@ fn child_slot(asked: &str) -> bool {
 
 fn usage(code: &str, message: impl Into<String>) -> Error {
     Error::new(Kind::Usage, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_preserves_explicit_component_selector_on_model_choice() {
+        let choices = vec![Choice {
+            slot: "model".into(),
+            reference: Some("prunaai/p-h3-image@0.2.1:prompt_upsampler".into()),
+            adapters: vec![],
+        }];
+        let wired = wire(&choices).expect("wire component-qualified model ref");
+        assert_eq!(wired.len(), 1);
+        assert_eq!(wired[0].parameter, "model");
+        assert_eq!(wired[0].model, "prunaai/p-h3-image");
+        assert_eq!(wired[0].release, "0.2.1");
+        assert_eq!(wired[0].components, vec!["prompt_upsampler".to_owned()]);
+    }
 }

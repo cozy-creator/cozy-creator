@@ -2034,7 +2034,12 @@ impl Publisher {
             // 4-bit floor's lane: H3's int8 on a 5090 was served nvfp4 for not fitting its free bytes (cl-1076).
             let plain = slot["encoded_leaves"] != "accept" || slot["weights"] == true;
             let free_vram = (slot["min_bits"] == 4).then(|| gpu.free_vram(degree)).flatten();
-            let hardware = tensorfs::fetch::Hardware { plain, components: slot_components(slot), free_vram, ..hardware.clone() };
+            let chosen_components = if !choice.components.is_empty() {
+                choice.components.clone()
+            } else {
+                slot_components(slot)
+            };
+            let hardware = tensorfs::fetch::Hardware { plain, components: chosen_components, free_vram, ..hardware.clone() };
             let source = request.hub(&format!("the model for {path}"))?;
             // What it waits on shows: the Hub's grant of the run's reads, each attempt it doesn't answer (cl-1189), then the Hub's answer.
             let began = std::time::Instant::now();
@@ -2092,7 +2097,9 @@ impl Publisher {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
                 let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
                 // It adapts a component this call runs (`components=`; none declared: any).
-                let runs = slot_components(slot);
+                let runs = find_slot_choice(slot, &request.choices, |c| !c.components.is_empty())
+                    .map(|c| c.components.clone())
+                    .unwrap_or_else(|| slot_components(slot));
                 if !installation.generation.is_empty() {
                     // Native Strassen/LLM executors always support composed adapter views.
                 }

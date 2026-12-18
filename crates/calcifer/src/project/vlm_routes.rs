@@ -565,10 +565,19 @@ impl<'a> RewriteProject<'a> {
         // splits (e.g. `fibo-2/generate` uses structured JSON negatives internally).
         let supports_negative = supports_negative && !profile.json_output;
         rewrite_req.supports_negative = supports_negative;
-        let labels = if source_is_enhanced || profile.visual_traits_only || profile.json_output {
+        let labels = if source_is_enhanced || profile.visual_traits_only {
             Vec::new()
         } else {
-            rewrite::reference_labels(None, &rewrite_req)
+            let all = rewrite::reference_labels(None, &rewrite_req);
+            // Fibo-2's single-image wire schema names the sole reference `{name}` while its JSON
+            // edit rules instruct `"the input image"`; enforce `<image_1>`, `<image_2>`, ... on
+            // multi-image Fibo-2 edits and enforce every positional label (`image 1`, `<Picture 1>`,
+            // `<image1>`, ...) across all other tools including Ideogram 4.6 JSON edits.
+            if profile.id == "fibo-2-edit" && all.len() == 1 {
+                Vec::new()
+            } else {
+                all
+            }
         };
         let rewriter = asked
             .rewriter
@@ -933,9 +942,16 @@ fn rewrite_done(
 ) -> Result<Value, Value> {
     let unwrapped =
         rewrite_native::unwrap_native_output_with_aspect(accumulated, enhancer.unwrap_kind);
-    let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&unwrapped.text);
+    let cleaned = vlm::strip_think_blocks(&unwrapped.text);
+    let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&cleaned);
     let (pos, neg) =
         rewrite::parse_split_output_for_profile(&body, supports_negative, Some(profile_id));
+    if pos.trim().is_empty() {
+        return Err(json!({
+            "code": "rewrite_empty",
+            "message": format!("{} returned an empty draft (it may have hit its thinking token limit). Enhance again.", enhancer.label),
+        }));
+    }
     let lost = rewrite::lost_labels(&drafted.labels, &pos);
     if !lost.is_empty() {
         return Err(json!({
@@ -1785,6 +1801,97 @@ mod tests {
         .unwrap();
         assert_eq!(done_suppressed["prompt"], json!("A sweeping desert highway at sunset."));
         assert!(done_suppressed.get("aspect_ratio").is_none());
+
+        // Ideogram 4.6 edit JSON that drops `image 1` (the edit target) is refused with
+        // `rewrite_lost_references`, while one anchoring `image 1` and `image 2` succeeds.
+        let ideo_edit_drafted = Drafted {
+            labels: vec!["image 1".into(), "image 2".into(), "image 3".into()],
+            pictures: 3,
+            ..Drafted::default()
+        };
+        let ideo_dropped_target = rewrite_done(
+            r#"{"instruction_caption":{"high_level_instruction":"Portrait of the woman from image 2 and image 3.","content_change_instructions":[{"type":"character_reference:character_modify","desc":"Show the woman from images 2 and 3 smiling."}],"content_that_stay_the_same":[],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#,
+            "ideogram-4-6-edit",
+            "Ideogram 4.6 (Edit)",
+            "ideogram-4-6/image",
+            false,
+            &Enhancer {
+                id: "default".into(),
+                label: "Qwen-4".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &ideo_edit_drafted,
+        )
+        .unwrap_err();
+        assert_eq!(ideo_dropped_target["code"], json!("rewrite_lost_references"));
+        assert!(
+            ideo_dropped_target["message"]
+                .as_str()
+                .unwrap()
+                .contains("image 1")
+        );
+
+        let ideo_kept_target = rewrite_done(
+            r#"{"instruction_caption":{"high_level_instruction":"Replace the face of the woman in image 1 with the face of the woman shown across images 2 and 3.","content_change_instructions":[{"type":"character_reference:character_modify","desc":"Replace the face of the woman in image 1 with the facial identity from image 2 and image 3."}],"content_that_stay_the_same":[{"type":"background_reference","desc":"Keep the room, pose, clothing, and lighting of image 1 unchanged."}],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#,
+            "ideogram-4-6-edit",
+            "Ideogram 4.6 (Edit)",
+            "ideogram-4-6/image",
+            false,
+            &Enhancer {
+                id: "default".into(),
+                label: "Qwen-4".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &ideo_edit_drafted,
+        )
+        .unwrap();
+        assert!(
+            ideo_kept_target["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("image 1")
+        );
+
+        // Pre-opened thinking before an unmatched `</think>` is stripped cleanly, and an empty
+        // result (e.g. exhausted thinking budget) is refused with `rewrite_empty`.
+        let done_preopened = rewrite_done(
+            "Let me analyze the three reference images: <Picture 1> is the edit target.\n</think>\nThe target image shows an edited version of <Picture 1>.",
+            "minimax-h3-image-edit",
+            "MiniMax-H3 Image Edit",
+            "minimax-h3-image/generate",
+            false,
+            &Enhancer {
+                id: "default".into(),
+                label: "Qwen-4".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &Drafted {
+                labels: vec!["<Picture 1>".into()],
+                pictures: 1,
+                ..Drafted::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            done_preopened["prompt"],
+            json!("The target image shows an edited version of <Picture 1>.")
+        );
+
+        let err_empty = rewrite_done(
+            "   ",
+            "minimax-h3-image-edit",
+            "MiniMax-H3 Image Edit",
+            "minimax-h3-image/generate",
+            false,
+            &Enhancer {
+                id: "default".into(),
+                label: "Qwen-4".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &Drafted::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_empty["code"], json!("rewrite_empty"));
     }
 
     #[test]

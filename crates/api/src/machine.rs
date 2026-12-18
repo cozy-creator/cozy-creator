@@ -913,6 +913,10 @@ pub struct ModelChoice {
     /// The base component a LoRA source was trained on, as its uploader says (`--trained-on`);
     /// empty: what its producer's fields declare, or nothing.
     pub trained_on: String,
+    /// Optional explicit checkpoint component selection (from `REF:component,…`, e.g.
+    /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<String>,
 }
 
 /// An adapter (a LoRA) on one component of a slot's model, at `scale`: a Hub model or a provider source.

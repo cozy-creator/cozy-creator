@@ -4442,15 +4442,27 @@ impl Pool {
                     release: grant.release.clone(),
                     lane: grant.lane.clone(),
                     precision: precision(&self.store, &grant.manifest),
-                    components: declared_components(model).into_iter().filter(|c| grant.components.contains(c)).collect(),
+                    components: chosen
+                        .filter(|c| !c.components.is_empty())
+                        .map(|c| c.components.clone())
+                        .unwrap_or_else(|| declared_components(model))
+                        .into_iter()
+                        .filter(|c| grant.components.contains(c))
+                        .collect(),
                 });
                 continue;
             }
             let on_demand = model.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true);
             let bind = || -> io::Result<PlanSlot> {
                 let mut wanted = std::collections::BTreeSet::new();
-                // The components this callable declares it uses, else every one its methods use.
-                if let Some(declared) = model.get("components").and_then(serde_json::Value::as_array) {
+                // Explicit caller component selector (`REF:component,…`, e.g.
+                // `prunaai/p-h3-image@0.2.1:prompt_upsampler`) overrides the slot's default
+                // declared component name(s); otherwise use the callable's declared components.
+                if let Some(explicit) = chosen.filter(|c| !c.components.is_empty()) {
+                    for component in &explicit.components {
+                        wanted.insert(component.clone());
+                    }
+                } else if let Some(declared) = model.get("components").and_then(serde_json::Value::as_array) {
                     for component in declared {
                         wanted.insert(
                             component

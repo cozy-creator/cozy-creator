@@ -2362,9 +2362,20 @@ impl ExecutorServer {
         let component = component_owned.as_deref();
         let comp_label = component.unwrap_or("default");
 
-        // Optional trailing bindings (`load.models[1..]`) carry PEFT LoRA adapter checkpoints
-        // baked onto the base LLM + vision projector in FP32.
-        let lora_overlay: Option<LoraOverlay> = if load.models.len() > 1 {
+        // Extract any PEFT LoRA adapters composed into the base checkpoint view (`model_adapters.json`
+        // created by `engine::adapter::compose`, e.g. Ideogram 4.6 Magic Prompt LoRA over `qwen3.5/ask`),
+        // and combine with any explicit trailing `load.models[1..]` LoRA bindings.
+        let composed_overlay = match LoraOverlay::from_composed_view(&checkpoint, component) {
+            Ok(overlay) => overlay,
+            Err(err) => {
+                return refusal(
+                    "load",
+                    "lora_load_failed",
+                    format!("failed to initialize composed PEFT LoRA view for {model_label}: {err}"),
+                );
+            }
+        };
+        let extra_overlay: Option<LoraOverlay> = if load.models.len() > 1 {
             let mut lora_sources: Vec<(Checkpoint, Option<String>)> =
                 Vec::with_capacity(load.models.len() - 1);
             for lora_binding in &load.models[1..] {
@@ -2391,6 +2402,12 @@ impl ExecutorServer {
             }
         } else {
             None
+        };
+        let lora_overlay: Option<LoraOverlay> = match (composed_overlay, extra_overlay) {
+            (Some(composed), Some(extra)) => Some(composed.merge(extra)),
+            (Some(composed), None) => Some(composed),
+            (None, Some(extra)) => Some(extra),
+            (None, None) => None,
         };
 
         let plan_opts = LoadPlanOptions {
@@ -4495,11 +4512,33 @@ impl OpenedBinding {
                     format!("failed to open checkpoint for {role} {label}: {err}"),
                 )
             })?;
+        let has_weights = |name: &str| {
+            checkpoint.component(name).is_ok_and(|c| {
+                !c.tensors.is_empty()
+                    || c.assets.keys().any(|k| {
+                        let lower = k.to_ascii_lowercase();
+                        lower.ends_with(".gguf") || lower.ends_with(".gguf.json")
+                    })
+            })
+        };
         let component = binding
             .components
             .iter()
-            .find(|name| checkpoint.component(name).is_ok())
+            .find(|name| has_weights(name))
             .cloned()
+            .or_else(|| {
+                ["model", "prompt_upsampler", "text_encoder"]
+                    .into_iter()
+                    .find(|name| has_weights(name))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                binding
+                    .components
+                    .iter()
+                    .find(|name| checkpoint.component(name).is_ok())
+                    .cloned()
+            })
             .or_else(|| {
                 ["model", "prompt_upsampler", "text_encoder"]
                     .into_iter()

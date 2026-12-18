@@ -1754,23 +1754,38 @@ impl GgufMetadataPlan {
         let has_nextn_predict_layers = arch_name
             .and_then(|arch| kv_u64(kv, &format!("{arch}.nextn_predict_layers")))
             .is_some_and(|n| n > 0);
+        let has_composed_adapters = component
+            .assets
+            .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
         for tensor in &component.tensors {
+            // Skip grafted PEFT/LoKr adapter factors inside Cozy composed adapter views
+            // (`model_adapters.json`): they are baked into the base weights via `LoraOverlay`,
+            // never emitted as raw GGUF tensors.
+            if has_composed_adapters && crate::lora::is_composed_adapter_factor_key(&tensor.key) {
+                continue;
+            }
+            let logical_key_owned = if has_composed_adapters {
+                crate::lora::strip_base_layer_alias_key(&tensor.key)
+            } else {
+                None
+            };
+            let logical_key = logical_key_owned.as_deref().unwrap_or(tensor.key.as_str());
             // In HF-synthesized text loading, exclude ALL vision-only tensors (`model.visual.*`,
             // `visual.*`, `vision_tower.*`, `multi_modal_projector.*`, `v.*`, `mm.*`) cleanly —
             // they belong strictly in `crate::mmproj`, never in the text LLM `gguf_context`.
-            if skip_all_vision && is_vision_only_tensor_key(&tensor.key) {
+            if skip_all_vision && is_vision_only_tensor_key(logical_key) {
                 continue;
             }
             // Skip Multi-Token Prediction (`mtp.*` / `model.mtp.*`) draft-head tensors when the
             // model metadata does not declare `nextn_predict_layers`.
-            if !has_nextn_predict_layers && is_mtp_draft_tensor_key(&tensor.key) {
+            if !has_nextn_predict_layers && is_mtp_draft_tensor_key(logical_key) {
                 continue;
             }
             // TensorFS splits fused MoE banks into per-expert 2D tensors (`...experts.{eid}.*`);
             // collect them here and coalesce each layer's `0..E` experts into one stacked 3D
             // GGUF tensor (`blk.{bid}.ffn_*_exps.weight`) after the main loop.
             if let Some(arch) = arch_name
-                && let Some((bid, eid, llama_name)) = parse_split_moe_expert_key(arch, &tensor.key)
+                && let Some((bid, eid, llama_name)) = parse_split_moe_expert_key(arch, logical_key)
             {
                 if block_cap.is_some_and(|cap| bid >= cap) {
                     continue;
@@ -1783,7 +1798,7 @@ impl GgufMetadataPlan {
             }
 
             let (llama_name, permute_heads) = if let Some(arch) = arch_name
-                && let Some(mapped) = map_hf_tensor_to_gguf(arch, &tensor.key)
+                && let Some(mapped) = map_hf_tensor_to_gguf(arch, logical_key)
             {
                 let heads = match mapped.permute_kv.as_deref() {
                     Some(kv_suffix) => Some(resolve_permute_heads(kv, arch, kv_suffix)?),
@@ -1791,7 +1806,7 @@ impl GgufMetadataPlan {
                 };
                 (mapped.gguf_name, heads)
             } else {
-                (tensor.key.clone(), None)
+                (logical_key.to_owned(), None)
             };
 
             if skip_all_vision && is_vision_only_tensor_key(&llama_name) {
@@ -1808,14 +1823,14 @@ impl GgufMetadataPlan {
             // `gguf_context`; they are synthesized separately into `mmproj` by `crate::mmproj`.
             let resolved = match resolve_tensor_ggml(tensor) {
                 Ok(r) => r,
-                Err(_) if is_vision_only_tensor_key(&tensor.key) => continue,
+                Err(_) if is_vision_only_tensor_key(logical_key) => continue,
                 Err(err) => return Err(err),
             };
             let src_ty = resolved.ggml_type;
             let mut extras = resolved.companions;
             if (tensor.shape.len() > GGML_MAX_DIMS
                 || matches!(tensor.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2))
-                && is_vision_only_tensor_key(&tensor.key)
+                && is_vision_only_tensor_key(logical_key)
             {
                 continue;
             }

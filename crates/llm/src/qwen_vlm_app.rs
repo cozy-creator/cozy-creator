@@ -573,12 +573,12 @@ impl QwenVlmRequest {
         }
         // When `thinking == true`, the prompt pre-opened `<think>` (or Gemma-4 emits
         // `<|channel>thought...<channel|>`). If the model closed its reasoning block, return
-        // the final answer; if token budget ran out mid-thought, preserve the raw text rather
-        // than silently returning an empty string.
+        // the final answer; if token budget ran out mid-thought (so no closing tag appeared),
+        // NEVER leak the raw internal reasoning trace as the final answer.
         if raw.contains("</think>") || raw.contains("<channel|>") {
             strip_thinking(raw).to_owned()
         } else {
-            raw.to_owned()
+            String::new()
         }
     }
 }
@@ -871,15 +871,15 @@ impl ThinkStreamFilter {
         }
     }
 
-    /// Flush any buffered reasoning if generation stopped before closing `</think>`, matching
-    /// [`QwenVlmRequest::postprocess_output`].
+    /// Discard any buffered unclosed reasoning if generation stopped before closing `</think>` /
+    /// `<channel|>`, matching [`QwenVlmRequest::postprocess_output`] so internal thinking never
+    /// leaks into streamed answers.
     pub fn finish(&mut self) -> String {
         if self.in_think {
             self.in_think = false;
-            std::mem::take(&mut self.pending)
-        } else {
-            String::new()
+            self.pending.clear();
         }
+        String::new()
     }
 }
 
@@ -2785,10 +2785,26 @@ mod tests {
         assert_eq!(filter.push(" world"), " world");
         assert_eq!(filter.finish(), "");
 
-        // If `</think>` never closes, `finish()` flushes buffered thought to match `postprocess_output`.
+        // If `</think>` never closes (e.g. token budget hit mid-thought), `finish()` and
+        // `postprocess_output()` MUST discard the unclosed reasoning rather than leaking it.
         let mut unclosed = ThinkStreamFilter::new(true);
-        assert_eq!(unclosed.push("still thinking"), "");
-        assert_eq!(unclosed.finish(), "still thinking");
+        assert_eq!(unclosed.push("Let me analyze the three reference images..."), "");
+        assert_eq!(unclosed.finish(), "");
+        let thinking_req = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({ "prompt": "Rewrite this", "thinking": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            thinking_req.postprocess_output("Let me analyze the three reference images..."),
+            ""
+        );
+        assert_eq!(
+            thinking_req
+                .postprocess_output("Let me analyze...\n</think>\n\nFinal enhanced prompt."),
+            "Final enhanced prompt."
+        );
 
         // Gemma-4 `<|channel>thought...<channel|>` streaming filter parity.
         let mut gemma_filter = ThinkStreamFilter::new(true);

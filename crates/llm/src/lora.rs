@@ -11,10 +11,79 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use serde::Deserialize;
 use serde_json::Value;
 use tensorfs::format::{Body, Component, Dtype};
 use tensorfs::sha256::{Sha256, hex as sha256_hex};
 use tensorfs::store::{Checkpoint, component_weights_fingerprint};
+
+/// Asset filename placed by Cozy's composed adapter view (`engine::adapter::compose`) on adapted
+/// checkpoint components where base `<path>.weight`/`.bias` tensors were renamed to
+/// `<path>.base_layer.weight`/`.bias` and factors were grafted as
+/// `<path>.lora_{A,B}.<adapter>.weight`.
+pub const COMPOSED_ADAPTER_GRAPH_ASSET: &str = "model_adapters.json";
+
+/// Strip the composed PEFT `.base_layer` infix (`"<path>.base_layer.weight"` -> `"<path>.weight"`,
+/// `"<path>.base_layer.bias"` -> `"<path>.bias"`).
+pub fn strip_base_layer_alias_key(key: &str) -> Option<String> {
+    if let Some(stem) = key.strip_suffix(".base_layer.weight") {
+        return Some(format!("{stem}.weight"));
+    }
+    if let Some(stem) = key.strip_suffix(".base_layer.bias") {
+        return Some(format!("{stem}.bias"));
+    }
+    None
+}
+
+/// Returns `true` when `key` is a grafted adapter factor tensor inside a Cozy composed adapter
+/// view (`<path>.lora_A.<adapter>.weight`, `<path>.lora_B.<adapter>.weight`,
+/// `<path>.lora_magnitude_vector.<adapter>.weight`, or `<path>.lokr_<role>.<adapter>.weight`).
+pub fn is_composed_adapter_factor_key(key: &str) -> bool {
+    let Some(without_weight) = key.strip_suffix(".weight") else {
+        return false;
+    };
+    let Some((prefix, adapter)) = without_weight.rsplit_once('.') else {
+        return false;
+    };
+    if adapter.is_empty() {
+        return false;
+    }
+    [
+        ".lora_A",
+        ".lora_B",
+        ".lora_magnitude_vector",
+        ".lokr_w1",
+        ".lokr_w2",
+        ".lokr_w1_a",
+        ".lokr_w1_b",
+        ".lokr_w2_a",
+        ".lokr_w2_b",
+        ".lokr_rows",
+    ]
+    .iter()
+    .any(|suffix| prefix.ends_with(suffix))
+}
+
+#[derive(Deserialize)]
+struct ComposedAdapterGraph {
+    format: String,
+    #[serde(default)]
+    layers: Vec<ComposedAdapterLayer>,
+}
+
+#[derive(Deserialize)]
+struct ComposedAdapterLayer {
+    component: String,
+    target: String,
+    adapter: String,
+    rank: u64,
+    alpha: f64,
+    strength: f64,
+    #[serde(default)]
+    dora: bool,
+    #[serde(default)]
+    kron: Option<Value>,
+}
 
 use crate::engine::f16_to_f32;
 
@@ -94,13 +163,18 @@ impl fmt::Debug for LoraOverlay {
 /// Normalize a HuggingFace / PEFT / TensorFS tensor or module key into a canonical module path
 /// for matching LoRA factors against base weights.
 ///
-/// Strips repeated `base_model.model.` / `model.` prefixes and trailing `.weight` so both:
+/// Strips repeated `base_model.model.` / `model.` prefixes, trailing `.weight`, and composed
+/// PEFT `.base_layer` infix so all of:
 /// - `base_model.model.model.language_model.layers.0.self_attn.q_proj`
 /// - `model.language_model.layers.0.self_attn.q_proj.weight`
+/// - `model.language_model.layers.0.self_attn.q_proj.base_layer.weight`
 /// normalize to `language_model.layers.0.self_attn.q_proj`.
 pub fn normalize_lora_module_key(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some(stripped) = s.strip_suffix(".weight") {
+        s = stripped;
+    }
+    if let Some(stripped) = s.strip_suffix(".base_layer") {
         s = stripped;
     }
     loop {
@@ -421,6 +495,173 @@ impl LoraOverlay {
             weights_fingerprint: sha256_hex(&fp_hasher.finish()),
             total_modules,
         })
+    }
+
+    /// Extract a [`LoraOverlay`] directly from a Cozy composed adapter view (`model_adapters.json`
+    /// created by `engine::adapter::compose` when `--lora` adapts an LLM/VLM checkpoint).
+    ///
+    /// Returns `Ok(None)` when the selected component does not carry `model_adapters.json`.
+    pub fn from_composed_view(
+        ck: &Checkpoint,
+        component_name: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let comp = if let Some(name) = component_name {
+            ck.component(name).map_err(|e| {
+                LoraError::Metadata(format!(
+                    "composed view {} missing requested component {name:?}: {e}",
+                    ck.id().sha256
+                ))
+            })?
+        } else {
+            ck.header()
+                .component("model")
+                .or_else(|| ck.header().component("prompt_upsampler"))
+                .or_else(|| ck.header().component("text_encoder"))
+                .or_else(|| ck.header().components().first())
+                .ok_or_else(|| {
+                    LoraError::Metadata(format!(
+                        "composed view {} contains no components",
+                        ck.id().sha256
+                    ))
+                })?
+        };
+        if !comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET) {
+            return Ok(None);
+        }
+        let comp_name = comp.name.clone();
+        let raw_graph = ck
+            .asset(&comp_name, COMPOSED_ADAPTER_GRAPH_ASSET)
+            .map_err(|e| wrap_lora_store_err(ck, &comp_name, COMPOSED_ADAPTER_GRAPH_ASSET, e))?;
+        let graph: ComposedAdapterGraph = serde_json::from_slice(&raw_graph).map_err(|e| {
+            LoraError::Metadata(format!(
+                "invalid `{COMPOSED_ADAPTER_GRAPH_ASSET}` in component {comp_name:?}: {e}"
+            ))
+        })?;
+        if graph.format != "cozy.model.lora/1" {
+            return Err(LoraError::Metadata(format!(
+                "unsupported `{COMPOSED_ADAPTER_GRAPH_ASSET}` format `{}` (expected `cozy.model.lora/1`)",
+                graph.format
+            )));
+        }
+
+        let mut modules: HashMap<String, Vec<LoraModuleEntry>> = HashMap::new();
+        let mut total_modules = 0usize;
+
+        for layer in graph.layers {
+            if layer.component != comp_name {
+                continue;
+            }
+            if layer.dora || layer.kron.is_some() {
+                return Err(LoraError::Metadata(format!(
+                    "composed adapter layer `{}` ({}) uses DoRA/LoKr which is not supported by cozy-llama LoRA baking",
+                    layer.target, layer.adapter
+                )));
+            }
+            let a_key = format!("{}.lora_A.{}.weight", layer.target, layer.adapter);
+            let b_key = format!("{}.lora_B.{}.weight", layer.target, layer.adapter);
+            let a_tensor = ck.tensor(&comp_name, &a_key).map_err(|e| {
+                LoraError::Metadata(format!(
+                    "composed view component {comp_name:?} missing grafted factor `{a_key}`: {e}"
+                ))
+            })?;
+            let b_tensor = ck.tensor(&comp_name, &b_key).map_err(|e| {
+                LoraError::Metadata(format!(
+                    "composed view component {comp_name:?} missing grafted factor `{b_key}`: {e}"
+                ))
+            })?;
+            if a_tensor.shape.len() != 2 || b_tensor.shape.len() != 2 {
+                return Err(LoraError::Metadata(format!(
+                    "composed LoRA module `{}` requires 2D lora_A/lora_B tensors, got A={:?}, B={:?}",
+                    layer.target, a_tensor.shape, b_tensor.shape
+                )));
+            }
+            let rank = usize::try_from(a_tensor.shape[0]).map_err(|_| {
+                LoraError::Metadata(format!("LoRA rank overflow for `{}`", layer.target))
+            })?;
+            let in_dim = usize::try_from(a_tensor.shape[1]).map_err(|_| {
+                LoraError::Metadata(format!("LoRA in_dim overflow for `{}`", layer.target))
+            })?;
+            let out_dim = usize::try_from(b_tensor.shape[0]).map_err(|_| {
+                LoraError::Metadata(format!("LoRA out_dim overflow for `{}`", layer.target))
+            })?;
+            let b_rank = usize::try_from(b_tensor.shape[1]).map_err(|_| {
+                LoraError::Metadata(format!("LoRA B rank overflow for `{}`", layer.target))
+            })?;
+            if rank == 0
+                || rank != b_rank
+                || layer.rank as usize != rank
+                || in_dim == 0
+                || out_dim == 0
+            {
+                return Err(LoraError::Metadata(format!(
+                    "invalid composed LoRA factor dimensions for `{}`: graph rank={}, A={:?}, B={:?}",
+                    layer.target, layer.rank, a_tensor.shape, b_tensor.shape
+                )));
+            }
+            let scale_f64 = (layer.alpha / rank as f64) * layer.strength;
+            if !scale_f64.is_finite() {
+                return Err(LoraError::Metadata(format!(
+                    "non-finite composed LoRA scale for `{}` (alpha={}, rank={}, strength={})",
+                    layer.target, layer.alpha, rank, layer.strength
+                )));
+            }
+            let norm_mod = normalize_lora_module_key(&layer.target);
+            modules.entry(norm_mod).or_default().push(LoraModuleEntry {
+                adapter_idx: 0,
+                a_key,
+                b_key,
+                rank,
+                in_dim,
+                out_dim,
+                scale: scale_f64 as f32,
+            });
+            total_modules += 1;
+        }
+
+        if total_modules == 0 {
+            return Ok(None);
+        }
+
+        let comp_fp = component_weights_fingerprint(ck, &comp_name)
+            .unwrap_or_else(|_| ck.id().sha256.clone());
+        let mut fp_hasher = Sha256::new();
+        fp_hasher.update(b"cozy-llm-composed-lora-view-v1\0");
+        fp_hasher.update(&(comp_name.len() as u64).to_le_bytes());
+        fp_hasher.update(comp_name.as_bytes());
+        fp_hasher.update(&(comp_fp.len() as u64).to_le_bytes());
+        fp_hasher.update(comp_fp.as_bytes());
+        fp_hasher.update(&(raw_graph.len() as u64).to_le_bytes());
+        fp_hasher.update(&raw_graph);
+
+        Ok(Some(Self {
+            adapters: vec![(ck.clone(), comp_name)],
+            modules,
+            weights_fingerprint: sha256_hex(&fp_hasher.finish()),
+            total_modules,
+        }))
+    }
+
+    /// Combine two [`LoraOverlay`] instances (e.g. a Cozy composed view's grafted adapters plus
+    /// additional trailing `load.models[1..]` PEFT checkpoints) in order.
+    pub fn merge(mut self, other: Self) -> Self {
+        let base_adapter_count = self.adapters.len();
+        self.adapters.extend(other.adapters);
+        for (norm_mod, entries) in other.modules {
+            let slot = self.modules.entry(norm_mod).or_default();
+            for mut entry in entries {
+                entry.adapter_idx += base_adapter_count;
+                slot.push(entry);
+            }
+        }
+        self.total_modules += other.total_modules;
+        let mut fp_hasher = Sha256::new();
+        fp_hasher.update(b"cozy-llm-merged-lora-v1\0");
+        fp_hasher.update(&(self.weights_fingerprint.len() as u64).to_le_bytes());
+        fp_hasher.update(self.weights_fingerprint.as_bytes());
+        fp_hasher.update(&(other.weights_fingerprint.len() as u64).to_le_bytes());
+        fp_hasher.update(other.weights_fingerprint.as_bytes());
+        self.weights_fingerprint = sha256_hex(&fp_hasher.finish());
+        self
     }
 
     /// Content-addressed SHA-256 hex digest of all LoRA adapter weights and scaling factors.
@@ -1191,6 +1432,122 @@ mod tests {
                     "shape=({rows},{cols},r={rank}) allow_parallel={allow_parallel}: max_diff={max_diff} > 1e-5"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lora_overlay_from_composed_view_reads_graph_and_matches_base_layer_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // A: [2, 3], B: [2, 2], alpha = 4, rank = 2, strength = 0.5 -> scale = (4/2)*0.5 = 1.0
+        let a_vals: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b_vals: Vec<f32> = vec![1.0, 0.0, 0.0, 2.0];
+        let mut blob = Vec::new();
+        let a_off = 0u64;
+        for &v in &a_vals {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let a_len = blob.len() as u64;
+        let b_off = a_len;
+        for &v in &b_vals {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let b_len = (blob.len() as u64) - b_off;
+
+        let chunk_ref = store.put_bytes(&blob).unwrap();
+        let graph_bytes = serde_json::to_vec(&serde_json::json!({
+            "format": "cozy.model.lora/1",
+            "layers": [{
+                "component": "model",
+                "target": "model.visual.merger.linear_fc1",
+                "adapter": "adapter_0",
+                "rank": 2,
+                "alpha": 4.0,
+                "strength": 0.5,
+                "dtype": "F32"
+            }],
+            "adapters": []
+        }))
+        .unwrap();
+        let graph_ref = store.put_bytes(&graph_bytes).unwrap();
+
+        let mut assets = BTreeMap::new();
+        assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(), graph_ref);
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            config_file: None,
+            assets,
+            tensors: vec![
+                Tensor {
+                    key: "model.visual.merger.linear_fc1.lora_A.adapter_0.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 3],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                Tensor {
+                    key: "model.visual.merger.linear_fc1.lora_B.adapter_0.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 2],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+        };
+        let hdr = Header::new(vec![chunk_ref], None, vec![comp], BTreeMap::new()).unwrap();
+        let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        assert!(is_composed_adapter_factor_key(
+            "model.visual.merger.linear_fc1.lora_A.adapter_0.weight"
+        ));
+        assert!(!is_composed_adapter_factor_key(
+            "model.visual.merger.linear_fc1.base_layer.weight"
+        ));
+        assert_eq!(
+            strip_base_layer_alias_key("model.visual.merger.linear_fc1.base_layer.weight")
+                .as_deref(),
+            Some("model.visual.merger.linear_fc1.weight")
+        );
+        assert_eq!(
+            strip_base_layer_alias_key("model.visual.merger.linear_fc1.base_layer.bias").as_deref(),
+            Some("model.visual.merger.linear_fc1.bias")
+        );
+        assert_eq!(
+            normalize_lora_module_key("model.visual.merger.linear_fc1.base_layer.weight"),
+            "visual.merger.linear_fc1"
+        );
+
+        let overlay = LoraOverlay::from_composed_view(&ck, Some("model"))
+            .expect("parse composed view")
+            .expect("composed overlay present");
+        assert_eq!(overlay.total_modules(), 1);
+        assert!(overlay.matches_key("model.visual.merger.linear_fc1.base_layer.weight"));
+
+        let mut w = vec![10.0; 6];
+        let applied = overlay
+            .apply_delta_f32(
+                "model.visual.merger.linear_fc1.base_layer.weight",
+                &[2, 3],
+                &mut w,
+            )
+            .expect("apply composed delta");
+        assert!(applied);
+        // row 0: + 1.0 * [1, 2, 3] -> [11, 12, 13]
+        // row 1: + 2.0 * [4, 5, 6] -> [18, 20, 22]
+        let expected = [11.0, 12.0, 13.0, 18.0, 20.0, 22.0];
+        for (got, exp) in w.iter().zip(expected.iter()) {
+            assert!((got - exp).abs() < 1e-6, "got={got}, exp={exp}");
         }
     }
 }

@@ -421,11 +421,23 @@ fn resolve_block_count(component: &Component, text_cfg: &TextConfigView<'_>) -> 
 /// Infer `general.file_type` (`enum llama_ftype`) from the resolved `ggml` types of non-vision
 /// 2D+ weight tensors in `component.tensors`.
 fn infer_file_type(component: &Component) -> u32 {
+    let has_composed_adapters = component
+        .assets
+        .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
     let mut saw_q8_0 = false;
     let mut saw_bf16 = false;
     let mut saw_f16 = false;
     for tensor in &component.tensors {
-        if is_vision_only_tensor_key(&tensor.key) || tensor.shape.len() < 2 {
+        if has_composed_adapters && crate::lora::is_composed_adapter_factor_key(&tensor.key) {
+            continue;
+        }
+        let logical_owned = if has_composed_adapters {
+            crate::lora::strip_base_layer_alias_key(&tensor.key)
+        } else {
+            None
+        };
+        let logical_key = logical_owned.as_deref().unwrap_or(tensor.key.as_str());
+        if is_vision_only_tensor_key(logical_key) || tensor.shape.len() < 2 {
             continue;
         }
         if let Ok(resolved) = resolve_tensor_ggml(tensor) {
@@ -457,10 +469,21 @@ fn find_embed_tokens_rows(component: &Component) -> Option<usize> {
         "embed_tokens.weight",
         "token_embd.weight",
     ];
+    let has_composed_adapters = component
+        .assets
+        .contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
     component
         .tensors
         .iter()
-        .find(|t| CANDIDATES.contains(&t.key.as_str()))
+        .find(|t| {
+            let logical_owned = if has_composed_adapters {
+                crate::lora::strip_base_layer_alias_key(&t.key)
+            } else {
+                None
+            };
+            let logical_key = logical_owned.as_deref().unwrap_or(t.key.as_str());
+            CANDIDATES.contains(&logical_key)
+        })
         .and_then(|t| t.shape.first().copied())
         .and_then(|rows| usize::try_from(rows).ok())
 }
@@ -643,10 +666,21 @@ struct AssetLookup<'a> {
 
 impl<'a> AssetLookup<'a> {
     fn new(ck: &'a Checkpoint, component: &'a Component) -> Self {
-        const FALLBACK_COMPONENTS: &[&str] = &["tokenizer", "processor", "tokenizer_config"];
         let mut fallback_components = Vec::new();
+        // Prefer component-scoped companion processor/tokenizer components first (e.g.
+        // `prompt_upsampler_processor` for `prunaai/p-h3-image`'s Qwen3.5 `prompt_upsampler`,
+        // which coexists with `text_encoder`'s Qwen3-VL `tokenizer` in the same checkpoint).
+        let scoped_processor = format!("{}_processor", component.name);
+        let scoped_tokenizer = format!("{}_tokenizer", component.name);
+        for scoped in [scoped_processor.as_str(), scoped_tokenizer.as_str()] {
+            if let Ok(sibling) = ck.component(scoped) {
+                fallback_components.push(sibling);
+            }
+        }
+        const FALLBACK_COMPONENTS: &[&str] = &["tokenizer", "processor", "tokenizer_config"];
         for &name in FALLBACK_COMPONENTS {
             if component.name != name
+                && !fallback_components.iter().any(|c| c.name == name)
                 && let Ok(sibling) = ck.component(name)
             {
                 fallback_components.push(sibling);
