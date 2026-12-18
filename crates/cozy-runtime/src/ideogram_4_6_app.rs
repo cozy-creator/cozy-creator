@@ -608,12 +608,10 @@ fn default_edit_megapixels(width: u32, height: u32) -> f64 {
     (f64::from(width) * f64::from(height) / 1_048_576.0).clamp(1.0, 16.0)
 }
 
-/// Resolve effective output `(width, height)` when reference image(s) are attached and the caller
-/// omitted `width`, `height`, and `aspect_ratio`:
-/// - Edit target (`has_edit_target` or `edit_frame`): preserves framed source aspect ratio at
-///   `extras.megapixels` or source area clamped to `1.0..=16.0` MP.
-/// - Plain reference(s): preserves `ref_images[0]` aspect ratio at `extras.megapixels` or
-///   [`IDEOGRAM46_DEFAULT_MEGAPIXELS`] (`4.0` MP).
+/// Output `(width, height)` when the caller omitted `width`, `height` and `aspect_ratio`: an edit
+/// target (`has_edit_target` or `edit_frame`) keeps its framed ratio at `extras.megapixels` or its
+/// own area clamped to `1.0..=16.0` MP; plain references never set the shape (owner decision
+/// 2026-12-17), so the request's default canvas stands.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn resolve_ideogram46_effective_dimensions(
     params_w: u32,
@@ -623,18 +621,15 @@ fn resolve_ideogram46_effective_dimensions(
 ) -> std::result::Result<(u32, u32), String> {
     if !extras.explicit_dimensions
         && let Some((rw, rh)) = first_ref_dims
+        && (extras.has_edit_target || extras.edit_frame.is_some())
     {
-        if extras.has_edit_target || extras.edit_frame.is_some() {
-            let (fw, fh) = extras
-                .edit_frame
-                .map_or((rw, rh), |f| f.framed_dimensions(rw, rh));
-            let target_mp = extras
-                .megapixels
-                .unwrap_or_else(|| default_edit_megapixels(fw, fh));
-            return resolve_ideogram_4_6_size(fw, fh, target_mp);
-        }
-        let target_mp = extras.megapixels.unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS);
-        return resolve_ideogram_4_6_size(rw, rh, target_mp);
+        let (fw, fh) = extras
+            .edit_frame
+            .map_or((rw, rh), |f| f.framed_dimensions(rw, rh));
+        let target_mp = extras
+            .megapixels
+            .unwrap_or_else(|| default_edit_megapixels(fw, fh));
+        return resolve_ideogram_4_6_size(fw, fh, target_mp);
     }
     Ok((params_w, params_h))
 }
@@ -2049,8 +2044,7 @@ mod tests {
         assert!((default_edit_megapixels(2048, 2048) - 4.0).abs() < 1e-12);
         assert!((default_edit_megapixels(6000, 4000) - 16.0).abs() < 1e-12);
 
-        // Plain `<ref>` (no edit target, omitted aspect_ratio/width/height) inherits the first
-        // reference's aspect ratio at 4 MP default instead of squishing to 2048x2048.
+        // A plain `<ref>` never sets the canvas shape.
         let ref_extras = Ideogram46RequestExtras {
             explicit_dimensions: false,
             has_edit_target: false,
@@ -2059,7 +2053,7 @@ mod tests {
         assert_eq!(
             resolve_ideogram46_effective_dimensions(2048, 2048, &ref_extras, Some((1920, 1080)))
                 .unwrap(),
-            (2736, 1536)
+            (2048, 2048)
         );
         // Explicit dimensions always win over reference aspect ratio.
         let explicit_extras = Ideogram46RequestExtras {
