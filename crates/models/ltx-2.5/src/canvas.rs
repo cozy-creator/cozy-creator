@@ -220,31 +220,6 @@ impl Ltx25CanvasScheduler {
         }
     }
 
-    /// Standard 2-stage T2V/I2V distilled scheduler (`eta = 0.0` for both stages).
-    pub fn distilled_deterministic(seed: u64) -> Self {
-        Self {
-            stage1_eta: 0.0,
-            stage2_eta: 0.0,
-            ..Self::distilled_canvas(seed)
-        }
-    }
-
-    pub fn with_etas(mut self, stage1_eta: f64, stage2_eta: f64) -> Result<Self> {
-        if !stage1_eta.is_finite() || stage1_eta < 0.0 {
-            return Err(Ltx25Error::Config(format!(
-                "stage1_eta ({stage1_eta}) must be finite and >= 0"
-            )));
-        }
-        if !stage2_eta.is_finite() || stage2_eta < 0.0 {
-            return Err(Ltx25Error::Config(format!(
-                "stage2_eta ({stage2_eta}) must be finite and >= 0"
-            )));
-        }
-        self.stage1_eta = stage1_eta;
-        self.stage2_eta = stage2_eta;
-        Ok(self)
-    }
-
     pub fn stage1_steps(&self) -> usize {
         self.stage1_sigmas.len().saturating_sub(1)
     }
@@ -262,20 +237,6 @@ impl Ltx25CanvasScheduler {
             .first()
             .copied()
             .unwrap_or(LTX25_REFINE_SIGMAS[0])
-    }
-
-    pub fn stage1_pairs(&self) -> Vec<(f64, f64)> {
-        self.stage1_sigmas
-            .windows(2)
-            .map(|w| (w[0], w[1]))
-            .collect()
-    }
-
-    pub fn stage2_pairs(&self) -> Vec<(f64, f64)> {
-        self.stage2_sigmas
-            .windows(2)
-            .map(|w| (w[0], w[1]))
-            .collect()
     }
 
     /// Draw coordinate for initial Stage 1 noise (apart from ancestral step draws).
@@ -311,35 +272,6 @@ impl Ltx25CanvasScheduler {
         )
     }
 
-    /// Execute one Stage 1 step (`eta = self.stage1_eta`, default `1.0`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_stage1(
-        &self,
-        step_idx: usize,
-        stream: u64,
-        sample: &mut [f32],
-        velocity: &[f32],
-        clean: &[f32],
-        mask: &[f32],
-    ) -> Result<()> {
-        let Some(win) = self.stage1_sigmas.get(step_idx..=step_idx + 1) else {
-            return Err(Ltx25Error::Config(format!(
-                "stage1 step_idx {step_idx} out of range (steps={})",
-                self.stage1_steps()
-            )));
-        };
-        ancestral_euler_step(
-            sample,
-            velocity,
-            clean,
-            mask,
-            win[0],
-            win[1],
-            self.stage1_eta,
-            self.stage1_step_draw(step_idx, stream),
-        )
-    }
-
     /// Re-noise Stage 1 output onto Stage 2's starting sigma (`REFINE_SIGMAS[0] = 0.909375`),
     /// leaving held conditioning tokens clean.
     pub fn renoise_for_stage2(
@@ -353,35 +285,6 @@ impl Ltx25CanvasScheduler {
             mask,
             self.stage2_noise_scale(),
             self.stage2_renoise_draw(stream),
-        )
-    }
-
-    /// Execute one Stage 2 refine step (`eta = self.stage2_eta`, default `0.0`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_stage2(
-        &self,
-        step_idx: usize,
-        stream: u64,
-        sample: &mut [f32],
-        velocity: &[f32],
-        clean: &[f32],
-        mask: &[f32],
-    ) -> Result<()> {
-        let Some(win) = self.stage2_sigmas.get(step_idx..=step_idx + 1) else {
-            return Err(Ltx25Error::Config(format!(
-                "stage2 step_idx {step_idx} out of range (steps={})",
-                self.stage2_steps()
-            )));
-        };
-        ancestral_euler_step(
-            sample,
-            velocity,
-            clean,
-            mask,
-            win[0],
-            win[1],
-            self.stage2_eta,
-            self.stage2_step_draw(step_idx, stream),
         )
     }
 }
@@ -868,16 +771,6 @@ impl Ltx25TwoStagePlan {
         self.stage1_sigmas = stage1_sigmas;
         self.stage2_sigmas = stage2_sigmas;
         self.validate()?;
-        Ok(self)
-    }
-
-    pub fn with_stage1_eta(mut self, eta: f64) -> Result<Self> {
-        if !eta.is_finite() || eta < 0.0 {
-            return Err(Ltx25Error::Config(format!(
-                "stage1_eta ({eta}) must be finite and >= 0"
-            )));
-        }
-        self.stage1_eta = eta;
         Ok(self)
     }
 
@@ -2362,6 +2255,14 @@ impl Ltx25DfrRequest {
             attn_policy: AttentionPolicy::default(),
             scratch_bytes: 64 * 1024 * 1024,
         }
+    }
+
+    /// Total number of denoising steps executed across Stage 1, Stage 2, and optional 4K epilogue.
+    pub fn total_steps(&self) -> usize {
+        let s1 = self.stage1_sigmas.len().saturating_sub(1);
+        let s2 = self.stage2_sigmas.len().saturating_sub(1);
+        let epi = if self.spatial_upscalings == 2 { s2 } else { 0 };
+        s1 + s2 + epi
     }
 }
 

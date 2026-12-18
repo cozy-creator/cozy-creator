@@ -104,6 +104,8 @@ pub enum QwenImage2Error {
     OutputIntegrity(String),
     #[error("executor error: {0}")]
     Executor(#[from] strassen::Error),
+    #[error("media error: {0}")]
+    Media(#[from] strassen_media::MediaError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -442,18 +444,6 @@ impl DitArchitecture for QwenImage2Model {
         )
     }
 
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        if turbo {
-            QWEN2_FUN_ACC_SIGMAS.to_vec()
-        } else {
-            build_qwen2_schedule(
-                &QwenImage2SchedulerConfig::base_21(),
-                steps.max(1),
-                geom.latent_tokens(QWEN2_VAE_SCALE_FACTOR),
-            )
-        }
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,
@@ -718,22 +708,6 @@ pub fn build_qwen2_rope_tables(
         }
     }
     (cos_table, sin_table)
-}
-
-pub fn build_t2i_layout_and_rope(
-    txt_tokens: usize,
-    rows: u32,
-    cols: u32,
-    axes_dims: [usize; 3],
-) -> Result<(TokenMetadata, Vec<f32>, Vec<f32>)> {
-    let img_tokens = (rows as usize) * (cols as usize);
-    let mut expanded = vec![false; txt_tokens];
-    expanded.resize(txt_tokens + img_tokens, true);
-    let shapes = [(1u32, rows, cols)];
-    let meta = build_token_metadata(&expanded, &shapes)?;
-    let coords = build_qwen2_rope_ids(&shapes, &expanded)?;
-    let (cos, sin) = build_qwen2_rope_tables(&coords, axes_dims, QWEN2_ROPE_THETA);
-    Ok((meta, cos, sin))
 }
 
 /// One contiguous source slice used to assemble the interleaved `[prefix_len, D]` hidden state
@@ -1027,47 +1001,27 @@ pub fn build_qwen2_schedule(
     steps: usize,
     image_seq_len: usize,
 ) -> Vec<f64> {
-    let n = steps.max(1);
-    let mut sigmas: Vec<f64> = if n == 1 {
-        vec![1.0]
-    } else {
-        let end = 1.0 / (n as f64);
-        (0..n)
-            .map(|i| 1.0 + (end - 1.0) * (i as f64) / ((n - 1) as f64))
-            .collect()
-    };
-    if cfg.use_dynamic_shifting {
-        let mu = calculate_shift(
-            image_seq_len,
-            cfg.base_image_seq_len,
-            cfg.max_image_seq_len,
-            cfg.base_shift,
-            cfg.max_shift,
-        );
-        let factor = match cfg.time_shift_type {
-            TimeShiftType::Exponential => mu.exp(),
-            TimeShiftType::Linear => mu,
-        };
-        for s in &mut sigmas {
-            *s = if *s <= 0.0 {
-                0.0
-            } else if *s >= 1.0 {
-                1.0
-            } else {
-                factor / (factor + (1.0 / *s - 1.0))
-            };
+    let shift = if cfg.use_dynamic_shifting {
+        strassen_components::schedule::FlowMatchShift::SeqLinear {
+            base_len: cfg.base_image_seq_len,
+            max_len: cfg.max_image_seq_len,
+            base: cfg.base_shift,
+            max: cfg.max_shift,
+            exponential: cfg.time_shift_type == TimeShiftType::Exponential,
         }
     } else if (cfg.shift - 1.0).abs() > f64::EPSILON {
-        for s in &mut sigmas {
-            *s = (cfg.shift * *s) / (1.0 + (cfg.shift - 1.0) * *s);
-        }
+        strassen_components::schedule::FlowMatchShift::Rational(cfg.shift)
+    } else {
+        strassen_components::schedule::FlowMatchShift::None
+    };
+    strassen_components::schedule::FlowMatch {
+        grid: strassen_components::schedule::FlowMatchGrid::DiffusersLinspace,
+        shift,
+        terminal: cfg.shift_terminal,
+        append_zero: true,
+        precision: strassen_components::schedule::FlowMatchPrecision::F64RoundedToF32,
     }
-    if let Some(terminal) = cfg.shift_terminal {
-        stretch_shift_to_terminal(&mut sigmas, terminal);
-    }
-    let mut out: Vec<f64> = sigmas.into_iter().map(|s| f64::from(s as f32)).collect();
-    out.push(0.0);
-    out
+    .sigmas(steps, image_seq_len)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1121,21 +1075,6 @@ pub fn read_pdd_plan(raw_json: &[u8]) -> Result<PddPlan> {
 pub fn qwen2_model_timestep(sigma: f64) -> f32 {
     let t_bf16 = quantize_bf16((sigma * QWEN2_TIMESTEP_TIME_FACTOR) as f32);
     quantize_bf16(t_bf16 / (QWEN2_TIMESTEP_TIME_FACTOR as f32))
-}
-
-pub fn euler_step_qwen2(
-    sample: &mut [f32],
-    model_output: &[f32],
-    sigma: f64,
-    sigma_next: f64,
-    round_bf16: bool,
-) {
-    assert_eq!(sample.len(), model_output.len());
-    let dt = (sigma_next - sigma) as f32;
-    for (x, &v) in sample.iter_mut().zip(model_output.iter()) {
-        let next = *x + dt * v;
-        *x = if round_bf16 { quantize_bf16(next) } else { next };
-    }
 }
 
 // ============================================================================
@@ -1314,27 +1253,6 @@ pub fn gelu_tanh_bf16(buf: &mut [u8]) {
         let y = 0.5 * x * (1.0 + (k * (x + 0.044_715 * x * x * x)).tanh());
         *chunk = f32_to_bf16_bits(y).to_le_bytes();
     }
-}
-
-pub fn tanh_bf16_inplace(buf: &mut [u8]) {
-    for chunk in buf.as_chunks_mut::<2>().0 {
-        let x = bf16_bits_to_f32(u16::from_le_bytes(*chunk));
-        *chunk = f32_to_bf16_bits(x.tanh()).to_le_bytes();
-    }
-}
-
-pub fn causal_sdpa_segment_bf16(
-    q_bf16: &[u8],
-    k_bf16: &[u8],
-    v_bf16: &[u8],
-    start: usize,
-    end: usize,
-    heads: usize,
-    head_dim: usize,
-) -> Vec<u8> {
-    block_causal_sdpa_segment_bf16(
-        q_bf16, k_bf16, v_bf16, start, end, end, heads, head_dim, true, None,
-    )
 }
 
 /// Exact BF16 segment SDPA (accumulated in F32) supporting:
@@ -1669,17 +1587,6 @@ mod tests {
         let plan = read_pdd_plan(pdd_json).unwrap();
         assert_eq!(plan.steps, 4);
         assert_eq!(plan.sigmas, QWEN2_FUN_ACC_SIGMAS);
-
-        let x0 = [0.5_f32, -1.25, 0.75, 2.0];
-        let x1 = [-0.5_f32, 0.25, -0.75, 0.0];
-        let v: Vec<f32> = x1.iter().zip(x0.iter()).map(|(a, b)| a - b).collect();
-        let mut x = x1.to_vec();
-        for w in s_4mp.windows(2) {
-            euler_step_qwen2(&mut x, &v, w[0], w[1], false);
-        }
-        for i in 0..x0.len() {
-            assert!((x[i] - x0[i]).abs() < 1e-4);
-        }
     }
 
     #[test]
@@ -1739,7 +1646,7 @@ mod tests {
         let q = to_bf16(&[1.0, 0.0, 1.0, 0.0]);
         let k = to_bf16(&[1.0, 0.0, 10.0, 0.0]);
         let v = to_bf16(&[2.0, -3.0, 100.0, 100.0]);
-        let out = from_bf16(&causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 1, 2));
+        let out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 2, 1, 2, true, None));
         assert!((out[0] - 2.0).abs() < 0.02);
         assert!((out[1] - (-3.0)).abs() < 0.02);
         assert!(out[2] > 50.0);

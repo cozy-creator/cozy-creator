@@ -16,7 +16,7 @@ use strassen_components::hires::{
 };
 use strassen_components::rope::{persist_rope, persist_tensor};
 use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae, VaeTileConfig};
-use strassen_media::image::{RgbImage, encode_png_rgba_auto};
+use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8, resize_lanczos3_rgb8};
 
 use crate::caption::BriaFibo2ImageProcessor;
@@ -356,18 +356,6 @@ impl Fibo2GenerateOutput {
             cancelled: true,
         }
     }
-
-    fn with_png(mut self) -> Result<Self> {
-        if !self.cancelled {
-            self.png_bytes = encode_image_png(&self.image)?;
-        }
-        Ok(self)
-    }
-}
-
-fn encode_image_png(image: &DecodedFlux2Image) -> Result<Vec<u8>> {
-    encode_png_rgba_auto(&image.rgba8, image.width, image.height)
-        .map_err(|e| Error::Kernel(format!("encode PNG failed: {e}")))
 }
 
 /// Strict-FP32 CFG + FlowMatch Euler update executed entirely on-device (GPU or CPU),
@@ -1687,36 +1675,6 @@ impl Fibo2Pipeline {
         Ok((bf16_bytes_to_f32(&tokens_bf16), rows as usize, cols as usize))
     }
 
-    /// Decode FP32 packed latent tokens `[rows * cols, 128]` via `Flux2Vae` (BN denorm +
-    /// `check_finite_rgb`) into uniform RGBA8 and encode PNG bytes via `strassen-media::image`.
-    pub fn decode_latents_to_png(
-        &self,
-        latents_f32: &[f32],
-        rows: usize,
-        cols: usize,
-    ) -> Result<(DecodedFlux2Image, Vec<u8>)> {
-        let decoded = self.decode_latents_to_rgb8(latents_f32, rows, cols)?;
-        let png = encode_image_png(&decoded)?;
-        Ok((decoded, png))
-    }
-
-    /// Full denoise + VAE decode + finite pixel check + PNG encode.
-    pub fn generate_png<F, C>(
-        &mut self,
-        params: &Fibo2GenerateParams,
-        cond: &Fibo2DenoiseConditioning,
-        initial_latents_f32: Vec<f32>,
-        on_step: F,
-        is_cancelled: C,
-    ) -> Result<Fibo2GenerateOutput>
-    where
-        F: FnMut(usize, usize),
-        C: FnMut() -> bool,
-    {
-        self.generate_rgba8(params, cond, initial_latents_f32, on_step, is_cancelled)?
-            .with_png()
-    }
-
     /// Denoise and decode to RGBA8 without encoding a container. The caller can apply
     /// pixel edits before encoding in its requested format.
     pub fn generate_rgba8<F, C>(
@@ -1746,34 +1704,6 @@ impl Fibo2Pipeline {
             steps_executed: denoise.steps_executed,
             cancelled: false,
         })
-    }
-
-    /// Run [`Self::generate_hires_rgba8`] and encode the final image as PNG.
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_hires_png<F, C>(
-        &mut self,
-        params: &Fibo2GenerateParams,
-        turbo: bool,
-        base_dims: Option<(u32, u32)>,
-        cond: &Fibo2DenoiseConditioning,
-        pass1_initial_latents_f32: Vec<f32>,
-        on_progress: F,
-        is_cancelled: C,
-    ) -> Result<Fibo2GenerateOutput>
-    where
-        F: FnMut(&str, usize, usize),
-        C: FnMut() -> bool,
-    {
-        self.generate_hires_rgba8(
-            params,
-            turbo,
-            base_dims,
-            cond,
-            pass1_initial_latents_f32,
-            on_progress,
-            is_cancelled,
-        )?
-        .with_png()
     }
 
     /// Native training-free two-stage 2–4 MP high-resolution generation:

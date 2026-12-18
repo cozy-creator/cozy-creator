@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -17,7 +17,6 @@ use strassen::nn::{
     RopeLayout, RopeTable, cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode,
     gelu_tanh, silu, to_dtype,
 };
-use strassen::internal::ops::{AttnBackend, BenchWeightLane};
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::internal::tensor::{LatentStats, summarize_bf16_latent};
 use strassen::graph::{StepGraph, geometry_hash};
@@ -38,7 +37,7 @@ use crate::{
     blend_img2img_start_bf16, block_causal_sdpa_segment_bf16, build_joint_layout,
     qwen2_model_timestep, timestep_sinusoidal_bf16, truncate_img2img_schedule,
 };
-#[cfg(any(feature = "cuda", test))]
+#[cfg(test)]
 use crate::{QWEN2_FUN_ACC_SIGMAS, QwenImage2SchedulerConfig, build_qwen2_schedule};
 
 // ============================================================================
@@ -1392,27 +1391,6 @@ fn source_to_rgba8_bytes(img: &SourceImage) -> Vec<u8> {
 // Benchmark & Parity Configuration, Input Loader, and Report
 // ============================================================================
 
-#[derive(Debug, Clone)]
-pub struct Qwen2BenchConfig {
-    pub store_path: Option<PathBuf>,
-    pub synthetic: bool,
-    pub sidecar_path: PathBuf,
-    pub load_inputs: Option<PathBuf>,
-    pub dump_latent: Option<PathBuf>,
-    pub device: i32,
-    pub width: u32,
-    pub height: u32,
-    pub text_tokens: u32,
-    pub steps: usize,
-    pub turbo: bool,
-    pub seed: u64,
-    pub vram_limit_bytes: Option<u64>,
-    pub use_vmm: bool,
-    pub use_graphs: bool,
-    pub weight_lane: BenchWeightLane,
-    pub attn_backend: AttnBackend,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ParityInputMeta {
     pub width: Option<u32>,
@@ -1550,74 +1528,6 @@ fn decode_tensor_to_bf16(
     )))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Qwen2BenchReport {
-    pub model: String,
-    pub sm_code: u32,
-    pub weight_lane: String,
-    pub attn_backend: String,
-    pub synthetic_weights: bool,
-    pub use_vmm: bool,
-    pub use_graphs: bool,
-    pub width: u32,
-    pub height: u32,
-    pub img_tokens: usize,
-    pub txt_tokens: usize,
-    pub steps: usize,
-    pub turbo: bool,
-    pub blocks: usize,
-    pub weight_bytes: u64,
-    pub activation_bytes: u64,
-    pub kv_cache_bytes: u64,
-    pub kv_cache_on_gpu: bool,
-    pub process_init_ms: f64,
-    pub disk_load_ms: f64,
-    pub disk_bytes_read: u64,
-    pub disk_gbps: f64,
-    pub initial_upload_ms: f64,
-    pub graph_capture_ms: f64,
-    pub per_step_ms: Vec<f64>,
-    pub step0_ms: f64,
-    pub steady_step_ms: f64,
-    pub mean_block_ms: f64,
-    pub total_denoise_ms: f64,
-    pub h2d_bytes_moved: u64,
-    pub h2d_bytes_per_step: Vec<u64>,
-    pub evictions: u64,
-    pub prefetch_stall_ms: f64,
-    pub peak_vram_bytes: u64,
-    pub peak_vram_gib: f64,
-    pub total_vram_bytes: u64,
-    pub peak_host_rss_bytes: u64,
-    pub non_finite_count: usize,
-    pub latent_l2_norm: f64,
-    pub latent_stats: LatentStats,
-    pub dumped_latent_path: Option<String>,
-}
-
-pub fn read_peak_host_rss_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    return rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse::<u64>().ok())
-                        .unwrap_or(0)
-                        .saturating_mul(1024);
-                }
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
-}
-
 pub fn validate_canvas_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
     if width == 0
         || height == 0
@@ -1636,196 +1546,6 @@ pub fn summarize_qwen2_latent(raw: &[u8]) -> (Vec<f32>, LatentStats) {
 }
 
 pub use strassen_components::fixture::deterministic_bf16_vec_xor as deterministic_bf16_vec;
-
-/// Run Qwen-Image 2.1 benchmark on a live CUDA `Engine` (zero raw pointers, 100% `strassen::v1`).
-#[cfg(feature = "cuda")]
-pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
-    use std::fs::File;
-    use std::io::Write;
-
-    use strassen::adapter::{AttentionBackend, InferenceProfile, ModelWorkload};
-    use strassen::engine::EngineConfig;
-    use strassen::model::NoopCallbacks;
-    use tensorfs::store::Checkpoint;
-
-    let init_t0 = Instant::now();
-    if !cfg.synthetic && cfg.store_path.is_none() {
-        return Err(QwenImage2Error::Config(
-            "specify either --store <PATH> or --synthetic".into(),
-        ));
-    }
-    let mut eng_cfg = EngineConfig::new()
-        .with_device(cfg.device)
-        .with_sidecar_path(cfg.sidecar_path.clone());
-    if let Some(lim) = cfg.vram_limit_bytes {
-        eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
-    }
-    let engine = Engine::cuda(eng_cfg)?;
-    let process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
-
-    let quant_policy = match cfg.weight_lane {
-        BenchWeightLane::Auto => QuantPolicy::auto(),
-        BenchWeightLane::Bf16 => QuantPolicy::force_bf16(),
-        BenchWeightLane::Int8 => QuantPolicy::force_int8(),
-    };
-
-    let load_t0 = Instant::now();
-    let (model_cfg, loader) = if let Some(ref store) = cfg.store_path {
-        let ck = Arc::new(Checkpoint::folder(store, None).map_err(strassen::Error::from)?);
-        let comp = ck.component("transformer").map_err(strassen::Error::from)?;
-        let mcfg = QwenImage2Config::from_component(comp)?;
-        let ldr = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
-            ck,
-            "transformer",
-            quant_policy.clone(),
-        )?;
-        (mcfg, ldr)
-    } else {
-        let lane = match cfg.weight_lane {
-            BenchWeightLane::Int8 => QuantLane::Int8ConvRot,
-            _ => QuantLane::Bf16,
-        };
-        (
-            QwenImage2Config::base_21(),
-            WeightLoader::synthetic_on(Arc::clone(&engine), lane, cfg.seed),
-        )
-    };
-    let weights = QwenImage2Weights::load(&model_cfg, &loader)?;
-    let manifest = loader.finish_manifest();
-    let eff_lane = quant_policy.resolve_lane("", manifest.dominant_lane(), engine.arch());
-    let base_attn = AttentionPolicy::from_table_for_lane(
-        ModelWorkload::ImageDit,
-        InferenceProfile::Quality,
-        engine.arch(),
-        eff_lane,
-    );
-    let attn_policy = match cfg.attn_backend {
-        AttnBackend::Auto => base_attn,
-        AttnBackend::Cudnn => base_attn.with_validated_backend(AttentionBackend::Cudnn9, engine.arch())?,
-        AttnBackend::Fa2 | AttnBackend::Scalar => {
-            base_attn.with_validated_backend(AttentionBackend::Fa2, engine.arch())?
-        }
-    };
-    let initial_upload_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
-
-    let (rows, cols) = validate_canvas_dimensions(cfg.width, cfg.height)?;
-    let img_tokens = (rows as usize) * (cols as usize);
-    let in_c = model_cfg.packed_in_channels() as usize;
-    let ctx_c = model_cfg.context_in_dim as usize;
-
-    let (latents_bf16, prompt_bf16, txt_tokens, sigmas_override) = if let Some(ref dir) = cfg.load_inputs {
-        let l = load_parity_inputs(dir, img_tokens, in_c, ctx_c, cfg.text_tokens as usize)?;
-        (l.latents_bf16, l.prompt_embeds_bf16, l.txt_tokens, l.sigmas_override)
-    } else {
-        let tt = cfg.text_tokens as usize;
-        (
-            deterministic_bf16_vec(cfg.seed, img_tokens * in_c, 1.0),
-            deterministic_bf16_vec(cfg.seed ^ 0xA5A5, tt * ctx_c, 0.25),
-            tt,
-            None,
-        )
-    };
-
-    let sigmas = sigmas_override.unwrap_or_else(|| {
-        if cfg.turbo {
-            QWEN2_FUN_ACC_SIGMAS.to_vec()
-        } else {
-            build_qwen2_schedule(
-                &QwenImage2SchedulerConfig::base_21(),
-                cfg.steps.max(1),
-                img_tokens,
-            )
-        }
-    });
-
-    let mut pipe = QwenImage2Pipeline::new(Arc::clone(&engine), weights, cfg.use_graphs);
-    let mut cb = NoopCallbacks::new();
-    let bench_opts = Qwen2DenoiseOptions {
-        sync_per_step: true,
-        ..Qwen2DenoiseOptions::default()
-    };
-    let (final_lat, per_step_ms, telemetry, kv_spec) = pipe.denoise_with_options(
-        &latents_bf16,
-        &prompt_bf16,
-        cfg.width,
-        cfg.height,
-        txt_tokens,
-        &sigmas,
-        quant_policy,
-        attn_policy,
-        &bench_opts,
-        &mut cb,
-    )?;
-
-    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096)?;
-    let final_bytes = final_lat.to_host_bytes(&dl_ctx)?;
-    let (f32_vals, latent_stats) = summarize_qwen2_latent(&final_bytes);
-    let dumped_latent_path = if let Some(ref path) = cfg.dump_latent {
-        let mut f = File::create(path)?;
-        for v in &f32_vals {
-            f.write_all(&v.to_le_bytes())?;
-        }
-        Some(path.display().to_string())
-    } else {
-        None
-    };
-
-    let total_denoise_ms: f64 = per_step_ms.iter().sum();
-    let step0_ms = per_step_ms.first().copied().unwrap_or(0.0);
-    let steady_step_ms = if per_step_ms.len() > 1 {
-        per_step_ms[1..].iter().sum::<f64>() / ((per_step_ms.len() - 1) as f64)
-    } else {
-        step0_ms
-    };
-    let mean_block_ms = steady_step_ms / (model_cfg.num_layers.max(1) as f64);
-    let gib = 1024.0 * 1024.0 * 1024.0;
-    let peak_vram_bytes = telemetry.scratch_high_water_bytes as u64 + manifest.pinned_bytes();
-
-    Ok(Qwen2BenchReport {
-        model: pipe.variant().to_owned(),
-        sm_code: engine.arch().sm_code(),
-        weight_lane: format!("{:?}", cfg.weight_lane),
-        attn_backend: format!("{:?}", cfg.attn_backend),
-        synthetic_weights: cfg.synthetic,
-        use_vmm: cfg.use_vmm,
-        use_graphs: cfg.use_graphs,
-        width: cfg.width,
-        height: cfg.height,
-        img_tokens,
-        txt_tokens,
-        steps: per_step_ms.len(),
-        turbo: cfg.turbo,
-        blocks: model_cfg.num_layers,
-        weight_bytes: manifest.total_logical_bytes(),
-        activation_bytes: telemetry.scratch_high_water_bytes as u64,
-        kv_cache_bytes: kv_spec.total_bytes,
-        kv_cache_on_gpu: kv_spec.placement == PrefixKvPlacement::GpuResident,
-        process_init_ms,
-        disk_load_ms: 0.0,
-        disk_bytes_read: 0,
-        disk_gbps: 0.0,
-        initial_upload_ms,
-        graph_capture_ms: 0.0,
-        per_step_ms,
-        step0_ms,
-        steady_step_ms,
-        mean_block_ms,
-        total_denoise_ms,
-        h2d_bytes_moved: 0,
-        h2d_bytes_per_step: Vec::new(),
-        evictions: 0,
-        prefetch_stall_ms: 0.0,
-        peak_vram_bytes,
-        peak_vram_gib: peak_vram_bytes as f64 / gib,
-        total_vram_bytes: engine.vram_budget_bytes(),
-        peak_host_rss_bytes: read_peak_host_rss_bytes(),
-        non_finite_count: latent_stats.non_finite,
-        latent_l2_norm: latent_stats.l2_norm,
-        latent_stats,
-        dumped_latent_path,
-    })
-}
 
 #[cfg(test)]
 mod tests {

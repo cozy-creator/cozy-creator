@@ -1517,10 +1517,6 @@ impl DitArchitecture for MinimaxH3ImageModel {
             .estimate_activation_bytes_for_tokens(geom.batch, tokens)
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, _steps: usize, _turbo: bool) -> Vec<f64> {
-        H3_IMAGE_SIGMAS.to_vec()
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

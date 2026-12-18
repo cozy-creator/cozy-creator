@@ -148,7 +148,6 @@ fn compute_gist_count_and_3d_rope_coords_match_diffusers() {
     assert!(sigmas.windows(2).all(|w| w[0] > w[1]));
     let model = Fibo2Model::dev();
     let geom = DenoiseGeometry::image_1024();
-    assert_eq!(model.default_schedule(&geom, 4, true).len(), 4);
     assert_eq!(
         model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot).name,
         "noise_refiner.0"

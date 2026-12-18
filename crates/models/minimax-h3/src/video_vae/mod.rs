@@ -78,16 +78,19 @@ impl H3VideoVae {
     }
 
     /// Canonical 703-tensor `AutoencoderKLMiniMaxH3` manifest (`minimax-h3` / `orbit` / Regen-2K).
+    #[cfg(test)]
     pub fn video_3d_manifest() -> Result<WeightManifest> {
         Self::manifest(H3VaeEncoderConfig::canonical(), H3ViTDecoderConfig::video_3d())
     }
 
     /// Canonical `AutoencoderKLMiniMaxH3Image` manifest (`minimax-h3-image`).
+    #[cfg(test)]
     pub fn image_2d_manifest() -> Result<WeightManifest> {
         Self::manifest(H3VaeEncoderConfig::canonical(), H3ViTDecoderConfig::image_2d())
     }
 
     /// Canonical `AutoencoderKLPH3Image` manifest (`p-h3-image`).
+    #[cfg(test)]
     pub fn ph3_image_3d_manifest() -> Result<WeightManifest> {
         Self::manifest(
             H3VaeEncoderConfig::canonical(),

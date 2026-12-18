@@ -88,6 +88,21 @@ use strassen::weights::WeightLoader;
 pub const KANDINSKY6_MIN_DURATION_SECS: f64 = 1.0;
 /// Maximum allowed duration (seconds) for Kandinsky 6.0 generation.
 pub const KANDINSKY6_MAX_DURATION_SECS: f64 = 10.0;
+/// Hard cap on raw RGB8 input bytes decoded by Kandinsky 6.0 VSR (4 GiB, matching RelayVSR).
+#[cfg(feature = "cuda")]
+const KANDINSKY6_VSR_MAX_DECODE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum input video duration (seconds) accepted by Kandinsky 6.0 VSR.
+#[cfg(feature = "cuda")]
+const KANDINSKY6_VSR_MAX_DURATION_SECS: f64 = 30.0;
+/// Maximum input frame count accepted by Kandinsky 6.0 VSR (`30 s` at `24 fps`).
+#[cfg(feature = "cuda")]
+const KANDINSKY6_VSR_MAX_FRAMES: usize = 720;
+/// Target peak host FP32 Hann-blend accumulator budget per streamed VSR temporal window (`2 GiB`).
+#[cfg(feature = "cuda")]
+const KANDINSKY6_VSR_TARGET_WINDOW_ACC_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Maximum frames per streamed VSR temporal window (`1 + 16 * 4 = 65` frames).
+#[cfg(feature = "cuda")]
+const KANDINSKY6_VSR_MAX_WINDOW_FRAMES: usize = 65;
 
 /// Validated Kandinsky 6.0 request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
@@ -796,6 +811,50 @@ fn rgb8_frames_to_5d_tensor(
     }
 }
 
+#[cfg(feature = "cuda")]
+fn packed_rgb8_to_5d_tensor(
+    ctx: &StepCtx,
+    packed_rgb: &[u8],
+    frame_count: usize,
+    snapped_frames: usize,
+    width: u32,
+    height: u32,
+) -> Result<Tensor> {
+    let w = width as usize;
+    let h = height as usize;
+    let hw = w
+        .checked_mul(h)
+        .ok_or_else(|| Error::Config("VSR frame spatial size overflow".into()))?;
+    let frame_bytes = hw
+        .checked_mul(3)
+        .ok_or_else(|| Error::Config("VSR RGB8 frame byte size overflow".into()))?;
+    let thw = snapped_frames
+        .checked_mul(hw)
+        .ok_or_else(|| Error::Config("VSR temporal tensor size overflow".into()))?;
+    let total_elems = thw
+        .checked_mul(3)
+        .ok_or_else(|| Error::Config("VSR tensor element count overflow".into()))?;
+    let mut ncthw = vec![0.0f32; total_elems];
+    for ti in 0..snapped_frames {
+        let src_idx = ti.min(frame_count.saturating_sub(1));
+        let rgb = &packed_rgb[src_idx * frame_bytes..(src_idx + 1) * frame_bytes];
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 3;
+                let dst = ti * hw + y * w + x;
+                ncthw[dst] = f32::from(rgb[src]) / 127.5 - 1.0;
+                ncthw[thw + dst] = f32::from(rgb[src + 1]) / 127.5 - 1.0;
+                ncthw[2 * thw + dst] = f32::from(rgb[src + 2]) / 127.5 - 1.0;
+            }
+        }
+    }
+    if ctx.engine().is_cuda() {
+        ctx.from_host_f32_as_bf16(&ncthw, [1, 3, snapped_frames, h, w])
+    } else {
+        ctx.from_host_f32(&ncthw, [1, 3, snapped_frames, h, w])
+    }
+}
+
 /// Expand a Kandinsky 6.0 prompt using the already-loaded `Qwen2.5-VL-7B` text encoder via
 /// `cozy-llama` IPC (`kandinskylab/kandinsky-6` `beautifier_qwen25.py` verbatim templates).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1057,24 +1116,91 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
             vid_path.display()
         ))
     })?;
+    if probe.width == 0 || probe.height == 0 {
+        return Err(Error::Config(format!(
+            "Kandinsky 6.0 VSR input video {} has invalid dimensions {}x{}",
+            vid_path.display(),
+            probe.width,
+            probe.height
+        )));
+    }
+    if let Some(dur) = probe.duration_secs
+        && dur.is_finite()
+        && dur > KANDINSKY6_VSR_MAX_DURATION_SECS + 0.5
+    {
+        return Err(Error::Config(format!(
+            "Kandinsky 6.0 VSR input video duration ({dur:.1}s) exceeds maximum supported {KANDINSKY6_VSR_MAX_DURATION_SECS:.0}s"
+        )));
+    }
+    let frame_bytes = u64::from(probe.width)
+        .checked_mul(u64::from(probe.height))
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| Error::Config("Kandinsky 6.0 VSR input frame size overflow".into()))?;
+    let max_frames_by_bytes =
+        usize::try_from(KANDINSKY6_VSR_MAX_DECODE_BYTES / frame_bytes).unwrap_or(usize::MAX);
+    let max_allowed_frames = KANDINSKY6_VSR_MAX_FRAMES.min(max_frames_by_bytes);
+    if max_allowed_frames == 0 {
+        return Err(Error::Config(format!(
+            "image_too_large: Kandinsky 6.0 VSR input frame ({}x{}) exceeds bounded decode limit of {KANDINSKY6_VSR_MAX_DECODE_BYTES} bytes",
+            probe.width, probe.height
+        )));
+    }
+    if let Some(fc) = probe.frame_count {
+        let fc_usize = usize::try_from(fc).unwrap_or(usize::MAX);
+        if fc_usize > KANDINSKY6_VSR_MAX_FRAMES {
+            return Err(Error::Config(format!(
+                "Kandinsky 6.0 VSR input video has {fc} frames, exceeding maximum supported {KANDINSKY6_VSR_MAX_FRAMES} frames ({KANDINSKY6_VSR_MAX_DURATION_SECS:.0}s)"
+            )));
+        }
+        let total_decode_bytes = fc.saturating_mul(frame_bytes);
+        if total_decode_bytes > KANDINSKY6_VSR_MAX_DECODE_BYTES {
+            return Err(Error::Config(format!(
+                "image_too_large: Kandinsky 6.0 VSR input decode ({total_decode_bytes} bytes) exceeds bounded limit of {KANDINSKY6_VSR_MAX_DECODE_BYTES} bytes"
+            )));
+        }
+    }
+
+    // Validate output scale/dimensions and choose a bounded temporal decode window before
+    // decoding any video frames so high-resolution / 4× clips cannot OOM-abort the process.
+    let snap = kandinsky_6::KANDINSKY6_SR_VAE_SPATIAL_STRIDE as usize;
+    let t_stride = kandinsky_6::KANDINSKY6_SR_VAE_TEMPORAL_STRIDE as usize;
+    let (_tiling_scale, _work_h, _work_w, est_out_h, est_out_w) =
+        kandinsky_6::resolve_sr_output_geometry(
+            probe.width as usize,
+            probe.height as usize,
+            req.resolution_scale,
+            snap,
+        )
+        .map_err(|e| Error::Config(e.to_string()))?;
+    let out_frame_acc_bytes = est_out_w
+        .checked_mul(est_out_h)
+        .and_then(|v| v.checked_mul(3))
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| {
+            Error::Config("Kandinsky 6.0 VSR output frame accumulator size overflow".into())
+        })?;
+    if out_frame_acc_bytes == 0
+        || out_frame_acc_bytes > kandinsky_6::KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES
+    {
+        return Err(Error::Config(format!(
+            "Kandinsky 6.0 VSR output frame ({est_out_w}x{est_out_h}, {out_frame_acc_bytes} B f32) exceeds bounded window limit of {} bytes",
+            kandinsky_6::KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES
+        )));
+    }
+    let max_frames_for_window =
+        (KANDINSKY6_VSR_TARGET_WINDOW_ACC_BYTES / out_frame_acc_bytes).max(1);
+    let window_frames = if max_frames_for_window >= 1 + t_stride {
+        (1 + ((max_frames_for_window - 1) / t_stride) * t_stride)
+            .min(KANDINSKY6_VSR_MAX_WINDOW_FRAMES)
+    } else {
+        1
+    };
+
     let fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
         probe.fps()
     } else {
         req.fps
     };
-    let decoded = strassen_media::mux::Mp4Reader::read_video_frames_rgb8(vid_path, 0, None)
-        .map_err(|e| {
-            Error::Kernel(format!(
-                "failed to decode Kandinsky 6.0 VSR input video {}: {e}",
-                vid_path.display()
-            ))
-        })?;
-    if decoded.frame_count == 0 {
-        return Err(Error::Config(format!(
-            "Kandinsky 6.0 VSR input video {} contained zero decodable frames",
-            vid_path.display()
-        )));
-    }
     let audio_sr = probe
         .audio_sample_rate
         .unwrap_or(KANDINSKY6_AUDIO_SAMPLE_RATE);
@@ -1100,41 +1226,9 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
         None
     };
 
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(Kandinsky6Output {
-            mp4_bytes: Vec::new(),
-            width: decoded.width,
-            height: decoded.height,
-            num_frames: decoded.frame_count as u32,
-            fps,
-            has_audio: false,
-            audio_sample_rate: audio_sr,
-            seed: req.seed,
-            prompt: req.prompt.clone(),
-            cancelled: true,
-            peak_vram_bytes: 0,
-        });
-    }
-
-    let snapped = snap_video_frames(decoded.frame_count as u32) as usize;
-    let frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
-    let mut frames = Vec::with_capacity(snapped);
-    for i in 0..snapped {
-        let src_idx = i.min(decoded.frame_count - 1);
-        frames.push(decoded.data[src_idx * frame_bytes..(src_idx + 1) * frame_bytes].to_vec());
-    }
-
     let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 256 * 1024 * 1024)?
         .with_cancel(Arc::clone(&cancel_flag));
-    let video_t = rgb8_frames_to_5d_tensor(&ctx, &frames, decoded.width, decoded.height)?;
     let steps = req.steps.unwrap_or(KANDINSKY6_SR_DEFAULT_STEPS);
-    let sr_params = Kandinsky6SRParams {
-        resolution_scale: req.resolution_scale,
-        num_inference_steps: steps,
-        lq_noise_scale: req.lq_noise_scale,
-        min_overlap: req.min_overlap,
-        seed: req.seed,
-    };
 
     let sr_t0 = Instant::now();
     let mut step_io_err: Option<io::Error> = None;
@@ -1143,29 +1237,30 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
             "internal error: expected Kandinsky 6.0 VSR warm runner".into(),
         ));
     };
-    let sr_out = match pipeline.upscale(&mut ctx, &video_t, &sr_params, |done, total| {
-        if step_io_err.is_none()
-            && !cancel_flag.load(Ordering::Acquire)
-            && let Err(e) = send_progress_frame(
-                writer,
-                request_id,
-                "upscaling",
-                (done as u64).max(1),
-                (total as u64).max(1),
-                sr_t0.elapsed().as_secs_f64() * 1000.0,
-                (done as u64).max(1),
-            )
-        {
-            step_io_err = Some(e);
-        }
-    }) {
-        Ok(out) => out,
-        Err(kandinsky_6::Kandinsky6Error::Strassen(Error::Cancelled)) => {
+
+    let mp4_path = work_dir.join("kandinsky6_out.mp4");
+    let mut mp4_writer: Option<Mp4StreamWriter> = None;
+    let mut out_width = est_out_w as u32;
+    let mut out_height = est_out_h as u32;
+    let mut total_written_frames: u32 = 0;
+    let mut total_steps_done: u64 = 0;
+    let mut start_frame: usize = 0;
+    let est_total_windows = probe
+        .frame_count
+        .and_then(|fc| usize::try_from(fc).ok())
+        .filter(|&fc| fc > 0)
+        .map(|fc| fc.div_ceil(window_frames))
+        .unwrap_or(1);
+    let mut window_idx: usize = 0;
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            drop(mp4_writer);
             return Ok(Kandinsky6Output {
                 mp4_bytes: Vec::new(),
-                width: decoded.width,
-                height: decoded.height,
-                num_frames: decoded.frame_count as u32,
+                width: out_width,
+                height: out_height,
+                num_frames: total_written_frames,
                 fps,
                 has_audio: false,
                 audio_sample_rate: audio_sr,
@@ -1175,32 +1270,168 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
                 peak_vram_bytes: 0,
             });
         }
-        Err(_) if cancel_flag.load(Ordering::Acquire) => {
-            return Ok(Kandinsky6Output {
-                mp4_bytes: Vec::new(),
-                width: decoded.width,
-                height: decoded.height,
-                num_frames: decoded.frame_count as u32,
-                fps,
-                has_audio: false,
-                audio_sample_rate: audio_sr,
-                seed: req.seed,
-                prompt: req.prompt.clone(),
-                cancelled: true,
-                peak_vram_bytes: 0,
-            });
+        let remaining_allowed = max_allowed_frames.saturating_sub(start_frame);
+        let fetch_limit = if remaining_allowed == 0 {
+            1
+        } else {
+            window_frames.min(remaining_allowed.saturating_add(1))
+        };
+        let decoded = strassen_media::mux::Mp4Reader::read_video_frames_rgb8(
+            vid_path,
+            start_frame,
+            Some(fetch_limit),
+        )
+        .map_err(|e| {
+            Error::Kernel(format!(
+                "failed to decode Kandinsky 6.0 VSR input video {}: {e}",
+                vid_path.display()
+            ))
+        })?;
+        if decoded.frame_count == 0 {
+            break;
         }
-        Err(e) => return Err(Error::Kernel(e.to_string())),
-    };
-    if let Some(io_err) = step_io_err {
-        return Err(Error::Io(io_err));
+        if decoded.frame_count > remaining_allowed {
+            drop(mp4_writer);
+            return Err(Error::Config(format!(
+                "Kandinsky 6.0 VSR input video exceeded bounded limit ({max_allowed_frames} frames / {KANDINSKY6_VSR_MAX_DECODE_BYTES} bytes)"
+            )));
+        }
+        let actual_frames = decoded.frame_count;
+        let snapped = snap_video_frames(actual_frames as u32) as usize;
+        let video_t = packed_rgb8_to_5d_tensor(
+            &ctx,
+            &decoded.data,
+            actual_frames,
+            snapped,
+            decoded.width,
+            decoded.height,
+        )?;
+        drop(decoded);
+
+        let sr_params = Kandinsky6SRParams {
+            resolution_scale: req.resolution_scale,
+            num_inference_steps: steps,
+            lq_noise_scale: req.lq_noise_scale,
+            min_overlap: req.min_overlap,
+            seed: req.seed.wrapping_add((window_idx as u64).wrapping_mul(1009)),
+        };
+        let tot_wins = est_total_windows.max(window_idx + 1);
+        let base_steps = total_steps_done;
+        let mut last_win_total = 0u64;
+        let sr_out = match pipeline.upscale(&mut ctx, &video_t, &sr_params, |done, total| {
+            last_win_total = total as u64;
+            let global_done = base_steps + (done as u64).max(1);
+            let global_total = (total as u64)
+                .saturating_mul(tot_wins as u64)
+                .max(global_done);
+            if step_io_err.is_none()
+                && !cancel_flag.load(Ordering::Acquire)
+                && let Err(e) = send_progress_frame(
+                    writer,
+                    request_id,
+                    "upscaling",
+                    global_done,
+                    global_total,
+                    sr_t0.elapsed().as_secs_f64() * 1000.0,
+                    global_done,
+                )
+            {
+                step_io_err = Some(e);
+            }
+        }) {
+            Ok(out) => out,
+            Err(kandinsky_6::Kandinsky6Error::Strassen(Error::Cancelled)) => {
+                drop(mp4_writer);
+                return Ok(Kandinsky6Output {
+                    mp4_bytes: Vec::new(),
+                    width: out_width,
+                    height: out_height,
+                    num_frames: total_written_frames,
+                    fps,
+                    has_audio: false,
+                    audio_sample_rate: audio_sr,
+                    seed: req.seed,
+                    prompt: req.prompt.clone(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
+            Err(_) if cancel_flag.load(Ordering::Acquire) => {
+                drop(mp4_writer);
+                return Ok(Kandinsky6Output {
+                    mp4_bytes: Vec::new(),
+                    width: out_width,
+                    height: out_height,
+                    num_frames: total_written_frames,
+                    fps,
+                    has_audio: false,
+                    audio_sample_rate: audio_sr,
+                    seed: req.seed,
+                    prompt: req.prompt.clone(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
+            Err(e) => {
+                drop(mp4_writer);
+                return Err(Error::Kernel(e.to_string()));
+            }
+        };
+        if let Some(io_err) = step_io_err.take() {
+            drop(mp4_writer);
+            return Err(Error::Io(io_err));
+        }
+        total_steps_done =
+            total_steps_done.saturating_add(last_win_total.max((sr_out.tile_count * steps) as u64));
+
+        if mp4_writer.is_none() {
+            out_width = sr_out.width;
+            out_height = sr_out.height;
+            let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, out_width, out_height)
+                .with_preset("ultrafast");
+            cfg.fps = fps.round().max(1.0) as u32;
+            cfg.audio = preserved_audio.as_ref().map(|a| Mp4AudioConfig {
+                sample_rate: a.sample_rate,
+                channels: 2,
+                bitrate_kbps: 192,
+            });
+            mp4_writer = Some(
+                Mp4StreamWriter::start(cfg)
+                    .map_err(|e| Error::Kernel(format!("MP4 mux start: {e}")))?,
+            );
+        }
+
+        // Trim any tail padding we added for the final short window so audio and video stay aligned.
+        let keep_frames = (actual_frames as u32).min(sr_out.num_frames) as usize;
+        let out_frame_bytes = (sr_out.width as usize) * (sr_out.height as usize) * 3;
+        let rgb_trimmed = &sr_out.video_rgb8[..keep_frames * out_frame_bytes];
+        mp4_writer
+            .as_mut()
+            .expect("mp4_writer initialized")
+            .push_rgb8_chunk(rgb_trimmed, keep_frames)
+            .map_err(|e| Error::Kernel(format!("MP4 mux video push: {e}")))?;
+        total_written_frames = total_written_frames.saturating_add(keep_frames as u32);
+        start_frame = start_frame.saturating_add(actual_frames);
+        window_idx += 1;
+
+        if actual_frames < window_frames {
+            break;
+        }
+    }
+
+    if total_written_frames == 0 {
+        return Err(Error::Config(format!(
+            "Kandinsky 6.0 VSR input video {} contained zero decodable frames",
+            vid_path.display()
+        )));
     }
     if cancel_flag.load(Ordering::Acquire) {
+        drop(mp4_writer);
         return Ok(Kandinsky6Output {
             mp4_bytes: Vec::new(),
-            width: sr_out.width,
-            height: sr_out.height,
-            num_frames: sr_out.num_frames,
+            width: out_width,
+            height: out_height,
+            num_frames: total_written_frames,
             fps,
             has_audio: false,
             audio_sample_rate: audio_sr,
@@ -1211,27 +1442,19 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
         });
     }
 
-    // Trim any frame padding we added beyond the original decoded frame count so audio and
-    // video duration stay aligned.
-    let out_frames = (decoded.frame_count as u32).min(sr_out.num_frames);
-    let out_frame_bytes = (sr_out.width as usize) * (sr_out.height as usize) * 3;
-    let rgb_trimmed = &sr_out.video_rgb8[..(out_frames as usize) * out_frame_bytes];
     let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-
     let mux_t0 = Instant::now();
-    let audio_tuple = preserved_audio
-        .as_ref()
-        .map(|a| (a.left.as_slice(), a.right.as_slice(), a.sample_rate));
-    let has_audio = audio_tuple.is_some();
-    let mp4_bytes = mux_kandinsky6_mp4(
-        work_dir,
-        sr_out.width,
-        sr_out.height,
-        fps.round().max(1.0) as u32,
-        out_frames,
-        rgb_trimmed,
-        audio_tuple,
-    )?;
+    let mut writer_mp4 = mp4_writer.expect("non-zero frames initialized mp4_writer");
+    let has_audio = preserved_audio.is_some();
+    if let Some(ref aud) = preserved_audio {
+        writer_mp4
+            .push_audio_stereo_f32(&aud.left, &aud.right)
+            .map_err(|e| Error::Kernel(format!("MP4 mux audio push: {e}")))?;
+    }
+    let _summary = writer_mp4
+        .finish()
+        .map_err(|e| Error::Kernel(format!("MP4 mux finish: {e}")))?;
+    let mp4_bytes = fs::read(&mp4_path)?;
     send_progress_frame(
         writer,
         request_id,
@@ -1239,14 +1462,14 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
         1,
         1,
         mux_t0.elapsed().as_secs_f64() * 1000.0,
-        (sr_out.tile_count * steps) as u64 + 1,
+        total_steps_done + 1,
     )?;
 
     Ok(Kandinsky6Output {
         mp4_bytes,
-        width: sr_out.width,
-        height: sr_out.height,
-        num_frames: out_frames,
+        width: out_width,
+        height: out_height,
+        num_frames: total_written_frames,
         fps,
         has_audio,
         audio_sample_rate: audio_sr,

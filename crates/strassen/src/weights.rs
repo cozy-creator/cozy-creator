@@ -4736,10 +4736,6 @@ mod tests {
             16 * 1024 * 1024
         }
 
-        fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-            (0..=steps).map(|i| 1.0 - (i as f64 / steps.max(1) as f64)).collect()
-        }
-
         fn block_graph_spec(
             &self,
             block_index: usize,

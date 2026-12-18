@@ -161,8 +161,6 @@ pub trait DitArchitecture: Send + Sync {
     fn block_groups(&self) -> Vec<BlockGroupSpec>;
     /// Estimate peak working activation + attention scratch bytes for `geom`.
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64;
-    /// Default flow-matching / rectified-flow timestep schedule for `geom`.
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64>;
     /// Explicit kernel capture graph specification for streamed block `block_index`.
     fn block_graph_spec(
         &self,

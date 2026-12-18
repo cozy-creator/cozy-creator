@@ -926,10 +926,6 @@ impl PerFrameModulationPlan {
             mark_first_frame_keyframe: true,
         }
     }
-
-    pub fn memory_reduction_factor(&self, total_video_tokens: usize) -> f64 {
-        if self.mod_rows == 0 { 1.0 } else { (total_video_tokens as f64) / (self.mod_rows as f64) }
-    }
 }
 
 pub fn retake_video_frame_mask(cfg: &Ltx25Config, grid: &Ltx25LatentGrid, span: Option<(f64, f64)>) -> Vec<f32> {
@@ -972,133 +968,6 @@ pub fn build_ltx25_schedule(kind: &Ltx25ScheduleKind) -> Vec<f64> {
             }
             out
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn ltx25_euler_step_masked(
-    sample: &mut [f32],
-    velocity: &[f32],
-    clean: &[f32],
-    mask: &[f32],
-    sigma: f64,
-    next_sigma: f64,
-    eta: f64,
-    noise: Option<&[f32]>,
-) {
-    assert_eq!(sample.len(), velocity.len());
-    assert_eq!(sample.len(), clean.len());
-    assert_eq!(sample.len(), mask.len());
-    let s = sigma as f32;
-    if next_sigma <= 0.0 {
-        for i in 0..sample.len() {
-            let m = mask[i];
-            sample[i] = if m == 0.0 {
-                clean[i]
-            } else {
-                clean[i] + m * ((sample[i] - velocity[i] * s) - clean[i])
-            };
-        }
-        return;
-    }
-    let down = next_sigma * (1.0 + (next_sigma / sigma - 1.0) * eta);
-    let ratio = (down / sigma) as f32;
-    let one_minus_ratio = (1.0 - down / sigma) as f32;
-    let (scale_kept, renoise_sigma) = if eta > 0.0 {
-        let kept = 1.0 - next_sigma;
-        let lowered = 1.0 - down;
-        let rn = (next_sigma * next_sigma - down * down * kept * kept / (lowered * lowered)).max(0.0).sqrt();
-        ((kept / lowered) as f32, rn as f32)
-    } else {
-        (1.0_f32, 0.0_f32)
-    };
-    for i in 0..sample.len() {
-        let m = mask[i];
-        if m == 0.0 {
-            sample[i] = clean[i];
-            continue;
-        }
-        let denoised = clean[i] + m * ((sample[i] - velocity[i] * s) - clean[i]);
-        let stepped = ratio * sample[i] + one_minus_ratio * denoised;
-        sample[i] = if eta > 0.0 && let Some(z) = noise {
-            clean[i] + m * ((scale_kept * stepped + z[i] * renoise_sigma) - clean[i])
-        } else {
-            stepped
-        };
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Ltx25GuidanceConfig {
-    pub video_cfg_scale: f32,
-    pub audio_cfg_scale: f32,
-    pub video_stg_scale: f32,
-    pub audio_stg_scale: f32,
-    pub video_modality_scale: f32,
-    pub audio_modality_scale: f32,
-}
-
-impl Ltx25GuidanceConfig {
-    pub fn distilled() -> Self {
-        Self {
-            video_cfg_scale: 1.0,
-            audio_cfg_scale: 1.0,
-            video_stg_scale: 0.0,
-            audio_stg_scale: 0.0,
-            video_modality_scale: 1.0,
-            audio_modality_scale: 1.0,
-        }
-    }
-
-    pub fn dev_default() -> Self {
-        Self {
-            video_cfg_scale: 3.0,
-            audio_cfg_scale: 7.0,
-            video_stg_scale: 1.0,
-            audio_stg_scale: 0.0,
-            video_modality_scale: 3.0,
-            audio_modality_scale: 3.0,
-        }
-    }
-
-    pub fn needs_uncond_pass(&self) -> bool {
-        (self.video_cfg_scale - 1.0).abs() > 1e-6 || (self.audio_cfg_scale - 1.0).abs() > 1e-6
-    }
-
-    pub fn needs_stg_pass(&self) -> bool {
-        self.video_stg_scale.abs() > 1e-6 || self.audio_stg_scale.abs() > 1e-6
-    }
-
-    pub fn needs_modality_pass(&self) -> bool {
-        (self.video_modality_scale - 1.0).abs() > 1e-6 || (self.audio_modality_scale - 1.0).abs() > 1e-6
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn combine_ltx25_guidance(
-    cond: &[f32],
-    uncond: Option<&[f32]>,
-    stg_pred: Option<&[f32]>,
-    isolated_pred: Option<&[f32]>,
-    cfg_scale: f32,
-    stg_scale: f32,
-    modality_scale: f32,
-    out: &mut [f32],
-) {
-    assert_eq!(cond.len(), out.len());
-    for i in 0..cond.len() {
-        let c = cond[i];
-        let mut v = c;
-        if let Some(u) = uncond {
-            v += (cfg_scale - 1.0) * (c - u[i]);
-        }
-        if let Some(s) = stg_pred {
-            v += stg_scale * (c - s[i]);
-        }
-        if let Some(iso) = isolated_pred {
-            v += (modality_scale - 1.0) * (c - iso[i]);
-        }
-        out[i] = v;
     }
 }
 
@@ -1385,14 +1254,6 @@ impl DitArchitecture for Ltx25Model {
         )
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        if turbo {
-            build_ltx25_schedule(&Ltx25ScheduleKind::DistilledStage1)
-        } else {
-            build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified { steps, shift: 1.0 })
-        }
-    }
-
     fn block_graph_spec(&self, block_index: usize, geom: &DenoiseGeometry, lane: QuantLane) -> BlockGraphSpec {
         let pf = Ltx25LatentGrid::snap_frames_up(geom.frames.max(1));
         let lf = ((pf - 1) / LTX25_VAE_TEMPORAL_STRIDE + 1) as usize;
@@ -1582,7 +1443,6 @@ mod tests {
         assert_eq!((i2v.mod_rows, i2v.rows_per_frame, i2v.frame_timesteps[0]), (16, 880, 0.0));
         assert!((i2v.frame_timesteps[1] - 975.0).abs() < 1e-4);
         assert!(i2v.mark_first_frame_keyframe);
-        assert!((i2v.memory_reduction_factor(grid.video_tokens()) - 880.0).abs() < 1e-6);
 
         let retake = PerFrameModulationPlan::retake(&cfg, &grid, Some((1.0, 2.0)), Some((1.0, 2.0)), 1.0);
         assert_eq!(retake.frame_timesteps[0], 0.0);
@@ -1601,31 +1461,6 @@ mod tests {
             build_ltx25_schedule(&Ltx25ScheduleKind::DistilledRefine),
             vec![0.909375, 0.725, 0.421875, 0.0]
         );
-
-        let clean = [42.0_f32, 0.25];
-        let x1 = [42.0_f32, -0.75];
-        let velocity = [999.0_f32, x1[1] - clean[1]];
-        let mask = [0.0_f32, 1.0];
-        let mut x = x1;
-        for w in s1.windows(2) {
-            ltx25_euler_step_masked(&mut x, &velocity, &clean, &mask, w[0], w[1], 0.0, None);
-        }
-        assert_eq!(x[0], 42.0);
-        assert!((x[1] - clean[1]).abs() < 1e-5);
-
-        let mut out = [0.0_f32; 2];
-        combine_ltx25_guidance(
-            &[2.0, -1.0],
-            Some(&[1.0, 0.0]),
-            Some(&[1.5, -0.5]),
-            Some(&[1.0, -1.0]),
-            3.0,
-            1.0,
-            3.0,
-            &mut out,
-        );
-        assert!((out[0] - 6.5).abs() < 1e-6);
-        assert!((out[1] - (-3.5)).abs() < 1e-6);
     }
 
     #[test]

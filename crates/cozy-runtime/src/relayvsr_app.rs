@@ -1325,30 +1325,6 @@ mod tests {
         let flash_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
         let mut pipe = RelayVsrPipeline::load(&wan_wl, &flash_wl, &cfg, DType::F32).unwrap();
         let mut ctx = StepCtx::with_engine(engine, 64 * 1024 * 1024).unwrap();
-        let f0 = RgbFrame::new(8, 8, vec![80u8; 8 * 8 * 3]).unwrap();
-        let f1 = RgbFrame::new(8, 8, vec![120u8; 8 * 8 * 3]).unwrap();
-        let t0 = relayvsr::frame_rgb8_to_padded_tensor(&ctx, &f0, DType::F32).unwrap();
-        let t1 = relayvsr::frame_rgb8_to_padded_tensor(&ctx, &f1, DType::F32).unwrap();
-        let (padded, kfs) = pipe
-            .upscale_padded_tensors(
-                &mut ctx,
-                &[t0, t1],
-                &UpscaleOptions {
-                    window_size: 4,
-                    seed: 19,
-                    ..UpscaleOptions::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(padded.len(), 2);
-        assert_eq!(kfs, 2);
-        assert_eq!(padded[0].shape(), &[1, 3, 32, 32]);
-        assert!(
-            pipe.has_warm_caches(),
-            "RelayVsrPipeline must retain warm caches after upscale"
-        );
-        pipe.clear_ephemera();
-        assert!(!pipe.has_warm_caches());
 
         // Optional MP4 mux smoke test strictly guarded by `ffmpeg_available()` BEFORE any work.
         if !ffmpeg_available() {

@@ -227,7 +227,6 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
     let model = RelayVsrModel::canonical();
     assert_eq!(model.family(), "relay-vsr");
     assert_eq!(model.component_name(), "wan");
-    assert_eq!(model.default_schedule(&DenoiseGeometry::image_1024(), 1, true), vec![1.0]);
 
     // 1. Exact 834/834 WanVSR bijection (key names + exact shapes + BF16 CUDA compatibility).
     let wan_manifest = model.wan_manifest().expect("build canonical WanVSR manifest");

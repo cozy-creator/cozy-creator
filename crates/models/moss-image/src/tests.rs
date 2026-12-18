@@ -6,7 +6,6 @@ use strassen::engine::Engine;
 use crate::MossImageGenerateRequest;
 use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use strassen::nn::{self, LinearPrologue};
-use strassen::scheduler::MossSnappedSchedule;
 use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, DitArchitecture, QuantLane, SmArch};
 use strassen_components::fixture::f32_to_bf16_bytes;
@@ -132,10 +131,6 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     assert_eq!(model.component_name(), "transformer");
     assert_eq!(model.class_names(), &["MOSSImageTransformer"]);
     let geom = DenoiseGeometry::image_1024();
-    assert_eq!(
-        model.default_schedule(&geom, 50, false),
-        MossSnappedSchedule::default().sigmas(50)
-    );
     let spec = model.block_graph_spec(22, &geom, QuantLane::Int8ConvRot);
     assert_eq!(spec.name, "layers.22");
     assert!(
@@ -1190,12 +1185,16 @@ fn generate_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly()
     use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
 
     let cfg = tiny_config(vec![1]);
+    let text_dim = cfg.text_dim;
     let engine = Engine::cpu(SmArch::Sm89);
     let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
     let transformer = MOSSImageTransformer::load(cfg, &loader).unwrap();
     let mut pipe = MossImagePipeline::new(Arc::clone(&engine), transformer, false);
-    let req = MossImageGenerateRequest::text_to_image(32, 32, 3);
     let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+    let pe_bytes = f32_to_bf16_bytes(&vec![0.1_f32; 16 * text_dim]);
+    let pe = dl_ctx.from_host_bf16(&pe_bytes, [16, text_dim]).unwrap();
+    let mut req = MossImageGenerateRequest::text_to_image(32, 32, 3);
+    req.prompt_embeds = Some(pe);
 
     // 1. Baseline unpreempted run.
     let mut noop = NoopCallbacks::new();

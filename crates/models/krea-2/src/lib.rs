@@ -48,5 +48,6 @@ pub use model::{
 };
 pub use pipeline::{
     Krea2DenoiseOutput, Krea2GenerateOutput, Krea2GenerateParams, Krea2Pipeline, Krea2Vae,
-    krea_cfg_combine_tensor, krea2_vae_config, pack_krea2_latents, unpack_krea2_latents,
+    krea_cfg_combine, krea_cfg_combine_tensor, krea2_vae_config, pack_krea2_latents,
+    unpack_krea2_latents,
 };

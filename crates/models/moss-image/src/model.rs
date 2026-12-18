@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
 use strassen_components::fixture::{
     DeterministicNormalRng, f32_to_bf16_bytes, noise_start_latent_bf16,
 };
@@ -2016,29 +2015,30 @@ impl MossImagePipeline {
         let img_tokens = rows * cols;
         let cfg = self.transformer.config.clone();
 
-        let cond_txt_tokens = match req.prompt_embeds {
-            Some(ref pe) => {
-                if pe.dtype() != DType::Bf16 {
-                    return Err(strassen::Error::Config(format!(
-                        "prompt_embeds requires BF16 dtype, got {}",
-                        pe.dtype()
-                    )));
-                }
-                if pe.ndim() != 2
-                    || pe.dim(1)? != cfg.text_dim
-                    || pe.dim(0)? == 0
-                    || pe.dim(0)? > MOSS_MAX_TEXT_TOKENS
-                {
-                    return Err(strassen::Error::Config(format!(
-                        "prompt_embeds shape {:?} must be [1..={MOSS_MAX_TEXT_TOKENS}, {}]",
-                        pe.shape(),
-                        cfg.text_dim
-                    )));
-                }
-                pe.dim(0)?
-            }
-            None => 16,
-        };
+        let pe = req.prompt_embeds.as_ref().ok_or_else(|| {
+            strassen::Error::Config(
+                "MossImagePipeline::generate requires `prompt_embeds` (synthetic fallback is not permitted)"
+                    .into(),
+            )
+        })?;
+        if pe.dtype() != DType::Bf16 {
+            return Err(strassen::Error::Config(format!(
+                "prompt_embeds requires BF16 dtype, got {}",
+                pe.dtype()
+            )));
+        }
+        if pe.ndim() != 2
+            || pe.dim(1)? != cfg.text_dim
+            || pe.dim(0)? == 0
+            || pe.dim(0)? > MOSS_MAX_TEXT_TOKENS
+        {
+            return Err(strassen::Error::Config(format!(
+                "prompt_embeds shape {:?} must be [1..={MOSS_MAX_TEXT_TOKENS}, {}]",
+                pe.shape(),
+                cfg.text_dim
+            )));
+        }
+        let cond_txt_tokens = pe.dim(0)?;
 
         let use_cfg = req.neg_prompt_embeds.is_some() && req.guidance > 1.0;
         let uncond_txt_tokens = if use_cfg {
@@ -2338,19 +2338,8 @@ impl MossImagePipeline {
         step_ctx.upload_bf16_into(&mut warm.state.latent_x, &init_latent_bytes)?;
 
         step_ctx.begin_step();
-        if let Some(ref pe) = req.prompt_embeds {
-            self.transformer
-                .encode_text_into(step_ctx, pe, &mut warm.state.text_hidden_cond)?;
-        } else {
-            let txt_bytes = deterministic_bf16_vec(
-                req.seed ^ 0x4d4f_5353_0000_0002,
-                cond_txt_tokens * cfg.text_dim,
-                0.1,
-            );
-            let raw_txt = step_ctx.from_host_bf16(&txt_bytes, [cond_txt_tokens, cfg.text_dim])?;
-            self.transformer
-                .encode_text_into(step_ctx, &raw_txt, &mut warm.state.text_hidden_cond)?;
-        }
+        self.transformer
+            .encode_text_into(step_ctx, pe, &mut warm.state.text_hidden_cond)?;
         if use_cfg {
             let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
             let dst = warm

@@ -1760,7 +1760,6 @@ dependencies = [
 name = "flux-2"
 version = "0.29.0-dev"
 dependencies = [
- "clap",
  "serde",
  "serde_json",
  "strassen",
@@ -2750,7 +2749,6 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 name = "ltx-2-5"
 version = "0.29.0-dev"
 dependencies = [
- "clap",
  "serde",
  "serde_json",
  "strassen",
@@ -2812,7 +2810,6 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax-h3"
 version = "0.29.0-dev"
 dependencies = [
- "clap",
  "rayon",
  "serde",
  "serde_json",
@@ -3519,8 +3516,6 @@ dependencies = [
 name = "qwen-image-2"
 version = "0.29.0-dev"
 dependencies = [
- "clap",
- "rayon",
  "serde",
  "serde_json",
  "strassen",
@@ -4049,7 +4044,6 @@ dependencies = [
 name = "sdxl"
 version = "0.29.0-dev"
 dependencies = [
- "clap",
  "flate2",
  "serde",
  "serde_json",
@@ -4586,6 +4580,7 @@ version = "0.29.0-dev"
 dependencies = [
  "flate2",
  "platform",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

@@ -11,17 +11,12 @@ publish.workspace = true
 name = "ltx_2_5"
 path = "src/lib.rs"
 
-[[bin]]
-name = "bench_ltx25"
-path = "src/bin/bench_ltx25.rs"
-
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM streaming GPU runner.
 cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
-clap.workspace = true
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true

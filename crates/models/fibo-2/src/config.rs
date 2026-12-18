@@ -584,27 +584,15 @@ pub fn fibo2_resolution_mu(image_seq_len: usize) -> f64 {
 /// FlowMatchEulerDiscreteScheduler shifted sigma schedule for Fibo 2.0 (`steps` descending sigmas
 /// in `(0, 1]`, plus optional trailing `0.0` via [`fibo2_sigmas_with_terminal`]).
 pub fn fibo2_sigmas(steps: usize, image_seq_len: usize) -> Vec<f64> {
-    let steps = steps.max(1);
     let mu = fibo2_resolution_mu(image_seq_len);
-    let exp_mu = mu.exp();
-    let end = 1.0 / (steps as f64);
-    let mut out = Vec::with_capacity(steps);
-    for i in 0..steps {
-        let t = if steps == 1 {
-            1.0
-        } else {
-            1.0 + (end - 1.0) * (i as f64) / ((steps - 1) as f64)
-        };
-        let shifted = if t >= 1.0 {
-            1.0
-        } else if t <= 0.0 {
-            0.0
-        } else {
-            exp_mu / (exp_mu + (1.0 / t - 1.0))
-        };
-        out.push(shifted);
+    strassen_components::schedule::FlowMatch {
+        grid: strassen_components::schedule::FlowMatchGrid::DiffusersLinspace,
+        shift: strassen_components::schedule::FlowMatchShift::Exponential(mu),
+        terminal: None,
+        append_zero: false,
+        precision: strassen_components::schedule::FlowMatchPrecision::F64,
     }
-    out
+    .sigmas(steps, image_seq_len)
 }
 
 /// Shifted sigma schedule with terminal `0.0` appended (length `steps + 1`).
@@ -712,11 +700,6 @@ impl DitArchitecture for Fibo2Model {
         let stream_bytes = (total_seq as u64) * (dim as u64) * 2;
         let ffn_bytes = (total_seq as u64) * (ffn as u64) * 2 * 2;
         stream_bytes * 10 + ffn_bytes + 64 * 1024 * 1024
-    }
-
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        let img_seq = geom.latent_tokens(FIBO2_PIXEL_STRIDE).max(1);
-        fibo2_sigmas(steps, img_seq)
     }
 
     fn block_graph_spec(

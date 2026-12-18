@@ -283,10 +283,6 @@ impl DitArchitecture for PH3ImageModel {
             .estimate_activation_bytes_for_tokens(geom.batch, tokens)
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, _steps: usize, _turbo: bool) -> Vec<f64> {
-        PH3_IMAGE_SIGMAS.to_vec()
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,
@@ -2122,10 +2118,6 @@ mod tests {
         assert_eq!(model.variant_name(), "p-h3-image");
         assert_eq!(model.component_name(), "transformer");
         assert_eq!(model.expected_tensors().len(), 638);
-        assert_eq!(
-            model.default_schedule(&DenoiseGeometry::image_1024(), 8, true),
-            PH3_IMAGE_SIGMAS.to_vec()
-        );
     }
 }
 

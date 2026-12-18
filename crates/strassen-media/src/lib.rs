@@ -22,6 +22,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod aspect;
+pub mod edit_preserve;
 pub mod fit;
 pub mod image;
 pub mod mask;
@@ -63,6 +64,13 @@ impl MediaError {
 pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, parse_aspect_pair,
     picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
+};
+pub use edit_preserve::{
+    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
+    KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
+    KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
+    Kept, SourceImage, is_transparent, keep_unchanged, keep_unchanged_with_config,
+    preserve_unchanged_rgb8,
 };
 pub use fit::{SizeRule, VideoCanvasRule, cover, video_canvas};
 pub use image::{

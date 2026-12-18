@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
-use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, FlowScheduleKind, build_schedule};
+use strassen::scheduler::FLUX3_DEFAULT_ALPHA;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -562,27 +562,7 @@ pub fn resolve_sampling_plan(
 
 /// Truncate a FLUX.3 alpha schedule for `image` / `upscale` start noising (`0 < denoise <= 1`).
 pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> strassen::Result<Vec<f64>> {
-    if !denoise.is_finite() || denoise <= 0.0 || denoise > 1.0 {
-        return Err(strassen::Error::Config(format!(
-            "denoise must be finite and in (0, 1], got {denoise}"
-        )));
-    }
-    if timesteps.len() < 2 {
-        return Err(strassen::Error::Config(format!(
-            "timestep schedule must contain at least 2 entries, got {}",
-            timesteps.len()
-        )));
-    }
-    if denoise >= 1.0 {
-        return Ok(timesteps.to_vec());
-    }
-    let mut truncated = Vec::with_capacity(timesteps.len());
-    truncated.push(denoise);
-    truncated.extend(timesteps.iter().copied().filter(|&t| t < denoise));
-    if truncated.len() < 2 {
-        truncated.push(0.0);
-    }
-    Ok(truncated)
+    strassen_components::schedule::truncate_schedule_for_denoise(timesteps, denoise)
 }
 
 /// Exact manifest bijection verification helper against a canonical key/shape map
@@ -804,13 +784,6 @@ impl DitArchitecture for Flux3KleinModel {
             self,
             geom.batch,
             geom.total_sequence_tokens(FLUX3_PATCH_PX),
-        )
-    }
-
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        build_schedule(
-            FlowScheduleKind::Flux3Alpha { alpha: FLUX3_ALPHA },
-            steps,
         )
     }
 

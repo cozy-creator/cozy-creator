@@ -11,18 +11,12 @@ publish.workspace = true
 name = "qwen_image_2"
 path = "src/lib.rs"
 
-[[bin]]
-name = "bench_qwen2"
-path = "src/bin/bench_qwen2.rs"
-
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
 cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
-clap.workspace = true
-rayon = "1.12.0"
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true

@@ -30,8 +30,8 @@ use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use hy_nomas::{
     CameraExtrinsics, CameraPreset, CameraTrajectory, DecoderKind, HY_NOMAS_DEFAULT_FRAMES,
     HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS, HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT,
-    HY_NOMAS_FPS, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_TEMPORAL_COMPRESSION, KvStorageDtype,
-    WasdCameraInput,
+    HY_NOMAS_FPS, HY_NOMAS_MAX_FRAMES, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_TEMPORAL_COMPRESSION,
+    KvStorageDtype, WasdCameraInput,
 };
 #[cfg(feature = "cuda")]
 use hy_nomas::{
@@ -194,14 +194,45 @@ impl HyNomasRequest {
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(HY_NOMAS_FPS);
 
-        let num_frames_raw = if let Some(nf) = obj.get("num_frames").and_then(Value::as_u64) {
-            nf as u32
-        } else if let Some(dur) = obj.get("duration_s").and_then(Value::as_f64) {
-            ((dur.clamp(0.5, 20.0)) * fps).round() as u32
-        } else {
-            HY_NOMAS_DEFAULT_FRAMES
+        let num_frames_raw = match obj.get("num_frames").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`num_frames` must be a positive integer".to_owned())?;
+                let nf = u32::try_from(raw).map_err(|_| {
+                    format!(
+                        "`num_frames` ({raw}) exceeds maximum supported frame count ({HY_NOMAS_MAX_FRAMES})"
+                    )
+                })?;
+                if nf > HY_NOMAS_MAX_FRAMES {
+                    return Err(format!(
+                        "`num_frames` ({nf}) exceeds maximum supported frame count ({HY_NOMAS_MAX_FRAMES})"
+                    ));
+                }
+                nf
+            }
+            None => {
+                if let Some(dur) = obj.get("duration_s").and_then(Value::as_f64) {
+                    let dur_clamped = if dur.is_finite() {
+                        dur.clamp(0.5, 20.0)
+                    } else {
+                        5.0
+                    };
+                    (dur_clamped * fps).round().clamp(
+                        f64::from(HY_NOMAS_TEMPORAL_COMPRESSION),
+                        f64::from(HY_NOMAS_MAX_FRAMES),
+                    ) as u32
+                } else {
+                    HY_NOMAS_DEFAULT_FRAMES
+                }
+            }
         };
-        let num_frames = snap_multiple(num_frames_raw.max(4), HY_NOMAS_TEMPORAL_COMPRESSION);
+        let num_frames = snap_multiple(
+            num_frames_raw.clamp(HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_MAX_FRAMES),
+            HY_NOMAS_TEMPORAL_COMPRESSION,
+        )
+        .min(HY_NOMAS_MAX_FRAMES);
 
         let steps = obj
             .get("steps")
@@ -320,7 +351,9 @@ fn snap_multiple(val: u32, mult: u32) -> u32 {
     if mult <= 1 {
         return val;
     }
-    val.div_ceil(mult) * mult
+    val.div_ceil(mult)
+        .checked_mul(mult)
+        .unwrap_or_else(|| (u32::MAX / mult) * mult)
 }
 
 fn parse_camera_trajectory(

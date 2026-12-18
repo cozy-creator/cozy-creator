@@ -758,18 +758,6 @@ impl DitArchitecture for Ideogram46Model {
         stream_bytes * 10 + ffn_bytes + 64 * 1024 * 1024
     }
 
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        let ts = v4_6_turbo_12_timesteps(
-            geom.width.max(IDEOGRAM46_PIXEL_STRIDE),
-            geom.height.max(IDEOGRAM46_PIXEL_STRIDE),
-            steps.max(1),
-            IDEOGRAM46_DEFAULT_MU,
-            IDEOGRAM46_DEFAULT_STD,
-            IDEOGRAM46_DEFAULT_ALPHA,
-        );
-        ts.into_iter().take(steps.max(1)).map(f64::from).collect()
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

@@ -807,25 +807,6 @@ impl RelayVsrPipeline {
         })
     }
 
-    /// Construct from already-loaded [`WanVsr`] and [`FlashVsr`] modules.
-    pub fn from_modules(wan: WanVsr, flash: FlashVsr, dtype: DType) -> Result<Self> {
-        validate_pipeline_dtype(dtype)?;
-        if wan.config.out_channels != flash.config.condition_channels {
-            return Err(Error::Config(format!(
-                "RelayVsrPipeline mismatch: wan.out_channels ({}) != flash.condition_channels ({})",
-                wan.config.out_channels, flash.config.condition_channels
-            )));
-        }
-        Ok(Self {
-            decode_cache: None,
-            condition_cache: None,
-            wan_cache: None,
-            wan,
-            flash,
-            dtype,
-        })
-    }
-
     /// Release all cached persistent GPU staging buffers and captured `StepGraph`s
     /// (`FlashDecodeCache`, `FlashConditionCache`, `WanKeyframeCache`) cleanly on VRAM pressure
     /// or warm-runner eviction.
@@ -944,39 +925,6 @@ impl RelayVsrPipeline {
             persist_tensor(s, &key_latent)
         })?;
         self.flash.condition_cached(ctx, &latent, condition_cache)
-    }
-
-    /// Stream an ordered sequence of already-padded `[1, 3, h_pad, w_pad]` frames (`h_pad, w_pad`
-    /// multiples of `FRAME_STRIDE = 8`) through `WanVSR` (`KvRingCache`) and `FlashVSR`
-    /// (`FlashHistory`), returning one persistent 4× upscaled tensor `[1, 3, 4*h_pad, 4*w_pad]`
-    /// per input frame plus the number of keyframes generated.
-    pub fn upscale_padded_tensors(
-        &mut self,
-        ctx: &mut StepCtx,
-        frames: &[Tensor],
-        options: &UpscaleOptions,
-    ) -> Result<(Vec<Tensor>, usize)> {
-        options.validate()?;
-        if frames.is_empty() {
-            return Ok((Vec::new(), 0));
-        }
-
-        let mut outputs: Vec<Tensor> = Vec::with_capacity(frames.len());
-        let target_dtype = self.dtype;
-        let keyframes_generated = self.stream_windows(
-            ctx,
-            frames.len(),
-            options,
-            |s, idx| {
-                let cast = nn::to_dtype(s, &frames[idx], target_dtype)?;
-                persist_tensor(s, &cast)
-            },
-            |s, upscaled| {
-                outputs.push(persist_tensor(s, upscaled)?);
-                Ok(())
-            },
-        )?;
-        Ok((outputs, keyframes_generated))
     }
 
     /// Shared streaming window state machine: holds at most `O(window_size)` persistent padded LR

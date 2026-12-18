@@ -63,6 +63,63 @@ pub const KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE: f64 = 0.7;
 pub const KANDINSKY6_SR_DEFAULT_MIN_OVERLAP: f64 = 0.2;
 /// Default VSR 2.0 π-Flow shift (`scheduler_config.json::shift = 5.0`).
 pub const KANDINSKY6_SR_DEFAULT_SHIFT: f64 = 5.0;
+/// Hard upper bound on VSR output width or height (`8192` px; rejects e.g. 4K × 4 = 16K).
+pub const KANDINSKY6_SR_MAX_OUTPUT_SIDE: usize = 8192;
+/// Hard upper bound on the host FP32 Hann-blend accumulator buffer inside a single
+/// [`Kandinsky6SRPipeline::upscale`] call (`4 GiB`).
+pub const KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+/// Resolve and validate Kandinsky 6.0 VSR working and output dimensions for `resolution_scale`
+/// (`2.0`, `2.25`, or `4.0`), rejecting unsupported scales or oversize outputs before any host
+/// or GPU allocation.
+///
+/// Returns `(tiling_scale, work_h, work_w, out_h, out_w)`.
+pub fn resolve_sr_output_geometry(
+    raw_w: usize,
+    raw_h: usize,
+    resolution_scale: f64,
+    snap: usize,
+) -> Result<(usize, usize, usize, usize, usize)> {
+    if raw_w == 0 || raw_h == 0 || snap == 0 {
+        return Err(Kandinsky6Error::Config(format!(
+            "Kandinsky6SRPipeline requires positive video dimensions and snap, got {raw_w}x{raw_h} (snap={snap})"
+        )));
+    }
+    let is_scale_2 = (resolution_scale - 2.0).abs() < 1e-6;
+    let is_scale_225 = (resolution_scale - 2.25).abs() < 1e-6;
+    let is_scale_4 = (resolution_scale - 4.0).abs() < 1e-6;
+    let (tiling_scale, pre_upscale) = if is_scale_225 {
+        (2usize, 1.125_f64)
+    } else if is_scale_4 {
+        (4usize, 1.0_f64)
+    } else if is_scale_2 {
+        (2usize, 1.0_f64)
+    } else {
+        return Err(Kandinsky6Error::Config(format!(
+            "`resolution_scale` must be 2, 2.25, or 4 (got {resolution_scale})"
+        )));
+    };
+    let (work_h, work_w) = if (pre_upscale - 1.0).abs() > 1e-9 {
+        (
+            (((raw_h as f64) * pre_upscale / (snap as f64)).round() as usize).max(1) * snap,
+            (((raw_w as f64) * pre_upscale / (snap as f64)).round() as usize).max(1) * snap,
+        )
+    } else {
+        ((raw_h / snap).max(1) * snap, (raw_w / snap).max(1) * snap)
+    };
+    let out_h = work_h.checked_mul(tiling_scale).ok_or_else(|| {
+        Kandinsky6Error::Config("Kandinsky6SRPipeline output height overflow".into())
+    })?;
+    let out_w = work_w.checked_mul(tiling_scale).ok_or_else(|| {
+        Kandinsky6Error::Config("Kandinsky6SRPipeline output width overflow".into())
+    })?;
+    if out_h > KANDINSKY6_SR_MAX_OUTPUT_SIDE || out_w > KANDINSKY6_SR_MAX_OUTPUT_SIDE {
+        return Err(Kandinsky6Error::Config(format!(
+            "Kandinsky6SRPipeline output dimensions ({out_w}x{out_h}) for scale {resolution_scale} exceed maximum supported side ({KANDINSKY6_SR_MAX_OUTPUT_SIDE})"
+        )));
+    }
+    Ok((tiling_scale, work_h, work_w, out_h, out_w))
+}
 
 const SR_LAYER_NORM_EPS: f32 = 1e-5;
 const SR_RMS_NORM_EPS: f32 = 1e-6;
@@ -509,27 +566,6 @@ impl DitArchitecture for Kandinsky6SRModel {
         let tokens = lat_frames * 32 * 48 * (geom.batch.max(1) as u64);
         let d = self.config.model_dim as u64;
         (tokens * d * 20).max(64 * 1024 * 1024)
-    }
-
-    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        let s = if steps == 0 {
-            KANDINSKY6_SR_DEFAULT_STEPS
-        } else {
-            steps
-        };
-        if self.config.is_piflow() {
-            PiflowScheduler {
-                shift: self.config.shift,
-                ..PiflowScheduler::default_kandinsky6()
-            }
-            .sigmas(s)
-        } else {
-            FlowMatchEulerScheduler {
-                shift: self.config.shift,
-                ..FlowMatchEulerScheduler::default_kandinsky6()
-            }
-            .sigmas(s)
-        }
     }
 
     fn block_graph_spec(
@@ -2595,15 +2631,44 @@ impl Kandinsky6SRPipeline {
                 video_ncthw.shape()
             )));
         }
-        let is_scale_2 = (params.resolution_scale - 2.0).abs() < 1e-6;
-        let is_scale_225 = (params.resolution_scale - 2.25).abs() < 1e-6;
-        let is_scale_4 = (params.resolution_scale - 4.0).abs() < 1e-6;
-        if !is_scale_2 && !is_scale_225 && !is_scale_4 {
+        let raw_h = video_ncthw.dim(3)?;
+        let raw_w = video_ncthw.dim(4)?;
+        let snap = self.vae.config().spatial_compression_ratio();
+        let t_stride = self.vae.config().temporal_compression_ratio;
+        let num_frames = video_ncthw.dim(2)?;
+        if num_frames == 0 || (num_frames - 1) % t_stride != 0 {
             return Err(Kandinsky6Error::Config(format!(
-                "`resolution_scale` must be 2, 2.25, or 4 (got {})",
-                params.resolution_scale
+                "Kandinsky6SRPipeline requires `1 + k * {t_stride}` frames, got {num_frames}"
             )));
         }
+
+        // 1. Resolve output geometry and enforce bounded host accumulator cap BEFORE any GPU/host alloc.
+        let (tiling_scale, work_h, work_w, out_h, out_w) =
+            resolve_sr_output_geometry(raw_w, raw_h, params.resolution_scale, snap)?;
+        let out_hw = out_h.checked_mul(out_w).ok_or_else(|| {
+            Kandinsky6Error::Config("Kandinsky6SRPipeline output frame size overflow".into())
+        })?;
+        let out_thw = num_frames.checked_mul(out_hw).ok_or_else(|| {
+            Kandinsky6Error::Config("Kandinsky6SRPipeline output video element count overflow".into())
+        })?;
+        let acc_elems = out_thw.checked_mul(3).ok_or_else(|| {
+            Kandinsky6Error::Config(
+                "Kandinsky6SRPipeline output accumulator element count overflow".into(),
+            )
+        })?;
+        let acc_bytes = acc_elems
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                Kandinsky6Error::Config(
+                    "Kandinsky6SRPipeline output accumulator byte size overflow".into(),
+                )
+            })?;
+        if acc_bytes > KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES {
+            return Err(Kandinsky6Error::Config(format!(
+                "Kandinsky6SRPipeline output accumulator ({acc_bytes} bytes for {num_frames} frames at {out_w}x{out_h}) exceeds bounded limit of {KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES} bytes; split into smaller temporal windows"
+            )));
+        }
+
         if params.num_inference_steps < 1 {
             return Err(Kandinsky6Error::Config(
                 "`num_inference_steps` must be >= 1".into(),
@@ -2626,33 +2691,6 @@ impl Kandinsky6SRPipeline {
             )));
         }
 
-        let snap = self.vae.config().spatial_compression_ratio();
-        let t_stride = self.vae.config().temporal_compression_ratio;
-        let num_frames = video_ncthw.dim(2)?;
-        if num_frames == 0 || (num_frames - 1) % t_stride != 0 {
-            return Err(Kandinsky6Error::Config(format!(
-                "Kandinsky6SRPipeline requires `1 + k * {t_stride}` frames, got {num_frames}"
-            )));
-        }
-
-        // 1. Round input size down to a multiple of `snap` (or apply 1.125× pre-upscale for 2.25×).
-        let (tiling_scale, pre_upscale) = if is_scale_225 {
-            (2usize, 1.125_f64)
-        } else if is_scale_4 {
-            (4usize, 1.0_f64)
-        } else {
-            (2usize, 1.0_f64)
-        };
-        let raw_h = video_ncthw.dim(3)?;
-        let raw_w = video_ncthw.dim(4)?;
-        let (work_h, work_w) = if (pre_upscale - 1.0).abs() > 1e-9 {
-            (
-                (((raw_h as f64) * pre_upscale / (snap as f64)).round() as usize).max(1) * snap,
-                (((raw_w as f64) * pre_upscale / (snap as f64)).round() as usize).max(1) * snap,
-            )
-        } else {
-            ((raw_h / snap).max(1) * snap, (raw_w / snap).max(1) * snap)
-        };
         let video = bilinear_resize_video_5d(ctx, video_ncthw, work_h, work_w)?;
 
         // 2. Build overlapping spatial tile grid at the input resolution.
@@ -2718,12 +2756,8 @@ impl Kandinsky6SRPipeline {
             }
         }
 
-        // 4. Denoise every tile and Hann-blend decoded pixels into the output canvas.
-        let out_h = work_h * tiling_scale;
-        let out_w = work_w * tiling_scale;
-        let out_hw = out_h * out_w;
-        let out_thw = num_frames * out_hw;
-        let mut video_acc = vec![0.0f32; 3 * out_thw];
+        // 4. Denoise every tile and Hann-blend decoded pixels into the bounded output canvas.
+        let mut video_acc = vec![0.0f32; acc_elems];
         let mut weight_acc = vec![0.0f32; out_hw];
         let window = sr_hann_window_2d(base_h, base_w);
         for &(top, left) in &tile_grid {

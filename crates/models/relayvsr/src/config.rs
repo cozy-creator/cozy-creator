@@ -860,11 +860,6 @@ impl DitArchitecture for RelayVsrModel {
         (hidden_bytes * 6 + ffn_bytes * 2 + ring_kv_bytes).max(64 * 1024 * 1024)
     }
 
-    fn default_schedule(&self, _geom: &DenoiseGeometry, _steps: usize, _turbo: bool) -> Vec<f64> {
-        // RelayVSR WanVSR is distilled to a single denoising step at t = 1000.0 (sigma = 1.0).
-        vec![self.config.wan.fixed_timestep / 1000.0]
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

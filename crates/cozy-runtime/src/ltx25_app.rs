@@ -30,9 +30,8 @@ use ltx_2_5::DFR_DETAILING_LORA_STRENGTH;
 use ltx_2_5::{
     AudioSpliceSide, AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video,
     FrameEditCompositor, LTX25_AUDIO_CROSSFADE_SECS, LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR,
-    LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR,
-    LTX25_DISTILLED_SIGMAS, LTX25_FPS, LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE,
-    LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS, LTX25_REFINE_SIGMAS,
+    LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR, LTX25_FPS,
+    LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE, LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS,
     LTX25_SHOT_CUT_SNAP_RADIUS, LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VAE_SPATIAL_STRIDE,
     LTX25_VOCODER_OUTPUT_SAMPLE_RATE, LTX2LatentUpsamplerModel, LTX2VocoderWithBWE,
     Ltx25AudioInput, Ltx25CanvasScheduler, Ltx25DfrRequest, Ltx25ExtendedInputs,
@@ -169,8 +168,6 @@ pub struct Ltx25Request {
     pub num_frames: u32,
     pub explicit_frame_count: bool,
     pub fps: f64,
-    pub stage1_steps: usize,
-    pub stage2_steps: usize,
     pub seed: u64,
     pub decode_audio: bool,
     pub first_frame: Option<ImageInputSource>,
@@ -401,19 +398,14 @@ impl Ltx25Request {
             snap_duration_frames(duration, fps)
         };
 
-        let stage1_steps = match obj
-            .get("steps")
-            .or_else(|| obj.get("num_inference_steps"))
-            .filter(|v| !v.is_null())
+        if obj.get("steps").is_some_and(|v| !v.is_null())
+            || obj.get("num_inference_steps").is_some_and(|v| !v.is_null())
         {
-            None => LTX25_DISTILLED_SIGMAS.len().saturating_sub(1),
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| (1..=100).contains(&n))
-                .ok_or_else(|| "`steps` must be an integer in 1..=100".to_owned())?,
-        };
-        let stage2_steps = LTX25_REFINE_SIGMAS.len().saturating_sub(1).max(1);
+            return Err(
+                "LTX-2.5 uses fixed distilled schedules and does not accept `steps` or `num_inference_steps`"
+                    .into(),
+            );
+        }
 
         let seed = match obj.get("seed").filter(|v| !v.is_null()) {
             None => 42u64,
@@ -699,8 +691,6 @@ impl Ltx25Request {
             num_frames,
             explicit_frame_count,
             fps,
-            stage1_steps,
-            stage2_steps,
             seed,
             decode_audio,
             first_frame,
@@ -784,8 +774,6 @@ impl Ltx25Request {
         f.insert("height".into(), Value::from(self.height));
         f.insert("num_frames".into(), Value::from(self.num_frames));
         f.insert("fps".into(), Value::from(self.fps));
-        f.insert("stage1_steps".into(), Value::from(self.stage1_steps));
-        f.insert("stage2_steps".into(), Value::from(self.stage2_steps));
         f.insert("seed".into(), Value::from(self.seed));
         f.insert("i2v".into(), Value::from(self.first_frame.is_some()));
         f.insert("last_frame".into(), Value::from(self.last_frame.is_some()));
@@ -1558,7 +1546,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         None,
     )?;
 
-    let (s1_w, s1_h, s2_w, s2_h, epi_dims, total_steps, two_stage_plan) = if req.dfr {
+    let (s1_w, s1_h, s2_w, s2_h, epi_dims, total_steps, two_stage_plan, dfr_plan) = if req.dfr {
         let _ = dfr_resolve_canvas(effective_num_frames)
             .map_err(|e| Error::Config(e.to_string()))?;
         let spatial_div = 1u32 << req.spatial_upscalings;
@@ -1567,15 +1555,16 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let sw2 = req.width / (spatial_div / 2);
         let sh2 = req.height / (spatial_div / 2);
         let epi = (req.spatial_upscalings == 2).then_some((req.width, req.height));
-        let steps = (req.stage1_steps
-            + req.stage2_steps
-            + if req.spatial_upscalings == 2 {
-                req.stage2_steps
-            } else {
-                0
-            })
-        .max(1) as u64;
-        (sw1, sh1, sw2, sh2, epi, steps, None)
+        let mut dfr_req = Ltx25DfrRequest::new(
+            effective_num_frames,
+            req.width,
+            req.height,
+            req.fps,
+            req.seed,
+        );
+        dfr_req.spatial_upscalings = req.spatial_upscalings;
+        let steps = dfr_req.total_steps().max(1) as u64;
+        (sw1, sh1, sw2, sh2, epi, steps, None, Some(dfr_req))
     } else {
         let plan = Ltx25TwoStagePlan::for_canvas_two_stage(
             effective_num_frames,
@@ -1587,7 +1576,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let sw1 = (plan.stage1_grid.latent_width as u32) * LTX25_VAE_SPATIAL_STRIDE;
         let sh1 = (plan.stage1_grid.latent_height as u32) * LTX25_VAE_SPATIAL_STRIDE;
         let steps = plan.total_steps().max(1) as u64;
-        (sw1, sh1, req.width, req.height, None, steps, Some(plan))
+        (sw1, sh1, req.width, req.height, None, steps, Some(plan), None)
     };
 
     let target_seq_len = resolve_ltx25_padded_seq_len(
@@ -1843,14 +1832,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         writer,
     );
     let ts_res = if req.dfr {
-        let mut dfr_req = Ltx25DfrRequest::new(
-            effective_num_frames,
-            req.width,
-            req.height,
-            req.fps,
-            req.seed,
-        );
-        dfr_req.spatial_upscalings = req.spatial_upscalings;
+        let mut dfr_req = dfr_plan.expect("DFR plan initialized");
         dfr_req.i2v = req.first_frame.is_some();
         dfr_req.decode_audio = req.decode_audio;
         dfr_req.detailing_downscale_factor = detailing_ic_meta.reference_downscale_factor.max(2);
@@ -3132,10 +3114,6 @@ struct Ltx25WireRequest {
     #[serde(default)]
     height: Option<Value>,
     #[serde(default)]
-    steps: Option<Value>,
-    #[serde(default)]
-    num_inference_steps: Option<Value>,
-    #[serde(default)]
     seed: Option<Value>,
     #[serde(default)]
     audio: Option<Value>,
@@ -3230,8 +3208,6 @@ const LTX25_GENERATE_FIELDS: &[&str] = &[
     "aspect_ratio",
     "width",
     "height",
-    "steps",
-    "num_inference_steps",
     "seed",
     "audio",
     "audio_input",
@@ -3266,8 +3242,6 @@ const LTX25_RETAKE_FIELDS: &[&str] = &[
     "negative_prompt",
     "redo",
     "seed",
-    "steps",
-    "num_inference_steps",
     "profile",
     "attention_backend",
     "attention_kernel",

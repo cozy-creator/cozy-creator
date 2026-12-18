@@ -2115,11 +2115,6 @@ impl AutoencoderKLLTX2Video {
         Ok(())
     }
 
-    /// Disable spatial tiling (forces untiled whole-frame encode/decode).
-    pub fn disable_tiling(&mut self) {
-        self.config.tiling.enabled = false;
-    }
-
     /// Read `(latents_mean, latents_std)` buffers as host `Vec<f32>`.
     pub fn latents_mean_std_f32(&self, ctx: &StepCtx) -> Result<(Vec<f32>, Vec<f32>)> {
         Ok(self.stats.with_pinned(ctx, |st| {

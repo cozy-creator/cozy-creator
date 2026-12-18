@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeTileConfig};
-pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
 use strassen_components::fixture::{
     DeterministicNormalRng, f32_to_bf16_bytes, noise_start_latent_bf16,
 };
@@ -29,8 +28,8 @@ use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 use crate::config::{
-    FLUX3_IMAGE_ROPE_SCALE, FLUX3_MAX_REFERENCES, FLUX3_MAX_TEXT_TOKENS, FLUX3_PATCH_PX,
-    Flux3KleinConfig, Flux3KleinModel, truncate_schedule_for_denoise,
+    FLUX3_IMAGE_ROPE_SCALE, FLUX3_MAX_REFERENCES, FLUX3_PATCH_PX, Flux3KleinConfig,
+    Flux3KleinModel, truncate_schedule_for_denoise,
 };
 use crate::layout::{prepare_multi_reference_rgb, prepare_single_reference_rgb};
 
@@ -1799,19 +1798,20 @@ impl Flux3KleinPipeline {
             )));
         }
 
-        let txt_tokens = match req.prompt_embeds.as_ref() {
-            Some(pe) => {
-                if pe.ndim() != 2 || pe.dim(0)? == 0 || pe.dim(1)? != cfg.joint_attention_dim {
-                    return Err(strassen::Error::Config(format!(
-                        "prompt_embeds shape {:?} does not match expected [S>0, {}]",
-                        pe.shape(),
-                        cfg.joint_attention_dim
-                    )));
-                }
-                pe.dim(0)?
-            }
-            None => 80.min(FLUX3_MAX_TEXT_TOKENS),
-        };
+        let pe = req.prompt_embeds.as_ref().ok_or_else(|| {
+            strassen::Error::Config(
+                "Flux3KleinPipeline::generate requires `prompt_embeds` (synthetic fallback is not permitted)"
+                    .into(),
+            )
+        })?;
+        if pe.ndim() != 2 || pe.dim(0)? == 0 || pe.dim(1)? != cfg.joint_attention_dim {
+            return Err(strassen::Error::Config(format!(
+                "prompt_embeds shape {:?} does not match expected [S>0, {}]",
+                pe.shape(),
+                cfg.joint_attention_dim
+            )));
+        }
+        let txt_tokens = pe.dim(0)?;
 
         let use_cfg = !cfg.flow_map && req.neg_prompt_embeds.is_some() && req.guidance > 1.0;
         let uncond_txt_tokens = if use_cfg {
@@ -2016,16 +2016,7 @@ impl Flux3KleinPipeline {
         {
             ctx.upload_bf16_into(ref_dst, &ref_tokens_bf16)?;
         }
-        if let Some(ref pe) = req.prompt_embeds {
-            nn::copy_into(&ctx, pe, &mut state.text_embeds)?;
-        } else {
-            let txt_bytes = deterministic_bf16_vec(
-                req.seed ^ 0x464c_5558_3300_0002,
-                txt_tokens * cfg.joint_attention_dim,
-                0.1,
-            );
-            ctx.upload_bf16_into(&mut state.text_embeds, &txt_bytes)?;
-        }
+        nn::copy_into(&ctx, pe, &mut state.text_embeds)?;
         if use_cfg {
             let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
             let dst = state.text_embeds_uncond.as_mut().expect("checked use_cfg");
