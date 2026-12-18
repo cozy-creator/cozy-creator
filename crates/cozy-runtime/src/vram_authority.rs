@@ -1539,7 +1539,9 @@ impl GpuMemoryAuthority {
 #[cfg(feature = "cuda")]
 pub(crate) fn trim_cuda_cudnn_and_graph_mempool(gpu_id: i32) {
     strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(gpu_id);
-    if let Ok(rt) = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(gpu_id, 0) {
+    if let Ok(rt) =
+        strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(gpu_id, 0)
+    {
         let _ = rt.driver_arc().device_graph_mem_trim(gpu_id);
     }
 }
@@ -1556,7 +1558,8 @@ pub(crate) struct CudaDeviceVramReclaimer {
 impl CudaDeviceVramReclaimer {
     pub(crate) fn new(gpu_id: i32) -> Self {
         let runtime =
-            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(gpu_id, 0).ok();
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(gpu_id, 0)
+                .ok();
         Self { gpu_id, runtime }
     }
 
@@ -1564,7 +1567,7 @@ impl CudaDeviceVramReclaimer {
     /// runtime context and falling back to `varena::device_free_bytes`.
     pub(crate) fn query_free_bytes(&self) -> Option<u64> {
         if let Some(ref rt) = self.runtime
-            && let Ok((free, _)) = rt.driver_arc().mem_info()
+            && let Ok((free, _)) = rt.mem_info()
         {
             return Some(free as u64);
         }
@@ -1617,9 +1620,9 @@ pub(crate) fn query_cuda_free_vram_bytes(gpu_id: i32) -> Option<u64> {
     if let Some(free) = varena::device_free_bytes(gpu_id) {
         return Some(free);
     }
-    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(gpu_id, 0)
+    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(gpu_id, 0)
         .ok()
-        .and_then(|rt| rt.driver_arc().mem_info().ok())
+        .and_then(|rt| rt.mem_info().ok())
         .map(|(free, _)| free as u64)
 }
 

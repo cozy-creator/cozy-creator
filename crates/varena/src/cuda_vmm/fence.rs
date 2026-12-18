@@ -1,7 +1,7 @@
 //! One completion mechanism. A free, unpin or replay stamps (stream, sequence) with no driver
 //! call. Outside capture, `poll` records one event per dirty stream and queries them in order.
 use crate::{Result, cuda::Driver};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Complete once each stream finishes its sequence. Internal IDs survive raw-handle reuse.
 pub(crate) type Waits = Vec<(u64, u64)>;
@@ -28,6 +28,9 @@ pub(crate) struct Fences {
     idle: Vec<usize>,
     /// Active `wait_outside` leases keyed by event handle: `(waiter_count, released_by_stream)`.
     waiting: BTreeMap<usize, (usize, bool)>,
+    /// Non-default `CUstream` handles already proven via `cuStreamGetCtx` to belong to this
+    /// device's primary CUDA context; cleared on [`Self::retire`] so recycled addresses re-check.
+    validated: BTreeSet<u64>,
 }
 
 fn release_event(
@@ -43,6 +46,19 @@ fn release_event(
 }
 
 impl Fences {
+    /// Whether `raw` is a legacy default stream (`0`/`1`) or has already passed `cuStreamGetCtx`
+    /// validation on this device since its last retirement.
+    pub(crate) fn is_validated(&self, raw: u64) -> bool {
+        raw <= 1 || self.validated.contains(&raw)
+    }
+
+    /// Record that non-default stream `raw` passed `cuStreamGetCtx` validation on this device.
+    pub(crate) fn mark_validated(&mut self, raw: u64) {
+        if raw > 1 {
+            self.validated.insert(raw);
+        }
+    }
+
     /// All work submitted to `raw` so far finishes by this stamp.
     pub(crate) fn stamp(&mut self, raw: u64, waits: &mut Waits) {
         let id = *self.ids.entry(raw).or_insert_with(|| {
@@ -201,6 +217,7 @@ impl Fences {
 
     /// The stream's owner proved it drained and will destroy it next.
     pub(crate) fn retire(&mut self, raw: u64) {
+        self.validated.remove(&raw);
         if let Some(id) = self.ids.remove(&raw)
             && let Some(stream) = self.streams.remove(&id)
         {
@@ -318,5 +335,20 @@ mod tests {
         }
         assert_eq!(created, 1, "completed events must be drained and reused across repeated seals");
         assert_eq!(fences.handles(), 1);
+    }
+
+    #[test]
+    fn stream_validation_cache_clears_on_retire() {
+        let mut fences = Fences::default();
+        assert!(fences.is_validated(0));
+        assert!(fences.is_validated(1));
+        assert!(!fences.is_validated(0x1000));
+        fences.mark_validated(0x1000);
+        assert!(fences.is_validated(0x1000));
+        fences.retire(0x1000);
+        assert!(
+            !fences.is_validated(0x1000),
+            "retiring a stream must clear its validation cache entry so recycled handles re-verify"
+        );
     }
 }

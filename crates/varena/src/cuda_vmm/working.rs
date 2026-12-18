@@ -1615,6 +1615,7 @@ fn alloc_inner(device: i32, bytes: usize, stream: u64, pool: Option<PoolId>, bou
     if bound && !owner.cooperation_bound.load(Ordering::Acquire) {
         return Err(Error::Invalid("activate this Varena device before Torch GPU work"));
     }
+    owner.validate_stream(stream)?;
     if bytes == 0 { return Ok(0); }
     let class = size_class(bytes, owner.page())?;
     let exact = if class <= LARGE { owner.page() } else { class };
@@ -1761,6 +1762,9 @@ fn free_inner(device: i32, ptr: u64, stream: u64) -> Result<()> {
         .ok_or(Error::Invalid("unknown working allocation"))?;
     if block.life != Life::Live {
         return Err(Error::Invalid("working allocation already freed"));
+    }
+    if stream != block.stream {
+        owner.validate_stream(stream)?;
     }
     if block.workspace && !block.origin_retired
         && pools.values().any(|pool| pool.names_stream(block.stream))
@@ -1940,6 +1944,7 @@ fn record_stream_inner(device: i32, ptr: u64, stream: u64) -> Result<()> {
     }
     valid_stream(stream)?;
     let owner = owner(device)?;
+    owner.validate_stream(stream)?;
     let mut state = owner.lock()?;
     let block = state
         .blocks
@@ -1985,6 +1990,7 @@ fn record_stream_any_inner(ptr: u64, stream: u64) -> Result<()> {
                     "record_stream outside a live working allocation",
                 ));
             }
+            owner.validate_stream(stream)?;
             block.streams.insert(stream);
             return Ok(());
         }
@@ -2017,6 +2023,7 @@ pub fn seal_stream(device: i32, stream: u64) -> Result<()> {
     let Some(owner) = existing(device)? else {
         return Ok(());
     };
+    owner.validate_stream(stream)?;
     let gate = crate::gate(device)?;
     gate.not_capturing()?;
     let _state = owner.lock()?;
@@ -2041,10 +2048,10 @@ pub fn retire_stream(device: i32, stream: u64) -> Result<()> {
 }
 
 fn retire_stream_inner(owner: &Device, device: i32, stream: u64) -> Result<()> {
-    let gate = crate::gate(device)?;
-    gate.not_capturing()?;
+    let _gate = crate::gate(device)?;
     let mut state = owner.lock()?;
     let _context = owner.driver().enter()?;
+    owner.driver().validate_stream(stream as usize)?;
     if owner.driver().is_capturing(stream as usize)? {
         return Err(Error::CaptureActive);
     }
@@ -2071,13 +2078,12 @@ fn retire_stream_inner(owner: &Device, device: i32, stream: u64) -> Result<()> {
             block.life = Life::Ready;
             block.reusable_on = None;
             block.waits.clear();
+        } else if block.streams.len() == 1 {
+            block.life = Life::Ready;
+            block.reusable_on = block.streams.first().copied();
         } else {
-            block.life = if block.streams.len() == 1 {
-                Life::Ready
-            } else {
-                Life::Pending
-            };
-            block.reusable_on = Some(block.streams.first().copied().unwrap_or(block.stream));
+            block.life = Life::Pending;
+            block.reusable_on = None;
         }
     }
     drop(fences);
@@ -2088,7 +2094,10 @@ fn retire_stream_inner(owner: &Device, device: i32, stream: u64) -> Result<()> {
     let ready: Vec<_> = state
         .blocks
         .iter()
-        .filter(|(_, block)| block.life == Life::Ready)
+        .filter(|(_, block)| {
+            block.life == Life::Ready
+                || (block.life == Life::Captured && block.reusable_on.is_some())
+        })
         .map(|(ptr, block)| (*ptr, block.capacity, block.reusable_on, block.segment))
         .collect();
     for (ptr, bytes, stream, segment) in ready {

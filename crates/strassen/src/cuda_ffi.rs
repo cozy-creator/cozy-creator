@@ -246,6 +246,7 @@ type FnCuStreamCreateWithPriority =
 type FnCuCtxGetStreamPriorityRange = unsafe extern "system" fn(*mut c_int, *mut c_int) -> CuResult;
 type FnCuStreamDestroy = unsafe extern "system" fn(CuStream) -> CuResult;
 type FnCuStreamSynchronize = unsafe extern "system" fn(CuStream) -> CuResult;
+type FnCuStreamGetCtx = unsafe extern "system" fn(CuStream, *mut CuContext) -> CuResult;
 type FnCuEventCreate = unsafe extern "system" fn(*mut CuEvent, c_uint) -> CuResult;
 type FnCuEventDestroy = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventRecord = unsafe extern "system" fn(CuEvent, CuStream) -> CuResult;
@@ -338,6 +339,7 @@ pub struct CudaDriver {
     cu_ctx_get_stream_priority_range: Option<FnCuCtxGetStreamPriorityRange>,
     cu_stream_destroy: FnCuStreamDestroy,
     cu_stream_synchronize: FnCuStreamSynchronize,
+    cu_stream_get_ctx: Option<FnCuStreamGetCtx>,
     cu_event_create: FnCuEventCreate,
     cu_event_destroy: FnCuEventDestroy,
     cu_event_record: FnCuEventRecord,
@@ -473,6 +475,7 @@ impl CudaDriver {
             },
             cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0", FnCuStreamDestroy),
             cu_stream_synchronize: sym!(b"cuStreamSynchronize\0", FnCuStreamSynchronize),
+            cu_stream_get_ctx: opt_sym!(b"cuStreamGetCtx\0", FnCuStreamGetCtx),
             cu_event_create: sym!(b"cuEventCreate\0", FnCuEventCreate),
             cu_event_destroy: sym!(b"cuEventDestroy_v2\0", FnCuEventDestroy),
             cu_event_record: sym!(b"cuEventRecord\0", FnCuEventRecord),
@@ -667,6 +670,28 @@ impl CudaDriver {
         } else {
             None
         }
+    }
+
+    /// Resolve the CUDA device ordinal owning `stream` via `cuStreamGetCtx`, falling back to the
+    /// calling thread's current device for legacy default streams (`0`/`1`) or older drivers.
+    pub(crate) fn stream_device(&self, stream: u64) -> Option<CuDevice> {
+        if stream <= 1 {
+            return self.current_device();
+        }
+        if let Some(get_ctx) = self.cu_stream_get_ctx
+            && let Ok(stream_usize) = usize::try_from(stream)
+        {
+            let mut ctx: CuContext = std::ptr::null_mut();
+            // SAFETY: `stream` is a live caller-owned `CUstream` and `ctx` is a valid out-pointer.
+            if unsafe { get_ctx(stream_usize as CuStream, &mut ctx) } == 0 && !ctx.is_null() {
+                // SAFETY: `ctx` is the live CUDA context owning `stream`; `_guard` restores the
+                // calling thread's prior context on exit.
+                if let Ok(_guard) = unsafe { self.ctx_push_current(ctx) } {
+                    return self.current_device();
+                }
+            }
+        }
+        self.current_device()
     }
 
     fn current_context(&self) -> Option<CuContext> {
@@ -2283,12 +2308,14 @@ impl Drop for OwnedStream {
     fn drop(&mut self) {
         if !self.stream.is_null() {
             let _ctx = self.driver.push_context(self.context).ok();
-            // Seal any pending varena fence stamps while the stream handle is still live, and
-            // retire immediately if quiescent so varena never calls `cuEventRecord` on a
-            // destroyed `CUstream`.
+            // Drain in-flight GPU work on `self.stream` BEFORE retiring so `retire_stream` never
+            // fails with `Error::Busy` and leaves a destroyed `CUstream` in `varena`'s fence
+            // table (`cr-394`).
+            // SAFETY: `self.stream` is a live `CUstream` owned exclusively by `self`.
+            let _ = unsafe { self.driver.stream_synchronize(self.stream) };
             let _ = varena::working::seal_stream(self.device, self.stream as u64);
             let _ = varena::working::retire_stream(self.device, self.stream as u64);
-            // SAFETY: `self.stream` is owned exclusively by `self` on `self.context`.
+            // SAFETY: `self.stream` is quiescent and owned exclusively by `self` on `self.context`.
             let _ = unsafe { self.driver.stream_destroy(self.stream) };
             self.stream = std::ptr::null_mut();
         }
@@ -2409,6 +2436,24 @@ impl CudaBlockGraphRuntime {
 
     /// Initialize the runtime on `device_ordinal`, retaining and activating its primary context.
     pub fn new_on_device(device_ordinal: c_int, block_count: usize) -> Result<Self> {
+        Self::new_on_device_inner(device_ordinal, block_count, false)
+    }
+
+    /// Initialize the runtime on `device_ordinal` using a scoped `cuCtxPushCurrent` /
+    /// `cuCtxPopCurrent` guard so the calling thread's active CUDA context is preserved.
+    ///
+    /// Use this for temporary VRAM probes, graph mempool trims, and background prewarm helpers
+    /// on multi-GPU daemons so probing one GPU never clobbers another lane's CUDA context
+    /// (`cr-394`).
+    pub fn new_on_device_scoped(device_ordinal: c_int, block_count: usize) -> Result<Self> {
+        Self::new_on_device_inner(device_ordinal, block_count, true)
+    }
+
+    fn new_on_device_inner(
+        device_ordinal: c_int,
+        block_count: usize,
+        preserve_caller_ctx: bool,
+    ) -> Result<Self> {
         let driver = Arc::new(CudaDriver::load()?);
         let device = driver.device_get(device_ordinal)?;
         let context = driver.device_primary_ctx_retain(device)?;
@@ -2422,17 +2467,25 @@ impl CudaBlockGraphRuntime {
             compute_done_events: Vec::with_capacity(block_count),
             block_graphs: vec![None; block_count],
         };
-        // SAFETY: `runtime.context` was just retained for `runtime.device`.
-        unsafe { runtime.driver.ctx_set_current(runtime.context) }?;
-        runtime.compute_stream = runtime.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
-        runtime.copy_stream = runtime.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
-        for _ in 0..block_count {
-            runtime
-                .copy_done_events
-                .push(runtime.driver.event_create(CU_EVENT_DISABLE_TIMING)?);
-            runtime
-                .compute_done_events
-                .push(runtime.driver.event_create(CU_EVENT_DISABLE_TIMING)?);
+        {
+            let _ctx_guard = if preserve_caller_ctx {
+                // SAFETY: `runtime.context` was just retained for `runtime.device`; guard pops before return.
+                Some(unsafe { runtime.driver.ctx_push_current(runtime.context) }?)
+            } else {
+                // SAFETY: `runtime.context` was just retained for `runtime.device`.
+                unsafe { runtime.driver.ctx_set_current(runtime.context) }?;
+                None
+            };
+            runtime.compute_stream = runtime.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+            runtime.copy_stream = runtime.driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+            for _ in 0..block_count {
+                runtime
+                    .copy_done_events
+                    .push(runtime.driver.event_create(CU_EVENT_DISABLE_TIMING)?);
+                runtime
+                    .compute_done_events
+                    .push(runtime.driver.event_create(CU_EVENT_DISABLE_TIMING)?);
+            }
         }
         Ok(runtime)
     }
@@ -2552,8 +2605,10 @@ impl CudaBlockGraphRuntime {
         SyncEvent::new(Arc::clone(&self.driver), ContextHandle(self.context))
     }
 
-    /// Query `(free_bytes, total_bytes)` on the active GPU.
+    /// Query `(free_bytes, total_bytes)` on this runtime's device, preserving the caller's context.
     pub fn mem_info(&self) -> Result<(usize, usize)> {
+        // SAFETY: `self.context` is the live retained primary context owned by `self`.
+        let _ctx = unsafe { self.driver.ctx_push_current(self.context) }?;
         self.driver.mem_info()
     }
 
@@ -2807,10 +2862,12 @@ impl CudaBlockGraphRuntime {
     /// `CublasLt` handles MUST call this before unloading those libraries or releasing the
     /// primary CUDA context, otherwise `cuGraphExecDestroy` can dereference unloaded fatbins.
     pub fn destroy_block_graphs(&mut self) {
-        if !self.context.is_null() {
-            // SAFETY: `self.context` is the retained primary context.
-            let _ = unsafe { self.driver.ctx_set_current(self.context) };
-        }
+        let _ctx = if !self.context.is_null() {
+            // SAFETY: `self.context` is the retained primary context; guard restores caller context.
+            unsafe { self.driver.ctx_push_current(self.context) }.ok()
+        } else {
+            None
+        };
         if !self.compute_stream.is_null() {
             // SAFETY: `self.compute_stream` is a live stream owned by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
@@ -2847,54 +2904,62 @@ impl CudaBlockGraphRuntime {
 
 impl Drop for CudaBlockGraphRuntime {
     fn drop(&mut self) {
-        if !self.context.is_null() {
-            // SAFETY: `self.context` was retained in `new_on_device` and has not yet been released.
-            let _ = unsafe { self.driver.ctx_set_current(self.context) };
-        }
-        if !self.compute_stream.is_null() {
-            // SAFETY: `self.compute_stream` is a live stream owned by `self`.
-            let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
-            let _ = varena::working::retire_stream(self.device, self.compute_stream as u64);
-        }
-        if !self.copy_stream.is_null() {
-            // SAFETY: `self.copy_stream` is a live stream owned by `self`.
-            let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
-            let _ = varena::working::retire_stream(self.device, self.copy_stream as u64);
-        }
-        let mut destroyed_any = false;
-        for slot in &mut self.block_graphs {
-            if let Some(exec) = slot.take()
-                && !exec.is_null()
-            {
-                // SAFETY: Streams are quiescent and `exec` is owned exclusively by `self`.
-                let _ = unsafe { self.driver.graph_exec_destroy(exec) };
-                destroyed_any = true;
+        {
+            let _ctx = if !self.context.is_null() {
+                // SAFETY: `self.context` was retained in `new_on_device` and has not yet been
+                // released. Push/pop restores the calling thread's prior context BEFORE
+                // `device_primary_ctx_release` so a released context is never left current (`cr-394`).
+                unsafe { self.driver.ctx_push_current(self.context) }.ok()
+            } else {
+                None
+            };
+            if !self.compute_stream.is_null() {
+                // SAFETY: `self.compute_stream` is a live stream owned by `self`.
+                let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
+                let _ = varena::working::seal_stream(self.device, self.compute_stream as u64);
+                let _ = varena::working::retire_stream(self.device, self.compute_stream as u64);
             }
-        }
-        if destroyed_any {
-            let _ = self.driver.device_graph_mem_trim(self.device);
-        }
-        for event in self.compute_done_events.drain(..) {
-            if !event.is_null() {
-                // SAFETY: Streams are quiescent and `event` is owned exclusively by `self`.
-                let _ = unsafe { self.driver.event_destroy(event) };
+            if !self.copy_stream.is_null() {
+                // SAFETY: `self.copy_stream` is a live stream owned by `self`.
+                let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
+                let _ = varena::working::seal_stream(self.device, self.copy_stream as u64);
+                let _ = varena::working::retire_stream(self.device, self.copy_stream as u64);
             }
-        }
-        for event in self.copy_done_events.drain(..) {
-            if !event.is_null() {
-                // SAFETY: Streams are quiescent and `event` is owned exclusively by `self`.
-                let _ = unsafe { self.driver.event_destroy(event) };
+            let mut destroyed_any = false;
+            for slot in &mut self.block_graphs {
+                if let Some(exec) = slot.take()
+                    && !exec.is_null()
+                {
+                    // SAFETY: Streams are quiescent and `exec` is owned exclusively by `self`.
+                    let _ = unsafe { self.driver.graph_exec_destroy(exec) };
+                    destroyed_any = true;
+                }
             }
-        }
-        if !self.copy_stream.is_null() {
-            // SAFETY: `self.copy_stream` is quiescent and owned exclusively by `self`.
-            let _ = unsafe { self.driver.stream_destroy(self.copy_stream) };
-            self.copy_stream = std::ptr::null_mut();
-        }
-        if !self.compute_stream.is_null() {
-            // SAFETY: `self.compute_stream` is quiescent and owned exclusively by `self`.
-            let _ = unsafe { self.driver.stream_destroy(self.compute_stream) };
-            self.compute_stream = std::ptr::null_mut();
+            if destroyed_any {
+                let _ = self.driver.device_graph_mem_trim(self.device);
+            }
+            for event in self.compute_done_events.drain(..) {
+                if !event.is_null() {
+                    // SAFETY: Streams are quiescent and `event` is owned exclusively by `self`.
+                    let _ = unsafe { self.driver.event_destroy(event) };
+                }
+            }
+            for event in self.copy_done_events.drain(..) {
+                if !event.is_null() {
+                    // SAFETY: Streams are quiescent and `event` is owned exclusively by `self`.
+                    let _ = unsafe { self.driver.event_destroy(event) };
+                }
+            }
+            if !self.copy_stream.is_null() {
+                // SAFETY: `self.copy_stream` is quiescent and owned exclusively by `self`.
+                let _ = unsafe { self.driver.stream_destroy(self.copy_stream) };
+                self.copy_stream = std::ptr::null_mut();
+            }
+            if !self.compute_stream.is_null() {
+                // SAFETY: `self.compute_stream` is quiescent and owned exclusively by `self`.
+                let _ = unsafe { self.driver.stream_destroy(self.compute_stream) };
+                self.compute_stream = std::ptr::null_mut();
+            }
         }
         if !self.context.is_null() {
             // SAFETY: Balances the single `cuDevicePrimaryCtxRetain` call in `new_on_device`.
@@ -4891,6 +4956,15 @@ fn cudnn_current_device() -> i32 {
         .unwrap_or(0)
 }
 
+/// Resolve the GPU ordinal owning `stream` via `cuStreamGetCtx` so `varena::working` cuDNN
+/// workspace/scratch allocations and stream-fenced frees ALWAYS target the stream's owning device
+/// even on multi-GPU daemons where another operation touched a different GPU (`cr-394`).
+fn cudnn_stream_device(stream: u64) -> i32 {
+    cudnn_driver()
+        .and_then(|d| d.stream_device(stream))
+        .unwrap_or(0)
+}
+
 /// Synchronize the target device's CUDA context outside `CUDNN_VARENA_SCRATCH` before freeing
 /// replaced or released cuDNN scratch pointers that may still be read by in-flight kernels on
 /// any stream (preserving the legacy `DeferredDeviceFrees` `cudaDeviceSynchronize()` guarantee).
@@ -4955,7 +5029,7 @@ fn ensure_cudnn_varena_buffers(
     let Some(set_ext) = sidecar.cudnn().and_then(|c| c.set_external_workspace) else {
         return Ok(false);
     };
-    let dev = cudnn_current_device();
+    let dev = cudnn_stream_device(stream);
     let persistent_conv = if needed_conv_scratch <= MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES {
         needed_conv_scratch
     } else {
@@ -5921,7 +5995,7 @@ impl StrassenKernelOps {
         {
             if ndhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES {
                 let transient = TransientCudnnScratch::alloc(
-                    cudnn_current_device(),
+                    cudnn_stream_device(stream.raw() as u64),
                     ndhwc_scratch_needed,
                     stream.raw() as u64,
                 )?;
@@ -6242,7 +6316,7 @@ impl StrassenKernelOps {
         {
             if ndhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES {
                 let transient = TransientCudnnScratch::alloc(
-                    cudnn_current_device(),
+                    cudnn_stream_device(stream.raw() as u64),
                     ndhwc_scratch_needed,
                     stream.raw() as u64,
                 )?;
@@ -7173,7 +7247,7 @@ impl StrassenKernelOps {
                 && let Some(func_ex) = cudnn.conv2d_bf16_ex
             {
                 let transient = TransientCudnnScratch::alloc(
-                    cudnn_current_device(),
+                    cudnn_stream_device(stream.raw() as u64),
                     nhwc_scratch_needed,
                     stream.raw() as u64,
                 )?;
@@ -7417,7 +7491,7 @@ impl StrassenKernelOps {
                 && let Some(func_ex) = cudnn.conv2d_f16_ex
             {
                 let transient = TransientCudnnScratch::alloc(
-                    cudnn_current_device(),
+                    cudnn_stream_device(stream.raw() as u64),
                     nhwc_scratch_needed,
                     stream.raw() as u64,
                 )?;
@@ -13848,7 +13922,7 @@ impl StrassenConvVaeOps {
                     && let Some(func_ex) = cudnn.conv2d_f16_ex
                 {
                     if let Ok(transient) = TransientCudnnScratch::alloc(
-                        cudnn_current_device(),
+                        cudnn_stream_device(stream.raw() as u64),
                         nhwc_scratch_needed,
                         stream.raw() as u64,
                     ) {
@@ -14136,7 +14210,7 @@ impl StrassenConvVaeOps {
                     && let Some(func_ex) = cudnn.conv2d_bf16_ex
                 {
                     if let Ok(transient) = TransientCudnnScratch::alloc(
-                        cudnn_current_device(),
+                        cudnn_stream_device(stream.raw() as u64),
                         nhwc_scratch_needed,
                         stream.raw() as u64,
                     ) {
