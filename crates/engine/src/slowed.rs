@@ -18,8 +18,9 @@ pub(crate) const RUNTIME_WITHOUT_KERNELS: &str = "runtime_without_kernels";
 
 /// The machine's slowed GPUs, by index.
 static HEAT: LazyLock<Mutex<BTreeMap<u32, GpuHeat>>> = LazyLock::new(Mutex::default);
-/// The roots already told, by code.
-static WARNED: LazyLock<Mutex<HashSet<(String, &'static str)>>> = LazyLock::new(Mutex::default);
+/// The roots already told, by `(workspace_id, root, code)` so multi-scope vaults with
+/// independent per-scope run id sequences never suppress each other's warnings.
+static WARNED: LazyLock<Mutex<HashSet<(String, String, &'static str)>>> = LazyLock::new(Mutex::default);
 
 /// Its slowed GPUs, for its Status.
 pub(crate) fn heat() -> Vec<GpuHeat> {
@@ -123,21 +124,26 @@ pub(crate) fn samples(path: &Path) -> Option<Vec<Sample>> {
 
 /// `text` on run `id`'s root, as the warning `code` its controller keeps among the run's warnings: once a run.
 fn warn(engine: &Engine, id: &str, code: &'static str, text: &str) {
-    let root = match engine.get(id) {
-        Ok(record) if !record.invocation.root.is_empty() => record.invocation.root,
-        _ => id.to_owned(),
-    };
-    {
-        let mut warned = WARNED.lock().unwrap();
-        if warned.len() > 10_000 {
-            warned.clear();
+    let vault_scope = crate::sealed_vault::current_scope()
+        .or_else(|| engine.vault_scope_for_run(id));
+    crate::sealed_vault::within_optional_scope(vault_scope, || {
+        let workspace = engine.workspace_id();
+        let root = match engine.get(id) {
+            Ok(record) if !record.invocation.root.is_empty() => record.invocation.root,
+            _ => id.to_owned(),
+        };
+        {
+            let mut warned = WARNED.lock().unwrap();
+            if warned.len() > 10_000 {
+                warned.clear();
+            }
+            if !warned.insert((workspace, root.clone(), code)) {
+                return;
+            }
         }
-        if !warned.insert((root.clone(), code)) {
-            return;
+        tracing::warn!("run {root}: {text}");
+        if let Err(error) = engine.append_coded_warning(&root, code, text) {
+            tracing::warn!("run {root}: {code} not said: {error}");
         }
-    }
-    tracing::warn!("run {root}: {text}");
-    if let Err(error) = engine.append_coded_warning(&root, code, text) {
-        tracing::warn!("run {root}: {code} not said: {error}");
-    }
+    });
 }

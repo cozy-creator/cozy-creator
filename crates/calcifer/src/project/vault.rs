@@ -2845,7 +2845,7 @@ fn held_on_local(api: &Arc<Api>, root: &FsPath, id: &str) -> Result<bool, Error>
     let journal = |_: crate::store::StoreError| error("project_journal", "the project journal could not be checked");
     let inspection = inspection(root)?;
     let store = api.projects.inspection_store(api, id, &inspection)?;
-    if !store.exports_owed_on("local").map_err(journal)?.is_empty() {
+    if store.has_exports_owed_on("local").map_err(journal)? {
         return Ok(true);
     }
     let mut seen = vec![];

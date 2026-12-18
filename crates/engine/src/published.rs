@@ -824,16 +824,22 @@ impl Publisher {
         // One that waits says what it waits behind, another run's download or install, not a bare "Finding the model" (cl-1185:
         // PRO6-37 said that for 31 s). It goes ahead of every run's weights (`priority::metadata`), so this is rare.
         let (done, waited) = std::sync::mpsc::channel::<()>();
+        let vault_scope = crate::sealed_vault::current_scope();
+        let private = crate::private_io::current();
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                if waited.recv_timeout(SAY_AHEAD) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                    return;
-                }
-                if let Some(ahead) = crate::activity::ahead_of(&job.caller, |id| job.reads(id)) {
-                    job.waiting(Some(format!("waiting for {ahead}, then {said}")));
-                    let _ = waited.recv();
-                    job.waiting(None);
-                }
+                crate::sealed_vault::within_optional_scope(vault_scope, || {
+                    crate::private_io::within(private, || {
+                        if waited.recv_timeout(SAY_AHEAD) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                            return;
+                        }
+                        if let Some(ahead) = crate::activity::ahead_of(&job.caller, |id| job.reads(id)) {
+                            job.waiting(Some(format!("waiting for {ahead}, then {said}")));
+                            let _ = waited.recv();
+                            job.waiting(None);
+                        }
+                    })
+                })
             });
             // Its header held by `job` until its preparation's plan holds it (tfs-302).
             let pulled = self.pull(source, named, granted, Some(&[]), job.order, job.stop.as_ref(), None, &|_, _| ())

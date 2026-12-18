@@ -141,15 +141,6 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         Box::pin(async { Ok(v1::SavedOutputsResponse::default()) })
     }
 
-    /// Lists non-ephemeral completed run outputs across all clients not yet marked durably saved
-    /// (`GET /v1/outputs/unsaved`, `cl-1374`).
-    fn unsaved_outputs<'a>(
-        &'a self,
-    ) -> BoxFuture<'a, Result<v1::UnsavedOutputsResponse, MachineError>> {
-        Box::pin(async { Ok(v1::UnsavedOutputsResponse::default()) })
-    }
-
-
     /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`), flushing
     /// `journal.czvb1`, dropping its SQLite handle, and zeroizing its key from RAM.
     fn lock_vault_scope<'a>(&'a self, _scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
@@ -462,13 +453,6 @@ impl ComputeMachine for RemoteMachine {
     ) -> BoxFuture<'a, Result<v1::SavedOutputsResponse, MachineError>> {
         Box::pin(self.machine.mark_outputs_saved(req))
     }
-
-    fn unsaved_outputs<'a>(
-        &'a self,
-    ) -> BoxFuture<'a, Result<v1::UnsavedOutputsResponse, MachineError>> {
-        Box::pin(self.machine.unsaved_outputs())
-    }
-
 
     fn lock_vault_scope<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
         Box::pin(async move { self.machine.lock_vault_scope(scope).await.map(|_| ()) })

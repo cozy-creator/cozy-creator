@@ -4385,4 +4385,208 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::LOCKED);
     }
+
+    /// Regression for `cl-1430`:
+    /// 1. `engine::slowed::ran` called from an unscoped background thread (like NVML's
+    ///    `Peak::watch` thread) on a sealed-vault worker must resolve the already-unlocked scope
+    ///    owning `child_id` and record `gpu_throttled` on the run's root execution.
+    /// 2. `origin::watched` must propagate `sealed_vault::current_scope()` into its 250 ms
+    ///    reporter thread so `engine.observe_waits` succeeds instead of failing with
+    ///    `supply Cozy-Project-Scope`.
+    #[tokio::test]
+    async fn sealed_vault_slowed_warnings_and_origin_watched_inherit_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_id = "worker-cl1430-1";
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x71u8; 32]).unwrap();
+        let auth_a = machine_cap(&key_a, worker_id);
+        let actor_a_id = crate::runs::actor_id(VerifiedActor {
+            public_key: key_a.verifying_key().actor_bytes(),
+            owner: true,
+        });
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (mut app, runs) =
+            test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+
+        let scratch_secret = [0x92u8; 32];
+        let worker_spki = [0x43u8; 32];
+        let scope_id =
+            project_vault::wrap::scratch_scope_id(&scratch_secret, &worker_spki).unwrap();
+        let scope_key =
+            project_vault::wrap::scratch_vault_key(&scratch_secret, &scope_id, &worker_spki)
+                .unwrap();
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/vault-scopes/{scope_id}/unlock"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    serde_json::to_vec(&v1::VaultUnlockRequest {
+                        key_b64: STANDARD.encode(scope_key.as_bytes()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let input_bytes = b"INPUT_FOR_CL1430_TEST";
+        let input_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(input_bytes));
+        let input_obj = tensorfs::format::ObjectRef {
+            sha256: input_hex.clone(),
+            length: input_bytes.len() as u64,
+        };
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/objects/sha256:{input_hex}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::PROJECT_SCOPE, &scope_id)
+                .header(header::CONTENT_LENGTH, input_bytes.len().to_string())
+                .body(Body::from(input_bytes.to_vec()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // Seed a root execution and an internal child execution in the unlocked sealed vault scope.
+        let (root_id, child_id) = crate::sealed_vault::within_scope(scope_id.clone(), || {
+            let root_req_digest =
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+            let (root_exec, _) = runs
+                .service
+                .engine
+                .accept_runs(
+                    &actor_a_id,
+                    vec![crate::journal::Accepting {
+                        id: "root-cl1430",
+                        digest: root_req_digest,
+                        invocation: crate::journal::Invocation {
+                            package: "_/minimax-h3".into(),
+                            entrypoint: "shot".into(),
+                            ..Default::default()
+                        },
+                        objects: std::slice::from_ref(&input_obj),
+                        spec: br#"{"prompt":"shot"}"#,
+                    }],
+                    false,
+                )
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(runs
+                .service
+                .engine
+                .with_journal(|j| j.claim(&root_exec.id, 0))
+                .unwrap());
+
+            let child_req_digest =
+                "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+            let (child_exec, _) = runs
+                .service
+                .engine
+                .accept_runs(
+                    &actor_a_id,
+                    vec![crate::journal::Accepting {
+                        id: "child-cl1430",
+                        digest: child_req_digest,
+                        invocation: crate::journal::Invocation {
+                            package: "_/minimax-h3".into(),
+                            entrypoint: "fl2va_segment".into(),
+                            parent: root_exec.id.clone(),
+                            ..Default::default()
+                        },
+                        objects: std::slice::from_ref(&input_obj),
+                        spec: br#"{"segment":0}"#,
+                    }],
+                    false,
+                )
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(runs
+                .service
+                .engine
+                .with_journal(|j| j.claim(&child_exec.id, 0))
+                .unwrap());
+
+            (root_exec.id, child_exec.id)
+        });
+
+        // 1. Calling `slowed::ran` from a completely unscoped background OS thread (like NVML's
+        //    `Peak::watch` thread) MUST resolve the unlocked vault scope and record `gpu_throttled`
+        //    on the root run's log!
+        let engine_for_bg = runs.service.engine.clone();
+        let child_for_bg = child_id.clone();
+        std::thread::spawn(move || {
+            assert!(
+                crate::sealed_vault::current_scope().is_none(),
+                "background thread must start with no vault scope bound"
+            );
+            let used = platform::gpu::Used {
+                gpu: 1,
+                before_bytes: 0,
+                peak_bytes: 0,
+                sm_mhz_limit: 1755,
+                sm_mhz_mean: 1341,
+                sm_mhz_low: 1200,
+                throttles: vec!["thermal"],
+                throttled_share: 0.75,
+                heat_share: 0.75,
+                capped_share: 0.0,
+                busy_ms: platform::gpu::LOADED_MS + 5_000,
+                temperature_max_c: 88,
+                power_max_w: 300,
+                power_limit_w: 350,
+                power_default_w: 350,
+            };
+            crate::slowed::ran(&engine_for_bg, &child_for_bg, &[used], true, false);
+        })
+        .join()
+        .unwrap();
+
+        let root_logs = crate::sealed_vault::within_scope(scope_id.clone(), || {
+            runs.service.engine.logs(&root_id).unwrap()
+        });
+        assert!(
+            root_logs.iter().any(|entry| {
+                serde_json::from_slice::<serde_json::Value>(&entry.product)
+                    .ok()
+                    .is_some_and(|v| v["code"] == "gpu_throttled")
+            }),
+            "gpu_throttled coded warning must be recorded on the root run from an unscoped thread"
+        );
+
+        // 2. `origin::watched` must propagate `sealed_vault::current_scope()` into its reporter
+        //    thread so `engine.observe_waits` succeeds instead of failing with missing scope.
+        let engine_for_watch = runs.service.engine.clone();
+        let root_for_watch = root_id.clone();
+        let expected_scope = scope_id.clone();
+        crate::sealed_vault::within_scope(scope_id, || {
+            let progress = tensorfs::fetch::Progress::default();
+            let observed = std::sync::atomic::AtomicBool::new(false);
+            crate::origin::watched(
+                &progress,
+                &|_, _| {
+                    assert_eq!(
+                        crate::sealed_vault::current_scope().as_deref(),
+                        Some(expected_scope.as_str()),
+                        "origin::watched reporter thread must inherit active vault scope"
+                    );
+                    engine_for_watch
+                        .observe_waits(&root_for_watch, None)
+                        .expect("observe_waits must succeed inside origin::watched reporter");
+                    observed.store(true, std::sync::atomic::Ordering::Release);
+                },
+                || {},
+            );
+            assert!(observed.load(std::sync::atomic::Ordering::Acquire));
+        });
+    }
 }

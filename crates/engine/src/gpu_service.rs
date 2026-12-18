@@ -7399,7 +7399,16 @@ impl Pool {
         let replayed = samples.is_some();
         let hot: platform::gpu::Slowed = {
             let (engine, id) = (engine.clone(), id.to_owned());
-            Box::new(move |used: &platform::gpu::Used| crate::slowed::ran(&engine, &id, std::slice::from_ref(used), replayed, false))
+            let vault_scope = crate::sealed_vault::current_scope()
+                .or_else(|| engine.vault_scope_for_run(&id));
+            let private = crate::private_io::current();
+            Box::new(move |used: &platform::gpu::Used| {
+                crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
+                    crate::private_io::within(private.clone(), || {
+                        crate::slowed::ran(&engine, &id, std::slice::from_ref(used), replayed, false);
+                    });
+                });
+            })
         };
         let driver = match samples {
             Some(samples) => platform::gpu::Peak::replay(samples, Some(hot)),

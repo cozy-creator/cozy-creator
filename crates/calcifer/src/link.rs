@@ -305,13 +305,6 @@ impl Link {
         Ok(self.machine.mark_outputs_saved(req).await?)
     }
 
-    /// Lists non-ephemeral completed run outputs across all clients not yet marked durably saved
-    /// (`GET /v1/outputs/unsaved`, `cl-1374`).
-    pub(crate) async fn unsaved_outputs(&self) -> Result<v1::UnsavedOutputsResponse, LinkError> {
-        Ok(self.machine.unsaved_outputs().await?)
-    }
-
-
     /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`).
     pub(crate) async fn lock_vault_scope(&self, scope: &str) -> Result<(), LinkError> {
         Ok(self.machine.lock_vault_scope(scope).await?)

@@ -79,7 +79,7 @@ enum Verb {
     End {
         /// Machine name or rental ID.
         name: String,
-        /// End immediately, discarding outputs that have not arrived.
+        /// Accepted for compatibility; `cozy machine end` always shuts down immediately.
         #[arg(long)]
         force: bool,
     },
