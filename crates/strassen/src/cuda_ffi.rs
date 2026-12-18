@@ -3198,16 +3198,88 @@ impl CudaBlockGraphRuntime {
                 .stream_begin_capture_classified(self.compute_stream)
         }
     }
+}
 
-    /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
-    /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
-    ///
-    /// Returns `Err((error, recoverable))` where `recoverable == true` indicates a non-sticky
-    /// capture or instantiation failure before any recorded kernels were launched on GPU.
-    pub(crate) fn end_and_store_block_graph_classified(
-        &mut self,
+/// Safe RAII owner for a captured `CUgraph` returned by `cuStreamEndCapture` before instantiation.
+///
+/// Guarantees `cuGraphDestroy` always runs on drop and exposes [`Self::instantiate_with_reclaim`]
+/// so `v1/engine.rs` stays 100% `unsafe`-free while dropping `varena::GlobalCaptureGuard` before
+/// `cuGraphInstantiateWithParams` runs (allowing `varena::acquire_with_reclaim` to evict idle
+/// stable-VA weight blocks on `CUDA_ERROR_OUT_OF_MEMORY`).
+pub(crate) struct CapturedBlockGraph {
+    driver: Arc<CudaDriver>,
+    device: i32,
+    graph: CuGraph,
+}
+
+impl CapturedBlockGraph {
+    /// Instantiate this captured `CUgraph`, routing `CUDA_ERROR_OUT_OF_MEMORY` through
+    /// `varena::acquire_with_reclaim` (trimming the CUDA graph mempool and evicting idle working
+    /// slabs / stable-VA Belady weight blocks without touching cuDNN scratch) before retrying.
+    pub(crate) fn instantiate_with_reclaim(
+        self,
+    ) -> std::result::Result<CuGraphExec, (Error, bool)> {
+        const GRAPH_INSTANTIATE_RECLAIM_HINT: usize = 64 * 1024 * 1024;
+        // SAFETY: `self.graph` is a validated non-null captured `CUgraph` owned by `self`.
+        match unsafe { self.driver.graph_instantiate_classified(self.graph) } {
+            Ok(exec) => Ok(exec),
+            Err((Error::OutOfMemory(first_oom_msg), first_recoverable)) => {
+                let mut non_oom_err: Option<(Error, bool)> = None;
+                let mut last_oom: (Error, bool) =
+                    (Error::OutOfMemory(first_oom_msg), first_recoverable);
+                let reclaim_res = varena::acquire_with_reclaim(
+                    self.device,
+                    GRAPH_INSTANTIATE_RECLAIM_HINT,
+                    |_evict_scratch| {
+                        let _ = self.driver.device_graph_mem_trim(self.device);
+                    },
+                    || {
+                        // SAFETY: `self.graph` stays live until `self` drops after this call.
+                        match unsafe { self.driver.graph_instantiate_classified(self.graph) } {
+                            Ok(exec) => Ok(exec),
+                            Err((Error::OutOfMemory(msg), rec)) => {
+                                last_oom = (Error::OutOfMemory(msg), rec);
+                                Err(varena::Error::OutOfMemory {
+                                    requested_bytes: GRAPH_INSTANTIATE_RECLAIM_HINT,
+                                })
+                            }
+                            Err((other, rec)) => {
+                                non_oom_err = Some((other, rec));
+                                Err(varena::Error::Invalid(
+                                    "non-oom graph instantiation failure",
+                                ))
+                            }
+                        }
+                    },
+                );
+                match reclaim_res {
+                    Ok(exec) => Ok(exec),
+                    Err(_) => Err(non_oom_err.unwrap_or(last_oom)),
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+impl Drop for CapturedBlockGraph {
+    fn drop(&mut self) {
+        if !self.graph.is_null() {
+            // SAFETY: `self.graph` is owned exclusively by this wrapper.
+            let _ = unsafe { self.driver.graph_destroy(self.graph) };
+            self.graph = std::ptr::null_mut();
+        }
+    }
+}
+
+impl CudaBlockGraphRuntime {
+    /// End an active thread-local CUDA stream capture on `compute_stream` without instantiating
+    /// yet, returning an RAII [`CapturedBlockGraph`] so callers can drop
+    /// `varena::GlobalCaptureGuard` before invoking `cuGraphInstantiateWithParams`.
+    pub(crate) fn end_stream_capture_graph_classified(
+        &self,
         block: usize,
-    ) -> std::result::Result<(), (Error, bool)> {
+    ) -> std::result::Result<CapturedBlockGraph, (Error, bool)> {
         if block >= self.block_graphs.len() {
             // Drain stream capture so the stream never remains stuck in capture mode.
             self.abort_stream_capture();
@@ -3224,17 +3296,79 @@ impl CudaBlockGraphRuntime {
             self.driver
                 .stream_end_capture_classified(self.compute_stream)
         }?;
-        // SAFETY: `graph` is a validated non-null captured `CUgraph`.
-        let exec_res = unsafe { self.driver.graph_instantiate_classified(graph) };
-        // SAFETY: `graph` is validated non-null and no longer needed once instantiated (or on failure).
-        let _ = unsafe { self.driver.graph_destroy(graph) };
-        let exec = exec_res?;
+        Ok(CapturedBlockGraph {
+            driver: Arc::clone(&self.driver),
+            device: self.device,
+            graph,
+        })
+    }
+
+    /// Store an already-instantiated `CUgraphExec` into `block_graphs[block]`, destroying any
+    /// prior handle after synchronization.
+    pub(crate) fn store_block_graph_exec(&mut self, block: usize, exec: CuGraphExec) {
         if let Some(old) = self.block_graphs[block].replace(exec)
             && !old.is_null()
         {
             // SAFETY: Replacing a prior instantiated graph after synchronization.
             let _ = unsafe { self.driver.graph_exec_destroy(old) };
         }
+    }
+
+    /// Destroy specific instantiated `CUgraphExec` slots (after synchronizing streams) and trim
+    /// the CUDA device graph memory pool so falling back to eager never leaks captured graphs.
+    pub(crate) fn destroy_block_graph_slots(&mut self, slots: &[usize]) {
+        if slots.is_empty() {
+            return;
+        }
+        let _ctx = if !self.context.is_null() {
+            // SAFETY: `self.context` is the retained primary context; guard restores caller context.
+            unsafe { self.driver.ctx_push_current(self.context) }.ok()
+        } else {
+            None
+        };
+        let mut synced = false;
+        let mut destroyed_any = false;
+        for &slot_idx in slots {
+            let Some(slot) = self.block_graphs.get_mut(slot_idx) else {
+                continue;
+            };
+            if slot.is_some() && !synced {
+                if !self.compute_stream.is_null() {
+                    // SAFETY: `self.compute_stream` is a live stream owned by `self`.
+                    let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
+                }
+                if !self.copy_stream.is_null() {
+                    // SAFETY: `self.copy_stream` is a live stream owned by `self`.
+                    let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
+                }
+                synced = true;
+            }
+            if let Some(exec) = slot.take()
+                && !exec.is_null()
+            {
+                // SAFETY: Streams are quiescent and `exec` is owned exclusively by `self`.
+                let _ = unsafe { self.driver.graph_exec_destroy(exec) };
+                destroyed_any = true;
+            }
+        }
+        if destroyed_any {
+            let _ = self.driver.device_graph_mem_trim(self.device);
+        }
+    }
+
+    /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
+    /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
+    ///
+    /// Returns `Err((error, recoverable))` where `recoverable == true` indicates a non-sticky
+    /// capture or instantiation failure before any recorded kernels were launched on GPU.
+    #[allow(dead_code)]
+    pub(crate) fn end_and_store_block_graph_classified(
+        &mut self,
+        block: usize,
+    ) -> std::result::Result<(), (Error, bool)> {
+        let graph = self.end_stream_capture_graph_classified(block)?;
+        let exec = graph.instantiate_with_reclaim()?;
+        self.store_block_graph_exec(block, exec);
         Ok(())
     }
 

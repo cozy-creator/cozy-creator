@@ -2639,6 +2639,18 @@ impl Engine {
         false
     }
 
+    /// Destroy specific instantiated `CUgraphExec` slots owned by a falling-back [`StepGraph`]
+    /// and trim the device CUDA Graph memory pool so eager fallback never leaks captured graphs.
+    pub(crate) fn destroy_graph_slots(&self, #[allow(unused_variables)] slots: &[usize]) {
+        #[cfg(feature = "cuda")]
+        if !slots.is_empty()
+            && let EngineBackend::Cuda(cuda) = &self.backend
+            && let Ok(mut rt) = cuda.runtime.lock()
+        {
+            rt.destroy_block_graph_slots(slots);
+        }
+    }
+
     /// Exact live ephemeral GPU bytes currently mapped/allocated on this engine across
     /// `scratch_slabs` (`VmmScratchSlab` + fallback slabs), `conv_im2col_buf`, `conv_out_buf`,
     /// `lora_cache`, `conv_ohwi_cache`, and `bicubic_weights_cache`.
@@ -5877,26 +5889,48 @@ impl CudaEngineInner {
         Ok(cap_guard)
     }
 
-    /// End the currently open capture segment, store its instantiated `CUgraphExec` in `slot`,
-    /// drop `cap_guard`, and immediately launch the segment under `varena::enter_replay` so the
-    /// capture step also executes while respecting `varena`'s capture/replay exclusion contract.
+    /// End the currently open capture segment, drop `cap_guard` so `varena` leaves capture mode,
+    /// instantiate the captured `CUgraph` (routing `CUDA_ERROR_OUT_OF_MEMORY` through
+    /// `varena::acquire_with_reclaim` so idle working slabs / stable-VA weight blocks are evicted
+    /// instead of disabling CUDA graphs on tight VRAM cards), store its `CUgraphExec` in `slot`,
+    /// and immediately launch the segment under `varena::enter_replay`.
     pub(crate) fn end_and_launch_capture_segment(
         &self,
         slot: usize,
         cap_guard: Option<varena::GlobalCaptureGuard>,
     ) -> std::result::Result<(), CaptureSegmentError> {
         self.capturing.store(false, Ordering::Release);
-        let end_res = {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.end_and_store_block_graph_classified(slot)
+        let graph_res = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.end_stream_capture_graph_classified(slot)
         };
+        // Stream capture is now closed: release `varena::GlobalCaptureGuard` BEFORE calling
+        // `cuGraphInstantiateWithParams` so `varena::acquire_with_reclaim` can evict idle
+        // stable-VA weight blocks if graph instantiation hits transient VRAM pressure.
         drop(cap_guard);
-        if let Err((err, recoverable)) = end_res {
-            return Err(if recoverable {
-                CaptureSegmentError::RecoverableCapture(err)
-            } else {
-                CaptureSegmentError::Fatal(err)
-            });
+        let graph = match graph_res {
+            Ok(g) => g,
+            Err((err, recoverable)) => {
+                return Err(if recoverable {
+                    CaptureSegmentError::RecoverableCapture(err)
+                } else {
+                    CaptureSegmentError::Fatal(err)
+                });
+            }
+        };
+        let exec = match graph.instantiate_with_reclaim() {
+            Ok(e) => e,
+            Err((err, recoverable)) => {
+                return Err(if recoverable {
+                    CaptureSegmentError::RecoverableCapture(err)
+                } else {
+                    CaptureSegmentError::Fatal(err)
+                });
+            }
+        };
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.store_block_graph_exec(slot, exec);
         }
         let _replay_guard = varena::enter_replay(self.device)
             .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
@@ -6144,15 +6178,25 @@ impl ProcessGroup {
             let mut eng_guard = clique.engines[self.rank]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            {
-                let _ctx = eng_guard
-                    .as_ref()
-                    .and_then(|e| e.cuda_inner().ok())
-                    .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
-                clique.workspaces[self.rank]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
+            let trim_dev = {
+                let cuda_opt = eng_guard.as_ref().and_then(|e| e.cuda_inner().ok());
+                let _ctx = cuda_opt.and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
+                let had_ws = {
+                    let mut ws = clique.workspaces[self.rank]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let non_empty = !ws.is_empty();
+                    ws.clear();
+                    non_empty
+                };
+                if had_ws {
+                    cuda_opt.map(|cuda| cuda.device)
+                } else {
+                    None
+                }
+            };
+            if let Some(dev) = trim_dev {
+                let _ = varena::trim_working(dev);
             }
             *eng_guard = None;
         }
