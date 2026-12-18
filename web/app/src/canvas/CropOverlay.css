@@ -418,7 +418,7 @@
   box-shadow: 0 8px 28px var(--shadow);
   backdrop-filter: blur(10px);
   color: var(--ink);
-  font: 500 14px / 1 var(--sans);
+  font: 500 var(--small) / 1 var(--sans);
 }
 
 .crop-presets,
@@ -437,7 +437,7 @@
 }
 
 .crop-mode-group .crop-preset {
-  min-height: 26px;
+  min-height: 28px;
   padding: 0 8px;
 }
 
@@ -448,7 +448,7 @@
   border-radius: var(--round);
   background: transparent;
   color: var(--mute);
-  font: 600 13px / 1 var(--sans);
+  font: 600 var(--small) / 1 var(--sans);
   cursor: pointer;
   white-space: nowrap;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -478,7 +478,7 @@
 }
 
 .crop-pixels {
-  font: 600 13px / 1 var(--mono);
+  font: 600 var(--small) / 1 var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink);
   white-space: nowrap;
@@ -500,18 +500,20 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--panel) 92%, transparent);
   color: var(--ink);
-  font: 600 13px / 1 var(--sans);
+  font: 600 var(--small) / 1 var(--sans);
   box-shadow: 0 4px 16px var(--shadow);
   backdrop-filter: blur(8px);
 }
 
 .focus-edit-frame-pill button {
+  min-width: 28px;
+  min-height: 28px;
   border: none;
   background: transparent;
   color: var(--mute);
-  font: 600 12px / 1 var(--sans);
+  font: 600 var(--small) / 1 var(--sans);
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border-radius: var(--round);
 }
 
@@ -537,7 +539,7 @@
   border-radius: var(--round);
   background: var(--float);
   color: var(--ink);
-  font: 600 14px / 1 var(--sans);
+  font: 600 var(--small) / 1 var(--sans);
   cursor: pointer;
   white-space: nowrap;
   transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;

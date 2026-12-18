@@ -92,7 +92,6 @@ export function autoToolForKind(kind?: string | null): Tool {
       type: "prompt",
       label: "Prompt",
       required: true,
-      placeholder: "Describe what you want to create...",
     },
   ]
   if (makes === "image") {

@@ -200,7 +200,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
             className="field desc-input canvas-control"
             rows={2}
             aria-label="Asset description"
-            placeholder="Describe this asset (used when mentioned in prompts)…"
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={handleKeyDown}

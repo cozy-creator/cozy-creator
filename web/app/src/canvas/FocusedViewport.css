@@ -293,7 +293,7 @@
 .focus-viewport .card.focus-card {
   --body: 20px;
   --small: 17px;
-  --tiny: 15px;
+  --tiny: 17px;
   --heading: 24px;
   --title: 28px;
 }
@@ -362,7 +362,7 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--ood) 12%, var(--float));
   color: var(--ood);
-  font: 600 14px / 1 var(--sans);
+  font: 600 var(--body) / 1 var(--sans);
   white-space: nowrap;
   text-shadow: none;
 }
@@ -411,7 +411,7 @@ body:has(.focus-viewport) .zoom {
 .focus-card > .here-under {
   --body: 20px;
   --small: 18px;
-  --tiny: 16px;
+  --tiny: 17px;
   --heading: 24px;
   grid-column: 1;
   grid-row: 3;
@@ -442,12 +442,12 @@ body:has(.focus-viewport) .zoom {
 }
 .focus-card > .here-under.is-caption-only .desc-row {
   justify-content: center;
-  min-height: 24px;
+  min-height: 28px;
 }
 .focus-card > .here-under.is-caption-only .desc-line {
   flex: 0 1 auto;
   text-align: center;
-  font-size: 14px;
+  font-size: var(--small);
 }
 .focus-card > .here-under.is-caption-only .desc-open {
   border: 1px solid var(--line);
@@ -455,7 +455,7 @@ body:has(.focus-viewport) .zoom {
   background: var(--panel);
   padding: 8px 10px;
 }
-/* Dedicated Left Reference Assets Column in Focus mode (non-edit references only). */
+/* Dedicated Left Reference Assets Column in Focus mode (non-edit references only). Opaque/tinted surface so nothing blurs over playing video (B6). */
 .focus-references {
   align-self: start;
   min-width: 0;
@@ -467,8 +467,8 @@ body:has(.focus-viewport) .zoom {
   padding: 10px;
   border: 1px solid var(--line);
   border-radius: var(--round2);
-  background: color-mix(in srgb, var(--panel) 88%, transparent);
-  backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--panel) 96%, var(--card));
+  box-shadow: 0 4px 20px var(--shadow);
   overflow: hidden;
   z-index: 2;
 }
@@ -482,7 +482,7 @@ body:has(.focus-viewport) .zoom {
   border-bottom: 1px solid var(--line);
 }
 .focus-references-title {
-  font: 600 13px / 1.1 var(--sans);
+  font: 600 var(--small) / 1.15 var(--sans);
   letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--mute);
@@ -491,13 +491,13 @@ body:has(.focus-viewport) .zoom {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
-  height: 20px;
+  min-width: 24px;
+  height: 24px;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--well);
   color: var(--ink);
-  font: 600 12px / 1 var(--mono);
+  font: 600 var(--small) / 1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
 .focus-references-list {
@@ -602,14 +602,14 @@ button.focus-ref-card:focus-visible {
   gap: 3px;
 }
 .focus-ref-name {
-  font: 600 13px / 1.25 var(--mono);
+  font: 600 var(--small) / 1.25 var(--mono);
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .focus-ref-snippet {
-  font: 400 11.5px / 1.25 var(--sans);
+  font: 400 var(--small) / 1.25 var(--sans);
   color: var(--mute);
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -630,7 +630,7 @@ button.focus-ref-card:focus-visible {
   border-radius: 999px;
   background: var(--well);
   color: var(--mute);
-  font: 600 11px / 1.15 var(--sans);
+  font: 600 var(--tiny) / 1.15 var(--sans);
   white-space: nowrap;
 }
 .focus-ref-badge.role.is-slot {
@@ -698,7 +698,7 @@ button.focus-ref-card:focus-visible {
   height: 24px;
 }
 .focus-card .media .ratio-rest {
-  font-size: 13px;
+  font-size: var(--small);
   font-weight: 500;
 }
 .focus-card .media:has(> .ratio-rest) .in-frame {
@@ -727,8 +727,8 @@ button.focus-ref-card:focus-visible {
   color: #fff;
 }
 .focus-card .ratio-clear {
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
 }
 /* What's right under the frame, at its right edge: a video's Pick up from here (cl-950). */
 .focus-stack {
@@ -825,12 +825,12 @@ button.focus-ref-card:focus-visible {
 }
 .focus-actions .render-time {
   color: var(--mute);
-  font-size: 15px;
+  font-size: var(--body);
 }
 .focus-actions .slow-here {
   min-height: 40px;
   padding: 0 12px;
-  font-size: 15px;
+  font-size: var(--body);
 }
 .focus-actions .slow-here .icon {
   width: 16px;
@@ -840,23 +840,23 @@ button.focus-ref-card:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 36px;
+  height: 40px;
   padding: 0 10px 0 12px;
   border: 1px solid var(--note-edge);
   border-radius: var(--round);
   background: var(--note-bg);
   color: var(--ink);
-  font: 500 14px / 1 var(--sans);
+  font: 500 var(--body) / 1 var(--sans);
   white-space: nowrap;
 }
 .focus-actions .focus-attach-pill .focus-detach {
-  height: 24px;
-  padding: 0 8px;
+  min-height: 28px;
+  padding: 0 10px;
   border: 1px solid var(--line2);
   border-radius: 5px;
   background: var(--float);
   color: var(--ink);
-  font: 600 12.5px / 1 var(--sans);
+  font: 600 var(--small) / 1 var(--sans);
   cursor: pointer;
 }
 .focus-actions .focus-attach-pill .focus-detach:hover {
@@ -864,8 +864,8 @@ button.focus-ref-card:focus-visible {
 }
 @media (max-width: 760px) {
   .focus-actions { gap: 6px; }
-  .focus-actions .focus-crop { padding: 6px 10px; font-size: 15px; }
-  .focus-actions .run { padding: 6px 14px; font-size: 16px; }
+  .focus-actions .focus-crop { padding: 6px 10px; font-size: var(--body); }
+  .focus-actions .run { padding: 6px 14px; font-size: var(--body); }
 }
 /* A video in Focus is its own frames at their own size (cl-1080, cl-1214): until its first is decoded the frame shows nothing, never a
    thumbnail and never black. Nothing over the picture blurs it. */

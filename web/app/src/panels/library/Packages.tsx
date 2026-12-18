@@ -6,7 +6,7 @@ import { installedPackagesQuery, machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
 import { say } from "../../ui/notes"
-import { Confirm, Failure, Section, useAsk, useSignedIn } from "../common"
+import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { LibraryFrame } from "./Library"
@@ -17,6 +17,7 @@ function InstalledTab() {
   const { client } = useConnection()
   const queries = useQueryClient()
   const ask = useAsk()
+  const dev = useDevMode()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim().toLowerCase())
   const { data, error } = useQuery(installedPackagesQuery(client))
@@ -49,8 +50,8 @@ function InstalledTab() {
     <>
       <input
         className="field wide"
-        aria-label="Filter installed packages"
-        placeholder="Filter installed packages"
+        aria-label={dev ? "Filter installed packages" : "Filter installed tools"}
+        placeholder={dev ? "Filter installed packages" : "Filter installed tools"}
         spellCheck={false}
         value={typed}
         onChange={(event) => setTyped(event.target.value)}
@@ -58,7 +59,7 @@ function InstalledTab() {
       <Failure error={error} lead="Couldn't load installed packages" />
       <Failure error={ask.error} lead="Couldn't uninstall package" />
 
-      <Section title={`Installed .wasm packages (${wasmPackages.length})`}>
+      <Section title={dev ? `Installed .wasm packages (${wasmPackages.length})` : `Installed tools (${wasmPackages.length})`}>
         {wasmPackages.length > 0 ? (
           <ul className="rows choose">
             {wasmPackages.map((pkg) => (
@@ -85,13 +86,17 @@ function InstalledTab() {
         ) : (
           <p className="muted">
             {q
-              ? `No installed .wasm packages match “${typed.trim()}”.`
-              : "No custom .wasm packages installed yet. Use Browse & Install to add packages from TensorHub or a local .wasm file."}
+              ? dev
+                ? `No installed .wasm packages match “${typed.trim()}”.`
+                : `No installed tools match “${typed.trim()}”.`
+              : dev
+                ? "No custom .wasm packages installed yet. Use More tools to add packages from TensorHub or a local .wasm file."
+                : "No extra tools installed yet. Open More tools to browse and install tools."}
           </p>
         )}
       </Section>
 
-      <Section title={`Built-in packages (${builtinPackages.length})`}>
+      <Section title={dev ? `Built-in packages (${builtinPackages.length})` : `Built-in tools (${builtinPackages.length})`}>
         {builtinPackages.length > 0 ? (
           <ul className="rows choose">
             {builtinPackages.map((pkg) => (
@@ -109,7 +114,7 @@ function InstalledTab() {
             ))}
           </ul>
         ) : (
-          <p className="muted">No built-in packages match “{typed.trim()}”.</p>
+          <p className="muted">No built-in {dev ? "packages" : "tools"} match “{typed.trim()}”.</p>
         )}
       </Section>
     </>
@@ -120,6 +125,7 @@ function BrowseInstallTab() {
   const { client } = useConnection()
   const queries = useQueryClient()
   const ask = useAsk()
+  const dev = useDevMode()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
   const [limit, setLimit] = useState(50)
@@ -180,16 +186,16 @@ function BrowseInstallTab() {
     <>
       <input
         className="field wide"
-        aria-label="Search TensorHub .wasm packages"
-        placeholder="Search TensorHub .wasm packages"
+        aria-label={dev ? "Search TensorHub .wasm packages" : "Search tools"}
+        placeholder={dev ? "Search TensorHub .wasm packages" : "Search tools"}
         spellCheck={false}
         value={typed}
         onChange={(event) => setTyped(event.target.value)}
       />
-      <Failure error={error} lead="Couldn't browse TensorHub packages" />
-      <Failure error={ask.error} lead="Couldn't install package" />
+      <Failure error={error} lead={dev ? "Couldn't browse TensorHub packages" : "Couldn't load available tools"} />
+      <Failure error={ask.error} lead={dev ? "Couldn't install package" : "Couldn't install tool"} />
 
-      <Section title="TensorHub .wasm packages">
+      <Section title={dev ? "TensorHub .wasm packages" : "Available tools"}>
         {wasmCatalog.length > 0 ? (
           <ul className="rows choose">
             {wasmCatalog.map((found) => (
@@ -223,8 +229,12 @@ function BrowseInstallTab() {
           data && (
             <p className="muted">
               {q
-                ? `No .wasm packages on TensorHub match “${q}”.`
-                : "No .wasm packages published on TensorHub yet. Legacy Python packages are hidden; you can install a local .wasm package below."}
+                ? dev
+                  ? `No .wasm packages on TensorHub match “${q}”.`
+                  : `No tools match “${q}”.`
+                : dev
+                  ? "No .wasm packages published on TensorHub yet. Legacy Python packages are hidden; you can install a local .wasm package below."
+                  : "No additional tools are available to install right now."}
             </p>
           )
         )}
@@ -239,51 +249,53 @@ function BrowseInstallTab() {
         )}
       </Section>
 
-      <Section title="Install local .wasm package">
-        <form className="stack" onSubmit={installLocal}>
-          <input
-            className="field wide"
-            aria-label="Package name"
-            placeholder="Package name (e.g. acme/my-tool)"
-            spellCheck={false}
-            value={localPackage}
-            onChange={(event) => setLocalPackage(event.target.value)}
-          />
-          <input
-            className="field wide"
-            aria-label="Path to .wasm module"
-            placeholder="Path to module.wasm"
-            spellCheck={false}
-            value={localWasmPath}
-            onChange={(event) => setLocalWasmPath(event.target.value)}
-          />
-          <input
-            className="field wide"
-            aria-label="Path to package interface JSON (optional)"
-            placeholder="Path to interface.json (optional if next to module.wasm)"
-            spellCheck={false}
-            value={localInterfacePath}
-            onChange={(event) => setLocalInterfacePath(event.target.value)}
-          />
-          <div className="row center">
+      {dev && (
+        <Section title="Install local .wasm package">
+          <form className="stack" onSubmit={installLocal}>
             <input
-              className="field"
-              aria-label="Version (optional)"
-              placeholder="Version (default 0.1.0)"
+              className="field wide"
+              aria-label="Package name"
+              placeholder="Package name (e.g. acme/my-tool)"
               spellCheck={false}
-              value={localVersion}
-              onChange={(event) => setLocalVersion(event.target.value)}
+              value={localPackage}
+              onChange={(event) => setLocalPackage(event.target.value)}
             />
-            <button
-              type="submit"
-              className="tb"
-              disabled={ask.busy || !localPackage.trim() || !localWasmPath.trim()}
-            >
-              Install .wasm
-            </button>
-          </div>
-        </form>
-      </Section>
+            <input
+              className="field wide"
+              aria-label="Path to .wasm module"
+              placeholder="Path to module.wasm"
+              spellCheck={false}
+              value={localWasmPath}
+              onChange={(event) => setLocalWasmPath(event.target.value)}
+            />
+            <input
+              className="field wide"
+              aria-label="Path to package interface JSON (optional)"
+              placeholder="Path to interface.json (optional if next to module.wasm)"
+              spellCheck={false}
+              value={localInterfacePath}
+              onChange={(event) => setLocalInterfacePath(event.target.value)}
+            />
+            <div className="row center">
+              <input
+                className="field"
+                aria-label="Version (optional)"
+                placeholder="Version (default 0.1.0)"
+                spellCheck={false}
+                value={localVersion}
+                onChange={(event) => setLocalVersion(event.target.value)}
+              />
+              <button
+                type="submit"
+                className="tb"
+                disabled={ask.busy || !localPackage.trim() || !localWasmPath.trim()}
+              >
+                Install .wasm
+              </button>
+            </div>
+          </form>
+        </Section>
+      )}
     </>
   )
 }
@@ -317,7 +329,7 @@ export function Packages() {
           className={`tab ${tab === "browse" ? "on" : ""}`}
           onClick={() => selectTab("browse")}
         >
-          Browse &amp; Install
+          More tools
         </button>
       </div>
       {tab === "installed" ? <InstalledTab /> : <BrowseInstallTab />}

@@ -62,18 +62,19 @@ const slotName = (slot: PickerSlot, _qwen: boolean, slots: PickerSlot[]) => {
   const hasEditUpsampler = slots.some((held) => held.param === "edit_upsampler")
   const friendly = (() => {
     switch (param) {
-      case "model": return hasFull ? "Turbo Model" : "Base Model"
-      case "full": return "Full Model (Non-Turbo)"
-      case "turbo_lora": return "Turbo LoRA"
-      case "text_encoder": return "Text Encoder"
-      case "upsampler": return hasEditUpsampler ? "Prompt Enhancer (Text-to-Image)" : "Prompt Enhancer"
-      case "edit_upsampler": return "Prompt Enhancer (Image Edit)"
-      case "expander_t2i": return "Prompt Enhancer (Text-to-Image)"
-      case "expander_i2i": return "Prompt Enhancer (Image Edit)"
-      case "drafter": return "Speculative Drafter"
+      case "model":
+      case "base_model": return hasFull ? "Fast model" : "Model"
+      case "full": return "Full model"
+      case "turbo_lora": return "Speed-up LoRA"
+      case "text_encoder": return "Text encoder"
+      case "upsampler": return hasEditUpsampler ? "Prompt helper (Text-to-Image)" : "Prompt helper"
+      case "edit_upsampler": return "Prompt helper (Image Edit)"
+      case "expander_t2i": return "Prompt helper (Text-to-Image)"
+      case "expander_i2i": return "Prompt helper (Image Edit)"
+      case "drafter": return "Draft helper"
       case "vae": return "VAE"
-      case "vae_decoder": return "VAE Decoder"
-      case "vae_encoder": return "VAE Encoder"
+      case "vae_decoder": return "VAE decoder"
+      case "vae_encoder": return "VAE encoder"
       default: return title(param)
     }
   })()
@@ -236,7 +237,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
         ref={dialog}
         className="model-picker canvas-control"
         role="dialog"
-        aria-label="Overrides"
+        aria-label="Models and LoRAs"
         tabIndex={-1}
         initial={{ opacity: 0, y: 8, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -253,7 +254,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
               <Icon name="back" />
             </button>
           )}
-          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__rewriter" ? "Prompt Enhancer" : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
+          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__rewriter" ? "Prompt helper" : page === "__legacy" ? "Existing LoRAs" : "Models & LoRAs"}</h2></div>
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="model-picker-body">
@@ -279,7 +280,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                   <li>
                     <button type="button" data-model-slot="__rewriter" onClick={() => openPage("__rewriter")}>
                       <span className="model-picker-slot-label">
-                        <span>Prompt Enhancer</span>
+                        <span>Prompt helper</span>
                         <small>{rewriterDisplayLabel(rewriterField, tool)}</small>
                       </span>
                       <Icon name="forward" />
@@ -303,7 +304,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                     aria-expanded={showAdvanced}
                     onClick={() => setShowAdvanced((was) => !was)}
                   >
-                    <span>Advanced components ({advancedSlots.length})</span>
+                    <span>More components ({advancedSlots.length})</span>
                     <span className="model-picker-advanced-chevron" aria-hidden="true">
                       <Icon name="forward" />
                     </span>
@@ -336,7 +337,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                         openPage(null)
                       }}
                     >
-                      <span>Advanced components ({advancedSlots.length})</span>
+                      <span>More components ({advancedSlots.length})</span>
                       <Icon name="forward" />
                     </button>
                   </div>
@@ -526,7 +527,7 @@ function RewriterSlot({ name, nativeRewriter, active }: { name: string; nativeRe
   const useNative = () => store.putOn(name, { rewriter: nativeRewriter.id })
   return (
     <section className="model-picker-slot" data-model-slot="__rewriter">
-      <ul className="model-picker-choices" role="radiogroup" aria-label="Prompt Enhancer">
+      <ul className="model-picker-choices" role="radiogroup" aria-label="Prompt helper">
         <li>
           <button type="button" role="radio" aria-checked={!active} onClick={useDefault}>
             <span>

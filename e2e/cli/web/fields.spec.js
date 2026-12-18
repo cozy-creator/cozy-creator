@@ -461,8 +461,8 @@ test('fields', async ({ page, project, api, cli, guards }) => {
     await region.getByRole('button', { name: 'Models and LoRAs', exact: true }).click();
     const picker = page.getByRole('dialog', { name: 'Models and LoRAs', exact: true });
     await expect(picker).toBeVisible();
-    await expect.soft(picker.locator('button[data-model-slot]', { hasText: /^Base Model$/ }), 'its base model listed once').toHaveCount(1);
-    await picker.locator('button[data-model-slot]', { hasText: /^Base Model$/ }).click();
+    await expect.soft(picker.locator('button[data-model-slot]', { hasText: /^Model$/ }), 'its model slot listed once').toHaveCount(1);
+    await picker.locator('button[data-model-slot]', { hasText: /^Model$/ }).click();
     const radios = picker.locator('.model-picker-choices [role="radio"]');
     await radios.filter({ hasText: 'sexgod1979 / Pinkcherry' }).click();
     await expect.poll(async () => (await fieldsOf('scene')).models?.base_model?.ref, { message: 'a base model picked' }).toBe('sexgod1979/pinkcherry');

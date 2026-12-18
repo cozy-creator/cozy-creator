@@ -402,7 +402,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   const [openedOn] = useState(projectId)
   const [veil, setVeil] = useState(false)
   const [shut, setShut] = useState(loadToolsShut)
-  const opened = useMatch("/p/:code/assets/:name")?.params.name
+  const opened = useMatch("/p/:code/nodes/:name")?.params.name
   const openedNow = useRef(opened)
   openedNow.current = opened
   const stage = useRef<HTMLDivElement>(null)
@@ -540,7 +540,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       const view = store.get(name)
       if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
       writeHere(name)
-      navigate(to(`assets/${encodeURIComponent(name)}`))
+      navigate(to(focusedAssetPath(name)))
     },
     [store, writeHere, navigate, to],
   )
@@ -1106,7 +1106,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       if (store.focusedName.get() === name) return
       flow.replaceNodes(flow.getNodes().map((held) => (held.selected ? { ...held, selected: false } : held)))
       writeHere(name, options)
-      navigate(to(`assets/${encodeURIComponent(name)}`))
+      navigate(to(focusedAssetPath(name)))
     },
     [store, flow, writeHere, navigate, to],
   )

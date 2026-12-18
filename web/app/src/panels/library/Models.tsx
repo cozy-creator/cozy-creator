@@ -6,7 +6,7 @@ import { useTo } from "../../app/Shell"
 import type { ModelCheckpoint, ModelDetail, ModelEdit, Submitted } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { NSFW, Tags, isNsfw, useShowNsfw } from "../../ui/Tags"
-import { Confirm, Failure, Section, useAsk, useSignedIn } from "../common"
+import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { bytes, shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { LibraryFrame } from "./Library"
@@ -273,6 +273,7 @@ export function ModelDrawer() {
   const to = useTo()
   const follow = useFollowRun()
   const signedIn = useSignedIn()
+  const dev = useDevMode()
   const name = useParams().name ?? ""
   const { data, error } = useQuery({ queryKey: ["model", name], queryFn: ({ signal }) => client.model(name, signal) })
   const again = () => void queries.invalidateQueries({ queryKey: ["model", name] })
@@ -331,32 +332,36 @@ export function ModelDrawer() {
       <Section title="Releases">{data && <Releases detail={data} signedIn={signedIn} onDone={again} />}</Section>
       {signedIn && (
         <>
-          <details className="sect">
-            <summary>Quantize</summary>
-            <div className="stack">
-              <label>
-                Precision
-                <input className="field" spellCheck={false} placeholder="fp8, int8, …" value={quantizeLane} onChange={(event) => setQuantizeLane(event.target.value)} />
-              </label>
-              <label>
-                Package
-                <input className="field" spellCheck={false} placeholder="org/name of the package that quantizes it" value={quantizePackage} onChange={(event) => setQuantizePackage(event.target.value)} />
-              </label>
-            </div>
-            <OnMachine
-              body={{ model, lane: quantizeLane.trim(), package: quantizePackage.trim() }}
-              label="Quantize"
-              disabled={!quantizeLane.trim() || !quantizePackage.trim()}
-              quote={(body) => client.jobQuote("cozy/model_quantize", body)}
-              ask={(body, key) => client.job("cozy/model_quantize", body, key)}
-              onDone={follow}
-            />
-          </details>
-          {member && data && (
-            <details className="sect" open>
-              <summary>Checkpoints and publishing</summary>
-              <Publish name={name} checkpoints={data.checkpoints} onDone={again} />
-            </details>
+          {dev && (
+            <>
+              <details className="sect">
+                <summary>Quantize</summary>
+                <div className="stack">
+                  <label>
+                    Precision
+                    <input className="field" spellCheck={false} placeholder="fp8, int8, …" value={quantizeLane} onChange={(event) => setQuantizeLane(event.target.value)} />
+                  </label>
+                  <label>
+                    Package
+                    <input className="field" spellCheck={false} placeholder="org/name of the package that quantizes it" value={quantizePackage} onChange={(event) => setQuantizePackage(event.target.value)} />
+                  </label>
+                </div>
+                <OnMachine
+                  body={{ model, lane: quantizeLane.trim(), package: quantizePackage.trim() }}
+                  label="Quantize"
+                  disabled={!quantizeLane.trim() || !quantizePackage.trim()}
+                  quote={(body) => client.jobQuote("cozy/model_quantize", body)}
+                  ask={(body, key) => client.job("cozy/model_quantize", body, key)}
+                  onDone={follow}
+                />
+              </details>
+              {member && data && (
+                <details className="sect" open>
+                  <summary>Checkpoints and publishing</summary>
+                  <Publish name={name} checkpoints={data.checkpoints} onDone={again} />
+                </details>
+              )}
+            </>
           )}
           <Section title="Delete">
             <Confirm

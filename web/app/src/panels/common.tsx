@@ -68,6 +68,19 @@ export function useSignedIn(): boolean {
   return useQuery(statusQuery(client, status)).data.signed_in
 }
 
+/** Whether `dev = true` is set in Cozy's config (`GET /v1/settings`), gating developer-only forms. */
+export function useDevMode(): boolean {
+  const { client } = useConnection()
+  const { data } = useQuery({
+    queryKey: ["settings"],
+    queryFn: ({ signal }) => client.settings(signal),
+    enabled: !client.transport.channel,
+    staleTime: 60_000,
+    retry: false,
+  })
+  return Boolean(data?.dev)
+}
+
 /** The time, every `every` ms while `live`: what a countdown or a running clock reads. Read again before it's drawn as it goes live. */
 export function useNow(live = true, every = 1000): number {
   const [now, setNow] = useState(Date.now)

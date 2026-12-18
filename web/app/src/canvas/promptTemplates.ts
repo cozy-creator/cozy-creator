@@ -20,8 +20,6 @@ interface PromptTemplateSpec {
   starter?: Record<string, string | Row[]>
   /** Starter keys populated ONLY on a brand-new blank box (never injected into tool swaps, existing media, or `madeFrom` drops). */
   blankOnly?: readonly string[]
-  /** Multi-line placeholder shown when a prompt field is cleared; keyed by normalized place (`beats.description`). */
-  placeholders: Record<string, string>
 }
 
 const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
@@ -48,12 +46,6 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
         "A soft acoustic-guitar pattern at a moderate tempo, joined by sparse upright-bass notes and a gentle fade at the end.",
     },
     blankOnly: ["soundscape", "music"],
-    placeholders: {
-      summary: "Optional scene summary or character references…",
-      "beats.description": "Describe shots, action, camera motion, and dialogue…",
-      soundscape: "Ambient and action sounds (optional)…",
-      music: "Background music (optional)…",
-    },
   },
   "minimax-h3/edit": {
     // Official Video Editing structure from `VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (§3, §5) and
@@ -72,10 +64,6 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
         },
       ],
     },
-    placeholders: {
-      summary: "Describe what changes and what stays the same…",
-      "beats.description": "Describe the edit over time…",
-    },
   },
   "minimax-h3-image/generate": {
     // Official T2I structure from `MiniMax-AI/MiniMax-H3-Image/skills/h3-image-prompt-writing/references/t2i-en.txt`:
@@ -83,9 +71,6 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
     starter: {
       instructions:
         "A naturalistic photograph of a woman potter seated at a pottery wheel in a sunlit workshop, viewed from her left side at hand level. A medium composition frames her profile, shoulders, forearms, hands, and the complete bowl centered on the wheel head. She leans slightly forward and looks down as her left hand supports the outer wall while the fingertips of her right hand shape the inner rim, wet slip catching fine concentric ridges in the clay. Soft sunlight enters from a side window, highlighting the moisture on the clay and casting gentle shadows beneath her wrists, while a worn wooden workbench and shelves recede out of focus behind her. Warm earth tones, natural skin texture, and subtle workshop wear. The image contains no text, letters, or numbers.",
-    },
-    placeholders: {
-      instructions: "Describe what to generate…",
     },
   },
   "fibo-2/image": {
@@ -98,9 +83,6 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
         "}",
       ].join("\n"),
     },
-    placeholders: {
-      instructions: "Describe what to generate (or paste Fibo JSON)…",
-    },
   },
   "hy-nomas/generate": {
     starter: {
@@ -111,9 +93,6 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
         '  "visual_description_long": "Walking down a quiet rain-slicked alley at dusk as warm shop lanterns glow ahead."',
         "}",
       ].join("\n"),
-    },
-    placeholders: {
-      prompt: "Describe what to generate…",
     },
   },
 }
@@ -197,11 +176,4 @@ export function promptStarter(toolId: string | null | undefined, place: string):
   if (!Array.isArray(group) || !group.length) return undefined
   const value = group[0]?.[member]
   return typeof value === "string" ? value : undefined
-}
-
-/** Placeholder text for a prompt/words field, preferring the model's template hint over a plain label. */
-export function promptPlaceholder(toolId: string | null | undefined, place: string, fallback?: string | null): string | undefined {
-  const spec = PROMPT_TEMPLATES[canonicalToolId(toolId)]
-  const hint = spec?.placeholders[templatePlace(place)]
-  return hint ?? fallback ?? undefined
 }

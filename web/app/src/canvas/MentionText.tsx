@@ -1290,7 +1290,7 @@ export function MentionText({
         setMenu({ ...menu, chosen: (menu.chosen + move + menu.options.length) % menu.options.length })
         return
       }
-      if (event.key === "Enter" || event.key === "Tab") {
+      if (!event.metaKey && !event.ctrlKey && (event.key === "Enter" || event.key === "Tab")) {
         event.preventDefault()
         event.stopPropagation()
         choose(menu.options[menu.chosen])
@@ -1344,14 +1344,14 @@ export function MentionText({
         }
       }
     }
-    if (onSubmit && event.key === "Enter" && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      event.preventDefault()
+    if (event.key === "Enter" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      // Plain Enter inserts a newline; Cmd/Ctrl+Enter renders (Paul, 11-12, cl-934 / cl-1400 UX-1).
       event.stopPropagation()
-      onSubmit()
       return
     }
     if ((event.metaKey || event.ctrlKey) && (event.key === "Enter" || event.key.toLowerCase() === "s")) {
       event.preventDefault()
+      setMenu(null)
       if (openRangeRef.current) closeOpenMention(openRangeRef.current.end)
       onSave()
       // Cmd/Ctrl+Enter in any prompt renders (Paul, 11-12).
@@ -1467,7 +1467,7 @@ export function MentionText({
         aria-label={label}
         data-drop-target={literal ? undefined : ""}
         data-field={place}
-        data-placeholder={placeholder ?? label}
+        data-placeholder={placeholder || undefined}
         contentEditable="plaintext-only"
         suppressContentEditableWarning
         spellCheck={false}

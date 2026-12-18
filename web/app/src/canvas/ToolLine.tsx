@@ -143,7 +143,7 @@ function ToolName({ name }: { name: string }) {
   )
 }
 
-/** Overrides (models & LoRAs), the same for every tool with model slots: it opens the one picker, in place under the tool, and closes it. */
+/** Models & LoRAs, the same for every tool with model slots: it opens the one picker, in place under the tool, and closes it. */
 function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; onToggle(): void }) {
   const store = useCanvasStore()
   const view = useElement(name)
@@ -156,11 +156,11 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
     <button
       type="button"
       className={`image-models ${count > 0 ? "has-overrides" : ""}`}
-      aria-label={count > 0 ? `Overrides (${count} active)` : "Overrides"}
+      aria-label={count > 0 ? `Models and LoRAs (${count} active)` : "Models and LoRAs"}
       aria-expanded={open}
       onClick={onToggle}
     >
-      Overrides{count > 0 && <span className="override-count">{count}</span>}
+      Models &amp; LoRAs{count > 0 && <span className="override-count">{count}</span>}
     </button>
   )
 }

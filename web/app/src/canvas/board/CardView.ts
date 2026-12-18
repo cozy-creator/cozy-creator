@@ -55,7 +55,7 @@ export class CardView {
   private labels = new Container()
   private parts = new Map<Part, Container>()
   /** The X beside a box's tool that takes it off (Paul, 11-16: "You are not deleting anything; you are closing it"): drawn in screen
-   *  pixels, an 8 px glyph in an 18 px hit area at every zoom, where it sits after the tool's name. */
+   *  pixels, a 10 px glyph in a 28 px hit area at every zoom, where it sits after the tool's name. */
   private untool = { glyph: new Graphics(), at: null as { x: number; y: number } | null, limit: 0, color: -1, inked: -1 }
   private titlePin: { baseSize: number; left: number } | null = null
   private texts = new Map<string, Label>()
@@ -202,10 +202,6 @@ export class CardView {
           label("note", ellipsis(sentence, room - 16, SMALL), body.x + (body.w - room) / 2 + 8, body.y + body.h - SMALL * 1.5 - 8, room - 16, { size: SMALL, color: colors.mute })
         } else if (sentence && !far) label(unavailable ? "unavailable" : "note", sentence, body.x + 12, body.y + Math.max(8, body.h / 2 - BODY * 1.25), body.w - 24, { size: BODY, color: show.error ? colors.failed : colors.mute }, 2)
         if (!far && show.words && (!show.picture || node.view.asset?.standing === "making")) this.words(show, body, colors, used, env)
-        else if (!far && isNote && !show.words && !sentence) {
-          const padLeft = show.attachedTo ? 14 : 12
-          label("note", "Write a note…", body.x + padLeft, body.y + 12, body.w - padLeft - 12, { size: SMALL, color: colors.mute })
-        }
       }
       if (show.duration && !far) {
         const room = width(show.duration, SMALL, true, true) + 12
@@ -269,7 +265,7 @@ export class CardView {
     const hasControl = !far && !naming && Boolean(node.view.asset || landedOf(node.view) || placing)
     const hasCollapse = hasControl && node.view.asset?.kind === "text" && !placing
     const hasDetach = hasCollapse && Boolean(show.attachedTo) && (Boolean(state.hover) || node.selected)
-    const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 26 : 0) + (hasDetach ? 26 : 0)
+    const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 30 : 0) + (hasDetach ? 30 : 0)
     const hasVersion = !far && !naming && show.version ? width(show.version, SMALL) + 10 : 0
     const room = w - left - controlsWidth - hasVersion
     // A cut name under the pointer is read whole, over its own version and trash.
@@ -301,31 +297,31 @@ export class CardView {
       this.area("delete", { x: x - 2, y: top, w: 28, h: 28 })
     }
     if (hasCollapse) {
-      const cx = x - 28
+      const cx = x - 30
       const hotCollapse = state.hover === "collapse"
       const cColor = hotCollapse ? colors.ink : colors.mute
-      if (hotCollapse) this.ink.roundRect(cx - 2, top, 26, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
+      if (hotCollapse) this.ink.roundRect(cx - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
       if (show.collapsed) {
         // Right-pointing chevron (expand)
-        this.ink.moveTo(cx + 8, top + 9).lineTo(cx + 15, top + 14).lineTo(cx + 8, top + 19).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
+        this.ink.moveTo(cx + 9, top + 9).lineTo(cx + 16, top + 14).lineTo(cx + 9, top + 19).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
       } else {
         // Down-pointing chevron (collapse)
-        this.ink.moveTo(cx + 6, top + 11).lineTo(cx + 11, top + 17).lineTo(cx + 16, top + 11).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
+        this.ink.moveTo(cx + 7, top + 11).lineTo(cx + 12, top + 17).lineTo(cx + 17, top + 11).stroke({ width: 1.8, color: cColor, cap: "round", join: "round" })
       }
-      this.area("collapse", { x: cx - 2, y: top, w: 26, h: 28 })
+      this.area("collapse", { x: cx - 2, y: top, w: 28, h: 28 })
     }
     if (hasDetach) {
-      const dx = x - 54
+      const dx = x - 60
       const hotDetach = state.hover === "detach"
       const dColor = hotDetach ? colors.ink : colors.mute
-      if (hotDetach) this.ink.roundRect(dx - 2, top, 26, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
+      if (hotDetach) this.ink.roundRect(dx - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
       // Subtle unlatch glyph: two separated link brackets with a tiny slash gap
       this.ink
-        .moveTo(dx + 8, top + 10).lineTo(dx + 5, top + 14).lineTo(dx + 8, top + 18)
-        .moveTo(dx + 14, top + 10).lineTo(dx + 17, top + 14).lineTo(dx + 14, top + 18)
-        .moveTo(dx + 10, top + 18).lineTo(dx + 12, top + 10)
+        .moveTo(dx + 9, top + 10).lineTo(dx + 6, top + 14).lineTo(dx + 9, top + 18)
+        .moveTo(dx + 15, top + 10).lineTo(dx + 18, top + 14).lineTo(dx + 15, top + 18)
+        .moveTo(dx + 11, top + 18).lineTo(dx + 13, top + 10)
         .stroke({ width: 1.6, color: dColor, cap: "round", join: "round" })
-      this.area("detach", { x: dx - 2, y: top, w: 26, h: 28 })
+      this.area("detach", { x: dx - 2, y: top, w: 28, h: 28 })
     }
   }
 
