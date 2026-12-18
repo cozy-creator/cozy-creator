@@ -58,7 +58,232 @@ import {
 } from "./types.ts";
 
 const MAX_PREPARE_RETRIES = 5;
+const MAX_RETRY_ATTEMPTS = 5;
+const BACKOFF_FIRST_MS = 1_000;
+const BACKOFF_MAX_MS = 16_000;
+const BACKOFF_WINDOW_MS = 60_000;
+const BACKOFF_MAX_STATED_MS = 60_000;
+const WEATHER_STATUSES = new Set([408, 429, 502, 503, 504]);
+const TRANSIENT_CODES = new Set([
+  "calcifer_unavailable",
+  "machine_unreachable",
+  "hub_unreachable",
+  "hub_slow",
+  "file_held",
+]);
+const CONNECT_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+const TIMEOUT_ERROR_CODES = new Set([
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ETIMEDOUT",
+]);
+const UNRETRIED_REMEDY =
+  "Not retried; check whether the operation completed before repeating it.";
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+type TransportFailurePhase = "connect" | "timeout" | "transport";
+
+class TransportFailure extends Error {
+  readonly error: CozyUnavailableError;
+  readonly phase: TransportFailurePhase;
+
+  constructor(error: CozyUnavailableError, phase: TransportFailurePhase) {
+    super(error.message);
+    this.name = "TransportFailure";
+    this.error = error;
+    this.phase = phase;
+  }
+}
+
+class CallBackoff {
+  private made = 1;
+  private nextDelayMs = BACKOFF_FIRST_MS;
+  private readonly beganMs = Date.now();
+
+  consumeImmediate(): boolean {
+    if (this.made >= MAX_RETRY_ATTEMPTS) {
+      return false;
+    }
+    this.made += 1;
+    return true;
+  }
+
+  nextWaitMs(statedS?: number): number | undefined {
+    if (this.made >= MAX_RETRY_ATTEMPTS) {
+      return undefined;
+    }
+    let pauseMs: number;
+    if (statedS !== undefined && Number.isFinite(statedS) && statedS >= 0) {
+      pauseMs = Math.min(statedS * 1_000, BACKOFF_MAX_STATED_MS);
+    } else {
+      pauseMs = Math.min(
+        this.nextDelayMs + this.nextDelayMs * Math.random(),
+        BACKOFF_MAX_MS,
+      );
+    }
+    if (Date.now() - this.beganMs + pauseMs >= BACKOFF_WINDOW_MS) {
+      return undefined;
+    }
+    this.made += 1;
+    this.nextDelayMs = Math.min(this.nextDelayMs * 2, BACKOFF_MAX_MS);
+    return pauseMs;
+  }
+}
+
+function isRepeatable(
+  method: string,
+  headers?: Record<string, string>,
+  idempotent = false,
+): boolean {
+  if (idempotent) {
+    return true;
+  }
+  const upper = method.toUpperCase();
+  if (upper === "GET" || upper === "HEAD" || upper === "PUT" || upper === "DELETE") {
+    return true;
+  }
+  if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === "idempotency-key" && value.trim().length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isTransientHttpError(err: CozyError): boolean {
+  if (err.status === undefined || !WEATHER_STATUSES.has(err.status)) {
+    return false;
+  }
+  if (!err.code || TRANSIENT_CODES.has(err.code)) {
+    return true;
+  }
+  return err.kind === "unavailable" && err.errorCause !== undefined && err.errorCause === err.code;
+}
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function withUnretriedRemedy(err: CozyError): CozyError {
+  if (err.remedy) {
+    return err;
+  }
+  const opts = {
+    kind: err.kind,
+    code: err.code,
+    status: err.status,
+    remedy: UNRETRIED_REMEDY,
+    next: err.next,
+    cause: err.errorCause,
+    retryAfterS: err.retryAfterS,
+    metadata: err.metadata,
+  };
+  if (err instanceof CozyUnavailableError) {
+    return new CozyUnavailableError(err.message, opts);
+  }
+  if (err instanceof CozyAuthError) {
+    return new CozyAuthError(err.message, opts);
+  }
+  return new CozyError(err.message, opts);
+}
+
+function withRetryAfterS(err: CozyError, retryAfterS: number): CozyError {
+  if (err.retryAfterS !== undefined) {
+    return err;
+  }
+  const opts = {
+    kind: err.kind,
+    code: err.code,
+    status: err.status,
+    remedy: err.remedy,
+    next: err.next,
+    cause: err.errorCause,
+    retryAfterS,
+    metadata: err.metadata,
+  };
+  if (err instanceof CozyUnavailableError) {
+    return new CozyUnavailableError(err.message, opts);
+  }
+  if (err instanceof CozyAuthError) {
+    return new CozyAuthError(err.message, opts);
+  }
+  return new CozyError(err.message, opts);
+}
+
+function classifyFetchError(err: unknown): TransportFailurePhase {
+  const queue: unknown[] = [err];
+  const seen = new Set<unknown>();
+  const codes: string[] = [];
+  const names: string[] = [];
+  const messages: string[] = [];
+
+  while (queue.length > 0 && seen.size < 16) {
+    const current = queue.shift();
+    if (current === null || current === undefined || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+    if (typeof current === "object") {
+      const rec = current as Record<string, unknown>;
+      if (typeof rec.code === "string" && rec.code.length > 0) {
+        codes.push(rec.code);
+      }
+      if (typeof rec.name === "string" && rec.name.length > 0) {
+        names.push(rec.name);
+      }
+      if (typeof rec.message === "string" && rec.message.length > 0) {
+        messages.push(rec.message);
+      }
+      if (rec.cause !== undefined) {
+        queue.push(rec.cause);
+      }
+      if (Array.isArray(rec.errors)) {
+        for (const nested of rec.errors) {
+          queue.push(nested);
+        }
+      }
+    }
+  }
+
+  for (const code of codes) {
+    if (CONNECT_ERROR_CODES.has(code)) {
+      return "connect";
+    }
+  }
+  for (const code of codes) {
+    if (TIMEOUT_ERROR_CODES.has(code)) {
+      return "timeout";
+    }
+  }
+  for (const name of names) {
+    if (name === "TimeoutError") {
+      return "timeout";
+    }
+  }
+  for (const msg of messages) {
+    if (/ECONNREFUSED|connection refused/i.test(msg)) {
+      return "connect";
+    }
+  }
+  return "transport";
+}
 
 export interface CozyClientOptions {
   baseUrl?: string;
@@ -288,7 +513,6 @@ export class CozyClient {
   private readonly fetchImpl: typeof globalThis.fetch;
   private cachedConnection?: ResolvedConnection & { pid?: number; fromHolder: boolean };
   private triedStart = false;
-  private everConnected = false;
 
   constructor(options: CozyClientOptions = {}) {
     if (options.baseUrl !== undefined && options.baseUrl.trim().length > 0) {
@@ -389,34 +613,59 @@ export class CozyClient {
         signal: options.signal,
       });
     } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
       const detail = err instanceof Error ? err.message : String(err);
-      throw new CozyUnavailableError(`Could not reach API at ${baseUrl}: ${detail}`, {
-        kind: "unavailable",
-        code: "calcifer_unreachable",
-        remedy: "Check that Calcifer is running or verify COZY_API_URL.",
-      });
+      const phase = classifyFetchError(err);
+      if (phase === "timeout") {
+        throw new TransportFailure(
+          new CozyUnavailableError(`Request ${method} ${path} to ${baseUrl} timed out: ${detail}`, {
+            kind: "unavailable",
+            code: "request_timeout",
+          }),
+          "timeout",
+        );
+      }
+      throw new TransportFailure(
+        new CozyUnavailableError(`Could not reach API at ${baseUrl}: ${detail}`, {
+          kind: "unavailable",
+          code: "calcifer_unreachable",
+          remedy: "Check that Calcifer is running or verify COZY_API_URL.",
+        }),
+        phase,
+      );
     }
 
     if (!response.ok) {
       const bodyText = await response.text().catch(() => "");
-      throw errorFromResponse(
+      let err = errorFromResponse(
         response.status,
         bodyText,
         `${method} ${path} failed: HTTP ${response.status} ${response.statusText}`,
       );
+      if (err.retryAfterS === undefined) {
+        const retryAfter = parseRetryAfterHeader(response.headers.get("retry-after"));
+        if (retryAfter !== undefined) {
+          err = withRetryAfterS(err, retryAfter);
+        }
+      }
+      throw err;
     }
     return response;
   }
 
   /**
-   * Waits according to the client-sync evidence rule (§3, cl-1362):
-   * - If Calcifer is discovered via lock holder and its pid is alive, backs off 250ms -> 5s.
-   * - If the lock holder is missing or its pid exited, asks installed `cozy start` once, then backs off.
+   * Bounded retry/start helper matching CLI's `Backoff::call()` and `calcifer_client.rs`:
+   * - If the lock holder is missing or its pid exited, asks installed `cozy config list --json --yes`
+   *   once; if auto-start fails or no live Calcifer exists, stops immediately (never looping on stale holders).
+   * - If a live Calcifer is restarting, backs off within a bounded 5-attempt / 60s budget.
    * - Never retries `403 not_own_page` / `other_user` or caller abort.
    */
   private async waitForCalcifer(
-    attempt: number,
+    backoff: CallBackoff,
     signal?: AbortSignal,
+    options: { allowStart?: boolean; forceStart?: boolean; statedS?: number } = {},
   ): Promise<boolean> {
     if (signal?.aborted) {
       return false;
@@ -425,39 +674,37 @@ export class CozyClient {
     if (!this.usesHolder()) {
       return false;
     }
+    const allowStart = options.allowStart ?? true;
     let holderAlive = false;
-    let holderExists = false;
     try {
       const holder = await readHolder(this.holderPath);
-      holderExists = true;
       holderAlive = holder.pid > 0 && isProcessAlive(holder.pid);
     } catch {
-      holderExists = false;
       holderAlive = false;
     }
-    if (!holderExists && !this.everConnected) {
-      // Explicit missing holderPath (never connected): fail cleanly unless using default holder and `cozy start` succeeds.
-      if (this.holderPath !== undefined) {
-        return false;
+    if (!holderAlive) {
+      if (allowStart && !this.triedStart && this.holderPath === undefined) {
+        this.triedStart = true;
+        const started = await startCalciferViaCozy();
+        if (!started || signal?.aborted) {
+          return false;
+        }
+        return backoff.consumeImmediate();
       }
-      if (this.triedStart) {
-        return false;
-      }
-      this.triedStart = true;
-      const started = await startCalciferViaCozy();
-      if (!started) {
-        return false;
-      }
-    } else if (!holderAlive && !this.triedStart && this.holderPath === undefined) {
-      this.triedStart = true;
-      const started = await startCalciferViaCozy();
-      if (!started && !holderExists) {
-        return false;
-      }
-    } else if (!holderAlive && !holderExists && attempt >= 6) {
       return false;
     }
-    const delayMs = Math.min(5_000, 250 * 2 ** Math.min(attempt, 5));
+    if (options.forceStart && allowStart && !this.triedStart && this.holderPath === undefined) {
+      // Recycled-PID safeguard: let `cozy` check the real kernel lock and start Calcifer if free.
+      this.triedStart = true;
+      const started = await startCalciferViaCozy();
+      if (started && !signal?.aborted) {
+        return backoff.consumeImmediate();
+      }
+    }
+    const delayMs = backoff.nextWaitMs(options.statedS);
+    if (delayMs === undefined) {
+      return false;
+    }
     await sleepWithSignal(delayMs, signal);
     return !signal?.aborted;
   }
@@ -472,15 +719,19 @@ export class CozyClient {
       accept?: string;
       headers?: Record<string, string>;
       signal?: AbortSignal;
+      idempotent?: boolean;
     } = {},
   ): Promise<Response> {
+    const repeatable = isRepeatable(method, options.headers, options.idempotent ?? false);
     let refetchedAuth = false;
+    let connectFailures = 0;
+    const backoff = new CallBackoff();
     for (let attempt = 0; ; attempt += 1) {
       let conn: ResolvedConnection;
       try {
         conn = await this.resolveConnection(attempt > 0);
       } catch (err) {
-        if (await this.waitForCalcifer(attempt, options.signal)) {
+        if (await this.waitForCalcifer(backoff, options.signal, { allowStart: true })) {
           continue;
         }
         throw err;
@@ -488,11 +739,10 @@ export class CozyClient {
       try {
         const res = await this.requestTo(conn.baseUrl, conn.token, method, path, options);
         this.triedStart = false;
-        this.everConnected = true;
         return res;
       } catch (err) {
         if (options.signal?.aborted) {
-          throw err;
+          throw err instanceof TransportFailure ? err.error : err;
         }
         if (
           err instanceof CozyAuthError &&
@@ -513,11 +763,72 @@ export class CozyClient {
         ) {
           throw err;
         }
-        if (err instanceof CozyUnavailableError && err.code === "calcifer_unreachable") {
-          const canRetry = await this.waitForCalcifer(attempt, options.signal);
-          if (canRetry) {
+        if (err instanceof TransportFailure) {
+          if (err.phase === "connect") {
+            connectFailures += 1;
+            const canRetry = await this.waitForCalcifer(backoff, options.signal, {
+              allowStart: true,
+              forceStart: connectFailures >= 2,
+            });
+            if (canRetry) {
+              continue;
+            }
+            throw err.error;
+          }
+          if (!repeatable) {
+            throw withUnretriedRemedy(err.error);
+          }
+          if (err.phase === "timeout") {
+            const delayMs = backoff.nextWaitMs();
+            if (delayMs === undefined) {
+              throw err.error;
+            }
+            await sleepWithSignal(delayMs, options.signal);
+            if (options.signal?.aborted) {
+              throw err.error;
+            }
+            if (this.usesHolder()) {
+              this.invalidateConnection();
+            }
             continue;
           }
+          if (this.usesHolder()) {
+            const canRetry = await this.waitForCalcifer(backoff, options.signal, {
+              allowStart: true,
+            });
+            if (canRetry) {
+              continue;
+            }
+            throw err.error;
+          }
+          const delayMs = backoff.nextWaitMs();
+          if (delayMs === undefined) {
+            throw err.error;
+          }
+          await sleepWithSignal(delayMs, options.signal);
+          if (options.signal?.aborted) {
+            throw err.error;
+          }
+          continue;
+        }
+        if (err instanceof CozyError && err.status !== undefined && WEATHER_STATUSES.has(err.status)) {
+          const restarting = err.code === "calcifer_stopping";
+          const transient = isTransientHttpError(err);
+          if (!(restarting || (repeatable && transient))) {
+            throw transient && !repeatable ? withUnretriedRemedy(err) : err;
+          }
+          const delayMs = backoff.nextWaitMs(err.retryAfterS);
+          if (delayMs === undefined) {
+            throw err;
+          }
+          await sleepWithSignal(delayMs, options.signal);
+          if (options.signal?.aborted) {
+            throw err;
+          }
+          if (this.usesHolder()) {
+            this.invalidateConnection();
+          }
+          continue;
         }
         throw err;
       }
@@ -532,6 +843,7 @@ export class CozyClient {
       payload?: JsonValue;
       headers?: Record<string, string>;
       signal?: AbortSignal;
+      idempotent?: boolean;
     } = {},
   ): Promise<T> {
     const body = options.payload !== undefined ? JSON.stringify(options.payload) : undefined;
@@ -541,6 +853,7 @@ export class CozyClient {
       contentType: body !== undefined ? "application/json" : undefined,
       headers: options.headers,
       signal: options.signal,
+      idempotent: options.idempotent,
     });
     const text = await response.text();
     if (text.trim().length === 0) {
@@ -573,16 +886,20 @@ export class CozyClient {
     projectPath: string,
     options: { unencrypted?: boolean; passphrase?: string; signal?: AbortSignal } = {},
   ): Promise<string> {
+    const unencrypted = options.unencrypted ?? true;
     const payload: JsonObject = {
       path: projectPath,
-      unencrypted: options.unencrypted ?? true,
+      unencrypted,
     };
     if (options.passphrase !== undefined) {
       payload.passphrase = options.passphrase;
     }
+    // Calcifer refuses Idempotency-Key on encrypted project creation (`vault_idempotency`).
+    const headers = unencrypted ? { "Idempotency-Key": randomUuid() } : undefined;
     try {
       const created = await this.requestJson<{ id?: string }>("POST", "/v1/projects", {
         payload,
+        headers,
         signal: options.signal,
       });
       return typeof created.id === "string" && created.id.length > 0 ? created.id : projectPath;
@@ -640,6 +957,7 @@ export class CozyClient {
         query,
         payload: { digests },
         signal: options.signal,
+        idempotent: true,
       });
       return parseHeldMap(raw);
     } catch (err) {
@@ -1136,6 +1454,7 @@ export class CozyClient {
     let lastSeq = 0;
     let terminalSeen = false;
     let consecutiveDrops = 0;
+    let streamBackoff = new CallBackoff();
 
     while (true) {
       const iter = this.streamRunEvents(current.id, {
@@ -1174,7 +1493,9 @@ export class CozyClient {
               throw err;
             }
             if (this.usesHolder()) {
-              const canRetry = await this.waitForCalcifer(consecutiveDrops, options.signal);
+              const canRetry = await this.waitForCalcifer(streamBackoff, options.signal, {
+                allowStart: true,
+              });
               if (!canRetry) {
                 throw err;
               }
@@ -1193,6 +1514,7 @@ export class CozyClient {
           }
           // Reset retry backoff whenever real progress arrives (cl-1362).
           consecutiveDrops = 0;
+          streamBackoff = new CallBackoff();
           const event = step.value;
           if (typeof event.sequence_number === "number" && event.sequence_number > lastSeq) {
             lastSeq = event.sequence_number;
@@ -1259,7 +1581,26 @@ export class CozyClient {
         );
       }
       if (this.usesHolder()) {
-        await this.waitForCalcifer(consecutiveDrops - 1, options.signal);
+        const canRetry = await this.waitForCalcifer(streamBackoff, options.signal, {
+          allowStart: true,
+        });
+        if (!canRetry) {
+          const polled = await this.getRun(current.id, {
+            project: options.project,
+            signal: options.signal,
+          });
+          if (
+            polled.status === "completed" ||
+            polled.status === "failed" ||
+            polled.status === "canceled"
+          ) {
+            return { run: polled, streamedText: textChunks.join("") };
+          }
+          throw new CozyUnavailableError(
+            `Event stream for run ${JSON.stringify(current.id)} closed before reaching a terminal state.`,
+            { kind: "unavailable", code: "stream_ended_early" },
+          );
+        }
       } else {
         await sleepWithSignal(Math.min(5_000, 250 * 2 ** (consecutiveDrops - 1)), options.signal);
       }
@@ -1288,7 +1629,10 @@ export class CozyClient {
     const path = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/cancel`
       : `/v1/runs/${encodeSegment(runId)}/cancel`;
-    return this.requestJson<RunRecord>("POST", path, { signal: options.signal });
+    return this.requestJson<RunRecord>("POST", path, {
+      signal: options.signal,
+      idempotent: true,
+    });
   }
 
   /**
@@ -1617,6 +1961,7 @@ export class CozyClient {
     const raw = await this.requestJson<JsonObject>("POST", "/v1/artifacts/release", {
       payload,
       signal: opts.signal,
+      idempotent: true,
     });
     const released = Array.isArray(raw.released)
       ? (raw.released as unknown as ReleasedLease[])

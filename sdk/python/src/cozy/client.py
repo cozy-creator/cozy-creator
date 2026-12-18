@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
 import mimetypes
 import os
+import random
 import re
 import socket
 import ssl
@@ -63,6 +65,22 @@ EventCallback: TypeAlias = Callable[[RunEvent], None]
 RewriteDeltaCallback: TypeAlias = Callable[[JsonObject], None]
 
 MAX_PREPARE_RETRIES = 5
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_ROUTE_TIMEOUT = 300.0
+MAX_RETRY_ATTEMPTS = 5
+BACKOFF_FIRST_S = 1.0
+BACKOFF_MAX_S = 16.0
+BACKOFF_WINDOW_S = 60.0
+BACKOFF_MAX_STATED_S = 60.0
+_WEATHER_STATUSES = frozenset({408, 429, 502, 503, 504})
+_TRANSIENT_CODES = frozenset({
+    "calcifer_unavailable",
+    "machine_unreachable",
+    "hub_unreachable",
+    "hub_slow",
+    "file_held",
+})
+_UNRETRIED_REMEDY = "Not retried; check whether the operation completed before repeating it."
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
@@ -296,6 +314,26 @@ class _Endpoint:
 def _is_process_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                # ERROR_ACCESS_DENIED (5) means the process exists.
+                return ctypes.get_last_error() == 5
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                # STILL_ACTIVE = 259
+                return exit_code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -307,18 +345,210 @@ def _is_process_alive(pid: int) -> bool:
         return False
 
 
-def _start_calcifer_via_cozy() -> bool:
+def _is_lock_held_windows(lock_path: Path) -> bool | None:
     try:
-        completed = subprocess.run(
-            ["cozy", "start"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=60,
-            check=False,
-        )
-        return completed.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        import ctypes
+        import msvcrt
+
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", ctypes.c_uint32),
+                ("OffsetHigh", ctypes.c_uint32),
+                ("hEvent", ctypes.c_void_p),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.LockFileEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_Overlapped),
+        ]
+        kernel32.LockFileEx.restype = ctypes.c_int
+        kernel32.UnlockFileEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_Overlapped),
+        ]
+        kernel32.UnlockFileEx.restype = ctypes.c_int
+
+        with lock_path.open("rb") as fh:
+            handle = msvcrt.get_osfhandle(fh.fileno())  # type: ignore[attr-defined]
+            overlapped = _Overlapped()
+            # LOCKFILE_FAIL_IMMEDIATELY (0x1) without LOCKFILE_EXCLUSIVE_LOCK = non-blocking shared lock.
+            ok = kernel32.LockFileEx(handle, 0x1, 0, 1, 0, ctypes.byref(overlapped))
+            if not ok:
+                # ERROR_LOCK_VIOLATION (33) -> exclusive lock is held by Calcifer.
+                return True if ctypes.get_last_error() == 33 else None
+            kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped))
+            return False
+    except FileNotFoundError:
         return False
+    except Exception:
+        return None
+
+
+def _is_lock_held(holder_path: Path) -> bool | None:
+    """Probe the sibling `calcifer.lock` with a non-blocking shared lock (matching CLI's `lock_free`).
+
+    Returns True if exclusively held by a live Calcifer, False if free or missing,
+    or None if lock probing is unsupported for this path/platform.
+    """
+    if not holder_path.name.endswith(".holder"):
+        return None
+    lock_path = holder_path.with_name(holder_path.name[: -len(".holder")])
+    if not lock_path.is_file():
+        return False
+    if sys.platform == "win32":
+        return _is_lock_held_windows(lock_path)
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        with lock_path.open("rb") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    return True
+                return None
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _cozy_binary_candidates() -> list[str]:
+    candidates: list[str] = ["cozy"]
+    exe_name = "cozy.exe" if sys.platform == "win32" else "cozy"
+    cozy_home = os.environ.get("COZY_HOME", "").strip()
+    base = Path(cozy_home).expanduser() if cozy_home else (Path.home() / ".cozy")
+    try:
+        recorded = (base / "installed").read_text(encoding="utf-8").strip()
+        if recorded and Path(recorded).is_file() and recorded not in candidates:
+            candidates.append(recorded)
+    except OSError:
+        pass
+    bin_path = base / "bin" / exe_name
+    if bin_path.is_file() and str(bin_path) not in candidates:
+        candidates.append(str(bin_path))
+    return candidates
+
+
+def _start_calcifer_via_cozy() -> bool:
+    """Ask the installed `cozy` CLI to bring Calcifer up via an idempotent read-only verb."""
+    for binary in _cozy_binary_candidates():
+        try:
+            completed = subprocess.run(
+                [binary, "config", "list", "--json", "--yes"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            return completed.returncode == 0
+        except FileNotFoundError:
+            continue
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+class _TransportFailure(Exception):
+    """Internal wrapper distinguishing pre-send connect failures from post-send timeouts/resets."""
+
+    def __init__(self, error: CozyUnavailableError, *, phase: str) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.phase = phase  # "connect" | "timeout" | "transport"
+
+
+class _CallBackoff:
+    """Bounded retry backoff matching CLI's `Backoff::call()` (5 attempts, 1s..16s jitter, 60s cap)."""
+
+    def __init__(self) -> None:
+        self.made = 1
+        self._next = BACKOFF_FIRST_S
+        self._began = time.monotonic()
+
+    def consume_immediate(self) -> bool:
+        if self.made >= MAX_RETRY_ATTEMPTS:
+            return False
+        self.made += 1
+        return True
+
+    def next_wait(self, *, stated_s: float | None = None) -> float | None:
+        if self.made >= MAX_RETRY_ATTEMPTS:
+            return None
+        if stated_s is not None and stated_s >= 0:
+            pause = min(float(stated_s), BACKOFF_MAX_STATED_S)
+        else:
+            pause = min(self._next + self._next * random.random(), BACKOFF_MAX_S)
+        if (time.monotonic() - self._began) + pause >= BACKOFF_WINDOW_S:
+            return None
+        self.made += 1
+        self._next = min(self._next * 2.0, BACKOFF_MAX_S)
+        return pause
+
+
+def _is_repeatable(
+    method: str,
+    headers: Mapping[str, str] | None,
+    *,
+    idempotent: bool = False,
+) -> bool:
+    if idempotent:
+        return True
+    if method.upper() in ("GET", "HEAD", "PUT", "DELETE"):
+        return True
+    if headers:
+        for key, value in headers.items():
+            if key.lower() == "idempotency-key" and value.strip():
+                return True
+    return False
+
+
+def _is_transient_http_error(exc: CozyError) -> bool:
+    if exc.status not in _WEATHER_STATUSES:
+        return False
+    if not exc.code or exc.code in _TRANSIENT_CODES:
+        return True
+    return exc.kind == "unavailable" and exc.cause is not None and exc.cause == exc.code
+
+
+def _with_unretried_remedy(exc: CozyError) -> CozyError:
+    if not exc.remedy:
+        exc.remedy = _UNRETRIED_REMEDY
+    return exc
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    if parsed < 0 or parsed != parsed:
+        return None
+    return int(round(parsed))
 
 
 def _missing_ranges(held: Sequence[tuple[int, int]], size: int) -> list[tuple[int, int]]:
@@ -388,7 +618,7 @@ class CozyClient:
         holder_path: str | Path | None = None,
         project: str | None = None,
         project_dir: str | Path | None = None,
-        timeout: float = 30.0,
+        timeout: float | None = None,
         stream_timeout: float = 30.0,
         process_name: str | None = None,
     ) -> None:
@@ -396,14 +626,24 @@ class CozyClient:
         self._explicit_token = token.strip() if token is not None and token.strip() else None
         self._holder_path = Path(holder_path) if holder_path is not None else None
         self._tried_start = False
-        resolved_url, resolved_token = discover_connection(
-            base_url=self._explicit_base_url,
-            token=self._explicit_token,
-            holder_path=self._holder_path,
-        )
-        self._calcifer = _Endpoint(resolved_url)
-        self.base_url = self._calcifer.url
-        self._token = resolved_token
+        self._calcifer: _Endpoint | None = None
+        self.base_url = ""
+        self._token: str | None = self._explicit_token
+        if self._uses_holder():
+            # Opportunistically resolve an already-running Calcifer; defer auto-start to the first request.
+            try:
+                self._refresh_connection()
+            except CozyUnavailableError:
+                pass
+        else:
+            resolved_url, resolved_token = discover_connection(
+                base_url=self._explicit_base_url,
+                token=self._explicit_token,
+                holder_path=self._holder_path,
+            )
+            self._calcifer = _Endpoint(resolved_url)
+            self.base_url = self._calcifer.url
+            self._token = resolved_token
 
         self._default_project: str | None = (
             project.strip() if project is not None and project.strip() else None
@@ -412,16 +652,26 @@ class CozyClient:
             Path(project_dir).expanduser().resolve() if project_dir is not None else None
         )
         self._resolved_project_cache: str | None = None
-        self.timeout = timeout
+        self.timeout = DEFAULT_TIMEOUT if timeout is None else timeout
+        self._route_timeout = DEFAULT_ROUTE_TIMEOUT if timeout is None else timeout
         self.stream_timeout = stream_timeout
         self._process_header = process_name or f"cozy-sdk-python/{os.getpid()}"
 
     def _uses_holder(self) -> bool:
         return self._explicit_base_url is None and not os.environ.get("COZY_API_URL", "").strip()
 
-    def _refresh_connection(self) -> None:
+    def _refresh_connection(self) -> _Endpoint:
         if not self._uses_holder():
-            return
+            if self._calcifer is None:
+                resolved_url, resolved_token = discover_connection(
+                    base_url=self._explicit_base_url,
+                    token=self._explicit_token,
+                    holder_path=self._holder_path,
+                )
+                self._calcifer = _Endpoint(resolved_url)
+                self.base_url = self._calcifer.url
+                self._token = resolved_token
+            return self._calcifer
         resolved_url, resolved_token = discover_connection(
             base_url=None,
             token=self._explicit_token,
@@ -430,28 +680,51 @@ class CozyClient:
         self._calcifer = _Endpoint(resolved_url)
         self.base_url = self._calcifer.url
         self._token = resolved_token
+        return self._calcifer
 
-    def _wait_for_calcifer(self, attempt: int) -> bool:
+    def _ensure_endpoint(self) -> _Endpoint:
+        if self._calcifer is not None:
+            return self._calcifer
+        return self._refresh_connection()
+
+    def _holder_is_live(self) -> bool:
+        holder_path = self._holder_path if self._holder_path is not None else default_holder_path()
+        try:
+            holder = read_holder(holder_path)
+        except CozyError:
+            return False
+        lock_held = _is_lock_held(holder_path)
+        if lock_held is not None:
+            return lock_held
+        return holder.pid > 0 and _is_process_alive(holder.pid)
+
+    def _wait_for_calcifer(
+        self,
+        backoff: _CallBackoff,
+        *,
+        allow_start: bool = True,
+        stated_s: float | None = None,
+    ) -> bool:
         if not self._uses_holder():
             return False
-        holder_alive = False
-        holder_exists = False
-        try:
-            holder = read_holder(self._holder_path)
-            holder_exists = True
-            holder_alive = holder.pid > 0 and _is_process_alive(holder.pid)
-        except CozyError:
-            holder_exists = False
-            holder_alive = False
-        if not holder_alive and not self._tried_start and self._holder_path is None:
-            self._tried_start = True
-            started = _start_calcifer_via_cozy()
-            if not started and not holder_exists:
-                return False
-        elif not holder_alive and not holder_exists and attempt >= 6:
+        holder_alive = self._holder_is_live()
+        if not holder_alive:
+            if allow_start and not self._tried_start and self._holder_path is None:
+                self._tried_start = True
+                if not _start_calcifer_via_cozy():
+                    return False
+                if not backoff.consume_immediate():
+                    return False
+                try:
+                    self._refresh_connection()
+                except CozyError:
+                    pass
+                return True
             return False
-        delay = min(5.0, 0.25 * (2 ** min(attempt, 5)))
-        time.sleep(delay)
+        pause = backoff.next_wait(stated_s=stated_s)
+        if pause is None:
+            return False
+        time.sleep(pause)
         try:
             self._refresh_connection()
         except CozyError:
@@ -488,7 +761,7 @@ class CozyClient:
                 headers[key] = value
         return headers
 
-    def _request_raw_on(
+    def _send_raw_on(
         self,
         endpoint: _Endpoint,
         method: str,
@@ -511,31 +784,151 @@ class CozyClient:
         )
         if body is not None:
             headers["Content-Length"] = str(len(body))
+        unreachable_code = "calcifer_unreachable" if send_auth else "hub_unreachable"
+        unreachable_remedy = (
+            "Check that Calcifer is running or verify COZY_API_URL."
+            if send_auth
+            else "Check network connectivity or verify COZY_HUB_URL."
+        )
         conn = endpoint.open_connection(effective_timeout)
         try:
-            conn.request(method, endpoint.full_path(path, query), body=body, headers=headers)
-            resp = conn.getresponse()
-            raw_body = resp.read()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            status = resp.status
-            reason = resp.reason
-        except (OSError, http.client.HTTPException, socket.timeout) as exc:
-            raise CozyUnavailableError(
-                f"Could not reach API at {endpoint.url}: {exc}",
-                kind="unavailable",
-                code="calcifer_unreachable" if send_auth else "hub_unreachable",
-                remedy=(
-                    "Check that Calcifer is running or verify COZY_API_URL."
-                    if send_auth
-                    else "Check network connectivity or verify COZY_HUB_URL."
-                ),
-            ) from exc
+            try:
+                conn.connect()
+            except (OSError, http.client.HTTPException, socket.timeout) as exc:
+                raise _TransportFailure(
+                    CozyUnavailableError(
+                        f"Could not reach API at {endpoint.url}: {exc}",
+                        kind="unavailable",
+                        code=unreachable_code,
+                        remedy=unreachable_remedy,
+                    ),
+                    phase="connect",
+                ) from exc
+
+            try:
+                conn.request(method, endpoint.full_path(path, query), body=body, headers=headers)
+                resp = conn.getresponse()
+                raw_body = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                reason = resp.reason
+            except (TimeoutError, socket.timeout) as exc:
+                raise _TransportFailure(
+                    CozyUnavailableError(
+                        f"Request {method} {path} to {endpoint.url} timed out after {effective_timeout:g}s: {exc}",
+                        kind="unavailable",
+                        code="request_timeout",
+                    ),
+                    phase="timeout",
+                ) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                raise _TransportFailure(
+                    CozyUnavailableError(
+                        f"Could not reach API at {endpoint.url}: {exc}",
+                        kind="unavailable",
+                        code=unreachable_code,
+                        remedy=unreachable_remedy,
+                    ),
+                    phase="transport",
+                ) from exc
         finally:
             conn.close()
 
         if status >= 400:
-            raise error_from_response(status, raw_body, f"{method} {path} failed: HTTP {status} {reason}")
+            err = error_from_response(status, raw_body, f"{method} {path} failed: HTTP {status} {reason}")
+            if err.retry_after_s is None:
+                err.retry_after_s = _parse_retry_after(resp_headers.get("retry-after"))
+            raise err
         return status, resp_headers, raw_body
+
+    def _request_raw_on(
+        self,
+        endpoint: _Endpoint,
+        method: str,
+        path: str,
+        *,
+        send_auth: bool,
+        query: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        accept: str = "application/json",
+        extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        try:
+            return self._send_raw_on(
+                endpoint,
+                method,
+                path,
+                send_auth=send_auth,
+                query=query,
+                body=body,
+                content_type=content_type,
+                accept=accept,
+                extra_headers=extra_headers,
+                timeout=timeout,
+            )
+        except _TransportFailure as exc:
+            raise exc.error from exc.__cause__
+
+    def _retry_after_http_error(
+        self,
+        exc: CozyError,
+        *,
+        repeatable: bool,
+        backoff: _CallBackoff,
+    ) -> bool:
+        if exc.status == 403 and exc.code in ("not_own_page", "other_user"):
+            return False
+        if exc.status not in _WEATHER_STATUSES:
+            return False
+        restarting = exc.code == "calcifer_stopping"
+        transient = _is_transient_http_error(exc)
+        if not (restarting or (repeatable and transient)):
+            if transient and not repeatable:
+                _with_unretried_remedy(exc)
+            return False
+        pause = backoff.next_wait(stated_s=exc.retry_after_s)
+        if pause is None:
+            return False
+        time.sleep(pause)
+        if self._uses_holder():
+            try:
+                self._refresh_connection()
+            except CozyError:
+                pass
+        return True
+
+    def _retry_after_transport(
+        self,
+        failure: _TransportFailure,
+        *,
+        repeatable: bool,
+        backoff: _CallBackoff,
+    ) -> bool:
+        if failure.phase == "connect":
+            return self._wait_for_calcifer(backoff, allow_start=True)
+        if not repeatable:
+            _with_unretried_remedy(failure.error)
+            return False
+        if failure.phase == "timeout":
+            pause = backoff.next_wait()
+            if pause is None:
+                return False
+            time.sleep(pause)
+            if self._uses_holder():
+                try:
+                    self._refresh_connection()
+                except CozyError:
+                    pass
+            return True
+        if self._uses_holder():
+            return self._wait_for_calcifer(backoff, allow_start=True)
+        pause = backoff.next_wait()
+        if pause is None:
+            return False
+        time.sleep(pause)
+        return True
 
     def _request_raw(
         self,
@@ -548,13 +941,21 @@ class CozyClient:
         accept: str = "application/json",
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        idempotent: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
+        repeatable = _is_repeatable(method, extra_headers, idempotent=idempotent)
         refetched_auth = False
-        attempt = 0
+        backoff = _CallBackoff()
         while True:
             try:
-                result = self._request_raw_on(
-                    self._calcifer,
+                endpoint = self._ensure_endpoint()
+            except CozyUnavailableError:
+                if self._wait_for_calcifer(backoff, allow_start=True):
+                    continue
+                raise
+            try:
+                result = self._send_raw_on(
+                    endpoint,
                     method,
                     path,
                     send_auth=True,
@@ -575,16 +976,19 @@ class CozyClient:
                     and self._explicit_token is None
                 ):
                     refetched_auth = True
-                    self._refresh_connection()
+                    try:
+                        self._refresh_connection()
+                    except CozyError:
+                        raise exc
                     continue
                 raise
+            except _TransportFailure as failure:
+                if self._retry_after_transport(failure, repeatable=repeatable, backoff=backoff):
+                    continue
+                raise failure.error from failure.__cause__
             except CozyError as exc:
-                if exc.status == 403 and exc.code in ("not_own_page", "other_user"):
-                    raise
-                if isinstance(exc, CozyUnavailableError) and exc.code == "calcifer_unreachable":
-                    if self._wait_for_calcifer(attempt):
-                        attempt += 1
-                        continue
+                if self._retry_after_http_error(exc, repeatable=repeatable, backoff=backoff):
+                    continue
                 raise
 
     def _request_json_on(
@@ -633,6 +1037,7 @@ class CozyClient:
         payload: JsonValue | None = None,
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        idempotent: bool = False,
     ) -> JsonObject:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         content_type = "application/json" if body is not None else None
@@ -644,6 +1049,7 @@ class CozyClient:
             content_type=content_type,
             extra_headers=extra_headers,
             timeout=timeout,
+            idempotent=idempotent,
         )
         if not raw.strip():
             return {}
@@ -668,11 +1074,19 @@ class CozyClient:
         accept: str = "text/event-stream",
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        idempotent: bool = False,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
         effective_timeout = self.stream_timeout if timeout is None else timeout
+        repeatable = _is_repeatable(method, extra_headers, idempotent=idempotent)
         refetched_auth = False
-        attempt = 0
+        backoff = _CallBackoff()
         while True:
+            try:
+                endpoint = self._ensure_endpoint()
+            except CozyUnavailableError:
+                if self._wait_for_calcifer(backoff, allow_start=True):
+                    continue
+                raise
             headers = self._headers(
                 send_auth=True,
                 accept=accept,
@@ -681,27 +1095,58 @@ class CozyClient:
             )
             if body is not None:
                 headers["Content-Length"] = str(len(body))
-            conn = self._calcifer.open_connection(effective_timeout)
+            conn = endpoint.open_connection(effective_timeout)
             try:
-                conn.request(method, self._calcifer.full_path(path, query), body=body, headers=headers)
-                resp = conn.getresponse()
-            except (OSError, http.client.HTTPException, socket.timeout) as exc:
+                try:
+                    conn.connect()
+                except (OSError, http.client.HTTPException, socket.timeout) as exc:
+                    raise _TransportFailure(
+                        CozyUnavailableError(
+                            f"Could not open stream {method} {path} at {endpoint.url}: {exc}",
+                            kind="unavailable",
+                            code="calcifer_unreachable",
+                            remedy="Check that Calcifer is running or verify COZY_API_URL.",
+                        ),
+                        phase="connect",
+                    ) from exc
+
+                try:
+                    conn.request(method, endpoint.full_path(path, query), body=body, headers=headers)
+                    resp = conn.getresponse()
+                except (TimeoutError, socket.timeout) as exc:
+                    raise _TransportFailure(
+                        CozyUnavailableError(
+                            f"Stream request {method} {path} to {endpoint.url} timed out after {effective_timeout:g}s: {exc}",
+                            kind="unavailable",
+                            code="request_timeout",
+                        ),
+                        phase="timeout",
+                    ) from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    raise _TransportFailure(
+                        CozyUnavailableError(
+                            f"Could not open stream {method} {path} at {endpoint.url}: {exc}",
+                            kind="unavailable",
+                            code="calcifer_unreachable",
+                            remedy="Check that Calcifer is running or verify COZY_API_URL.",
+                        ),
+                        phase="transport",
+                    ) from exc
+            except _TransportFailure as failure:
                 conn.close()
-                if self._wait_for_calcifer(attempt):
-                    attempt += 1
+                if self._retry_after_transport(failure, repeatable=repeatable, backoff=backoff):
                     continue
-                raise CozyUnavailableError(
-                    f"Could not open stream {method} {path} at {self.base_url}: {exc}",
-                    kind="unavailable",
-                    code="calcifer_unreachable",
-                ) from exc
+                raise failure.error from failure.__cause__
 
             if resp.status >= 400:
                 raw_body = resp.read()
                 status = resp.status
                 reason = resp.reason
+                retry_after = _parse_retry_after(resp.getheader("Retry-After"))
                 conn.close()
                 err = error_from_response(status, raw_body, f"{method} {path} failed: HTTP {status} {reason}")
+                if err.retry_after_s is None:
+                    err.retry_after_s = retry_after
                 if (
                     isinstance(err, CozyAuthError)
                     and err.status == 401
@@ -710,7 +1155,12 @@ class CozyClient:
                     and self._explicit_token is None
                 ):
                     refetched_auth = True
-                    self._refresh_connection()
+                    try:
+                        self._refresh_connection()
+                    except CozyError:
+                        raise err
+                    continue
+                if self._retry_after_http_error(err, repeatable=repeatable, backoff=backoff):
                     continue
                 raise err
             self._tried_start = False
@@ -744,8 +1194,15 @@ class CozyClient:
         payload: JsonObject = {"path": resolved, "unencrypted": unencrypted}
         if passphrase is not None:
             payload["passphrase"] = passphrase
+        # Calcifer refuses Idempotency-Key on encrypted project creation (`vault_idempotency`).
+        extra_headers = {"Idempotency-Key": str(uuid.uuid4())} if unencrypted else None
         try:
-            created = self._request_json("POST", "/v1/projects", payload=payload)
+            created = self._request_json(
+                "POST",
+                "/v1/projects",
+                payload=payload,
+                extra_headers=extra_headers,
+            )
         except CozyError as exc:
             if exc.code == "project_exists":
                 return resolved
@@ -784,7 +1241,13 @@ class CozyClient:
         path = "/v1/project-files/held" if effective_project else "/v1/files/held"
         query: dict[str, str] | None = {"project": effective_project} if effective_project else None
         try:
-            raw = self._request_json("POST", path, query=query, payload={"digests": list(digests)})
+            raw = self._request_json(
+                "POST",
+                path,
+                query=query,
+                payload={"digests": list(digests)},
+                idempotent=True,
+            )
             return _parse_held_map(raw)
         except CozyError as exc:
             if exc.status in (404, 405):
@@ -1281,6 +1744,7 @@ class CozyClient:
         last_seq = 0
         terminal_seen = False
         consecutive_drops = 0
+        stream_backoff = _CallBackoff()
 
         while True:
             stream = self.stream_run_events(
@@ -1309,7 +1773,8 @@ class CozyClient:
                     if terminal_seen:
                         raise
                     if self._uses_holder():
-                        self._wait_for_calcifer(consecutive_drops)
+                        if not self._wait_for_calcifer(stream_backoff, allow_start=True):
+                            raise
                     else:
                         if consecutive_drops >= 3:
                             raise
@@ -1320,6 +1785,7 @@ class CozyClient:
 
                 # Reset backoff on every received event (cl-1362).
                 consecutive_drops = 0
+                stream_backoff = _CallBackoff()
                 if event.sequence_number is not None and event.sequence_number > last_seq:
                     last_seq = event.sequence_number
                 if event.run is not None:
@@ -1356,7 +1822,15 @@ class CozyClient:
                     code="stream_ended_early",
                 )
             if self._uses_holder():
-                self._wait_for_calcifer(consecutive_drops - 1)
+                if not self._wait_for_calcifer(stream_backoff, allow_start=True):
+                    polled = self.get_run(current.id, project=project)
+                    if polled.status in ("completed", "failed", "canceled"):
+                        return polled, "".join(text_chunks)
+                    raise CozyUnavailableError(
+                        f"Event stream for run {current.id!r} closed before reaching a terminal state.",
+                        kind="unavailable",
+                        code="stream_ended_early",
+                    )
             else:
                 time.sleep(min(5.0, 0.25 * (2 ** (consecutive_drops - 1))))
 
@@ -1386,7 +1860,7 @@ class CozyClient:
             if effective_project
             else f"/v1/runs/{_encode_segment(run_id)}/cancel"
         )
-        data = self._request_json("POST", path)
+        data = self._request_json("POST", path, idempotent=True)
         return RunRecord.from_wire(data)
 
     def download_output_to_file(
@@ -1601,6 +2075,7 @@ class CozyClient:
         params: Mapping[str, JsonValue] | None = None,
         references: Sequence[Mapping[str, JsonValue]] | None = None,
         refresh_catalog: bool = False,
+        timeout: float | None = None,
     ) -> RouteResult:
         """Auto-route a prompt to the best model, checkpoint, LoRAs, and parameters (`POST /v1/prompts/route`)."""
         effective_project = self._resolve_project(project, auto_discover=False)
@@ -1625,7 +2100,17 @@ class CozyClient:
             payload["references"] = [dict(r) for r in references]
         if refresh_catalog:
             payload["refresh_catalog"] = True
-        data = self._request_json("POST", "/v1/prompts/route", payload=payload)
+        effective_timeout = (
+            timeout
+            if timeout is not None
+            else (self._route_timeout if self.timeout == DEFAULT_TIMEOUT else self.timeout)
+        )
+        data = self._request_json(
+            "POST",
+            "/v1/prompts/route",
+            payload=payload,
+            timeout=effective_timeout,
+        )
         return RouteResult.from_wire(data)
 
     def guide(
@@ -1705,7 +2190,7 @@ class CozyClient:
         if effective_project:
             payload["project"] = effective_project
 
-        data = self._request_json("POST", "/v1/artifacts/release", payload=payload)
+        data = self._request_json("POST", "/v1/artifacts/release", payload=payload, idempotent=True)
         return ReleaseResult.from_wire(wire, data)
 
     def prefetch(

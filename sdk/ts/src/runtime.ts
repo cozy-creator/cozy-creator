@@ -185,15 +185,57 @@ export async function startCalciferViaCozy(): Promise<boolean> {
   if (!cp) {
     return false;
   }
-  return new Promise((resolve) => {
+  const candidates: string[] = ["cozy"];
+  const pathMod = await importBuiltin<PathLike>("node:path");
+  const osMod = await importBuiltin<OsLike>("node:os");
+  const fsMod = await importBuiltin<FsPromisesLike>("node:fs/promises");
+  if (pathMod && osMod && fsMod) {
+    const cozyHome = getEnv("COZY_HOME");
+    const base = cozyHome ? cozyHome : pathMod.join(osMod.homedir(), ".cozy");
+    const exeName = getProcess()?.platform === "win32" ? "cozy.exe" : "cozy";
     try {
-      cp.execFile("cozy", ["start"], { timeout: 60_000 }, (err) => {
-        resolve(err === null);
-      });
+      const recorded = (await fsMod.readFile(pathMod.join(base, "installed"), "utf8")).trim();
+      if (recorded.length > 0 && !candidates.includes(recorded)) {
+        candidates.push(recorded);
+      }
     } catch {
-      resolve(false);
+      // ignore missing installed record
     }
-  });
+    const binPath = pathMod.join(base, "bin", exeName);
+    if (!candidates.includes(binPath)) {
+      try {
+        await fsMod.access(binPath);
+        candidates.push(binPath);
+      } catch {
+        // ignore missing fallback binary
+      }
+    }
+  }
+
+  for (const binary of candidates) {
+    const outcome = await new Promise<"ok" | "enoent" | "failed">((resolve) => {
+      try {
+        cp.execFile(binary, ["config", "list", "--json", "--yes"], { timeout: 60_000 }, (err) => {
+          if (err === null) {
+            resolve("ok");
+            return;
+          }
+          const code = (err as unknown as { code?: string }).code;
+          resolve(code === "ENOENT" ? "enoent" : "failed");
+        });
+      } catch (err) {
+        const code = (err as unknown as { code?: string } | null)?.code;
+        resolve(code === "ENOENT" ? "enoent" : "failed");
+      }
+    });
+    if (outcome === "ok") {
+      return true;
+    }
+    if (outcome === "failed") {
+      return false;
+    }
+  }
+  return false;
 }
 
 export async function openByteSource(

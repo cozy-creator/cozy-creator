@@ -66,7 +66,7 @@ def configure(
     holder_path: str | Path | None = None,
     project: str | None = None,
     project_dir: str | Path | None = None,
-    timeout: float = 30.0,
+    timeout: float | None = None,
     stream_timeout: float = 30.0,
 ) -> CozyClient:
     """Configure and return the module-level default `CozyClient`."""
@@ -180,6 +180,7 @@ def route(
     params: Mapping[str, JsonValue] | None = None,
     references: Sequence[Mapping[str, JsonValue]] | None = None,
     refresh_catalog: bool = False,
+    timeout: float | None = None,
 ) -> RouteResult:
     """Auto-route a prompt using the default `CozyClient`."""
     return default_client().route(
@@ -194,6 +195,7 @@ def route(
         params=params,
         references=references,
         refresh_catalog=refresh_catalog,
+        timeout=timeout,
     )
 
 
