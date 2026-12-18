@@ -54,7 +54,7 @@ use crate::v1::adapter::{LoraDelta, QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
-use crate::nccl_ffi::{NcclDataType, NcclWorld};
+use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
 #[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
@@ -6316,6 +6316,7 @@ struct NcclCliqueState {
     world: Option<CliqueWorldHandle>,
     workspaces: Vec<Mutex<RankWorkspaceCache>>,
     engines: Vec<Mutex<Option<Arc<Engine>>>>,
+    poisoned: AtomicBool,
 }
 
 #[cfg(feature = "cuda")]
@@ -6429,6 +6430,7 @@ impl ProcessGroup {
                 world: Some(CliqueWorldHandle::Owned(Box::new(world))),
                 workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
                 engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
+                poisoned: AtomicBool::new(false),
             });
             Ok((0..world_size)
                 .map(|rank| {
@@ -6463,6 +6465,7 @@ impl ProcessGroup {
             world: Some(CliqueWorldHandle::Shared(world)),
             workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
             engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
+            poisoned: AtomicBool::new(false),
         });
         Ok(Arc::new(Self {
             world_size,
@@ -6494,17 +6497,77 @@ impl ProcessGroup {
         }
     }
 
-    /// Revoke all NCCL communicators in this clique on cancellation (`ncclCommRevoke` + poll
-    /// `ncclCommGetAsyncError` + local `ncclCommAbort` on this rank when needed) so peer GPUs
-    /// never hit page faults / Xid errors when aborting mid-All-to-All. No-op on single-GPU or CPU.
+    /// Returns `true` once this clique has been poisoned/revoked or this rank's communicator has
+    /// been aborted. Always `false` on single-GPU or CPU process groups.
+    pub fn is_poisoned(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(ref clique) = self.clique {
+            if clique.poisoned.load(Ordering::Acquire) {
+                return true;
+            }
+            if let Some(ref world) = clique.world {
+                return world.is_revoked() || world.is_rank_aborted(self.rank);
+            }
+        }
+        false
+    }
+
+    /// Poison this clique and revoke all NCCL communicators (`ncclCommRevoke` + poll
+    /// `ncclCommGetAsyncError`, marking errored/timed-out/pre-2.28 ranks for per-rank abort) so
+    /// peer GPUs unblock cleanly without page faults / Xid errors.
+    ///
+    /// Safe to invoke from **any** thread (cancel watcher, failing rank, or shutdown path): never
+    /// calls `ncclCommAbort` on peer ranks. Each rank thread must call [`Self::abort_own_rank`]
+    /// on its own error/unwind path (and any remaining `needs_abort` ranks are aborted in final
+    /// `NcclWorld` `Drop` once all rank threads have exited). No-op on single-GPU or CPU.
     pub fn revoke_on_cancel(&self, #[allow(unused_variables)] timeout: Duration) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref clique) = self.clique {
+            clique.poisoned.store(true, Ordering::Release);
+            if let Some(ref world) = clique.world {
+                return world.revoke_and_wait(timeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Abort **this rank's own** NCCL communicator (`ncclCommAbort`) if revocation marked it as
+    /// needing abort.
+    ///
+    /// Must only be called from the thread owning `self.rank` on its error/unwind path (after
+    /// returning from any in-flight NCCL collective). Acquires the per-rank write lock so it can
+    /// never race a live collective or double-abort. No-op if the rank does not need abort, was
+    /// already aborted, or on single-GPU / CPU process groups.
+    pub fn abort_own_rank(&self) {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique
             && let Some(ref world) = clique.world
         {
-            return world.revoke_and_wait_for_rank(Some(self.rank), timeout);
+            world.abort_rank_if_needed(self.rank);
         }
-        Ok(())
+    }
+
+    /// Validate that this process group has a live, non-poisoned NCCL clique and return both the
+    /// clique state and this rank's borrowed communicator handle.
+    #[cfg(feature = "cuda")]
+    fn live_clique_and_comm(&self) -> Result<(&Arc<NcclCliqueState>, NcclRankComm<'_>)> {
+        let clique = self.clique.as_ref().ok_or_else(|| {
+            Error::Config(
+                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
+            )
+        })?;
+        if clique.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let world = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?;
+        if world.is_revoked() || world.is_rank_aborted(self.rank) {
+            return Err(Error::Cancelled);
+        }
+        let comm = world.rank(self.rank)?;
+        Ok((clique, comm))
     }
 
     /// Linked NCCL library version integer when backed by a live NCCL clique (`None` on single-GPU/CPU).
@@ -6578,16 +6641,7 @@ impl ProcessGroup {
     {
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let clique = self.clique.as_ref().ok_or_else(|| {
-            Error::Config(
-                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
-            )
-        })?;
-        let comm = clique
-            .world
-            .as_ref()
-            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
-            .rank(self.rank)?;
+        let (clique, comm) = self.live_clique_and_comm()?;
         let key = (global_seq_q, global_seq_kv, num_heads, head_dim, 2usize);
         let rt = cuda.runtime.try_lock().map_err(|_| {
             Error::Schedule(
@@ -6654,16 +6708,7 @@ impl ProcessGroup {
     ) -> Result<()> {
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let clique = self.clique.as_ref().ok_or_else(|| {
-            Error::Config(
-                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
-            )
-        })?;
-        let comm = clique
-            .world
-            .as_ref()
-            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
-            .rank(self.rank)?;
+        let (_clique, comm) = self.live_clique_and_comm()?;
         comm.all_gather(
             send_va,
             recv_va,
@@ -6708,16 +6753,7 @@ impl ProcessGroup {
         }
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let clique = self.clique.as_ref().ok_or_else(|| {
-            Error::Config(
-                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
-            )
-        })?;
-        let comm = clique
-            .world
-            .as_ref()
-            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
-            .rank(self.rank)?;
+        let (_clique, comm) = self.live_clique_and_comm()?;
         let stream = cuda.compute_stream();
 
         if self.rank == dst_rank {
@@ -6808,16 +6844,7 @@ impl ProcessGroup {
         }
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let clique = self.clique.as_ref().ok_or_else(|| {
-            Error::Config(
-                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
-            )
-        })?;
-        let comm = clique
-            .world
-            .as_ref()
-            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
-            .rank(self.rank)?;
+        let (_clique, comm) = self.live_clique_and_comm()?;
         let stream = cuda.compute_stream();
 
         if send_bytes > 0 {

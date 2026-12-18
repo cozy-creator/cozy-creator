@@ -10,8 +10,10 @@
 //! - **Persistent per-GPU `RankPool`:** One dedicated OS thread per visible GPU ordinal matching
 //!   NCCL's documented one-thread-per-GPU concurrency model.
 //! - **Zero-deadlock `CliqueCancelGuard`:** RAII drop guard + lightweight cancel watcher invoke
-//!   `ProcessGroup::revoke_on_cancel` immediately when any rank errors, panics, or cancels so peer
-//!   ranks blocked in All-to-All or P2P ragged gathers unwind cleanly in milliseconds.
+//!   off-thread-safe `ProcessGroup::revoke_on_cancel` once on the clique when any rank errors,
+//!   panics, or cancels so peer ranks blocked in All-to-All or P2P ragged gathers unblock cleanly,
+//!   and each rank thread aborts only its own communicator via `ProcessGroup::abort_own_rank` on
+//!   unwind.
 //! - **Per-rank `MultiRankWarmCache`:** Keeps follower ranks' DiT trunks hot on their assigned
 //!   GPUs (without loading rank-0-only VAEs/vocoders/upscalers, saving 3–5 GiB VRAM per follower).
 
@@ -258,8 +260,13 @@ impl NcclCliqueCache {
         Ok(clique)
     }
 
-    /// Revoke all NCCL communicators in `clique` (`ncclCommRevoke` + poll + abort) and evict it
-    /// from the cache so the next request cleanly initializes a fresh clique.
+    /// Poison and revoke the shared NCCL clique (`ncclCommRevoke` + poll `ncclCommGetAsyncError`,
+    /// never aborting peer ranks from this thread) and evict it from the cache so the next request
+    /// cleanly initializes a fresh clique.
+    ///
+    /// Each live rank thread aborts only its own communicator on its error/unwind path via
+    /// `ProcessGroup::abort_own_rank`, and any remaining `needs_abort` ranks are aborted in final
+    /// `NcclWorld` `Drop` once all rank threads have exited.
     pub fn revoke_and_evict(&self, clique: &Arc<CachedClique>, timeout: Duration) {
         let first_revoker = !clique.poisoned.swap(true, Ordering::AcqRel);
         {
@@ -270,10 +277,10 @@ impl NcclCliqueCache {
                 map.remove(&clique.devices);
             }
         }
-        if first_revoker {
-            for pg in &clique.groups {
-                let _ = pg.revoke_on_cancel(timeout);
-            }
+        if first_revoker
+            && let Some(pg) = clique.groups.first()
+        {
+            let _ = pg.revoke_on_cancel(timeout);
         }
         if clique.active_runs.load(Ordering::Acquire) == 0 {
             clique.clear_workspaces();
@@ -308,12 +315,14 @@ impl NcclCliqueCache {
             std::mem::take(&mut *map).into_values().collect()
         };
         for clique in entries {
-            if !clique.poisoned.swap(true, Ordering::AcqRel) {
-                for pg in &clique.groups {
-                    let _ = pg.revoke_on_cancel(Duration::from_secs(2));
-                }
+            if !clique.poisoned.swap(true, Ordering::AcqRel)
+                && let Some(pg) = clique.groups.first()
+            {
+                let _ = pg.revoke_on_cancel(Duration::from_secs(2));
             }
-            clique.clear_workspaces();
+            if clique.active_runs.load(Ordering::Acquire) == 0 {
+                clique.clear_workspaces();
+            }
         }
     }
 
@@ -492,7 +501,10 @@ impl RankPool {
             let (res_tx, res_rx) = mpsc::sync_channel::<Result<T>>(1);
 
             if let Err(err) = worker.send(Box::new(move || {
-                let res = match catch_unwind(AssertUnwindSafe(|| f_cloned(rank, device, pg))) {
+                let pg_for_call = Arc::clone(&pg);
+                let res = match catch_unwind(AssertUnwindSafe(|| {
+                    f_cloned(rank, device, pg_for_call)
+                })) {
                     Ok(r) => r,
                     Err(panic_payload) => {
                         let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
@@ -511,6 +523,13 @@ impl RankPool {
                     // Unblock peer ranks waiting inside NCCL collectives immediately!
                     guard_cloned.revoke_now();
                 }
+                if res.is_err() || pg.is_poisoned() {
+                    // Abort ONLY this rank's own NCCL communicator on its owning thread if
+                    // revocation marked it for abort (never aborting peer ranks cross-thread).
+                    pg.abort_own_rank();
+                }
+                drop(pg);
+                drop(guard_cloned);
                 let _ = res_tx.send(res);
             })) {
                 if !abort_triggered.swap(true, Ordering::AcqRel) {
@@ -669,7 +688,10 @@ impl RankPool {
             let (res_tx, res_rx) = mpsc::sync_channel::<Result<()>>(1);
 
             if let Err(err) = worker.send(Box::new(move || {
-                let res = match catch_unwind(AssertUnwindSafe(|| ff_cloned(rank, device, pg))) {
+                let pg_for_call = Arc::clone(&pg);
+                let res = match catch_unwind(AssertUnwindSafe(|| {
+                    ff_cloned(rank, device, pg_for_call)
+                })) {
                     Ok(r) => r,
                     Err(panic_payload) => {
                         let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
@@ -687,6 +709,11 @@ impl RankPool {
                 if res.is_err() && !abort_cloned.swap(true, Ordering::AcqRel) {
                     guard_cloned.revoke_now();
                 }
+                if res.is_err() || pg.is_poisoned() {
+                    pg.abort_own_rank();
+                }
+                drop(pg);
+                drop(guard_cloned);
                 let _ = res_tx.send(res);
             })) {
                 if !abort_triggered.swap(true, Ordering::AcqRel) {
@@ -753,6 +780,9 @@ impl RankPool {
             if r0.is_err() && !abort_triggered.swap(true, Ordering::AcqRel) {
                 guard.revoke_now();
             }
+            if r0.is_err() || groups[0].is_poisoned() {
+                groups[0].abort_own_rank();
+            }
             rank0_out = Some(r0);
 
             for (rank, device, rx) in follower_rxs {
@@ -783,6 +813,9 @@ impl RankPool {
                 cv.notify_all();
             }
             let _ = watcher.join();
+            if groups[0].is_poisoned() {
+                groups[0].abort_own_rank();
+            }
         });
 
         // Release per-request All-to-All workspaces and retained Engine references immediately
