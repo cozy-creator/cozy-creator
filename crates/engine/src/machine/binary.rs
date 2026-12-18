@@ -122,26 +122,64 @@ fn is_unsupported_self_check_error(err: &io::Error) -> bool {
             || msg.contains("unknown option"))
 }
 
-/// Verifies a `cozy-llama` binary by running `<path> --self-check` (plus `--require-gpu` when
-/// `require_gpu` is true) with `lib_dirs` on the loader search path.
+/// Result of probing a `cozy-llama` binary's `--self-check` capability (`cl-1433`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CozyLlamaCheck {
+    /// Binary explicitly supports and passed `--self-check`.
+    SelfCheck(String),
+    /// Binary predates `--self-check` (exited with unrecognized-argument error) and only passed `--version`.
+    LegacyVersionOnly(String),
+}
+
+impl CozyLlamaCheck {
+    pub(crate) fn output(&self) -> &str {
+        match self {
+            Self::SelfCheck(out) | Self::LegacyVersionOnly(out) => out,
+        }
+    }
+}
+
+/// Failure classification when verifying a candidate `cozy-llama` replacement (`cl-1433`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LlamaCheckError {
+    /// Candidate would downgrade an already-installed `--self-check`-capable `cozy-llama`.
+    DowngradeRefused(String),
+    /// Candidate failed header, glibc, dynamic linking, or `--self-check` verification.
+    Incompatible(String),
+}
+
+impl LlamaCheckError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::DowngradeRefused(_) => "llama_downgrade_refused",
+            Self::Incompatible(_) => "binary_incompatible",
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::DowngradeRefused(msg) | Self::Incompatible(msg) => msg,
+        }
+    }
+}
+
+/// Probes a `cozy-llama` binary with `--self-check` (plus `--require-gpu` when `require_gpu` is
+/// true), distinguishing modern `--self-check`-capable binaries from legacy `--version`-only builds.
 ///
-/// If an older `cozy-llama` binary predates `--self-check` (exiting specifically with an
-/// unrecognized-argument error for `--self-check`), warns and falls back to `--version`
-/// verification (which still enforces OS/arch, glibc, dynamic library resolution, and liveness).
 /// Fails closed on missing shared libs, glibc mismatch, stub builds, or real `--self-check`
 /// failures (`cr-361`).
-pub(crate) fn check_cozy_llama_self_check(
+pub(crate) fn probe_cozy_llama_self_check(
     path: &Path,
     lib_dirs: &[&Path],
     require_gpu: bool,
-) -> Result<String, String> {
+) -> Result<CozyLlamaCheck, String> {
     check_native_header(path)?;
     let mut args = vec![std::ffi::OsStr::new("--self-check")];
     if require_gpu {
         args.push(std::ffi::OsStr::new("--require-gpu"));
     }
     match probe_command_progressing(path, &args, lib_dirs) {
-        Ok(out) => Ok(out),
+        Ok(out) => Ok(CozyLlamaCheck::SelfCheck(out)),
         Err(e) => {
             if let Some((need, have)) = glibc_needed(path) {
                 return Err(format!(
@@ -159,6 +197,7 @@ pub(crate) fn check_cozy_llama_self_check(
                     &[std::ffi::OsStr::new("--version")],
                     lib_dirs,
                 )
+                .map(CozyLlamaCheck::LegacyVersionOnly)
                 .map_err(|ver_err| match glibc_needed(path) {
                     Some((need, have)) => {
                         format!("requires glibc {need}, but this machine only has {have}")
@@ -174,18 +213,83 @@ pub(crate) fn check_cozy_llama_self_check(
     }
 }
 
-/// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
-/// `strassen_kernels_sm*.dll`) by running the current multi-call binary's crash-isolated
+/// Verifies a `cozy-llama` binary by running `<path> --self-check` (plus `--require-gpu` when
+/// `require_gpu` is true) with `lib_dirs` on the loader search path.
+pub(crate) fn check_cozy_llama_self_check(
+    path: &Path,
+    lib_dirs: &[&Path],
+    require_gpu: bool,
+) -> Result<String, String> {
+    probe_cozy_llama_self_check(path, lib_dirs, require_gpu).map(|ok| ok.output().to_owned())
+}
+
+/// Pure anti-downgrade decision helper for `cozy-llama` replacements (`cl-1433`):
+/// - Candidate MUST pass `probe_candidate`.
+/// - If candidate only passed legacy `--version` (predating `--self-check`), and `existing_target`
+///   already exists on disk and passes `--self-check`, REFUSE the downgrade with
+///   [`LlamaCheckError::DowngradeRefused`].
+pub(crate) fn check_cozy_llama_replacement_with<F, E>(
+    staged: &Path,
+    existing_target: Option<&Path>,
+    probe_candidate: F,
+    probe_existing: E,
+) -> Result<CozyLlamaCheck, LlamaCheckError>
+where
+    F: FnOnce(&Path) -> Result<CozyLlamaCheck, String>,
+    E: FnOnce(&Path) -> Result<CozyLlamaCheck, String>,
+{
+    let candidate = probe_candidate(staged).map_err(LlamaCheckError::Incompatible)?;
+    if matches!(candidate, CozyLlamaCheck::LegacyVersionOnly(_)) {
+        if let Some(existing) = existing_target.filter(|p| p.is_file()) {
+            if matches!(probe_existing(existing), Ok(CozyLlamaCheck::SelfCheck(_))) {
+                return Err(LlamaCheckError::DowngradeRefused(format!(
+                    "refusing to downgrade cozy-llama: installed {} supports --self-check, but candidate {} predates --self-check",
+                    existing.display(),
+                    staged.display()
+                )));
+            }
+        }
+    }
+    Ok(candidate)
+}
+
+/// Validates a staged `cozy-llama` candidate before replacing `existing_target` (`cl-1433`).
+///
+/// Refuses both broken/incompatible candidates and silent downgrades from an already-installed
+/// `--self-check`-capable `cozy-llama` to an older pre-`--self-check` build.
+pub(crate) fn check_cozy_llama_replacement(
+    staged: &Path,
+    existing_target: Option<&Path>,
+    lib_dirs: &[&Path],
+    require_gpu: bool,
+) -> Result<CozyLlamaCheck, LlamaCheckError> {
+    let staged_parent = staged.parent();
+    let existing_lib_dirs: Vec<&Path> = lib_dirs
+        .iter()
+        .copied()
+        .filter(|dir| staged_parent != Some(*dir))
+        .collect();
+    check_cozy_llama_replacement_with(
+        staged,
+        existing_target,
+        |p| probe_cozy_llama_self_check(p, lib_dirs, require_gpu),
+        |p| probe_cozy_llama_self_check(p, &existing_lib_dirs, false),
+    )
+}
+
+/// Verifies a per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
+/// `strassen_kernels_sm*.dll`) using the specified `cozy` executable's crash-isolated
 /// `__cozy_runtime --check-sidecar-abi <path>` probe with `lib_dirs` on the loader search path.
 ///
-/// Fails closed if `cozy_kernels_abi_version()` does not match `SIDECAR_ABI_VERSION`, if the
-/// library cannot be loaded, or if the probe stalls on liveness evidence.
-pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Result<(), String> {
-    let exe = platform::exe::running()
-        .or_else(|_| std::env::current_exe())
-        .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
+/// Fails closed if `kernel_table()` is missing, if `abi_version != SIDECAR_ABI_VERSION`, if
+/// `struct_size` mismatches, if the library cannot be loaded, or if the probe stalls.
+pub(crate) fn check_strassen_sidecar_abi_with_exe(
+    cozy_exe: &Path,
+    path: &Path,
+    lib_dirs: &[&Path],
+) -> Result<(), String> {
     probe_command_progressing(
-        &exe,
+        cozy_exe,
         &[
             std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
             std::ffi::OsStr::new("--check-sidecar-abi"),
@@ -195,6 +299,58 @@ pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Res
     )
     .map(drop)
     .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))
+}
+
+/// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
+/// `strassen_kernels_sm*.dll`) using the current multi-call `cozy` executable.
+pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Result<(), String> {
+    let exe = platform::exe::running()
+        .or_else(|_| std::env::current_exe())
+        .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
+    check_strassen_sidecar_abi_with_exe(&exe, path, lib_dirs)
+}
+
+/// Queries the compiled `SIDECAR_ABI_VERSION` required by `cozy_exe` via
+/// `<cozy_exe> __cozy_runtime --sidecar-abi-version`. Returns `None` if `cozy_exe` predates
+/// `--sidecar-abi-version`.
+pub(crate) fn probe_cozy_required_sidecar_abi(cozy_exe: &Path) -> Option<u32> {
+    let out = probe_command_progressing(
+        cozy_exe,
+        &[
+            std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
+            std::ffi::OsStr::new("--sidecar-abi-version"),
+        ],
+        &[],
+    )
+    .ok()?;
+    out.trim().parse::<u32>().ok()
+}
+
+/// Extracts `N` from an ABI-mismatch error containing `"expected v<N>"` (fallback when probing
+/// a candidate `cozy` binary that predates `--sidecar-abi-version`).
+pub(crate) fn parse_expected_abi_from_error(err: &str) -> Option<u32> {
+    let idx = err.find("expected v")?;
+    let digits: String = err[idx + "expected v".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// Returns `true` when a `--check-sidecar-abi` probe error indicates the candidate `cozy` binary
+/// either was compiled without `--features cuda` or predates `--check-sidecar-abi`.
+pub(crate) fn is_sidecar_abi_probe_unsupported(err: &str) -> bool {
+    if err.contains("requires cozy-runtime compiled with --features cuda") {
+        return true;
+    }
+    err.contains("--check-sidecar-abi")
+        && (err.contains("unexpected argument")
+            || err.contains("wasn't expected")
+            || err.contains("unrecognized")
+            || err.contains("unknown option"))
 }
 
 fn probe_command_progressing(
@@ -391,5 +547,97 @@ mod tests {
             io::ErrorKind::TimedOut,
             "probe stalled"
         )));
+    }
+
+    #[test]
+    fn cozy_llama_replacement_refuses_downgrade_from_self_check_to_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("cozy-llama");
+        let staged = dir.path().join("cozy-llama.staged");
+        std::fs::write(&existing, b"newer-self-check-binary").unwrap();
+        std::fs::write(&staged, b"older-legacy-binary").unwrap();
+
+        // 1. Existing passes `--self-check`, candidate only passes legacy `--version` -> REFUSED.
+        let err = check_cozy_llama_replacement_with(
+            &staged,
+            Some(&existing),
+            |_| Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())),
+            |_| Ok(CozyLlamaCheck::SelfCheck("ok".into())),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "llama_downgrade_refused");
+        assert!(err.message().contains("refusing to downgrade cozy-llama"));
+
+        // 2. Existing passes `--self-check`, candidate fails `--self-check` -> REFUSED.
+        let err = check_cozy_llama_replacement_with(
+            &staged,
+            Some(&existing),
+            |_| Err("libllama.so.1.0.0: cannot open shared object file".into()),
+            |_| Ok(CozyLlamaCheck::SelfCheck("ok".into())),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "binary_incompatible");
+
+        // 3. Existing passes `--self-check`, candidate ALSO passes `--self-check` -> ALLOWED
+        //    (without even needing to probe `existing`).
+        let ok = check_cozy_llama_replacement_with(
+            &staged,
+            Some(&existing),
+            |_| Ok(CozyLlamaCheck::SelfCheck("ok-v2".into())),
+            |_| panic!("existing binary should not be probed when candidate passes --self-check"),
+        )
+        .unwrap();
+        assert_eq!(ok, CozyLlamaCheck::SelfCheck("ok-v2".into()));
+
+        // 4. Existing is broken/missing, legacy candidate passes `--version` -> ALLOWED.
+        let ok = check_cozy_llama_replacement_with(
+            &staged,
+            Some(&existing),
+            |_| Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())),
+            |_| Err("corrupt existing binary".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())
+        );
+
+        let missing = dir.path().join("nonexistent-cozy-llama");
+        let ok = check_cozy_llama_replacement_with(
+            &staged,
+            Some(&missing),
+            |_| Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())),
+            |_| panic!("missing existing binary should not be probed"),
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())
+        );
+    }
+
+    #[test]
+    fn sidecar_abi_error_helpers_parse_expected_version_and_unsupported_probes() {
+        assert_eq!(
+            parse_expected_abi_from_error(
+                "sidecar libstrassen_kernels_sm90.so is missing required `kernel_table` export (expected v2)"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            parse_expected_abi_from_error("sidecar ABI mismatch: expected v12, got v2"),
+            Some(12)
+        );
+        assert_eq!(parse_expected_abi_from_error("unrelated error"), None);
+
+        assert!(is_sidecar_abi_probe_unsupported(
+            "CUDA sidecar ABI probe for x.so requires cozy-runtime compiled with --features cuda"
+        ));
+        assert!(is_sidecar_abi_probe_unsupported(
+            "error: unexpected argument '--check-sidecar-abi' found"
+        ));
+        assert!(!is_sidecar_abi_probe_unsupported(
+            "sidecar ABI mismatch for sm90.so: expected v2, got v1"
+        ));
     }
 }

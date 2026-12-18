@@ -113,9 +113,13 @@ struct Cli {
     wasm_sha256: Option<String>,
 
     /// Probe a staged Strassen CUDA kernel sidecar shared library and verify its
-    /// `cozy_kernels_abi_version()` export matches `SIDECAR_ABI_VERSION` (fail-closed).
+    /// `kernel_table()` export matches `SIDECAR_ABI_VERSION` (fail-closed).
     #[arg(long = "check-sidecar-abi", value_name = "PATH", hide = true)]
     check_sidecar_abi: Option<PathBuf>,
+
+    /// Print the compiled Strassen CUDA kernel sidecar ABI version (`SIDECAR_ABI_VERSION`).
+    #[arg(long = "sidecar-abi-version", hide = true)]
+    sidecar_abi_version: bool,
 
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
     #[arg(long)]
@@ -238,6 +242,10 @@ fn run_check_sidecar_abi(path: &std::path::Path, _json: bool) -> strassen::Resul
 }
 
 fn run(cli: Cli) -> strassen::Result<()> {
+    if cli.sidecar_abi_version {
+        println!("{}", strassen::internal::kernels::SIDECAR_ABI_VERSION);
+        return Ok(());
+    }
     if let Some(sidecar_path) = cli.check_sidecar_abi {
         return run_check_sidecar_abi(&sidecar_path, cli.json);
     }

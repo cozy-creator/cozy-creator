@@ -1591,12 +1591,30 @@ impl Updates {
                             use std::os::unix::fs::PermissionsExt as _;
                             fs::set_permissions(&item.staged, fs::Permissions::from_mode(0o755))?;
                         }
-                        super::binary::check_strassen_executable(&item.staged, &lib_dirs).map_err(|why| {
-                            io::Error::other(Coded {
-                                code: "binary_incompatible",
-                                message: format!("{}: {why}", item.name),
-                            })
-                        })?;
+                        if matches!(item.name.as_str(), "cozy-llama" | "cozy-llama.exe")
+                            && choice.file.is_empty()
+                        {
+                            super::binary::check_cozy_llama_replacement(
+                                &item.staged,
+                                Some(&item.target),
+                                &lib_dirs,
+                                super::local_sidecars::cuda_devices_visible(),
+                            )
+                            .map(drop)
+                            .map_err(|err| {
+                                io::Error::other(Coded {
+                                    code: err.code(),
+                                    message: format!("{}: {}", item.name, err.message()),
+                                })
+                            })?;
+                        } else {
+                            super::binary::check_strassen_executable(&item.staged, &lib_dirs).map_err(|why| {
+                                io::Error::other(Coded {
+                                    code: "binary_incompatible",
+                                    message: format!("{}: {why}", item.name),
+                                })
+                            })?;
+                        }
                     }
                     StrassenFileKind::Library => {
                         let check = if item.name == platform::release::STRASSEN_APPLE_METALLIB {
