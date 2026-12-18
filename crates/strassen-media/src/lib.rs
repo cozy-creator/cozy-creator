@@ -108,8 +108,9 @@ pub use mux::{
 #[cfg(feature = "ffmpeg")]
 pub use mux::{
     DecodedAudioStereoF32, DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4Probe, Mp4Reader,
-    Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange, ffmpeg_available,
-    ffmpeg_input_args, ffmpeg_picture_demuxer, ffprobe_available, splice_mp4_packet_copy,
+    Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
+    apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
+    ffmpeg_picture_demuxer, ffprobe_available, splice_mp4_packet_copy,
 };
 pub use rational::Rational;
 pub use resize::{
@@ -118,7 +119,8 @@ pub use resize::{
     resize_area_chw_f32, resize_bicubic_interleaved_f32, resize_bilinear_rgb8,
     resize_cover_crop_bicubic_interleaved_f32, resize_cover_crop_lanczos3_chw_f32,
     resize_cover_crop_plane_u8, resize_cover_crop_rgb8, resize_cover_crop_rgba8,
-    resize_lanczos3_chw_f32, resize_lanczos3_plane_u8, resize_lanczos3_rgb8, restore_rgb_u8,
+    resize_lanczos3_chw_f32, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,
+    resize_lanczos_rgba8_premultiplied, restore_rgb_u8,
 };
 pub use tiling::{
     CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, TileGridPlan,

@@ -562,15 +562,20 @@ impl QwenVlmRequest {
     /// Clean raw model decode text according to `self.thinking`.
     pub fn postprocess_output(&self, raw: &str) -> String {
         if !self.thinking {
-            if raw.contains("<think>") || raw.contains("</think>") {
+            if raw.contains("<think>")
+                || raw.contains("</think>")
+                || raw.contains("<|channel>thought")
+                || raw.contains("<channel|>")
+            {
                 return strip_thinking(raw).to_owned();
             }
             return raw.to_owned();
         }
-        // When `thinking == true`, the prompt pre-opened `<think>\n`. If the model closed
-        // `</think>`, return the final answer; if token budget ran out mid-thought, preserve
-        // the raw text rather than silently returning an empty string.
-        if raw.contains("</think>") {
+        // When `thinking == true`, the prompt pre-opened `<think>` (or Gemma-4 emits
+        // `<|channel>thought...<channel|>`). If the model closed its reasoning block, return
+        // the final answer; if token budget ran out mid-thought, preserve the raw text rather
+        // than silently returning an empty string.
+        if raw.contains("</think>") || raw.contains("<channel|>") {
             strip_thinking(raw).to_owned()
         } else {
             raw.to_owned()
@@ -843,8 +848,15 @@ impl ThinkStreamFilter {
             return delta.to_owned();
         }
         self.pending.push_str(delta);
-        if let Some(end_idx) = self.pending.find("</think>") {
-            let after = self.pending[end_idx + "</think>".len()..].to_owned();
+        let close_match = [
+            ("</think>", "</think>".len()),
+            ("<channel|>", "<channel|>".len()),
+        ]
+        .into_iter()
+        .filter_map(|(tag, len)| self.pending.find(tag).map(|idx| (idx, len)))
+        .min_by_key(|&(idx, _)| idx);
+        if let Some((end_idx, tag_len)) = close_match {
+            let after = self.pending[end_idx + tag_len..].to_owned();
             self.pending.clear();
             self.in_think = false;
             let trimmed = after.trim_start();
@@ -2777,6 +2789,13 @@ mod tests {
         let mut unclosed = ThinkStreamFilter::new(true);
         assert_eq!(unclosed.push("still thinking"), "");
         assert_eq!(unclosed.finish(), "still thinking");
+
+        // Gemma-4 `<|channel>thought...<channel|>` streaming filter parity.
+        let mut gemma_filter = ThinkStreamFilter::new(true);
+        assert_eq!(gemma_filter.push("<|channel>thought\nstep 1<chan"), "");
+        assert_eq!(gemma_filter.push("nel|>\nFinal"), "Final");
+        assert_eq!(gemma_filter.push(" answer"), " answer");
+        assert_eq!(gemma_filter.finish(), "");
     }
 
     #[test]

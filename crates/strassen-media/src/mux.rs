@@ -850,26 +850,6 @@ pub(crate) fn ffmpeg_file_arg(path: &Path) -> Result<OsString> {
 }
 
 #[cfg(feature = "ffmpeg")]
-fn format_concat_entry(path: &Path) -> Result<String> {
-    validate_local_path_no_nul(path)?;
-    let abs = fs::canonicalize(path)?;
-    let s = abs.to_str().ok_or_else(|| {
-        MediaError::Config(format!(
-            "concat path {:?} is not valid UTF-8 for ffmpeg concat demuxer",
-            abs
-        ))
-    })?;
-    if s.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
-        return Err(MediaError::Config(format!(
-            "concat path {:?} contains forbidden newline/CR/NUL character",
-            abs
-        )));
-    }
-    let escaped = s.replace('\'', "'\\''");
-    Ok(format!("file '{escaped}'\n"))
-}
-
-#[cfg(feature = "ffmpeg")]
 fn comparable_path_key(path: &Path) -> Result<PathBuf> {
     validate_local_path_no_nul(path)?;
     if let Ok(canon) = fs::canonicalize(path) {
@@ -1043,6 +1023,11 @@ pub struct Mp4StreamWriterConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Optional exact rational frame rate `(num, den)` (e.g. `(30000, 1001)` for 29.97 fps or
+    /// `(24000, 1001)` for 23.976 fps). When `Some((num, den))`, overrides integer `fps` and
+    /// emits `-r {num}/{den}` to `ffmpeg` so fractional rates never drift against audio.
+    #[serde(default)]
+    pub fps_rational: Option<(u32, u32)>,
     /// Optional explicit H.264 GOP / keyframe interval (`Some(1)` for all-intra + `-bf 0`).
     pub keyframe_interval: Option<u32>,
     /// `libx264` CRF quality target (default `18`).
@@ -1068,6 +1053,7 @@ impl Mp4StreamWriterConfig {
             width,
             height,
             fps: 24,
+            fps_rational: None,
             keyframe_interval: None,
             crf: 18,
             preset: "medium".into(),
@@ -1109,7 +1095,24 @@ impl Mp4StreamWriterConfig {
 
     pub fn with_fps(mut self, fps: u32) -> Self {
         self.fps = fps;
+        self.fps_rational = None;
         self
+    }
+
+    /// Configure an exact rational frame rate `(num, den)` (e.g. `(30000, 1001)` for 29.97 fps).
+    pub fn with_fps_rational(mut self, num: u32, den: u32) -> Self {
+        self.fps_rational = Some((num, den));
+        if num > 0 && den > 0 {
+            self.fps = ((f64::from(num) / f64::from(den)).round() as u32).max(1);
+        }
+        self
+    }
+
+    fn ffmpeg_fps_arg(&self) -> String {
+        match self.fps_rational {
+            Some((num, den)) => format!("{num}/{den}"),
+            None => self.fps.to_string(),
+        }
     }
 
     pub fn with_crf(mut self, crf: u8) -> Self {
@@ -1138,7 +1141,13 @@ impl Mp4StreamWriterConfig {
                 self.width, self.height
             )));
         }
-        if self.fps == 0 {
+        if let Some((num, den)) = self.fps_rational {
+            if num == 0 || den == 0 {
+                return Err(MediaError::Config(format!(
+                    "MP4 fps_rational ({num}/{den}) must have positive numerator and denominator"
+                )));
+            }
+        } else if self.fps == 0 {
             return Err(MediaError::Config("MP4 fps must be positive".into()));
         }
         if let Some(0) = self.keyframe_interval {
@@ -1227,6 +1236,7 @@ impl Mp4StreamWriter {
             (config.output_path.clone(), None, None, None, None)
         };
 
+        let fps_arg = config.ffmpeg_fps_arg();
         let target_arg = ffmpeg_file_arg(&video_target)?;
         let mut cmd = Command::new(&ffmpeg_bin);
         cmd.args([
@@ -1242,7 +1252,7 @@ impl Mp4StreamWriter {
             "-s:v",
         ])
         .arg(format!("{}x{}", config.width, config.height))
-        .args(["-r", &config.fps.to_string(), "-i", "pipe:0", "-an"]);
+        .args(["-r", &fps_arg, "-i", "pipe:0", "-an"]);
 
         // Exact BT.709 color conversion + explicit container/VUI color signaling.
         let (vf_range, range_flag) = match config.color_range {
@@ -1536,12 +1546,214 @@ impl Drop for Mp4StreamWriter {
 }
 
 // ============================================================================
-// Hardened Packet-Copy MP4 Splicer (`splice_mp4_packet_copy`)
+// Single-Frame H.264 Conditioning CRF Roundtrip (`apply_image_conditioning_crf_rgb8`)
+// ============================================================================
+
+/// Re-compress a single RGB8 conditioning still through single-frame `libx264` (`-preset veryfast`,
+/// `-crf <crf>`, `-pix_fmt yuv420p`) and decode it back to RGB8, matching Lightricks `ltx-pipelines`
+/// `media_io.preprocess` / Diffusers `ltx2/utils.py::apply_image_conditioning_crf`.
+///
+/// `crf == 0` skips re-compression and returns a copy of `rgb`. Odd dimensions are replicate-padded
+/// by 1 pixel on the right/bottom edge for `yuv420p` compatibility and cropped back on decode.
+#[cfg(feature = "ffmpeg")]
+pub fn apply_image_conditioning_crf_rgb8(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    crf: u8,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            MediaError::Geometry("apply_image_conditioning_crf_rgb8 size overflow".into())
+        })?;
+    if width == 0 || height == 0 || rgb.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "apply_image_conditioning_crf_rgb8 invalid dims: {width}x{height} (len={})",
+            rgb.len()
+        )));
+    }
+    if crf == 0 {
+        return Ok(rgb.to_vec());
+    }
+
+    let enc_w = width
+        .checked_add(width & 1)
+        .ok_or_else(|| MediaError::Geometry("apply_image_conditioning_crf_rgb8 width overflow".into()))?;
+    let enc_h = height
+        .checked_add(height & 1)
+        .ok_or_else(|| MediaError::Geometry("apply_image_conditioning_crf_rgb8 height overflow".into()))?;
+    let padded_storage: Vec<u8>;
+    let enc_rgb: &[u8] = if enc_w == width && enc_h == height {
+        rgb
+    } else {
+        let w = width as usize;
+        let h = height as usize;
+        let ew = enc_w as usize;
+        let eh = enc_h as usize;
+        let padded_len = ew
+            .checked_mul(eh)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| {
+                MediaError::Geometry("apply_image_conditioning_crf_rgb8 padded size overflow".into())
+            })?;
+        let mut buf = vec![0u8; padded_len];
+        for y in 0..eh {
+            let sy = y.min(h - 1);
+            let src_row = &rgb[sy * w * 3..(sy + 1) * w * 3];
+            let dst_row = &mut buf[y * ew * 3..(y + 1) * ew * 3];
+            dst_row[..w * 3].copy_from_slice(src_row);
+            if ew > w {
+                let last_px = &src_row[(w - 1) * 3..w * 3];
+                dst_row[w * 3..ew * 3].copy_from_slice(last_px);
+            }
+        }
+        padded_storage = buf;
+        &padded_storage
+    };
+
+    let work_dir = TempDirGuard::create_private(&std::env::temp_dir(), "crf")?;
+    let mp4_path = work_dir.path().join("cond.mp4");
+    let mp4_arg = ffmpeg_file_arg(&mp4_path)?;
+
+    let mut enc = Command::new("ffmpeg");
+    enc.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s:v",
+    ])
+    .arg(format!("{enc_w}x{enc_h}"))
+    .args([
+        "-r",
+        "1",
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        &crf.to_string(),
+        "-pix_fmt",
+        "yuv420p",
+        "-frames:v",
+        "1",
+    ])
+    .arg(&mp4_arg)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut child = enc.spawn().map_err(|e| {
+        MediaError::Runtime(format!(
+            "failed to spawn ffmpeg for conditioning CRF encode: {e}"
+        ))
+    })?;
+    let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let r = stdin.write_all(enc_rgb).and_then(|()| stdin.flush());
+        drop(stdin);
+        r
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_thread {
+            let _ = h.join();
+        }
+        return Err(MediaError::Runtime(
+            "ffmpeg conditioning CRF stdin pipe unavailable".into(),
+        ));
+    };
+    let status = child.wait()?;
+    let stderr_bytes = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if let Err(err) = write_res
+        && err.kind() != ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
+    }
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(MediaError::Runtime(format!(
+            "ffmpeg conditioning CRF encode failed ({status}): {}",
+            stderr.trim()
+        )));
+    }
+
+    let mut dec = Command::new("ffmpeg");
+    dec.args([
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+    ])
+    .arg(&mp4_arg)
+    .args([
+        "-frames:v",
+        "1",
+        "-sws_flags",
+        "bicubic+accurate_rnd+full_chroma_int",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "pam",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+
+    let max_stdout = ((enc_w as u64).saturating_mul(enc_h as u64).saturating_mul(3))
+        .saturating_add(1024);
+    let pam_bytes =
+        run_ffmpeg_stdout_bounded(dec, max_stdout, "ffmpeg conditioning CRF decode")?;
+    drop(work_dir);
+
+    let (dec_w, dec_h, dec_rgb) =
+        crate::image::try_decode_pam_p7(&pam_bytes, 3).ok_or_else(|| {
+            MediaError::Runtime(format!(
+                "ffmpeg conditioning CRF decode returned invalid PAM ({} bytes)",
+                pam_bytes.len()
+            ))
+        })?;
+    if dec_w != enc_w || dec_h != enc_h {
+        return Err(MediaError::Runtime(format!(
+            "ffmpeg conditioning CRF decode returned {dec_w}x{dec_h}, expected {enc_w}x{enc_h}"
+        )));
+    }
+    if enc_w == width && enc_h == height {
+        return Ok(dec_rgb);
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let ew = enc_w as usize;
+    let mut cropped = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let row = &dec_rgb[y * ew * 3..y * ew * 3 + w * 3];
+        cropped.extend_from_slice(row);
+    }
+    Ok(cropped)
+}
+
+// ============================================================================
+// Hardened Frame-Exact MP4 Splicer (`splice_mp4_packet_copy`)
 // ============================================================================
 
 /// Splice `replacement_mp4` into `source_mp4` over frame window `[start_frame, end_frame)` at
-/// `fps`, packet-copying outside regions (`[0, start_frame)` and `[end_frame, EOF)`) via
-/// `ffmpeg -c copy` with continuous PTS and hardened path/symlink/`0o700` temp dir guards.
+/// `fps` with frame-exact `trim`/`atrim` boundaries and normalized BT.709 H.264/AAC encoding
+/// (eliminating long-GOP keyframe pre-roll repeats and cross-encoder SPS/PPS mismatches).
 #[cfg(feature = "ffmpeg")]
 pub fn splice_mp4_packet_copy(
     source_mp4: &Path,
@@ -1579,7 +1791,7 @@ pub fn splice_mp4_packet_copy(
     }
 
     let src_probe = Mp4Reader::probe(source_mp4)?;
-    let _rep_probe = Mp4Reader::probe(replacement_mp4)?;
+    let rep_probe = Mp4Reader::probe(replacement_mp4)?;
 
     let parent = output_mp4
         .parent()
@@ -1587,94 +1799,213 @@ pub fn splice_mp4_packet_copy(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let work_dir = TempDirGuard::create_private(parent, "splice")?;
-    let mut parts: Vec<PathBuf> = Vec::new();
-    let src_arg = ffmpeg_file_arg(source_mp4)?;
-
-    if start_frame > 0 {
-        let prefix_path = work_dir.path().join("prefix.mp4");
-        let prefix_arg = ffmpeg_file_arg(&prefix_path)?;
-        let start_ts = OsString::from(format!("{:.9}", f64::from(start_frame) / f64::from(fps)));
-        run_ffmpeg_checked(&[
-            OsStr::new("-y"),
-            OsStr::new("-loglevel"),
-            OsStr::new("error"),
-            OsStr::new("-protocol_whitelist"),
-            OsStr::new("file"),
-            OsStr::new("-i"),
-            src_arg.as_os_str(),
-            OsStr::new("-t"),
-            start_ts.as_os_str(),
-            OsStr::new("-c"),
-            OsStr::new("copy"),
-            OsStr::new("-avoid_negative_ts"),
-            OsStr::new("make_zero"),
-            prefix_arg.as_os_str(),
-        ])?;
-        parts.push(prefix_path);
-    }
-
-    parts.push(fs::canonicalize(replacement_mp4)?);
-
-    let total_frames = src_probe.frame_count.unwrap_or(0) as u32;
-    if total_frames == 0 || end_frame < total_frames {
-        let suffix_path = work_dir.path().join("suffix.mp4");
-        let suffix_arg = ffmpeg_file_arg(&suffix_path)?;
-        let end_ts = OsString::from(format!("{:.9}", f64::from(end_frame) / f64::from(fps)));
-        run_ffmpeg_checked(&[
-            OsStr::new("-y"),
-            OsStr::new("-loglevel"),
-            OsStr::new("error"),
-            OsStr::new("-protocol_whitelist"),
-            OsStr::new("file"),
-            OsStr::new("-ss"),
-            end_ts.as_os_str(),
-            OsStr::new("-i"),
-            src_arg.as_os_str(),
-            OsStr::new("-c"),
-            OsStr::new("copy"),
-            OsStr::new("-avoid_negative_ts"),
-            OsStr::new("make_zero"),
-            suffix_arg.as_os_str(),
-        ])?;
-        if fs::metadata(&suffix_path).is_ok_and(|m| m.len() > 0) {
-            parts.push(suffix_path);
-        }
-    }
-
-    let list_path = work_dir.path().join("concat.txt");
+    let target_w = rep_probe.width;
+    let target_h = rep_probe.height;
+    let range_flag = match rep_probe
+        .color_range
+        .as_deref()
+        .or(src_probe.color_range.as_deref())
     {
-        let mut f = create_new_file_no_follow(&list_path)?;
-        for p in &parts {
-            let line = format_concat_entry(p)?;
-            f.write_all(line.as_bytes())?;
-        }
-        f.flush()?;
+        Some("pc") => "pc",
+        _ => "tv",
+    };
+    let vf_range = if range_flag == "pc" { "full" } else { "limited" };
+
+    let has_prefix = start_frame > 0;
+    let has_suffix = src_probe
+        .frame_count
+        .is_none_or(|total| u64::from(end_frame) < total);
+
+    let v_norm = format!(
+        "setpts=PTS-STARTPTS,scale=w={target_w}:h={target_h}:flags=lanczos+accurate_rnd+full_chroma_int:out_range={vf_range}:out_color_matrix=bt709,setsar=1,format=yuv420p"
+    );
+
+    let mut fc = String::new();
+    let (pre_v_in, suf_v_in) = if has_prefix && has_suffix {
+        fc.push_str("[0:v]split=2[sp][ss];");
+        ("[sp]", "[ss]")
+    } else {
+        ("[0:v]", "[0:v]")
+    };
+
+    let mut v_labels: Vec<String> = Vec::with_capacity(3);
+    if has_prefix {
+        let lbl = format!("[v{}]", v_labels.len());
+        fc.push_str(&format!(
+            "{pre_v_in}trim=start_frame=0:end_frame={start_frame},{v_norm}{lbl};"
+        ));
+        v_labels.push(lbl);
+    }
+    {
+        let lbl = format!("[v{}]", v_labels.len());
+        fc.push_str(&format!("[1:v]{v_norm}{lbl};"));
+        v_labels.push(lbl);
+    }
+    if has_suffix {
+        let lbl = format!("[v{}]", v_labels.len());
+        fc.push_str(&format!(
+            "{suf_v_in}trim=start_frame={end_frame},{v_norm}{lbl};"
+        ));
+        v_labels.push(lbl);
     }
 
-    let list_arg = ffmpeg_file_arg(&list_path)?;
+    let v_map = if v_labels.len() == 1 {
+        fc.pop(); // strip trailing ';'
+        v_labels[0].clone()
+    } else {
+        for lbl in &v_labels {
+            fc.push_str(lbl);
+        }
+        fc.push_str(&format!("concat=n={}:v=1:a=0[vout]", v_labels.len()));
+        "[vout]".to_owned()
+    };
+
+    let any_audio = src_probe.has_audio || rep_probe.has_audio;
+    let a_map = if any_audio {
+        fc.push(';');
+        let sr = rep_probe
+            .audio_sample_rate
+            .or(src_probe.audio_sample_rate)
+            .unwrap_or(48_000);
+        let a_fmt = format!(
+            "asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates={sr}:channel_layouts=stereo"
+        );
+        let (pre_a_in, suf_a_in) = if src_probe.has_audio && has_prefix && has_suffix {
+            fc.push_str("[0:a]asplit=2[ap][as];");
+            ("[ap]", "[as]")
+        } else {
+            ("[0:a]", "[0:a]")
+        };
+        let mut a_labels: Vec<String> = Vec::with_capacity(3);
+        if has_prefix {
+            let lbl = format!("[a{}]", a_labels.len());
+            let start_s = f64::from(start_frame) / f64::from(fps);
+            if src_probe.has_audio {
+                fc.push_str(&format!(
+                    "{pre_a_in}atrim=start=0:end={start_s:.9},{a_fmt}{lbl};"
+                ));
+            } else {
+                fc.push_str(&format!(
+                    "anullsrc=r={sr}:cl=stereo,atrim=0:{start_s:.9},{a_fmt}{lbl};"
+                ));
+            }
+            a_labels.push(lbl);
+        }
+        {
+            let lbl = format!("[a{}]", a_labels.len());
+            if rep_probe.has_audio {
+                fc.push_str(&format!("[1:a]{a_fmt}{lbl};"));
+            } else {
+                let rep_dur = rep_probe
+                    .duration_secs
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or_else(|| f64::from(end_frame - start_frame) / f64::from(fps));
+                fc.push_str(&format!(
+                    "anullsrc=r={sr}:cl=stereo,atrim=0:{rep_dur:.9},{a_fmt}{lbl};"
+                ));
+            }
+            a_labels.push(lbl);
+        }
+        if has_suffix {
+            let lbl = format!("[a{}]", a_labels.len());
+            let end_s = f64::from(end_frame) / f64::from(fps);
+            if src_probe.has_audio {
+                fc.push_str(&format!(
+                    "{suf_a_in}atrim=start={end_s:.9},{a_fmt}{lbl};"
+                ));
+            } else {
+                let min_dur = 1.0 / f64::from(fps);
+                let suffix_dur = src_probe
+                    .duration_secs
+                    .filter(|d| d.is_finite())
+                    .map(|d| (d - end_s).max(min_dur))
+                    .or_else(|| {
+                        src_probe.frame_count.map(|t| {
+                            (t.saturating_sub(u64::from(end_frame)) as f64 / f64::from(fps))
+                                .max(min_dur)
+                        })
+                    })
+                    .unwrap_or(min_dur);
+                fc.push_str(&format!(
+                    "anullsrc=r={sr}:cl=stereo,atrim=0:{suffix_dur:.9},{a_fmt}{lbl};"
+                ));
+            }
+            a_labels.push(lbl);
+        }
+
+        if a_labels.len() == 1 {
+            fc.pop(); // strip trailing ';'
+            Some(a_labels[0].clone())
+        } else {
+            for lbl in &a_labels {
+                fc.push_str(lbl);
+            }
+            fc.push_str(&format!("concat=n={}:v=0:a=1[aout]", a_labels.len()));
+            Some("[aout]".to_owned())
+        }
+    } else {
+        None
+    };
+
+    let src_arg = ffmpeg_file_arg(source_mp4)?;
+    let rep_arg = ffmpeg_file_arg(replacement_mp4)?;
     let out_arg = ffmpeg_file_arg(output_mp4)?;
-    run_ffmpeg_checked(&[
+    let fps_str = fps.to_string();
+
+    let mut args: Vec<&OsStr> = vec![
         OsStr::new("-y"),
         OsStr::new("-loglevel"),
         OsStr::new("error"),
         OsStr::new("-protocol_whitelist"),
         OsStr::new("file"),
-        OsStr::new("-f"),
-        OsStr::new("concat"),
-        OsStr::new("-safe"),
-        OsStr::new("0"),
         OsStr::new("-i"),
-        list_arg.as_os_str(),
-        OsStr::new("-c"),
-        OsStr::new("copy"),
+        src_arg.as_os_str(),
+        OsStr::new("-i"),
+        rep_arg.as_os_str(),
+        OsStr::new("-filter_complex"),
+        OsStr::new(&fc),
+        OsStr::new("-map"),
+        OsStr::new(&v_map),
+    ];
+    if let Some(ref am) = a_map {
+        args.push(OsStr::new("-map"));
+        args.push(OsStr::new(am));
+    }
+    args.extend_from_slice(&[
+        OsStr::new("-c:v"),
+        OsStr::new("libx264"),
+        OsStr::new("-preset"),
+        OsStr::new("veryfast"),
+        OsStr::new("-crf"),
+        OsStr::new("18"),
+        OsStr::new("-pix_fmt"),
+        OsStr::new("yuv420p"),
+        OsStr::new("-colorspace"),
+        OsStr::new("bt709"),
+        OsStr::new("-color_primaries"),
+        OsStr::new("bt709"),
+        OsStr::new("-color_trc"),
+        OsStr::new("bt709"),
+        OsStr::new("-color_range"),
+        OsStr::new(range_flag),
+        OsStr::new("-r"),
+        OsStr::new(&fps_str),
+    ]);
+    if a_map.is_some() {
+        args.extend_from_slice(&[
+            OsStr::new("-c:a"),
+            OsStr::new("aac"),
+            OsStr::new("-b:a"),
+            OsStr::new("192k"),
+        ]);
+    }
+    args.extend_from_slice(&[
         OsStr::new("-movflags"),
         OsStr::new("+faststart"),
         out_arg.as_os_str(),
-    ])?;
+    ]);
 
-    drop(work_dir);
-    Ok(())
+    run_ffmpeg_checked(&args)
 }
 
 // ============================================================================
@@ -1687,6 +2018,11 @@ pub fn splice_mp4_packet_copy(
 pub struct Mp4Probe {
     pub width: u32,
     pub height: u32,
+    /// Clockwise display rotation in degrees (`0`, `90`, `180`, or `270`) parsed from the
+    /// video stream's `Display Matrix` side data (or legacy `tags.rotate`). `width` and `height`
+    /// already reflect post-rotation (and square-pixel SAR) display dimensions.
+    #[serde(default)]
+    pub rotation_deg: i32,
     pub fps_num: u32,
     pub fps_den: u32,
     pub frame_count: Option<u64>,
@@ -1751,8 +2087,13 @@ pub struct Mp4Reader;
 #[cfg(feature = "ffmpeg")]
 impl Mp4Reader {
     /// Probe container & stream metadata via `ffprobe` (hardened: `-protocol_whitelist file`,
-    /// explicit `file:<path>`, symlink rejected).
+    /// explicit `file:<path>`, symlink rejected). Returns post-rotation (and square-pixel SAR)
+    /// display `width`/`height` along with normalized clockwise `rotation_deg`.
     pub fn probe(path: &Path) -> Result<Mp4Probe> {
+        Self::probe_internal(path).map(|(probe, _)| probe)
+    }
+
+    fn probe_internal(path: &Path) -> Result<(Mp4Probe, bool)> {
         validate_local_path_no_nul(path)?;
         reject_if_symlink(path)?;
         let file_arg = ffmpeg_file_arg(path)?;
@@ -1799,18 +2140,40 @@ impl Mp4Reader {
             .iter()
             .find(|s| s["codec_type"].as_str() == Some("audio"));
 
-        let width = video["width"]
+        let coded_width = video["width"]
             .as_u64()
             .ok_or_else(|| MediaError::Runtime("video stream missing width".into()))?
             as u32;
-        let height = video["height"]
+        let coded_height = video["height"]
             .as_u64()
             .ok_or_else(|| MediaError::Runtime("video stream missing height".into()))?
             as u32;
+        let rotation_deg = parse_stream_rotation_cw(video);
+        let swaps_axes = rotation_deg == 90 || rotation_deg == 270;
+        let (rot_w, rot_h) = if swaps_axes {
+            (coded_height, coded_width)
+        } else {
+            (coded_width, coded_height)
+        };
+        let (width, height, non_square_sar) =
+            match parse_sar_pair(video["sample_aspect_ratio"].as_str()) {
+                Some((sar_n, sar_d)) if sar_n != sar_d => {
+                    let (eff_n, eff_d) = if swaps_axes {
+                        (sar_d, sar_n)
+                    } else {
+                        (sar_n, sar_d)
+                    };
+                    let scaled_w = ((f64::from(rot_w) * f64::from(eff_n) / f64::from(eff_d))
+                        .round() as u32)
+                        .max(1);
+                    (scaled_w, rot_h, scaled_w != rot_w)
+                }
+                _ => (rot_w, rot_h, false),
+            };
 
         let rate_str = video["avg_frame_rate"]
             .as_str()
-            .filter(|&r| r != "0/0")
+            .filter(|&r| r != "0/0" && !r.starts_with("0/"))
             .or_else(|| video["r_frame_rate"].as_str())
             .unwrap_or("24/1");
         let (fps_num, fps_den) = parse_rate_pair(rate_str);
@@ -1853,42 +2216,49 @@ impl Mp4Reader {
             .and_then(|a| a["channels"].as_u64())
             .map(|c| c as u16);
 
-        Ok(Mp4Probe {
-            width,
-            height,
-            fps_num,
-            fps_den,
-            frame_count,
-            duration_secs,
-            has_audio: audio.is_some(),
-            audio_sample_rate,
-            audio_channels,
-            color_space: video["color_space"].as_str().map(str::to_owned),
-            color_range: video["color_range"].as_str().map(str::to_owned),
-            metadata,
-        })
+        Ok((
+            Mp4Probe {
+                width,
+                height,
+                rotation_deg,
+                fps_num,
+                fps_den,
+                frame_count,
+                duration_secs,
+                has_audio: audio.is_some(),
+                audio_sample_rate,
+                audio_channels,
+                color_space: video["color_space"].as_str().map(str::to_owned),
+                color_range: video["color_range"].as_str().map(str::to_owned),
+                metadata,
+            },
+            non_square_sar,
+        ))
     }
 
-    /// Decode RGB8 video frames starting at `start_frame` (up to `max_frames` if `Some`).
-    pub fn read_video_frames_rgb8(
+    /// Probe container metadata and decode RGB8 video frames starting at `start_frame` (up to
+    /// `max_frames` if `Some`), applying display-matrix rotation and square-pixel SAR via PAM
+    /// frame headers so frame strides can never silently mismatch decoded dimensions.
+    pub fn probe_and_read_video_frames_rgb8(
         path: &Path,
         start_frame: usize,
         max_frames: Option<usize>,
-    ) -> Result<DecodedVideoRgb8> {
-        let probe = Self::probe(path)?;
+    ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
+        let (mut probe, non_square_sar) = Self::probe_internal(path)?;
         if max_frames == Some(0) {
-            return Ok(DecodedVideoRgb8 {
-                width: probe.width,
-                height: probe.height,
-                frame_count: 0,
-                data: Vec::new(),
-            });
+            let (width, height) = (probe.width, probe.height);
+            return Ok((
+                probe,
+                DecodedVideoRgb8 {
+                    width,
+                    height,
+                    frame_count: 0,
+                    data: Vec::new(),
+                },
+            ));
         }
-        let pixel_count = crate::image::check_pixel_limit(
-            probe.width,
-            probe.height,
-            &path.display().to_string(),
-        )?;
+        let label = path.display().to_string();
+        let pixel_count = crate::image::check_pixel_limit(probe.width, probe.height, &label)?;
         let frame_bytes = pixel_count
             .checked_mul(3)
             .ok_or_else(|| MediaError::Geometry("decoded RGB8 frame size overflow".into()))?;
@@ -1896,6 +2266,8 @@ impl Mp4Reader {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-loglevel", "error", "-nostdin"])
             .args(&input_args);
+
+        let mut vf_parts: Vec<String> = Vec::new();
         if start_frame > 0 {
             let end_expr = match max_frames {
                 Some(n) => {
@@ -1911,31 +2283,62 @@ impl Mp4Reader {
                 }
                 None => format!("gte(n\\,{start_frame})"),
             };
-            cmd.args(["-vf", &format!("select='{end_expr}'"), "-vsync", "0"]);
+            vf_parts.push(format!("select='{end_expr}'"));
+        }
+        if non_square_sar {
+            vf_parts.push(format!(
+                "scale=w={}:h={}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1",
+                probe.width, probe.height
+            ));
+        }
+        if !vf_parts.is_empty() {
+            cmd.args(["-vf", &vf_parts.join(",")]);
+        }
+        if start_frame > 0 {
+            cmd.args(["-vsync", "0"]);
         } else if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+        cmd.args([
+            "-sws_flags",
+            "bicubic+accurate_rnd+full_chroma_int",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "pam",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
 
-        // Bound stdout to the frames requested (or probed frame count when max_frames is None).
-        let expected_frames = max_frames
-            .or_else(|| probe.frame_count.filter(|&n| n > 0).map(|n| n as usize))
-            .unwrap_or(10_000);
-        let max_stdout = (frame_bytes as u64).saturating_mul(expected_frames.max(1) as u64);
-        let data = run_ffmpeg_stdout_bounded(cmd, max_stdout, "ffmpeg video decode")?;
-        if frame_bytes == 0 || !data.len().is_multiple_of(frame_bytes) {
-            return Err(MediaError::Runtime(format!(
-                "decoded RGB8 byte len {} is not a multiple of frame_bytes {frame_bytes}",
-                data.len()
-            )));
+        // Bound stdout to the frames requested (plus PAM header headroom per frame).
+        let expected_frames = match max_frames {
+            Some(n) => n.max(1),
+            None => probe
+                .frame_count
+                .filter(|&n| n > 0)
+                .map(|n| (n as usize).saturating_add(8))
+                .unwrap_or(10_000),
+        };
+        let max_stdout = (frame_bytes as u64)
+            .saturating_add(256)
+            .saturating_mul(expected_frames as u64);
+        let raw_pam = run_ffmpeg_stdout_bounded(cmd, max_stdout, "ffmpeg video decode")?;
+        let decoded = parse_pam_rgb24_stream(&raw_pam, probe.width, probe.height, &label)?;
+        if decoded.frame_count > 0 {
+            probe.width = decoded.width;
+            probe.height = decoded.height;
         }
-        let frame_count = data.len() / frame_bytes;
-        Ok(DecodedVideoRgb8 {
-            width: probe.width,
-            height: probe.height,
-            frame_count,
-            data,
-        })
+        Ok((probe, decoded))
+    }
+
+    /// Decode RGB8 video frames starting at `start_frame` (up to `max_frames` if `Some`).
+    pub fn read_video_frames_rgb8(
+        path: &Path,
+        start_frame: usize,
+        max_frames: Option<usize>,
+    ) -> Result<DecodedVideoRgb8> {
+        Self::probe_and_read_video_frames_rgb8(path, start_frame, max_frames).map(|(_, v)| v)
     }
 
     /// Decode the audio track as planar stereo F32 PCM resampled to `sample_rate` Hz
@@ -2010,10 +2413,187 @@ impl Mp4Reader {
     }
 }
 
+/// Extract clockwise rotation in `{0, 90, 180, 270}` from ffprobe's video stream JSON.
+///
+/// FFmpeg's `Display Matrix` side data reports counter-clockwise rotation (`-90` means rotate
+/// 90° clockwise to stand upright), while legacy `tags.rotate` reports clockwise degrees.
+#[cfg(feature = "ffmpeg")]
+fn parse_stream_rotation_cw(video: &serde_json::Value) -> i32 {
+    let normalize_cw = |deg: f64| -> i32 {
+        if !deg.is_finite() {
+            return 0;
+        }
+        let rounded = deg.round() as i64;
+        let q = (rounded.saturating_add(45).rem_euclid(360) / 90) * 90;
+        (q % 360) as i32
+    };
+    if let Some(side_data) = video["side_data_list"].as_array() {
+        for entry in side_data {
+            let is_dm = entry["side_data_type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Display Matrix"));
+            if is_dm
+                && let Some(rot) = entry["rotation"]
+                    .as_f64()
+                    .or_else(|| entry["rotation"].as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            {
+                return normalize_cw(-rot);
+            }
+        }
+    }
+    if let Some(tag_rot) = video["tags"]["rotate"]
+        .as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .or_else(|| video["tags"]["rotate"].as_f64())
+    {
+        return normalize_cw(tag_rot);
+    }
+    0
+}
+
+#[cfg(feature = "ffmpeg")]
+fn parse_sar_pair(raw: Option<&str>) -> Option<(u32, u32)> {
+    let s = raw?.trim();
+    let (a, b) = s.split_once(':')?;
+    let num = a.trim().parse::<u32>().ok()?;
+    let den = b.trim().parse::<u32>().ok()?;
+    (num > 0 && den > 0).then_some((num, den))
+}
+
+/// Parse a concatenated stream of binary PAM (`P7`, `DEPTH 3`, `MAXVAL 255`) frames into a packed
+/// [`DecodedVideoRgb8`], verifying every frame's dimensions against pixel limits and consistency.
+#[cfg(feature = "ffmpeg")]
+fn parse_pam_rgb24_stream(
+    raw: &[u8],
+    fallback_w: u32,
+    fallback_h: u32,
+    label: &str,
+) -> Result<DecodedVideoRgb8> {
+    if raw.is_empty() {
+        return Ok(DecodedVideoRgb8 {
+            width: fallback_w,
+            height: fallback_h,
+            frame_count: 0,
+            data: Vec::new(),
+        });
+    }
+
+    let mut pos = 0usize;
+    let mut out_dims: Option<(u32, u32, usize)> = None;
+    let mut frame_count = 0usize;
+    let mut data = Vec::with_capacity(raw.len());
+
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        if !rest.starts_with(b"P7\n") && !rest.starts_with(b"P7\r\n") {
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg video decode returned invalid PAM magic at byte offset {pos} for {label}"
+            )));
+        }
+        pos += if rest.starts_with(b"P7\r\n") { 4 } else { 3 };
+        let mut width: Option<u32> = None;
+        let mut height: Option<u32> = None;
+        let mut depth: Option<usize> = None;
+        let mut maxval: Option<u32> = None;
+        let mut saw_endhdr = false;
+
+        while pos < raw.len() {
+            let line_start = pos;
+            let nl_rel = raw[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or_else(|| {
+                    MediaError::Runtime(format!(
+                        "ffmpeg video decode truncated PAM header for {label}"
+                    ))
+                })?;
+            let line_end = pos + nl_rel;
+            pos = line_end + 1;
+            let line = std::str::from_utf8(&raw[line_start..line_end])
+                .map_err(|_| {
+                    MediaError::Runtime(format!(
+                        "ffmpeg video decode returned non-UTF-8 PAM header for {label}"
+                    ))
+                })?
+                .trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == "ENDHDR" {
+                saw_endhdr = true;
+                break;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+                match key {
+                    "WIDTH" => width = val.parse().ok(),
+                    "HEIGHT" => height = val.parse().ok(),
+                    "DEPTH" => depth = val.parse().ok(),
+                    "MAXVAL" => maxval = val.parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+
+        if !saw_endhdr || depth != Some(3) || maxval != Some(255) {
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg video decode returned unsupported PAM header (depth={depth:?}, maxval={maxval:?}) for {label}"
+            )));
+        }
+        let w = width.filter(|&v| v > 0).ok_or_else(|| {
+            MediaError::Runtime(format!("ffmpeg PAM frame missing valid WIDTH for {label}"))
+        })?;
+        let h = height.filter(|&v| v > 0).ok_or_else(|| {
+            MediaError::Runtime(format!("ffmpeg PAM frame missing valid HEIGHT for {label}"))
+        })?;
+
+        let frame_bytes = match out_dims {
+            Some((ew, eh, fb)) => {
+                if w != ew || h != eh {
+                    return Err(MediaError::Runtime(format!(
+                        "ffmpeg video decode changed frame dimensions mid-stream ({ew}x{eh} -> {w}x{h}) for {label}"
+                    )));
+                }
+                fb
+            }
+            None => {
+                let px = crate::image::check_pixel_limit(w, h, label)?;
+                let fb = px.checked_mul(3).ok_or_else(|| {
+                    MediaError::Geometry("decoded PAM RGB8 frame size overflow".into())
+                })?;
+                out_dims = Some((w, h, fb));
+                fb
+            }
+        };
+
+        let end = pos.checked_add(frame_bytes).ok_or_else(|| {
+            MediaError::Geometry("decoded PAM stream offset overflow".into())
+        })?;
+        if end > raw.len() {
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg video decode truncated PAM frame {frame_count} (need {frame_bytes} B, have {} B) for {label}",
+                raw.len() - pos
+            )));
+        }
+        data.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        frame_count += 1;
+    }
+
+    let (width, height, _) = out_dims.unwrap_or((fallback_w, fallback_h, 0));
+    Ok(DecodedVideoRgb8 {
+        width,
+        height,
+        frame_count,
+        data,
+    })
+}
+
 #[cfg(feature = "ffmpeg")]
 fn parse_rate_pair(raw: &str) -> (u32, u32) {
     if let Some((a, b)) = raw.split_once('/')
         && let (Ok(n), Ok(d)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+        && n > 0
         && d > 0
     {
         return (n, d);
@@ -2098,13 +2678,6 @@ mod tests {
             ffmpeg_file_arg(Path::new("-dash.mp4")).unwrap(),
             OsString::from("file:-dash.mp4")
         );
-        let bad_nl = dir.path().join("evil\nfile 'other.mp4'");
-        if File::create(&bad_nl).is_ok() {
-            assert!(
-                format_concat_entry(&bad_nl).is_err(),
-                "newline in concat path must be refused"
-            );
-        }
 
         // Private temp dir must be created with 0o700 on Unix and cleaned up on Drop.
         let guard = TempDirGuard::create_private(dir.path(), "security_test").unwrap();
@@ -2121,6 +2694,45 @@ mod tests {
             !dir_path.exists(),
             "TempDirGuard must remove its directory on Drop"
         );
+
+        // Rotation, SAR, rational FPS, and multi-frame PAM stream parsing work purely in Rust.
+        let dm_90 = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": -90 }]
+        });
+        assert_eq!(parse_stream_rotation_cw(&dm_90), 90);
+        let dm_270 = serde_json::json!({
+            "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": "90" }]
+        });
+        assert_eq!(parse_stream_rotation_cw(&dm_270), 270);
+        let tag_180 = serde_json::json!({ "tags": { "rotate": "180" } });
+        assert_eq!(parse_stream_rotation_cw(&tag_180), 180);
+
+        assert_eq!(parse_sar_pair(Some("4:3")), Some((4, 3)));
+        assert_eq!(parse_sar_pair(Some("0:1")), None);
+        assert_eq!(parse_rate_pair("30000/1001"), (30000, 1001));
+        assert_eq!(parse_rate_pair("0/1"), (24, 1));
+
+        let mut pam_stream = Vec::new();
+        pam_stream.extend_from_slice(
+            b"P7\n# comment line\nMAXVAL 255\nDEPTH 3\nHEIGHT 1\nWIDTH 2\nTUPLTYPE RGB\nENDHDR\n",
+        );
+        pam_stream.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        pam_stream.extend_from_slice(
+            b"P7\r\nWIDTH 2\r\nHEIGHT 1\r\nDEPTH 3\r\nMAXVAL 255\r\nENDHDR\r\n",
+        );
+        pam_stream.extend_from_slice(&[7, 8, 9, 10, 11, 12]);
+        let parsed = parse_pam_rgb24_stream(&pam_stream, 2, 1, "test").unwrap();
+        assert_eq!((parsed.width, parsed.height, parsed.frame_count), (2, 1, 2));
+        assert_eq!(parsed.data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert!(parse_pam_rgb24_stream(&pam_stream[..pam_stream.len() - 1], 2, 1, "trunc").is_err());
+
+        let ntsc = Mp4StreamWriterConfig::new(dir.path().join("ntsc.mp4"), 16, 16)
+            .with_fps_rational(30000, 1001);
+        assert_eq!(ntsc.ffmpeg_fps_arg(), "30000/1001");
+        assert!(ntsc.validate().is_ok());
+        let bad_rat = Mp4StreamWriterConfig::new(dir.path().join("bad.mp4"), 16, 16)
+            .with_fps_rational(0, 1001);
+        assert!(bad_rat.validate().is_err());
     }
 
     #[cfg(feature = "ffmpeg")]
