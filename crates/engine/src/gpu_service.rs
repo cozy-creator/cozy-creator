@@ -5141,7 +5141,7 @@ impl Pool {
         affinity.cold_load_ms = estimate_load_ms(model_bytes, SOONEST_COLD_LOAD_BYTES_PER_SEC);
         affinity.ram_load_ms = estimate_load_ms(model_bytes, SOONEST_RAM_LOAD_BYTES_PER_SEC);
         if self.devices.len() > 1 && affinity.cold_load_ms > 0 {
-            let now_ms = crate::machine::lifecycle::now_ms();
+            let now_ms = crate::machine::lifecycle::now_ms().max(0) as u64;
             let active_lanes: Vec<(String, std::ops::Range<usize>)> = self
                 .lanes
                 .lock()
