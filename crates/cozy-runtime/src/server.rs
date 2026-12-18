@@ -1408,6 +1408,7 @@ fn te_prewarm_headroom_allows(
     true
 }
 
+#[derive(Default)]
 struct PrewarmedConstruction {
     #[allow(dead_code)]
     host: Option<strassen::internal::weights::PrepackedHostWeights>,
@@ -1423,6 +1424,11 @@ struct PrewarmPending {
     cancel: Arc<AtomicBool>,
 }
 
+/// Grace window protecting a prewarmed construction's retained slabs against an out-of-band
+/// queue-empty `Command::Prewarm(default)` cancel racing ahead of `Command::PrepareRequest` /
+/// `Command::Invoke` on the IPC reader thread (Codex §8).
+const PREWARM_HANDOVER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Default)]
 struct PrewarmState {
     generation: u64,
@@ -1436,6 +1442,11 @@ struct PrewarmState {
     retained: BTreeMap<String, PrewarmedConstruction>,
     completed_constructions: BTreeSet<String>,
     resolved_constructions: BTreeSet<String>,
+    /// Requests with an in-flight `PrepareRequest`/`Invoke` handover observed on the IPC reader
+    /// thread (`request_id -> (construction, deadline)`), protecting matching retained slabs from
+    /// racing out-of-band queue-empty cancels without letting a cancelled `PrepareRequest` pin
+    /// retained slabs for the grace window.
+    handover_grace: BTreeMap<String, (String, Instant)>,
     cancel_count: u64,
     worker_spawn_count: u64,
 }
@@ -1481,8 +1492,50 @@ impl BackgroundPrewarmCoordinator {
         *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
     }
 
-    /// Cancel any in-flight or pending background prewarm and drop retained prewarm slabs.
+    /// Record that the IPC reader thread observed a `PrepareRequest` or `Invoke` for
+    /// `(request_id, construction)` so an out-of-band queue-empty `Command::Prewarm` cancel racing
+    /// on the wire does not wipe matching retained slabs before `on_invoke` claims them (Codex §8).
+    fn note_handover(&self, request_id: &str, construction: &str) {
+        if construction.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        state.handover_grace.retain(|_, (_, deadline)| *deadline > now);
+        let key = if request_id.is_empty() {
+            format!("construction:{construction}")
+        } else {
+            request_id.to_owned()
+        };
+        state.handover_grace.insert(
+            key,
+            (construction.to_owned(), now + PREWARM_HANDOVER_GRACE),
+        );
+    }
+
+    /// Clear any active handover grace associated with `request_id` (e.g. when `Command::Cancel`
+    /// arrives or `on_cancel_cleanup` / failed `PrepareRequest` drops a prepared request).
+    fn clear_handover_for_request(&self, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.handover_grace.remove(request_id);
+    }
+
+    /// Cancel any in-flight or pending background prewarm and drop retained prewarm slabs for all
+    /// constructions not currently protected by an active IPC invoke handover.
     fn cancel_and_clear_retained(&self) {
+        self.cancel_and_clear_retained_inner(false);
+    }
+
+    /// Explicit VRAM-pressure cancellation: cancel any in-flight or pending background prewarm,
+    /// clear all active handover grace entries, and immediately drop every retained prewarm slab.
+    fn force_cancel_and_clear_retained(&self) {
+        self.cancel_and_clear_retained_inner(true);
+    }
+
+    fn cancel_and_clear_retained_inner(&self, force: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.pending = None;
@@ -1492,8 +1545,28 @@ impl BackgroundPrewarmCoordinator {
         }
         state.active_construction = None;
         state.active_level = None;
-        state.retained.clear();
-        state.completed_constructions.clear();
+        if force {
+            state.handover_grace.clear();
+            state.retained.clear();
+            state.completed_constructions.clear();
+        } else {
+            let now = Instant::now();
+            state.handover_grace.retain(|_, (_, deadline)| *deadline > now);
+            if state.handover_grace.is_empty() {
+                state.retained.clear();
+                state.completed_constructions.clear();
+            } else {
+                let protected: BTreeSet<String> = state
+                    .handover_grace
+                    .values()
+                    .map(|(construction, _)| construction.clone())
+                    .collect();
+                state.retained.retain(|k, _| protected.contains(k));
+                state
+                    .completed_constructions
+                    .retain(|k| protected.contains(k));
+            }
+        }
         self.cv.notify_all();
     }
 
@@ -1529,10 +1602,11 @@ impl BackgroundPrewarmCoordinator {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.retained.remove(construction);
         state.completed_constructions.remove(construction);
+        state.handover_grace.retain(|_, (c, _)| c != construction);
     }
 
-    /// Drop retained prewarm slabs to relieve host-RAM pressure, optionally preserving slabs
-    /// belonging to `exclude` (e.g. the construction about to be invoked).
+    /// Drop retained prewarm slabs to relieve host-RAM or VRAM pressure, optionally preserving
+    /// slabs belonging to `exclude` (e.g. the construction about to be invoked).
     fn clear_retained_except(&self, exclude: Option<&str>) -> usize {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.retained.len();
@@ -1540,10 +1614,12 @@ impl BackgroundPrewarmCoordinator {
             Some(keep) => {
                 state.retained.retain(|k, _| k == keep);
                 state.completed_constructions.retain(|k| k == keep);
+                state.handover_grace.retain(|_, (c, _)| c == keep);
             }
             None => {
                 state.retained.clear();
                 state.completed_constructions.clear();
+                state.handover_grace.clear();
             }
         }
         before.saturating_sub(state.retained.len())
@@ -1572,6 +1648,7 @@ impl BackgroundPrewarmCoordinator {
         state.retained.remove(construction);
         state.completed_constructions.remove(construction);
         state.resolved_constructions.remove(construction);
+        state.handover_grace.retain(|_, (c, _)| c != construction);
         self.cv.notify_all();
     }
 
@@ -1593,6 +1670,7 @@ impl BackgroundPrewarmCoordinator {
         state.active_level = None;
         state.completed_constructions.clear();
         state.resolved_constructions.clear();
+        state.handover_grace.clear();
         self.cv.notify_all();
     }
 
@@ -1611,6 +1689,7 @@ impl BackgroundPrewarmCoordinator {
             state.retained.clear();
             state.completed_constructions.clear();
             state.resolved_constructions.clear();
+            state.handover_grace.clear();
             self.cv.notify_all();
         }
         if let Some(handle) = self
@@ -1673,7 +1752,16 @@ impl BackgroundPrewarmCoordinator {
     /// shared `cozy-llama` TE pre-warm when VRAM headroom permits).
     fn submit(self: &Arc<Self>, prewarm: executor_api::Prewarm) {
         if prewarm.construction.is_empty() || prewarm.models.is_empty() {
-            self.cancel_and_clear_retained();
+            // Queue-empty cancel (`Prewarm::default()`) preserves active IPC invoke handover grace
+            // (Codex §8). Targeted construction cancel (`!construction.is_empty()`) or explicit
+            // VRAM-pressure cancel (`vram_margin_bytes > 0`) clears handover grace immediately.
+            if !prewarm.construction.is_empty() {
+                self.release(&prewarm.construction);
+            } else if prewarm.vram_margin_bytes > 0 {
+                self.force_cancel_and_clear_retained();
+            } else {
+                self.cancel_and_clear_retained();
+            }
             return;
         }
 
@@ -2485,30 +2573,24 @@ impl ExecutorSession {
             }
             self.vram_authority
                 .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
-            let primary = devs[0];
-            let primary_phys_vram =
-                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(primary)
-                    .unwrap_or(0);
-            let primary_total_vram = effective_gpu_capacity_bytes(
-                primary_phys_vram,
-                self.vram_cap_bytes,
-                self.vram_budget_bytes,
-            );
             self.external_vram_donors.retain(|dev, _| devs.contains(dev));
             for device in devs {
+                // Query THIS GPU's own physical VRAM (never falling back to GPU 0's capacity on
+                // mixed-GPU hosts) and keep software caps separate via `set_software_vram_cap`.
                 let phys_vram =
                     strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device)
-                        .unwrap_or(primary_phys_vram);
+                        .unwrap_or(0);
+                let ctx = self.vram_authority.get_or_create_device(device, phys_vram);
+                ctx.set_software_vram_cap(self.vram_cap_bytes);
                 let dev_total = effective_gpu_capacity_bytes(
-                    phys_vram,
+                    ctx.total_vram_bytes(),
                     self.vram_cap_bytes,
-                    primary_total_vram,
+                    self.vram_budget_bytes,
                 );
                 // Strictly bind each GPU's donor & VRAM context to THAT GPU's 1:1 `cozy-llama`
                 // sidecar cache (never registering GPU 0's sidecar as GPU 1's donor).
                 let dev_llm = self.node_state.llm_client_for_gpu(device);
                 dev_llm.set_gpu_vram_context(device, dev_total);
-                let ctx = self.vram_authority.get_or_create_device(device, dev_total);
                 ctx.register_ephemeral_pool(Arc::new(CudnnAndGraphPool::new(device)));
                 ctx.register_ephemeral_pool(Arc::new(SharedFlux2VaePool::new(
                     device,
@@ -2528,17 +2610,25 @@ impl ExecutorSession {
     /// host-RAM budget into [`Self::vram_authority`] across all participating physical GPUs.
     ///
     /// Strictly attributes each construction ONLY to the GPU(s) owning its runner engines (or
-    /// `devs[0]` before instantiation) and reads each physical GPU's own 1:1 `cozy-llama` sidecar
-    /// cache from `node_state` so syncing a multi-GPU gang never zeroes a sibling GPU's LLM
-    /// residency.
+    /// `devs[0]` before instantiation), preserves each GPU's immutable physical VRAM capacity
+    /// independently, and reads each physical GPU's own 1:1 `cozy-llama` sidecar cache from
+    /// `node_state` so syncing a multi-GPU gang never zeroes a sibling GPU's LLM residency.
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    fn sync_vram_authority_for_devices(&self, devs: &[i32], effective_total_vram: u64) {
+    fn sync_vram_authority_for_devices(&self, devs: &[i32]) {
         self.vram_authority
             .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
         for &dev in devs {
-            let ctx = self
+            let phys_vram = self
                 .vram_authority
-                .get_or_create_device(dev, effective_total_vram);
+                .device(dev)
+                .map_or(0, |c| c.total_vram_bytes());
+            let phys_vram = if phys_vram > 0 {
+                phys_vram
+            } else {
+                self.query_device_physical_total_mem(dev).unwrap_or(0)
+            };
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            ctx.set_software_vram_cap(self.vram_cap_bytes);
             let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for (name, c) in &self.constructions {
                 let engines = c.warm_runner.resident_engines();
@@ -2817,6 +2907,9 @@ impl ExecutorSession {
             Command::PrepareRequest(prep) => {
                 let req_id = prep.request_id.clone();
                 let mut frame = self.on_prepare(prep);
+                if !frame.ok {
+                    self.prewarm.clear_handover_for_request(&req_id);
+                }
                 if frame.request_id.is_empty() && !req_id.is_empty() {
                     frame.request_id = req_id;
                 }
@@ -4593,11 +4686,37 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        self.prepared_apps.remove(request_id);
+        let mut cancelled_construction = None;
+        if let Some(prep) = self.prepared_apps.remove(request_id) {
+            cancelled_construction = Some(prep.construction);
+        }
         self.requested_attention_pins.remove(request_id);
-        self.prepared_quantize.remove(request_id);
-        self.wasm_prepared.remove(request_id);
+        if let Some(prep) = self.prepared_quantize.remove(request_id) {
+            cancelled_construction.get_or_insert(prep.construction);
+        }
+        if let Some(prep) = self.wasm_prepared.remove(request_id) {
+            cancelled_construction.get_or_insert(prep.construction);
+        }
         self.preview_deadlines.remove(request_id);
+        self.prewarm.clear_handover_for_request(request_id);
+        if let Some(construction) = cancelled_construction {
+            let still_prepared = self
+                .prepared_apps
+                .values()
+                .any(|p| p.construction == construction)
+                || self
+                    .prepared_quantize
+                    .values()
+                    .any(|p| p.construction == construction)
+                || self
+                    .wasm_prepared
+                    .values()
+                    .any(|p| p.construction == construction);
+            if !still_prepared {
+                self.prewarm
+                    .clear_handover_for_request(&format!("construction:{construction}"));
+            }
+        }
     }
 
     fn on_preview(&mut self, request_id: &str, for_ms: u64) {
@@ -4810,30 +4929,42 @@ impl ExecutorSession {
         }
     }
 
-    /// Query live `(free_vram, effective_total_vram)` on `device` to decide whether a single-GPU
-    /// invoke can safely preserve a warm opportunistically offloaded peer TE.
+    /// Query live cap-aware `(effective_free_vram, effective_total_vram)` on `device` to decide
+    /// whether a single-GPU invoke can safely preserve a warm opportunistically offloaded peer TE
+    /// or whether a gang rank needs sibling quiescing (`RS-6`).
     fn query_live_vram_for_te_preserve(&self, device: i32) -> (Option<u64>, u64) {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
-            let (live_free, raw_total) = if let Ok(rt) =
+            let (raw_free, raw_total) = if let Ok(rt) =
                 strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(device, 0)
                 && let Ok((free, total)) = rt.mem_info()
             {
                 (Some(free as u64), total as u64)
             } else {
-                (
-                    varena::device_free_bytes(device),
-                    self.llm_client_cache
-                        .vram_budget_bytes
-                        .load(Ordering::Acquire),
-                )
+                let known_phys = self
+                    .vram_authority
+                    .device(device)
+                    .map_or(0, |c| c.total_vram_bytes());
+                (varena::device_free_bytes(device), known_phys)
             };
+            let fallback_used = self
+                .vram_authority
+                .device(device)
+                .map_or(0, |c| c.snapshot().accounted_used_vram_bytes);
+            let eff_free = raw_free.map(|free| {
+                crate::vram_authority::effective_free_vram_bytes(
+                    free,
+                    raw_total,
+                    self.vram_cap_bytes,
+                    fallback_used,
+                )
+            });
             let total = effective_gpu_capacity_bytes(
                 raw_total,
                 self.vram_cap_bytes,
                 self.vram_budget_bytes,
             );
-            (live_free, total)
+            (eff_free, total)
         }
         #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
         {
@@ -4846,13 +4977,16 @@ impl ExecutorSession {
     /// 32 GB, 80 GB, 141 GB, 192 GB — zero GPU-size magic thresholds) via [`GpuMemoryAuthority`].
     ///
     /// Queries live `cuMemGetInfo_v2` `(free, total)` VRAM on `devs[0]` (falling back to NVML),
-    /// computes `required_vram_headroom_bytes`, synchronizes [`Self::vram_authority`], and runs
+    /// clamps free VRAM against any active software VRAM cap (`RS-6`), computes
+    /// `required_vram_headroom_bytes`, synchronizes [`Self::vram_authority`], and runs
     /// the deterministic 4-tier reclaim ladder:
     /// 1. Idle registered ephemeral pools (`CudnnAndGraphPool`, `VmmScratchPool`,
     ///    `SharedFlux2VaePool`) on the target GPU,
     /// 2. Idle `cozy-llama` sidecar VRAM (`Map(Level::Ram)` via RPC, respecting active checkouts),
     /// 3. LRU idle sibling weights (`DemoteModelToHostRam` via targeted `reclaim_own_vmm_weights`
-    ///    within the Phase 1 global pinned host-RAM budget, or `EvictModelToNvme`),
+    ///    within the Phase 1 global pinned host-RAM budget, or `EvictModelToNvme` using targeted
+    ///    per-sibling eviction — NEVER wiping incoming warm weights via device-wide `reclaim_idle`,
+    ///    `RS-2`),
     /// 4. Typed `InsufficientVram` reporting + sticky-sibling hard-eviction fallback when live
     ///    VRAM remains below headroom.
     ///
@@ -4863,6 +4997,7 @@ impl ExecutorSession {
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     fn relieve_vram_pressure_for_invoke(
         &mut self,
+        request_id: &str,
         incoming_name: &str,
         devs: &[i32],
         geom: Option<&DenoiseGeometry>,
@@ -4874,7 +5009,8 @@ impl ExecutorSession {
         // re-check calls synchronous `cuMemGetInfo_v2` directly (reflecting freed pages immediately).
         let cu_rt =
             strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(dev, 0).ok();
-        let llm_cache_for_mem = self.llm_client_cache.clone();
+        let vram_authority_for_mem = Arc::clone(&self.vram_authority);
+        let vram_cap_for_mem = self.vram_cap_bytes;
         let query_mem = || -> Option<(u64, u64)> {
             if let Some(ref rt) = cu_rt
                 && let Ok((free, total)) = rt.mem_info()
@@ -4882,12 +5018,24 @@ impl ExecutorSession {
                 return Some((free as u64, total as u64));
             }
             let free = varena::device_free_bytes(dev)?;
-            let total = llm_cache_for_mem
-                .vram_budget_bytes
-                .load(Ordering::Acquire);
+            let total = vram_authority_for_mem
+                .device(dev)
+                .map_or(0, |c| c.total_vram_bytes());
             Some((free, total))
         };
-        let Some((live_free, raw_total_vram)) = query_mem() else {
+        let query_free = || -> Option<u64> {
+            let (raw_free, raw_total) = query_mem()?;
+            let fallback_used = vram_authority_for_mem
+                .device(dev)
+                .map_or(0, |c| c.snapshot().accounted_used_vram_bytes);
+            Some(crate::vram_authority::effective_free_vram_bytes(
+                raw_free,
+                raw_total,
+                vram_cap_for_mem,
+                fallback_used,
+            ))
+        };
+        let Some((raw_live_free, raw_total_vram)) = query_mem() else {
             return (0, 0, Vec::new());
         };
         let total_vram = effective_gpu_capacity_bytes(
@@ -4895,7 +5043,17 @@ impl ExecutorSession {
             self.vram_cap_bytes,
             self.vram_budget_bytes,
         );
-        self.sync_vram_authority_for_devices(devs, total_vram);
+        // Ensure GPU `dev` has its immutable physical capacity recorded before syncing.
+        let dev_ctx = self.vram_authority.get_or_create_device(dev, raw_total_vram);
+        dev_ctx.set_software_vram_cap(self.vram_cap_bytes);
+        self.sync_vram_authority_for_devices(devs);
+        let fallback_used_init = dev_ctx.snapshot().accounted_used_vram_bytes;
+        let mut live_free = crate::vram_authority::effective_free_vram_bytes(
+            raw_live_free,
+            raw_total_vram,
+            self.vram_cap_bytes,
+            fallback_used_init,
+        );
         let Some(incoming) = self.constructions.get(incoming_name) else {
             return (0, total_vram, Vec::new());
         };
@@ -4972,11 +5130,35 @@ impl ExecutorSession {
         }
 
         let protected = BTreeSet::from([incoming_name.to_owned()]);
-        let query_free = || query_mem().map(|(free, _)| free);
         let mut demoted_any = false;
-        let mut invalidated_incoming = false;
-        let mut active_required = initial_required_headroom;
+        let invalidated_incoming = false;
+        let active_required = initial_required_headroom;
         let mut applied = 0usize;
+
+        // Pressure-gated Ulysses follower demotion (`cr-368`): only demote warm follower DiT
+        // weights on `dev` when cap-aware live free VRAM is actually short for this invoke (never
+        // wiping warm followers when sufficient headroom is already free).
+        if devs.len() == 1
+            && self.node_state.ulysses_runtime().demote_follower_device_if_short(
+                dev,
+                initial_required_headroom,
+                self.vram_cap_bytes,
+                raw_total_vram,
+            )
+        {
+            applied += 1;
+            if let Some(refreshed) = query_free() {
+                live_free = refreshed;
+                if live_free >= initial_required_headroom {
+                    self.sync_vram_authority_for_devices(devs);
+                    return (
+                        effective_post_te_headroom_bytes(0, post_te_required_headroom, false),
+                        total_vram,
+                        incoming_engines,
+                    );
+                }
+            }
+        }
 
         // If this fresh `cozy-runtime` session has not yet talked to an already-running shared
         // `cozy-llama` daemon on disk, probe its socket now (only under VRAM pressure) so
@@ -4989,7 +5171,7 @@ impl ExecutorSession {
                 && !dev_llm.is_in_flight()
                 && let Some((_, probed_pid)) = dev_llm.probe_shared_daemon_on_disk(dev)
             {
-                let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
+                let gpu_ctx = self.vram_authority.get_or_create_device(dev, raw_total_vram);
                 if let Some(snap) = dev_llm.last_memory_snapshot() {
                     gpu_ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
                 } else if let Some(nvml_bytes) = varena::nvml_process_used_bytes(dev, probed_pid)
@@ -5015,6 +5197,7 @@ impl ExecutorSession {
             AdmissionPolicy {
                 demote_siblings_before_llm: !incoming_weights_still_resident,
                 preserve_llm_sidecar: preserve_matching_te,
+                exclude_reservation_owner: Some(request_id.to_owned()),
             },
         ) {
             Ok(plan) => {
@@ -5032,7 +5215,7 @@ impl ExecutorSession {
                     planned_actions = plan.actions.len(),
                     "VRAM pressure detected before invoke; executing GpuMemoryAuthority admission plan"
                 );
-                let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
+                let gpu_ctx = self.vram_authority.get_or_create_device(dev, raw_total_vram);
                 for action in &plan.actions {
                     if let Some(free) = query_free()
                         && free >= active_required
@@ -5158,6 +5341,10 @@ impl ExecutorSession {
                         }
                         AdmissionAction::EvictModelToNvme { model, .. } => {
                             if let Some(other) = self.constructions.get_mut(model) {
+                                // RS-2: Reclaim ONLY the evicted sibling's own VMM weights and
+                                // working/retired slabs — NEVER run device-wide `reclaim_idle` on
+                                // the invoke path (which wipes the incoming model's warm weights!).
+                                let _ = other.demote_warm_runner_to_ram(false);
                                 other.clear_warm_runner(false);
                                 gpu_ctx.set_model_residency(
                                     model,
@@ -5168,10 +5355,9 @@ impl ExecutorSession {
                                     0,
                                 );
                                 for &d in devs {
-                                    let _ = crate::vram_authority::reclaim_device_vram(d);
+                                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
+                                    let _ = crate::vram_authority::trim_working_slabs(d);
                                 }
-                                invalidated_incoming = true;
-                                active_required = active_required.max(full_required_headroom);
                                 tracing::info!(
                                     evicted_sibling = %model,
                                     incoming = %incoming_name,
@@ -5216,7 +5402,7 @@ impl ExecutorSession {
                 for &d in devs {
                     crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                 }
-                let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
+                let gpu_ctx = self.vram_authority.get_or_create_device(dev, raw_total_vram);
                 let trimmed = gpu_ctx.trim_all_idle_ephemeral_pools();
                 if trimmed > 0 {
                     applied += 1;
@@ -5297,22 +5483,34 @@ impl ExecutorSession {
                             false
                         }
                         VramEvictionAction::ClearSharedFlux2Vae => {
-                            let evicted = self.shared_flux2_vae.clear_device(dev);
-                            let ran_device_reclaim =
-                                !incoming_already_on_gpu || invalidated_incoming;
-                            if ran_device_reclaim && evicted > 0 {
-                                reclaim_gpu_idle(dev);
+                            // RS-2: Targeted per-entry VMM/ephemeral reclaim via
+                            // `SharedFlux2VaePool::trim` + working-slab trim — never wipe
+                            // incoming warm weights with device-wide `reclaim_idle`.
+                            let trimmed = self
+                                .vram_authority
+                                .device(dev)
+                                .map_or(0, |ctx| {
+                                    ctx.trim_ephemeral_pool(&format!("gpu{dev}:shared_flux2_vae"))
+                                });
+                            if trimmed == 0 {
+                                let _ = self.shared_flux2_vae.clear_device(dev);
                             }
-                            ran_device_reclaim && evicted > 0
+                            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(dev);
+                            let _ = crate::vram_authority::trim_working_slabs(dev);
+                            false
                         }
                         VramEvictionAction::HardEvictSibling(name) => {
                             if let Some(other) = self.constructions.get_mut(name) {
+                                // RS-2: Reclaim ONLY the evicted sibling's own VMM weights and
+                                // working/retired slabs — NEVER run device-wide `reclaim_idle` on
+                                // the invoke path (which wipes the incoming model's warm weights!).
+                                let _ = other.demote_warm_runner_to_ram(false);
                                 other.clear_warm_runner(false);
                                 for &d in devs {
-                                    let _ = crate::vram_authority::reclaim_device_vram(d);
+                                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
+                                    let _ = crate::vram_authority::trim_working_slabs(d);
                                 }
-                                invalidated_incoming = true;
-                                true
+                                false
                             } else {
                                 false
                             }
@@ -5325,7 +5523,7 @@ impl ExecutorSession {
         if demoted_any {
             self.enforce_host_ram_budget_excluding(Some(incoming_name));
         }
-        self.sync_vram_authority_for_devices(devs, total_vram);
+        self.sync_vram_authority_for_devices(devs);
         let final_required = effective_post_te_headroom_bytes(
             0,
             post_te_required_headroom,
@@ -6118,14 +6316,9 @@ impl ExecutorSession {
                 Some(&cancel_flag),
             ) {
                 Ok(guard) => {
-                    // When a single-GPU job lands on a GPU that previously hosted a Ulysses
-                    // follower DiT runner, demote that idle follower immediately so the single-GPU
-                    // job sees full VRAM headroom.
-                    if target_devs.len() == 1 {
-                        self.node_state
-                            .ulysses_runtime()
-                            .demote_follower_device(target_devs[0]);
-                    }
+                    // Pressure-gated follower demotion (`cr-368`): do NOT unconditionally wipe
+                    // warm follower DiT weights on 1-GPU invokes here; `relieve_vram_pressure_for_invoke`
+                    // checks live per-device headroom first and demotes followers only on shortfall.
                     Some(guard)
                 }
                 Err(_) => {
@@ -6188,50 +6381,117 @@ impl ExecutorSession {
             Vec::new()
         };
 
-        // Multi-GPU Ulysses gang execution: quiesce idle sibling single-GPU models across all
-        // participating GPUs to the single shared Host-RAM pool and acquire an atomic gang VRAM
-        // reservation (`GpuMemoryAuthority::reserve_gang`) for the duration of the invoke.
+        // Ensure every participating GPU has its own immutable physical capacity & software cap
+        // registered before gang admission and VRAM reservation (`Codex §1`).
+        self.ensure_external_vram_donor_registered();
+        for &dev in &target_devs {
+            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            ctx.set_software_vram_cap(self.vram_cap_bytes);
+        }
+
+        // Multi-GPU Ulysses gang execution:
+        // 1. Pressure-gated sibling quiescing (`cr-368`): only quiesce unprotected idle siblings on
+        //    ranks where free VRAM (accounted or live cap-aware) is short of the gang target,
+        //    preserving compatible warm weights when they already fit.
+        // 2. Honest atomic gang reservation (`Codex §1`, `UL-6`): reserve the non-evictable minimum
+        //    floor (sharded activations + Ulysses communication workspace + primary-only decode
+        //    floor on rank 0) atomically across every participating rank BEFORE launch. Allow VMM
+        //    weight streaming when the floor fits, and refuse with typed `Error::OutOfMemory`
+        //    naming the short GPU ordinal if even the non-evictable floor exceeds capacity.
         let _gang_vram_guard = if target_devs.len() > 1 {
             let protected = BTreeSet::from([invoke.construction.clone()]);
-            let quiesce = self
-                .node_state
-                .quiesce_gpus_for_gang(&target_devs, &protected);
-            if !quiesce.demoted_models.is_empty()
-                || quiesce.trimmed_ephemeral_bytes > 0
-                || quiesce.reclaimed_llm_bytes > 0
-            {
-                tracing::info!(
-                    construction = %invoke.construction,
-                    gpus = ?target_devs,
-                    demoted = ?quiesce.demoted_models,
-                    demoted_mib = quiesce.demoted_vram_bytes >> 20,
-                    trimmed_ephemeral_mib = quiesce.trimmed_ephemeral_bytes >> 20,
-                    reclaimed_llm_mib = quiesce.reclaimed_llm_bytes >> 20,
-                    "NodeDaemon: quiesced sibling GPU lanes to shared Host RAM for Ulysses gang"
-                );
-            }
-            let per_gpu_bytes = self
+            let (full_per_gpu_bytes, floor_reqs): (u64, Vec<(i32, u64)>) = self
                 .constructions
                 .get(&invoke.construction)
                 .map(|c| {
                     let single_gpu_peak = c.effective_verified_peak_vram_for_geometry(
                         prepared_app.geometry.as_ref(),
                     );
-                    sharded_gang_per_gpu_vram_bytes(
+                    let weight_bytes = c.estimated_gpu_weight_bytes();
+                    let full = sharded_gang_per_gpu_vram_bytes(
                         single_gpu_peak,
-                        c.estimated_gpu_weight_bytes(),
+                        weight_bytes,
                         target_devs.len(),
-                    )
+                    );
+                    let floors: Vec<(i32, u64)> = target_devs
+                        .iter()
+                        .enumerate()
+                        .map(|(rank_idx, &dev)| {
+                            (
+                                dev,
+                                gang_non_evictable_floor_bytes(
+                                    single_gpu_peak,
+                                    weight_bytes,
+                                    target_devs.len(),
+                                    rank_idx == 0,
+                                ),
+                            )
+                        })
+                        .collect();
+                    (full, floors)
                 })
-                .unwrap_or(0);
-            if per_gpu_bytes > 0
-                && target_devs
-                    .iter()
-                    .all(|&d| self.vram_authority.device(d).is_some_and(|c| c.total_vram_bytes() > 0))
+                .unwrap_or_else(|| (0, Vec::new()));
+            let short_devs: Vec<i32> = target_devs
+                .iter()
+                .copied()
+                .filter(|&d| {
+                    let floor_for_dev = floor_reqs
+                        .iter()
+                        .find_map(|&(dev, floor)| (dev == d).then_some(floor))
+                        .unwrap_or(0);
+                    let own_resident_weight_bytes = self
+                        .vram_authority
+                        .device(d)
+                        .and_then(|ctx| ctx.model(&invoke.construction))
+                        .filter(|rec| rec.residency == ModelResidencyTier::Gpu)
+                        .map_or(0, |rec| rec.weight_vram_bytes);
+                    let needed_for_coexistence = full_per_gpu_bytes
+                        .saturating_sub(own_resident_weight_bytes)
+                        .max(floor_for_dev);
+                    if needed_for_coexistence == 0 {
+                        return false;
+                    }
+                    let accounted_short = self.vram_authority.device(d).is_some_and(|ctx| {
+                        let snap = ctx.snapshot();
+                        snap.effective_capacity_bytes > 0
+                            && snap.accounted_free_vram_bytes < needed_for_coexistence
+                    });
+                    let live_short = self
+                        .query_live_vram_for_te_preserve(d)
+                        .0
+                        .is_some_and(|free| free < needed_for_coexistence);
+                    accounted_short || live_short
+                })
+                .collect();
+            if !short_devs.is_empty() {
+                let quiesce = self
+                    .node_state
+                    .quiesce_gpus_for_gang(&short_devs, &protected);
+                if !quiesce.demoted_models.is_empty()
+                    || quiesce.trimmed_ephemeral_bytes > 0
+                    || quiesce.reclaimed_llm_bytes > 0
+                {
+                    tracing::info!(
+                        construction = %invoke.construction,
+                        gpus = ?short_devs,
+                        demoted = ?quiesce.demoted_models,
+                        demoted_mib = quiesce.demoted_vram_bytes >> 20,
+                        trimmed_ephemeral_mib = quiesce.trimmed_ephemeral_bytes >> 20,
+                        reclaimed_llm_mib = quiesce.reclaimed_llm_bytes >> 20,
+                        "NodeDaemon: quiesced short sibling GPU lanes to shared Host RAM for Ulysses gang"
+                    );
+                }
+            }
+            if floor_reqs.iter().any(|&(_, floor)| floor > 0)
+                && target_devs.iter().all(|&d| {
+                    self.vram_authority
+                        .device(d)
+                        .is_some_and(|c| c.effective_capacity_bytes() > 0)
+                })
             {
-                match self.vram_authority.reserve_gang(
-                    &target_devs,
-                    per_gpu_bytes,
+                match self.vram_authority.reserve_gang_floor_per_gpu(
+                    &floor_reqs,
                     &invoke.request_id,
                     &protected,
                 ) {
@@ -6241,10 +6501,16 @@ impl ExecutorSession {
                             construction = %invoke.construction,
                             request_id = %invoke.request_id,
                             gpus = ?target_devs,
-                            per_gpu_mib = per_gpu_bytes >> 20,
+                            floor_reqs_mib = ?floor_reqs
+                                .iter()
+                                .map(|&(d, b)| (d, b >> 20))
+                                .collect::<Vec<_>>(),
                             report = %first_err,
-                            "GpuMemoryAuthority: Ulysses gang VRAM reservation failed; trimming idle pools and retrying"
+                            "GpuMemoryAuthority: Ulysses gang non-evictable floor reservation failed; trimming idle pools, quiescing siblings, and retrying"
                         );
+                        let _ = self
+                            .prewarm
+                            .clear_retained_except(Some(&invoke.construction));
                         for &d in &target_devs {
                             if let Some(ctx) = self.vram_authority.device(d) {
                                 let _ = ctx.trim_all_idle_ephemeral_pools();
@@ -6255,23 +6521,47 @@ impl ExecutorSession {
                         let _ = self
                             .node_state
                             .quiesce_gpus_for_gang(&target_devs, &protected);
-                        match self.vram_authority.reserve_gang(
-                            &target_devs,
-                            per_gpu_bytes,
+                        match self.vram_authority.reserve_gang_floor_per_gpu(
+                            &floor_reqs,
                             &invoke.request_id,
                             &protected,
                         ) {
                             Ok(guard) => Some(guard),
                             Err(second_err) => {
-                                tracing::warn!(
+                                let oom = Error::OutOfMemory(format!(
+                                    "Ulysses gang non-evictable VRAM floor failed on GPU {}: {second_err}",
+                                    second_err.gpu_id
+                                ));
+                                tracing::error!(
                                     construction = %invoke.construction,
                                     request_id = %invoke.request_id,
                                     gpus = ?target_devs,
-                                    per_gpu_mib = per_gpu_bytes >> 20,
+                                    short_gpu = second_err.gpu_id,
                                     report = %second_err,
-                                    "GpuMemoryAuthority: Ulysses gang VRAM reservation still short after retry; proceeding with VMM streaming"
+                                    "GpuMemoryAuthority: refusing Ulysses gang launch because non-evictable floor exceeds GPU capacity"
                                 );
-                                None
+                                let (variant_name, block_count, verified_peak) = self
+                                    .constructions
+                                    .get(&invoke.construction)
+                                    .map(|c| {
+                                        (
+                                            c.variant_name(),
+                                            c.block_count(),
+                                            c.effective_verified_peak_vram_for_geometry(
+                                                prepared_app.geometry.as_ref(),
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| (invoke.construction.clone(), 0, 0));
+                                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                                return invoke_error_to_frame(
+                                    map_strassen_invoke_err(oom),
+                                    invoke.request_id,
+                                    &variant_name,
+                                    block_count,
+                                    verified_peak,
+                                    t0,
+                                );
                             }
                         }
                     }
@@ -6289,7 +6579,6 @@ impl ExecutorSession {
             self.llm_client_cache.clone()
         };
 
-        self.ensure_external_vram_donor_registered();
         // Cancel and drain any in-flight background prewarm (including partial GPU H2D uploads)
         // before querying live free VRAM or filling `invoke.construction`, unless prewarm already
         // completed cleanly for `invoke.construction` (in which case retained slabs stay live until
@@ -6317,6 +6606,7 @@ impl ExecutorSession {
                 let invoke_geom = prepared_app.geometry.as_ref();
                 let (required_headroom, effective_total_vram, incoming_engines) = self
                     .relieve_vram_pressure_for_invoke(
+                        &invoke.request_id,
                         &invoke.construction,
                         &target_devs,
                         invoke_geom,
@@ -6350,9 +6640,10 @@ impl ExecutorSession {
                 let leases: Vec<_> = target_devs
                     .iter()
                     .map(|&d| {
-                        self.vram_authority
-                            .get_or_create_device(d, self.vram_budget_bytes)
-                            .acquire_model_lease(&invoke.construction)
+                        let phys_vram = self.query_device_physical_total_mem(d).unwrap_or(0);
+                        let ctx = self.vram_authority.get_or_create_device(d, phys_vram);
+                        ctx.set_software_vram_cap(self.vram_cap_bytes);
+                        ctx.acquire_model_lease(&invoke.construction)
                     })
                     .collect();
                 (Some(PostTeHeadroomGuard(invoke_llm_cache.clone())), leases)
@@ -6738,9 +7029,10 @@ impl ExecutorSession {
             target_devs.to_vec()
         };
         for &dev in &effective_devs {
-            let _ = self
-                .vram_authority
-                .get_or_create_device(dev, self.vram_budget_bytes);
+            // Preserve each GPU's immutable physical capacity; push only the software cap (`Codex §1`).
+            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            ctx.set_software_vram_cap(self.vram_cap_bytes);
             #[cfg(feature = "cuda")]
             if changed {
                 let limit = self.vram_cap_bytes.map(|b| b as usize);
@@ -6759,10 +7051,9 @@ impl ExecutorSession {
         }
     }
 
-    fn query_live_device_total_mem(&self) -> Option<u64> {
+    fn query_device_physical_total_mem(&self, device_ordinal: i32) -> Option<u64> {
         #[cfg(feature = "cuda")]
-        if !self.devices.trim().is_empty() {
-            let device_ordinal = parse_first_cuda_device(&self.devices);
+        {
             if let Ok(total) =
                 strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device_ordinal)
                 && total > 0
@@ -6771,27 +7062,101 @@ impl ExecutorSession {
             }
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        if let Ok(pool) = varena::metal::MetalBufferPool::system_default(None) {
-            let total = pool.recommended_max_working_set_bytes() as u64;
-            if total > 0 {
-                return Some(total);
+        {
+            let _ = device_ordinal;
+            if let Ok(pool) = varena::metal::MetalBufferPool::system_default(None) {
+                let total = pool.recommended_max_working_set_bytes() as u64;
+                if total > 0 {
+                    return Some(total);
+                }
             }
         }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            let _ = device_ordinal;
+        }
+        None
+    }
+
+    fn query_live_device_total_mem(&self) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        if !self.devices.trim().is_empty() {
+            let device_ordinal = parse_first_cuda_device(&self.devices);
+            return self.query_device_physical_total_mem(device_ordinal);
+        }
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        return self.query_device_physical_total_mem(0);
         None
     }
 }
 
-/// Estimate per-GPU VRAM needed for a Ulysses sequence-parallel gang (`cr-378` RT-13):
-/// weights are replicated per rank while sequence activations shard across `ranks` GPUs.
+/// Base per-rank Ulysses NCCL communicator + All-to-All staging workspace (`512 MiB`, `UL-6`).
+const ULYSSES_COMM_WORKSPACE_BASE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Per-rank Ulysses communication workspace overhead (`UL-6`): NCCL communicator base buffers
+/// plus proportional Q/K/V/O All-to-All staging workspace that does NOT divide away linearly by P.
+fn ulysses_comm_workspace_bytes(sharded_activations_bytes: u64, ranks: usize) -> u64 {
+    if ranks <= 1 {
+        0
+    } else {
+        ULYSSES_COMM_WORKSPACE_BASE_BYTES.saturating_add(sharded_activations_bytes / 4)
+    }
+}
+
+/// Estimate per-GPU VRAM needed for a fully resident Ulysses sequence-parallel gang (`cr-378`
+/// RT-13 + `UL-6`): weights are replicated per rank, sequence activations shard across `ranks`
+/// GPUs, and each rank requires non-sharded Ulysses communication workspace.
 fn sharded_gang_per_gpu_vram_bytes(
     single_gpu_peak_bytes: u64,
     weight_bytes: u64,
     ranks: usize,
 ) -> u64 {
-    let ranks = (ranks.max(1)) as u64;
+    let ranks_u64 = (ranks.max(1)) as u64;
     let replicated_weights = weight_bytes.min(single_gpu_peak_bytes);
     let activation_bytes = single_gpu_peak_bytes.saturating_sub(replicated_weights);
-    replicated_weights.saturating_add(activation_bytes.div_ceil(ranks))
+    let sharded_activations = activation_bytes.div_ceil(ranks_u64);
+    let comm_workspace = ulysses_comm_workspace_bytes(sharded_activations, ranks);
+    replicated_weights
+        .saturating_add(sharded_activations)
+        .saturating_add(comm_workspace)
+}
+
+/// Upper bound on rank-0 tiled VAE decode non-evictable floor (`2 GiB`). During Ulysses denoising,
+/// DiT activations shard by `1/P`, and DiT activations + VMM weights are released before tiled VAE
+/// decode runs on rank 0, so rank 0 does NOT need 100% of unsharded single-GPU DiT activations.
+const MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Non-evictable minimum VRAM floor required on a participating Ulysses gang rank (`Codex §1`,
+/// `UL-6`) even when replicated DiT weights stream through VMM:
+/// - Follower ranks (`is_primary_rank == false`): sharded sequence activations + Ulysses
+///   communication workspace.
+/// - Rank 0 (`is_primary_rank == true`): max of follower floor (denoise phase) and bounded tiled
+///   VAE decode headroom + NCCL communicator base workspace (decode phase after DiT activations
+///   and VMM weights release).
+fn gang_non_evictable_floor_bytes(
+    single_gpu_peak_bytes: u64,
+    weight_bytes: u64,
+    ranks: usize,
+    is_primary_rank: bool,
+) -> u64 {
+    let ranks_u64 = (ranks.max(1)) as u64;
+    let replicated_weights = weight_bytes.min(single_gpu_peak_bytes);
+    let non_weight_bytes = single_gpu_peak_bytes.saturating_sub(replicated_weights);
+    let sharded_activations = non_weight_bytes.div_ceil(ranks_u64);
+    let comm_workspace = ulysses_comm_workspace_bytes(sharded_activations, ranks);
+    let follower_floor = sharded_activations.saturating_add(comm_workspace);
+    if is_primary_rank {
+        let tiled_decode_floor =
+            (non_weight_bytes / 2).min(MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES);
+        let primary_decode_floor = tiled_decode_floor.saturating_add(if ranks > 1 {
+            ULYSSES_COMM_WORKSPACE_BASE_BYTES
+        } else {
+            0
+        });
+        follower_floor.max(primary_decode_floor)
+    } else {
+        follower_floor
+    }
 }
 
 fn llm_construction_name(
@@ -10037,6 +10402,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                         match Command::decode(&raw) {
                             Ok(Command::Cancel(cancel)) => {
                                 mark_cancelled(&cancel_reg, &cancel.request_id);
+                                prewarm_coord.clear_handover_for_request(&cancel.request_id);
                                 reader_node_state
                                     .pre_encode_cache()
                                     .cancel_request(&cancel.request_id);
@@ -10060,9 +10426,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 match &cmd {
                                     Command::PrepareRequest(prep) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &prep.request_id);
+                                        prewarm_coord
+                                            .note_handover(&prep.request_id, &prep.construction);
                                     }
                                     Command::Invoke(inv) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &inv.request_id);
+                                        prewarm_coord
+                                            .note_handover(&inv.request_id, &inv.construction);
                                     }
                                     _ => {}
                                 }
@@ -17307,6 +17677,131 @@ mod tests {
         assert!(
             !state.preview_deadlines.contains_key("req-live"),
             "preview_deadlines must remove request_id on every on_invoke exit"
+        );
+    }
+
+    #[test]
+    fn gang_non_evictable_floor_fits_valid_multi_gpu_cards_and_refuses_impossible_floors() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        // 1. 6 GiB cards (usable 5 GiB each), P=2: 8 GiB VMM weights + 6 GiB non-weight DiT peak.
+        //    Rank 0 must NOT charge 100% of unsharded 6 GiB + 512 MiB (= 6.5 GiB > 5 GiB usable).
+        let r0_6g = gang_non_evictable_floor_bytes(14 * GIB, 8 * GIB, 2, true);
+        let r1_6g = gang_non_evictable_floor_bytes(14 * GIB, 8 * GIB, 2, false);
+        assert_eq!(r1_6g, 3 * GIB + 512 * MIB + (3 * GIB) / 4); // 4.25 GiB
+        assert_eq!(r0_6g, r1_6g);
+        assert!(r0_6g <= 5 * GIB, "valid 6 GiB P=2 run must fit 5 GiB usable: {r0_6g}");
+
+        // 2. 16 GiB cards (usable 15 GiB each), P=2: 24 GiB VMM weights + 18 GiB non-weight peak.
+        //    Old unsharded rank-0 floor was 18.5 GiB (false OOM); sharded floor is 11.75 GiB.
+        let r0_16g = gang_non_evictable_floor_bytes(42 * GIB, 24 * GIB, 2, true);
+        let r1_16g = gang_non_evictable_floor_bytes(42 * GIB, 24 * GIB, 2, false);
+        assert_eq!(r1_16g, 9 * GIB + 512 * MIB + (9 * GIB) / 4); // 11.75 GiB
+        assert_eq!(r0_16g, r1_16g);
+        assert!(r0_16g <= 15 * GIB, "valid 16 GiB P=2 run must fit 15 GiB usable: {r0_16g}");
+
+        // 3. 24 GiB cards (usable 23 GiB each), P=2: 32 GiB VMM weights + 30 GiB non-weight peak.
+        //    Old unsharded rank-0 floor was 30.5 GiB (false OOM); sharded floor is 19.25 GiB.
+        let r0_24g = gang_non_evictable_floor_bytes(62 * GIB, 32 * GIB, 2, true);
+        assert_eq!(r0_24g, 15 * GIB + 512 * MIB + (15 * GIB) / 4); // 19.25 GiB
+        assert!(r0_24g <= 23 * GIB, "valid 24 GiB P=2 run must fit 23 GiB usable: {r0_24g}");
+
+        // 4. 48 GiB cards (usable 47 GiB each), P=2: 70 GiB VMM weights + 50 GiB non-weight peak.
+        let r0_48g = gang_non_evictable_floor_bytes(120 * GIB, 70 * GIB, 2, true);
+        assert_eq!(r0_48g, 25 * GIB + 512 * MIB + (25 * GIB) / 4); // 31.75 GiB
+        assert!(r0_48g <= 47 * GIB, "valid 48 GiB P=2 run must fit 47 GiB usable: {r0_48g}");
+
+        // 5. High-rank P=4/P=8: rank 0 still reserves bounded tiled decode headroom (2 GiB) +
+        //    NCCL communicator base (512 MiB) = 2.5 GiB even when sharded activations shrink below.
+        let r0_p8 = gang_non_evictable_floor_bytes(24 * GIB, 20 * GIB, 8, true);
+        let r1_p8 = gang_non_evictable_floor_bytes(24 * GIB, 20 * GIB, 8, false);
+        assert_eq!(r1_p8, 512 * MIB + 512 * MIB + 128 * MIB); // 1.125 GiB
+        assert_eq!(r0_p8, 2 * GIB + 512 * MIB); // 2.5 GiB bounded tiled decode + NCCL base
+        assert!(r0_p8 > r1_p8);
+
+        // 6. Genuinely impossible 16 GiB card (usable 15 GiB) asked for ~24 GiB floor (P=2 with
+        //    38 GiB non-weight activations -> 24.25 GiB floor > 15 GiB usable) MUST still fail.
+        let impossible = gang_non_evictable_floor_bytes(58 * GIB, 20 * GIB, 2, true);
+        assert_eq!(impossible, 19 * GIB + 512 * MIB + (19 * GIB) / 4); // 24.25 GiB
+        assert!(impossible > 15 * GIB);
+    }
+
+    #[test]
+    fn prewarm_handover_grace_clears_on_cancelled_prepare_and_vram_pressure_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flux_header = dir.path().join("prewarm-cancel-flux2.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(session.handle_command(sample_load_command(&flux_header)).unwrap().ok);
+
+        let coord = session.prewarm_coordinator();
+        // Seed retained prewarm slabs for construction "c1".
+        {
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.retained
+                .insert("c1".into(), PrewarmedConstruction::default());
+            st.completed_constructions.insert("c1".into());
+        }
+
+        // 1. PrepareRequest arms handover grace; racing queue-empty Prewarm::default() preserves slabs.
+        let prep_cmd = Command::PrepareRequest(PrepareRequest {
+            request_id: "req-prep-cancel".into(),
+            construction: "c1".into(),
+            entrypoint: "generate".into(),
+            payload: Json(json!({
+                "prompt": "a cozy cabin",
+                "width": 64,
+                "height": 64,
+                "num_inference_steps": 1,
+            })),
+            attention_kernel: String::new(),
+            bits: 8,
+            input_metadata: BTreeMap::new(),
+        });
+        coord.note_handover("req-prep-cancel", "c1");
+        assert!(session.handle_command(prep_cmd).unwrap().ok);
+        assert!(session.prepared_apps.contains_key("req-prep-cancel"));
+
+        coord.submit(executor_api::Prewarm::default());
+        assert_eq!(
+            coord.retained_count(),
+            1,
+            "active PrepareRequest handover must protect matching retained slabs from queue-empty cancel"
+        );
+
+        // 2. Cancelling the prepared request via on_cancel_cleanup clears handover grace immediately
+        //    so retained slabs are NOT pinned for 10s.
+        session.on_cancel_cleanup("req-prep-cancel");
+        assert!(!session.prepared_apps.contains_key("req-prep-cancel"));
+        coord.submit(executor_api::Prewarm::default());
+        assert_eq!(
+            coord.retained_count(),
+            0,
+            "cancelled PrepareRequest must not pin retained prewarm slabs for 10s"
+        );
+
+        // 3. Explicit VRAM-pressure cancel (non-zero vram_margin_bytes on empty cancel) clears
+        //    handover grace and drops retained slabs even while a handover is active.
+        {
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.retained
+                .insert("c1".into(), PrewarmedConstruction::default());
+            st.completed_constructions.insert("c1".into());
+        }
+        coord.note_handover("req-active", "c1");
+        coord.submit(executor_api::Prewarm {
+            construction: String::new(),
+            models: Vec::new(),
+            level: Level::Ram,
+            vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+        });
+        assert_eq!(
+            coord.retained_count(),
+            0,
+            "explicit VRAM-pressure cancellation must clear handover grace and drop retained slabs"
         );
     }
 }

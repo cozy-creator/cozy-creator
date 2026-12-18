@@ -90,6 +90,7 @@ struct QueuedStage {
 const PREWARM_VRAM_SAFETY_MARGIN: u64 = 2 << 30;
 
 struct QueuedPrewarm {
+    run_id: String,
     pid: u32,
     start: usize,
     construction: String,
@@ -521,7 +522,7 @@ impl Pool {
             if let Some(prev) = self.ahead.queued_stage.lock().unwrap().take() {
                 prev.stage.stop();
             }
-            self.cancel_queued_prewarm();
+            self.cancel_queued_prewarm_unless_handed_over(engine);
             return;
         };
 
@@ -633,9 +634,40 @@ impl Pool {
 
     fn cancel_queued_prewarm(&self) {
         if let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().take() {
-            prev.line
-                .send(&Command::Prewarm(Box::new(executor_api::Prewarm::default())));
+            // Non-zero `vram_margin_bytes` on an empty cancel signals an explicit resource/loading
+            // cancellation (rather than a racing queue-empty notice), clearing handover grace.
+            prev.line.send(&Command::Prewarm(Box::new(
+                executor_api::Prewarm {
+                    vram_margin_bytes: PREWARM_VRAM_SAFETY_MARGIN,
+                    ..executor_api::Prewarm::default()
+                },
+            )));
         }
+    }
+
+    /// Clear `queued_prewarm` when the waiting queue becomes empty (`next = None`), suppressing
+    /// the out-of-band cancel frame when the queue drained ONLY because the prewarmed run itself
+    /// was just admitted/dispatched onto a GPU (Codex §8 handover protection).
+    fn cancel_queued_prewarm_unless_handed_over(&self, engine: &Engine) {
+        let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().take() else {
+            return;
+        };
+        let handed_over = self.lanes.lock().unwrap().contains_key(&prev.run_id)
+            || engine
+                .get(&prev.run_id)
+                .is_ok_and(|now| now.state == State::Running && now.cancel_actor.is_none());
+        if handed_over {
+            tracing::debug!(
+                run = %prev.run_id,
+                construction = %prev.construction,
+                pid = prev.pid,
+                start = prev.start,
+                "prewarm queued next: preserving retained slabs for admitted run handover"
+            );
+            return;
+        }
+        prev.line
+            .send(&Command::Prewarm(Box::new(executor_api::Prewarm::default())));
     }
 
     /// Issue, maintain, or cancel an out-of-band `Command::Prewarm` hint on the active unified
@@ -667,7 +699,27 @@ impl Pool {
         };
 
         let Some((pid, start, line)) = candidate else {
-            self.cancel_queued_prewarm();
+            // Codex §8: During the brief handover window after Model A finishes `Invoke`
+            // (`lookahead.active() == false`) and before Model B begins executing, keep a matching
+            // prewarm alive while its leader process is still running.
+            let prev_match = {
+                let slot = self.ahead.queued_prewarm.lock().unwrap();
+                slot.as_ref()
+                    .filter(|prev| prev.construction == plan.construction)
+                    .map(|prev| (prev.pid, prev.start))
+            };
+            let leader_alive = prev_match.is_some_and(|(prev_pid, prev_start)| {
+                let leaders = self.leaders.lock().unwrap();
+                let lane_leaders = self.lane_leaders.lock().unwrap();
+                leaders.values().chain(lane_leaders.values()).any(|l| {
+                    l.birth.pid == prev_pid
+                        && l.start == prev_start
+                        && !l.birth.ended().unwrap_or(true)
+                })
+            });
+            if !leader_alive {
+                self.cancel_queued_prewarm();
+            }
             return;
         };
 
@@ -698,7 +750,13 @@ impl Pool {
         };
 
         match desired {
-            QueuedPrewarmDecision::Keep => {}
+            QueuedPrewarmDecision::Keep => {
+                if let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().as_mut() {
+                    if prev.pid == pid && prev.start == start && prev.construction == plan.construction {
+                        prev.run_id = record.id.clone();
+                    }
+                }
+            }
             QueuedPrewarmDecision::Cancel => {
                 self.cancel_queued_prewarm();
             }
@@ -749,6 +807,7 @@ impl Pool {
                         "prewarm queued next: dispatched out-of-band background pre-pack/H2D hint to unified cozy-runtime"
                     );
                     *self.ahead.queued_prewarm.lock().unwrap() = Some(QueuedPrewarm {
+                        run_id: record.id.clone(),
                         pid,
                         start,
                         construction: plan.construction.clone(),
@@ -1625,6 +1684,22 @@ fn decide_queued_prewarm(
     if already_warm_on_gpu || active_gpu_loading {
         return QueuedPrewarmDecision::Cancel;
     }
+    // SC-4: Hysteresis once a `(pid, construction)` prewarm has already been dispatched at
+    // `Level::Gpu`: its own pre-uploaded GPU slabs reduce live `free_vram_bytes` by up to
+    // `need_bytes`. Re-evaluating against `need_bytes + vram_safety_margin` would immediately
+    // downgrade `Gpu -> Ram`, drop the slabs, see free rise again, and oscillate every wake.
+    // Keep `Level::Gpu` unless live remaining free VRAM actually breaches `vram_safety_margin`.
+    if let Some((cur_pid, cur_construction, cur_level)) = current {
+        if cur_pid == pid
+            && cur_construction == construction
+            && cur_level == executor_api::Level::Gpu
+        {
+            return match free_vram_bytes {
+                Some(free) if free >= vram_safety_margin => QueuedPrewarmDecision::Keep,
+                _ => QueuedPrewarmDecision::Send(executor_api::Level::Ram),
+            };
+        }
+    }
     let desired_level = match free_vram_bytes {
         Some(free) if free >= need_bytes.saturating_add(vram_safety_margin) => {
             executor_api::Level::Gpu
@@ -1844,8 +1919,9 @@ mod tests {
             QueuedPrewarmDecision::Send(executor_api::Level::Gpu)
         );
 
-        // Rising VRAM pressure (was Gpu, now free < need + margin) -> downgrade Gpu -> Ram so
-        // the worker cancels/drops GPU pre-upload slabs immediately!
+        // SC-4 hysteresis: once `model-b` is already dispatched at `Level::Gpu`, its own 16 GiB
+        // upload reduces live free VRAM from 26 GiB -> 10 GiB (>= margin 2 GiB). Must Keep
+        // without oscillating `Gpu -> Ram -> Gpu`!
         assert_eq!(
             decide_queued_prewarm(
                 Some((100, "model-b", executor_api::Level::Gpu)),
@@ -1854,6 +1930,21 @@ mod tests {
                 false,
                 16 * gib,
                 Some(10 * gib),
+                margin
+            ),
+            QueuedPrewarmDecision::Keep
+        );
+
+        // True rising VRAM pressure (was Gpu, now free < margin) -> downgrade Gpu -> Ram so
+        // the worker cancels/drops GPU pre-upload slabs immediately!
+        assert_eq!(
+            decide_queued_prewarm(
+                Some((100, "model-b", executor_api::Level::Gpu)),
+                Some((100, "model-b")),
+                false,
+                false,
+                16 * gib,
+                Some(gib),
                 margin
             ),
             QueuedPrewarmDecision::Send(executor_api::Level::Ram)
