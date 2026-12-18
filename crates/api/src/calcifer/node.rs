@@ -231,12 +231,14 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
         ("enhanced".to_owned(), json!({
             "type": ["object", "null"],
-            "description": "Per-model enhanced prompts keyed by model identity (`<tool>` or `<tool>@<checkpoint>`). Non-empty enhanced prompt/negative_prompt for the active model always runs on render; clear it to fall back to the original prompt.",
+            "description": "Per-model enhanced prompts keyed by model identity (`<tool>` or `<tool>@<checkpoint>`). A render sends the active model's draft only while the node shows it (`active`) and it was written from the node's current original prompt and references (`basis`); otherwise the original prompt runs.",
             "additionalProperties": {
                 "type": ["object", "null"],
                 "properties": {
                     "prompt": {"type": ["string", "null"], "description": "Enhanced positive prompt for this model"},
-                    "negative_prompt": {"type": ["string", "null"], "description": "Enhanced negative prompt for this model"}
+                    "negative_prompt": {"type": ["string", "null"], "description": "Enhanced negative prompt for this model"},
+                    "active": {"type": ["boolean", "null"], "description": "The node shows this draft instead of the original prompt"},
+                    "basis": {"type": ["string", "null"], "description": "What the draft was written from: the node's `basis` then. A different one makes it stale"}
                 },
                 "additionalProperties": false
             }
@@ -425,7 +427,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "its fields, model slots and loras: cozy explain <tool id>"),
-        row("enhanced", "per-model enhanced prompts ({<model_key>: {prompt, negative_prompt}})"),
+        row("enhanced", "per-model enhanced prompts ({<model_key>: {prompt, negative_prompt, active, basis}})"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),

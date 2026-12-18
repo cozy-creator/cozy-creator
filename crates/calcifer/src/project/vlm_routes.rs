@@ -37,10 +37,6 @@ use crate::{
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
-/// Maximum number of referenced image assets attached as vision context to a single rewrite call
-/// (matches `qwen4.json` / `MAX_IMAGES_PER_TURN = 16` and `H3_IMAGE_MAX_PICTURES = 16` so multi-photo
-/// references like 5+ photos of one subject are never silently dropped from Qwen-4's vision input).
-const MAX_REWRITE_IMAGES: usize = 16;
 /// Maximum draft prompt length accepted by `POST /v1/projects/{id}/rewrite` (64 KiB, matching `qwen4.json`).
 const MAX_REWRITE_PROMPT_BYTES: usize = 65_536;
 /// Maximum tokens requested for a single asset caption (matching `qwen4.json` `caption` default).
@@ -163,8 +159,7 @@ fn is_regular_non_empty_file(path: &FsPath) -> bool {
         .is_ok_and(|meta| meta.file_type().is_file() && meta.len() > 0)
 }
 
-/// Picks the best image file (`(sha256, path)`) for asset index `i`, optionally preferring a
-/// `.cleaned` background-removed cutout when `prefer_cleaned` is true.
+/// The image file (`(sha256, path)`) a mention of asset `i` sends: the same file a render sends.
 fn asset_image_file(
     folder: &folder::Folder,
     doc: &Doc,
@@ -172,7 +167,6 @@ fn asset_image_file(
     stand: &[format::Standing],
     i: usize,
     version: Option<u32>,
-    prefer_cleaned: bool,
 ) -> Option<(String, PathBuf)> {
     let asset = &doc.assets[i];
     let files = match version {
@@ -188,13 +182,6 @@ fn asset_image_file(
                     .map(|v| v.files.clone())
             })?,
     };
-
-    if prefer_cleaned
-        && let Some(cleaned) = files.get("cleaned")
-        && let Some(path) = resolve_image_path(folder, lock, cleaned)
-    {
-        return Some((cleaned.clone(), path));
-    }
 
     let main = folder::main_of(&files)?;
     let is_image = files
@@ -340,19 +327,8 @@ fn collect_rewrite_context_from_prompts(
                 && let Some(j) = found_idx
                 && doc.assets[j].kind == "image"
             {
-                let asset = &doc.assets[j];
-                let prefer_cleaned = parsed.role.is_reference()
-                    && asset.asset_type.as_deref() != Some("environment");
                 let needs_edit_slot = parsed.is_edit() && edit_image_pos.is_none();
-                if let Some((sha, path)) = asset_image_file(
-                    folder,
-                    doc,
-                    lock,
-                    stand,
-                    j,
-                    parsed.version,
-                    prefer_cleaned,
-                ) {
+                if let Some((sha, path)) = asset_image_file(folder, doc, lock, stand, j, parsed.version) {
                     if let Some(&existing_pos) = image_key_to_idx.get(&spelled_key) {
                         if needs_edit_slot {
                             image_targets[existing_pos] = (sha, path);
@@ -365,11 +341,7 @@ fn collect_rewrite_context_from_prompts(
                         if needs_edit_slot {
                             edit_image_pos = Some(existing_pos);
                         }
-                    } else if image_targets.len() < MAX_REWRITE_IMAGES || needs_edit_slot {
-                        if needs_edit_slot && image_targets.len() == MAX_REWRITE_IMAGES {
-                            image_targets.pop();
-                            image_key_to_idx.retain(|_, idx| *idx < image_targets.len());
-                        }
+                    } else {
                         let pos = image_targets.len();
                         if needs_edit_slot {
                             edit_image_pos = Some(pos);
@@ -416,6 +388,10 @@ struct PreparedRewrite {
     image_targets: Vec<(String, PathBuf)>,
     rewriter: Option<String>,
     asset_models: Option<Value>,
+    /// What the draft is written from (`Doc::basis`), when the prompt asked is the box's saved Original.
+    basis: Option<String>,
+    /// The reference labels the draft gives the enhancer, each of which its rewrite must keep.
+    labels: Vec<String>,
 }
 
 impl<'a> RewriteProject<'a> {
@@ -491,9 +467,14 @@ impl<'a> RewriteProject<'a> {
         let original = asset_idx.filter(|_| is_primary_field)
             .and_then(|i| original_prompt_of(&doc.inputs_of(i)));
         let source_is_enhanced = is_primary_field && asset_idx
-            .and_then(|i| doc.active_enhanced(i))
+            .and_then(|i| doc.assets[i].shown_enhanced_effective())
             .and_then(|ep| ep.prompt_non_empty())
             .is_some_and(|text| text.trim() == asked.prompt.trim() || matches!(asked.mode, RewriteMode::Polish));
+        let stand = doc.stand(self.lock);
+        // A draft of the box's saved Original is stamped with what it's written from; any other draft is stale from the start.
+        let basis = asset_idx
+            .filter(|&i| is_primary_field && !source_is_enhanced && saved_original(doc, i).is_some_and(|text| text.trim() == asked.prompt.trim()))
+            .and_then(|i| stand[i].basis.clone());
         let source = if source_is_enhanced {
             original.as_deref().unwrap_or_default()
         } else {
@@ -505,7 +486,7 @@ impl<'a> RewriteProject<'a> {
             self.folder,
             doc,
             self.lock,
-            &doc.stand(self.lock),
+            &stand,
             &prompt_sources,
             asked.include_images,
         );
@@ -544,6 +525,11 @@ impl<'a> RewriteProject<'a> {
         // splits (e.g. `fibo-2/generate` uses structured JSON negatives internally).
         let supports_negative = supports_negative && !profile.json_output;
         rewrite_req.supports_negative = supports_negative;
+        let labels = if source_is_enhanced || profile.visual_traits_only || profile.json_output {
+            Vec::new()
+        } else {
+            rewrite::reference_labels(None, &rewrite_req)
+        };
         let rewriter = asked
             .rewriter
             .as_deref()
@@ -564,8 +550,17 @@ impl<'a> RewriteProject<'a> {
             image_targets,
             rewriter,
             asset_models,
+            basis,
+            labels,
         }
     }
+}
+
+/// Asset `i`'s Original prompt as its box has it, text box mentions unexpanded: what the page sends to be enhanced.
+fn saved_original(doc: &Doc, i: usize) -> Option<&str> {
+    let asset = &doc.assets[i];
+    let written = asset.written.as_ref().unwrap_or(&asset.inputs);
+    format::PRIMARY_PROMPT_FIELDS.iter().find_map(|field| written.get(*field).and_then(Value::as_str).filter(|text| !text.trim().is_empty()))
 }
 
 pub(super) mod context;
@@ -614,6 +609,8 @@ pub(super) async fn rewrite_prompt(
         image_targets,
         rewriter,
         asset_models,
+        basis,
+        labels,
     } = RewriteProject::new(&api, &project.folder, &doc, &lock).prepare(
         asked,
         tool,
@@ -636,6 +633,27 @@ pub(super) async fn rewrite_prompt(
         request.supports_negative,
     )
     .map_err(Refusal)?;
+    // A native enhancer that reads Cozy's labelled draft keeps its labels too; one with its own dialect is checked by its maker's rules.
+    let labels = match &native_plan {
+        Some(plan) if plan.user != user => Vec::new(),
+        _ => labels,
+    };
+    let (target, enhancer) = match &native_plan {
+        Some(plan) => (plan.target.clone(), plan.rewriter_label.clone()),
+        None => (crate::vlm::QWEN4_ASK.to_owned(), "Qwen-4".to_owned()),
+    };
+    let picture_limit = crate::vlm::picture_limit(&target);
+    if let Some(limit) = picture_limit.filter(|&limit| image_targets.len() > limit) {
+        return Err(Refusal(
+            Error::new(
+                Kind::Validation,
+                "rewrite_pictures_over_limit",
+                format!("{enhancer} sees at most {limit} pictures, and this prompt mentions {}.", image_targets.len()),
+            )
+            .remedy("Mention fewer pictures, or render the Original as you wrote it."),
+        ));
+    }
+    let pictures = image_targets.len();
 
     let (
         backend,
@@ -715,22 +733,38 @@ pub(super) async fn rewrite_prompt(
         profile,
         model_key,
         supports_negative,
-        rewriter_id,
-        rewriter_label,
-        unwrap_kind,
+        Enhancer { id: rewriter_id, label: rewriter_label, unwrap_kind },
+        Drafted { basis, labels, pictures, picture_limit },
         REWRITE_SSE_KEEPALIVE_INTERVAL,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The enhancer a rewrite ran.
+struct Enhancer {
+    id: String,
+    label: String,
+    unwrap_kind: NativeOutputUnwrap,
+}
+
+/// What a rewrite was written from, said with its draft.
+#[derive(Default)]
+struct Drafted {
+    /// `Doc::basis` of the box's Original it was written from; None, the draft is stale from the start.
+    basis: Option<String>,
+    /// Reference labels its draft must keep.
+    labels: Vec<String>,
+    /// How many pictures the enhancer saw, of at most `picture_limit`.
+    pictures: usize,
+    picture_limit: Option<usize>,
+}
+
 fn rewrite_sse_response(
     vlm_stream: futures_util::stream::BoxStream<'static, Result<String, Error>>,
     profile: rewrite::PromptProfile,
     model_key: String,
     supports_negative: bool,
-    rewriter_id: String,
-    rewriter_label: String,
-    unwrap_kind: NativeOutputUnwrap,
+    enhancer: Enhancer,
+    drafted: Drafted,
     keep_alive_interval: Duration,
 ) -> Response {
     struct SseState {
@@ -739,9 +773,8 @@ fn rewrite_sse_response(
         profile_label: String,
         model_key: String,
         supports_negative: bool,
-        rewriter_id: String,
-        rewriter_label: String,
-        unwrap_kind: NativeOutputUnwrap,
+        enhancer: Enhancer,
+        drafted: Drafted,
         parser: SplitStreamParser,
         pending_events: VecDeque<sse::Event>,
         accumulated: String,
@@ -754,9 +787,8 @@ fn rewrite_sse_response(
         profile_label: profile.label,
         model_key,
         supports_negative,
-        rewriter_id,
-        rewriter_label,
-        unwrap_kind,
+        enhancer,
+        drafted,
         parser: SplitStreamParser::new(supports_negative),
         pending_events: VecDeque::new(),
         accumulated: String::new(),
@@ -800,18 +832,20 @@ fn rewrite_sse_response(
                         st.pending_events.push_back(sse_delta_event(chunk));
                     }
                     let unwrapped =
-                        rewrite_native::unwrap_native_output(&st.accumulated, st.unwrap_kind);
-                    let done = rewrite_done_payload(
+                        rewrite_native::unwrap_native_output(&st.accumulated, st.enhancer.unwrap_kind);
+                    let event = match rewrite_done(
                         &unwrapped,
                         &st.profile_id,
                         &st.profile_label,
                         &st.model_key,
                         st.supports_negative,
-                        &st.rewriter_id,
-                        &st.rewriter_label,
-                    );
-                    st.pending_events
-                        .push_back(sse::Event::default().event("done").data(done.to_string()));
+                        &st.enhancer,
+                        &st.drafted,
+                    ) {
+                        Ok(done) => sse::Event::default().event("done").data(done.to_string()),
+                        Err(refused) => sse::Event::default().event("error").data(refused.to_string()),
+                    };
+                    st.pending_events.push_back(event);
                 }
             }
         }
@@ -839,19 +873,27 @@ fn sse_delta_event(chunk: StreamChunk) -> sse::Event {
         .data(sse_delta_payload(chunk).to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rewrite_done_payload(
+/// The finished draft (`event: done`), or the refusal (`event: error`) when it drops or renumbers a reference label: a draft that
+/// cites the wrong pictures is never kept.
+fn rewrite_done(
     accumulated: &str,
     profile_id: &str,
     profile_label: &str,
     model_key: &str,
     supports_negative: bool,
-    rewriter_id: &str,
-    rewriter_label: &str,
-) -> Value {
+    enhancer: &Enhancer,
+    drafted: &Drafted,
+) -> Result<Value, Value> {
     let (pos, neg) =
         rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
-    json!({
+    let lost = rewrite::lost_labels(&drafted.labels, &pos);
+    if !lost.is_empty() {
+        return Err(json!({
+            "code": "rewrite_lost_references",
+            "message": format!("{} left out or renumbered {}, so Cozy didn't keep its draft. Enhance again.", enhancer.label, lost.join(", ")),
+        }));
+    }
+    Ok(json!({
         "text": pos,
         "prompt": pos,
         "negative_prompt": neg,
@@ -859,10 +901,13 @@ fn rewrite_done_payload(
         "profile_label": profile_label,
         "model_key": model_key,
         "supports_negative": supports_negative,
-        "rewriter": rewriter_id,
-        "rewriter_label": rewriter_label,
+        "rewriter": enhancer.id,
+        "rewriter_label": enhancer.label,
+        "basis": drafted.basis,
+        "pictures": drafted.pictures,
+        "picture_limit": drafted.picture_limit,
         "warnings": [],
-    })
+    }))
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/caption`: auto-describes an image asset via VLM,
@@ -895,17 +940,8 @@ pub(super) async fn caption_asset(
     })?;
     let canonical_name = doc.assets[i].name.clone();
     let asset_type = doc.assets[i].asset_type.clone();
-    let prefer_cleaned = asset_type.as_deref() != Some("environment");
 
-    let (sha, _image_path) = asset_image_file(
-        &project.folder,
-        &doc,
-        &lock,
-        &stand,
-        i,
-        asked.version,
-        prefer_cleaned,
-    )
+    let (sha, _image_path) = asset_image_file(&project.folder, &doc, &lock, &stand, i, asked.version)
     .ok_or_else(|| {
         Refusal(Error::new(
             Kind::Validation,
@@ -997,6 +1033,7 @@ pub(super) fn persist_enhanced_prompt(
             .map(str::trim_end)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        ..Default::default()
     };
     folder.act(|| {
         folder.edit(|written| {
@@ -1486,15 +1523,16 @@ mod tests {
         assert_eq!(pos_stream, "score_9, <hero>, moonlight");
         assert_eq!(neg_stream, "score_4, blurry");
 
-        let done = rewrite_done_payload(
+        let done = rewrite_done(
             "POSITIVE:\nscore_9, <hero>, moonlight\nNEGATIVE:\nscore_4, blurry",
             "dialect-pony",
             "SDXL (Pony v6)",
             "sdxl/image@purplesmartai/pony-diffusion-v6-xl",
             true,
-            "default",
-            "Qwen-4",
-        );
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Drafted::default(),
+        )
+        .unwrap();
         assert_eq!(done["text"], json!("score_9, <hero>, moonlight"));
         assert_eq!(done["prompt"], json!("score_9, <hero>, moonlight"));
         assert_eq!(done["negative_prompt"], json!("score_4, blurry"));
@@ -1504,15 +1542,16 @@ mod tests {
         assert_eq!(done["rewriter_label"], json!("Qwen-4"));
         assert_eq!(done["warnings"], json!([]));
 
-        let done_single = rewrite_done_payload(
+        let done_single = rewrite_done(
             "**Prompt:** A red fox in winter snow",
             "flux-2",
             "Natural Visual",
             "flux.3-klein/image",
             false,
-            "native",
-            "FLUX.3 Klein Upsampler",
-        );
+            &Enhancer { id: "native".into(), label: "FLUX.3 Klein Upsampler".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Drafted::default(),
+        )
+        .unwrap();
         assert_eq!(done_single["text"], json!("A red fox in winter snow"));
         assert_eq!(done_single["prompt"], json!("A red fox in winter snow"));
         assert!(done_single["negative_prompt"].is_null());
@@ -1521,15 +1560,16 @@ mod tests {
         assert_eq!(done_single["rewriter"], json!("native"));
         assert_eq!(done_single["rewriter_label"], json!("FLUX.3 Klein Upsampler"));
 
-        let done_ideogram = rewrite_done_payload(
+        let done_ideogram = rewrite_done(
             "```json\n{\"compositional_deconstruction\":{\"elements\":[{\"desc\":\"Headline\",\"text\":\"ALPINE\",\"type\":\"text\"}],\"background\":\"Snowy peaks\"},\"high_level_description\":\"Mountain poster\"}\n```",
             "ideogram-4-6",
             "Ideogram 4.6",
             "ideogram-4-6/image",
             false,
-            "default",
-            "Qwen-4",
-        );
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Drafted::default(),
+        )
+        .unwrap();
         assert_eq!(
             done_ideogram["prompt"],
             json!(
@@ -1550,15 +1590,16 @@ mod tests {
         );
 
         // Preserve model-native output exactly, including literal labels.
-        let done_ideogram_ref = rewrite_done_payload(
+        let done_ideogram_ref = rewrite_done(
             "Warm natural-light portrait of <alice> sipping espresso at a Parisian cafe.",
             "ideogram-4-6-edit",
             "Ideogram 4.6 (Edit)",
             "ideogram-4-6/image",
             false,
-            "default",
-            "Qwen-4",
-        );
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Drafted::default(),
+        )
+        .unwrap();
         assert_eq!(
             done_ideogram_ref["prompt"],
             json!("Warm natural-light portrait of <alice> sipping espresso at a Parisian cafe.")
@@ -1566,27 +1607,29 @@ mod tests {
         assert_eq!(done_ideogram_ref["warnings"], json!([]));
 
         // Attachment selection must not add words to the generated prompt.
-        let done_ideogram_omitted = rewrite_done_payload(
+        let done_ideogram_omitted = rewrite_done(
             "Warm natural-light portrait sipping espresso at a Parisian cafe.",
             "ideogram-4-6-edit",
             "Ideogram 4.6 (Edit)",
             "ideogram-4-6/image",
             false,
-            "default",
-            "Qwen-4",
-        );
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Drafted::default(),
+        )
+        .unwrap();
         assert_eq!(done_ideogram_omitted["prompt"], json!("Warm natural-light portrait sipping espresso at a Parisian cafe."));
         assert_eq!(done_ideogram_omitted["warnings"], json!([]));
 
-        let done_h3_omitted = rewrite_done_payload(
+        let done_h3_omitted = rewrite_done(
             "[Shot 1] Wide tracking shot across basalt cliffs.",
             "minimax-h3",
             "MiniMax-H3 Video",
             "minimax-h3/generate",
             false,
-            "default",
-            "Qwen-4",
-        );
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Drafted::default(),
+        )
+        .unwrap();
         assert_eq!(
             done_h3_omitted["prompt"],
             json!("[Shot 1] Wide tracking shot across basalt cliffs.")
@@ -1650,9 +1693,8 @@ mod tests {
             profile,
             "flux.3-klein/image".to_owned(),
             false,
-            "default".to_owned(),
-            "Qwen-4".to_owned(),
-            NativeOutputUnwrap::None,
+            Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            Drafted::default(),
             Duration::from_millis(15),
         );
         assert_eq!(response.status(), StatusCode::OK);

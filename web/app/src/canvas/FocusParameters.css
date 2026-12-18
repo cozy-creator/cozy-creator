@@ -352,7 +352,61 @@
   flex: none;
   padding: 4px 12px;
   color: var(--ood);
-  font: 500 var(--tiny) / 1.35 var(--sans);
+  font: 500 var(--body) / 1.35 var(--sans);
+}
+/* An Enhanced draft written for another Original or other references (xs-261): said, and the Original runs. */
+.prompt-stale-cue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  flex: none;
+  padding: 6px 12px;
+  color: var(--ood);
+  font: 500 var(--body) / 1.35 var(--sans);
+}
+.prompt-stale-cue > .icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.prompt-field:not(.framed) .prompt-stale-cue {
+  padding: 2px 2px;
+}
+.prompt-active-badge.stale {
+  border-color: color-mix(in srgb, var(--ood) 45%, var(--line));
+  color: var(--ood);
+}
+/* Which enhancer Enhance runs: Qwen-4 or the model's own. */
+.prompt-enhancer-choice {
+  display: inline-flex;
+  flex: none;
+  gap: 0;
+}
+.prompt-enhancer-choice .prompt-rewrite-btn:first-child {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.prompt-enhancer-choice .prompt-rewrite-btn:last-child {
+  margin-inline-start: -1px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+.prompt-rewrite-btn.selected {
+  border-color: color-mix(in srgb, var(--ember) 55%, var(--line));
+  background: color-mix(in srgb, var(--ember) 14%, var(--float));
+  color: var(--ink);
+}
+/* Text and controls of the enhancer read at body size, each control at least 28 px (cl-963). */
+.prompt-rewrite-bar .prompt-rewrite-btn,
+.prompt-accordion-actions .prompt-rewrite-btn,
+.prompt-stale-cue .prompt-rewrite-btn,
+.prompt-rewrite-status,
+.prompt-rewrite-warn,
+.prompt-accordion-toggle,
+.prompt-active-badge,
+.prompt-neg-tag {
+  font-size: var(--body);
 }
 .prompt-field:not(.framed) .prompt-fallback-cue {
   padding: 0 2px;

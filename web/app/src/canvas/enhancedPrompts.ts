@@ -1,5 +1,8 @@
 /**
  * Pure state and CRDT helpers for the Original <-> Enhanced prompt accordion (#4502).
+ *
+ * What the box shows is what Render sends (xs-261): an Enhanced draft runs only while it is shown (`active`) and was written from
+ * the box's current Original and references (`basis`). Calcifer applies the same rule (`Doc::enhanced_in_force`).
  */
 import type { EnhancedEntry, EnhancedMap } from "./rewrite"
 
@@ -18,7 +21,9 @@ export function readEnhancedMap(raw: unknown): EnhancedMap {
     const entry: EnhancedEntry = {}
     if (typeof value.prompt === "string") entry.prompt = value.prompt
     if (typeof value.negative_prompt === "string") entry.negative_prompt = value.negative_prompt
-    if (entry.prompt !== undefined || entry.negative_prompt !== undefined) {
+    if (value.active === true) entry.active = true
+    if (typeof value.basis === "string" && value.basis) entry.basis = value.basis
+    if (entry.prompt !== undefined || entry.negative_prompt !== undefined || entry.active) {
       out[key] = entry
     }
   }
@@ -32,9 +37,24 @@ export function getEnhancedEntry(enhancedRaw: unknown, modelKey: string): Enhanc
   return map[modelKey]
 }
 
-/** Whether `entry` has a non-empty Enhanced positive prompt (which runs on Generate instead of Original). */
-export function hasActiveEnhanced(entry: EnhancedEntry | undefined): boolean {
+/** Whether `entry` has a non-empty Enhanced positive prompt. */
+export function hasEnhancedPrompt(entry: EnhancedEntry | undefined): boolean {
   return Boolean(entry?.prompt?.trim())
+}
+
+/** Whether the box shows `entry` instead of Original. */
+export function isShownEnhanced(entry: EnhancedEntry | undefined): boolean {
+  return Boolean(entry?.active)
+}
+
+/** Whether `entry` was written from another Original or other references than the box has now (`basis`, the box's). */
+export function isStaleEnhanced(entry: EnhancedEntry | undefined, basis: string | null | undefined): boolean {
+  return hasAnyEnhanced(entry) && (!entry?.basis || entry.basis !== basis)
+}
+
+/** Whether Render sends `entry`'s positive prompt: shown, non-empty and not stale. */
+export function hasActiveEnhanced(entry: EnhancedEntry | undefined, basis: string | null | undefined): boolean {
+  return isShownEnhanced(entry) && hasEnhancedPrompt(entry) && !isStaleEnhanced(entry, basis)
 }
 
 /** Whether `entry` holds any non-empty Enhanced positive or negative prompt text. */
@@ -47,25 +67,9 @@ export function hasEnhancedNegative(entry: EnhancedEntry | undefined): boolean {
   return Boolean(entry?.negative_prompt?.trim())
 }
 
-/** Initial accordion view mode on mount or `(name, place, modelKey)` change. */
-export function initialPromptViewMode(entry: EnhancedEntry | undefined): PromptViewMode {
-  return hasActiveEnhanced(entry) ? "enhanced" : "original"
-}
-
-/**
- * Whether an open Enhanced view should reset back to Original because the CRDT entry was
- * deleted externally (Undo or remote CRDT clear). Keeps Enhanced open while streaming or
- * while focus remains inside the Enhanced editor (so auto-saving a manually emptied prompt
- * never yanks the user out mid-edit).
- */
-export function shouldResetToOriginal(
-  accordionEnabled: boolean,
-  streaming: boolean,
-  viewMode: PromptViewMode,
-  savedEntry: EnhancedEntry | undefined,
-  editorFocused = false,
-): boolean {
-  return accordionEnabled && !streaming && !editorFocused && viewMode === "enhanced" && savedEntry === undefined
+/** The accordion's view: Enhanced while a rewrite streams or while the box shows its draft, else Original. */
+export function promptViewMode(entry: EnhancedEntry | undefined, streaming: boolean): PromptViewMode {
+  return streaming || isShownEnhanced(entry) ? "enhanced" : "original"
 }
 
 /** Whether to show the inline fallback cue telling the user Original will run because Enhanced positive is blank. */
@@ -74,7 +78,7 @@ export function showEnhancedFallbackCue(
   entry: EnhancedEntry | undefined,
   streaming: boolean,
 ): boolean {
-  return viewMode === "enhanced" && !streaming && !hasActiveEnhanced(entry)
+  return viewMode === "enhanced" && !streaming && !hasEnhancedPrompt(entry)
 }
 
 /** Matches `Cmd/Ctrl+Shift+E` for triggering live prompt rewrite / regenerate from inside a prompt box. */
@@ -116,7 +120,7 @@ export function toolSupportsNegativePrompt(fields: ReadonlyArray<{ field: string
 export function withEnhancedEntry(
   enhancedRaw: unknown,
   modelKey: string,
-  patch: { prompt?: string; negative_prompt?: string | undefined },
+  patch: { prompt?: string; negative_prompt?: string | undefined; active?: boolean; basis?: string | null },
 ): EnhancedMap {
   const map = readEnhancedMap(enhancedRaw)
   if (!modelKey) return map
@@ -130,21 +134,31 @@ export function withEnhancedEntry(
     if (patch.negative_prompt === undefined) delete next.negative_prompt
     else next.negative_prompt = patch.negative_prompt
   }
+  if ("active" in patch) {
+    if (patch.active) next.active = true
+    else delete next.active
+  }
+  if ("basis" in patch) {
+    if (patch.basis) next.basis = patch.basis
+    else delete next.basis
+  }
   return { ...map, [modelKey]: next }
 }
 
-/** Returns an updated `EnhancedMap` storing the finalized positive + optional negative prompt for `modelKey`. */
+/** Returns an updated `EnhancedMap` storing a finished draft for `modelKey`, shown on the box and stamped with what it was written from. */
 export function withFinalEnhancedEntry(
   enhancedRaw: unknown,
   modelKey: string,
   prompt: string,
-  negativePrompt?: string | null,
+  negativePrompt: string | null | undefined,
+  basis: string | null | undefined,
 ): EnhancedMap {
   const map = readEnhancedMap(enhancedRaw)
   if (!modelKey) return map
-  const entry: EnhancedEntry = { prompt }
+  const entry: EnhancedEntry = { prompt, active: true }
   const cleanNeg = typeof negativePrompt === "string" ? negativePrompt.trim() : ""
   if (cleanNeg) entry.negative_prompt = cleanNeg
+  if (basis) entry.basis = basis
   return { ...map, [modelKey]: entry }
 }
 
@@ -173,8 +187,13 @@ export function truncatePromptPreview(text: string | undefined, maxChars = 72): 
   return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
 }
 
-/** Returns the active Enhanced positive prompt when non-empty, else falls back to `original`. */
-export function effectivePromptText(original: string, enhancedRaw: unknown, modelKey: string): string {
+/** What Render sends: the shown, current Enhanced positive prompt, else `original`. `basis` is the box's (`Asset.basis`). */
+export function effectivePromptText(
+  original: string,
+  enhancedRaw: unknown,
+  modelKey: string,
+  basis: string | null | undefined,
+): string {
   const entry = getEnhancedEntry(enhancedRaw, modelKey)
-  return hasActiveEnhanced(entry) ? (entry!.prompt as string) : original
+  return hasActiveEnhanced(entry, basis) ? (entry!.prompt as string) : original
 }

@@ -620,20 +620,6 @@ pub(crate) fn of_landing(out_dir: &FsPath) -> Option<&FsPath> {
     out_dir.file_name().is_some_and(|name| name == folder::RUNS).then(|| out_dir.parent()).flatten()
 }
 
-/// Minimum transparent-pixel share (`alpha`) for an image to count as already cut out / transparent.
-const OPAQUE_BELOW: f64 = 0.05;
-/// Tool target used for automatic background removal on opaque character/prop reference images.
-const BIREFNET_TOOL: &str = "birefnet/remove_background";
-
-/// Whether `package`/`function` benefits from automatic BiRefNet `.cleaned` cutouts for opaque prompt image references.
-pub(super) fn prefers_cleaned_refs(package: &str, function: &str) -> bool {
-    let pkg = package.split('@').next().unwrap_or(package).trim();
-    let pkg = pkg.strip_prefix("_/").or_else(|| pkg.strip_prefix("local/")).unwrap_or(pkg);
-    (pkg.eq_ignore_ascii_case("minimax-h3") && matches!(function, "generate" | "edit"))
-        || (pkg.eq_ignore_ascii_case("qwen-image-2")
-            && matches!(function, "image" | "generate" | "generate_turbo"))
-}
-
 /// The folder of the project a request names (`api::calcifer::project::NAMED_BY`): its id, public code or name in the index, or the project holding
 /// a folder of this computer's, by its absolute path. Never a client's folder: a relative path names none.
 pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
@@ -878,7 +864,7 @@ impl Holding {
         doc.worded(&mut fields, &reserved);
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
-        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own, prefer_cleaned: prefers_cleaned_refs(package, &callable.name), enhanced: None };
+        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own, enhanced: None };
         let mut bound = binder::bind(&call)?;
         // The run's own files go as a cut clip does: by their digest, from where they are here.
         let mut cut: HashMap<String, PathBuf> = inline.iter().map(|(named, path)| (named.file.clone(), path.clone())).collect();
@@ -2066,7 +2052,7 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     };
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
-    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false, enhanced: doc.active_enhanced(i) };
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
     binder::unused(&call)
 }
 
@@ -2086,7 +2072,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     }
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
-    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false, enhanced: doc.active_enhanced(i) };
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
     let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
     let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
     let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
@@ -2454,6 +2440,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         pinned: asset.pin.is_some(),
         starred: asset.starred,
         inputs: standing.inputs.clone(),
+        basis: standing.basis.clone(),
         path: main_path(lock, &files),
         files: listed(lock, &files),
         sha256: main.map(|file| file.sha256.clone()),
@@ -4057,10 +4044,6 @@ struct Walk {
     measuring: AtomicBool,
     /// The ranges of videos cut on this computer, by hash, where each is: sent from there, never kept in the project.
     clips: Mutex<HashMap<String, PathBuf>>,
-    /// Per-image-digest async mutexes deduplicating concurrent automatic BiRefNet cleanups across sibling shots.
-    cleaning: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Walk-scoped cache of `orig_sha -> cleaned_sha` populated once BiRefNet succeeds for an image digest.
-    cleaned_cache: Mutex<HashMap<String, String>>,
     /// The asks it finished, which its end names.
     ended: Mutex<Vec<String>>,
 }
@@ -4165,8 +4148,8 @@ impl Asking {
         let gone = BTreeSet::new();
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
-            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], prefer_cleaned: false,
-            enhanced: self.doc.active_enhanced(i),
+            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[],
+            enhanced: self.doc.enhanced_in_force(i, &self.stand),
         };
         Some(inspect(call))
     }
@@ -4391,8 +4374,6 @@ impl Walk {
             replaced: Mutex::default(),
             measuring: AtomicBool::new(false),
             clips: Mutex::new(HashMap::new()),
-            cleaning: Mutex::default(),
-            cleaned_cache: Mutex::default(),
             ended: Mutex::default(),
         }
     }
@@ -6292,38 +6273,19 @@ impl Walk {
                     Some(format::EnhancedPrompt {
                         prompt: Some(plan.prompt.clone()),
                         negative_prompt: plan.negative_prompt.clone(),
+                        ..Default::default()
                     }),
                 ),
                 None => (base_fields, None),
             };
-            let effective_enhanced = routed_enhanced.as_ref().or_else(|| doc.active_enhanced(i));
+            let effective_enhanced = routed_enhanced.as_ref().or_else(|| doc.enhanced_in_force(i, stand));
             let (reserved, title) = (package.reserved(), package.title());
-            let prefer_cleaned = prefers_cleaned_refs(&package.name, &maker.function);
-            let (mut bind_lock, mut bind_stand) = (None, None);
-            if prefer_cleaned {
-                let probe = binder::Call {
-                    name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable,
-                    fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone,
-                    pickup: pickup.as_ref(), inline: &[], prefer_cleaned: true, enhanced: effective_enhanced,
-                };
-                let candidates = binder::cleanable_refs(&probe);
-                let take_key = next.take.as_ref().map(|take| take.key.as_str());
-                if !candidates.is_empty()
-                    && self
-                        .ensure_cleaned_refs(&ask.id, take_key, &name, &key, &target.hub, &target.on, planned.first(), lock, &gone, &candidates, &member)
-                        .await
-                {
-                    let refreshed = self.folder().lock()?;
-                    let refreshed_stand = doc.stand(&refreshed);
-                    bind_lock = Some(refreshed);
-                    bind_stand = Some(refreshed_stand);
-                }
-            }
-            let lock_for_bind = bind_lock.as_ref().unwrap_or(lock);
-            let stand_for_bind = bind_stand.as_deref().unwrap_or(stand);
-            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock: lock_for_bind, stand: stand_for_bind, gone: &gone, pickup: pickup.as_ref(), inline: &[], prefer_cleaned, enhanced: effective_enhanced };
+            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: effective_enhanced };
             let mut bound = binder::bind(&call)?;
-            self.cut(&mut bound, lock_for_bind).await.map_err(|why| cannot(&name, why))?;
+            self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
+            if routed_enhanced.is_none() && doc.enhanced_stale(i, stand) {
+                bound.warnings.push(format!("{name}: its Enhanced prompt was written for an earlier Original or other references, so Cozy sent the Original."));
+            }
             let (input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
             warnings.dedup();
             // A function with no seed has one result per inputs, as has an asset that names one.
@@ -6391,7 +6353,7 @@ impl Walk {
                 None => (None, None),
             };
             // Its id is its take's, from the render that asked it (cl-945).
-            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: doc.text(i), fields: Some(doc.authoring_fields(i)), routed: routed_provenance, ..Default::default() };
+            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: doc.text(i, stand.get(i).is_some_and(|now| now.enhanced)), fields: Some(doc.authoring_fields(i)), routed: routed_provenance, ..Default::default() };
             if seeded {
                 // A failed run's seed is kept for the next try on these inputs, so finished segments aren't paid twice.
                 // Try again is a render of what failed on these inputs: the same seed, so its finished calls come from the memo.
@@ -6425,486 +6387,6 @@ impl Walk {
             Ok(()) => {}
         }
         sent
-    }
-
-    /// Whether the parent ask/take is still active (not canceled or settled).
-    fn still_stands(&self, ask_id: &str, take_key: Option<&str>, owner_name: &str) -> bool {
-        let Ok(walk) = self.folder().walk_now() else { return false };
-        walk.walk.asks.iter().find(|mine| mine.id == ask_id).is_some_and(|mine| match take_key {
-            Some(take_key) => mine.takes.iter().any(|still| still.key == take_key),
-            None => !mine.sent.contains(&name_key(owner_name)),
-        })
-    }
-
-    /// Ensures each opaque prompt reference image in `candidates` has a cached `"cleaned"` variant on its version,
-    /// routing `birefnet/remove_background` across eligible idle peers or `local` (falling back to `parent_on`)
-    /// when needed (singleflight-deduplicated per image digest).
-    /// Returns `true` if the lock was updated. Any error logs a warning and falls back cleanly to the original image.
-    #[allow(clippy::too_many_arguments)]
-    async fn ensure_cleaned_refs(
-        &self,
-        ask_id: &str,
-        take_key: Option<&str>,
-        owner_name: &str,
-        job_key: &str,
-        hub: &str,
-        eligible_on: &[On],
-        parent_on: Option<&On>,
-        lock: &Lock,
-        gone: &BTreeSet<String>,
-        candidates: &[binder::CleanCandidate],
-        member: &host::Member,
-    ) -> bool {
-        let mut updated = false;
-        let mut left_batch = false;
-
-        let already_cleaned = |asset_name: &str, version: u32| -> bool {
-            self.folder()
-                .reading_lock(|now| {
-                    now.asset(asset_name)
-                        .and_then(|held| held.version(version))
-                        .and_then(|ver| ver.files.get(format::CLEANED))
-                        .is_some_and(|sha| !gone.contains(sha))
-                })
-                .unwrap_or(false)
-        };
-
-        for candidate in candidates {
-            if !self.still_stands(ask_id, take_key, owner_name) {
-                break;
-            }
-            let orig_sha = &candidate.sha256;
-            if already_cleaned(&candidate.asset_name, candidate.version) {
-                updated = true;
-                continue;
-            }
-
-            let Some(file) = lock.files.get(orig_sha) else {
-                continue;
-            };
-            if file.alpha >= OPAQUE_BELOW {
-                continue;
-            }
-            if file.alpha == 0.0 && file.unmeasured() && self.folder().file_exists(&file.path)
-                && let Some(path) = self.folder().path(&file.path)
-                && let Ok((ffmpeg, _)) = self.host.ffmpeg().await
-                && let Ok(access) = vault::admit_work(&self.project).await
-            {
-                let measured = tokio::task::spawn_blocking(move || {
-                    let _access = access.here();
-                    tools::transparent_share(&ffmpeg, &path)
-                }).await;
-                if let Ok(share) = measured
-                    && share >= OPAQUE_BELOW
-                {
-                    continue;
-                }
-            }
-
-            if !left_batch {
-                member.leave();
-                left_batch = true;
-            }
-
-            // Singleflight per `orig_sha`: concurrent sibling shots wait on the first BiRefNet run instead of duplicating it.
-            // Prune the map entry on drop once no concurrent waiter holds a reference.
-            struct CleaningSlot<'a> {
-                map: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-                key: String,
-                gate: Arc<tokio::sync::Mutex<()>>,
-            }
-            impl Drop for CleaningSlot<'_> {
-                fn drop(&mut self) {
-                    let mut map = self.map.lock().expect("cleaning lock");
-                    if map
-                        .get(&self.key)
-                        .is_some_and(|entry| Arc::ptr_eq(entry, &self.gate) && Arc::strong_count(entry) == 2)
-                    {
-                        map.remove(&self.key);
-                    }
-                }
-            }
-            let gate = {
-                let mut map = self.cleaning.lock().expect("cleaning lock");
-                map.entry(orig_sha.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-            };
-            let slot = CleaningSlot { map: &self.cleaning, key: orig_sha.clone(), gate };
-            let _singleflight = slot.gate.lock().await;
-
-            if !self.still_stands(ask_id, take_key, owner_name) {
-                break;
-            }
-            if already_cleaned(&candidate.asset_name, candidate.version) {
-                updated = true;
-                continue;
-            }
-            let cached_sha = self
-                .cleaned_cache
-                .lock()
-                .expect("cleaned_cache lock")
-                .get(orig_sha)
-                .filter(|sha| !gone.contains(*sha))
-                .cloned();
-            if let Some(cleaned_sha) = cached_sha {
-                if self.cache_cleaned_variant(&candidate.asset_name, candidate.version, &cleaned_sha, None) {
-                    updated = true;
-                }
-                continue;
-            }
-
-            match self.clean_reference_image(ask_id, take_key, owner_name, job_key, hub, eligible_on, parent_on, file).await {
-                Ok((cleaned_sha, run_number)) => {
-                    self.cleaned_cache
-                        .lock()
-                        .expect("cleaned_cache lock")
-                        .insert(orig_sha.clone(), cleaned_sha.clone());
-                    if self.cache_cleaned_variant(&candidate.asset_name, candidate.version, &cleaned_sha, Some(run_number)) {
-                        updated = true;
-                    }
-                }
-                Err(err) if err.code == host::CANCELED => {
-                    break;
-                }
-                Err(err) => {
-                    warn!(
-                        "{owner_name}: automatic BiRefNet background removal for <{}> ({}) failed ({}); falling back to original image",
-                        candidate.asset_name,
-                        folder::prefix_of(orig_sha),
-                        err.message
-                    );
-                }
-            }
-        }
-        updated
-    }
-
-    fn cache_cleaned_variant(&self, asset_name: &str, version_number: u32, cleaned_sha: &str, run_number: Option<u64>) -> bool {
-        let mut stored = false;
-        let result = self.folder().update_lock(|lock| {
-            if let Some(number) = run_number {
-                lock.runs.retain(|row| row.run != number);
-            }
-            if let Some(held) = lock.asset_existing_mut(asset_name)
-                && let Some(version) = held.versions.iter_mut().find(|v| v.number == version_number)
-            {
-                version.files.insert(format::CLEANED.to_owned(), cleaned_sha.to_owned());
-                stored = true;
-            }
-        });
-        if let Err(err) = result {
-            warn!("caching cleaned variant for {asset_name} v{version_number}: {}", err.message);
-            return false;
-        }
-        stored
-    }
-
-    /// Candidate machines eligible to run Auto-BiRefNet: the render's eligible set plus already-ready
-    /// own-account peer GPUs and `local` (when local inference is supported), never adding untrusted
-    /// `Added` machines, never triggering a rental, and never expanding explicit local-only (`--on local`
-    /// / "Render here") asks onto remote rentals.
-    fn birefnet_candidates(&self, eligible_on: &[On], parent_on: Option<&On>) -> Vec<On> {
-        let api = self.host.api();
-        let mut ready_peers = vec![];
-        let fallback = crate::placement::candidates(
-            &api,
-            &crate::placement::Work::fallback(Some(&self.project.id)),
-        )
-        .map(|c| c.machines)
-        .unwrap_or_default();
-        for peer in fallback {
-            let On::Machine(ref name) = peer else { continue };
-            if name == "local" {
-                if platform::Os::CURRENT.local_inference() {
-                    ready_peers.push(peer);
-                }
-                continue;
-            }
-            if let Some(frame) = api.machines.live_frame(name)
-                && frame.broken.is_none()
-                && frame.booting.is_none()
-                && matches!(frame.node.phase, v1::NodePhase::Unknown | v1::NodePhase::Ready)
-                && frame.serving_gpus > 0
-                && !frame.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0)
-            {
-                ready_peers.push(peer);
-            }
-        }
-        expand_birefnet_candidates(eligible_on, parent_on, &ready_peers)
-    }
-
-    /// Routes Auto-BiRefNet through standard machine placement (`placement::offers` + `placement::soonest`)
-    /// across `candidates`, falling back to `parent_on` or the first candidate (cl-1401).
-    #[allow(clippy::too_many_arguments)]
-    async fn pick_birefnet_target(
-        &self,
-        hub: &str,
-        package: &Package,
-        renderer: &Renderer,
-        models: &[v1::ModelChoice],
-        payload: &Map<String, Value>,
-        candidates: &[On],
-        parent_on: Option<&On>,
-    ) -> On {
-        let fallback = parent_on
-            .or_else(|| candidates.first())
-            .cloned()
-            .unwrap_or_else(|| On::Machine("local".into()));
-        if candidates.len() <= 1 {
-            return fallback;
-        }
-        let api = self.host.api();
-        let request = Value::Object(payload.clone());
-        let made = chosen_models(models);
-        let checkpoints = fit::checkpoints(&api, hub, package, &renderer.function, &made, Some(&request)).await;
-        let gpu = api::interface::Interface::parse(package.document())
-            .ok()
-            .is_some_and(|interface| {
-                interface
-                    .callables
-                    .iter()
-                    .find(|callable| callable.name == renderer.function)
-                    .is_some_and(|callable| interface.needs_gpu(callable))
-            });
-        let named = format!("{}/{}@{}", renderer.package, renderer.function, renderer.release);
-        let cost = {
-            let admitted = package.admitted().clone();
-            let function = renderer.function.clone();
-            let req = request.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
-        };
-        let scope = crate::private_io::of_path(&self.folder().dir).ok().flatten();
-        let job = placement::Job {
-            key: "auto-birefnet".into(),
-            target: named.clone(),
-            function: named,
-            models: checkpoints,
-            size: cost.as_ref().map_or_else(|| v1::JobSize::of(&request), |cost| cost.size.clone()),
-            gpus: 0,
-            gpu,
-            on: candidates.to_vec(),
-            scope,
-            source: None,
-            cost,
-            preferred_machines: vec![],
-        };
-        let (offered, _) = placement::offers(&api, std::slice::from_ref(&job), false).await;
-        let offers = offered.into_iter().next().unwrap_or_default();
-        placement::soonest(&offers, now_ms())
-            .map(|offer| offer.machine.clone())
-            .unwrap_or(fallback)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn clean_reference_image(
-        &self,
-        ask_id: &str,
-        take_key: Option<&str>,
-        owner_name: &str,
-        job_key: &str,
-        hub: &str,
-        eligible_on: &[On],
-        parent_on: Option<&On>,
-        file: &folder::File,
-    ) -> Result<(String, u64), Error> {
-        let orig_sha = &file.sha256;
-        let candidates = self.birefnet_candidates(eligible_on, parent_on);
-        let first_on = parent_on
-            .or_else(|| candidates.first())
-            .cloned()
-            .unwrap_or_else(|| On::Machine("local".into()));
-        let package = self.host.published(hub, BIREFNET_TOOL, Some(&first_on)).await?;
-        let renderer = package.maker()?.ok_or_else(|| {
-            Error::new(Kind::Unavailable, "birefnet_unavailable", format!("{BIREFNET_TOOL} has no runnable function"))
-        })?;
-        let mut payload = Map::from_iter([("image".to_owned(), json!(orig_sha))]);
-        let called = renderer.target();
-        let mut choices = Choices::new(&called, &renderer.function, &renderer.slots, renderer.call_slots());
-        choices.take(&mut payload)?;
-        let mut chosen = choices.into_choices();
-        if let Some(builtin) = renderer.builtin_override {
-            crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-        }
-        let models = choices::wire(&chosen)?;
-
-        let mut inputs = vec![];
-        let mut staged = vec![];
-        let mut held = vec![];
-
-        let (target_on, on_machine) = match self.reach(file, &candidates).await {
-            Reach::Here => (
-                self.pick_birefnet_target(hub, &package, &renderer, &models, &payload, &candidates, parent_on)
-                    .await,
-                false,
-            ),
-            Reach::There(machine) => (machine, true),
-            Reach::Fetch => {
-                self.host.fetch(orig_sha, &file.machine).await.map_err(|why| {
-                    Error::new(Kind::Unavailable, "birefnet_input_fetch", format!("couldn't download {} from {}: {}", folder::prefix_of(orig_sha), file.machine, inner(&why)))
-                })?;
-                (
-                    self.pick_birefnet_target(hub, &package, &renderer, &models, &payload, &candidates, parent_on)
-                        .await,
-                    false,
-                )
-            }
-            Reach::Gone => {
-                return Err(Error::new(Kind::Unavailable, "birefnet_input_gone", format!("{} was on {}, which no longer has it", folder::prefix_of(orig_sha), file.machine)));
-            }
-        };
-
-        let path = self.folder().path(&file.path).ok_or_else(|| {
-            Error::new(Kind::Validation, "project_file_path", format!("invalid file path for {}", folder::prefix_of(orig_sha)))
-        })?;
-        let length = if on_machine {
-            file.length
-        } else {
-            std::fs::metadata(&path)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read {}: {e}.", path.display())))?
-                .len()
-        };
-        inputs.push(v1::InputFile {
-            field: "image".to_owned(),
-            digest: orig_sha.clone(),
-            length,
-            media_type: media_type(&path).to_owned(),
-            order: 0,
-        });
-        let digest: Digest = orig_sha.parse().map_err(|why: &str| Error::new(Kind::Internal, "digest", why))?;
-        if on_machine {
-            held.push(digest);
-        } else {
-            staged.push(StagedInput { path, digest, length });
-        }
-
-        let source = self.release_source(hub, &renderer, &mut staged)?;
-
-        let spec = v1::RunSpec {
-            kind: v1::RunKind::Call,
-            source: Some(source),
-            entrypoint: renderer.function.clone(),
-            payload: Some(v1::Json::parse(Value::Object(payload).to_string()).expect("a payload is JSON")),
-            inputs,
-            models,
-            ..Default::default()
-        };
-        let submit = SubmitRun {
-            project: Some(self.project.id.clone()),
-            on: target_on,
-            hub: hub.to_owned(),
-            kind: RunKind::Call,
-            target: renderer.target(),
-            spec,
-            inputs: staged,
-            held,
-            out: Some(landing(&self.project.root)),
-            warnings: vec![],
-            agreed: None,
-            stays: vec![],
-            placed: false,
-        };
-        let clean_key = format!("auto-clean-{job_key}-{}", folder::prefix_of(orig_sha));
-        let run = self.host.submit(&clean_key, submit).await?;
-        let prune_run = |number: u64| {
-            let _ = self.folder().update_lock(|lock| {
-                lock.runs.retain(|row| row.run != number);
-            });
-        };
-        let canceled = async {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                if !self.still_stands(ask_id, take_key, owner_name) {
-                    return;
-                }
-            }
-        };
-        // Cl-1375: rely on the machine's liveness/hang evidence and parent cancellation, never a
-        // magic 180 s timeout that aborts a cold BiRefNet package install or weight download.
-        let ended = tokio::select! {
-            res = self.host.wait(&run.id) => match res {
-                Ok(ended) => ended,
-                Err(err) => {
-                    prune_run(run.number);
-                    return Err(err);
-                }
-            },
-            () = canceled => {
-                let _ = self.host.api().calcifer.cancel(&run.id);
-                prune_run(run.number);
-                return Err(Error::new(Kind::Conflict, host::CANCELED, "parent render was canceled while cleaning reference image"));
-            }
-        };
-        if ended.status != RunStatus::Completed {
-            prune_run(ended.number);
-            let why = ended
-                .reason
-                .as_ref()
-                .map(|reason| reason.message.clone())
-                .unwrap_or_else(|| format!("status {:?}", ended.status));
-            return Err(Error::new(Kind::Unavailable, "birefnet_failed", format!("run {} did not complete: {why}", ended.number)));
-        }
-        let Some(output) = ended
-            .output
-            .iter()
-            .find(|item| item.name == "image")
-            .or_else(|| ended.output.first())
-        else {
-            prune_run(ended.number);
-            return Err(Error::new(Kind::Unavailable, "birefnet_no_output", format!("run {} produced no output image", ended.number)));
-        };
-        if let Some(export_err) = &output.export_error {
-            prune_run(ended.number);
-            return Err(Error::new(Kind::Unavailable, "birefnet_export_failed", export_err.clone()));
-        }
-        let cleaned_sha = match output.path.as_ref().filter(|p| p.is_file()) {
-            Some(out_path) => {
-                let project = self.project.clone();
-                let out_path = out_path.to_path_buf();
-                let access = match vault::admit_work(&self.project).await {
-                    Ok(access) => access,
-                    Err(err) => {
-                        prune_run(ended.number);
-                        return Err(err);
-                    }
-                };
-                match tokio::task::spawn_blocking(move || {
-                    let _access = access.here();
-                    project.folder.keep(&out_path)
-                })
-                .await
-                {
-                    Ok(Ok(sha)) => sha,
-                    Ok(Err(err)) => {
-                        prune_run(ended.number);
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        prune_run(ended.number);
-                        return Err(Error::new(Kind::Internal, "birefnet_keep_join", err.to_string()));
-                    }
-                }
-            }
-            None => match output.sha256.as_ref().map(ToString::to_string) {
-                Some(sha)
-                    if self
-                        .folder()
-                        .reading_lock(|lock| lock.files.get(&sha).is_some_and(|f| self.folder().file_exists(&f.path)))
-                        .unwrap_or(false) =>
-                {
-                    sha
-                }
-                _ => {
-                    prune_run(ended.number);
-                    return Err(Error::new(
-                        Kind::Unavailable,
-                        "birefnet_output_missing",
-                        format!("run {} output file is not available locally", ended.number),
-                    ));
-                }
-            },
-        };
-        Ok((cleaned_sha, ended.number))
     }
 
     /// Whether this walk sends anywhere but this computer's own machine, which needs no network.
@@ -8061,34 +7543,6 @@ fn should_prefer_remote_over_local(
     !(tiny_and_fast && remote_much_slower)
 }
 
-/// Pure candidate expansion for Auto-BiRefNet: keeps explicit local-only requests (`--on local` /
-/// "Render here") strictly on `local` so private reference images are never uploaded to a remote
-/// rental, while allowing remote renders to offload BiRefNet onto ready own-account peers or `local`.
-fn expand_birefnet_candidates(eligible_on: &[On], parent_on: Option<&On>, ready_peers: &[On]) -> Vec<On> {
-    let mut set: Vec<On> = eligible_on
-        .iter()
-        .filter(|on| matches!(on, On::Machine(_)))
-        .cloned()
-        .collect();
-    if let Some(parent) = parent_on.filter(|on| matches!(on, On::Machine(_)))
-        && !set.contains(parent)
-    {
-        set.push(parent.clone());
-    }
-    if !set.is_empty() && set.iter().all(On::is_local) {
-        return set;
-    }
-    for peer in ready_peers {
-        if matches!(peer, On::Machine(_)) && !set.contains(peer) {
-            set.push(peer.clone());
-        }
-    }
-    if set.is_empty() {
-        set.push(On::Machine("local".into()));
-    }
-    set
-}
-
 /// A run's models as it chose them (`--model`), as a box names them: what it fetches and is timed by (cl-1279: a row is of a model).
 fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
     let slot = |choice: &v1::ModelChoice| choice.parameter.rsplit(".models.").next().unwrap_or(&choice.parameter).to_owned();
@@ -8519,38 +7973,6 @@ mod audit_tests {
             let main = main_file(&folder, &lock, &version).expect("main_file");
             assert!(main.text.is_none(), "main_file must not read through a symlink");
         }
-    }
-
-    #[test]
-    fn prefers_cleaned_refs_matches_minimax_h3_and_qwen_image_2_ref_entrypoints() {
-        assert!(prefers_cleaned_refs("_/minimax-h3", "generate"));
-        assert!(prefers_cleaned_refs("minimax-h3", "generate"));
-        assert!(prefers_cleaned_refs("_/minimax-h3@0.12.0", "edit"));
-        assert!(prefers_cleaned_refs("local/minimax-h3", "edit"));
-        assert!(!prefers_cleaned_refs("_/minimax-h3", "upscale"));
-        assert!(!prefers_cleaned_refs("_/minimax-h3", "retake"));
-        assert!(prefers_cleaned_refs("_/qwen-image-2", "image"));
-        assert!(prefers_cleaned_refs("qwen-image-2", "generate"));
-        assert!(prefers_cleaned_refs("_/qwen-image-2@0.12.0", "generate_turbo"));
-        assert!(prefers_cleaned_refs("local/qwen-image-2", "image"));
-        assert!(!prefers_cleaned_refs("_/qwen-image-2", "upscale"));
-        assert!(!prefers_cleaned_refs("acme/qwen-image-2", "image"));
-        assert!(!prefers_cleaned_refs("acme/minimax-h3", "generate"));
-    }
-
-    #[test]
-    fn expand_birefnet_candidates_never_uploads_explicit_local_only_renders_to_remote_peers() {
-        let local = On::Machine("local".into());
-        let keena = On::Machine("keena".into());
-        let zodd = On::Machine("zodd".into());
-
-        // Explicit `--on local` / "Render here" stays strictly local even with ready remote rentals.
-        let local_only = expand_birefnet_candidates(&[local.clone()], Some(&local), &[keena.clone(), zodd.clone(), local.clone()]);
-        assert_eq!(local_only, vec![local.clone()]);
-
-        // Remote pinned pod (`keena`) can offload Auto-BiRefNet to ready peer `zodd` or `local`.
-        let remote_expanded = expand_birefnet_candidates(&[keena.clone()], Some(&keena), &[zodd.clone(), local.clone()]);
-        assert_eq!(remote_expanded, vec![keena, zodd, local]);
     }
 
     #[test]

@@ -59,18 +59,9 @@ pub(crate) struct Call<'a> {
     pub pickup: Option<&'a Pickup>,
     /// A direct run's own named files, which its prompts' mentions read after the project's boxes.
     pub inline: &'a [Inline],
-    /// When true, `Binder::prompt` prefers a cached `"cleaned"` image file for non-`environment` image references.
-    pub prefer_cleaned: bool,
-    /// Active per-model enhanced prompt pair for this call (non-empty prompt / negative_prompt always override Original).
+    /// The Enhanced draft this call sends instead of Original's words: the one its box shows, written from its Original and references as
+    /// they are now (`Doc::enhanced_in_force`). Original still owns every attachment.
     pub enhanced: Option<&'a EnhancedPrompt>,
-}
-
-/// An image asset version referenced in a prompt field that is eligible for automatic `.cleaned` background removal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CleanCandidate {
-    pub asset_name: String,
-    pub version: u32,
-    pub sha256: String,
 }
 
 /// A file a direct run names in its own `references` (`[{name, image|video|audio}]`): `<name>` in its prompts sends it, as a
@@ -448,28 +439,6 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
     payload
 }
 
-/// Unique prompt-referenced image asset versions in `call` that do not yet have a `"cleaned"` file
-/// and are eligible for automatic BiRefNet background removal (skips `<edit:...>` targets, `<slot:...>`
-/// attachments, `environment` assets, explicit `<name.part>` mentions, `<name:span>` cuts, and non-prompt
-/// slots such as `first_frame` / `last_frame`).
-pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
-    let mut binder = Binder::new(call, false);
-    binder.scan_edited();
-    let mut out = vec![];
-    let mut seen = BTreeSet::new();
-    for field in &call.callable.request.fields {
-        if let Type::Prompt(spec) = field.ty.plain()
-            && let Some(orig) = binder.overridden_original_prompt(field)
-        {
-            binder.collect_cleanable_text(spec.kinds(), &orig, &mut seen, &mut out);
-            continue;
-        }
-        let Some(value) = binder.effective_value(field) else { continue };
-        binder.collect_cleanable(&field.ty, &value, &mut seen, &mut out);
-    }
-    out
-}
-
 /// Identifies a tool's declared primary positive prompt field: first non-negative `Type::Prompt(_)`,
 /// else first `Type::Str` matching `instructions`, `prompt`, or `summary`.
 fn primary_prompt_field(callable: &Callable) -> Option<&str> {
@@ -678,89 +647,6 @@ impl<'a> Binder<'a> {
                 self.resolve_version(j, mention)
                     .is_some_and(|(_, version)| self.edited_versions.contains(&(name_key(&self.call.doc.assets[j].name), version)))
             })
-    }
-
-    fn collect_cleanable_text(
-        &self,
-        kinds: &[String],
-        text: &str,
-        seen: &mut BTreeSet<(String, u32, String)>,
-        out: &mut Vec<CleanCandidate>,
-    ) {
-        if !kinds.iter().any(|k| k == "image" || k == "file") {
-            return;
-        }
-        for inner in mentions(text) {
-            if self.tag(inner) {
-                continue;
-            }
-            let Some(mention) = self.mention_of(inner) else { continue };
-            if !mention.role.is_reference() || mention.part.is_some() || mention.span.is_some() {
-                continue;
-            }
-            let Some(j) = self.box_of(&mention) else { continue };
-            let asset = &self.call.doc.assets[j];
-            if asset.text.is_some() || asset.asset_type.as_deref() == Some("environment") {
-                continue;
-            }
-            let Some((files, version)) = self.resolve_version(j, &mention) else { continue };
-            if self.edited_versions.contains(&(name_key(&asset.name), version)) {
-                continue;
-            }
-            let files: Files = files.into_iter().filter(|(_, sha256)| !self.call.gone.contains(sha256)).collect();
-            if files.is_empty() || files.contains_key("cleaned") {
-                continue;
-            }
-            let Some(main) = folder::main_of(&files).cloned() else { continue };
-            let role = files.iter().find(|(_, sha256)| **sha256 == main).map(|(role, _)| role.as_str()).unwrap_or_default();
-            let kind = MEDIA
-                .iter()
-                .copied()
-                .find(|media| *media == role)
-                .or_else(|| self.call.lock.files.get(&main).and_then(folder::File::media))
-                .unwrap_or(role);
-            if kind != "image" {
-                continue;
-            }
-            let key = (name_key(&asset.name), version, main.clone());
-            if seen.insert(key) {
-                out.push(CleanCandidate {
-                    asset_name: asset.name.clone(),
-                    version,
-                    sha256: main,
-                });
-            }
-        }
-    }
-
-    fn collect_cleanable(
-        &self,
-        ty: &Type,
-        value: &Value,
-        seen: &mut BTreeSet<(String, u32, String)>,
-        out: &mut Vec<CleanCandidate>,
-    ) {
-        if value.is_null() {
-            return;
-        }
-        match (ty.plain(), value) {
-            (Type::Prompt(spec), Value::String(text)) => {
-                self.collect_cleanable_text(spec.kinds(), text, seen, out);
-            }
-            (Type::List(item), Value::Array(rows)) => {
-                for row in rows {
-                    self.collect_cleanable(item, row, seen, out);
-                }
-            }
-            (Type::Struct(members), Value::Object(written)) => {
-                for (key, val) in written {
-                    if let Some(field) = members.fields.iter().find(|field| field.name == *key) {
-                        self.collect_cleanable(&field.ty, val, seen, out);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     /// A model-native rewrite can keep positional references while removing all Cozy mentions.
@@ -1171,7 +1057,7 @@ impl<'a> Binder<'a> {
                 return PromptAction::Keep;
             }
             self.record_inline(&named);
-            // Slot attachments ALWAYS use the original full asset (`named.file`), never a `.cleaned` cutout.
+            // Slot attachments use the original full asset (`named.file`).
             let value = match slot_extras {
                 Some(extras) => self.media(&named, extras),
                 None => json!(named.file),
@@ -1295,22 +1181,10 @@ impl<'a> Binder<'a> {
                 let idx = state.references.len();
                 state.keys.insert(named.key.clone(), idx);
                 state.names.insert(named.key.clone(), mention.name.to_owned());
-                let file = if self.call.prefer_cleaned
-                    && !is_edited
-                    && named.kind == "image"
-                    && mention.part.is_none()
-                    && mention.span.is_none()
-                    && named.asset_type.as_deref() != Some("environment")
-                    && let Some(cleaned) = named.files.get("cleaned").filter(|sha| !self.call.gone.contains(*sha))
-                {
-                    cleaned.as_str()
-                } else {
-                    named.file.as_str()
-                };
                 let mut reference = json!({
                     "key": named.key,
                     "type": named.kind,
-                    "file": file,
+                    "file": named.file,
                     "description": named.description,
                     "role": role,
                 });
@@ -1323,16 +1197,13 @@ impl<'a> Binder<'a> {
                 state.references.push(reference);
             }
         }
-        PromptAction::BoundRef {
-            key: named.key,
-            fallback_name: mention.name.to_owned(),
-        }
+        PromptAction::BoundRef { key: named.key }
     }
 
     /// A prompt: its text, rendered once via the manifest's `labels` rules (`xs-253`), and each box
     /// it mentions, once, with `<edit:...>` promoted to slot 0 before numbering and `max` truncation.
-    /// Interface-declared `<slot:name>` mentions bind directly into the matching tool slot (never
-    /// substituted with `.cleaned`) and are stripped cleanly from prompt text.
+    /// Interface-declared `<slot:name>` mentions bind directly into the matching tool slot
+    /// and are stripped cleanly from prompt text.
     fn prompt(&mut self, at: &str, ptr: &str, spec: &PromptSpec, text: &str) -> Value {
         self.prompt_with_carried(at, ptr, spec, text, None)
     }
@@ -1371,7 +1242,7 @@ impl<'a> Binder<'a> {
                 let Some(found) = state.keys.keys().find(|k| crate::rewrite::canonical_media_key(k) == key) else {
                     return PromptAction::Keep;
                 };
-                PromptAction::BoundRef { key: found.clone(), fallback_name: mention.name.to_owned() }
+                PromptAction::BoundRef { key: found.clone() }
             })
         } else {
             tokenize_prompt_mentions(text, &mut |inner| {
@@ -1407,27 +1278,23 @@ impl<'a> Binder<'a> {
             }
         }
 
-        // 2. Enforce `spec.max` references, dropping overflow beyond `max` with one warning.
+        // 2. Enforce `spec.max` references. What's past it is left out, struck through on its box, and its mention leaves the text.
         if let Some(max_refs) = spec.max
             && state.references.len() > max_refs
         {
             let dropped = state.references.split_off(max_refs);
-            let dropped_labels: Vec<String> = dropped
-                .iter()
-                .filter_map(|r| r.get("key").and_then(Value::as_str))
-                .map(|k| format!("<{k}>"))
-                .collect();
-            if !dropped_labels.is_empty() {
-                let message = format!(
+            let dropped_keys: Vec<&str> = dropped.iter().filter_map(|r| r.get("key").and_then(Value::as_str)).collect();
+            if !self.call.inline.is_empty() {
+                let said: Vec<String> = dropped_keys.iter().map(|k| format!("<{k}>")).collect();
+                self.inline_overflow = Some(format!(
                     "{}: {} takes at most {max_refs} references, so it goes without {}.",
                     self.call.name,
                     self.call.title,
-                    dropped_labels.join(", ")
-                );
-                if !self.call.inline.is_empty() {
-                    self.inline_overflow = Some(message);
-                } else {
-                    state.said.push(message);
+                    said.join(", ")
+                ));
+            } else {
+                for key in dropped_keys {
+                    self.left_out(at, key, format!("{} takes at most {max_refs} references", self.call.title));
                 }
             }
         }
@@ -1978,13 +1845,13 @@ fn a(kind: &str) -> String {
 enum PromptAction {
     Keep,
     Words(String),
-    BoundRef { key: String, fallback_name: String },
+    BoundRef { key: String },
     Strip,
 }
 
 enum PromptToken {
     Literal(String),
-    BoundRef { key: String, fallback_name: String },
+    BoundRef { key: String },
     StripBoundary,
 }
 
@@ -2013,11 +1880,11 @@ fn tokenize_prompt_mentions(text: &str, with: &mut dyn FnMut(&str) -> PromptActi
                     current.push_str(&words);
                     rest = &after[inner.len() + 1..];
                 }
-                PromptAction::BoundRef { key, fallback_name } => {
+                PromptAction::BoundRef { key } => {
                     if !current.is_empty() {
                         tokens.push(PromptToken::Literal(std::mem::take(&mut current)));
                     }
-                    tokens.push(PromptToken::BoundRef { key, fallback_name });
+                    tokens.push(PromptToken::BoundRef { key });
                     rest = &after[inner.len() + 1..];
                 }
                 PromptAction::Strip => {
@@ -2047,13 +1914,14 @@ fn render_tokenized_prompt(tokens: Vec<PromptToken>, label_by_key: &HashMap<Stri
     for tok in tokens {
         match tok {
             PromptToken::Literal(s) => current.push_str(&s),
-            PromptToken::BoundRef { key, fallback_name } => {
-                if let Some(label) = label_by_key.get(&key) {
-                    current.push_str(label);
-                } else {
-                    current.push_str(&fallback_name);
+            // A reference left out (past `max`) leaves no name behind: the model never sees it.
+            PromptToken::BoundRef { key } => match label_by_key.get(&key) {
+                Some(label) => current.push_str(label),
+                None => {
+                    has_strip = true;
+                    chunks.push(std::mem::take(&mut current));
                 }
-            }
+            },
             PromptToken::StripBoundary => {
                 has_strip = true;
                 chunks.push(std::mem::take(&mut current));
@@ -2291,7 +2159,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         };
 
@@ -2326,7 +2193,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         };
 
@@ -2399,6 +2265,7 @@ mod tests {
             files: Some(Files::from([("video".into(), sha)])),
             inputs: None,
             reads: vec![],
+            ..Default::default()
         }];
         let callable: Callable = serde_json::from_value(json!({
             "name": "test/tool",
@@ -2429,7 +2296,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         };
         let mut bound = bind(&call).unwrap();
@@ -2444,191 +2310,7 @@ mod tests {
     }
 
     #[test]
-    fn prefer_cleaned_substitutes_prompt_refs_only_for_eligible_assets_and_never_slots() {
-        let dir = tempfile::tempdir().unwrap();
-        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
-        let (hero_orig, hero_clean) = (sha('1'), sha('2'));
-        let (prop_orig, prop_clean) = (sha('3'), sha('4'));
-        let (env_orig, env_clean) = (sha('5'), sha('6'));
-        let (untagged_orig, untagged_clean) = (sha('7'), sha('8'));
-        let uncleaned_orig = sha('9');
-
-        let mut lock = Lock::default();
-        for (digest, ext) in [
-            (&hero_orig, "png"),
-            (&hero_clean, "webp"),
-            (&prop_orig, "png"),
-            (&prop_clean, "webp"),
-            (&env_orig, "png"),
-            (&env_clean, "webp"),
-            (&untagged_orig, "png"),
-            (&untagged_clean, "webp"),
-            (&uncleaned_orig, "png"),
-        ] {
-            lock.files.insert(
-                digest.clone(),
-                folder::File {
-                    sha256: digest.clone(),
-                    path: format!("files/{}.{ext}", digest.trim_start_matches("sha256:")),
-                    here: true,
-                    ..Default::default()
-                },
-            );
-        }
-
-        let mut written = Written::default();
-        written.boxes.push(Boxed {
-            id: "hero-id".into(),
-            name: "hero".into(),
-            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
-            at: None,
-        });
-        written.boxes.push(Boxed {
-            id: "sword-id".into(),
-            name: "sword".into(),
-            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("prop"))],
-            at: None,
-        });
-        written.boxes.push(Boxed {
-            id: "coast-id".into(),
-            name: "coast".into(),
-            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("environment"))],
-            at: None,
-        });
-        written.boxes.push(Boxed {
-            id: "misc-id".into(),
-            name: "misc".into(),
-            fields: vec![("node_kind".into(), json!("image"))],
-            at: None,
-        });
-        written.boxes.push(Boxed {
-            id: "raw-id".into(),
-            name: "raw".into(),
-            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
-            at: None,
-        });
-
-        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
-        let stand = vec![
-            Standing {
-                state: AssetState::Current(1),
-                files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
-                inputs: None,
-                reads: vec![],
-            },
-            Standing {
-                state: AssetState::Current(1),
-                files: Some(Files::from([("image".into(), prop_orig.clone()), ("cleaned".into(), prop_clean.clone())])),
-                inputs: None,
-                reads: vec![],
-            },
-            Standing {
-                state: AssetState::Current(1),
-                files: Some(Files::from([("image".into(), env_orig.clone()), ("cleaned".into(), env_clean.clone())])),
-                inputs: None,
-                reads: vec![],
-            },
-            Standing {
-                state: AssetState::Current(1),
-                files: Some(Files::from([("image".into(), untagged_orig.clone()), ("cleaned".into(), untagged_clean.clone())])),
-                inputs: None,
-                reads: vec![],
-            },
-            Standing {
-                state: AssetState::Current(1),
-                files: Some(Files::from([("image".into(), uncleaned_orig.clone())])),
-                inputs: None,
-                reads: vec![],
-            },
-        ];
-
-        let callable: Callable = serde_json::from_value(json!({
-            "name": "generate",
-            "request": {
-                "fields": [
-                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
-                    {"name": "beats", "type": {"list": {"fields": [
-                        {"name": "description", "type": {"prompt": ["image"]}, "wire": "required"}
-                    ]}}, "wire": "optional"},
-                    {"name": "first_frame", "type": {"asset": "image"}, "wire": "optional"},
-                    {"name": "last_frame", "type": {"asset": "image"}, "wire": "optional"}
-                ]
-            }
-        }))
-        .unwrap();
-
-        let mut fields = Map::new();
-        fields.insert("summary".into(), json!("<hero> holds <sword> on <coast> beside <misc> and <hero.image>"));
-        fields.insert("beats".into(), json!([{"description": "<raw> runs past <coast> and <hero.image>"}]));
-        fields.insert("first_frame".into(), json!("<hero>"));
-        fields.insert("last_frame".into(), json!("<sword>"));
-
-        let gone = BTreeSet::new();
-        let call_cleaned = Call {
-            name: "shot",
-            tool: "minimax-h3/generate",
-            package: "_/minimax-h3",
-            title: "MiniMax H3",
-            callable: &callable,
-            fields: &fields,
-            reserved: &[],
-            doc: &doc,
-            own: None,
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            prefer_cleaned: true,
-            enhanced: None,
-        };
-
-        let bound = bind(&call_cleaned).unwrap();
-        let refs = bound.payload["summary"]["references"].as_array().unwrap();
-        let ref_of = |key: &str| refs.iter().find(|r| r["key"] == json!(key)).unwrap();
-
-        // character, prop, and untagged prompt mentions substitute `.cleaned`
-        assert_eq!(ref_of("hero")["file"], json!(hero_clean));
-        assert_eq!(ref_of("hero")["asset_type"], json!("character"));
-        assert_eq!(ref_of("sword")["file"], json!(prop_clean));
-        assert_eq!(ref_of("sword")["asset_type"], json!("prop"));
-        assert_eq!(ref_of("misc")["file"], json!(untagged_clean));
-        assert!(ref_of("misc").get("asset_type").is_none(), "untagged boxes must omit asset_type");
-
-        // environment and explicit `<hero.image>` keep original file
-        assert_eq!(ref_of("coast")["file"], json!(env_orig));
-        assert_eq!(ref_of("coast")["asset_type"], json!("environment"));
-        assert_eq!(ref_of("hero.image")["file"], json!(hero_orig));
-
-        // first_frame and last_frame slots ALWAYS keep original full frames
-        assert_eq!(bound.payload["first_frame"], json!(hero_orig));
-        assert_eq!(bound.payload["last_frame"], json!(prop_orig));
-
-        // cleanable_refs returns ONLY uncleaned non-environment prompt refs (not cached ones, not environment, not slots, not explicit parts)
-        let candidates = cleanable_refs(&call_cleaned);
-        assert_eq!(
-            candidates,
-            vec![CleanCandidate { asset_name: "raw".into(), version: 1, sha256: uncleaned_orig.clone() }]
-        );
-
-        // When `.cleaned` is in `gone`, binder falls back to original file
-        let gone_clean = BTreeSet::from([hero_clean.clone()]);
-        let call_gone = Call { gone: &gone_clean, ..call_cleaned };
-        let bound_gone = bind(&call_gone).unwrap();
-        let refs_gone = bound_gone.payload["summary"]["references"].as_array().unwrap();
-        assert_eq!(refs_gone.iter().find(|r| r["key"] == json!("hero")).unwrap()["file"], json!(hero_orig));
-
-        // When `prefer_cleaned: false`, original `"image"` is left untouched for all prompt refs
-        let call_plain = Call { prefer_cleaned: false, ..call_cleaned };
-        let bound_plain = bind(&call_plain).unwrap();
-        let refs_plain = bound_plain.payload["summary"]["references"].as_array().unwrap();
-        assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("hero")).unwrap()["file"], json!(hero_orig));
-        assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("sword")).unwrap()["file"], json!(prop_orig));
-        assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("misc")).unwrap()["file"], json!(untagged_orig));
-    }
-
-    #[test]
-    fn edit_mention_binding_roles_cardinality_validation_and_birefnet_exemption() {
+    fn edit_mention_binding_roles_cardinality_validation() {
         let dir = tempfile::tempdir().unwrap();
         let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
         let (hero_orig, hero_clean) = (sha('1'), sha('2'));
@@ -2701,27 +2383,31 @@ mod tests {
                 files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), prop_orig.clone()), ("cleaned".into(), prop_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), raw_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), other_raw_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
-            Standing { state: AssetState::Words, files: Some(Files::new()), inputs: None, reads: vec![] },
-            Standing { state: AssetState::Missing, files: None, inputs: None, reads: vec![] },
+            Standing { state: AssetState::Words, files: Some(Files::new()), inputs: None, reads: vec![], ..Default::default() },
+            Standing { state: AssetState::Missing, files: None, inputs: None, reads: vec![], ..Default::default() },
         ];
 
         let callable: Callable = serde_json::from_value(json!({
@@ -2755,13 +2441,12 @@ mod tests {
                     gone: &gone,
                     pickup: None,
                     inline: &[],
-                    prefer_cleaned: true,
                     enhanced: None,
                 }
             };
         }
 
-        // 1. Single `<edit:hero>` + plain `<sword>`: wire text is bare `<hero>`, edit keeps original file & role `"edit"`, plain gets `.cleaned` & role `"reference"`
+        // 1. Single `<edit:hero>` + plain `<sword>`: wire text is bare `<hero>`, edit and plain both keep their original files; roles `"edit"` and `"reference"`
         let fields_single: Map<String, Value> = serde_json::from_value(json!({
             "summary": "Repaint <edit:hero> holding <sword>"
         }))
@@ -2775,9 +2460,9 @@ mod tests {
         assert_eq!(refs[0]["file"], json!(hero_orig));
         assert_eq!(refs[1]["key"], json!("sword"));
         assert_eq!(refs[1]["role"], json!("reference"));
-        assert_eq!(refs[1]["file"], json!(prop_clean));
+        assert_eq!(refs[1]["file"], json!(prop_orig));
 
-        // 2. Mixed `<hero>` first then `<edit:hero>` in the same prompt: upgrades role to `"edit"` AND rolls back `.cleaned` to original `hero_orig`
+        // 2. Mixed `<hero>` first then `<edit:hero>` in the same prompt: upgrades role to `"edit"` with original `hero_orig`
         let fields_mixed: Map<String, Value> = serde_json::from_value(json!({
             "summary": "Reference <hero> then modify <edit:hero> in place"
         }))
@@ -2828,19 +2513,6 @@ mod tests {
         assert_eq!(err_text.kind, Kind::Validation);
         assert_eq!(err_text.code, "edit_text_unsupported");
 
-        // 7. `cleanable_refs` NEVER cleans an `<edit:...>` asset even if also mentioned plainly in another field,
-        //    while still returning other plain uncleaned references
-        let fields_clean: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Show <raw> beside <other_raw>",
-            "beats": [{"description": "Edit <edit:raw> closely"}]
-        }))
-        .unwrap();
-        let candidates = cleanable_refs(&make_call!(&fields_clean));
-        assert_eq!(
-            candidates,
-            vec![CleanCandidate { asset_name: "other_raw".into(), version: 1, sha256: other_raw_orig }]
-        );
-
         // 8. `foreseen` mode emits bare canonical key and `"role": "edit"` for unmade edit targets (including cross-field)
         let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
             "summary": "Show <unmade> with <sword>",
@@ -2858,7 +2530,7 @@ mod tests {
         assert_eq!(refs_foreseen_beat[0]["role"], json!("edit"));
 
         // 9. Cross-field mixed `<hero>` in field 1 + `<edit:hero>` in field 2: BOTH fields receive intact `hero_orig` and `"role": "edit"`,
-        //    while non-edited `<sword>` still receives `.cleaned` and `"role": "reference"`
+        //    while non-edited `<sword>` keeps its original and `"role": "reference"`
         let fields_cross: Map<String, Value> = serde_json::from_value(json!({
             "summary": "Show <hero> holding <sword>",
             "beats": [{"description": "Modify <edit:hero> in place"}]
@@ -2871,7 +2543,7 @@ mod tests {
         assert_eq!(sum_refs[0]["file"], json!(hero_orig));
         assert_eq!(sum_refs[1]["key"], json!("sword"));
         assert_eq!(sum_refs[1]["role"], json!("reference"));
-        assert_eq!(sum_refs[1]["file"], json!(prop_clean));
+        assert_eq!(sum_refs[1]["file"], json!(prop_orig));
         let beat_refs = bound_cross.payload["beats"][0]["description"]["references"].as_array().unwrap();
         assert_eq!(beat_refs[0]["key"], json!("hero"));
         assert_eq!(beat_refs[0]["role"], json!("edit"));
@@ -2959,7 +2631,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         };
         let bound = bind(&call).unwrap();
@@ -3037,7 +2708,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: true,
             enhanced: None,
         };
         let err_qwen = bind(&direct_qwen).unwrap_err();
@@ -3066,7 +2736,6 @@ mod tests {
                 gone: &gone,
                 pickup: None,
                 inline: &[],
-                prefer_cleaned: false,
                 enhanced: None,
             };
             let err_ideo = bind(&direct_ideo).unwrap_err();
@@ -3130,7 +2799,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_mention_binding_validation_birefnet_exemption_and_prompt_cleanup() {
+    fn slot_mention_binding_validation_and_prompt_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
         let (opening_orig, opening_clean) = (sha('1'), sha('2'));
@@ -3218,33 +2887,38 @@ mod tests {
                 files: Some(Files::from([("image".into(), opening_orig.clone()), ("cleaned".into(), opening_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), ending_orig.clone()), ("cleaned".into(), ending_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), raw_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("video".into(), clip_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
-            Standing { state: AssetState::Words, files: Some(Files::new()), inputs: None, reads: vec![] },
-            Standing { state: AssetState::Missing, files: None, inputs: None, reads: vec![] },
+            Standing { state: AssetState::Words, files: Some(Files::new()), inputs: None, reads: vec![], ..Default::default() },
+            Standing { state: AssetState::Missing, files: None, inputs: None, reads: vec![], ..Default::default() },
         ];
 
         let h3_callable: Callable = serde_json::from_value(json!({
@@ -3280,13 +2954,12 @@ mod tests {
                     gone: &gone,
                     pickup: None,
                     inline: &[],
-                    prefer_cleaned: true,
                     enhanced: None,
                 }
             };
         }
 
-        // 1. `<first-frame:opening>` and `<last-frame:ending>` bind directly to slots with FULL original images (never `.cleaned`),
+        // 1. `<first-frame:opening>` and `<last-frame:ending>` bind directly to slots with full original images,
         //    strip cleanly from prompt text, and emit ZERO prompt references (clean FL2VA mode).
         let fields_fl2va: Map<String, Value> = serde_json::from_value(json!({
             "summary": "<first-frame:opening> <last-frame:ending> The camera glides smoothly forward."
@@ -3300,7 +2973,7 @@ mod tests {
         assert!(unused(&h3_call!(&fields_fl2va)).is_empty());
 
         // 2. Mixed `<first-frame:opening>` + plain `<hero>` + `<last-frame:ending>`:
-        //    keyframes keep original opaque frames; plain `<hero>` gets `.cleaned` cutout in references[].
+        //    keyframes and plain `<hero>` keep their original files.
         let fields_mixed: Map<String, Value> = serde_json::from_value(json!({
             "summary": "<first-frame:opening>\n<hero> walks toward the cliff.\n<last-frame:ending>"
         }))
@@ -3312,14 +2985,7 @@ mod tests {
         let refs_mixed = bound_mixed.payload["summary"]["references"].as_array().unwrap();
         assert_eq!(refs_mixed.len(), 1);
         assert_eq!(refs_mixed[0]["key"], json!("hero"));
-        assert_eq!(refs_mixed[0]["file"], json!(hero_clean));
-
-        // 3. Auto-BiRefNet exemption: `<first-frame:raw>` / `<last-frame:raw>` is NEVER returned by `cleanable_refs`.
-        let fields_cleanable: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:raw> Slow push-in across the harbor."
-        }))
-        .unwrap();
-        assert!(cleanable_refs(&h3_call!(&fields_cleanable)).is_empty());
+        assert_eq!(refs_mixed[0]["file"], json!(hero_orig));
 
         // 4. Repeating the exact same canonical target across prompt fields (kebab + snake/upper) is idempotent.
         let fields_repeat: Map<String, Value> = serde_json::from_value(json!({
@@ -3530,12 +3196,14 @@ mod tests {
                 files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), raw_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing::default(),
         ];
@@ -3560,6 +3228,7 @@ mod tests {
         let enhanced_full = EnhancedPrompt {
             prompt: Some("score_9, <edit:hero>, <raw> under moonlight".into()),
             negative_prompt: Some("score_4, blurry, watermark".into()),
+            ..Default::default()
         };
         let call = Call {
             name: "shot",
@@ -3576,7 +3245,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: true,
             enhanced: Some(&enhanced_full),
         };
         let bound = bind(&call).unwrap();
@@ -3589,11 +3257,6 @@ mod tests {
         assert_eq!(refs[0]["file"], json!(hero_orig));
         assert_eq!(refs[1]["key"], json!("raw"));
         assert_eq!(refs[1]["role"], json!("reference"));
-        // `cleanable_refs` reads `<raw>` from the active enhanced prompt (and skips `<edit:hero>`).
-        assert_eq!(
-            cleanable_refs(&call),
-            vec![CleanCandidate { asset_name: "raw".into(), version: 1, sha256: raw_orig }]
-        );
         // `foreseen` also uses the active enhanced prompt + negative_prompt.
         let prev = foreseen(&call);
         assert_eq!(prev["instructions"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
@@ -3603,6 +3266,7 @@ mod tests {
         let enhanced_blank = EnhancedPrompt {
             prompt: Some("   ".into()),
             negative_prompt: None,
+            ..Default::default()
         };
         let call_blank = Call { enhanced: Some(&enhanced_blank), ..call };
         let bound_blank = bind(&call_blank).unwrap();
@@ -3626,6 +3290,7 @@ mod tests {
         let enhanced_no_refs = EnhancedPrompt {
             prompt: Some("Portrait of the woman from image 1 in soft golden hour light".into()),
             negative_prompt: Some("ignored negative".into()),
+            ..Default::default()
         };
         let flux_call = Call {
             tool: "flux-2/image",
@@ -3643,12 +3308,12 @@ mod tests {
         );
         assert!(!bound_flux.payload.contains_key("negative_prompt"));
         // Original's `<hero>` image reference is ALWAYS carried forward even when Enhanced has zero
-        // `<...>` brackets, so `<hero>` stays attached!
+        // `<...>` brackets, so `<hero>` stays attached.
         let flux_refs = bound_flux.payload["instructions"]["references"].as_array().unwrap();
         assert_eq!(flux_refs.len(), 1);
         assert_eq!(flux_refs[0]["key"], json!("hero"));
         assert_eq!(flux_refs[0]["role"], json!("reference"));
-        assert_eq!(flux_refs[0]["file"], json!(hero_clean));
+        assert_eq!(flux_refs[0]["file"], json!(hero_orig));
         assert!(bound_flux.warnings.is_empty());
 
         // When NEITHER Original nor Enhanced references any image, no references are attached.
@@ -3678,6 +3343,7 @@ mod tests {
         let str_enh = EnhancedPrompt {
             prompt: Some("Enhanced prose".into()),
             negative_prompt: Some("blurry".into()),
+            ..Default::default()
         };
         let str_call = Call {
             tool: "kandinsky-6/generate",
@@ -3782,24 +3448,28 @@ mod tests {
                 files: Some(Files::from([("image".into(), alice_orig.clone()), ("cleaned".into(), alice_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), scene_orig.clone()), ("cleaned".into(), scene_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), opening_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), prop_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing::default(),
             Standing::default(),
@@ -3825,6 +3495,7 @@ mod tests {
         let enhanced = EnhancedPrompt {
             prompt: Some("Keep the lighting of Image 1 while placing the woman from Image 2 beside <prop>.".into()),
             negative_prompt: None,
+            ..Default::default()
         };
         let call = Call {
             name: "shot",
@@ -3841,7 +3512,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: true,
             enhanced: Some(&enhanced),
         };
         let bound = bind(&call).unwrap();
@@ -3852,8 +3522,8 @@ mod tests {
         );
         // 2. Original's `<first-frame:opening>` slot is still bound!
         assert_eq!(bound.payload["first_frame"], json!(opening_orig));
-        // 3. Under xs-253 (`promote_edit_to_front`), `<edit:scene>` (un-cleaned edit target) is
-        //    promoted to slot 0 (`role == "edit"`), followed by Original's `<alice>` (cleaned cutout)
+        // 3. Under xs-253 (`promote_edit_to_front`), `<edit:scene>` (edit target) is
+        //    promoted to slot 0 (`role == "edit"`), followed by Original's `<alice>`
         //    and Enhanced's `<prop>`, while `<notes>` text box is NOT attached as a media reference.
         let refs = bound.payload["instructions"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 3);
@@ -3862,15 +3532,10 @@ mod tests {
         assert_eq!(refs[0]["file"], json!(scene_orig));
         assert_eq!(refs[1]["key"], json!("alice"));
         assert_eq!(refs[1]["role"], json!("reference"));
-        assert_eq!(refs[1]["file"], json!(alice_clean));
+        assert_eq!(refs[1]["file"], json!(alice_orig));
         assert_eq!(refs[2]["key"], json!("prop"));
         assert_eq!(refs[2]["role"], json!("reference"));
         assert_eq!(refs[2]["file"], json!(prop_orig));
-        // 4. `cleanable_refs` picks up `<prop>` (lacks `.cleaned`) and skips `<edit:scene>` & `<alice>` (already cleaned).
-        assert_eq!(
-            cleanable_refs(&call),
-            vec![CleanCandidate { asset_name: "prop".into(), version: 1, sha256: prop_orig }]
-        );
         // 6. `foreseen` carries Original refs + slot bindings identically.
         let prev = foreseen(&call);
         assert_eq!(prev["first_frame"], json!(opening_orig));
@@ -3881,6 +3546,7 @@ mod tests {
         let enhanced_native = EnhancedPrompt {
             prompt: Some("subject_definitions:\n<alice>: woman\n<edit:scene>: cafe".into()),
             negative_prompt: None,
+            ..Default::default()
         };
         let native_call = Call {
             enhanced: Some(&enhanced_native),
@@ -3937,18 +3603,21 @@ mod tests {
                 files: Some(Files::from([("image".into(), alice_orig.clone()), ("cleaned".into(), alice_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), scene_orig.clone()), ("cleaned".into(), scene_clean.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), opening_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing::default(),
             Standing::default(),
@@ -3960,6 +3629,7 @@ mod tests {
         let cast_enh = EnhancedPrompt {
             prompt: Some("Golden hour edit of Image 1 placing the woman from Image 2 near the window.".into()),
             negative_prompt: None,
+            ..Default::default()
         };
         let cast_call = Call {
             doc: &cast_doc,
@@ -3978,7 +3648,7 @@ mod tests {
         assert_eq!(cast_refs[0]["file"], json!(scene_orig));
         assert_eq!(cast_refs[1]["key"], json!("alice"));
         assert_eq!(cast_refs[1]["role"], json!("reference"));
-        assert_eq!(cast_refs[1]["file"], json!(alice_clean));
+        assert_eq!(cast_refs[1]["file"], json!(alice_orig));
     }
 
     #[test]
@@ -4104,6 +3774,7 @@ mod tests {
                 files: Some(Files::from([("image".into(), scene_orig.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing::default(),
         ];
@@ -4115,6 +3786,7 @@ mod tests {
         let enhanced = EnhancedPrompt {
             prompt: Some(enhanced_text.into()),
             negative_prompt: None,
+            ..Default::default()
         };
         let call = Call {
             name: "shot",
@@ -4131,7 +3803,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: true,
             enhanced: Some(&enhanced),
         };
         let bound = bind(&call)
@@ -4148,7 +3819,7 @@ mod tests {
         assert_eq!(refs[0]["file"], json!(scene_orig));
         assert_eq!(refs[1]["key"], json!("alice"));
         assert_eq!(refs[1]["role"], json!("reference"));
-        assert_eq!(refs[1]["file"], json!(alice_clean));
+        assert_eq!(refs[1]["file"], json!(alice_orig));
     }
 
     #[test]
@@ -4198,12 +3869,14 @@ mod tests {
                 files: Some(Files::from([("image".into(), hero_sha.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),
                 files: Some(Files::from([("image".into(), mask_sha.clone())])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing::default(),
         ];
@@ -4237,7 +3910,6 @@ mod tests {
                 gone: &gone,
                 pickup: None,
                 inline: &[],
-                prefer_cleaned: false,
                 enhanced: None,
             })
             .unwrap_err();
@@ -4269,7 +3941,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         })
         .unwrap_err();
@@ -4298,7 +3969,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         })
         .expect("SDXL reference, img2img, and ControlNet inpaint must continue to bind cleanly");
@@ -4349,6 +4019,7 @@ mod tests {
                 files: Some(Files::from([("image".into(), sha)])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             });
         }
         let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes }, &lock).unwrap();
@@ -4378,7 +4049,6 @@ mod tests {
                 gone: &gone,
                 pickup: None,
                 inline: &[],
-                prefer_cleaned: false,
                 enhanced: enhanced.as_ref(),
             })
             .unwrap_or_else(|e| panic!("{pkg}/{fn_name} bind failed: {e}"));
@@ -4579,6 +4249,7 @@ mod tests {
             Some(EnhancedPrompt {
                 prompt: Some("Detailed portrait of <hero.v1> with cinematic lighting".into()),
                 negative_prompt: None,
+                ..Default::default()
             }),
         );
         assert_eq!(
@@ -4631,7 +4302,6 @@ mod tests {
             gone: &gone,
             pickup: None,
             inline: &[],
-            prefer_cleaned: false,
             enhanced: None,
         })
         .unwrap_err();

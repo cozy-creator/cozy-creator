@@ -28,6 +28,10 @@ export interface RewritePromptRequest {
 export interface EnhancedEntry {
   prompt?: string
   negative_prompt?: string
+  /** The box shows this draft instead of Original, so Render sends it (while `basis` still holds). */
+  active?: boolean
+  /** What it was written from: the box's `basis` then. */
+  basis?: string
 }
 
 export type EnhancedMap = Record<string, EnhancedEntry>
@@ -42,6 +46,11 @@ export interface RewriteDoneEvent {
   supports_negative?: boolean
   rewriter?: string
   rewriter_label?: string
+  /** What the draft was written from (the box's `basis`); null: the prompt asked wasn't the box's saved Original. */
+  basis?: string | null
+  /** How many pictures the enhancer saw, of at most `picture_limit`. */
+  pictures?: number
+  picture_limit?: number | null
   warnings: string[]
 }
 
@@ -121,6 +130,9 @@ function dispatchRewriteEvent(eventName: string, raw: string): RewriteSseEvent |
     if (typeof obj.supports_negative === "boolean") done.supports_negative = obj.supports_negative
     if (typeof obj.rewriter === "string") done.rewriter = obj.rewriter
     if (typeof obj.rewriter_label === "string") done.rewriter_label = obj.rewriter_label
+    if (typeof obj.basis === "string" || obj.basis === null) done.basis = obj.basis
+    if (typeof obj.pictures === "number") done.pictures = obj.pictures
+    if (typeof obj.picture_limit === "number" || obj.picture_limit === null) done.picture_limit = obj.picture_limit
     return { type: "done", done }
   }
 

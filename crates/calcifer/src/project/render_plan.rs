@@ -592,6 +592,12 @@ fn preview(
     {
         out.blockers.push(why);
     }
+    if asking.doc.enhanced_stale(i, &asking.stand) {
+        out.warnings.push(
+            "Its Enhanced prompt was written for an earlier Original or other references, so a render sends the Original."
+                .into(),
+        );
+    }
     // A named upstream target may replace today's reference. Don't bind a
     // stale file, claim reuse, or cost the wrong conditional model branch.
     if out
@@ -603,14 +609,7 @@ fn preview(
         return Ok(());
     }
     let bound = asking
-        .with_call(&asset.name, package, &renderer.function, |mut call| {
-            call.prefer_cleaned = super::prefers_cleaned_refs(&package.name, &renderer.function);
-            if call.prefer_cleaned && !binder::cleanable_refs(&call).is_empty() {
-                out.warnings.push(
-                    "A render may clean references first. This plan uses only existing files."
-                        .into(),
-                );
-            }
+        .with_call(&asset.name, package, &renderer.function, |call| {
             let bound = binder::bind(&call)?;
             out.enhanced_fields = call
                 .callable

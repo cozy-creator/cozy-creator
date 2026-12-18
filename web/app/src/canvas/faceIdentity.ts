@@ -1,7 +1,7 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { isAutoTool } from "./autoRoute"
 import { newRow } from "./controls"
-import { effectivePromptText, getEnhancedEntry, hasActiveEnhanced, withEnhancedEntry } from "./enhancedPrompts"
+import { getEnhancedEntry, hasEnhancedPrompt, isShownEnhanced, withEnhancedEntry } from "./enhancedPrompts"
 import { nameKey } from "./names"
 import { operationOf } from "./palette"
 import { baseOf, splitRolePrefix } from "./ranges"
@@ -219,11 +219,11 @@ export function effectiveFaceValues(
   const modelKey = enhancedModelKey(toolId, values.models) ?? ""
   if (!modelKey) return values
   const entry = getEnhancedEntry(values.enhanced, modelKey)
-  if (!hasActiveEnhanced(entry)) return values
+  if (!isShownEnhanced(entry) || !hasEnhancedPrompt(entry)) return values
   const primary = primaryImagePromptTarget(fields)
   if (!primary || primary.member) return values
   const original = typeof values[primary.field] === "string" ? (values[primary.field] as string) : ""
-  const effective = effectivePromptText(original, values.enhanced, modelKey)
+  const effective = entry?.prompt ?? original
   const effectiveKeys = new Set(mentionsIn(effective).map(faceRefKey))
   const carried = mentionsIn(original).filter((m) => !effectiveKeys.has(faceRefKey(m)))
   const combined = carried.length > 0 ? `${carried.map((m) => `<${m}>`).join(" ")} ${effective}`.trim() : effective
@@ -290,7 +290,7 @@ export function buildFaceRefTogglePatch({
 }): Record<string, unknown> {
   const modelKey = enhancedModelKey(toolId, values.models) ?? ""
   const enhancedEntry = modelKey ? getEnhancedEntry(values.enhanced, modelKey) : undefined
-  const enhancedActive = hasActiveEnhanced(enhancedEntry)
+  const enhancedActive = isShownEnhanced(enhancedEntry) && hasEnhancedPrompt(enhancedEntry)
   const promptTarget = primaryImagePromptTarget(fields)
   const patch: Record<string, unknown> = {}
 
