@@ -11,19 +11,22 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use strassen_media::mux::{
-    DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
+    DecodedAudioStereoF32, Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter,
+    Mp4StreamWriterConfig, ffmpeg_input_args,
 };
 use relayvsr::{
     AspectRatio, DEFAULT_WINDOW_SIZE, FLASH_COMPONENT_NAME, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE,
     RelayVsrPipeline, Resolution, RgbFrame, UpscaleOptions, looks_like_flash_vsr_component,
+    output_sizes,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -126,19 +129,33 @@ impl VideoInputSource {
                 StagedInputError::new(field.clone(), value.clone()).to_string(),
             )),
             Self::Staged(resolved) => {
-                let probe = Mp4Reader::probe(resolved).map_err(|e| {
-                    Error::Config(format!("failed to probe relayvsr input {:?}: {e}", resolved))
-                })?;
-                let decoded = Mp4Reader::read_video_frames_rgb8(resolved, 0, None).map_err(|e| {
+                let (probe, raw_rgb) = decode_staged_video_and_probe(resolved)?;
+                let pixel_count = strassen_media::image::check_pixel_limit(
+                    probe.width,
+                    probe.height,
+                    &resolved.display().to_string(),
+                )
+                .map_err(|e| {
                     Error::Config(format!("failed to decode relayvsr input {:?}: {e}", resolved))
                 })?;
-                let w = decoded.width as usize;
-                let h = decoded.height as usize;
-                let frame_bytes = w * h * 3;
-                let mut frames = Vec::with_capacity(decoded.frame_count);
-                for idx in 0..decoded.frame_count {
-                    let start = idx * frame_bytes;
-                    let slice = &decoded.data[start..start + frame_bytes];
+                let frame_bytes = pixel_count.checked_mul(3).ok_or_else(|| {
+                    Error::Config(format!(
+                        "decoded RGB8 frame size overflow for relayvsr input {:?}",
+                        resolved
+                    ))
+                })?;
+                if frame_bytes == 0 || !raw_rgb.len().is_multiple_of(frame_bytes) {
+                    return Err(Error::Config(format!(
+                        "failed to decode relayvsr input {:?}: decoded RGB8 byte len {} is not a multiple of frame_bytes {frame_bytes}",
+                        resolved,
+                        raw_rgb.len()
+                    )));
+                }
+                let w = probe.width as usize;
+                let h = probe.height as usize;
+                let frame_count = raw_rgb.len() / frame_bytes;
+                let mut frames = Vec::with_capacity(frame_count);
+                for slice in raw_rgb.chunks_exact(frame_bytes) {
                     frames.push(RgbFrame::new(w, h, slice.to_vec())?);
                 }
                 let fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
@@ -165,6 +182,126 @@ impl VideoInputSource {
             }
         }
     }
+}
+
+/// Hard cap on raw RGB8 stdout bytes read during parallel `ffmpeg` decode (4 GiB).
+const MAX_RELAYVSR_DECODE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Bounded `ffmpeg` stderr capture cap so stderr pipes can never block or exhaust RAM.
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+
+/// Run `Mp4Reader::probe` (`ffprobe`) and hardened `ffmpeg` raw RGB24 decode concurrently.
+///
+/// `Mp4Reader::read_video_frames_rgb8` runs a second `ffprobe` internally before spawning
+/// `ffmpeg`. Overlapping the single `ffprobe` with `ffmpeg` removes both ~100 ms `ffprobe`
+/// process launches from the decode critical path while keeping identical `-max_pixels`,
+/// `-protocol_whitelist`, `-format_whitelist`, symlink rejection, and bounded stdout/stderr
+/// security invariants.
+fn decode_staged_video_and_probe(resolved: &Path) -> Result<(Mp4Probe, Vec<u8>)> {
+    let meta = fs::symlink_metadata(resolved).map_err(|e| {
+        Error::Config(format!(
+            "failed to inspect relayvsr input {:?}: {e}",
+            resolved
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::Config(format!(
+            "refusing to read symlink relayvsr input {:?}",
+            resolved
+        )));
+    }
+    let input_args = ffmpeg_input_args(resolved, true, true).map_err(|e| {
+        Error::Config(format!(
+            "failed to prepare ffmpeg decode args for {:?}: {e}",
+            resolved
+        ))
+    })?;
+
+    std::thread::scope(|scope| {
+        let probe_handle = scope.spawn(|| Mp4Reader::probe(resolved));
+
+        let decode_res: Result<Vec<u8>> = (|| {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-loglevel", "error", "-nostdin"])
+                .args(&input_args)
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| {
+                Error::Config(format!(
+                    "failed to invoke ffmpeg for relayvsr input {:?}: {e}",
+                    resolved
+                ))
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                Error::Config("ffmpeg video decode missing piped stdout".into())
+            })?;
+            let mut stderr = child.stderr.take().ok_or_else(|| {
+                Error::Config("ffmpeg video decode missing piped stderr".into())
+            })?;
+
+            let stderr_handle = scope.spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let remain = MAX_FFMPEG_STDERR_BYTES.saturating_sub(buf.len());
+                    if remain > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+                buf
+            });
+
+            let mut out = Vec::new();
+            let limit = MAX_RELAYVSR_DECODE_BYTES.saturating_add(1);
+            let read_res = stdout.take(limit).read_to_end(&mut out);
+            if (out.len() as u64) > MAX_RELAYVSR_DECODE_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(Error::Config(format!(
+                    "image_too_large: relayvsr video decode exceeded bounded limit of {MAX_RELAYVSR_DECODE_BYTES} bytes"
+                )));
+            }
+            if let Err(e) = read_res {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(Error::Config(format!(
+                    "failed reading ffmpeg decode stdout for {:?}: {e}",
+                    resolved
+                )));
+            }
+            let status = child.wait().map_err(|e| {
+                Error::Config(format!(
+                    "failed waiting on ffmpeg decode for {:?}: {e}",
+                    resolved
+                ))
+            })?;
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            if !status.success() {
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                return Err(Error::Config(format!(
+                    "failed to decode relayvsr input {:?} ({status}): {}",
+                    resolved,
+                    stderr_text.trim()
+                )));
+            }
+            Ok(out)
+        })();
+
+        let probe = probe_handle
+            .join()
+            .map_err(|_| Error::Config("ffprobe worker panicked".into()))?
+            .map_err(|e| {
+                Error::Config(format!("failed to probe relayvsr input {:?}: {e}", resolved))
+            })?;
+        let raw_rgb = decode_res?;
+        Ok((probe, raw_rgb))
+    })
 }
 
 fn select_aac_sample_rate(src_sr: Option<u32>) -> u32 {
@@ -443,47 +580,205 @@ pub fn execute_relayvsr_with_pipeline<W: Write + ?Sized>(
     let fps = req.fps_override.unwrap_or(src_fps);
     let options = req.options();
 
-    send_progress_frame(writer, request_id, "upscaling", 0, 2, 0.0, 0)?;
+    // Determine whether we can pre-spawn `Mp4StreamWriter` and overlap `ffmpeg`/`libx264`
+    // startup + frame encoding with GPU `WanVSR` + `FlashVSR` inference.
+    // Empty inputs and resolution-bypass inputs (which emit source-sized frames untouched) fall
+    // back to the sequential path.
+    let stream_target: Option<(u32, u32)> = if let Some(first) = frames.first() {
+        let (fitted, canvas) = output_sizes(
+            first.width,
+            first.height,
+            options.resolution,
+            options.aspect_ratio,
+        )?;
+        let is_bypass = fitted.0 <= first.width && fitted.1 <= first.height && canvas == fitted;
+        if is_bypass {
+            None
+        } else {
+            Some((canvas.0 as u32, canvas.1 as u32))
+        }
+    } else {
+        None
+    };
 
-    let t0 = Instant::now();
-    let up = pipeline.upscale_rgb_frames(ctx, &frames, &options)?;
-    let up_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let Some((out_w, out_h)) = stream_target else {
+        send_progress_frame(writer, request_id, "upscaling", 0, 2, 0.0, 0)?;
 
-    if cancel_flag.load(Ordering::Acquire) {
+        let t0 = Instant::now();
+        let up = pipeline.upscale_rgb_frames(ctx, &frames, &options)?;
+        let up_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(RelayVsrOutput {
+                mp4_bytes: Vec::new(),
+                width: 0,
+                height: 0,
+                num_frames: 0,
+                fps,
+                keyframes_generated: up.keyframes_generated,
+                warnings: up.warnings,
+                seed: req.seed,
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        send_progress_frame(writer, request_id, "upscaling", 1, 2, up_ms, 1)?;
+
+        // Emit `"muxing"` BEFORE `mux_relayvsr_mp4` so stage telemetry separates upscaling from MP4 muxing.
+        send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
+        let mux_t0 = Instant::now();
+        let (mp4_bytes, width, height) =
+            mux_relayvsr_mp4(work_dir, &up.frames, fps, src_audio.as_ref())?;
+        let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
+        send_progress_frame(writer, request_id, "muxing", 2, 2, mux_ms, 2)?;
+        let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+
         return Ok(RelayVsrOutput {
-            mp4_bytes: Vec::new(),
-            width: 0,
-            height: 0,
-            num_frames: 0,
+            mp4_bytes,
+            width,
+            height,
+            num_frames: up.frames.len() as u32,
             fps,
             keyframes_generated: up.keyframes_generated,
             warnings: up.warnings,
             seed: req.seed,
-            cancelled: true,
-            peak_vram_bytes: 0,
+            cancelled: false,
+            peak_vram_bytes,
         });
-    }
-    send_progress_frame(writer, request_id, "upscaling", 1, 2, up_ms, 1)?;
+    };
 
-    // Emit `"muxing"` BEFORE `mux_relayvsr_mp4` so stage telemetry separates upscaling from MP4 muxing.
-    send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
-    let mux_t0 = Instant::now();
-    let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up.frames, fps, src_audio.as_ref())?;
-    let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
-    send_progress_frame(writer, request_id, "muxing", 2, 2, mux_ms, 2)?;
-    let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+    let mp4_path = work_dir.join("relayvsr_out.mp4");
+    let video_fps = fps.round().max(1.0) as u32;
+    let total_frames = frames.len();
+    let max_audio_samples = |sample_rate: u32| -> usize {
+        ((total_frames as f64 / f64::from(video_fps)) * f64::from(sample_rate))
+            .round()
+            .max(0.0) as usize
+    };
+    let active_audio = src_audio.as_ref().filter(|a| {
+        !a.left.is_empty()
+            && a.left.len() == a.right.len()
+            && max_audio_samples(a.sample_rate) > 0
+    });
+    let audio_clamped_len = active_audio.map(|a| a.left.len().min(max_audio_samples(a.sample_rate)));
 
-    Ok(RelayVsrOutput {
-        mp4_bytes,
-        width,
-        height,
-        num_frames: up.frames.len() as u32,
-        fps,
-        keyframes_generated: up.keyframes_generated,
-        warnings: up.warnings,
-        seed: req.seed,
-        cancelled: false,
-        peak_vram_bytes,
+    let mut mux_cfg = Mp4StreamWriterConfig::new(&mp4_path, out_w, out_h).with_preset("ultrafast");
+    mux_cfg.fps = video_fps;
+    mux_cfg = match active_audio {
+        Some(a) => mux_cfg.with_audio(Some(Mp4AudioConfig {
+            sample_rate: a.sample_rate,
+            channels: 2,
+            bitrate_kbps: 192,
+        })),
+        None => mux_cfg.with_silent(),
+    };
+
+    std::thread::scope(|scope| {
+        // Keep `tx` inside the scope closure so any early `?` return drops `tx` before
+        // `std::thread::scope` joins `mux_handle`, preventing a channel-recv deadlock.
+        let (tx, rx) = mpsc::sync_channel::<Option<RgbFrame>>(4);
+        let mux_handle = scope.spawn(move || -> Result<Vec<u8>> {
+            let mut mp4_writer = Mp4StreamWriter::start(mux_cfg)
+                .map_err(|e| Error::Kernel(format!("MP4 mux start: {e}")))?;
+            let mut commit = false;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Some(frame) => {
+                        mp4_writer
+                            .push_rgb8_chunk(&frame.rgb, 1)
+                            .map_err(|e| Error::Kernel(format!("MP4 mux push: {e}")))?;
+                    }
+                    None => {
+                        commit = true;
+                        break;
+                    }
+                }
+            }
+            if !commit {
+                drop(mp4_writer);
+                return Ok(Vec::new());
+            }
+            if let (Some(a), Some(clamped_len)) = (active_audio, audio_clamped_len) {
+                mp4_writer
+                    .push_audio_stereo_f32(&a.left[..clamped_len], &a.right[..clamped_len])
+                    .map_err(|e| Error::Kernel(format!("MP4 mux audio push: {e}")))?;
+            }
+            let _summary = mp4_writer
+                .finish()
+                .map_err(|e| Error::Kernel(format!("MP4 mux finish: {e}")))?;
+            Ok(fs::read(&mp4_path)?)
+        });
+
+        send_progress_frame(writer, request_id, "upscaling", 0, 2, 0.0, 0)?;
+
+        let t0 = Instant::now();
+        let mut send_failed = false;
+        let up_res = pipeline.upscale_rgb_frames_streaming(ctx, &frames, &options, |frame| {
+            if tx.send(Some(frame)).is_err() {
+                send_failed = true;
+                return Err(Error::Kernel("MP4 mux worker terminated early".into()));
+            }
+            Ok(())
+        });
+        let up_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let (keyframes_generated, warnings) = match up_res {
+            Ok(res) => res,
+            Err(up_err) => {
+                drop(tx);
+                let mux_res = mux_handle.join();
+                if send_failed
+                    && let Ok(Err(mux_err)) = mux_res
+                {
+                    return Err(mux_err);
+                }
+                return Err(up_err);
+            }
+        };
+
+        if cancel_flag.load(Ordering::Acquire) {
+            drop(tx);
+            let _ = mux_handle.join();
+            return Ok(RelayVsrOutput {
+                mp4_bytes: Vec::new(),
+                width: 0,
+                height: 0,
+                num_frames: 0,
+                fps,
+                keyframes_generated,
+                warnings,
+                seed: req.seed,
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        send_progress_frame(writer, request_id, "upscaling", 1, 2, up_ms, 1)?;
+
+        // Emit `"muxing"` BEFORE flushing/finishing `Mp4StreamWriter` so stage telemetry preserves
+        // the exact `upscaling` -> `muxing` stage contract.
+        send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
+        let mux_t0 = Instant::now();
+        let _ = tx.send(None);
+        drop(tx);
+        let mp4_bytes = mux_handle
+            .join()
+            .map_err(|_| Error::Kernel("MP4 mux worker panicked".into()))??;
+        let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
+        send_progress_frame(writer, request_id, "muxing", 2, 2, mux_ms, 2)?;
+        let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+
+        Ok(RelayVsrOutput {
+            mp4_bytes,
+            width: out_w,
+            height: out_h,
+            num_frames: total_frames as u32,
+            fps,
+            keyframes_generated,
+            warnings,
+            seed: req.seed,
+            cancelled: false,
+            peak_vram_bytes,
+        })
     })
 }
 
@@ -812,8 +1107,11 @@ impl ModelApp for RelayVsrApp {
                     existing
                 }
                 None => {
+                    // Pre-size scratch to 256 MiB so `FlashVSR`'s 4x bicubic decode never grows
+                    // the scratch arena mid-run and invalidates `WanVSR`'s captured `StepGraph`s
+                    // on subsequent warm invokes.
                     let fresh =
-                        StepCtx::with_engine(Arc::clone(&runner.engine), 64 * 1024 * 1024)?
+                        StepCtx::with_engine(Arc::clone(&runner.engine), 256 * 1024 * 1024)?
                             .with_cancel(Arc::clone(&cancel_flag));
                     runner.ctx.insert(fresh)
                 }

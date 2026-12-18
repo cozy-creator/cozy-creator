@@ -665,6 +665,40 @@ fn add_indicator_pair(
     nn::affine_modulate(ctx, h, &sum, zero_shift)
 }
 
+/// Deterministic fingerprint of active `AttentionPolicy` for `StepGraph` invalidation.
+fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let p = ctx.attn_policy();
+    let mut h = OFFSET_BASIS;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+    };
+    mix(p.profile.as_str().as_bytes());
+    mix(p.backend.as_str().as_bytes());
+    mix(p.dense_step_backend.as_str().as_bytes());
+    mix(p.exact_backend.as_str().as_bytes());
+    mix(&(p.dense_first_steps as u64).to_le_bytes());
+    mix(&(p.dense_last_steps as u64).to_le_bytes());
+    mix(&(p.dense_layers.len() as u64).to_le_bytes());
+    for &l in &p.dense_layers {
+        mix(&(l as u64).to_le_bytes());
+    }
+    mix(&(p.outlier_layers.len() as u64).to_le_bytes());
+    for &l in &p.outlier_layers {
+        mix(&(l as u64).to_le_bytes());
+    }
+    mix(&(p.protected_prefix as u64).to_le_bytes());
+    mix(&p.tau.to_bits().to_le_bytes());
+    mix(&[u8::from(p.explicit_backend)]);
+    mix(&(p.sol_block_size as u64).to_le_bytes());
+    mix(&(p.min_seq_len as u64).to_le_bytes());
+    h as usize
+}
+
 /// Complete Ideogram 4.6 dev transformer (`529` split or `461` fused tensors).
 pub struct Ideogram46Transformer {
     pub config: Ideogram46Config,
@@ -807,8 +841,52 @@ impl Ideogram46Transformer {
         })
     }
 
+    /// Precompute the static output-image indicator vector
+    /// `embed_image_indicator[1] + reference_latent_indicator[0]` (`[emb_dim]`) ONCE into
+    /// persistent storage so every denoising step skips 2 indicator copies + 1 vector add.
+    pub fn precompute_output_image_indicator(
+        &self,
+        ctx: &StepCtx,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        ctx.scope(|s| {
+            let sum = self.pinned.with_pinned(s, |p| {
+                let mut sum = indicator_row_scratch(s, &p.embed_image_indicator, 1, dtype)?;
+                let r = indicator_row_scratch(s, &p.reference_latent_indicator, 0, dtype)?;
+                nn::add_in_place(s, &mut sum, &r)?;
+                Ok(sum)
+            })?;
+            persist_tensor(s, &sum)
+        })
+    }
+
+    /// Precompute `adaln_input = silu(adaln_proj(t_embedding(t)))` for ALL denoising timesteps in
+    /// one batched H2D upload + GEMM pass (`[timesteps.len(), adaln_dim]`), eliminating per-step
+    /// synchronous `from_host_f32_as_bf16` pipeline bubbles during the denoising loop.
+    pub fn precompute_adaln_inputs(
+        &self,
+        ctx: &StepCtx,
+        timesteps: &[f32],
+        dtype: DType,
+    ) -> Result<Tensor> {
+        if timesteps.is_empty() {
+            return Err(Error::Config(
+                "Ideogram46Transformer::precompute_adaln_inputs requires at least one timestep"
+                    .into(),
+            ));
+        }
+        ctx.scope(|s| {
+            let adaln_all = self.pinned.with_pinned(s, |p| {
+                let t_cond = p.t_embedding.forward(s, timesteps, dtype)?;
+                let adaln_raw = p.adaln_proj.forward(s, &t_cond)?;
+                nn::silu(s, &adaln_raw)
+            })?;
+            persist_tensor(s, &adaln_all)
+        })
+    }
+
     /// Compute the `StepGraph` geometry hash covering scratch arena identity, batch, sequence
-    /// lengths, hidden width, and active `LoraSet`.
+    /// lengths, hidden width, active `LoraSet`, and active `AttentionPolicy`.
     pub fn compute_geometry_hash(
         &self,
         ctx: &StepCtx,
@@ -827,18 +905,21 @@ impl Ideogram46Transformer {
             usize::from(self.config.fused_qkv),
             ctx.loras().len(),
             ctx.loras().fingerprint() as usize,
+            attn_policy_fingerprint(ctx),
         ])
     }
 
-    /// Execute one denoising step with precomputed conditioning tokens, writing the output-image
-    /// velocity prediction (`[B, num_image_tokens, in_channels]`) directly into `v_out`.
+    /// Execute one denoising step with precomputed conditioning tokens, precomputed fixed-VA
+    /// `adaln_input` (`[B, adaln_dim]`), and precomputed output-image indicator (`[emb_dim]`),
+    /// writing the velocity prediction directly into `v_out` with zero host-to-device syncs.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_precomputed_into(
+    pub fn forward_with_precomputed_adaln_into(
         &mut self,
         ctx: &mut StepCtx,
         image_tokens: &Tensor,
         cond: &Ideogram46PrecomputedCond,
-        timesteps: &[f32],
+        adaln_input: &Tensor,
+        img_indicator: &Tensor,
         rope: &RopeTable,
         zero_shift: &Tensor,
         step_idx: usize,
@@ -849,10 +930,12 @@ impl Ideogram46Transformer {
         let b = image_tokens.dim(0)?;
         let num_image_tokens = image_tokens.dim(1)?;
         let dtype = image_tokens.dtype();
-        if timesteps.len() != b {
+        let expected_adaln = [b, self.config.adaln_dim];
+        if adaln_input.shape() != expected_adaln || adaln_input.dtype() != dtype {
             return Err(Error::Config(format!(
-                "timesteps length ({}) != batch size ({b})",
-                timesteps.len()
+                "Ideogram46 adaln_input shape {:?} ({}) != expected {expected_adaln:?} ({dtype})",
+                adaln_input.shape(),
+                adaln_input.dtype()
             )));
         }
         let expected_out = [b, num_image_tokens, self.config.in_channels];
@@ -875,26 +958,11 @@ impl Ideogram46Transformer {
         let geom_hash = self.compute_geometry_hash(ctx, b, cond_len, num_image_tokens);
 
         // 1. Pinned prologue (outside StepGraph capture): project image noise tokens, add
-        //    output-image indicator embeddings, concat `[cond_tokens | img_tokens]`, and compute
-        //    `adaln_input = silu(adaln_proj(t_embedding(t)))`.
-        let (mut h, adaln_input) = self.pinned.with_pinned(ctx, |p| {
+        //    precomputed output-image indicator embeddings, and concat `[cond_tokens | img_tokens]`.
+        let mut h = self.pinned.with_pinned(ctx, |p| {
             let img_proj = p.input_proj.forward(ctx, image_tokens)?;
-            // Output image tokens: indicator == 2 -> embed_image[1] + ref_latent[0].
-            let img_tagged = add_indicator_pair(
-                ctx,
-                &img_proj,
-                &p.embed_image_indicator,
-                1,
-                &p.reference_latent_indicator,
-                0,
-                zero_shift,
-            )?;
-            let h = nn::cat(ctx, &[&cond.cond_tokens, &img_tagged], 1)?;
-
-            let t_cond = p.t_embedding.forward(ctx, timesteps, dtype)?;
-            let adaln_raw = p.adaln_proj.forward(ctx, &t_cond)?;
-            let adaln_input = nn::silu(ctx, &adaln_raw)?;
-            Ok((h, adaln_input))
+            let img_tagged = nn::affine_modulate(ctx, &img_proj, img_indicator, zero_shift)?;
+            nn::cat(ctx, &[&cond.cond_tokens, &img_tagged], 1)
         })?;
 
         // 2. Streamed 34 DiT blocks (with optional CUDA StepGraph capture/replay).
@@ -903,7 +971,7 @@ impl Ideogram46Transformer {
                 block.forward_in_place(
                     s,
                     &mut h,
-                    &adaln_input,
+                    adaln_input,
                     rope,
                     zero_shift,
                     layer_idx,
@@ -916,10 +984,58 @@ impl Ideogram46Transformer {
         //    (double-SiLU AdaLN + non-affine LayerNorm + linear).
         let out_v = self.pinned.with_pinned(ctx, |p| {
             let h_img = nn::contiguous(ctx, &h.narrow(1, cond_len, num_image_tokens)?)?;
-            p.final_layer.forward(ctx, &h_img, &adaln_input)
+            p.final_layer.forward(ctx, &h_img, adaln_input)
         })?;
         nn::copy_into(ctx, &out_v, v_out)?;
         Ok(())
+    }
+
+    /// Execute one denoising step with precomputed conditioning tokens, writing the output-image
+    /// velocity prediction (`[B, num_image_tokens, in_channels]`) directly into `v_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_precomputed_into(
+        &mut self,
+        ctx: &mut StepCtx,
+        image_tokens: &Tensor,
+        cond: &Ideogram46PrecomputedCond,
+        timesteps: &[f32],
+        rope: &RopeTable,
+        zero_shift: &Tensor,
+        step_idx: usize,
+        total_steps: usize,
+        graph: Option<&mut StepGraph>,
+        v_out: &mut Tensor,
+    ) -> Result<()> {
+        let b = image_tokens.dim(0)?;
+        let dtype = image_tokens.dtype();
+        if timesteps.len() != b {
+            return Err(Error::Config(format!(
+                "timesteps length ({}) != batch size ({b})",
+                timesteps.len()
+            )));
+        }
+        let (adaln_input, img_indicator) = self.pinned.with_pinned(ctx, |p| {
+            let t_cond = p.t_embedding.forward(ctx, timesteps, dtype)?;
+            let adaln_raw = p.adaln_proj.forward(ctx, &t_cond)?;
+            let adaln_input = nn::silu(ctx, &adaln_raw)?;
+            let mut sum = indicator_row_scratch(ctx, &p.embed_image_indicator, 1, dtype)?;
+            let r = indicator_row_scratch(ctx, &p.reference_latent_indicator, 0, dtype)?;
+            nn::add_in_place(ctx, &mut sum, &r)?;
+            Ok((adaln_input, sum))
+        })?;
+        self.forward_with_precomputed_adaln_into(
+            ctx,
+            image_tokens,
+            cond,
+            &adaln_input,
+            &img_indicator,
+            rope,
+            zero_shift,
+            step_idx,
+            total_steps,
+            graph,
+            v_out,
+        )
     }
 
     /// Convenience single-shot forward pass returning output-image velocities `[B, num_img, in_ch]`

@@ -21,15 +21,19 @@ use strassen::{Error, Result};
 use crate::attention::{persist_tensor, upload_f32_in_dtype, window_attention};
 use crate::config::{WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig};
 
-/// Cached static prompt conditioning + per-layer cross-attention `(K, V)` reused across all
-/// keyframes in a video stream (`prompt_embeds` and `fixed_timestep` are invariant per stream).
+/// Cached static prompt conditioning, per-layer cross-attention `(K, V)`, and per-layer static
+/// AdaLN modulation chunks reused across all keyframes in a video stream (`prompt_embeds` and
+/// `fixed_timestep = 1000.0` are invariant across keyframes and streams).
 #[derive(Debug, Clone)]
 struct StaticPromptKvCache {
     batch: usize,
     dtype: DType,
     temb: Tensor,
     projected: Tensor,
+    out_shift: Tensor,
+    out_scale: Tensor,
     cross_kv: Vec<(Tensor, Tensor)>,
+    block_mods: Vec<[Tensor; 6]>,
 }
 
 /// Exclusive `StepGraph` slot-namespace base for [`WanKeyframeCache`] (`0x8000..=0xFFFF`),
@@ -56,10 +60,15 @@ struct WanKeyframeState {
     prev_slots: Vec<Vec<(Tensor, Tensor)>>,
     /// Fixed-VA output buffer for the current keyframe's unrotated `(k, v)` per block.
     cur_slot: Vec<(Tensor, Tensor)>,
-    /// Fixed-VA 1-frame query RoPE table updated in-place before graph execution.
-    q_rope: RopeTable,
-    /// Fixed-VA `num_slots`-frame key RoPE tables updated in-place before graph execution.
+    /// Fixed-VA 1-frame query RoPE tables per `num_slots` (invariant for `num_slots in 1..4`,
+    /// updated in-place only when `q_rel` changes so warm runs do zero RoPE H2D syncs).
+    q_ropes: HashMap<usize, RopeTable>,
+    /// Last temporal frame index materialized into `q_ropes[&num_slots]`.
+    q_rope_frames: HashMap<usize, usize>,
+    /// Fixed-VA `num_slots`-frame key RoPE tables updated in-place only when `k_frames` change.
     k_ropes: HashMap<usize, RopeTable>,
+    /// Last temporal frame indices materialized into `k_ropes[&num_slots]`.
+    k_rope_frames: HashMap<usize, Vec<usize>>,
     /// Global keyframe indices currently stored in `prev_slots[0..prev_frame_ids.len()]`.
     prev_frame_ids: Vec<usize>,
     /// Ring cursor for overwriting the oldest entry in `prev_slots` once full.
@@ -159,6 +168,8 @@ impl WanKeyframeCache {
         cfg: &WanVsrConfig,
         key: WanKeyframeGeomKey,
         num_slots: usize,
+        q_rel: usize,
+        k_frames: &[usize],
     ) -> Result<()> {
         let needs_rebuild = match self.state.as_ref() {
             Some(st) => st.key != key,
@@ -192,18 +203,16 @@ impl WanKeyframeCache {
                     )?,
                 ));
             }
-            let q_rope = ctx.scope(|s| {
-                let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, &[0])?;
-                strassen_components::rope::persist_rope(s, &r)
-            })?;
             self.state = Some(WanKeyframeState {
                 graphs: HashMap::new(),
                 key,
                 x,
                 prev_slots: Vec::with_capacity(self.context.saturating_sub(1)),
                 cur_slot,
-                q_rope,
+                q_ropes: HashMap::new(),
+                q_rope_frames: HashMap::new(),
                 k_ropes: HashMap::new(),
+                k_rope_frames: HashMap::new(),
                 prev_frame_ids: Vec::with_capacity(self.context.saturating_sub(1)),
                 next_evict_slot: 0,
                 count: 0,
@@ -211,13 +220,21 @@ impl WanKeyframeCache {
         }
 
         let st = self.state.as_mut().expect("WanKeyframeState ensured");
+        if !st.q_ropes.contains_key(&num_slots) {
+            let qr = ctx.scope(|s| {
+                let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, &[q_rel])?;
+                strassen_components::rope::persist_rope(s, &r)
+            })?;
+            st.q_ropes.insert(num_slots, qr);
+            st.q_rope_frames.insert(num_slots, q_rel);
+        }
         if !st.k_ropes.contains_key(&num_slots) {
-            let zero_frames = vec![0usize; num_slots];
             let kr = ctx.scope(|s| {
-                let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, &zero_frames)?;
+                let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, k_frames)?;
                 strassen_components::rope::persist_rope(s, &r)
             })?;
             st.k_ropes.insert(num_slots, kr);
+            st.k_rope_frames.insert(num_slots, k_frames.to_vec());
         }
         if !st.graphs.contains_key(&num_slots) {
             let offset = u16::try_from(num_slots.saturating_sub(1)).map_err(|_| {
@@ -985,12 +1002,27 @@ impl WanVsr {
         })?;
 
         if let Some(cross_kv) = made_cross_kv {
+            let (out_shift, out_scale) = self.shared.with_pinned(ctx, |shared| {
+                ctx.scope(|s| {
+                    let mut out_mod = nn::cat(s, &[&temb, &temb], 1)?;
+                    let table = nn::to_dtype(s, shared.scale_shift_table.as_tensor(), dtype)?;
+                    nn::add_in_place(s, &mut out_mod, &table)?;
+                    let chunks = out_mod.chunk(2, 1)?;
+                    Ok((
+                        persist_tensor(s, &nn::contiguous(s, &chunks[0])?.view([1, dim])?)?,
+                        persist_tensor(s, &nn::contiguous(s, &chunks[1])?.view([1, dim])?)?,
+                    ))
+                })
+            })?;
             ring.static_prompt_kv = Some(StaticPromptKvCache {
                 batch,
                 dtype,
                 temb: temb.clone(),
                 projected: projected.clone(),
+                out_shift,
+                out_scale,
                 cross_kv,
+                block_mods: Vec::new(),
             });
         }
 
@@ -1103,46 +1135,137 @@ impl WanVsr {
             pw,
             dtype,
         };
-        let prev_count = cache
-            .state
-            .as_ref()
-            .filter(|st| st.key == geom_key)
-            .map_or(0, |st| st.prev_frame_ids.len());
+        let (f, prev_count, k_frames, q_rel) = {
+            let existing = cache.state.as_ref().filter(|st| st.key == geom_key);
+            let f = existing.map_or(0, |st| st.count);
+            let prev_ids: &[usize] = existing.map_or(&[], |st| st.prev_frame_ids.as_slice());
+            let origin =
+                f.saturating_sub(self.config.temporal_rope_training_frames.saturating_sub(1));
+            let q_rel = f.checked_sub(origin).ok_or_else(|| {
+                Error::Config(format!(
+                    "WanVsr::keyframe_cached temporal RoPE underflow: frame={f} < origin={origin}"
+                ))
+            })?;
+            let mut k_frames: Vec<usize> = Vec::with_capacity(prev_ids.len() + 1);
+            for &prev_f in prev_ids {
+                let rel = prev_f.checked_sub(origin).ok_or_else(|| {
+                    Error::Config(format!(
+                        "WanVsr::keyframe_cached temporal RoPE underflow: prev={prev_f} < origin={origin}"
+                    ))
+                })?;
+                k_frames.push(rel);
+            }
+            k_frames.push(q_rel);
+            (f, prev_ids.len(), k_frames, q_rel)
+        };
+        let _ = f;
         let num_slots = prev_count + 1;
-        cache.ensure_state(ctx, &self.config, geom_key, num_slots)?;
+        cache.ensure_state(ctx, &self.config, geom_key, num_slots, q_rel, &k_frames)?;
 
-        // Check whether static prompt KV matches `(batch, dtype)`.
+        // 1. Ensure static prompt KV, per-block static AdaLN modulations, and final output
+        //    modulations exist for `(batch, dtype)` ONCE so even keyframe 0 of the first run
+        //    warms up `StepGraph` directly instead of taking an un-graphed eager fallback pass.
         let has_static_prompt = cache.static_prompt.as_ref().is_some_and(|c| {
-            c.batch == batch && c.dtype == dtype && c.cross_kv.len() == self.config.num_layers
+            c.batch == batch
+                && c.dtype == dtype
+                && c.cross_kv.len() == self.config.num_layers
+                && c.block_mods.len() == self.config.num_layers
         });
+        if !has_static_prompt {
+            let (temb, projected, text_b, out_shift, out_scale) =
+                self.shared.with_pinned(ctx, |shared| {
+                    ctx.scope(|s| {
+                        let prompt_cast =
+                            nn::to_dtype(s, shared.prompt_embeds.as_tensor(), dtype)?;
+                        let (temb_s, proj_s, text_1) = shared.condition_embedder.forward(
+                            s,
+                            &prompt_cast,
+                            self.config.fixed_timestep,
+                        )?;
+                        let text_b = if batch == 1 {
+                            text_1
+                        } else {
+                            let reps: Vec<&Tensor> = vec![&text_1; batch];
+                            nn::cat(s, &reps, 0)?
+                        };
+                        let mut out_mod = nn::cat(s, &[&temb_s, &temb_s], 1)?;
+                        let out_table =
+                            nn::to_dtype(s, shared.scale_shift_table.as_tensor(), dtype)?;
+                        nn::add_in_place(s, &mut out_mod, &out_table)?;
+                        let out_chunks = out_mod.chunk(2, 1)?;
+                        let out_shift = persist_tensor(
+                            s,
+                            &nn::contiguous(s, &out_chunks[0])?.view([1, dim])?,
+                        )?;
+                        let out_scale = persist_tensor(
+                            s,
+                            &nn::contiguous(s, &out_chunks[1])?.view([1, dim])?,
+                        )?;
+                        Ok((
+                            persist_tensor(s, &temb_s)?,
+                            persist_tensor(s, &proj_s)?,
+                            persist_tensor(s, &text_b)?,
+                            out_shift,
+                            out_scale,
+                        ))
+                    })
+                })?;
 
-        // 1. Pinned embedders + patch_embedding + lq_proj -> fixed-VA `state.x` inside a bounded
-        //    scratch scope so the scratch cursor entering `for_each_with_geometry` is invariant.
-        let (temb, projected, text_b_opt) = self.shared.with_pinned(ctx, |shared| {
-            ctx.scope(|s| {
-                let (temb, projected, text_b_opt) = if has_static_prompt {
-                    let cached = cache.static_prompt.as_ref().expect("checked");
-                    (cached.temb.clone(), cached.projected.clone(), None)
-                } else {
-                    let prompt_cast = nn::to_dtype(s, shared.prompt_embeds.as_tensor(), dtype)?;
-                    let (temb_s, proj_s, text_1) = shared.condition_embedder.forward(
-                        s,
-                        &prompt_cast,
-                        self.config.fixed_timestep,
-                    )?;
-                    let text_b = if batch == 1 {
-                        text_1
-                    } else {
-                        let reps: Vec<&Tensor> = vec![&text_1; batch];
-                        nn::cat(s, &reps, 0)?
+            let mut made_cross_kv: Vec<(Tensor, Tensor)> =
+                Vec::with_capacity(self.config.num_layers);
+            let mut made_block_mods: Vec<[Tensor; 6]> =
+                Vec::with_capacity(self.config.num_layers);
+            self.blocks.for_each(ctx, None, |s, _block_idx, block| {
+                s.scope(|bs| {
+                    let (ck, cv) = block.attn2.keys_values(bs, &text_b)?;
+                    made_cross_kv.push((persist_tensor(bs, &ck)?, persist_tensor(bs, &cv)?));
+
+                    let mut mod6 = bs.alloc([1, 6, dim], dtype)?;
+                    nn::copy_into(bs, &projected, &mut mod6)?;
+                    let table = nn::to_dtype(bs, block.scale_shift_table.as_tensor(), dtype)?;
+                    nn::add_in_place(bs, &mut mod6, &table)?;
+                    let chunks = mod6.chunk(6, 1)?;
+                    let persist_chunk = |idx: usize| -> Result<Tensor> {
+                        let v = if chunks[idx].is_contiguous() {
+                            chunks[idx].view([1, dim])?
+                        } else {
+                            nn::contiguous(bs, &chunks[idx])?.view([1, dim])?
+                        };
+                        persist_tensor(bs, &v)
                     };
-                    (
-                        persist_tensor(s, &temb_s)?,
-                        persist_tensor(s, &proj_s)?,
-                        Some(persist_tensor(s, &text_b)?),
-                    )
-                };
+                    made_block_mods.push([
+                        persist_chunk(0)?,
+                        persist_chunk(1)?,
+                        persist_chunk(2)?,
+                        persist_chunk(3)?,
+                        persist_chunk(4)?,
+                        persist_chunk(5)?,
+                    ]);
+                    Ok(())
+                })
+            })?;
 
+            if let Some(ref mut st) = cache.state {
+                for g in st.graphs.values_mut() {
+                    g.invalidate_all();
+                }
+            }
+            cache.static_prompt = Some(StaticPromptKvCache {
+                batch,
+                dtype,
+                temb,
+                projected,
+                out_shift,
+                out_scale,
+                cross_kv: made_cross_kv,
+                block_mods: made_block_mods,
+            });
+        }
+
+        // 2. Encode patch_embedding + lq_proj -> fixed-VA `state.x` inside a bounded scratch scope
+        //    so the scratch cursor entering `for_each_with_geometry` is invariant.
+        self.shared.with_pinned(ctx, |shared| {
+            ctx.scope(|s| {
                 let noise_cast = nn::to_dtype(s, noise, dtype)?;
                 let noise_5d =
                     nn::contiguous(s, &noise_cast)?.view([batch, c_noise, 1, lh, lw])?;
@@ -1160,42 +1283,40 @@ impl WanVsr {
                 }
                 let st = cache.state.as_mut().expect("WanKeyframeState ensured");
                 nn::copy_into(s, &patched_tokens, &mut st.x)?;
-                nn::add_in_place(s, &mut st.x, &lq_tokens)?;
-                Ok((temb, projected, text_b_opt))
+                nn::add_in_place(s, &mut st.x, &lq_tokens)
             })
         })?;
 
-        // 2. Update fixed-VA `q_rope` and `k_rope` tables in-place for current temporal positions
-        //    inside a bounded scratch scope (zero VA changes!).
+        // 3. Update fixed-VA `q_rope` / `k_rope` tables in-place ONLY when temporal indices differ
+        //    from what is already resident (zero RoPE CPU trig & zero H2D syncs on warm runs!).
         {
             let st = cache.state.as_mut().expect("WanKeyframeState ensured");
-            let f = st.count;
-            let origin =
-                f.saturating_sub(self.config.temporal_rope_training_frames.saturating_sub(1));
-            let q_rel = f.checked_sub(origin).ok_or_else(|| {
-                Error::Config(format!(
-                    "WanVsr::keyframe_cached temporal RoPE underflow: frame={f} < origin={origin}"
-                ))
-            })?;
-            let mut k_frames: Vec<usize> = Vec::with_capacity(num_slots);
-            for &prev_f in &st.prev_frame_ids {
-                let rel = prev_f.checked_sub(origin).ok_or_else(|| {
-                    Error::Config(format!(
-                        "WanVsr::keyframe_cached temporal RoPE underflow: prev={prev_f} < origin={origin}"
-                    ))
+            let need_q = st.q_rope_frames.get(&num_slots).copied() != Some(q_rel);
+            let need_k = st.k_rope_frames.get(&num_slots).map(Vec::as_slice)
+                != Some(k_frames.as_slice());
+            if need_q || need_k {
+                ctx.scope(|s| {
+                    if need_q {
+                        let qr_tmp =
+                            build_wan_rope_table(s, self.config.rope_spans, ph, pw, &[q_rel])?;
+                        st.q_ropes
+                            .get_mut(&num_slots)
+                            .expect("q_rope ensured")
+                            .copy_from(s, &qr_tmp)?;
+                        st.q_rope_frames.insert(num_slots, q_rel);
+                    }
+                    if need_k {
+                        let kr_tmp =
+                            build_wan_rope_table(s, self.config.rope_spans, ph, pw, &k_frames)?;
+                        st.k_ropes
+                            .get_mut(&num_slots)
+                            .expect("k_rope ensured")
+                            .copy_from(s, &kr_tmp)?;
+                        st.k_rope_frames.insert(num_slots, k_frames);
+                    }
+                    Ok(())
                 })?;
-                k_frames.push(rel);
             }
-            k_frames.push(q_rel);
-            ctx.scope(|s| {
-                let qr_tmp = build_wan_rope_table(s, self.config.rope_spans, ph, pw, &[q_rel])?;
-                let kr_tmp = build_wan_rope_table(s, self.config.rope_spans, ph, pw, &k_frames)?;
-                st.q_rope.copy_from(s, &qr_tmp)?;
-                st.k_ropes
-                    .get_mut(&num_slots)
-                    .expect("k_rope ensured")
-                    .copy_from(s, &kr_tmp)
-            })?;
         }
 
         let eff_window = [
@@ -1206,126 +1327,16 @@ impl WanVsr {
         let head_dim = self.config.head_dim;
         let cross_attn = Attention::new(heads, head_dim);
 
-        // 3. Streamed transformer blocks:
-        //    - When `static_prompt` is not yet populated (very first keyframe for this `(batch, dtype)`),
-        //      run eagerly once while caching `static_prompt.cross_kv` and populating `cur_slot`.
-        //    - Otherwise (all subsequent keyframes and warm requests), execute through `StepGraph`
-        //      over 100% fixed-VA persistent tensors (`x`, `projected`, `cross_kv`, `prev_slots`,
-        //      `cur_slot`, `q_rope`, `k_rope`).
-        if let Some(ref text_b) = text_b_opt {
-            let st = cache.state.as_mut().expect("WanKeyframeState ensured");
-            // Invalidate any stale graphs since `static_prompt` VAs are being freshly allocated.
-            for g in st.graphs.values_mut() {
-                g.invalidate_all();
-            }
-            let mut made_cross_kv: Vec<(Tensor, Tensor)> =
-                Vec::with_capacity(self.config.num_layers);
-            let state_x = &mut st.x;
-            let prev_slots = &st.prev_slots;
-            let cur_slot = &mut st.cur_slot;
-            let q_rope = &st.q_rope;
-            let k_rope = st.k_ropes.get(&num_slots).expect("k_rope ensured");
-
-            self.blocks.for_each(ctx, None, |s, block_idx, block| {
-                s.scope(|bs| {
-                    let mut mod6 = bs.alloc([1, 6, dim], dtype)?;
-                    nn::copy_into(bs, &projected, &mut mod6)?;
-                    let table = nn::to_dtype(bs, block.scale_shift_table.as_tensor(), dtype)?;
-                    nn::add_in_place(bs, &mut mod6, &table)?;
-                    let chunks = mod6.chunk(6, 1)?;
-                    let mod_vec = |idx: usize| -> Result<Tensor> {
-                        if chunks[idx].is_contiguous() {
-                            chunks[idx].view([1, dim])
-                        } else {
-                            nn::contiguous(bs, &chunks[idx])?.view([1, dim])
-                        }
-                    };
-                    let shift = mod_vec(0)?;
-                    let scale = mod_vec(1)?;
-                    let gate = mod_vec(2)?;
-                    let c_shift = mod_vec(3)?;
-                    let c_scale = mod_vec(4)?;
-                    let c_gate = mod_vec(5)?;
-
-                    let h1 = block.norm1.forward_adaln(bs, state_x, &shift, &scale)?;
-                    let (mut q, k_cur, v_cur) = block.attn1.qkv(bs, &h1)?;
-                    nn::copy_into(bs, &k_cur, &mut cur_slot[block_idx].0)?;
-                    nn::copy_into(bs, &v_cur, &mut cur_slot[block_idx].1)?;
-
-                    let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
-                    let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
-                    for slot in prev_slots.iter().take(prev_count) {
-                        k_parts.push(&slot[block_idx].0);
-                        v_parts.push(&slot[block_idx].1);
-                    }
-                    k_parts.push(&k_cur);
-                    v_parts.push(&v_cur);
-                    let mut k_all = if k_parts.len() == 1 {
-                        nn::contiguous(bs, k_parts[0])?
-                    } else {
-                        nn::cat(bs, &k_parts, 1)?
-                    };
-                    let v_all = if v_parts.len() == 1 {
-                        nn::contiguous(bs, v_parts[0])?
-                    } else {
-                        nn::cat(bs, &v_parts, 1)?
-                    };
-
-                    q_rope.apply_in_place(bs, &mut q, None)?;
-                    k_rope.apply_in_place(bs, &mut k_all, None)?;
-
-                    let y_self = window_attention(bs, &q, &k_all, &v_all, ph, pw, eff_window)?;
-                    let attn1_out = block.attn1.out_proj(bs, &y_self)?;
-                    nn::gate_residual_in_place(bs, state_x, &attn1_out, Some(&gate))?;
-
-                    let h2 = block.norm2.forward(bs, state_x)?;
-                    let q_cross = block.attn2.query(bs, &h2)?;
-                    let (ck, cv) = block.attn2.keys_values(bs, text_b)?;
-                    let pk = persist_tensor(bs, &ck)?;
-                    let pv = persist_tensor(bs, &cv)?;
-                    made_cross_kv.push((pk.clone(), pv.clone()));
-                    let y_cross = cross_attn.forward(
-                        bs,
-                        &q_cross,
-                        &pk,
-                        &pv,
-                        AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                    )?;
-                    let attn2_out = block.attn2.out_proj(bs, &y_cross)?;
-                    nn::add_in_place(bs, state_x, &attn2_out)?;
-
-                    let ff = block.ffn_proj.forward_with_prologue(
-                        bs,
-                        state_x,
-                        LinearPrologue::AdaLnLayerNorm {
-                            shift: &c_shift,
-                            scale: &c_scale,
-                            eps: block.norm3.eps,
-                        },
-                    )?;
-                    let ff = block
-                        .ffn_out
-                        .forward_with_prologue(bs, &ff, LinearPrologue::GeluTanh)?;
-                    nn::gate_residual_in_place(bs, state_x, &ff, Some(&c_gate))?;
-                    Ok(())
-                })
-            })?;
-
-            cache.static_prompt = Some(StaticPromptKvCache {
-                batch,
-                dtype,
-                temb: temb.clone(),
-                projected: projected.clone(),
-                cross_kv: made_cross_kv,
-            });
-        } else {
+        // 4. Streamed transformer blocks through `StepGraph` over 100% fixed-VA persistent tensors
+        //    (`x`, static `block_mods`, static `cross_kv`, `prev_slots`, `cur_slot`, `q_rope`, `k_rope`).
+        {
             let static_prompt = cache
                 .static_prompt
                 .as_ref()
-                .expect("static_prompt present in graph path");
+                .expect("static_prompt ensured above");
             let st = cache.state.as_mut().expect("WanKeyframeState ensured");
             let cross_kv = &static_prompt.cross_kv;
-            let proj_ref = &static_prompt.projected;
+            let block_mods = &static_prompt.block_mods;
             let arena_id = ctx.scratch().arena_id();
             let geom = geometry_hash(&[
                 (arena_id & 0xffff_ffff) as usize,
@@ -1343,54 +1354,33 @@ impl WanVsr {
             let state_x = &mut st.x;
             let prev_slots = &st.prev_slots;
             let cur_slot = &mut st.cur_slot;
-            let q_rope = &st.q_rope;
+            let q_rope = st.q_ropes.get(&num_slots).expect("q_rope ensured");
             let k_rope = st.k_ropes.get(&num_slots).expect("k_rope ensured");
             let graph = st.graphs.get_mut(&num_slots).expect("graph ensured");
 
             self.blocks
                 .for_each_with_geometry(ctx, geom, Some(graph), |s, block_idx, block| {
                     s.scope(|bs| {
-                        let mut mod6 = bs.alloc([1, 6, dim], dtype)?;
-                        nn::copy_into(bs, proj_ref, &mut mod6)?;
-                        let table = nn::to_dtype(bs, block.scale_shift_table.as_tensor(), dtype)?;
-                        nn::add_in_place(bs, &mut mod6, &table)?;
-                        let chunks = mod6.chunk(6, 1)?;
-                        let mod_vec = |idx: usize| -> Result<Tensor> {
-                            if chunks[idx].is_contiguous() {
-                                chunks[idx].view([1, dim])
-                            } else {
-                                nn::contiguous(bs, &chunks[idx])?.view([1, dim])
-                            }
-                        };
-                        let shift = mod_vec(0)?;
-                        let scale = mod_vec(1)?;
-                        let gate = mod_vec(2)?;
-                        let c_shift = mod_vec(3)?;
-                        let c_scale = mod_vec(4)?;
-                        let c_gate = mod_vec(5)?;
+                        let [ref shift, ref scale, ref gate, ref c_shift, ref c_scale, ref c_gate] =
+                            block_mods[block_idx];
 
-                        let h1 = block.norm1.forward_adaln(bs, state_x, &shift, &scale)?;
+                        let h1 = block.norm1.forward_adaln(bs, state_x, shift, scale)?;
                         let (mut q, k_cur, v_cur) = block.attn1.qkv(bs, &h1)?;
                         nn::copy_into(bs, &k_cur, &mut cur_slot[block_idx].0)?;
                         nn::copy_into(bs, &v_cur, &mut cur_slot[block_idx].1)?;
 
-                        let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
-                        let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
-                        for slot in prev_slots.iter().take(prev_count) {
-                            k_parts.push(&slot[block_idx].0);
-                            v_parts.push(&slot[block_idx].1);
-                        }
-                        k_parts.push(&k_cur);
-                        v_parts.push(&v_cur);
-                        let mut k_all = if k_parts.len() == 1 {
-                            nn::contiguous(bs, k_parts[0])?
+                        let (mut k_all, v_all) = if prev_count == 0 {
+                            (k_cur, v_cur)
                         } else {
-                            nn::cat(bs, &k_parts, 1)?
-                        };
-                        let v_all = if v_parts.len() == 1 {
-                            nn::contiguous(bs, v_parts[0])?
-                        } else {
-                            nn::cat(bs, &v_parts, 1)?
+                            let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
+                            let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
+                            for slot in prev_slots.iter().take(prev_count) {
+                                k_parts.push(&slot[block_idx].0);
+                                v_parts.push(&slot[block_idx].1);
+                            }
+                            k_parts.push(&k_cur);
+                            v_parts.push(&v_cur);
+                            (nn::cat(bs, &k_parts, 1)?, nn::cat(bs, &v_parts, 1)?)
                         };
 
                         q_rope.apply_in_place(bs, &mut q, None)?;
@@ -1398,7 +1388,7 @@ impl WanVsr {
 
                         let y_self = window_attention(bs, &q, &k_all, &v_all, ph, pw, eff_window)?;
                         let attn1_out = block.attn1.out_proj(bs, &y_self)?;
-                        nn::gate_residual_in_place(bs, state_x, &attn1_out, Some(&gate))?;
+                        nn::gate_residual_in_place(bs, state_x, &attn1_out, Some(gate))?;
 
                         let h2 = block.norm2.forward(bs, state_x)?;
                         let q_cross = block.attn2.query(bs, &h2)?;
@@ -1417,36 +1407,36 @@ impl WanVsr {
                             bs,
                             state_x,
                             LinearPrologue::AdaLnLayerNorm {
-                                shift: &c_shift,
-                                scale: &c_scale,
+                                shift: c_shift,
+                                scale: c_scale,
                                 eps: block.norm3.eps,
                             },
                         )?;
                         let ff = block
                             .ffn_out
                             .forward_with_prologue(bs, &ff, LinearPrologue::GeluTanh)?;
-                        nn::gate_residual_in_place(bs, state_x, &ff, Some(&c_gate))?;
+                        nn::gate_residual_in_place(bs, state_x, &ff, Some(c_gate))?;
                         Ok(())
                     })
                 })?;
         }
 
-        // 4. Advance ring buffer (async D2D copy of `cur_slot` -> next `prev_slots` entry).
+        // 5. Advance ring buffer (async D2D copy of `cur_slot` -> next `prev_slots` entry).
         cache.advance_ring(ctx, &self.config, seq_len)?;
 
-        // 5. Final output modulation, unpatchify, and one-step denoising (noise - velocity).
+        // 6. Final output modulation (using precomputed `out_shift`/`out_scale`), unpatchify, and
+        //    one-step denoising (`noise - velocity`).
         let out_channels = self.config.out_channels;
         let state_x = &cache.state.as_ref().expect("WanKeyframeState present").x;
+        let static_prompt = cache
+            .static_prompt
+            .as_ref()
+            .expect("static_prompt present");
+        let out_shift = &static_prompt.out_shift;
+        let out_scale = &static_prompt.out_scale;
         self.shared.with_pinned(ctx, |shared| {
             ctx.scoped_out([batch, out_channels, lh, lw], dtype, |s, out| {
-                let mut out_mod = nn::cat(s, &[&temb, &temb], 1)?;
-                let table = nn::to_dtype(s, shared.scale_shift_table.as_tensor(), dtype)?;
-                nn::add_in_place(s, &mut out_mod, &table)?;
-                let chunks = out_mod.chunk(2, 1)?;
-                let shift = nn::contiguous(s, &chunks[0])?.view([1, dim])?;
-                let scale = nn::contiguous(s, &chunks[1])?.view([1, dim])?;
-
-                let h_out = shared.norm_out.forward_adaln(s, state_x, &shift, &scale)?;
+                let h_out = shared.norm_out.forward_adaln(s, state_x, out_shift, out_scale)?;
                 let proj = shared.proj_out.forward(s, &h_out)?;
                 let unpatched = proj
                     .view([batch, ph, pw, patch_h, patch_w, out_channels])?

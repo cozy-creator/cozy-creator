@@ -31,9 +31,9 @@ use ideogram_4_6::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strassen::adapter::{LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 #[cfg(feature = "cuda")]
-use strassen::adapter::{InferenceProfile, parse_lora_key};
+use strassen::adapter::parse_lora_key;
 use strassen::engine::Engine;
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::image::RgbImage;
@@ -160,6 +160,8 @@ pub struct Ideogram46RequestExtras {
     /// Optional resolution-shift slope `alpha` override (default `0.25`).
     pub alpha: f64,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for Ideogram46RequestExtras {
@@ -177,6 +179,8 @@ impl Default for Ideogram46RequestExtras {
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
             output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -327,6 +331,7 @@ impl Ideogram46RequestExtras {
             None => ImageFormat::Webp,
         };
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
             references,
@@ -341,6 +346,8 @@ impl Ideogram46RequestExtras {
             std,
             alpha,
             output_format,
+            profile,
+            attention_backend,
         })
     }
 
@@ -1210,6 +1217,12 @@ struct Ideogram46WireRequest {
     alpha: Option<Value>,
     #[serde(default)]
     output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
 }
 
 fn check_ideogram46_retired_fields(payload: &Value) -> std::result::Result<(), String> {
@@ -1248,7 +1261,10 @@ impl<'de> Deserialize<'de> for Ideogram46AppRequest {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &["edit_frame"]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["edit_frame", "profile", "attention_backend", "attention_kernel"],
+        );
         check_ideogram46_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
         let _wire: Ideogram46WireRequest = serde_json::from_value(sanitized.clone())
             .map_err(serde::de::Error::custom)?;
@@ -1296,6 +1312,9 @@ const IDEOGRAM46_COMMON_FIELDS: &[&str] = &[
     "std",
     "alpha",
     "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
 ];
 
 const IDEOGRAM46_ENTRYPOINTS: &[EntrypointSchema] = &[
@@ -1613,8 +1632,8 @@ impl ModelApp for Ideogram46App {
                 .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
 
             let attn_policy = crate::resolve_image_attention_policy_for_lane(
-                InferenceProfile::Quality,
-                None,
+                req.extras.profile,
+                req.extras.attention_backend,
                 runner.engine.arch(),
                 runner.dit_lane,
             )?;
