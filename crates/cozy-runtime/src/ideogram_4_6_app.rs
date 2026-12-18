@@ -36,7 +36,7 @@ use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
@@ -423,7 +423,6 @@ pub(crate) struct PreparedIdeogram46Inputs {
 /// Default output area in binary megapixels (`1024²`) for an edit target of `(width, height)`
 /// when the caller omitted `megapixels`: preserves the source area clamped to `1.0..=16.0` MP
 /// so small edit targets (e.g. `480×576`) are not starved of 4×4 reference tokens.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn default_edit_megapixels(width: u32, height: u32) -> f64 {
     (f64::from(width) * f64::from(height) / 1_048_576.0).clamp(1.0, 16.0)
 }
@@ -432,7 +431,6 @@ fn default_edit_megapixels(width: u32, height: u32) -> f64 {
 /// target (`has_edit_target` or `edit_frame`) keeps its framed ratio at `extras.megapixels` or its
 /// own area clamped to `1.0..=16.0` MP; plain references never set the shape (owner decision
 /// 2026-12-17), so the request's default canvas stands.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn resolve_ideogram46_effective_dimensions(
     params_w: u32,
     params_h: u32,
@@ -451,6 +449,122 @@ fn resolve_ideogram46_effective_dimensions(
         return resolve_ideogram_4_6_size(fw, fh, target_mp);
     }
     Ok((params_w, params_h))
+}
+
+/// Resolve the effective `(width, height)` for an Ideogram 4.6 request using probed header
+/// dimensions from reference 0 when available (falling back to `req.params.width/height`).
+fn resolve_ideogram46_probed_dimensions(req: &Ideogram46AppRequest) -> (u32, u32) {
+    let first_ref_dims = req
+        .extras
+        .references
+        .first()
+        .and_then(ImageInputSource::probe_dimensions);
+    resolve_ideogram46_effective_dimensions(
+        req.params.width,
+        req.params.height,
+        &req.extras,
+        first_ref_dims,
+    )
+    .unwrap_or((req.params.width, req.params.height))
+}
+
+/// Apply an explicit `edit_frame` crop/outpaint to reference 0 without ever stretching pixels.
+///
+/// Matches `qwen_image_2_app.rs`, `minimax_h3_image_app.rs`, and `p_h3_image_app.rs`: only an
+/// explicit `extras.edit_frame` crops or outpaints Picture 1. An `<edit:name>` picture without
+/// `edit_frame` whose shape differs from an explicitly requested canvas goes to Ideogram 4.6
+/// at its own aspect ratio (snapped independently to 32 px in `encode_reference_images`) instead
+/// of being auto-letterboxed and overwritten via `diff_snapback`.
+///
+/// Returns an outpaint mask for `diff_snapback` only when `outpaint_paste_allowed` confirms the
+/// canvas does not upscale the source beyond `KEEP_MAX_UPSCALE` (quality audit ED-1).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn apply_explicit_ideogram46_edit_frame(
+    ref_images: &mut [RgbImage],
+    extras: &Ideogram46RequestExtras,
+    effective_width: u32,
+    effective_height: u32,
+) -> Result<Option<Vec<u8>>> {
+    let Some(effective_frame) = extras.edit_frame else {
+        return Ok(None);
+    };
+    let Some(ref0) = ref_images.first_mut() else {
+        return Ok(None);
+    };
+    let rw = ref0.width as u32;
+    let rh = ref0.height as u32;
+    if effective_frame.is_identity()
+        && !aspect_ratio_mismatches(rw, rh, effective_width, effective_height)
+    {
+        return Ok(None);
+    }
+    let prepared = prepare_edit_frame(
+        &ref0.data,
+        rw,
+        rh,
+        &effective_frame,
+        effective_width,
+        effective_height,
+    )
+    .map_err(Error::Config)?;
+    let outpaint_mask = if outpaint_paste_allowed(
+        prepared.mask_gray.as_deref(),
+        &effective_frame,
+        rw,
+        rh,
+        effective_width,
+        effective_height,
+    ) {
+        prepared.mask_gray
+    } else {
+        None
+    };
+    *ref0 = RgbImage::new(
+        prepared.width as usize,
+        prepared.height as usize,
+        prepared.rgb,
+    )
+    .map_err(|e| Error::Media(format!("reference image: {e}")))?;
+    Ok(outpaint_mask)
+}
+
+/// Combine a user inpaint mask `(mw, mh)` with an outpaint mask `(ew, eh)` using zero-stretch
+/// cover-crop alignment (`strassen_media::resize::cover_crop_region`) so non-square masks are
+/// never stretched into a mismatched canvas aspect ratio.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn merge_user_mask_with_outpaint(
+    user_gray: &[u8],
+    mw: usize,
+    mh: usize,
+    mut outpaint_mask: Vec<u8>,
+    ew: usize,
+    eh: usize,
+) -> Result<Vec<u8>> {
+    if outpaint_mask.len() != ew.saturating_mul(eh) {
+        return Err(Error::Config(format!(
+            "Ideogram 4.6 outpaint mask length {} != expected {} ({ew}x{eh})",
+            outpaint_mask.len(),
+            ew.saturating_mul(eh)
+        )));
+    }
+    if user_gray.len() != mw.saturating_mul(mh) {
+        return Err(Error::Config(format!(
+            "Ideogram 4.6 user mask length {} != expected {} ({mw}x{mh})",
+            user_gray.len(),
+            mw.saturating_mul(mh)
+        )));
+    }
+    let crop = strassen_media::resize::cover_crop_region(mw, mh, ew, eh)
+        .map_err(|e| Error::Config(format!("Ideogram 4.6 mask cover-crop failed: {e}")))?;
+    for y in 0..eh {
+        let sy = crop.y + ((y * crop.height) / eh).min(crop.height - 1);
+        for x in 0..ew {
+            let sx = crop.x + ((x * crop.width) / ew).min(crop.width - 1);
+            let idx = y * ew + x;
+            outpaint_mask[idx] = outpaint_mask[idx].max(user_gray[sy * mw + sx]);
+        }
+    }
+    Ok(outpaint_mask)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,40 +603,12 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
     effective_params.width = effective_width;
     effective_params.height = effective_height;
 
-    let mut outpaint_mask: Option<Vec<u8>> = None;
-    if (extras.has_edit_target || extras.edit_frame.is_some())
-        && let Some(ref0) = ref_images.first_mut()
-    {
-        let rw = ref0.width as u32;
-        let rh = ref0.height as u32;
-        let effective_frame = resolve_effective_edit_frame(
-            extras.edit_frame,
-            rw,
-            rh,
-            effective_width,
-            effective_height,
-        );
-        if !effective_frame.is_identity()
-            || aspect_ratio_mismatches(rw, rh, effective_width, effective_height)
-        {
-            let prepared = prepare_edit_frame(
-                &ref0.data,
-                rw,
-                rh,
-                &effective_frame,
-                effective_width,
-                effective_height,
-            )
-            .map_err(Error::Config)?;
-            outpaint_mask = prepared.mask_gray;
-            *ref0 = RgbImage::new(
-                prepared.width as usize,
-                prepared.height as usize,
-                prepared.rgb,
-            )
-            .map_err(|e| Error::Media(format!("reference image: {e}")))?;
-        }
-    }
+    let outpaint_mask = apply_explicit_ideogram46_edit_frame(
+        &mut ref_images,
+        extras,
+        effective_width,
+        effective_height,
+    )?;
 
     let mask_gray: Option<(Vec<u8>, usize, usize)> = match (extras.mask.as_ref(), outpaint_mask) {
         (Some(m), Some(om)) => {
@@ -530,17 +616,14 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
             let user_gray: Vec<u8> = rgb.chunks_exact(3).map(|px| px[0]).collect();
             let ew = effective_width as usize;
             let eh = effective_height as usize;
-            let mw = (w as usize).max(1);
-            let mh = (h as usize).max(1);
-            let mut merged = om;
-            for y in 0..eh {
-                let sy = (y * mh) / eh;
-                for x in 0..ew {
-                    let sx = (x * mw) / ew;
-                    let idx = y * ew + x;
-                    merged[idx] = merged[idx].max(user_gray[sy * mw + sx]);
-                }
-            }
+            let merged = merge_user_mask_with_outpaint(
+                &user_gray,
+                w as usize,
+                h as usize,
+                om,
+                ew,
+                eh,
+            )?;
             Some((merged, ew, eh))
         }
         (Some(m), None) => {
@@ -1140,21 +1223,23 @@ impl ModelApp for Ideogram46App {
     }
 
     fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        let (w, h) = resolve_ideogram46_probed_dimensions(req);
         Some(
-            DenoiseGeometry::image(req.params.width, req.params.height)
+            DenoiseGeometry::image(w, h)
                 .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
                 .with_reference_tokens(crate::server::estimate_ideogram46_reference_tokens(
-                    req.params.width,
-                    req.params.height,
+                    w,
+                    h,
                     &req.extras.references,
                 )),
         )
     }
 
     fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let (w, h) = resolve_ideogram46_probed_dimensions(req);
         let mut features = BTreeMap::new();
-        features.insert("width".into(), Value::from(req.params.width));
-        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("width".into(), Value::from(w));
+        features.insert("height".into(), Value::from(h));
         features.insert("steps".into(), Value::from(req.params.steps));
         features.insert(
             "guidance_scale".into(),
@@ -1697,5 +1782,199 @@ mod tests {
             .unwrap(),
             (2048, 2048)
         );
+    }
+
+    #[test]
+    fn ideogram46_edit_portrait_and_landscape_preserve_aspect_without_auto_letterbox() {
+        // 1. Portrait 768×1344 (9:16) `<edit:name>` without explicit dimensions keeps 9:16 canvas
+        //    and never modifies or letterboxes reference 0.
+        let edit_extras = Ideogram46RequestExtras {
+            explicit_dimensions: false,
+            has_edit_target: true,
+            edit_frame: None,
+            ..Default::default()
+        };
+        let (pw, ph) =
+            resolve_ideogram46_effective_dimensions(1456, 1456, &edit_extras, Some((768, 1344)))
+                .unwrap();
+        assert!(pw < ph, "portrait edit must stay portrait, got {pw}x{ph}");
+        assert_eq!(pw % IDEOGRAM46_PIXEL_STRIDE, 0);
+        assert_eq!(ph % IDEOGRAM46_PIXEL_STRIDE, 0);
+        let portrait_ratio = 768.0 / 1344.0;
+        let portrait_out_ratio = f64::from(pw) / f64::from(ph);
+        assert!(
+            ((portrait_out_ratio / portrait_ratio) - 1.0).abs() < 0.02,
+            "portrait ratio drifted: {pw}x{ph} ({portrait_out_ratio:.4} vs {portrait_ratio:.4})"
+        );
+
+        let portrait_ref = RgbImage::new(768, 1344, vec![42u8; 768 * 1344 * 3]).unwrap();
+        let mut refs = vec![portrait_ref.clone()];
+        let mask = apply_explicit_ideogram46_edit_frame(&mut refs, &edit_extras, pw, ph).unwrap();
+        assert!(mask.is_none());
+        assert_eq!((refs[0].width, refs[0].height), (768, 1344));
+
+        // 2. Landscape 1344×768 (16:9) `<edit:name>` without explicit dimensions keeps 16:9 canvas.
+        let (lw, lh) =
+            resolve_ideogram46_effective_dimensions(1456, 1456, &edit_extras, Some((1344, 768)))
+                .unwrap();
+        assert!(lw > lh, "landscape edit must stay landscape, got {lw}x{lh}");
+        let landscape_ratio = 1344.0 / 768.0;
+        let landscape_out_ratio = f64::from(lw) / f64::from(lh);
+        assert!(
+            ((landscape_out_ratio / landscape_ratio) - 1.0).abs() < 0.02,
+            "landscape ratio drifted: {lw}x{lh} ({landscape_out_ratio:.4} vs {landscape_ratio:.4})"
+        );
+        let landscape_ref = RgbImage::new(1344, 768, vec![99u8; 1344 * 768 * 3]).unwrap();
+        let mut lrefs = vec![landscape_ref.clone()];
+        let lmask =
+            apply_explicit_ideogram46_edit_frame(&mut lrefs, &edit_extras, lw, lh).unwrap();
+        assert!(lmask.is_none());
+        assert_eq!((lrefs[0].width, lrefs[0].height), (1344, 768));
+
+        // 3. Portrait 768×1344 `<edit:name>` with an explicit mismatched 16:9 canvas (1936×1088)
+        //    and NO `edit_frame` must NOT synthesize auto-letterbox bars or an outpaint snapback
+        //    mask; reference 0 stays untouched at its native 768×1344 aspect ratio.
+        let mismatched_edit = Ideogram46RequestExtras {
+            explicit_dimensions: true,
+            has_edit_target: true,
+            edit_frame: None,
+            ..Default::default()
+        };
+        let mut mismatched_refs = vec![portrait_ref.clone()];
+        let mismatched_mask =
+            apply_explicit_ideogram46_edit_frame(&mut mismatched_refs, &mismatched_edit, 1936, 1088)
+                .unwrap();
+        assert!(
+            mismatched_mask.is_none(),
+            "unrequested outpaint snapback mask must not be synthesized without explicit edit_frame"
+        );
+        assert_eq!(
+            (mismatched_refs[0].width, mismatched_refs[0].height),
+            (768, 1344)
+        );
+        assert_eq!(mismatched_refs[0].data, portrait_ref.data);
+
+        // 4. Multi-reference mixed portrait (768×1344) + landscape (1344×768) plain references
+        //    retain their independent native shapes.
+        let multi_ref_extras = Ideogram46RequestExtras {
+            explicit_dimensions: true,
+            has_edit_target: false,
+            edit_frame: None,
+            ..Default::default()
+        };
+        let mut multi_refs = vec![portrait_ref, landscape_ref];
+        let multi_mask =
+            apply_explicit_ideogram46_edit_frame(&mut multi_refs, &multi_ref_extras, 1456, 1456)
+                .unwrap();
+        assert!(multi_mask.is_none());
+        assert_eq!((multi_refs[0].width, multi_refs[0].height), (768, 1344));
+        assert_eq!((multi_refs[1].width, multi_refs[1].height), (1344, 768));
+    }
+
+    #[test]
+    fn ideogram46_explicit_edit_frame_outpaint_guards_upscale_and_cover_crops_user_mask() {
+        let frame = EditFrame {
+            x: -0.5,
+            y: 0.0,
+            w: 2.0,
+            h: 1.0,
+        };
+        let outpaint_extras = Ideogram46RequestExtras {
+            explicit_dimensions: true,
+            has_edit_target: true,
+            edit_frame: Some(frame),
+            ..Default::default()
+        };
+
+        // 1. 1.0× scale explicit outpaint (768×1024 -> 1536×1024) frames unstretched and allows
+        //    snapback outpaint mask (center = 0, left/right margins = 255).
+        let mut refs_1x = vec![RgbImage::new(768, 1024, vec![120u8; 768 * 1024 * 3]).unwrap()];
+        let mask_1x =
+            apply_explicit_ideogram46_edit_frame(&mut refs_1x, &outpaint_extras, 1536, 1024)
+                .unwrap()
+                .expect("1x explicit outpaint should retain outpaint mask");
+        assert_eq!((refs_1x[0].width, refs_1x[0].height), (1536, 1024));
+        assert_eq!(mask_1x[512 * 1536 + 768], 0);
+        assert_eq!(mask_1x[512 * 1536 + 10], 255);
+        assert_eq!(mask_1x[512 * 1536 + 1525], 255);
+
+        // 2. Heavy-upscale explicit outpaint (256×384 -> 2048×1536, 4× scale) frames reference 0
+        //    unstretched for the model, but suppresses snapback paste-over (`None`, ED-1).
+        let mut refs_4x = vec![RgbImage::new(256, 384, vec![120u8; 256 * 384 * 3]).unwrap()];
+        let mask_4x =
+            apply_explicit_ideogram46_edit_frame(&mut refs_4x, &outpaint_extras, 2048, 1536)
+                .unwrap();
+        assert_eq!((refs_4x[0].width, refs_4x[0].height), (2048, 1536));
+        assert!(
+            mask_4x.is_none(),
+            "4x upscaled outpaint must not enable blurry diff_snapback paste-over"
+        );
+
+        // 3. Merging a portrait 100×200 user mask (horizontal white band y=90..110) onto a
+        //    landscape 200×100 outpaint canvas uses uniform cover-crop (crop y=75..125, h=50 ->
+        //    2× uniform scale => band covers y=30..70, NOT squished to 10 rows).
+        let mut user_gray = vec![0u8; 100 * 200];
+        for y in 90..110 {
+            for x in 0..100 {
+                user_gray[y * 100 + x] = 200;
+            }
+        }
+        let mut outpaint = vec![0u8; 200 * 100];
+        for y in 0..100 {
+            outpaint[y * 200] = 255;
+        }
+        let merged =
+            merge_user_mask_with_outpaint(&user_gray, 100, 200, outpaint, 200, 100).unwrap();
+        let center_band_rows = (0..100).filter(|&y| merged[y * 200 + 100] == 200).count();
+        assert_eq!(
+            center_band_rows, 40,
+            "uniform 2x cover-crop must map 20 src rows to 40 dst rows, got {center_band_rows}"
+        );
+        assert_eq!(merged[0], 255, "outpaint margin must be preserved");
+    }
+
+    #[test]
+    fn ideogram46_denoise_geometry_and_summary_features_use_probed_edit_dimensions() {
+        let params = parse_generation_params(
+            &json!({"prompt": "edit <photo>"}),
+            "image",
+            ModelFamily::Ideogram46,
+            "ideogram-4-6-dev",
+        )
+        .unwrap();
+        assert_eq!((params.width, params.height), (1456, 1456));
+
+        let req = Ideogram46AppRequest {
+            params,
+            extras: Ideogram46RequestExtras {
+                references: vec![ImageInputSource::InlineRgb {
+                    width: 768,
+                    height: 1344,
+                    rgb: vec![0u8; 768 * 1344 * 3],
+                }],
+                reference_keys: vec!["photo".to_owned()],
+                has_edit_target: true,
+                explicit_dimensions: false,
+                ..Default::default()
+            },
+        };
+        let (eff_w, eff_h) =
+            resolve_ideogram46_effective_dimensions(1456, 1456, &req.extras, Some((768, 1344)))
+                .unwrap();
+        assert!(eff_w < eff_h);
+
+        let geom = Ideogram46App::denoise_geometry(&req).unwrap();
+        assert_eq!((geom.width, geom.height), (eff_w, eff_h));
+
+        let meta = PrepareMeta {
+            application: "ideogram-4-6",
+            variant_name: "ideogram-4-6-dev",
+            block_count: 34,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let summary = Ideogram46App::summary_features(&req, &meta);
+        assert_eq!(summary.get("width"), Some(&Value::from(eff_w)));
+        assert_eq!(summary.get("height"), Some(&Value::from(eff_h)));
     }
 }

@@ -666,6 +666,10 @@ pub(super) async fn rewrite_prompt(
         resolved_tool.as_ref(),
     );
 
+    let image_sizes: Vec<Option<(u32, u32)>> = image_targets
+        .iter()
+        .map(|(_, path)| strassen_media::image::probe_file(path).map(|h| (h.width, h.height)))
+        .collect();
     let native_plan = rewrite_native::resolve_rewriter_override(
         rewriter.as_deref(),
         &request.tool,
@@ -674,6 +678,7 @@ pub(super) async fn rewrite_prompt(
         &request.prompt,
         if source_is_enhanced { &[] } else { &request.mentions },
         image_targets.len(),
+        &image_sizes,
         request.aspect_ratio.as_deref(),
         &system,
         &user,
