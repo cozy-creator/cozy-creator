@@ -429,7 +429,7 @@ export function PromptRewriteField({
               aria-label={`Show original ${label}`}
               title={
                 streaming
-                  ? "Wait for rewrite to finish or click Stop"
+                  ? "Wait for enhancement to finish or click Stop"
                   : value.trim()
                     ? `Show original: ${value.trim()}`
                     : "Show original prompt"
@@ -450,7 +450,7 @@ export function PromptRewriteField({
             editorKey: `enhanced:${modelKey}`,
             value: displayedEnhancedPrompt,
             label: `Enhanced ${label}`,
-            placeholder: streaming ? "Rewriting…" : "Enhanced prompt…",
+            placeholder: streaming ? "Enhancing…" : "Enhanced prompt…",
             onUserDraft: onEnhancedPromptDraft,
             onUserSave: onEnhancedSave,
             onUserSubmit,
@@ -493,8 +493,8 @@ export function PromptRewriteField({
               <button
                 type="button"
                 className="prompt-rewrite-btn stopping canvas-control"
-                aria-label={`Stop rewriting ${label}`}
-                title="Stop rewriting"
+                aria-label={`Stop enhancing ${label}`}
+                title="Stop enhancing"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={stopRewrite}
               >
@@ -534,7 +534,7 @@ export function PromptRewriteField({
             </button>
             {streaming && (
               <span className="prompt-rewrite-status" role="status">
-                Rewriting…
+                Enhancing…
               </span>
             )}
             {!streaming && done && done.warnings.length > 0 && (
@@ -592,8 +592,8 @@ export function PromptRewriteField({
                   <button
                     type="button"
                     className="prompt-rewrite-btn stopping canvas-control"
-                    aria-label={`Stop rewriting ${label}`}
-                    title="Stop rewriting"
+                    aria-label={`Stop enhancing ${label}`}
+                    title="Stop enhancing"
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={(event) => {
                       event.stopPropagation()
@@ -604,7 +604,7 @@ export function PromptRewriteField({
                     Stop
                   </button>
                   <span className="prompt-rewrite-status" role="status">
-                    Rewriting…
+                    Enhancing…
                   </span>
                 </>
               ) : (
@@ -664,14 +664,14 @@ export function PromptRewriteField({
           onUserSave: onSave,
           onUserSubmit,
         })}
-        <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} rewrite controls`}>
+        <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} enhancer controls`}>
           {streaming ? (
             <>
               <button
                 type="button"
                 className="prompt-rewrite-btn stopping canvas-control"
-                aria-label={`Stop rewriting ${label}`}
-                title="Stop rewriting"
+                aria-label={`Stop enhancing ${label}`}
+                title="Stop enhancing"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={stopRewrite}
               >
@@ -679,7 +679,7 @@ export function PromptRewriteField({
                 Stop
               </button>
               <span className="prompt-rewrite-status" role="status">
-                Rewriting…
+                Enhancing…
               </span>
             </>
           ) : (
@@ -687,19 +687,19 @@ export function PromptRewriteField({
               type="button"
               className="prompt-rewrite-btn canvas-control"
               disabled={streaming || empty || !store.projectId}
-              aria-label={`Rewrite ${label}`}
+              aria-label={`Expand ${label}`}
               title={
                 empty
-                  ? "Write a draft prompt first to rewrite it"
+                  ? "Write a draft prompt first to expand it"
                   : activeRewriter
-                    ? `Rewrite prompt with ${activeRewriter.label} (Cmd/Ctrl+Shift+E)`
-                    : "Rewrite prompt for this tool (Cmd/Ctrl+Shift+E)"
+                    ? `Expand prompt with ${activeRewriter.label} (Cmd/Ctrl+Shift+E)`
+                    : "Expand prompt for this tool (Cmd/Ctrl+Shift+E)"
               }
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => void startAccordionRewrite()}
             >
               <Icon name="touch" />
-              Rewrite
+              Expand prompt
             </button>
           )}
         </div>
@@ -721,13 +721,13 @@ export function PromptRewriteField({
         onUserSave: onSave,
         onUserSubmit,
       })}
-      <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} rewrite controls`}>
+      <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} enhancer controls`}>
         {streaming ? (
           <button
             type="button"
             className="prompt-rewrite-btn stopping canvas-control"
-            aria-label={`Stop rewriting ${label}`}
-            title="Stop rewriting"
+            aria-label={`Stop enhancing ${label}`}
+            title="Stop enhancing"
             onMouseDown={(event) => event.preventDefault()}
             onClick={stopRewrite}
           >
@@ -739,19 +739,19 @@ export function PromptRewriteField({
             type="button"
             className="prompt-rewrite-btn canvas-control"
             disabled={empty || !store.projectId}
-            aria-label={`Rewrite ${label}`}
+            aria-label={`Expand ${label}`}
             title={
             empty
-              ? "Write a draft prompt first to rewrite it"
+              ? "Write a draft prompt first to expand it"
               : activeRewriter
-                ? `Rewrite prompt with ${activeRewriter.label}`
-                : "Rewrite prompt for this tool"
+                ? `Expand prompt with ${activeRewriter.label}`
+                : "Expand prompt for this tool"
           }
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => void startInlineRewrite()}
           >
             <Icon name="touch" />
-            Rewrite
+            Expand prompt
           </button>
         )}
         {!streaming && preRewrite !== null && (
@@ -759,7 +759,7 @@ export function PromptRewriteField({
             type="button"
             className="prompt-rewrite-btn prompt-revert canvas-control"
             aria-label={`Revert ${label}`}
-            title="Restore prompt before rewrite"
+            title="Restore prompt before expanding"
             onMouseDown={(event) => event.preventDefault()}
             onClick={revertRewrite}
           >
@@ -769,7 +769,7 @@ export function PromptRewriteField({
         )}
         {streaming && (
           <span className="prompt-rewrite-status" role="status">
-            Rewriting…
+            Enhancing…
           </span>
         )}
         {!streaming && done && done.warnings.length > 0 && (

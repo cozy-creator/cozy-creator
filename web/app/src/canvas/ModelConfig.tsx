@@ -69,7 +69,7 @@ export function ModelConfig({ name }: { name: string }) {
       {row.at && <Strength name={modelChoiceLabel(row.ref)} reference={row.ref} value={row.strength} onChange={(strength) => setStrength(row.at!, strength)} />}
       {lora && <Triggers box={name} reference={row.ref} />}
     </li>)}</ul></section> : null
-  })}{rewriter && <section><h4>Rewriter:</h4><ul><li><span className="active-model-name" title={rewriter.description ?? rewriter.label}>{rewriter.label}</span></li></ul></section>}</div>
+  })}{rewriter && <section><h4>Prompt Enhancer:</h4><ul><li><span className="active-model-name" title={rewriter.description ?? rewriter.label}>{rewriter.label}</span></li></ul></section>}</div>
 }
 
 /** A LoRA's strength: a slider from 0 to 2, its number (exact, or beyond 2), and the LoRA's recommended strength back. */

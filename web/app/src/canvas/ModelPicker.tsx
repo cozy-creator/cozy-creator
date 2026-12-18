@@ -253,7 +253,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
               <Icon name="back" />
             </button>
           )}
-          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__rewriter" ? "Prompt Rewriter" : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
+          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__rewriter" ? "Prompt Enhancer" : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="model-picker-body">
@@ -279,7 +279,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                   <li>
                     <button type="button" data-model-slot="__rewriter" onClick={() => openPage("__rewriter")}>
                       <span className="model-picker-slot-label">
-                        <span>Prompt Rewriter</span>
+                        <span>Prompt Enhancer</span>
                         <small>{rewriterDisplayLabel(rewriterField, tool)}</small>
                       </span>
                       <Icon name="forward" />
@@ -526,12 +526,12 @@ function RewriterSlot({ name, nativeRewriter, active }: { name: string; nativeRe
   const useNative = () => store.putOn(name, { rewriter: nativeRewriter.id })
   return (
     <section className="model-picker-slot" data-model-slot="__rewriter">
-      <ul className="model-picker-choices" role="radiogroup" aria-label="Prompt Rewriter">
+      <ul className="model-picker-choices" role="radiogroup" aria-label="Prompt Enhancer">
         <li>
           <button type="button" role="radio" aria-checked={!active} onClick={useDefault}>
             <span>
               {DEFAULT_REWRITER_LABEL}
-              <small>Default · Cozy universal prompt rewriter</small>
+              <small>Default · Cozy universal prompt enhancer</small>
             </span>
             <span className="model-picker-choice-mark" aria-hidden="true" />
           </button>
@@ -546,9 +546,9 @@ function RewriterSlot({ name, nativeRewriter, active }: { name: string; nativeRe
           </button>
         </li>
       </ul>
-      <p className="muted model-picker-note">Used when you click Rewrite — your prompt stays editable before generating.</p>
+      <p className="muted model-picker-note">Used when you click Expand prompt — your prompt stays editable before generating.</p>
       {active && (
-        <button type="button" className="tb model-picker-reset" title="Use Cozy default Qwen-4 rewriter" onClick={useDefault}>
+        <button type="button" className="tb model-picker-reset" title="Use Cozy default Qwen-4 prompt enhancer" onClick={useDefault}>
           Reset to default
         </button>
       )}

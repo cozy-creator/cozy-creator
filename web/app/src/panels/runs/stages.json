@@ -10,7 +10,7 @@
 
     { "match": "answering", "says": "Writing", "phase": "working", "counts": "token" },
     { "match": "reading", "says": "Preparing inputs", "phase": "working" },
-    { "match": "upsampling prompt", "says": "Rewriting the prompt", "phase": "working", "counts": "token" },
+    { "match": "upsampling prompt", "says": "Enhancing the prompt", "phase": "working", "counts": "token" },
     { "match": "expanding prompt", "says": "Expanding prompt", "phase": "working", "counts": "token" },
     { "match": "thinking", "says": "Thinking", "phase": "working", "counts": "token" },
     { "match": "encoding prompt", "says": "Encoding prompt", "phase": "working" },

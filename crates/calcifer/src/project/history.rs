@@ -417,7 +417,10 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         };
     }
     if let Some((_, first)) = fields.first() {
-        let said: Vec<&str> = first.keys().map(String::as_str).collect();
+        let said: Vec<&str> = first
+            .keys()
+            .map(|k| if k.as_str() == "rewriter" { "prompt enhancer" } else { k.as_str() })
+            .collect();
         let on: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
         return format!("Set {} on {}", listing(&said), listing(&on));
     }

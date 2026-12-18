@@ -404,7 +404,7 @@ pub(crate) fn resolve_rewriter_override(
                 Kind::Validation,
                 "rewriter_invalid",
                 format!(
-                    "Rewriter {raw:?} must be \"default\", \"native\", or a valid model reference."
+                    "Prompt enhancer {raw:?} must be \"default\", \"native\", or a valid model reference."
                 ),
             )
         })?;
@@ -452,7 +452,7 @@ pub(crate) fn resolve_rewriter_override(
                 Kind::Validation,
                 "rewriter_unsupported",
                 format!(
-                    "Tool `{tool}` does not declare a native prompt rewriter; use the default Qwen-4 rewriter instead."
+                    "Tool `{tool}` does not declare a native prompt enhancer; use the default Qwen-4 enhancer instead."
                 ),
             )
         })?;
@@ -466,7 +466,7 @@ pub(crate) fn resolve_rewriter_override(
         Error::new(
             Kind::Validation,
             "rewriter_checkpoint_missing",
-            format!("Native rewriter for `{tool}` has no default checkpoint configured for slot `{slot}`."),
+            format!("Native prompt enhancer for `{tool}` has no default checkpoint configured for slot `{slot}`."),
         )
     };
 

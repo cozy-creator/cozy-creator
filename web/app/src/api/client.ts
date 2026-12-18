@@ -681,7 +681,7 @@ export class Client {
       throw new ApiError(502, {
         kind: "internal",
         code: "rewrite_stream_empty",
-        message: "Cozy returned an empty rewrite stream.",
+        message: "Cozy returned an empty prompt enhancer stream.",
       })
     }
     return consumeRewriteStream(response.body, handlers)
