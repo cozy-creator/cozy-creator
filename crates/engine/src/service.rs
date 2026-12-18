@@ -26,6 +26,7 @@ pub(crate) struct Call {
     pub attention_capture: String,
     pub gpus: u32,
     pub lane: String,
+    pub priority: api::machine::RequestPriority,
     pub inputs: Vec<crate::journal::InputFile>,
     /// GPUs its plan runs on: 0 deviceless.
     pub degree: u32,
@@ -336,6 +337,7 @@ impl Service {
         invocation.attention_capture = call.attention_capture;
         invocation.gpus = call.gpus;
         invocation.lane = call.lane;
+        invocation.priority = call.priority;
         invocation.inputs = call.inputs;
         invocation.degree = call.degree;
         invocation.widths = call.widths;
@@ -871,6 +873,7 @@ impl Service {
         let Some(pool) = self.pool() else {
             return Ok(());
         };
+        pool.begin_dispatch_pass();
         // Orphan exact process births remain reservations; a new owner does not
         // pretend they are free merely because it has no local supervisor.
         let active = self.engine.active(usize::MAX)?;

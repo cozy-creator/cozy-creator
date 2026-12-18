@@ -66,6 +66,9 @@ pub(crate) struct Invocation {
     /// A child run's outermost ancestor on a GPU, whose GPU its calls share.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub family: String,
+    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17).
+    #[serde(default, skip_serializing_if = "api::machine::RequestPriority::is_default")]
+    pub priority: api::machine::RequestPriority,
 }
 
 /// One file input: the declared field path, its exact bytes (sha256 and length, held in the

@@ -122,6 +122,8 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     identity.payload = None;
     // The item it is the request of, if any, is no part of what it is (cl-1123): the two have one identity.
     identity.predicted = None;
+    // Scheduling priority is dispatch metadata, not what the request computes (xs-262).
+    identity.priority = v1::RequestPriority::default();
     identity.hub = hub.map(|hub| v1::HubAccess {
         origin: hub.origin.trim_end_matches('/').into(),
         ..Default::default()
@@ -232,6 +234,7 @@ fn spec_of(mut spec: v1::RunSpec) -> Result<(crate::runs::Spec, Option<v1::HubAc
         attention_capture: spec.attention_capture,
         gpus: spec.gpus,
         lane: spec.lane,
+        priority: spec.priority,
         hub: None,
         tensorfs,
         providers: providers

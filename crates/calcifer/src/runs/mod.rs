@@ -332,6 +332,19 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
 /// answers the run that makes it ready (`preparing`): its client follows that, then asks again.
 /// The files it's given join its project, so asking it again still finds them once what held them is gone.
 pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Result<Submitted, Error> {
+    request_with_priority(api, key, ask, v1::RequestPriority::Background).await
+}
+
+/// Like [`request`], stamping an explicit scheduling `priority` onto the submitted `RunSpec`
+/// (`xs-262`, Owner decision 2026-12-17: live user-blocked VLM requests use
+/// [`v1::RequestPriority::Interactive`]; standard generation renders use
+/// [`v1::RequestPriority::Background`]).
+pub(crate) async fn request_with_priority(
+    api: &Arc<Api>,
+    key: &str,
+    ask: RunRequest,
+    priority: v1::RequestPriority,
+) -> Result<Submitted, Error> {
     // A job that plans a call (a quantization) goes on as that call, here: Calcifer's job of that type (cl-1028).
     let job = crate::store::Task::of_job(&ask.target);
     let ask = match crate::hub::jobs::is(&ask.target) {
@@ -390,7 +403,8 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
             }
             Ok(Submitted { run, replay: false, notes, preparing: true, lock })
         }
-        Prepared::Run { submit, mut notes, offers } => {
+        Prepared::Run { mut submit, mut notes, offers } => {
+            submit.spec.priority = priority;
             if let Some(auto) = auto_note {
                 notes.insert(0, auto);
             }
@@ -406,7 +420,8 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
             let mut submitted = match calcifer.submit_under(key, &digest, submit, task).await.map_err(refused) {
                 // The machine placement chose went as it was sent (a pod releasing itself that second, cl-920): placed again, once.
                 Err(e) if ask.on.len() != 1 && crate::project::GONE.contains(&e.code.as_str()) => {
-                    let Prepared::Run { submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
+                    let Prepared::Run { mut submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
+                    submit.spec.priority = priority;
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task).await.map_err(refused)?
                 }

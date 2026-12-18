@@ -1331,6 +1331,72 @@ const COZY_LLAMA_DEMOTE_VRAM_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Minimum available host RAM required to retain a demoted standalone `cozy-llama`
 /// `PinnedGgufHostCache` across cross-executor swaps.
 const COZY_LLAMA_DEMOTE_MIN_HOST_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Conservative disk-to-VRAM cold-load throughput (1.2 GiB/s) used for multi-GPU soonest-finish
+/// placement (`xs-262`, 11-17 rule): a 36 GiB checkpoint estimates ~30 s cold load, matching
+/// observed cold reloads on datacenter pods (~25–35 s).
+const SOONEST_COLD_LOAD_BYTES_PER_SEC: u64 = 1_288_490_189;
+/// Conservative pinned-host-RAM-to-VRAM PCIe reload throughput (15 GiB/s) when a free GPU
+/// already holds the target construction warm in host RAM (`Level::Host`).
+const SOONEST_RAM_LOAD_BYTES_PER_SEC: u64 = 15 * (1 << 30);
+
+fn estimate_load_ms(model_bytes: u64, bytes_per_sec: u64) -> u64 {
+    if model_bytes == 0 || bytes_per_sec == 0 {
+        return 0;
+    }
+    ((u128::from(model_bytes) * 1000) / u128::from(bytes_per_sec)).min(u128::from(u64::MAX)) as u64
+}
+
+/// Estimates remaining runtime (ms) for an active GPU run from live step progress or
+/// historical `estimate::whole_ms`. Returns `None` whenever unknown or overrun (`elapsed >= est`)
+/// so soonest-finish placement never stalls indefinitely (`xs-262`).
+fn estimate_run_remaining_ms(engine: &Engine, record: &Execution, now_ms: u64) -> Option<u64> {
+    if !matches!(record.state, State::Starting | State::Running) {
+        return None;
+    }
+    let started_at = match record.started_at_ms {
+        0 => record.starting_at_ms,
+        at => at,
+    };
+    if started_at == 0 || now_ms <= started_at {
+        return None;
+    }
+    let elapsed_ms = now_ms - started_at;
+    if let Some(progress) = record
+        .progress
+        .as_deref()
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+    {
+        let pos = progress.get("position").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let total = progress.get("total").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if pos > 0 && total > pos {
+            let remaining = (u128::from(elapsed_ms) * u128::from(total - pos)) / u128::from(pos);
+            return Some(remaining.min(u128::from(u64::MAX)) as u64);
+        }
+    }
+    let whole_ms = crate::estimate::whole_ms(engine, record).ok().flatten()?;
+    if !whole_ms.is_finite() || whole_ms <= 0.0 {
+        return None;
+    }
+    let whole = whole_ms as u64;
+    whole.checked_sub(elapsed_ms).filter(|&rem| rem > 0)
+}
+
+/// Returns `true` when `record`'s latest progress stage indicates active VAE decode/encode
+/// (peak temporary VRAM spike), during which Tier 1 shared-GPU VLM co-tenancy defers (`xs-262`).
+fn is_in_peak_vae_stage(record: &Execution) -> bool {
+    let Some(progress) = record
+        .progress
+        .as_deref()
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+    else {
+        return false;
+    };
+    let Some(stage) = progress.get("stage").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let lower = stage.to_ascii_lowercase();
+    lower.contains("vae") || lower.contains("decod")
+}
 
 /// Whether a conflicting idle standalone `cozy-llama` process should be demoted via
 /// `Command::Map(Level::Ram)` (retaining its `PinnedGgufHostCache` in host RAM and ~430 MiB CUDA
@@ -2219,7 +2285,16 @@ impl Pool {
         // completely idle (`registered_lane_stream_count() == 0`) node-wide `cozy-runtime` daemon
         // so both processes exit cleanly and return 100% of VRAM (`0 MiB` residual).
         let mut terminated_idle_daemons = 0usize;
-        if incoming.degree > 0 && !incoming.executor.is_lane_attached() {
+        let gpu_shared_with_active = incoming.degree > 0
+            && self
+                .lanes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(run, other_lane)| {
+                    run.as_str() != id && incoming.lane().any(|d| other_lane.contains(&d))
+                });
+        if incoming.degree > 0 && !incoming.executor.is_lane_attached() && !gpu_shared_with_active {
             let mut min_gpu_total: Option<u64> = None;
             let mut all_known = true;
             for gpu in incoming.lane() {
@@ -4506,11 +4581,19 @@ impl Pool {
         let token = self.allocations.call(root, family, devices, claims)?;
         Some(Permit { pool: self.clone(), token })
     }
+    /// Resets transient per-pass interactive waiter state in `Allocations` (`xs-262`).
+    pub(crate) fn begin_dispatch_pass(&self) {
+        self.allocations.begin_dispatch_pass();
+    }
     /// A deviceless root's allocation, `width` GPUs, held while its call runs. None for a
     /// root with no GPU work.
     pub(crate) fn root(self: &Arc<Self>, engine: &Arc<Engine>, record: &Execution, width: usize) -> Option<RootAllocation> {
         (width > 0).then(|| RootAllocation {
-            hold: self.allocations.register(record.root_seq(), width),
+            hold: self.allocations.register_with_priority(
+                record.root_seq(),
+                width,
+                record.invocation.priority,
+            ),
             pool: self.clone(),
             engine: Arc::downgrade(engine),
         })
@@ -5045,6 +5128,53 @@ impl Pool {
         )
     }
 
+    /// Enriches [`Self::gpu_affinity`] with soonest-finish load-time estimates (`cold_load_ms`,
+    /// `ram_load_ms`) and per-GPU active remaining time (`busy_remaining_ms`) on multi-GPU
+    /// machines (`xs-262`, 11-17 rule).
+    pub(crate) fn gpu_affinity_for_plan(
+        &self,
+        engine: &Engine,
+        plan: &Plan,
+    ) -> crate::gpu_allocation::GpuAffinity {
+        let mut affinity = self.gpu_affinity(&plan.construction);
+        let model_bytes = plan_gpu_bytes(plan);
+        affinity.cold_load_ms = estimate_load_ms(model_bytes, SOONEST_COLD_LOAD_BYTES_PER_SEC);
+        affinity.ram_load_ms = estimate_load_ms(model_bytes, SOONEST_RAM_LOAD_BYTES_PER_SEC);
+        if self.devices.len() > 1 && affinity.cold_load_ms > 0 {
+            let now_ms = crate::machine::lifecycle::now_ms();
+            let active_lanes: Vec<(String, std::ops::Range<usize>)> = self
+                .lanes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, lane)| (id.clone(), lane.clone()))
+                .collect();
+            let mut unknown = std::collections::HashSet::<usize>::new();
+            for (run_id, lane) in active_lanes {
+                let rem = engine
+                    .get(&run_id)
+                    .ok()
+                    .and_then(|rec| estimate_run_remaining_ms(engine, &rec, now_ms));
+                for d in lane {
+                    match rem {
+                        Some(ms) if !unknown.contains(&d) => {
+                            affinity
+                                .busy_remaining_ms
+                                .entry(d)
+                                .and_modify(|cur| *cur = (*cur).max(ms))
+                                .or_insert(ms);
+                        }
+                        _ => {
+                            unknown.insert(d);
+                            affinity.busy_remaining_ms.remove(&d);
+                        }
+                    }
+                }
+            }
+        }
+        affinity
+    }
+
     fn hosting(&self, plan: &Plan) -> Vec<(usize, bool)> {
         let mut lanes: BTreeMap<usize, bool> = BTreeMap::new();
         for leader in self.leaders.lock().unwrap().values().filter(|leader| leader.env == plan.executor) {
@@ -5162,6 +5292,255 @@ impl Pool {
         }
         placed
     }
+    /// Tier 1 shared-GPU interactive VLM admission (`xs-262`, Owner decision 2026-12-17):
+    /// when NO GPU is free and a live user-blocked `Interactive` `cozy-llama` (`qwen4/ask`)
+    /// request arrives, checks whether any busy in-service GPU has sufficient live NVML free VRAM
+    /// + reclaimable `varena` slabs (`>= max(vlm_footprint + 4 GiB, 24 GiB)` on 48–192 GiB GPUs)
+    /// to co-locate the short VLM call without evicting or aborting the active background render.
+    ///
+    /// Strict OOM safety:
+    /// - Never spawns a second concurrent `cozy-llama` on a GPU where `plan.executor` is already busy.
+    /// - Skips GPUs whose active background run is in a peak VAE decode stage.
+    /// - Enforces max 1 concurrent interactive co-tenant per GPU via `Allocations::call_shared_interactive`.
+    /// - On insufficient headroom (e.g. 12–32 GiB consumer GPU, unknown live free VRAM, or peak
+    ///   VAE decode), returns `None` so dispatch falls back cleanly to high-priority queue admission.
+    ///
+    /// Phase 3 hook (`xs-262` Tier 2 step-boundary VMM yield): when this returns `None` on a tight
+    /// GPU, [`Self::place_for_dispatch`] records an `Interactive` claim on the busy GPU via
+    /// `Allocations::claim_with_priority`, which is the exact signal point where Phase 3's
+    /// `StepYieldGate` will request the active Strassen diffusion loop to pause at its next step
+    /// boundary and unmap its `varena` VMM slabs.
+    fn try_shared_interactive_place(
+        self: &Arc<Self>,
+        engine: &Engine,
+        plan: &Plan,
+        root: u64,
+        affinity: &crate::gpu_allocation::GpuAffinity,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+    ) -> Option<(usize, Permit)> {
+        if plan.degree != 1
+            || !matches!(native_executor, Some(crate::native_executor::NativeExecutor::Llm(_)))
+            || !self.allocations.free_devices().is_empty()
+        {
+            return None;
+        }
+        let vlm_footprint_bytes = plan_gpu_bytes_for_executor(plan, native_executor);
+        let active_lanes: Vec<(String, std::ops::Range<usize>)> = self
+            .lanes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, lane)| (id.clone(), lane.clone()))
+            .collect();
+        let vae_busy_gpus: std::collections::HashSet<usize> = active_lanes
+            .iter()
+            .filter(|(run_id, _)| {
+                engine
+                    .get(run_id)
+                    .ok()
+                    .is_some_and(|rec| is_in_peak_vae_stage(&rec))
+            })
+            .flat_map(|(_, lane)| lane.clone())
+            .collect();
+        let idle_llama_lanes: std::collections::HashSet<usize> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.env == plan.executor)
+            .map(|s| s.start)
+            .collect();
+        let busy_llama_gpus: std::collections::HashSet<usize> = self
+            .leaders
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|l| {
+                l.env == plan.executor
+                    && !l.birth.ended().unwrap_or(true)
+                    && !idle_llama_lanes.contains(&l.start)
+            })
+            .map(|l| l.start)
+            .collect();
+
+        struct SharedCandidate {
+            vlm_already_warm: bool,
+            vlm_ram_warm: bool,
+            available: u64,
+            device: usize,
+            headroom: crate::gpu_allocation::SharedVramHeadroom,
+        }
+        let mut candidates: Vec<SharedCandidate> = Vec::new();
+        for d in 0..self.devices.len() {
+            if vae_busy_gpus.contains(&d) || busy_llama_gpus.contains(&d) {
+                continue;
+            }
+            let gpu_total_bytes = self.gpu_total_bytes(d);
+            let live_free_bytes = self.devices[d].memory.as_ref().and_then(|m| m.free());
+            let reclaimable_varena_bytes = self.devices[d].idle_bytes();
+            let vlm_already_warm = affinity.is_vram_warm(&(d..d + 1));
+            let vlm_ram_warm = affinity.ram_lanes.iter().any(|l| l.contains(&d));
+            let headroom = crate::gpu_allocation::SharedVramHeadroom {
+                gpu_total_bytes,
+                live_free_bytes,
+                reclaimable_varena_bytes,
+                vlm_footprint_bytes,
+                vlm_already_warm,
+            };
+            if let Some(available) = headroom.available_bytes().filter(|_| headroom.sufficient()) {
+                candidates.push(SharedCandidate {
+                    vlm_already_warm,
+                    vlm_ram_warm,
+                    available,
+                    device: d,
+                    headroom,
+                });
+            }
+        }
+        candidates.sort_by(|a, b| {
+            (
+                b.vlm_already_warm,
+                b.vlm_ram_warm,
+                b.available,
+                std::cmp::Reverse(b.device),
+            )
+                .cmp(&(
+                    a.vlm_already_warm,
+                    a.vlm_ram_warm,
+                    a.available,
+                    std::cmp::Reverse(a.device),
+                ))
+        });
+        for cand in candidates {
+            let (available, device, headroom) = (cand.available, cand.device, cand.headroom);
+            if let Some(token) = self.allocations.call_shared_interactive(root, device, headroom) {
+                tracing::info!(
+                    root,
+                    gpu = %self.devices[device].entry,
+                    available_mib = available >> 20,
+                    live_free_mib = headroom.live_free_bytes.unwrap_or(0) >> 20,
+                    reclaimable_varena_mib = headroom.reclaimable_varena_bytes >> 20,
+                    vlm_footprint_mib = headroom.vlm_footprint_bytes >> 20,
+                    "tier1 shared-gpu interactive VLM admitted alongside busy background render (xs-262)"
+                );
+                self.notes.note(serde_json::json!({
+                    "event": "shared_interactive_admit",
+                    "root": root,
+                    "plan": plan.construction,
+                    "gpu": self.devices[device].entry,
+                    "available_bytes": available,
+                    "live_free_bytes": headroom.live_free_bytes,
+                    "reclaimable_varena_bytes": headroom.reclaimable_varena_bytes,
+                    "vlm_footprint_bytes": headroom.vlm_footprint_bytes,
+                    "vlm_already_warm": headroom.vlm_already_warm,
+                }));
+                return Some((device, Permit { pool: self.clone(), token }));
+            }
+        }
+        None
+    }
+
+    /// Dispatch-time placement extending [`Self::place`] with:
+    /// 1. Multi-GPU soonest-finish warm-GPU deferral (`xs-262`, 11-17 rule),
+    /// 2. Priority-aware between-step yielding for `Interactive` requests, and
+    /// 3. Tier 1 shared-GPU interactive VLM admission when all GPUs are busy with sufficient
+    ///    live headroom + reclaimable `varena` slabs (`xs-262`, Owner decision 2026-12-17).
+    #[allow(clippy::too_many_arguments)]
+    fn place_for_dispatch(
+        self: &Arc<Self>,
+        engine: &Engine,
+        plan: &Plan,
+        (root, family): (Option<u64>, Option<&str>),
+        lane: Option<std::ops::Range<usize>>,
+        priority: api::machine::RequestPriority,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+        claims: &mut Claims,
+    ) -> Option<(usize, Permit)> {
+        let range = lane.clone().unwrap_or(0..self.devices.len());
+        let degree = plan.degree as usize;
+        let starts = range.start..(range.end + 1).saturating_sub(degree);
+        let hosts: Vec<usize> = self
+            .hosting(plan)
+            .into_iter()
+            .map(|(start, _)| start)
+            .filter(|s| starts.contains(s))
+            .collect();
+        let affinity = self.gpu_affinity_for_plan(engine, plan);
+        let room: BTreeMap<usize, u64> = match starts.len() > 1 {
+            true => starts
+                .clone()
+                .map(|start| (start, self.lane_room(start..start + degree)))
+                .collect(),
+            false => BTreeMap::new(),
+        };
+        let candidates = rank_placement_starts(starts, degree, &affinity, &hosts, &room);
+        let mut placed: Option<(usize, Permit)> = None;
+        let mut deferred_soonest = false;
+        for start in &candidates {
+            let cand = *start..*start + degree;
+            if lane.is_none() && self.devices.len() > 1 {
+                if let Some((warm_lane, wait_ms)) =
+                    self.allocations
+                        .should_wait_for_warm_lane(root, degree, &cand, claims, &affinity)
+                {
+                    tracing::info!(
+                        root = root.unwrap_or(0),
+                        warm_gpus = ?warm_lane,
+                        wait_ms,
+                        free_load_ms = affinity.load_ms(&cand),
+                        "soonest-finish: waiting for warm GPU instead of cold-loading free GPU (xs-262)"
+                    );
+                    deferred_soonest = true;
+                    break;
+                }
+            }
+            let (token, yielded) =
+                self.allocations
+                    .call_with_priority(root, family, cand, priority, claims);
+            for (holder, ended) in yielded {
+                self.note_gpus(engine, holder, "release", ended, root);
+            }
+            if let Some(token) = token {
+                placed = Some((*start, Permit { pool: self.clone(), token }));
+                break;
+            }
+        }
+        if placed.is_none() && !deferred_soonest && lane.is_none() && priority.is_interactive() {
+            if let Some(root_seq) = root {
+                placed = self.try_shared_interactive_place(
+                    engine,
+                    plan,
+                    root_seq,
+                    &affinity,
+                    native_executor,
+                );
+            }
+        }
+        match (&placed, root) {
+            (None, Some(_)) if deferred_soonest => {}
+            (None, Some(root)) if lane.is_none() && hosts.is_empty() => {
+                // High-priority queue fallback (and Phase 3 step-boundary VMM yield hook point
+                // when `priority.is_interactive()` cannot fit in Tier 1 headroom).
+                self.allocations.claim_with_priority(root, degree, priority, claims);
+            }
+            (None, Some(root)) if lane.is_none() => {
+                if priority.is_interactive() {
+                    self.allocations.mark_interactive_waiter(root);
+                }
+                hosts.iter().flat_map(|start| *start..start + degree).for_each(|d| {
+                    claims[d].get_or_insert(root);
+                });
+            }
+            (Some((start, _)), _) if !hosts.contains(start) => {
+                self.notes.note(serde_json::json!({"event": "place", "plan": plan.construction,
+                    "gpus": self.lane_devices(*start, plan.degree).unwrap_or_default(), "running_on": hosts.iter()
+                        .map(|d| &self.devices[*d].entry).collect::<Vec<_>>(), "room": room.iter()
+                        .map(|(s, free)| (self.devices[*s].entry.clone(), *free)).collect::<BTreeMap<_, _>>()}));
+            }
+            _ => {}
+        }
+        placed
+    }
     /// Run `record` on an executor of its plan, or leave it queued (false). A deviceless root
     /// registers its lane for its children's GPU steps while it runs; a GPU call runs on the
     /// GPUs `place` gives it, inside its root's lane when that root holds one.
@@ -5248,7 +5627,7 @@ impl Pool {
                 } else {
                     plan.clone()
                 };
-                let affinity = self.gpu_affinity(&affinity_plan.construction);
+                let affinity = self.gpu_affinity_for_plan(engine, &affinity_plan);
                 match self.root_lane(engine, root, claims, &affinity) {
                     Ok(lane) => Some(lane),
                     Err(None) => return Ok(false),
@@ -5272,7 +5651,15 @@ impl Pool {
             engine.fail_unstarted(&record.id, "gpu_lost", why)?;
             return Ok(false);
         }
-        let Some((start, permit)) = self.place(&plan, (Some(root), record.family()), lane, claims) else {
+        let Some((start, permit)) = self.place_for_dispatch(
+            engine,
+            &plan,
+            (Some(root), record.family()),
+            lane,
+            record.invocation.priority,
+            held.record.native_executor.as_ref(),
+            claims,
+        ) else {
             return Ok(false);
         };
         // Count CPU output owners after this GPU slot is held. A prior call can return while
@@ -9841,6 +10228,7 @@ if __name__ == "__main__":
             parent: String::new(),
             root: String::new(),
             family: String::new(),
+            priority: api::machine::RequestPriority::default(),
         };
         let accepted = engine
             .accept_runs(
@@ -9943,6 +10331,7 @@ if __name__ == "__main__":
             parent: String::new(),
             root: String::new(),
             family: String::new(),
+            priority: api::machine::RequestPriority::default(),
         };
         let accepted2 = engine
             .accept_runs(
@@ -10353,6 +10742,7 @@ if __name__ == "__main__":
             parent: String::new(),
             root: String::new(),
             family: String::new(),
+            priority: api::machine::RequestPriority::default(),
         };
         let accepted = engine
             .accept_runs(

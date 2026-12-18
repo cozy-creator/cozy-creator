@@ -181,6 +181,7 @@ crates/engine/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms | n |
 crates/engine/src/execution.rs | Engine::end_project | elapsed_cmp | 100ms | n | status frame coalescing cadence on project shutdown
 crates/engine/src/execution.rs | Engine::finish | elapsed_cmp | 1s | n | periodic shutdown drain progress log cadence
 crates/engine/src/execution.rs | Engine::wait_epoch | wait_timeout_while | wait | b | caller-specified long-poll wait on engine status epoch
+crates/engine/src/gpu_allocation.rs | Table::note_soonest_recheck | instant_deadline | delay | n | soonest-finish warm-GPU ETA overrun recheck wakeup in dispatch_loop (xs-262)
 crates/engine/src/gpu_service.rs | Pool::ensure_node_daemon_for_binary | elapsed_cmp | dyn | n | liveness sampling cadence while booting node daemon
 crates/engine/src/gpu_service.rs | Pool::foreign_at_start | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
 crates/engine/src/gpu_service.rs | Pool::node_daemon_supports_multi_lane | elapsed_cmp | dyn | n | liveness sampling cadence while probing node daemon capabilities
