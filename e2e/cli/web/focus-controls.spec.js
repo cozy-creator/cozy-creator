@@ -72,7 +72,7 @@ test('focus-controls', async ({ page, project, api }) => {
 
   await test.step('a picture being written: its words and its corner are controls (the rest of the frame is the picture)', async () => {
     const region = await focus(page, 'harbour');
-    await region.getByRole('button', { name: 'Its next take', exact: true }).click();
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
     await expect(region.locator('.in-frame')).toBeVisible();
     await actsAsControl(page, region, region.locator('.in-frame .mention-text'), 'its words');
     await actsAsControl(page, region, region.locator('.corner'), 'its corner', { drag: false });
@@ -81,7 +81,7 @@ test('focus-controls', async ({ page, project, api }) => {
 
   await test.step("a click on a gap of Focus's fields panel goes on up to the page: what a drawer's click-off listens for (Paul's rule)", async () => {
     const region = await focus(page, 'harbour');
-    await region.getByRole('button', { name: 'Its next take', exact: true }).click();
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
     const panel = region.locator('.here-under');
     await expect(panel).toBeVisible();
     // A point on the panel itself: none of its controls, labels or fields.

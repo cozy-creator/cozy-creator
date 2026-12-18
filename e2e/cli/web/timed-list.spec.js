@@ -35,7 +35,7 @@ test('timed-list', async ({ page, project, api }) => {
         await themed(page, theme);
         const region = await focus(page, name);
         await page.screenshot({ path: test.info().outputPath(`${name}-rest-${theme}.png`) });
-        await region.getByRole('button', { name: 'New video', exact: true }).click();
+        await region.getByRole('button', { name: 'New Take', exact: true }).click();
         await expect(region.locator('.in-frame')).toBeVisible();
         await page.screenshot({ path: test.info().outputPath(`${name}-writing-${theme}.png`) });
         await back(page);
@@ -46,7 +46,7 @@ test('timed-list', async ({ page, project, api }) => {
 
   await test.step("a timed list called `scenes`: rows of a timed list, as H3's beats", async () => {
     const region = await focus(page, 'walk');
-    await region.getByRole('button', { name: 'New video', exact: true }).click();
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
     const list = region.locator('.beats-edit[data-field="scenes"]');
     await expect(list, 'its scenes shown while its words are written').toBeVisible();
     await expect(list.locator(':scope > .beat.beat-accordion'), 'each scene a row of the timed list, opened by its heading, as H3\'s beats').toHaveCount(2);

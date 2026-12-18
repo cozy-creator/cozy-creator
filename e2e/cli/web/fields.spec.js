@@ -183,7 +183,7 @@ test('fields', async ({ page, project, api, cli, guards }) => {
     // In Focus the canvas's other boxes are gone (cl-1198, Paul 11-17: "fade away the other nodes"), so what's carried onto a slot there
     // is a take from the box's own column: played's video, while its next take is written.
     await focus(page, 'played');
-    await region.getByRole('button', { name: 'New video', exact: true }).click();
+    await region.getByRole('button', { name: 'New Take', exact: true }).click();
     // Single-asset slots (first_frame) are hidden on prompt-bearing tools when empty (inline `<first-frame:...>` mentions replace them);
     // test video refusal on the visible multi-image `references` slot on the same box.
     await expect.soft(region.locator('.slot-control[data-field="first_frame"]'), 'empty single slot hidden on prompt-bearing tool').toHaveCount(0);

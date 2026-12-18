@@ -147,6 +147,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
     </PromptRewriteField>
   ) : (
     <MentionText
+      key={store.activeDraftIdOf(name) ?? "live"}
       asset={name}
       place={place}
       field={field}

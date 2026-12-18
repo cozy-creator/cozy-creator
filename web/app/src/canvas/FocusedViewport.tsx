@@ -1,7 +1,7 @@
 import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
-import { useCanvasStore, useElement } from "./context"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { FocusedCard } from "./Card"
 import { CompareButton } from "./CompareTakes"
 import { Icon } from "../ui/Icon"
@@ -61,6 +61,8 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   // Hidden while it enters, nothing in it can take the caret: once shown, its words do, typing going on from what they say (a prompt is
   // MentionText's `plaintext-only`).
   const hereWords = Boolean(view?.ui.hereWords)
+  const draftState = useDraftTakes(name)
+  const activeDraftId = draftState.activeDraftId
   useEffect(() => {
     if (entering || !shown || !hereWords || store.get(name)?.ui.draftName !== undefined) return
     let frame = 0
@@ -76,7 +78,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
     }
     if (!place()) frame = requestAnimationFrame(() => { place() })
     return () => cancelAnimationFrame(frame)
-  }, [entering, shown, hereWords, name, store])
+  }, [entering, shown, hereWords, activeDraftId, name, store])
   useEffect(() => {
     const held = element.current
     if (!held) return
@@ -142,13 +144,18 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
               <Icon name="edit" />
             </button>
           )}
-          {/* Which take it is, a picture's or a video's: being written, "New take", unmistakably; none with no takes (cl-925). */}
+          {/* Which take it is, a picture's or a video's: being written, `Draft N` matching the rail (cl-1406). */}
           {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
+            const activeDraft = writing && draftState.activeDraftId
+              ? draftState.drafts.find((draft) => draft.id === draftState.activeDraftId) ?? null
+              : null
             const hasSucceeded = Boolean(view.asset.prefixes?.some((held) => !held.failure))
             const labelText = writing
-              ? hasSucceeded || Boolean(view.asset.sha256) || onItsWay
-                ? "New take"
-                : null
+              ? activeDraft
+                ? `Draft ${activeDraft.number}`
+                : hasSucceeded || Boolean(view.asset.sha256) || onItsWay
+                  ? "New take"
+                  : null
               : failedTake
                 ? `v${failedTake.number} · Failed`
                 : version !== undefined
