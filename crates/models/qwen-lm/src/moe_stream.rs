@@ -184,6 +184,7 @@ pub struct HostPleTable {
     pub row_bytes: usize,
     /// Optional global dequantization scale (`per_layer_token_embd.scale`, default `1.0`).
     pub scale: f32,
+    row_scales: Option<Vec<f32>>,
     raw_bytes: Vec<u8>,
     host_table_bytes: usize,
     gathers: AtomicU64,
@@ -199,6 +200,7 @@ impl Clone for HostPleTable {
             dtype: self.dtype,
             row_bytes: self.row_bytes,
             scale: self.scale,
+            row_scales: self.row_scales.clone(),
             raw_bytes: self.raw_bytes.clone(),
             host_table_bytes: self.host_table_bytes,
             gathers: AtomicU64::new(self.gathers.load(AtomicOrdering::Relaxed)),
@@ -239,6 +241,7 @@ impl HostPleTable {
             row_bytes,
             scale,
             raw_bytes,
+            row_scales: None,
             host_table_bytes: expected,
             gathers: AtomicU64::new(0),
             rows_transferred: AtomicU64::new(0),
@@ -286,6 +289,21 @@ impl HostPleTable {
         self.host_table_bytes
     }
 
+    pub(crate) fn with_row_scales(mut self, bytes: &[u8], dtype: DType) -> Result<Self> {
+        let scales: Vec<f32> = match dtype {
+            DType::F32 => bytes.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect(),
+            DType::Fp16 => bytes.as_chunks::<2>().0.iter().map(|v| f16_to_f32(u16::from_le_bytes(*v))).collect(),
+            DType::Bf16 => bytes.as_chunks::<2>().0.iter().map(|v| f32::from_bits(u32::from(u16::from_le_bytes(*v)) << 16)).collect(),
+            _ => return Err(Error::Weights("unsupported PLE scale type".into())),
+        };
+        if scales.len() != self.table_rows || scales.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Weights("expected one finite FP8 scale per PLE row".into()));
+        }
+        self.host_table_bytes += scales.len() * 4;
+        self.row_scales = Some(scales);
+        Ok(self)
+    }
+
     /// Decode a single table row `row_idx` into `dst` (`len == embd_dim`) in FP32.
     pub fn decode_row_into_f32(&self, row_idx: usize, dst: &mut [f32]) -> Result<()> {
         if dst.len() != self.embd_dim {
@@ -301,7 +319,10 @@ impl HostPleTable {
         }
         let base = row_idx * self.row_bytes;
         let row = &self.raw_bytes[base..base + self.row_bytes];
-        let s = self.scale;
+        let s = self.scale * self.row_scales.as_ref().map_or(1.0, |v| v[row_idx]);
+        if !s.is_finite() {
+            return Err(Error::Weights("nonfinite PLE scale".into()));
+        }
         match self.dtype {
             HostPleDType::F32 => {
                 for (out, chunk) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
