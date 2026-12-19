@@ -58,6 +58,7 @@ jobs:
           set -euo pipefail
           scripts/ci/pinned-actions.sh
           scripts/memory-safety.sh
+          scripts/ci/check-strassen-invariants.sh
           if [ -x scripts/ci/check-no-raw-cuda-alloc.sh ]; then
             scripts/ci/check-no-raw-cuda-alloc.sh
           elif [ -x scripts/check-no-raw-cuda-alloc.sh ]; then
@@ -73,9 +74,6 @@ jobs:
           fi
           if [ -x scripts/check-ptx-isolation.sh ]; then
             scripts/check-ptx-isolation.sh
-          fi
-          if [ -x scripts/ci/check-strassen-invariants.sh ]; then
-            scripts/ci/check-strassen-invariants.sh
           fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

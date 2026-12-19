@@ -1,14 +1,12 @@
-//! Thin `cozy-runtime` `PluginRegistry` + `PluginHost` dispatch layer (`cr-402` S6, `cr-406`, `cr-419`).
+//! Thin `cozy-runtime` `PluginRegistry` + `PluginHost` dispatch layer (`cr-402` S6, `cr-406`,
+//! `cr-410` Wave 5, `cr-419`).
 //!
-//! Runs cleanly **beside** legacy [`crate::dispatch::ModelFamily`] and [`crate::model_app::AppRegistry`]
-//! throughout Waves 1–4 so `rc/0.29.0` stays 100% buildable and shippable on every commit:
-//! - Migrated models resolve through [`PluginRegistry`] FIRST (`DispatchRoute::Plugin`).
-//! - Not-yet-migrated models fall back to [`ModelFamily`] / [`crate::model_app::AppRegistry`]
-//!   (`DispatchRoute::LegacyFamily`) until final Wave 5 (`cr-410`) deletes `ModelFamily` and
-//!   `*_app.rs`.
+//! 100% of built-in non-LLM models resolve and execute exclusively through [`PluginRegistry`] and
+//! Strassen v1 [`ModelPlugin`] (zero legacy `ModelApp`, `AppRegistry`, or `ModelFamily` layers).
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "cuda")]
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -32,7 +30,10 @@ use strassen::engine::Engine;
 use strassen::engine::ProcessGroup;
 #[cfg(feature = "cuda")]
 use strassen::StepYieldGate;
-use strassen::{DenoiseGeometry, Error, Result};
+use strassen::{
+    DenoiseGeometry, DitArchitecture, Error, InspectPlanReport, Result, SmArch,
+    inspect_header_with_architecture,
+};
 use strassen_model::{
     EmittedSidecar, EmittedVideo, ErasedModelPlugin, ModelError, ModelPlugin, ModelSession,
     PrepareMeta as PluginPrepareMeta, PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink,
@@ -40,9 +41,14 @@ use strassen_model::{
 };
 #[cfg(feature = "cuda")]
 use strassen_model::UlyssesDriver;
+use tensorfs::format::{Component, Header};
 use thiserror::Error;
 
-use crate::dispatch::ModelFamily;
+use crate::host_binding::{
+    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, LoadCtx,
+    PrepareMeta as HostPrepareMeta, ResolvePreparedError, RunCtx as HostRunCtx,
+    strip_unconsumed_host_fields_with_adjustments,
+};
 use crate::llm_client::{
     CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia,
     LlmRgbImage, LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
@@ -53,12 +59,6 @@ use crate::media_io::{
     BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
     parse_sha256_digest,
 };
-use crate::model_app::{
-    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, LoadCtx,
-    PrepareMeta as HostPrepareMeta,
-    ResolvePreparedError, RunCtx as HostRunCtx, Runner,
-    strip_unconsumed_host_fields_with_adjustments,
-};
 use crate::server::{
     GeneratedImage, OutputSchema, send_progress_frame, send_stage_frame,
     send_stage_frame_with_phase,
@@ -66,8 +66,6 @@ use crate::server::{
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::model_app::WarmModelAppRunner;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunnerKey};
 
@@ -380,28 +378,334 @@ impl PluginRegistry {
     }
 }
 
-/// Dispatch route chosen by [`PluginHost::resolve_route`].
-pub enum DispatchRoute {
-    /// Migrated `ModelPlugin` served by [`PluginRegistry`].
-    Plugin(Arc<dyn ErasedModelPlugin>),
-    /// Not-yet-migrated model served by legacy [`ModelFamily`] dispatch until `cr-410`.
-    LegacyFamily(ModelFamily),
+// ============================================================================
+// Checkpoint Architecture Identification & Offline VMM Plan Inspection
+// ============================================================================
+
+/// Identified model metadata from a `cozytensors/1` [`Header`]: canonical [`ModelSpec::family`]
+/// slug, variant name, primary component name, and optional [`DitArchitecture`] for VMM schedule
+/// planning (`cr-410` Wave 5, replacing legacy `dispatch.rs` & `enum ModelFamily`).
+pub struct ResolvedCheckpoint {
+    family: &'static str,
+    variant: String,
+    component: String,
+    dit: Option<Box<dyn DitArchitecture>>,
 }
 
-impl std::fmt::Debug for DispatchRoute {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Plugin(p) => f.debug_tuple("Plugin").field(&p.plugin_spec().id).finish(),
-            Self::LegacyFamily(fam) => f.debug_tuple("LegacyFamily").field(fam).finish(),
+impl ResolvedCheckpoint {
+    pub fn from_dit(arch: Box<dyn DitArchitecture>) -> Self {
+        let family = arch.family();
+        let variant = arch.variant_name();
+        let component = arch.component_name().to_owned();
+        Self {
+            family,
+            variant,
+            component,
+            dit: Some(arch),
         }
     }
+
+    pub fn non_dit(
+        family: &'static str,
+        variant: impl Into<String>,
+        component: impl Into<String>,
+    ) -> Self {
+        Self {
+            family,
+            variant: variant.into(),
+            component: component.into(),
+            dit: None,
+        }
+    }
+
+    #[inline]
+    pub fn family(&self) -> &'static str {
+        self.family
+    }
+
+    #[inline]
+    pub fn variant_name(&self) -> &str {
+        &self.variant
+    }
+
+    #[inline]
+    pub fn component_name(&self) -> &str {
+        &self.component
+    }
+
+    #[inline]
+    pub fn as_dit(&self) -> Option<&dyn DitArchitecture> {
+        self.dit.as_deref()
+    }
+}
+
+fn try_resolve_dit_component(
+    comp: &Component,
+    header: &Header,
+) -> Result<Option<Box<dyn DitArchitecture>>> {
+    if flux_2::looks_like_flux2_component(comp) {
+        let model =
+            flux_2::Flux2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if flux_3_klein::looks_like_flux3_klein_component(comp) {
+        let model = flux_3_klein::Flux3KleinModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if hunyuan_image_3::looks_like_hunyuan_image_3_component(comp) {
+        let model = hunyuan_image_3::HunyuanImage3Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if krea_2::looks_like_krea2_component(comp) {
+        let model =
+            krea_2::Krea2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if anima::looks_like_anima_component(comp) {
+        let model =
+            anima::AnimaModel::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if moss_image::looks_like_moss_image_component(comp) {
+        let model = moss_image::MossImageModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if fibo_2::looks_like_fibo2_component(comp) {
+        let model =
+            fibo_2::Fibo2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if ideogram_4_6::looks_like_ideogram46_component(comp) {
+        let model = ideogram_4_6::Ideogram46Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if hidream_o1::looks_like_hidream_o1_component(comp) {
+        let model = hidream_o1::HiDreamO1Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if hy_nomas::looks_like_hy_nomas_component(comp) {
+        let model = hy_nomas::HyNomasModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if minimax_h3::looks_like_minimax_h3_component(comp) {
+        let has_ph3_connector = header
+            .components()
+            .iter()
+            .any(minimax_h3::looks_like_ph3_text_connector_component);
+        let has_audio_vae = header.component("audio_vae").is_some();
+        if has_ph3_connector && !has_audio_vae {
+            let model = minimax_h3::PH3ImageModel::from_component(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            return Ok(Some(Box::new(model)));
+        }
+        let model = minimax_h3::MinimaxH3Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if minimax_h3::looks_like_minimax_h3_image_component(comp) {
+        let model = minimax_h3::MinimaxH3ImageModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if ltx_2_5::looks_like_ltx25_component(comp) {
+        let model =
+            ltx_2_5::Ltx25Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if kandinsky_6::looks_like_kandinsky6_sr_component(comp) {
+        let model = kandinsky_6::Kandinsky6SRModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if kandinsky_6::looks_like_kandinsky6_component(comp) {
+        let model = kandinsky_6::Kandinsky6Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if qwen_image_2::looks_like_qwen_image_2_component(comp) {
+        let model = qwen_image_2::QwenImage2Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if sdxl::looks_like_sdxl_unet(comp) {
+        let model =
+            sdxl::SdxlModel::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if relayvsr::looks_like_wan_vsr_component(comp) {
+        let wan = relayvsr::WanVsrConfig::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let flash_comp = header
+            .component(relayvsr::FLASH_COMPONENT_NAME)
+            .filter(|c| relayvsr::looks_like_flash_vsr_component(c))
+            .or_else(|| {
+                header
+                    .components()
+                    .iter()
+                    .find(|c| relayvsr::looks_like_flash_vsr_component(c))
+            });
+        let flash = match flash_comp {
+            Some(fc) => relayvsr::FlashVsrConfig::from_component(fc)
+                .map_err(|e| Error::Config(e.to_string()))?,
+            None => relayvsr::FlashVsrConfig::canonical(),
+        };
+        let model = relayvsr::RelayVsrModel::new(relayvsr::RelayVsrConfig { wan, flash })
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    Ok(None)
+}
+
+fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedCheckpoint>> {
+    if upscale_dat2::looks_like_upscale_dat2_component(comp) {
+        let (config, _) = upscale_dat2::infer_dat2_config_from_component(comp)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "upscale-dat2",
+            format!("upscale-dat2-{}x", config.scale),
+            &comp.name,
+        )));
+    }
+    if birefnet::looks_like_birefnet_component(comp) {
+        let (config, _) = birefnet::infer_birefnet_config_from_component(comp)?;
+        let variant = if config.embed_dim == 192 {
+            "birefnet-swin-l".to_owned()
+        } else {
+            format!("birefnet-d{}", config.embed_dim)
+        };
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "bi-ref-net",
+            variant,
+            &comp.name,
+        )));
+    }
+    if face_detailer::looks_like_yunet_component(comp) {
+        let (config, _) = face_detailer::infer_yunet_config_from_component(comp)?;
+        let variant = match config.variant {
+            face_detailer::YuNetVariant::Nano => "face-identity-yunet-n",
+            face_detailer::YuNetVariant::Small => "face-identity-yunet-s",
+        };
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "face-identity",
+            variant,
+            &comp.name,
+        )));
+    }
+    if face_swap::looks_like_arcface_component(comp) {
+        let (config, _) = face_swap::infer_arcface_config_from_component(comp)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "face-identity",
+            format!("face-identity-{}", config.model_name),
+            &comp.name,
+        )));
+    }
+    if face_swap::looks_like_adain_swapper_component(comp) {
+        let (config, _) = face_swap::infer_adain_swapper_config_from_component(comp)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "face-identity",
+            format!("face-identity-{}", config.model_name),
+            &comp.name,
+        )));
+    }
+    Ok(None)
+}
+
+/// Identify the DiT/UNet [`DitArchitecture`] described by a `cozytensors/1` [`Header`].
+pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>> {
+    for name in ["transformer", "unet", relayvsr::WAN_COMPONENT_NAME] {
+        if let Some(comp) = header.component(name)
+            && let Some(arch) = try_resolve_dit_component(comp, header)?
+        {
+            return Ok(arch);
+        }
+    }
+    for comp in header.components() {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
+            return Ok(arch);
+        }
+    }
+    let names: Vec<String> = header
+        .components()
+        .iter()
+        .map(|c| format!("{}:{}", c.name, c.class.name))
+        .collect();
+    Err(Error::UnsupportedArchitecture(format!(
+        "No supported diffusion model architecture found in this checkpoint (components: {})",
+        names.join(", ")
+    )))
+}
+
+/// Identify any supported Strassen model (DiT/UNet or standalone vision model) from a
+/// `cozytensors/1` [`Header`].
+pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
+    for name in ["transformer", "unet", relayvsr::WAN_COMPONENT_NAME] {
+        if let Some(comp) = header.component(name)
+            && let Some(arch) = try_resolve_dit_component(comp, header)?
+        {
+            return Ok(ResolvedCheckpoint::from_dit(arch));
+        }
+    }
+    if let Some(comp) = header.component("model") {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
+            return Ok(ResolvedCheckpoint::from_dit(arch));
+        }
+        if let Some(model) = try_resolve_non_dit_component(comp)? {
+            return Ok(model);
+        }
+    }
+    for comp in header.components() {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
+            return Ok(ResolvedCheckpoint::from_dit(arch));
+        }
+        if let Some(model) = try_resolve_non_dit_component(comp)? {
+            return Ok(model);
+        }
+    }
+    let names: Vec<String> = header
+        .components()
+        .iter()
+        .map(|c| format!("{}:{}", c.name, c.class.name))
+        .collect();
+    Err(Error::UnsupportedArchitecture(format!(
+        "No supported model architecture found in this checkpoint (components: {})",
+        names.join(", ")
+    )))
+}
+
+/// Load a `.cozytensors` header file or folder on disk and build a verified offline VMM streaming
+/// + per-block `CUgraphExec` plan across any supported DiT/UNet model.
+pub fn inspect_checkpoint(
+    path: &Path,
+    vram_budget_bytes: u64,
+    geom: DenoiseGeometry,
+    steps: usize,
+    turbo: bool,
+    target_arch: SmArch,
+) -> Result<InspectPlanReport> {
+    let checkpoint = tensorfs::store::Checkpoint::folder(path, None)?;
+    let header = checkpoint.header();
+    let arch = resolve_architecture(header)?;
+    inspect_header_with_architecture(
+        header,
+        arch.as_ref(),
+        vram_budget_bytes,
+        geom,
+        steps,
+        turbo,
+        target_arch,
+    )
 }
 
 // ============================================================================
 // Generic Warm Runner, TextEncoder, Progress, & Staged Media Adapters
 // ============================================================================
 
-/// Warm [`Runner`] adapter wrapping any [`ModelSession`] inside `ConstructionWarmCache`.
+/// Warm plugin runner wrapping any [`ModelSession`] inside `ConstructionWarmCache`.
 ///
 /// Tracks `active_adapters` so runtime LoRA hot-swaps happen in-place on the warm session with
 /// zero base-weight reload. Field declaration order is safety-critical: `step_ctx` drops BEFORE
@@ -435,63 +739,27 @@ impl WarmPluginRunner {
     pub fn session_mut(&mut self) -> &mut dyn ModelSession {
         &mut *self.session
     }
-}
 
-impl Runner for WarmPluginRunner {
-    fn engines(&self) -> Vec<Arc<Engine>> {
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
         self.session.engines()
     }
 
-    fn supports_host_ram_demotion(&self) -> bool {
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn supports_host_ram_demotion(&self) -> bool {
         self.session.supports_host_ram_demotion()
     }
 
-    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
-        self.session
-            .set_loras(set.unwrap_or_else(LoraSet::empty_arc))
-            .map_err(model_error_to_strassen)
-    }
-
-    fn release_scratch(&mut self) {
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn release_scratch(&mut self) {
         self.step_ctx = None;
         self.session.release_scratch();
     }
 
-    fn demote(&mut self) {
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn demote(&mut self) {
         self.step_ctx = None;
         self.session.demote();
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
-        self
-    }
-}
-
-#[cfg(any(feature = "cuda", feature = "metal"))]
-struct PluginPlaceholderRunner;
-
-#[cfg(any(feature = "cuda", feature = "metal"))]
-impl Runner for PluginPlaceholderRunner {
-    fn engines(&self) -> Vec<Arc<Engine>> {
-        Vec::new()
-    }
-
-    fn supports_host_ram_demotion(&self) -> bool {
-        false
-    }
-
-    fn release_scratch(&mut self) {}
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
-        self
     }
 }
 
@@ -1078,7 +1346,7 @@ impl VramReliever for HostVramReliever<'_> {
 #[cfg(feature = "cuda")]
 struct HostUlyssesDriver {
     runtime: Arc<UlyssesRuntime>,
-    family: ModelFamily,
+    family: &'static str,
     target_devices: Vec<i32>,
     vram_cap_bytes: Option<u64>,
     sidecar_path: PathBuf,
@@ -1292,8 +1560,8 @@ fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
     }
 }
 
-/// Thin runtime plugin host sitting beside legacy [`ModelFamily`] dispatch (`cr-402` S6, `cr-406`,
-/// `cr-419`).
+/// Thin runtime plugin host serving 100% of Strassen v1 [`ModelPlugin`]s (`cr-402` S6,
+/// `cr-406`, `cr-410` Wave 5, `cr-419`).
 #[derive(Debug, Default)]
 pub struct PluginHost {
     registry: PluginRegistry,
@@ -1318,14 +1586,9 @@ impl PluginHost {
         &mut self.registry
     }
 
-    /// Resolve a target model identifier: checks [`PluginRegistry`] FIRST, falling back cleanly
-    /// to [`ModelFamily::from_slug`] for not-yet-migrated models.
-    pub fn resolve_route(&self, id_or_family: &str) -> Option<DispatchRoute> {
-        if let Some(plugin) = self.registry.resolve(id_or_family) {
-            return Some(DispatchRoute::Plugin(Arc::clone(plugin)));
-        }
-        let short = normalize_lookup_key(id_or_family);
-        ModelFamily::from_slug(&short).map(DispatchRoute::LegacyFamily)
+    /// Resolve a registered [`ModelPlugin`] by canonical ID, family slug, short name, or alias.
+    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<dyn ErasedModelPlugin>> {
+        self.registry.resolve(id_or_family).cloned()
     }
 
     /// Parse, validate, and prepare a wire request during `PrepareRequest` for a migrated
@@ -1745,7 +2008,7 @@ impl PluginHost {
                     .unwrap_or(&active_dit.id().sha256);
                 let vae_tag = spec_key.vae_tag.as_deref().unwrap_or("");
                 let mut key = WarmRunnerKey::new(
-                    bind.model.family(),
+                    bind.family,
                     load_ctx.device,
                     primary_sha,
                     vae_tag,
@@ -1780,7 +2043,7 @@ impl PluginHost {
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(
-                    bind.model.family(),
+                    bind.family,
                     load_ctx.device,
                     &active_dit.id().sha256,
                     &vae_warm_tag,
@@ -1871,20 +2134,8 @@ impl PluginHost {
 
             let mut lease = warm_cache.acquire_typed_lease(
                 warm_key,
-                |r| {
-                    let WarmRunner::ModelApp(boxed) = r;
-                    let any_box: Box<dyn Any + Send> = boxed.0.into_any();
-                    match any_box.downcast::<WarmPluginRunner>() {
-                        Ok(runner) => Ok(*runner),
-                        Err(other) => {
-                            drop(other);
-                            Err(WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(
-                                PluginPlaceholderRunner,
-                            )))))
-                        }
-                    }
-                },
-                |runner| WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(runner)))),
+                |r| Ok(*r.0),
+                |runner| WarmRunner(Box::new(runner)),
                 |ev_dev| {
                     let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
                 },
@@ -1952,7 +2203,7 @@ impl PluginHost {
             // `text_conditioner`, `text_encoder`, `text_encoder_2`) on the warm session without
             // reloading base weights. Combines `Load.models` + per-invoke `Invoke.sources` gated
             // by `call.invocation.lora_activations`.
-            let is_ltx25 = bind.model.family() == ModelFamily::Ltx25;
+            let is_ltx25 = bind.family == "ltx25";
             let bound_adapter_slots: Vec<strassen_model::AdapterCheckpointSlot> = bind
                 .active_slots()
                 .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
@@ -2109,7 +2360,7 @@ impl PluginHost {
                 run_ctx.ulysses_runtime().map(|runtime| {
                     Arc::new(HostUlyssesDriver {
                         runtime,
-                        family: bind.model.family(),
+                        family: bind.family,
                         target_devices: effective_devices.clone(),
                         vram_cap_bytes: load_ctx.vram_cap_bytes,
                         sidecar_path: load_ctx.sidecar_path.to_path_buf(),
@@ -2123,7 +2374,7 @@ impl PluginHost {
                 && let Some(ulysses) = run_ctx.ulysses_runtime()
             {
                 crate::ulysses_runtime::attach_plugin_multi_rank_drivers(
-                    bind.model.family(),
+                    bind.family,
                     &effective_devices,
                     &ulysses,
                     &active_dit,
@@ -2542,7 +2793,7 @@ mod tests {
         revision: 1,
         updated_at: "2026-12-18",
         title: "Test Migrated Plugin",
-        summary: "Verifies PluginRegistry takes precedence over legacy ModelFamily",
+        summary: "Verifies PluginRegistry resolution and strict wire contract",
         runtime: RuntimeKind::Strassen,
         family: "synthetic-migrated",
         application: "synthetic_migrated:app",
@@ -2590,7 +2841,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_host_prefers_migrated_plugin_and_falls_back_to_legacy_model_family() {
+    fn plugin_host_resolves_registered_plugins_and_refuses_unknown() {
         let mut reg = PluginRegistry::new();
         reg.register(TestMigratedPlugin).unwrap();
         // Duplicate registration fails loudly.
@@ -2601,26 +2852,17 @@ mod tests {
 
         let host = PluginHost::new(reg);
 
-        // Migrated slug & alias resolve to `DispatchRoute::Plugin` BEFORE `ModelFamily`.
+        // Registered slug & alias resolve cleanly; unregistered slugs return None.
         assert!(matches!(
-            host.resolve_route("synthetic-migrated"),
-            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/synthetic-migrated"
+            host.resolve("synthetic-migrated"),
+            Some(p) if p.plugin_spec().id == "_/synthetic-migrated"
         ));
         assert!(matches!(
-            host.resolve_route("synthetic-migrated-alias"),
-            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/synthetic-migrated"
+            host.resolve("synthetic-migrated-alias"),
+            Some(p) if p.plugin_spec().id == "_/synthetic-migrated"
         ));
-
-        // Unmigrated model slugs fall back cleanly to `ModelFamily`.
-        assert!(matches!(
-            host.resolve_route("sdxl"),
-            Some(DispatchRoute::LegacyFamily(ModelFamily::Sdxl))
-        ));
-        assert!(matches!(
-            host.resolve_route("_/flux2"),
-            Some(DispatchRoute::LegacyFamily(ModelFamily::Flux2))
-        ));
-        assert!(host.resolve_route("nonexistent-model").is_none());
+        assert!(host.resolve("sdxl").is_none());
+        assert!(host.resolve("nonexistent-model").is_none());
 
         // Wire invoke succeeds on valid input and rejects retired / unknown keys loudly.
         let mut harness = LocalRunHarness::new();
@@ -2690,14 +2932,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(key),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/flux.3-klein"
+                    host.resolve(key),
+                    Some(p) if p.plugin_spec().id == "_/flux.3-klein"
                 ),
                 "expected `{key}` to route to Flux3KleinPlugin"
             );
         }
 
-        // Wave 3B video models route to their Strassen v1 ModelPlugins FIRST.
+        // Wave 3B video models route to their Strassen v1 ModelPlugins.
         for (key, expected_id) in [
             ("ltx25", "_/ltx-2.5"),
             ("ltx-2.5", "_/ltx-2.5"),
@@ -2710,14 +2952,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(key),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                    host.resolve(key),
+                    Some(p) if p.plugin_spec().id == expected_id
                 ),
                 "expected `{key}` to route to plugin `{expected_id}`"
             );
         }
 
-        // Wave 3C H3 family plugins route through `PluginRegistry` FIRST (0 legacy apps left!).
+        // Wave 3C H3 family plugins route through `PluginRegistry`.
         for (query, expected_id) in [
             ("minimax-h3", "_/minimax-h3"),
             ("minimax-h3-image", "_/minimax-h3-image"),
@@ -2725,14 +2967,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(query),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                    host.resolve(query),
+                    Some(p) if p.plugin_spec().id == expected_id
                 ),
                 "expected `{query}` to route to plugin `{expected_id}`"
             );
         }
 
-        // Wave 2A migrated image DiTs (+ companion `rmbg-3`) route to `DispatchRoute::Plugin` FIRST.
+        // Wave 2A migrated image DiTs (+ companion `rmbg-3`) route through `PluginRegistry`.
         for (query, expected_id) in [
             ("qwen-image-2", "_/qwen-image-2"),
             ("ideogram-4-6", "_/ideogram-4-6"),
@@ -2743,8 +2985,8 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(query),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                    host.resolve(query),
+                    Some(p) if p.plugin_spec().id == expected_id
                 ),
                 "expected `{query}` to route to plugin `{expected_id}`"
             );
@@ -2970,8 +3212,8 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(key),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/flux-2"
+                    host.resolve(key),
+                    Some(p) if p.plugin_spec().id == "_/flux-2"
                 ),
                 "expected `{key}` to route to Flux2Plugin"
             );
@@ -3143,8 +3385,8 @@ mod tests {
         for key in ["moss-image", "_/moss-image"] {
             assert!(
                 matches!(
-                    host.resolve_route(key),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/moss-image"
+                    host.resolve(key),
+                    Some(p) if p.plugin_spec().id == "_/moss-image"
                 ),
                 "expected `{key}` to route to MossImagePlugin"
             );
@@ -3304,8 +3546,8 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(query),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                    host.resolve(query),
+                    Some(p) if p.plugin_spec().id == expected_id
                 ),
                 "expected `{query}` to route to plugin `{expected_id}`"
             );
@@ -3398,8 +3640,8 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    host.resolve_route(key),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                    host.resolve(key),
+                    Some(p) if p.plugin_spec().id == expected_id
                 ),
                 "expected `{key}` to route to `{expected_id}`"
             );
@@ -3577,8 +3819,8 @@ mod tests {
         for (query, canonical_id) in expected_routes {
             assert!(
                 matches!(
-                    host.resolve_route(query),
-                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == canonical_id
+                    host.resolve(query),
+                    Some(p) if p.plugin_spec().id == canonical_id
                 ),
                 "expected `{query}` to route to plugin `{canonical_id}`"
             );
@@ -3586,8 +3828,8 @@ mod tests {
 
         // Cross-package workflow `orbit` MUST NOT hijack `minimax-h3`!
         assert!(matches!(
-            host.resolve_route("minimax-h3"),
-            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/minimax-h3"
+            host.resolve("minimax-h3"),
+            Some(p) if p.plugin_spec().id == "_/minimax-h3"
         ));
 
         // 2. Validate every real built-in `cozy.package/1` manifest from `api::builtins`.
@@ -3938,5 +4180,266 @@ mod tests {
         let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", &slots).unwrap();
         assert_eq!(lora_set.len(), 1);
         assert!(!lora_set.is_empty());
+    }
+
+    #[test]
+    fn default_builtin_plugin_registry_validates_every_non_llm_builtin_manifest() {
+        let host = PluginHost::default_builtin();
+        let mut validated = Vec::new();
+        for builtin in api::builtins::all() {
+            let pkg_name = builtin.shown();
+            let doc = builtin.interface_value();
+            let family = doc
+                .get("family")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("builtin manifest {pkg_name} missing `family`"));
+            if family == "llm" {
+                continue;
+            }
+            let lookup = if host.registry().contains(&pkg_name) {
+                pkg_name.as_str()
+            } else {
+                family
+            };
+            assert!(
+                host.registry().contains(lookup),
+                "builtin `{pkg_name}` (family `{family}`) must be registered in PluginRegistry"
+            );
+            host.registry()
+                .validate_package_interface(lookup, &doc)
+                .unwrap_or_else(|e| {
+                    panic!("builtin manifest `{pkg_name}` (plugin `{lookup}`) failed validation: {e}")
+                });
+            validated.push(pkg_name);
+        }
+        assert!(validated.len() >= 23, "expected >=23 non-LLM manifests, saw {}", validated.len());
+    }
+
+    #[test]
+    fn resolves_all_dit_non_dit_and_composed_lora_checkpoints() {
+        use strassen::internal::weights::{
+            COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, base_layer_alias_key,
+        };
+        use strassen::weights::{WeightLoader, WeightManifest};
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor,
+        };
+
+        let header_for_arch = |arch: &dyn DitArchitecture| -> Header {
+            let mut cursor = 0u64;
+            let align = tensorfs::format::ALIGN;
+            let mut tensors = Vec::new();
+            for exp in arch.expected_tensors() {
+                cursor = (cursor + align - 1) & !(align - 1);
+                let len = Dtype::BF16.byte_len(&exp.shape).unwrap();
+                tensors.push(Tensor {
+                    key: exp.key,
+                    dtype: Dtype::BF16,
+                    shape: exp.shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: cursor,
+                        length: len,
+                    }),
+                });
+                cursor += len;
+            }
+            cursor = (cursor + align - 1) & !(align - 1);
+            let comp = Component {
+                name: arch.component_name().into(),
+                class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            Header::new(
+                vec![ObjectRef {
+                    sha256: "b".repeat(64),
+                    length: cursor,
+                }],
+                None,
+                vec![comp],
+                Metadata::new(),
+            )
+            .unwrap()
+        };
+
+        let header_from_manifest =
+            |comp_name: &str, class_name: &str, manifest: &WeightManifest| -> Header {
+                let mut cursor = 0u64;
+                let align = tensorfs::format::ALIGN;
+                let mut tensors = Vec::new();
+                for spec in &manifest.weights {
+                    cursor = (cursor + align - 1) & !(align - 1);
+                    let shape = spec.shape.to_u64_vec();
+                    let len = Dtype::BF16.byte_len(&shape).unwrap();
+                    tensors.push(Tensor {
+                        key: spec.key.clone(),
+                        dtype: Dtype::BF16,
+                        shape,
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: cursor,
+                            length: len,
+                        }),
+                    });
+                    cursor += len;
+                }
+                cursor = (cursor + align - 1) & !(align - 1);
+                let comp = Component {
+                    name: comp_name.into(),
+                    class: ClassRef::new("cozy", "0.1.0", class_name),
+                    config: Config::new(),
+                    tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                };
+                Header::new(
+                    vec![ObjectRef {
+                        sha256: "c".repeat(64),
+                        length: cursor,
+                    }],
+                    None,
+                    vec![comp],
+                    Metadata::new(),
+                )
+                .unwrap()
+            };
+
+        let dit_cases: Vec<(&str, Box<dyn DitArchitecture>)> = vec![
+            ("flux2", Box::new(flux_2::Flux2Model::klein_4b())),
+            ("flux3-klein", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
+            ("minimax-h3", Box::new(minimax_h3::MinimaxH3Model::fl2va())),
+            ("minimax-h3-image", Box::new(minimax_h3::MinimaxH3ImageModel::canonical())),
+            ("ltx25", Box::new(ltx_2_5::Ltx25Model::ltx25_22b())),
+            ("qwen-image-2", Box::new(qwen_image_2::QwenImage2Model::base_21())),
+            ("krea2", Box::new(krea_2::Krea2Model::turbo())),
+            ("moss-image", Box::new(moss_image::MossImageModel::production())),
+            ("fibo-2", Box::new(fibo_2::Fibo2Model::dev())),
+            ("ideogram-4-6", Box::new(ideogram_4_6::Ideogram46Model::dev())),
+            ("ideogram-4-6", Box::new(ideogram_4_6::Ideogram46Model::dev_fused())),
+            ("relay-vsr", Box::new(relayvsr::RelayVsrModel::canonical())),
+            ("sdxl", Box::new(sdxl::SdxlModel::base_1_0())),
+            ("anima", Box::new(anima::AnimaModel::canonical())),
+            ("hidream-o1", Box::new(hidream_o1::HiDreamO1Model::full())),
+            ("hunyuan-image-3", Box::new(hunyuan_image_3::HunyuanImage3Model::distil())),
+        ];
+        for (expected_family, model) in dit_cases {
+            let header = header_for_arch(model.as_ref());
+            let resolved = resolve_checkpoint(&header).unwrap();
+            assert_eq!(resolved.family(), expected_family);
+            assert_eq!(resolved.component_name(), model.component_name());
+            assert!(resolved.as_dit().is_some());
+        }
+
+        // `p-h3-image` vs `minimax-h3` disambiguation.
+        let ph3_base = header_for_arch(&minimax_h3::PH3ImageModel::canonical());
+        assert_eq!(resolve_checkpoint(&ph3_base).unwrap().family(), "minimax-h3");
+        let conn_manifest =
+            minimax_h3::TextConnector::manifest(&minimax_h3::TextConnectorConfig::canonical())
+                .unwrap();
+        let conn_hdr = header_from_manifest("text_connector", "PH3ImageTextConnector", &conn_manifest);
+        let mut ph3_comps = vec![ph3_base.components()[0].clone(), conn_hdr.components()[0].clone()];
+        for t in &mut ph3_comps[1].tensors {
+            if let Body::Data(ref mut loc) = t.body {
+                loc.chunk = 1;
+            }
+        }
+        let ph3_header = Header::new(
+            vec![ph3_base.chunks[0].clone(), conn_hdr.chunks[0].clone()],
+            None,
+            ph3_comps,
+            Metadata::new(),
+        )
+        .unwrap();
+        assert_eq!(resolve_checkpoint(&ph3_header).unwrap().family(), "p-h3-image");
+
+        // Non-DiT models: upscale-dat2, bi-ref-net, face-identity.
+        let dat2_wl = WeightLoader::manifest();
+        let _ = upscale_dat2::Dat2Model::from_loader(&dat2_wl, upscale_dat2::Dat2Config::tiny_test()).unwrap();
+        let dat2_hdr = header_from_manifest("model", "DAT", &dat2_wl.finish_manifest());
+        let dat2 = resolve_checkpoint(&dat2_hdr).unwrap();
+        assert_eq!(dat2.family(), "upscale-dat2");
+        assert!(dat2.as_dit().is_none());
+
+        let biref_hdr = header_from_manifest(
+            "model",
+            "BiRefNet",
+            &birefnet::BiRefNetConfig::tiny_test().canonical_manifest().unwrap(),
+        );
+        assert_eq!(resolve_checkpoint(&biref_hdr).unwrap().family(), "bi-ref-net");
+
+        let yunet_hdr = header_from_manifest(
+            face_detailer::YUNET_COMPONENT_NAME,
+            "YuNet",
+            &face_detailer::YuNetConfig::yunet_n().canonical_manifest().unwrap(),
+        );
+        assert_eq!(resolve_checkpoint(&yunet_hdr).unwrap().family(), "face-identity");
+
+        let arc_hdr = header_from_manifest(
+            face_swap::ARCFACE_COMPONENT_NAME,
+            "ArcFaceResNet",
+            &face_swap::ArcFaceConfig::iresnet100().canonical_manifest().unwrap(),
+        );
+        let arc_res = resolve_checkpoint(&arc_hdr).unwrap();
+        assert_eq!(arc_res.family(), "face-identity");
+        assert_eq!(arc_res.variant_name(), "face-identity-arcface-ir100");
+
+        // Composed LoRA views (`.base_layer.weight`) resolve cleanly and keep canonical keys.
+        for (expected_family, arch) in [
+            ("qwen-image-2", Box::new(qwen_image_2::QwenImage2Model::base_21()) as Box<dyn DitArchitecture>),
+            ("flux2", Box::new(flux_2::Flux2Model::klein_4b())),
+            ("flux3-klein", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
+        ] {
+            let mut cursor = 0u64;
+            let align = tensorfs::format::ALIGN;
+            let mut tensors = Vec::new();
+            for exp in arch.expected_tensors() {
+                cursor = (cursor + align - 1) & !(align - 1);
+                let len = Dtype::BF16.byte_len(&exp.shape).unwrap();
+                let key = if exp.shape.len() == 2 {
+                    base_layer_alias_key(&exp.key).unwrap_or(exp.key)
+                } else {
+                    exp.key
+                };
+                tensors.push(Tensor {
+                    key,
+                    dtype: Dtype::BF16,
+                    shape: exp.shape,
+                    body: Body::Data(Location { chunk: 0, offset: cursor, length: len }),
+                });
+                cursor += len;
+            }
+            cursor = (cursor + align - 1) & !(align - 1);
+            let mut assets = BTreeMap::new();
+            assets.insert(
+                COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+                ObjectRef { sha256: "e".repeat(64), length: 2 },
+            );
+            let header = Header::new(
+                vec![ObjectRef { sha256: "d".repeat(64), length: cursor }],
+                None,
+                vec![Component {
+                    name: arch.component_name().into(),
+                    class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                    config: Config::new(),
+                    tensors,
+                    assets,
+                    config_file: None,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let resolved = resolve_checkpoint(&header).unwrap();
+            assert_eq!(resolved.family(), expected_family);
+            let weights = CheckpointResolver::resolve(&header, resolved.as_dit().unwrap()).unwrap();
+            assert_eq!(weights.total_tensors, arch.expected_tensors().len());
+            assert!(
+                weights.pinned.tensors.iter()
+                    .chain(weights.blocks.iter().flat_map(|b| b.tensors.iter()))
+                    .all(|t| !t.key.contains(".base_layer."))
+            );
+        }
     }
 }

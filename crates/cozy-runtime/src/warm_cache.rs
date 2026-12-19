@@ -120,7 +120,6 @@ pub enum WarmResidency {
 }
 
 use strassen::adapter::QuantPolicy;
-use crate::dispatch::ModelFamily;
 
 /// Canonicalize an `f32` strength/weight into deterministic IEEE-754 bits:
 /// - `-0.0` and `+0.0` map to identical bits (`0.0_f32.to_bits()`)
@@ -490,7 +489,7 @@ impl WarmAdapterKey {
 /// in-place at construction time (e.g. non-reversible construction-time DoRA/LoKr bakes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarmRunnerKey {
-    pub family: ModelFamily,
+    pub family: String,
     pub device: i32,
     pub primary_sha256: String,
     pub vae_sha256: String,
@@ -502,14 +501,14 @@ pub struct WarmRunnerKey {
 
 impl WarmRunnerKey {
     pub fn new(
-        family: ModelFamily,
+        family: impl Into<String>,
         device: i32,
         primary_sha256: impl Into<String>,
         vae_sha256: impl Into<String>,
         quant_policy: QuantPolicy,
     ) -> Self {
         Self {
-            family,
+            family: family.into(),
             device,
             primary_sha256: primary_sha256.into(),
             vae_sha256: vae_sha256.into(),
@@ -1165,20 +1164,17 @@ impl<T> Drop for WarmRunnerCache<T> {
     }
 }
 
-/// Unified resident GPU runner cached on `LoadedConstruction` under `--features cuda` or
-/// `--features metal` (`cr-362`: 100% of model families now run through `ModelApp`).
+/// Unified resident GPU plugin runner cached on `LoadedConstruction` under `--features cuda` or
+/// `--features metal` (`cr-410` Wave 5: 100% of models run through Strassen v1 `ModelPlugin`).
 #[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) enum WarmRunner {
-    ModelApp(Box<crate::model_app::WarmModelAppRunner>),
-}
+pub(crate) struct WarmRunner(pub(crate) Box<crate::plugin_host::WarmPluginRunner>);
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmRunner {
     /// Release ephemeral GPU scratch buffers WITHOUT unmapping VMM weights (used on recoverable
     /// OOM so resident weights stay mapped when they fit, `cr-378` RT-4).
     pub(crate) fn release_scratch(&mut self) {
-        let Self::ModelApp(r) = self;
-        r.release_scratch();
+        self.0.release_scratch();
     }
 
     /// Demote this runner to host RAM (`Map(Level::Ram)`): release non-`varena` GPU ephemeral
@@ -1186,8 +1182,7 @@ impl WarmRunner {
     /// engine's mapped GPU weight pages while preserving pre-packed host-RAM weight regions
     /// (`cr-378` RT-4).
     pub(crate) fn demote(&mut self) {
-        let Self::ModelApp(r) = self;
-        r.demote();
+        self.0.demote();
     }
 
     /// Return all `strassen::engine::Engine` instances owned by this warm runner so
@@ -1198,8 +1193,7 @@ impl WarmRunner {
         allow(dead_code)
     )]
     pub(crate) fn engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
-        let Self::ModelApp(r) = self;
-        r.engines()
+        self.0.engines()
     }
 
     /// Bind this warm runner's owning CUDA primary context onto the calling thread (no-op on
@@ -1213,12 +1207,11 @@ impl WarmRunner {
     /// Returns `true` when this warm runner's primary weights are VMM-backed and can be cleanly
     /// unmapped to host RAM (`Map(Level::Ram)`) leaving 0 resident GPU weight bytes.
     ///
-    /// Non-VMM utility runners (`BiRefNet`, `FaceIdentity`, `UpscaleDat2`) or any runner with zero
-    /// VMM engines return `false` so demotion drops the runner instead of stranding un-evictable
-    /// non-VMM GPU allocations under `WarmResidency::HostRam`.
+    /// Non-VMM utility runners (`bi-ref-net`, `face-identity`, `upscale-dat2`) or any runner with
+    /// zero VMM engines return `false` so demotion drops the runner instead of stranding
+    /// un-evictable non-VMM GPU allocations under `WarmResidency::HostRam`.
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
-        let Self::ModelApp(r) = self;
-        r.supports_host_ram_demotion()
+        self.0.supports_host_ram_demotion()
     }
 }
 
@@ -1290,7 +1283,7 @@ mod tests {
 
     fn base_key() -> WarmRunnerKey {
         WarmRunnerKey::new(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             0,
             "sha-primary-a",
             "sha-vae-a",
@@ -1327,7 +1320,7 @@ mod tests {
 
         // 4. Execution flag change invalidates.
         let diff_flag = WarmRunnerKey::new(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             0,
             "sha-primary-a",
             "sha-vae-a",
@@ -1344,7 +1337,7 @@ mod tests {
 
         // 5. Baked adapter strength tweak invalidates.
         let diff_strength = WarmRunnerKey::new(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             0,
             "sha-primary-a",
             "sha-vae-a",
@@ -1361,7 +1354,7 @@ mod tests {
 
         // 6. Baked adapter SHA change invalidates.
         let diff_adapter_sha = WarmRunnerKey::new(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             0,
             "sha-primary-a",
             "sha-vae-a",
@@ -1511,10 +1504,10 @@ mod tests {
         //    invalidate WarmRunnerKey!
         let lora_a = vec![("turbo_lora".to_owned(), Arc::clone(&ck_a), 1.0_f32)];
         let lora_b = vec![("turbo_lora".to_owned(), Arc::clone(&ck_b), 1.0_f32)];
-        let f2_dev = WarmRunnerKey::new(ModelFamily::Flux2, 0, "prim", "vae", QuantPolicy::auto())
+        let f2_dev = WarmRunnerKey::new("flux2", 0, "prim", "vae", QuantPolicy::auto())
             .with_flag("variant", "flux-2-dev");
         let f2_diff_variant =
-            WarmRunnerKey::new(ModelFamily::Flux2, 0, "prim", "vae", QuantPolicy::auto())
+            WarmRunnerKey::new("flux2", 0, "prim", "vae", QuantPolicy::auto())
                 .with_flag("variant", "flux-2-klein-9b");
         assert_ne!(
             f2_dev, f2_diff_variant,
@@ -1534,7 +1527,7 @@ mod tests {
         //    (turbo & LoRA hot-swap happen inside `QwenImage2Session` on the resident base runner)
         //    while base/VAE/quant changes invalidate WarmRunnerKey.
         let q_key = WarmRunnerKey::new(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             0,
             "prim",
             "vae",
@@ -1544,7 +1537,7 @@ mod tests {
         assert_ne!(
             q_key,
             WarmRunnerKey::new(
-                ModelFamily::QwenImage2,
+                "qwen-image-2",
                 0,
                 "prim",
                 "vae",
@@ -1570,7 +1563,7 @@ mod tests {
             strength: 1.0,
             kind: H3AdapterKind::Orb360,
         });
-        let h3_k1 = WarmRunnerKey::new(ModelFamily::MinimaxH3, 0, "prim", "vvae", QuantPolicy::auto())
+        let h3_k1 = WarmRunnerKey::new("minimax-h3", 0, "prim", "vvae", QuantPolicy::auto())
             .with_flag("video_vae_comp", "video_vae")
             .with_flag("audio_vae", "avae")
             .with_flag("trunk_name", "transformer")
@@ -1639,7 +1632,7 @@ mod tests {
         );
 
         // Switching trunk (`fl2va` -> `ref2va`) MUST still invalidate base WarmRunnerKey!
-        let h3_k_ref = WarmRunnerKey::new(ModelFamily::MinimaxH3, 0, "prim", "vvae", QuantPolicy::auto())
+        let h3_k_ref = WarmRunnerKey::new("minimax-h3", 0, "prim", "vvae", QuantPolicy::auto())
             .with_flag("video_vae_comp", "video_vae")
             .with_flag("audio_vae", "avae")
             .with_flag("trunk_name", "transformer_ref")
@@ -1647,99 +1640,99 @@ mod tests {
             .with_flag("requested_trunk", "Ref2va");
         assert_ne!(h3_k1, h3_k_ref, "MiniMax-H3 trunk change must invalidate key");
 
-        // 4. Verify P-H3-Image & MiniMax-H3-Image plugin warm keys + remaining app key builders enforce isolation.
+        // 4. Verify P-H3-Image & MiniMax-H3-Image plugin warm keys + remaining plugin key builders enforce isolation.
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::PH3Image, 0, "p", "v", QuantPolicy::auto())
+            WarmRunnerKey::new("p-h3-image", 0, "p", "v", QuantPolicy::auto())
                 .with_flag("text_connector", "c1:text_connector"),
-            WarmRunnerKey::new(ModelFamily::PH3Image, 0, "p", "v", QuantPolicy::auto())
+            WarmRunnerKey::new("p-h3-image", 0, "p", "v", QuantPolicy::auto())
                 .with_flag("text_connector", "c2:text_connector"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+            WarmRunnerKey::new("minimax-h3-image", 0, "p", "d1", QuantPolicy::auto())
                 .with_flag("vae_encoder", "e1:vae"),
-            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+            WarmRunnerKey::new("minimax-h3-image", 0, "p", "d1", QuantPolicy::auto())
                 .with_flag("vae_encoder", "e2:vae"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+            WarmRunnerKey::new("minimax-h3-image", 0, "p", "d1", QuantPolicy::auto())
                 .with_flag("vae_encoder", "none"),
-            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+            WarmRunnerKey::new("minimax-h3-image", 0, "p", "d1", QuantPolicy::auto())
                 .with_flag("vae_encoder", "e1:vae_encoder"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::Flux3Klein, 0, "p", "v", QuantPolicy::auto()),
-            WarmRunnerKey::new(ModelFamily::Flux3Klein, 0, "p", "v", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("flux3-klein", 0, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("flux3-klein", 0, "p", "v", QuantPolicy::force_bf16()),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::Krea2, 0, "p", "v", QuantPolicy::auto()),
-            WarmRunnerKey::new(ModelFamily::Krea2, 1, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("krea2", 0, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("krea2", 1, "p", "v", QuantPolicy::auto()),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::MossImage, 0, "p1", "v", QuantPolicy::auto()),
-            WarmRunnerKey::new(ModelFamily::MossImage, 0, "p2", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("moss-image", 0, "p1", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("moss-image", 0, "p2", "v", QuantPolicy::auto()),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::Fibo2, 0, "dev-sha", "v", QuantPolicy::auto()),
-            WarmRunnerKey::new(ModelFamily::Fibo2, 0, "turbo-sha", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("fibo-2", 0, "dev-sha", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("fibo-2", 0, "turbo-sha", "v", QuantPolicy::auto()),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::Ideogram46, 0, "p", "v", QuantPolicy::auto()),
-            WarmRunnerKey::new(ModelFamily::Ideogram46, 0, "p", "v", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("ideogram-4-6", 0, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new("ideogram-4-6", 0, "p", "v", QuantPolicy::force_bf16()),
         );
 
         // Generic companion-key + adapter-key decoupling for migrated plugins (e.g. Anima).
-        let anima_k1 = WarmRunnerKey::new(ModelFamily::Anima, 0, "p", "v", QuantPolicy::auto())
+        let anima_k1 = WarmRunnerKey::new("anima", 0, "p", "v", QuantPolicy::auto())
             .with_companion("text_conditioner", "c1");
-        let anima_k2 = WarmRunnerKey::new(ModelFamily::Anima, 0, "p", "v", QuantPolicy::auto())
+        let anima_k2 = WarmRunnerKey::new("anima", 0, "p", "v", QuantPolicy::auto())
             .with_companion("text_conditioner", "c2");
         assert_ne!(anima_k1, anima_k2);
         let a_l1 = WarmAdapterKey::new("style", ck_a.id().sha256.clone(), "lora", 1.0);
         let a_l2 = WarmAdapterKey::new("style", ck_a.id().sha256.clone(), "lora", 0.5);
         assert_ne!(a_l1, a_l2);
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::Sdxl, 0, "p", "v", QuantPolicy::auto())
+            WarmRunnerKey::new("sdxl", 0, "p", "v", QuantPolicy::auto())
                 .with_companion("text_encoder", "te1-a")
                 .with_companion("text_encoder_2", "te2"),
-            WarmRunnerKey::new(ModelFamily::Sdxl, 0, "p", "v", QuantPolicy::auto())
+            WarmRunnerKey::new("sdxl", 0, "p", "v", QuantPolicy::auto())
                 .with_companion("text_encoder", "te1-b")
                 .with_companion("text_encoder_2", "te2"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::Ltx25, 0, "p", "vv", QuantPolicy::auto())
+            WarmRunnerKey::new("ltx25", 0, "p", "vv", QuantPolicy::auto())
                 .with_companion("connectors", "c")
                 .with_companion("latent_upsampler", "u")
                 .with_companion("audio_vae", "av")
                 .with_companion("vocoder", "voc1"),
-            WarmRunnerKey::new(ModelFamily::Ltx25, 0, "p", "vv", QuantPolicy::auto())
+            WarmRunnerKey::new("ltx25", 0, "p", "vv", QuantPolicy::auto())
                 .with_companion("connectors", "c")
                 .with_companion("latent_upsampler", "u")
                 .with_companion("audio_vae", "av")
                 .with_companion("vocoder", "voc2"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::RelayVsr, 0, "p", "", QuantPolicy::auto())
+            WarmRunnerKey::new("relay-vsr", 0, "p", "", QuantPolicy::auto())
                 .with_companion("flash", "f1"),
-            WarmRunnerKey::new(ModelFamily::RelayVsr, 0, "p", "", QuantPolicy::auto())
+            WarmRunnerKey::new("relay-vsr", 0, "p", "", QuantPolicy::auto())
                 .with_companion("flash", "f2"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::BiRefNet, 0, "p1", "", QuantPolicy::force_bf16()),
-            WarmRunnerKey::new(ModelFamily::BiRefNet, 0, "p2", "", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("bi-ref-net", 0, "p1", "", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("bi-ref-net", 0, "p2", "", QuantPolicy::force_bf16()),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::BiRefNet, 0, "p1", "", QuantPolicy::force_bf16())
+            WarmRunnerKey::new("bi-ref-net", 0, "p1", "", QuantPolicy::force_bf16())
                 .with_flag("sidecar", "/a/lib.so"),
-            WarmRunnerKey::new(ModelFamily::BiRefNet, 0, "p1", "", QuantPolicy::force_bf16())
+            WarmRunnerKey::new("bi-ref-net", 0, "p1", "", QuantPolicy::force_bf16())
                 .with_flag("sidecar", "/b/lib.so"),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::UpscaleDat2, 0, "p1", "", QuantPolicy::force_bf16()),
-            WarmRunnerKey::new(ModelFamily::UpscaleDat2, 0, "p2", "", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("upscale-dat2", 0, "p1", "", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new("upscale-dat2", 0, "p2", "", QuantPolicy::force_bf16()),
         );
         assert_ne!(
-            WarmRunnerKey::new(ModelFamily::UpscaleDat2, 0, "p1", "", QuantPolicy::force_bf16())
+            WarmRunnerKey::new("upscale-dat2", 0, "p1", "", QuantPolicy::force_bf16())
                 .with_flag("key_prefix", "net."),
-            WarmRunnerKey::new(ModelFamily::UpscaleDat2, 0, "p1", "", QuantPolicy::force_bf16())
+            WarmRunnerKey::new("upscale-dat2", 0, "p1", "", QuantPolicy::force_bf16())
                 .with_flag("key_prefix", ""),
         );
     }

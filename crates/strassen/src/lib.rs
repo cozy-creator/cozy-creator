@@ -60,7 +60,7 @@ pub mod prelude {
     pub use crate::engine::{Engine, EngineConfig};
     pub use crate::graph::StepGraph;
     pub use crate::internal::kernels::{QuantLane, SmArch};
-    pub use crate::model::{GenerateOutput, RunCallbacks, TaskKind};
+    pub use crate::model::RunCallbacks;
     pub use crate::tensor::{DType, Layout, Tensor};
     pub use crate::toolkit::diffusion::{
         CfgArgs, DpmPlusPlus2M, Euler, FlowMatchEuler, FlowMatchShift, PredictionKind, ShiftLaw,

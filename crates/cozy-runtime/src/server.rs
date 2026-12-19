@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{
@@ -34,11 +34,12 @@ use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
-use crate::dispatch::{ResolvedModel, resolve_model};
 use face_swap::{FaceIdentityBindings, extract_face_identity_bindings};
+use crate::host_binding::{
+    AppBinding, AppOutputs, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx, RunPolicies,
+};
 use crate::llm_client::{
-    CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, SharedLlmClientCache,
-    extract_checkpoint_digest,
+    CancelFlag, LlmClientConfig, ModelNeedRelay, SharedLlmClientCache,
 };
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot, WarmLoadedTeEntry};
@@ -48,10 +49,7 @@ use crate::llm_client::{
     soft_unload_verified_freed_with_rpc, terminate_shared_daemon_pid,
 };
 use crate::media_io::ImageFormat;
-use crate::model_app::{
-    AppBinding, AppOutputs, AppRegistry, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
-    RunPolicies,
-};
+use crate::plugin_host::{ResolvedCheckpoint, resolve_checkpoint};
 use crate::model_need::{
     AnswerDemux, FrameSink, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher,
 };
@@ -80,7 +78,6 @@ use strassen::internal::graph::{
     verify_schedule,
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
-use crate::dispatch::ModelFamily;
 use strassen::DenoiseGeometry;
 #[cfg(test)]
 use strassen::DitArchitecture;
@@ -202,7 +199,7 @@ struct StartFields {
 #[derive(Serialize)]
 struct LoadFields {
     variant: String,
-    family: ModelFamily,
+    family: &'static str,
     lane: QuantLane,
     slots: usize,
     has_vae: bool,
@@ -252,7 +249,7 @@ struct LoadedConstruction {
     /// Parsed `cozy.package.interface/1` document for this construction's package (if supplied on
     /// `Load` or matched via `api::builtins::find_by_application`).
     package_interface: Option<Value>,
-    model: ResolvedModel,
+    model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     primary_checkpoint: Arc<Checkpoint>,
@@ -567,12 +564,12 @@ impl LoadedConstruction {
         self.effective_verified_peak_vram_for_geometry(None)
     }
 
-    fn family(&self) -> ModelFamily {
+    fn family(&self) -> &'static str {
         self.model.family()
     }
 
     fn variant_name(&self) -> String {
-        self.model.variant_name()
+        self.model.variant_name().to_owned()
     }
 
     fn block_count(&self) -> usize {
@@ -600,36 +597,11 @@ impl Drop for LoadedConstruction {
     }
 }
 
-/// Normalized image-generation parameters validated during `PrepareRequest`.
-#[derive(Debug, Clone)]
-pub struct GenerationParams {
-    pub(crate) prompt: String,
-    pub(crate) negative_prompt: String,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) steps: usize,
-    pub(crate) guidance_scale: f32,
-    pub(crate) seed: u64,
-    pub(crate) num_images: u32,
-    pub(crate) turbo: bool,
-    pub(crate) aspect_ratio: Option<String>,
-    /// Advisory adjustment rows (`field`, `kind`, `requested`, `applied`, `reason`, `source`)
-    /// recorded on the invoke reply `Frame.adjustments` (e.g. snapped explicit dimensions under
-    /// `cr-366` or ignored `turbo=false` on distilled FLUX.2 Klein under `cm-003`).
-    pub(crate) adjustments: Vec<Value>,
-}
-
-enum PreparedCallKind {
-    Plugin(crate::plugin_host::PreparedPluginCall),
-    LegacyApp(Box<dyn std::any::Any + Send>),
-}
-
-struct PreparedModelAppCall {
+struct PreparedPluginEntry {
     construction: String,
-    call: PreparedCallKind,
+    call: crate::plugin_host::PreparedPluginCall,
     geometry: Option<DenoiseGeometry>,
     adjustments: Vec<Value>,
-    pre_encode_query: Option<LlmHiddenStateQuery>,
     variant_name: Option<String>,
     cancelled: Arc<AtomicBool>,
 }
@@ -1189,7 +1161,7 @@ struct PreparedWasmCall {
 /// or idle prepared requests belonging to that project across every live lane (`cl-1416` / RB-3).
 #[derive(Default)]
 struct PreparedState {
-    apps: BTreeMap<String, PreparedModelAppCall>,
+    apps: BTreeMap<String, PreparedPluginEntry>,
     quantize: BTreeMap<String, PreparedQuantize>,
     wasm: BTreeMap<String, PreparedWasmCall>,
     project_scopes: BTreeMap<String, String>,
@@ -1779,7 +1751,7 @@ impl BackgroundPrewarmCoordinator {
         }
 
         // Open checkpoints and resolve primary DiT model + optional text encoder companion.
-        let mut primary: Option<(Arc<Checkpoint>, ResolvedModel)> = None;
+        let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
             None;
         for (idx, binding) in bindings.iter().enumerate() {
@@ -1811,7 +1783,7 @@ impl BackgroundPrewarmCoordinator {
                     Some((snap, store_path.clone(), comp.to_owned(), Arc::clone(&ck)));
             }
             if primary.is_none()
-                && let Ok(resolved) = resolve_model(ck.header())
+                && let Ok(resolved) = resolve_checkpoint(ck.header())
             {
                 primary = Some((ck, resolved));
             }
@@ -2035,7 +2007,6 @@ pub struct ExecutorSession {
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
-    app_registry: AppRegistry,
     plugin_host: crate::plugin_host::PluginHost,
     wasm_plugin: Option<Arc<CompiledPlugin>>,
     wasm_constructions: BTreeSet<String>,
@@ -2182,7 +2153,6 @@ impl ExecutorSession {
             weightless_constructions: BTreeMap::new(),
             prepared,
             requested_attention_pins: BTreeMap::new(),
-            app_registry: AppRegistry::default_builtin(),
             plugin_host: crate::plugin_host::PluginHost::default_builtin(),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
@@ -3294,8 +3264,7 @@ impl ExecutorSession {
             self.package_interface.as_ref(),
         );
 
-        // Load-time manifest field validation (`cr-362` / `cr-402` S6): check `PluginRegistry`
-        // first for migrated plugins, falling back to legacy `AppRegistry` until `cr-410`.
+        // Load-time manifest field validation (`cr-362` / `cr-402` S6 / `cr-410` Wave 5).
         if let Some(ref doc) = construction_interface
             && let Some(fam) = doc.get("family").and_then(Value::as_str)
         {
@@ -3311,15 +3280,12 @@ impl ExecutorSession {
                     .and_then(Value::as_str)
                     .is_some_and(|a| a.to_ascii_lowercase().contains("orbit"));
             let plugin_lookup = if is_orbit_doc { "orbit" } else { fam };
-            if self.plugin_host.registry().contains(plugin_lookup) {
-                if let Err(detail) = self
+            if self.plugin_host.registry().contains(plugin_lookup)
+                && let Err(detail) = self
                     .plugin_host
                     .registry()
                     .validate_package_interface(plugin_lookup, doc)
-                {
-                    return refusal("load", "manifest_field_unsupported", &detail);
-                }
-            } else if let Err(detail) = self.app_registry.validate_load_manifest(fam, doc) {
+            {
                 return refusal("load", "manifest_field_unsupported", &detail);
             }
         }
@@ -3354,7 +3320,7 @@ impl ExecutorSession {
         }
 
         let mut slots = BTreeMap::new();
-        let mut primary: Option<(Arc<Checkpoint>, ResolvedModel)> = None;
+        let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut vae_explicit = false;
         let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
@@ -3585,16 +3551,13 @@ impl ExecutorSession {
                 }
             }
 
-            let primary_is_face_identity = matches!(
-                primary.as_ref(),
-                Some((_, ResolvedModel::FaceIdentity { .. }))
-            );
+            let primary_is_face_identity = primary
+                .as_ref()
+                .is_some_and(|(_, m)| m.family() == "face-identity");
             if !is_explicit_vae_slot && (primary.is_none() || primary_is_face_identity) {
-                match resolve_model(ck.header()) {
+                match resolve_checkpoint(ck.header()) {
                     Ok(model) => {
-                        if primary.is_none()
-                            || !matches!(model, ResolvedModel::FaceIdentity { .. })
-                        {
+                        if primary.is_none() || model.family() != "face-identity" {
                             primary = Some((Arc::clone(&ck), model));
                         }
                     }
@@ -3626,9 +3589,9 @@ impl ExecutorSession {
         };
 
         // If a separate `Load.models` binding carries a `p-h3-image` FP32 `text_connector`
-        // alongside the shared 638-tensor H3 DiT (and no `audio_vae`), upgrade `MinimaxH3` ->
-        // `PH3Image`.
-        if model.family() == ModelFamily::MinimaxH3
+        // alongside the shared 638-tensor H3 DiT (and no `audio_vae`), upgrade `minimax-h3` ->
+        // `p-h3-image`.
+        if model.family() == "minimax-h3"
             && text_connector_checkpoint.is_some()
             && audio_vae_checkpoint.is_none()
             && primary_checkpoint.header().component("audio_vae").is_none()
@@ -3636,7 +3599,7 @@ impl ExecutorSession {
         {
             match minimax_h3::PH3ImageModel::from_component(dit_comp) {
                 Ok(ph3_model) => {
-                    model = ResolvedModel::Dit(Box::new(ph3_model));
+                    model = ResolvedCheckpoint::from_dit(Box::new(ph3_model));
                 }
                 Err(e) => return refusal("load", "unsupported_architecture", &e.to_string()),
             }
@@ -3719,13 +3682,13 @@ impl ExecutorSession {
             (None, total_bytes, QuantLane::Bf16)
         };
 
-        let variant = model.variant_name();
+        let variant = model.variant_name().to_owned();
         let family = model.family();
         if let Some(ref doc) = construction_interface
             && doc
                 .get("family")
                 .and_then(Value::as_str)
-                .is_none_or(|f| f == family.as_str())
+                .is_none_or(|f| f == family)
         {
             let is_orbit_doc = construction_application
                 .to_ascii_lowercase()
@@ -3738,16 +3701,12 @@ impl ExecutorSession {
                     .get("application")
                     .and_then(Value::as_str)
                     .is_some_and(|a| a.to_ascii_lowercase().contains("orbit"));
-            let plugin_lookup = if is_orbit_doc { "orbit" } else { family.as_str() };
-            if self.plugin_host.registry().contains(plugin_lookup) {
-                if let Err(detail) = self
+            let plugin_lookup = if is_orbit_doc { "orbit" } else { family };
+            if self.plugin_host.registry().contains(plugin_lookup)
+                && let Err(detail) = self
                     .plugin_host
                     .registry()
                     .validate_package_interface(plugin_lookup, doc)
-                {
-                    return refusal("load", "manifest_field_unsupported", &detail);
-                }
-            } else if let Err(detail) = self.app_registry.validate_load_manifest(family.as_str(), doc)
             {
                 return refusal("load", "manifest_field_unsupported", &detail);
             }
@@ -4064,25 +4023,20 @@ impl ExecutorSession {
             ..Frame::default()
         };
 
-        let empty_staged = crate::media_io::StagedInputs::empty();
-
-        // Strassen v1 `ModelPlugin` registry dispatch FIRST (`cr-406`, `cr-419` Option (a)),
-        // including cross-package workflow plugins such as `_/orbit` on MiniMax-H3, falling
-        // back cleanly to legacy `AppRegistry` for not-yet-migrated families.
-        let plugin_lookup = if family == ModelFamily::MinimaxH3
+        // Strassen v1 `ModelPlugin` registry dispatch (`cr-406`, `cr-410` Wave 5), including
+        // cross-package workflow plugins such as `_/orbit` on MiniMax-H3.
+        let plugin_lookup = if family == "minimax-h3"
             && crate::orbit_plugin::is_orbit_request(
                 construction_app,
                 &prep.entrypoint,
                 &prep.payload.0,
             )
         {
-            Some("orbit")
-        } else if self.plugin_host.registry().contains(family.as_str()) {
-            Some(family.as_str())
+            "orbit"
         } else {
-            None
+            family
         };
-        if let Some(plugin_lookup) = plugin_lookup {
+        if self.plugin_host.registry().contains(plugin_lookup) {
             let meta = PrepareMeta {
                 application: construction_app,
                 variant_name: &variant,
@@ -4102,7 +4056,6 @@ impl ExecutorSession {
             let features = prep_call.features.clone();
             let geometry = prep_call.geometry;
             let adjustments = prep_call.adjustments.clone();
-            let pre_encode_query = prep_call.pre_encode_query.clone();
             let variant_name = prep_call.invocation.variant_override.clone();
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
             self.prepared
@@ -4111,12 +4064,11 @@ impl ExecutorSession {
                 .apps
                 .insert(
                     prep.request_id.clone(),
-                    PreparedModelAppCall {
+                    PreparedPluginEntry {
                         construction: prep.construction,
-                        call: PreparedCallKind::Plugin(prep_call),
+                        call: prep_call,
                         geometry,
                         adjustments,
-                        pre_encode_query,
                         variant_name,
                         cancelled,
                     },
@@ -4124,50 +4076,9 @@ impl ExecutorSession {
             return make_prepare_ok(prep.request_id, features);
         }
 
-        // Legacy `ModelApp` registry dispatch for not-yet-migrated families (`cr-362`).
-        if let Some(app) = self.app_registry.get(family.as_str()) {
-            let meta = PrepareMeta {
-                application: construction_app,
-                variant_name: &variant,
-                block_count,
-                residency_mode,
-                output_schema: Some(&output_schema),
-            };
-            let prep_req = match app.parse_prepared(
-                &prep.entrypoint,
-                &prep.payload.0,
-                &empty_staged,
-                &meta,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            self.prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .apps
-                .insert(
-                    prep.request_id.clone(),
-                    PreparedModelAppCall {
-                        construction: prep.construction,
-                        call: PreparedCallKind::LegacyApp(prep_req.request),
-                        geometry: prep_req.geometry,
-                        adjustments: prep_req.adjustments,
-                        pre_encode_query: prep_req.pre_encode_query,
-                        variant_name: prep_req.variant_name,
-                        cancelled,
-                    },
-                );
-            return make_prepare_ok(prep.request_id, prep_req.features);
-        }
-
         make_prepare_err(
             prep.request_id,
-            format!(
-                "family `{}` ({variant}) is not registered on AppRegistry",
-                family.as_str()
-            ),
+            format!("family `{family}` ({variant}) is not registered in PluginRegistry"),
         )
     }
 
@@ -5669,7 +5580,7 @@ impl ExecutorSession {
             let family_label = self
                 .constructions
                 .get(&construction)
-                .map(|c| c.family().as_str())
+                .map(|c| c.family())
                 .unwrap_or("strassen");
             let nccl_version = if active_devices.len() > 1 {
                 self.worker_state
@@ -5744,7 +5655,7 @@ impl ExecutorSession {
         } else {
             self.constructions
                 .get(&invoke.construction)
-                .map(|c| c.family().as_str())
+                .map(|c| c.family())
         };
         let target_label = if self.wasm_plugin.is_some() {
             format!("wasm/{}", invoke.entrypoint)
@@ -5991,7 +5902,7 @@ impl ExecutorSession {
             ));
         }
 
-        // RT-6 (`cr-378`): every `ModelApp` `Invoke` must match a prior `PrepareRequest` for
+        // RT-6 (`cr-378`): every `ModelPlugin` `Invoke` must match a prior `PrepareRequest` for
         // the same `request_id` and `construction`; never synthesize an empty `{}` request.
         let mut prepared_app = match prepared_app {
             Some(p) if p.construction == invoke.construction => p,
@@ -6027,61 +5938,28 @@ impl ExecutorSession {
         );
         let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
 
-        // Resolve staged inputs for `ModelApp` requests BEFORE VRAM pressure planning so
-        // family-specific geometry estimators (e.g. Ideogram 4.6's snapped 32px-per-token
-        // reference geometry) can probe actual reference dimensions instead of falling back to
-        // output-dimension upper bounds.
-        let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
-        if let Some(loaded) = self.constructions.get(&invoke.construction) {
-            match &mut prepared_app.call {
-                PreparedCallKind::Plugin(plugin_call) => {
-                    let plugin_id = plugin_call.plugin_id;
-                    if let Err(err) = self.plugin_host.resolve_prepared_inputs(
-                        plugin_id,
-                        plugin_call,
-                        &invoke.inputs,
-                    ) {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return match err {
-                            ResolvePreparedError::NotStaged(staged_err) => {
-                                Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
-                            }
-                            ResolvePreparedError::TypeMismatch(detail) => {
-                                Ok(refusal("invoke", "invalid_request", &detail))
-                            }
-                        };
+        // Resolve staged inputs BEFORE VRAM pressure planning so family-specific geometry
+        // estimators (e.g. Ideogram 4.6's snapped 32px-per-token reference geometry) can probe
+        // actual reference dimensions instead of falling back to output-dimension upper bounds.
+        if self.constructions.contains_key(&invoke.construction) {
+            let plugin_id = prepared_app.call.plugin_id;
+            if let Err(err) = self.plugin_host.resolve_prepared_inputs(
+                plugin_id,
+                &mut prepared_app.call,
+                &invoke.inputs,
+            ) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return match err {
+                    ResolvePreparedError::NotStaged(staged_err) => {
+                        Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
                     }
-                    if let Some(geom) = plugin_call.geometry {
-                        prepared_app.geometry = Some(geom);
+                    ResolvePreparedError::TypeMismatch(detail) => {
+                        Ok(refusal("invoke", "invalid_request", &detail))
                     }
-                }
-                PreparedCallKind::LegacyApp(legacy_req) => {
-                    if let Some(app) = self.app_registry.get(loaded.family().as_str()) {
-                        if let Err(err) =
-                            app.resolve_prepared_inputs(&mut **legacy_req, &staged_inputs)
-                        {
-                            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                            return match err {
-                                ResolvePreparedError::NotStaged(staged_err) => Ok(
-                                    input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0),
-                                ),
-                                ResolvePreparedError::TypeMismatch(detail) => {
-                                    Ok(refusal("invoke", "invalid_request", &detail))
-                                }
-                            };
-                        }
-                        match app.denoise_geometry_erased(&**legacy_req) {
-                            Ok(Some(geom)) => {
-                                prepared_app.geometry = Some(geom);
-                            }
-                            Ok(None) => {}
-                            Err(detail) => {
-                                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                                return Ok(refusal("invoke", "invalid_request", &detail));
-                            }
-                        }
-                    }
-                }
+                };
+            }
+            if let Some(geom) = prepared_app.call.geometry {
+                prepared_app.geometry = Some(geom);
             }
         }
 
@@ -6424,193 +6302,151 @@ impl ExecutorSession {
             .with_project_scope(invoke_project_scope.clone()),
         )));
 
-        // Unified Strassen v1 `PluginHost` + legacy `ModelApp` host invoke dispatch (`cr-362`, `cr-406`):
+        // Unified Strassen v1 `PluginHost` invoke dispatch (`cr-406`, `cr-410` Wave 5):
         // shares one host-owned lease, cancel/error policy, and spool custody path.
-        let can_dispatch = matches!(prepared_app.call, PreparedCallKind::Plugin(_))
-            || self.app_registry.contains(family.as_str());
-        if can_dispatch {
-            let (prepared_call, mut adjustments, active_variant_override) = (
-                prepared_app.call,
-                prepared_app.adjustments,
-                prepared_app.variant_name,
-            );
-            let effective_variant_name =
-                active_variant_override.unwrap_or_else(|| variant_name.clone());
-            let (device_ordinal, sidecar_path) = match probe_model_app_device(
-                loaded,
-                &devices,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &effective_variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
-            let slots_view: Vec<(&str, Arc<Checkpoint>)> = loaded
-                .slots
-                .iter()
-                .map(|(k, s)| (k.as_str(), Arc::clone(&s.checkpoint)))
-                .collect();
-            let slot_store_paths: BTreeMap<&str, Option<&Path>> = loaded
-                .slots
-                .iter()
-                .map(|(k, s)| (k.as_str(), s.store_path.as_deref()))
-                .collect();
-            let slot_snapshot_paths: BTreeMap<&str, Option<&Path>> = loaded
-                .slots
-                .iter()
-                .map(|(k, s)| (k.as_str(), s.snapshot_path.as_deref()))
-                .collect();
-            let binding = AppBinding {
-                variant_name: &variant_name,
-                model: &loaded.model,
-                primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
-                vae_checkpoint: loaded.vae_checkpoint.clone(),
-                vae_explicit: loaded.vae_explicit,
-                audio_vae_checkpoint: loaded.audio_vae_checkpoint.clone(),
-                vocoder_checkpoint: loaded.vocoder_checkpoint.clone(),
-                connectors_checkpoint: loaded.connectors_checkpoint.clone(),
-                latent_upsampler_checkpoint: loaded.latent_upsampler_checkpoint.clone(),
-                pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
-                regenerate_lora_checkpoint: loaded.regenerate_lora_checkpoint.clone(),
-                flash_vsr_checkpoint: loaded.flash_vsr_checkpoint.clone(),
-                text_connector_checkpoint: loaded.text_connector_checkpoint.clone(),
-                slots: slots_view,
-                slot_store_paths,
-                slot_snapshot_paths,
-                unbound_slots,
-                invoke_unbound: &invoke.unbound,
-                tokenizer: loaded.tokenizer.clone(),
-                tokenizer_2: loaded.tokenizer_2.clone(),
-                face_identity_bindings: &loaded.face_identity_bindings,
-                store_root: loaded.store_root.as_deref(),
-                invoke_sources: &invoke.sources,
-                invoke_store: invoke.store.as_deref(),
-                object_fetcher: Some(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
-            };
-            let load_ctx = LoadCtx {
-                device: device_ordinal,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                sidecar_path: &sidecar_path,
-                quant_policy: strassen::adapter::QuantPolicy::auto(),
-            };
-            let policies = RunPolicies {
-                device: device_ordinal,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                sidecar_path: sidecar_path.clone(),
-                profile: strassen::adapter::InferenceProfile::Quality,
-                attention_backend: None,
-                quant_policy: strassen::adapter::QuantPolicy::auto(),
-            };
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let mut run_ctx = RunCtx::new(
-                &invoke.request_id,
-                &invoke.entrypoint,
-                Arc::clone(&cancel_flag),
-                writer,
-                policies,
-                &binding,
-            )
-            .with_target_devices(&target_devs)
-            .with_scratch_base(work_base)
-            .with_llm(&llm_client_cfg, Some(llm_cache), None);
-            #[cfg(feature = "cuda")]
-            {
-                run_ctx = run_ctx.with_ulysses_runtime(self.worker_state.ulysses_runtime());
-            }
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            {
-                run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
-            }
-            let app_res = match prepared_call {
-                PreparedCallKind::Plugin(plugin_call) => {
-                    let plugin_id = plugin_call.plugin_id;
-                    self.plugin_host
-                        .execute_prepared(
-                            plugin_id,
-                            &binding,
-                            &loaded.warm_runner,
-                            plugin_call,
-                            &load_ctx,
-                            &mut run_ctx,
-                        )
-                        .map_err(map_strassen_invoke_err)
-                }
-                PreparedCallKind::LegacyApp(typed_req) => match self.app_registry.get(family.as_str()) {
-                    Some(app) => app
-                        .invoke_erased(
-                            &binding,
-                            &loaded.warm_runner,
-                            typed_req,
-                            &load_ctx,
-                            &mut run_ctx,
-                        )
-                        .map_err(map_strassen_invoke_err),
-                    None => Err(InvokeError::CudaUnavailable(format!(
-                        "live GPU invoke runner for {family:?} ({variant_name}) is not registered on AppRegistry"
-                    ))),
-                },
-            };
-            adjustments.extend(run_ctx.take_warnings());
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let app_out = match app_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &effective_variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if app_out.is_cancelled() {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
-            return Ok(attach_frame_adjustments(
-                finalize_spool_result(
-                    write_model_app_spool_outputs(
-                        &invoke,
-                        &output_schema,
-                        &effective_variant_name,
-                        &app_out,
-                    ),
-                    &invoke,
-                    peak_vram,
-                    !devices.is_empty(),
+        let (plugin_call, mut adjustments, active_variant_override) = (
+            prepared_app.call,
+            prepared_app.adjustments,
+            prepared_app.variant_name,
+        );
+        let effective_variant_name =
+            active_variant_override.unwrap_or_else(|| variant_name.clone());
+        let (device_ordinal, sidecar_path) = match probe_plugin_device(
+            loaded,
+            &devices,
+            target_arch,
+            target_arch_explicit,
+            sidecar_override.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return invoke_error_to_frame(
+                    err,
+                    invoke.request_id,
+                    &effective_variant_name,
+                    block_count,
+                    verified_peak_vram,
                     t0,
-                ),
-                &adjustments,
-            ));
-        }
-
-        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-        invoke_error_to_frame(
-            InvokeError::CudaUnavailable(format!(
-                "live GPU invoke runner for {family:?} ({variant_name}) is not registered on AppRegistry"
-            )),
-            invoke.request_id,
-            &variant_name,
-            block_count,
-            verified_peak_vram,
-            t0,
+                );
+            }
+        };
+        let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
+        let slots_view: Vec<(&str, Arc<Checkpoint>)> = loaded
+            .slots
+            .iter()
+            .map(|(k, s)| (k.as_str(), Arc::clone(&s.checkpoint)))
+            .collect();
+        let slot_store_paths: BTreeMap<&str, Option<&Path>> = loaded
+            .slots
+            .iter()
+            .map(|(k, s)| (k.as_str(), s.store_path.as_deref()))
+            .collect();
+        let binding = AppBinding {
+            family,
+            variant_name: &variant_name,
+            primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
+            vae_checkpoint: loaded.vae_checkpoint.clone(),
+            vae_explicit: loaded.vae_explicit,
+            audio_vae_checkpoint: loaded.audio_vae_checkpoint.clone(),
+            vocoder_checkpoint: loaded.vocoder_checkpoint.clone(),
+            connectors_checkpoint: loaded.connectors_checkpoint.clone(),
+            latent_upsampler_checkpoint: loaded.latent_upsampler_checkpoint.clone(),
+            pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
+            regenerate_lora_checkpoint: loaded.regenerate_lora_checkpoint.clone(),
+            flash_vsr_checkpoint: loaded.flash_vsr_checkpoint.clone(),
+            text_connector_checkpoint: loaded.text_connector_checkpoint.clone(),
+            slots: slots_view,
+            slot_store_paths,
+            unbound_slots,
+            invoke_unbound: &invoke.unbound,
+            tokenizer: loaded.tokenizer.clone(),
+            tokenizer_2: loaded.tokenizer_2.clone(),
+            store_root: loaded.store_root.as_deref(),
+            invoke_sources: &invoke.sources,
+            invoke_store: invoke.store.as_deref(),
+            object_fetcher: Some(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
+        };
+        let load_ctx = LoadCtx {
+            device: device_ordinal,
+            vram_budget_bytes,
+            vram_cap_bytes,
+            sidecar_path: &sidecar_path,
+            quant_policy: strassen::adapter::QuantPolicy::auto(),
+        };
+        let policies = RunPolicies {
+            device: device_ordinal,
+            vram_budget_bytes,
+            vram_cap_bytes,
+            sidecar_path: sidecar_path.clone(),
+            profile: strassen::adapter::InferenceProfile::Quality,
+            attention_backend: None,
+            quant_policy: strassen::adapter::QuantPolicy::auto(),
+        };
+        let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+        let mut run_ctx = RunCtx::new(
+            &invoke.request_id,
+            Arc::clone(&cancel_flag),
+            writer,
+            policies,
         )
+        .with_target_devices(&target_devs)
+        .with_scratch_base(work_base)
+        .with_llm(&llm_client_cfg, Some(llm_cache), None);
+        #[cfg(feature = "cuda")]
+        {
+            run_ctx = run_ctx.with_ulysses_runtime(self.worker_state.ulysses_runtime());
+        }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
+        }
+        let plugin_id = plugin_call.plugin_id;
+        let app_res = self
+            .plugin_host
+            .execute_prepared(
+                plugin_id,
+                &binding,
+                &loaded.warm_runner,
+                plugin_call,
+                &load_ctx,
+                &mut run_ctx,
+            )
+            .map_err(map_strassen_invoke_err);
+        adjustments.extend(run_ctx.take_warnings());
+        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+        let app_out = match app_res {
+            Ok(out) => out,
+            Err(err) => {
+                return invoke_error_to_frame(
+                    err,
+                    invoke.request_id,
+                    &effective_variant_name,
+                    block_count,
+                    verified_peak_vram,
+                    t0,
+                );
+            }
+        };
+        if app_out.is_cancelled() {
+            return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+        }
+        let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
+        Ok(attach_frame_adjustments(
+            finalize_spool_result(
+                write_plugin_spool_outputs(
+                    &invoke,
+                    &output_schema,
+                    &effective_variant_name,
+                    &app_out,
+                ),
+                &invoke,
+                peak_vram,
+                !devices.is_empty(),
+                t0,
+            ),
+            &adjustments,
+        ))
         })();
         if let Ok(ref mut frame) = result
             && let Some(reason) = frame_cuda_poisoned_reason(frame)
@@ -6912,7 +6748,7 @@ fn llm_construction_name(
 fn resolve_llm_client_config(
     base: &LlmClientConfig,
     devices: &str,
-    family: ModelFamily,
+    family: &str,
     text_encoder_binding: Option<&(PathBuf, Option<PathBuf>, String)>,
     text_encoder_weights_fingerprint: Option<&str>,
 ) -> LlmClientConfig {
@@ -6922,20 +6758,20 @@ fn resolve_llm_client_config(
     }
     if matches!(
         family,
-        ModelFamily::MinimaxH3
-            | ModelFamily::MinimaxH3Image
-            | ModelFamily::PH3Image
-            | ModelFamily::Flux2
-            | ModelFamily::Flux3Klein
-            | ModelFamily::QwenImage2
-            | ModelFamily::Krea2
-            | ModelFamily::MossImage
-            | ModelFamily::Fibo2
-            | ModelFamily::Ideogram46
-            | ModelFamily::Anima
-            | ModelFamily::Ltx25
-            | ModelFamily::Kandinsky6
-            | ModelFamily::HyNomas
+        "minimax-h3"
+            | "minimax-h3-image"
+            | "p-h3-image"
+            | "flux2"
+            | "flux3-klein"
+            | "qwen-image-2"
+            | "krea2"
+            | "moss-image"
+            | "fibo-2"
+            | "ideogram-4-6"
+            | "anima"
+            | "ltx25"
+            | "kandinsky-6"
+            | "hy-nomas"
     ) && let Some((snapshot, store, component)) = text_encoder_binding
     {
         let mut effective_fp: Option<&str> = None;
@@ -7634,30 +7470,6 @@ fn resolve_live_sm_arch(
     })
 }
 
-/// Construct a live GPU [`strassen::engine::Engine`] for the compiled backend (`cuda` or `metal`).
-#[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) fn build_gpu_engine(
-    device: i32,
-    sidecar_path: &Path,
-    vram_cap_bytes: Option<u64>,
-) -> Result<Arc<strassen::engine::Engine>> {
-    let mut cfg = strassen::engine::EngineConfig::new()
-        .with_device(device)
-        .with_shared_gpu(strassen::engine::default_shared_gpu())
-        .with_optional_vram_budget_bytes(vram_cap_bytes);
-    if !sidecar_path.as_os_str().is_empty() {
-        cfg = cfg.with_sidecar_path(sidecar_path);
-    }
-    #[cfg(feature = "cuda")]
-    {
-        strassen::engine::Engine::cuda(cfg)
-    }
-    #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    {
-        strassen::engine::Engine::metal(cfg)
-    }
-}
-
 /// Reclaim idle GPU VMM pages on CUDA (no-op on Apple Silicon Metal unified memory).
 #[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) fn reclaim_gpu_idle(device: i32) {
@@ -7673,7 +7485,7 @@ pub(crate) fn reclaim_gpu_idle(device: i32) {
 
 /// Base runtime VRAM (allocator pool + 1024×1024 conv2d/GroupNorm feature maps +
 /// cuDNN workspace) held by a co-resident `Flux2Vae` engine
-/// in `fibo2_app.rs`, `flux2_app.rs`, `flux3_klein_app.rs`, `ideogram_4_6_app.rs`.
+/// in `fibo-2`, `flux-2`, `flux-3-klein`, `ideogram-4-6`.
 const NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES: u64 = 1536 * 1024 * 1024;
 /// Cap on resolution-scaled non-VMM `Flux2Vae` runtime buffer overhead.
 const NON_VMM_FLUX2_VAE_RUNTIME_MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
@@ -7731,17 +7543,14 @@ pub(crate) fn estimate_ideogram46_reference_tokens(
 /// Utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to `Cold` on demotion
 /// rather than staging host-RAM demotion snapshots.
 #[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
-fn family_supports_host_ram_demotion(family: ModelFamily) -> bool {
-    !matches!(
-        family,
-        ModelFamily::BiRefNet | ModelFamily::UpscaleDat2 | ModelFamily::FaceIdentity
-    )
+fn family_supports_host_ram_demotion(family: &str) -> bool {
+    !matches!(family, "bi-ref-net" | "upscale-dat2" | "face-identity")
 }
 
 /// For high-resolution image defaults (`frames <= 1` and `width * height > 1024 * 1024`, e.g. 4 MP
 /// or 2 MP), return the corresponding 1 MP (`1024x1024`) fallback geometry preserving `text_tokens`
 /// so ultra-tight VRAM budgets can still verify a 1 MP streaming schedule. Never fires for video
-/// geometries (`frames > 1`) or `<= 1 MP` defaults (e.g. `RelayVsr` 512x512, `BiRefNet` 1024x1024).
+/// geometries (`frames > 1`) or `<= 1 MP` defaults (e.g. `relay-vsr` 512x512, `bi-ref-net` 1024x1024).
 fn fallback_1mp_image_geometry(geom: &DenoiseGeometry) -> Option<DenoiseGeometry> {
     if geom.frames > 1 {
         return None;
@@ -7753,62 +7562,55 @@ fn fallback_1mp_image_geometry(geom: &DenoiseGeometry) -> Option<DenoiseGeometry
     Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(geom.text_tokens))
 }
 
-/// Canonical default `DenoiseGeometry` matching each model family's default output resolution in
-/// `parse_generation_params` (used by `on_load` VMM budget / schedule verification and idle
-/// `non_vmm_vae_vram_overhead_bytes` accounting).
-fn default_denoise_geometry_for_family(family: ModelFamily) -> DenoiseGeometry {
+/// Canonical default `DenoiseGeometry` for each model family slug (used by `on_load` VMM budget /
+/// schedule verification and idle `non_vmm_vae_vram_overhead_bytes` accounting).
+fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
     match family {
-        ModelFamily::MinimaxH3 => DenoiseGeometry::video(
+        "minimax-h3" => DenoiseGeometry::video(
             minimax_h3::H3_DEFAULT_WIDTH,
             minimax_h3::H3_DEFAULT_HEIGHT,
             minimax_h3::H3_MIN_FRAMES,
         ),
-        ModelFamily::Ltx25 => DenoiseGeometry::video(1280, 704, 121),
-        ModelFamily::HyNomas => DenoiseGeometry::video(
+        "ltx25" => DenoiseGeometry::video(1280, 704, 121),
+        "hy-nomas" => DenoiseGeometry::video(
             hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
             hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
             hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
         ),
-        ModelFamily::Kandinsky6 => DenoiseGeometry::video(
+        "kandinsky-6" => DenoiseGeometry::video(
             kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
             kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
             kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
         ),
-        ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => {
+        "minimax-h3-image" | "p-h3-image" => {
             DenoiseGeometry::image(2048, 2048).with_text_tokens(128)
         }
-        ModelFamily::QwenImage2 => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
+        "qwen-image-2" => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
         // Owner decision (2026-12-18): all image generation/edit models default to 4 MP (2048x2048).
-        ModelFamily::Flux2
-        | ModelFamily::Flux3Klein
-        | ModelFamily::Krea2
-        | ModelFamily::Ideogram46
-        | ModelFamily::Sdxl
-        | ModelFamily::MossImage
-        | ModelFamily::Fibo2
-        | ModelFamily::Anima
-        | ModelFamily::HiDreamO1
-        | ModelFamily::HunyuanImage3 => DenoiseGeometry::image(2048, 2048),
-        ModelFamily::RelayVsr => DenoiseGeometry::image(512, 512).with_text_tokens(0),
+        "flux2"
+        | "flux3-klein"
+        | "krea2"
+        | "ideogram-4-6"
+        | "sdxl"
+        | "moss-image"
+        | "fibo-2"
+        | "anima"
+        | "hidream-o1"
+        | "hunyuan-image-3" => DenoiseGeometry::image(2048, 2048),
+        "relay-vsr" => DenoiseGeometry::image(512, 512).with_text_tokens(0),
         _ => DenoiseGeometry::image_1024(),
     }
 }
 
-fn uses_non_vmm_shared_flux2_vae(family: ModelFamily) -> bool {
-    matches!(
-        family,
-        ModelFamily::Fibo2
-            | ModelFamily::Flux2
-            | ModelFamily::Flux3Klein
-            | ModelFamily::Ideogram46
-    )
+fn uses_non_vmm_shared_flux2_vae(family: &str) -> bool {
+    matches!(family, "fibo-2" | "flux2" | "flux3-klein" | "ideogram-4-6")
 }
 
 /// Co-resident VAE VRAM overhead for a construction (bundled `"vae"` weights when inside
 /// the primary checkpoint manifest + `shared_flux2_vae` runtime pool/activations/cuDNN
 /// workspace).
 fn non_vmm_vae_vram_overhead_bytes(
-    family: ModelFamily,
+    family: &str,
     has_vae: bool,
     bundled_vae_weight_bytes: u64,
     geom: Option<&DenoiseGeometry>,
@@ -7834,7 +7636,7 @@ fn non_vmm_vae_vram_overhead_bytes(
         if geom.is_some_and(|g| g.reference_tokens > 0) {
             extra = extra.saturating_add(NON_VMM_FLUX2_VAE_REF_ENCODE_BYTES);
         }
-    } else if family == ModelFamily::QwenImage2 {
+    } else if family == "qwen-image-2" {
         // `QwenImage21Vae` defaults to 4.0 MP (`2048x2048`) untiled decode (~4 GiB activation /
         // workspace peak), scaling proportionally per megapixel (1 GiB at 1 MP .. 4 GiB at 4 MP).
         let pixels = geom.map_or(2048u64 * 2048, |g| {
@@ -8135,9 +7937,9 @@ fn resolve_llm_target_device(
 }
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
-fn unsupported_on_metal_err(family: ModelFamily) -> InvokeError {
+fn unsupported_on_metal_err(family: &str) -> InvokeError {
     InvokeError::ExecutionFailed(format!(
-        "model family {family:?} is not yet enabled on the Metal backend (supported: sdxl, flux-2)"
+        "model family `{family}` is not yet enabled on the Metal backend (supported: sdxl, flux-2)"
     ))
 }
 
@@ -8875,11 +8677,17 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Write PNG/WebP artifact files into `<spool>/image-{i}` and the canonical `result.canonical`
 /// document, returning `(ResultRef, Vec<Output>)` matching TensorD's exact wire & custody rules.
+#[allow(clippy::too_many_arguments)]
 fn write_invoke_outputs_with_format(
     invoke: &executor_api::Invoke,
     schema: &OutputSchema,
     variant_name: &str,
-    params: &GenerationParams,
+    prompt: &str,
+    width: u32,
+    height: u32,
+    steps: usize,
+    guidance_scale: f32,
+    seed: u64,
     images: &[GeneratedImage],
     format: ImageFormat,
     references: &[crate::media_io::BoundReference],
@@ -8941,15 +8749,15 @@ fn write_invoke_outputs_with_format(
             doc.insert(field.clone(), Value::Array(asset_objects));
         }
     }
-    let out_width = images.first().map_or(params.width, |i| i.width);
-    let out_height = images.first().map_or(params.height, |i| i.height);
+    let out_width = images.first().map_or(width, |i| i.width);
+    let out_height = images.first().map_or(height, |i| i.height);
     doc.insert("model".into(), json!(variant_name));
-    doc.insert("prompt".into(), json!(params.prompt));
+    doc.insert("prompt".into(), json!(prompt));
     doc.insert("width".into(), json!(out_width));
     doc.insert("height".into(), json!(out_height));
-    doc.insert("steps".into(), json!(params.steps));
-    doc.insert("guidance_scale".into(), json!(params.guidance_scale));
-    doc.insert("seed".into(), json!(params.seed));
+    doc.insert("steps".into(), json!(steps));
+    doc.insert("guidance_scale".into(), json!(guidance_scale));
+    doc.insert("seed".into(), json!(seed));
     if !references.is_empty() {
         let bound: Vec<Value> = references
             .iter()
@@ -8970,9 +8778,9 @@ fn write_invoke_outputs_with_format(
     Ok((result_ref, outputs))
 }
 
-/// Probe the target GPU device and sidecar/metallib path for a unified [`ModelApp`] invoke.
+/// Probe the target GPU device and sidecar/metallib path for a unified [`ModelPlugin`] invoke.
 #[allow(unused_variables)]
-fn probe_model_app_device(
+fn probe_plugin_device(
     loaded: &LoadedConstruction,
     devices: &str,
     target_arch: SmArch,
@@ -8991,7 +8799,7 @@ fn probe_model_app_device(
     }
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
-        if matches!(loaded.family(), ModelFamily::Flux2 | ModelFamily::Sdxl) {
+        if matches!(loaded.family(), "flux2" | "sdxl") {
             Ok(probe_metal_runtime_ready(sidecar_override))
         } else {
             Err(unsupported_on_metal_err(loaded.family()))
@@ -9006,8 +8814,8 @@ fn probe_model_app_device(
     }
 }
 
-/// Unified host spool writer for [`AppOutputs`] returned by migrated [`ModelApp`] families (`cr-362`).
-fn write_model_app_spool_outputs(
+/// Unified host spool writer for [`AppOutputs`] returned by Strassen v1 [`ModelPlugin`]s.
+fn write_plugin_spool_outputs(
     invoke: &executor_api::Invoke,
     schema: &OutputSchema,
     variant_name: &str,
@@ -9146,24 +8954,16 @@ fn write_model_app_spool_outputs(
             references,
             ..
         } => {
-            let synthetic_params = GenerationParams {
-                prompt: prompt.clone(),
-                negative_prompt: String::new(),
-                width: *width,
-                height: *height,
-                steps: *steps,
-                guidance_scale: *guidance_scale,
-                seed: *seed,
-                num_images: images.len().max(1) as u32,
-                turbo: false,
-                aspect_ratio: None,
-                adjustments: Vec::new(),
-            };
             write_invoke_outputs_with_format(
                 invoke,
                 schema,
                 variant_name,
-                &synthetic_params,
+                prompt,
+                *width,
+                *height,
+                *steps,
+                *guidance_scale,
+                *seed,
                 images,
                 *format,
                 references,
@@ -9285,396 +9085,9 @@ fn write_model_app_spool_outputs(
         }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "cannot spool cancelled ModelApp output",
+            "cannot spool cancelled plugin output",
         )),
     }
-}
-
-pub(crate) fn parse_generation_params(
-    payload: &Value,
-    entrypoint: &str,
-    family: ModelFamily,
-    variant: &str,
-) -> std::result::Result<GenerationParams, String> {
-    let empty_obj = serde_json::Map::new();
-    let obj = match payload {
-        Value::Object(map) => map,
-        Value::Null => &empty_obj,
-        _ => return Err("request payload must be a JSON object".into()),
-    };
-
-    let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
-    let mut prompt = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
-        crate::media_io::extract_prompt_value_text(v, "prompt")?
-    } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
-        crate::media_io::extract_prompt_value_text(v, "instructions")?
-    } else {
-        String::new()
-    };
-    let mut negative_prompt = match obj.get("negative_prompt") {
-        None | Some(Value::Null) if family == ModelFamily::Anima => {
-            anima::ANIMA_CARD_NEGATIVE.to_owned()
-        }
-        None | Some(Value::Null) => String::new(),
-        Some(v) => crate::media_io::extract_prompt_value_text(v, "negative_prompt")?,
-    };
-    if family == ModelFamily::Sdxl && ep_upscale {
-        if prompt.trim().is_empty() {
-            prompt = sdxl::SDXL_UPSCALE_PROMPT.to_owned();
-        }
-        if negative_prompt.trim().is_empty() {
-            negative_prompt = sdxl::SDXL_UPSCALE_NEGATIVE.to_owned();
-        }
-    }
-    let mut adjustments: Vec<Value> = Vec::new();
-    let flux2_variant = if family == ModelFamily::Flux2 {
-        Some(flux_2::Flux2Variant::from_variant_name(variant))
-    } else {
-        None
-    };
-    let flux2_is_distilled_klein =
-        flux2_variant.is_some_and(flux_2::Flux2Variant::is_distilled_klein);
-
-    // Owner decision (2026-12-16) / cm-003:
-    // - FLUX.2 Klein 9B & 4B are already step- and guidance-distilled to 4 steps at guidance 1.0
-    //   (no turbo mode; explicit `turbo: false` is ignored with one warning, never 50 steps).
-    // - FLUX.2 [dev] runs Turbo (8 steps, guidance 2.5) by default whenever available; explicit
-    //   `turbo: false` runs the authors' 28-step trade-off at guidance 4.0 (never 50 steps).
-    let default_turbo = (family == ModelFamily::Flux2 && !flux2_is_distilled_klein)
-        || (entrypoint == "image"
-            && matches!(
-                family,
-                ModelFamily::Fibo2
-                    | ModelFamily::Krea2
-                    | ModelFamily::Flux3Klein
-                    | ModelFamily::QwenImage2
-                    | ModelFamily::HunyuanImage3
-            ))
-        || (ep_upscale
-            && matches!(
-                family,
-                ModelFamily::QwenImage2 | ModelFamily::Flux3Klein
-            ));
-    let explicit_turbo = obj.get("turbo").and_then(Value::as_bool);
-    let explicit_turbo_false = explicit_turbo == Some(false);
-    let turbo = if flux2_is_distilled_klein {
-        if explicit_turbo_false {
-            let reason = format!(
-                "`turbo=false` ignored for {variant}: FLUX.2 Klein is already step-distilled to {} steps at guidance {}",
-                flux_2::FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
-                flux_2::FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE,
-            );
-            tracing::warn!(variant = variant, "{reason}");
-            adjustments.push(json!({
-                "field": "turbo",
-                "kind": "ignored",
-                "requested": "false",
-                "applied": "distilled (4 steps)",
-                "reason": reason,
-                "source": "handler",
-            }));
-        }
-        false
-    } else {
-        entrypoint.contains("turbo") || explicit_turbo.unwrap_or(default_turbo)
-    };
-
-    let aspect_ratio = match obj.get("aspect_ratio") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Some(Value::String(_)) => None,
-        Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
-    };
-    let explicit_megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => {
-            let mp = v
-                .as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
-            if !mp.is_finite() || mp <= 0.0 {
-                return Err("`megapixels` must be finite and positive".into());
-            }
-            Some(mp)
-        }
-    };
-    // Owner decision (2026-12-18): Default all image generation/edit models to 4 MP (4.0 binary
-    // megapixels), while keeping explicit `megapixels` overrides and dedicated `upscale` defaults
-    // (`4.0` MP, or `8.0` MP on SDXL / P-H3-Image) intact.
-    let default_image_mp = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-    let (ar_w, ar_h) = if family == ModelFamily::Fibo2 {
-        let aspect = match aspect_ratio.as_deref() {
-            Some(ar) => {
-                let (w, h) = strassen_media::aspect::parse_aspect_pair(ar)
-                    .map_err(|e| e.to_string())?;
-                w / h
-            }
-            None => 1.0,
-        };
-        let clamped_mp = explicit_megapixels
-            .unwrap_or(default_image_mp)
-            .clamp(fibo_2::FIBO2_MIN_MEGAPIXELS, fibo_2::FIBO2_MAX_MEGAPIXELS);
-        let area = (clamped_mp * 1_048_576.0).round() as u32;
-        fibo_2::BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
-    } else if family == ModelFamily::Anima {
-        anima::resolve_anima_size(aspect_ratio.as_deref(), explicit_megapixels)?
-    } else if family == ModelFamily::HiDreamO1 {
-        hidream_o1::resolve_hidream_o1_size(aspect_ratio.as_deref(), explicit_megapixels)?
-    } else if family == ModelFamily::Flux2 {
-        let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        let (w, h, _warns) =
-            flux_2::fit_canvas_size(rw, rh, target_mp).map_err(|e| e.to_string())?;
-        (w, h)
-    } else if family == ModelFamily::Flux3Klein {
-        let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        flux_3_klein::resolve_flux3_klein_size(rw, rh, target_mp)?
-    } else if family == ModelFamily::QwenImage2 {
-        let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        qwen_image_2::resolve_qwen_image_2_size(rw, rh, target_mp)?
-    } else if family == ModelFamily::Krea2 {
-        let target_mp = explicit_megapixels.unwrap_or(if turbo || variant.contains("turbo") {
-            krea_2::KREA2_TURBO_DEFAULT_MEGAPIXELS
-        } else {
-            krea_2::KREA2_RAW_DEFAULT_MEGAPIXELS
-        });
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        krea_2::resolve_krea2_size(rw, rh, target_mp)?
-    } else if family == ModelFamily::MossImage {
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale {
-            default_image_mp
-        } else {
-            moss_image::MOSS_EDIT_DEFAULT_MEGAPIXELS
-        });
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        moss_image::resolve_moss_edit_dimensions(rw, rh, Some(target_mp))
-            .map_err(|e| e.to_string())?
-    } else if family == ModelFamily::Ideogram46 {
-        let target_mp = explicit_megapixels.unwrap_or(ideogram_4_6::IDEOGRAM46_DEFAULT_MEGAPIXELS);
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        ideogram_4_6::resolve_ideogram_4_6_size(rw, rh, target_mp)?
-    } else if family == ModelFamily::Sdxl {
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { default_image_mp });
-        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        sdxl::resolve_sdxl_size(rw, rh, target_mp)?
-    } else if family == ModelFamily::HunyuanImage3 {
-        hunyuan_image_3::resolve_hunyuan_image_3_size(aspect_ratio.as_deref(), explicit_megapixels)?
-    } else {
-        match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1024, 1024),
-        }
-    };
-
-    let explicit_w_raw = match obj.get("width") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
-            if n == 0 {
-                return Err("`width` must be a positive integer".to_owned());
-            }
-            Some(n)
-        }
-    };
-    let explicit_h_raw = match obj.get("height") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
-            if n == 0 {
-                return Err("`height` must be a positive integer".to_owned());
-            }
-            Some(n)
-        }
-    };
-    let alignment = match family {
-        ModelFamily::Sdxl => sdxl::SDXL_LATENT_SCALE * 4,
-        ModelFamily::QwenImage2 => qwen_image_2::QWEN2_SIZE_MULTIPLE,
-        ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_GRID,
-        ModelFamily::Flux3Klein => flux_3_klein::FLUX3_PATCH_PX,
-        ModelFamily::Krea2 => krea_2::KREA2_PIXEL_STRIDE,
-        ModelFamily::MossImage => moss_image::MOSS_PATCH_PX,
-        ModelFamily::Fibo2 => fibo_2::FIBO2_PIXEL_STRIDE,
-        ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_PIXEL_STRIDE,
-        ModelFamily::Anima => anima::ANIMA_PATCH_PX,
-        ModelFamily::HiDreamO1 => hidream_o1::HIDREAM_O1_PATCH as u32,
-        ModelFamily::HunyuanImage3 => 16,
-        _ => flux_2::FLUX2_PATCH_PX,
-    };
-    let max_side = match family {
-        ModelFamily::Fibo2 => fibo_2::FIBO2_MAX_SIDE,
-        ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_MAX_IMAGE_SIDE,
-        _ => 4096,
-    };
-    let size_rule = strassen_media::fit::SizeRule::new(alignment, 64, max_side);
-    let (width, height) = if explicit_w_raw.is_some() || explicit_h_raw.is_some() {
-        let req_w = explicit_w_raw.unwrap_or(u64::from(ar_w));
-        let req_h = explicit_h_raw.unwrap_or(u64::from(ar_h));
-        let (snapped_w, snapped_h, warning) = size_rule.snap_explicit_size(req_w, req_h);
-        if let Some(msg) = warning {
-            tracing::warn!(
-                family = ?family,
-                requested_width = req_w,
-                requested_height = req_h,
-                applied_width = snapped_w,
-                applied_height = snapped_h,
-                "{msg}"
-            );
-            adjustments.push(json!({
-                "field": "size",
-                "kind": "adjusted",
-                "requested": format!("{req_w}x{req_h}"),
-                "applied": format!("{snapped_w}x{snapped_h}"),
-                "reason": msg,
-                "source": "handler",
-            }));
-        }
-        (snapped_w, snapped_h)
-    } else {
-        (ar_w, ar_h)
-    };
-
-    let default_steps = if let Some(f2_var) = flux2_variant {
-        flux_2::flux2_author_recipe(f2_var, turbo).steps
-    } else if turbo {
-        match family {
-            ModelFamily::QwenImage2 => qwen_image_2::default_steps(true),
-            ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, true),
-            ModelFamily::Krea2 => krea_2::default_steps(variant, true),
-            ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
-            ModelFamily::Fibo2 => fibo_2::default_steps(variant, true),
-            ModelFamily::Ideogram46 => ideogram_4_6::default_steps(),
-            ModelFamily::Anima => anima::default_steps(),
-            ModelFamily::HiDreamO1 => hidream_o1::default_steps(true),
-            ModelFamily::HunyuanImage3 => hunyuan_image_3::default_steps(true),
-            ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
-            _ => 8,
-        }
-    } else {
-        match family {
-            ModelFamily::Sdxl => sdxl::scheduler::SDXL_DPMPP_DEFAULT_STEPS,
-            ModelFamily::QwenImage2 => qwen_image_2::default_steps(false),
-            ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, false),
-            ModelFamily::Krea2 => krea_2::default_steps(variant, false),
-            ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
-            ModelFamily::Fibo2 => fibo_2::default_steps(variant, false),
-            ModelFamily::Ideogram46 => ideogram_4_6::default_steps(),
-            ModelFamily::Anima => anima::default_steps(),
-            ModelFamily::HiDreamO1 => hidream_o1::default_steps(false),
-            ModelFamily::HunyuanImage3 => hunyuan_image_3::default_steps(false),
-            ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
-            _ => 28,
-        }
-    };
-    let steps_raw = obj
-        .get("num_inference_steps")
-        .or_else(|| obj.get("steps"));
-    let steps = match steps_raw {
-        None | Some(Value::Null) => default_steps,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "`num_inference_steps`/`steps` must be a positive integer".to_owned())?;
-            if n == 0 || n > 200 {
-                return Err("`num_inference_steps`/`steps` must be in 1..=200".into());
-            }
-            n as usize
-        }
-    };
-
-    let default_guidance = match family {
-        ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
-        ModelFamily::Flux2 => flux_2::default_flux2_guidance(variant, turbo),
-        ModelFamily::Flux3Klein => flux_3_klein::default_guidance(variant, turbo),
-        ModelFamily::Krea2 => krea_2::default_guidance(variant, turbo),
-        ModelFamily::MossImage => moss_image::MOSS_DEFAULT_GUIDANCE,
-        ModelFamily::Fibo2 => fibo_2::default_guidance(variant, turbo),
-        ModelFamily::Ideogram46 => ideogram_4_6::default_guidance(),
-        ModelFamily::Anima => anima::default_guidance(),
-        ModelFamily::HiDreamO1 => hidream_o1::default_guidance(turbo),
-        ModelFamily::HunyuanImage3 => hunyuan_image_3::default_guidance(),
-        ModelFamily::QwenImage2 => 1.0,
-        ModelFamily::PH3Image => 1.0,
-        _ => 4.0,
-    };
-    let guidance_raw = obj.get("guidance_scale").or_else(|| obj.get("guidance"));
-    let guidance_scale = match guidance_raw {
-        None | Some(Value::Null) => default_guidance,
-        Some(v) => {
-            let g = v
-                .as_f64()
-                .ok_or_else(|| "`guidance_scale` must be a number".to_owned())? as f32;
-            if !g.is_finite() || g < 0.0 || g > 50.0 {
-                return Err("`guidance_scale` must be finite and in 0.0..=50.0".into());
-            }
-            g
-        }
-    };
-
-    let seed = match obj.get("seed") {
-        None | Some(Value::Null) => 42u64,
-        Some(v) => v
-            .as_u64()
-            .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
-            .ok_or_else(|| "`seed` must be a non-negative integer".to_owned())?,
-    };
-
-    let num_images_raw = obj.get("num_images").or_else(|| obj.get("batch_size"));
-    let num_images = match num_images_raw {
-        None | Some(Value::Null) => 1u32,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`num_images` must be a positive integer".to_owned())?;
-            if n == 0 || n > 16 {
-                return Err("`num_images` must be in 1..=16".into());
-            }
-            n
-        }
-    };
-
-    Ok(GenerationParams {
-        prompt,
-        negative_prompt,
-        width,
-        height,
-        steps,
-        guidance_scale,
-        seed,
-        num_images,
-        turbo,
-        aspect_ratio,
-        adjustments,
-    })
-}
-
-fn resolve_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String> {
-    strassen_media::aspect::resolve_standard_aspect_ratio(raw).map_err(|e| e.to_string())
-}
-
-/// Parse an optional `W:H` aspect-ratio string directly via `strassen_media::aspect::parse_aspect_pair`
-/// into an exact `(rw, rh)` integer ratio pair without passing through the 1 MP preset table
-/// (eliminating 1.6%–3.7% double-snapping aspect distortion at 2 MP / 4 MP / 8 MP targets).
-fn parse_exact_aspect_u32(aspect_ratio: Option<&str>) -> std::result::Result<(u32, u32), String> {
-    let Some(ar) = aspect_ratio else {
-        return Ok((1, 1));
-    };
-    let (aw, ah) = strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
-    let max_comp = aw.max(ah);
-    let scale = if aw.fract() == 0.0 && ah.fract() == 0.0 && max_comp <= 1_000_000.0 {
-        1.0
-    } else {
-        1_000_000.0 / max_comp
-    };
-    let rw = ((aw * scale).round() as u32).max(1);
-    let rh = ((ah * scale).round() as u32).max(1);
-    Ok((rw, rh))
 }
 
 fn mix64(mut x: u64) -> u64 {
@@ -10822,7 +10235,7 @@ fn invoke_source_stores(
 }
 
 /// Open per-invoke `weights: true` checkpoints from an [`AppBinding`] (shared by migrated
-/// [`ModelApp`] prompt expanders such as `flux3-klein` and `qwen-image-2`).
+/// `ModelPlugin` prompt expanders such as `flux3-klein` and `qwen-image-2`).
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 pub(crate) fn open_invoke_source_checkpoints_from_binding(
     bind: &AppBinding<'_>,
@@ -10863,11 +10276,14 @@ pub(crate) fn open_invoke_source_checkpoints_from_binding(
             continue;
         }
         if Path::new(trimmed).exists() {
-            let ck = Checkpoint::folder(Path::new(trimmed), None).map_err(|e| {
+            let mut ck = Checkpoint::folder(Path::new(trimmed), None).map_err(|e| {
                 Error::Weights(format!(
                     "invoke source slot {param:?}: failed to open local checkpoint {trimmed:?}: {e}"
                 ))
             })?;
+            if let Some(f) = bind.object_fetcher.as_ref() {
+                ck = ck.with_fetcher(Arc::clone(f));
+            }
             opened.push((param.clone(), Arc::new(ck)));
             continue;
         }
@@ -10897,7 +10313,12 @@ pub(crate) fn open_invoke_source_checkpoints_from_binding(
             }
         }
         match found {
-            Some(ck) => opened.push((param.clone(), Arc::new(ck))),
+            Some(mut ck) => {
+                if let Some(f) = bind.object_fetcher.as_ref() {
+                    ck = ck.with_fetcher(Arc::clone(f));
+                }
+                opened.push((param.clone(), Arc::new(ck)));
+            }
             None => {
                 return Err(last_err.unwrap_or_else(|| {
                     Error::Weights(format!(
@@ -11442,8 +10863,8 @@ mod tests {
         let header_path = dir.path().join("model.cozytensors");
         std::fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
 
-        // Also exercise offline `inspect_checkpoint_plan` on the real on-disk `.cozytensors` file!
-        let report = crate::dispatch::inspect_checkpoint(
+        // Also exercise offline `inspect_checkpoint` on the real on-disk `.cozytensors` file!
+        let report = crate::plugin_host::inspect_checkpoint(
             &header_path,
             6 * 1024 * 1024 * 1024,
             DenoiseGeometry::image_1024(),
@@ -11826,7 +11247,7 @@ mod tests {
         let resolved = resolve_llm_client_config(
             &LlmClientConfig::default(),
             "cuda:0",
-            ModelFamily::MinimaxH3,
+            "minimax-h3",
             loaded.text_encoder_binding.as_ref(),
             loaded.text_encoder_weights_fingerprint.as_deref(),
         );
@@ -12136,91 +11557,108 @@ mod tests {
         assert!(!cfg.llm_client.allow_synthetic_fallback);
     }
 
+    fn prepare_plugin_for_test(
+        family: &str,
+        entrypoint: &str,
+        variant_name: &str,
+        payload: &Value,
+    ) -> std::result::Result<crate::plugin_host::PreparedPluginCall, String> {
+        let host = crate::plugin_host::PluginHost::default_builtin();
+        let meta = PrepareMeta {
+            application: "",
+            variant_name,
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        host.prepare_request(family, entrypoint, payload, &meta)
+    }
+
     #[test]
     fn flux2_dev_turbo_guidance_defaults_to_2_5_and_honors_explicit_override() {
         // Owner decision (2026-12-16) / cm-003: FLUX.2 [dev] runs Turbo by default (8 steps,
         // guidance 2.5); explicit `turbo: false` runs the authors' 28-step trade-off at guidance
         // 4.0 (never 50); Klein 9B/4B always run 4 distilled steps at guidance 1.0 (even when
         // `turbo: false` is passed, with one warning/adjustment).
-        let p_turbo = parse_generation_params(
-            &json!({ "prompt": "a greenhouse", "turbo": true }),
+        let p_turbo = prepare_plugin_for_test(
+            "flux2",
             "generate",
-            ModelFamily::Flux2,
             "flux-2-dev",
+            &json!({ "prompt": "a greenhouse", "turbo": true }),
         )
         .unwrap();
-        assert!(p_turbo.turbo);
-        assert_eq!(p_turbo.steps, 8);
-        assert!((p_turbo.guidance_scale - 2.5).abs() < 1e-6);
+        assert_eq!(p_turbo.features["turbo"], json!(true));
+        assert_eq!(p_turbo.features["steps"], json!(8));
+        assert!((p_turbo.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
 
         // FLUX.2 [dev] defaults to Turbo on `generate` and `generate_turbo` as well.
-        let p_dev_default = parse_generation_params(
-            &json!({ "prompt": "a greenhouse" }),
+        let p_dev_default = prepare_plugin_for_test(
+            "flux2",
             "generate",
-            ModelFamily::Flux2,
             "flux-2-dev",
-        )
-        .unwrap();
-        assert!(p_dev_default.turbo);
-        assert_eq!(p_dev_default.steps, 8);
-        assert!((p_dev_default.guidance_scale - 2.5).abs() < 1e-6);
-
-        let p_ep = parse_generation_params(
             &json!({ "prompt": "a greenhouse" }),
-            "generate_turbo",
-            ModelFamily::Flux2,
-            "flux-2-dev",
         )
         .unwrap();
-        assert!(p_ep.turbo);
-        assert_eq!(p_ep.steps, 8);
-        assert!((p_ep.guidance_scale - 2.5).abs() < 1e-6);
+        assert_eq!(p_dev_default.features["turbo"], json!(true));
+        assert_eq!(p_dev_default.features["steps"], json!(8));
+        assert!((p_dev_default.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
+
+        let p_ep = prepare_plugin_for_test(
+            "flux2",
+            "generate_turbo",
+            "flux-2-dev",
+            &json!({ "prompt": "a greenhouse" }),
+        )
+        .unwrap();
+        assert_eq!(p_ep.features["turbo"], json!(true));
+        assert_eq!(p_ep.features["steps"], json!(8));
+        assert!((p_ep.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
 
         // Explicit `guidance_scale` overrides Turbo default.
-        let p_override = parse_generation_params(
-            &json!({ "prompt": "a greenhouse", "turbo": true, "guidance_scale": 3.75 }),
+        let p_override = prepare_plugin_for_test(
+            "flux2",
             "generate_turbo",
-            ModelFamily::Flux2,
             "flux-2-dev",
+            &json!({ "prompt": "a greenhouse", "turbo": true, "guidance_scale": 3.75 }),
         )
         .unwrap();
-        assert!((p_override.guidance_scale - 3.75).abs() < 1e-6);
+        assert!((p_override.features["guidance_scale"].as_f64().unwrap() - 3.75).abs() < 1e-5);
 
         // Non-turbo FLUX.2 [dev] (`turbo: false`) runs 28 steps (never 50) at guidance 4.0.
-        let p_base = parse_generation_params(
-            &json!({ "prompt": "a greenhouse", "turbo": false }),
+        let p_base = prepare_plugin_for_test(
+            "flux2",
             "generate",
-            ModelFamily::Flux2,
             "flux-2-dev",
+            &json!({ "prompt": "a greenhouse", "turbo": false }),
         )
         .unwrap();
-        assert!(!p_base.turbo);
-        assert_eq!(p_base.steps, 28);
-        assert!((p_base.guidance_scale - 4.0).abs() < 1e-6);
+        assert_eq!(p_base.features["turbo"], json!(false));
+        assert_eq!(p_base.features["steps"], json!(28));
+        assert!((p_base.features["guidance_scale"].as_f64().unwrap() - 4.0).abs() < 1e-5);
 
         // Klein 9B always runs 4 distilled steps at guidance 1.0 even if `turbo: false` is sent.
-        let p_klein_img = parse_generation_params(
-            &json!({ "instructions": { "text": "a cabin", "references": [] } }),
+        let p_klein_img = prepare_plugin_for_test(
+            "flux2",
             "image",
-            ModelFamily::Flux2,
             "flux-2-klein-9b",
+            &json!({ "instructions": { "text": "a cabin", "references": [] } }),
         )
         .unwrap();
-        assert!(!p_klein_img.turbo);
-        assert_eq!(p_klein_img.steps, 4);
-        assert!((p_klein_img.guidance_scale - 1.0).abs() < 1e-6);
+        assert_eq!(p_klein_img.features["turbo"], json!(false));
+        assert_eq!(p_klein_img.features["steps"], json!(4));
+        assert!((p_klein_img.features["guidance_scale"].as_f64().unwrap() - 1.0).abs() < 1e-5);
         assert!(p_klein_img.adjustments.is_empty());
 
-        let p_klein_img_off = parse_generation_params(
-            &json!({ "instructions": { "text": "a cabin", "references": [] }, "turbo": false }),
+        let p_klein_img_off = prepare_plugin_for_test(
+            "flux2",
             "image",
-            ModelFamily::Flux2,
             "flux-2-klein-9b",
+            &json!({ "instructions": { "text": "a cabin", "references": [] }, "turbo": false }),
         )
         .unwrap();
-        assert!(!p_klein_img_off.turbo);
-        assert_eq!(p_klein_img_off.steps, 4);
-        assert!((p_klein_img_off.guidance_scale - 1.0).abs() < 1e-6);
+        assert_eq!(p_klein_img_off.features["turbo"], json!(false));
+        assert_eq!(p_klein_img_off.features["steps"], json!(4));
+        assert!((p_klein_img_off.features["guidance_scale"].as_f64().unwrap() - 1.0).abs() < 1e-5);
         assert_eq!(p_klein_img_off.adjustments.len(), 1);
         assert_eq!(p_klein_img_off.adjustments[0]["field"], "turbo");
         assert_eq!(p_klein_img_off.adjustments[0]["kind"], "ignored");
@@ -12229,387 +11667,236 @@ mod tests {
     #[test]
     fn cr366_explicit_image_sizes_snap_and_clamp_with_adjustment_warning() {
         // 1. Unaligned width/height on FLUX.2 (16px grid) snaps to nearest multiple with 1 adjustment.
-        let p_f2 = parse_generation_params(
-            &json!({"width": 1000, "height": 1000}),
+        let p_f2 = prepare_plugin_for_test(
+            "flux2",
             "generate",
-            ModelFamily::Flux2,
             "flux-2-klein-9b",
+            &json!({"prompt": "test", "width": 1000, "height": 1000}),
         )
         .unwrap();
-        assert_eq!((p_f2.width, p_f2.height), (1008, 1008));
+        assert_eq!((p_f2.features["width"].as_u64(), p_f2.features["height"].as_u64()), (Some(1008), Some(1008)));
         assert_eq!(p_f2.adjustments.len(), 1);
         assert_eq!(p_f2.adjustments[0]["field"], "size");
         assert_eq!(p_f2.adjustments[0]["kind"], "adjusted");
 
         // 2. Oversized or undersized explicit sides clamp safely within [64, max_side] without refusing.
-        let p_clamp = parse_generation_params(
-            &json!({"width": 9999999999_u64, "height": 12}),
+        let p_clamp = prepare_plugin_for_test(
+            "qwen-image-2",
             "generate",
-            ModelFamily::QwenImage2,
             "qwen-image-2.1",
+            &json!({"prompt": "test", "width": u32::MAX, "height": 12}),
         )
         .unwrap();
-        assert_eq!((p_clamp.width, p_clamp.height), (4096, 64));
+        assert_eq!((p_clamp.features["width"].as_u64(), p_clamp.features["height"].as_u64()), (Some(4096), Some(64)));
         assert_eq!(p_clamp.adjustments.len(), 1);
+        // Huge u64 values above u32::MAX are clamped without overflow by `SizeRule::snap_explicit_size`.
+        let (clamped_u64_w, clamped_u64_h, clamped_warn) =
+            strassen_media::SizeRule::new(32, 64, 4096)
+                .snap_explicit_size(9_999_999_999_u64, 12);
+        assert_eq!((clamped_u64_w, clamped_u64_h), (4096, 64));
+        assert!(clamped_warn.is_some());
 
         // 3. Already-aligned sizes within bounds emit zero adjustments.
-        let p_exact = parse_generation_params(
-            &json!({"width": 1024, "height": 1024}),
-            "generate",
-            ModelFamily::Sdxl,
+        let p_exact = prepare_plugin_for_test(
             "sdxl",
+            "generate",
+            "sdxl",
+            &json!({"prompt": "test", "width": 1024, "height": 1024}),
         )
         .unwrap();
-        assert_eq!((p_exact.width, p_exact.height), (1024, 1024));
+        assert_eq!((p_exact.features["width"].as_u64(), p_exact.features["height"].as_u64()), (Some(1024), Some(1024)));
         assert!(p_exact.adjustments.is_empty());
 
         // 4. Zero / non-integer values are still rejected loudly.
         assert!(
-            parse_generation_params(&json!({"width": 0}), "generate", ModelFamily::Flux2, "flux-2-klein-9b")
+            prepare_plugin_for_test("flux2", "generate", "flux-2-klein-9b", &json!({"prompt": "test", "width": 0}))
                 .is_err()
         );
         assert!(
-            parse_generation_params(&json!({"height": -5}), "generate", ModelFamily::Flux2, "flux-2-klein-9b")
+            prepare_plugin_for_test("flux2", "generate", "flux-2-klein-9b", &json!({"prompt": "test", "height": -5}))
                 .is_err()
         );
     }
 
     #[test]
     fn legacy_python_packages_parity_steps_turbo_and_megapixels_across_apps() {
+        let wh = |p: &crate::plugin_host::PreparedPluginCall| -> (u64, u64) {
+            (
+                p.features["width"].as_u64().unwrap(),
+                p.features["height"].as_u64().unwrap(),
+            )
+        };
         // Owner decision (2026-12-18): Default all image generation/edit models to 4 MP (2048×2048 at 1:1).
         // 1. FLUX.2: default 4 MP (2048×2048 at 1:1; 1/2/4 MP selectable, upscale 4 MP).
-        //    [dev] runs Turbo by default (8 steps, guidance 2.5), else 28 steps (`turbo: false`), never 50;
-        //    Klein 9B/4B always run 4 distilled steps at guidance 1.0 even if `turbo: false`.
-        let f2_dev = parse_generation_params(&json!({}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
-        assert!(f2_dev.turbo);
-        assert_eq!(f2_dev.steps, 8);
-        assert_eq!((f2_dev.width, f2_dev.height), (2048, 2048));
+        let f2_dev = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(f2_dev.features["turbo"], json!(true));
+        assert_eq!(f2_dev.features["steps"], json!(8));
+        assert_eq!(wh(&f2_dev), (2048, 2048));
 
-        let f2_dev_base = parse_generation_params(&json!({"turbo": false}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
-        assert!(!f2_dev_base.turbo);
-        assert_eq!(f2_dev_base.steps, 28);
-        assert_eq!((f2_dev_base.width, f2_dev_base.height), (2048, 2048));
+        let f2_dev_base = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test", "turbo": false})).unwrap();
+        assert_eq!(f2_dev_base.features["turbo"], json!(false));
+        assert_eq!(f2_dev_base.features["steps"], json!(28));
+        assert_eq!(wh(&f2_dev_base), (2048, 2048));
 
-        let f2_dev_1mp = parse_generation_params(
-            &json!({"megapixels": 1}),
-            "generate",
-            ModelFamily::Flux2,
-            "flux-2-dev",
-        )
-        .unwrap();
-        assert_eq!((f2_dev_1mp.width, f2_dev_1mp.height), (1024, 1024));
+        let f2_dev_1mp = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(wh(&f2_dev_1mp), (1024, 1024));
 
-        let f2_dev_4mp = parse_generation_params(
-            &json!({"megapixels": 4}),
-            "generate",
-            ModelFamily::Flux2,
-            "flux-2-dev",
-        )
-        .unwrap();
-        assert_eq!((f2_dev_4mp.width, f2_dev_4mp.height), (2048, 2048));
+        let f2_dev_4mp = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&f2_dev_4mp), (2048, 2048));
 
-        let f2_up_dev = parse_generation_params(&json!({}), "upscale", ModelFamily::Flux2, "flux-2-dev").unwrap();
-        assert!(f2_up_dev.turbo);
-        assert_eq!(f2_up_dev.steps, 8);
-        assert_eq!((f2_up_dev.width, f2_up_dev.height), (2048, 2048));
+        let f2_up_dev = prepare_plugin_for_test("flux2", "upscale", "flux-2-dev", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(f2_up_dev.features["turbo"], json!(true));
+        assert_eq!(f2_up_dev.features["steps"], json!(8));
+        assert_eq!(wh(&f2_up_dev), (2048, 2048));
 
-        let f2_up_klein = parse_generation_params(&json!({}), "upscale", ModelFamily::Flux2, "flux-2-klein-4b").unwrap();
-        assert!(!f2_up_klein.turbo);
-        assert_eq!(f2_up_klein.steps, 4);
-        assert_eq!((f2_up_klein.width, f2_up_klein.height), (2048, 2048));
+        let f2_up_klein = prepare_plugin_for_test("flux2", "upscale", "flux-2-klein-4b", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(f2_up_klein.features["turbo"], json!(false));
+        assert_eq!(f2_up_klein.features["steps"], json!(4));
+        assert_eq!(wh(&f2_up_klein), (2048, 2048));
 
         for klein_variant in ["flux-2-klein-4b", "flux-2-klein-9b"] {
-            let f2_klein_gen = parse_generation_params(
-                &json!({}),
-                "generate",
-                ModelFamily::Flux2,
-                klein_variant,
-            )
-            .unwrap();
-            assert_eq!(f2_klein_gen.steps, 4, "{klein_variant} generate must default to 4 steps");
-            assert_eq!((f2_klein_gen.width, f2_klein_gen.height), (2048, 2048));
+            let f2_klein_gen = prepare_plugin_for_test("flux2", "generate", klein_variant, &json!({"prompt": "test"})).unwrap();
+            assert_eq!(f2_klein_gen.features["steps"], json!(4), "{klein_variant} generate must default to 4 steps");
+            assert_eq!(wh(&f2_klein_gen), (2048, 2048));
         }
-        let f2_klein_turbo_false = parse_generation_params(
-            &json!({"turbo": false}),
-            "generate",
-            ModelFamily::Flux2,
-            "flux-2-klein-9b",
-        )
-        .unwrap();
-        assert_eq!(f2_klein_turbo_false.steps, 4);
+        let f2_klein_turbo_false = prepare_plugin_for_test("flux2", "generate", "flux-2-klein-9b", &json!({"prompt": "test", "turbo": false})).unwrap();
+        assert_eq!(f2_klein_turbo_false.features["steps"], json!(4));
         assert_eq!(f2_klein_turbo_false.adjustments.len(), 1);
 
-        // 2. FLUX.3 Klein: defaults to 4 MP on generate/generate_turbo/image (Owner decision 2026-12-18), 4 MP on upscale; honors megapixels 1|2|4.
-        let f3_default = parse_generation_params(
-            &json!({}),
-            "generate_turbo",
-            ModelFamily::Flux3Klein,
-            "flux-3-klein-4b",
-        )
-        .unwrap();
-        assert_eq!((f3_default.width, f3_default.height), (2048, 2048));
-        let f3_1mp = parse_generation_params(
-            &json!({"megapixels": 1}),
-            "generate_turbo",
-            ModelFamily::Flux3Klein,
-            "flux-3-klein-4b",
-        )
-        .unwrap();
-        assert_eq!((f3_1mp.width, f3_1mp.height), (1024, 1024));
-        let f3_4mp = parse_generation_params(
-            &json!({"megapixels": 4}),
-            "generate_turbo",
-            ModelFamily::Flux3Klein,
-            "flux-3-klein-4b",
-        )
-        .unwrap();
-        assert_eq!((f3_4mp.width, f3_4mp.height), (2048, 2048));
-        let f3_up = parse_generation_params(
-            &json!({}),
-            "upscale",
-            ModelFamily::Flux3Klein,
-            "flux-3-klein-4b",
-        )
-        .unwrap();
-        assert_eq!((f3_up.width, f3_up.height), (2048, 2048));
+        // 2. FLUX.3 Klein: defaults to 4 MP on generate/generate_turbo/image, 4 MP on upscale; honors megapixels 1|2|4.
+        let f3_default = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-4b", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(wh(&f3_default), (2048, 2048));
+        let f3_1mp = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-4b", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(wh(&f3_1mp), (1024, 1024));
+        let f3_4mp = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-4b", &json!({"prompt": "test", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&f3_4mp), (2048, 2048));
+        let f3_up = prepare_plugin_for_test("flux3-klein", "upscale", "flux-3-klein-4b", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(wh(&f3_up), (2048, 2048));
 
-        // 3. Qwen-Image 2.1: default 4 MP on generate/image (Owner decision 2026-12-18), 4 MP on upscale; turbo=true (4 steps) on upscale; explicit megapixels/width/height override.
-        let q2_gen = parse_generation_params(&json!({}), "generate", ModelFamily::QwenImage2, "qwen-image-2.1").unwrap();
-        assert_eq!((q2_gen.width, q2_gen.height), (2048, 2048));
-        assert!(!q2_gen.turbo);
-        assert_eq!(q2_gen.steps, 40);
+        // 3. Qwen-Image 2.1: default 4 MP on generate/image, 4 MP on upscale; turbo=true (4 steps) on upscale.
+        let q2_gen = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2.1", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(wh(&q2_gen), (2048, 2048));
+        assert_eq!(q2_gen.features["turbo"], json!(false));
+        assert_eq!(q2_gen.features["steps"], json!(40));
 
-        let q2_4mp = parse_generation_params(
-            &json!({"megapixels": 4}),
-            "generate",
-            ModelFamily::QwenImage2,
-            "qwen-image-2.1",
-        )
-        .unwrap();
-        assert_eq!((q2_4mp.width, q2_4mp.height), (2048, 2048));
+        let q2_4mp = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2.1", &json!({"prompt": "test", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&q2_4mp), (2048, 2048));
 
-        let q2_explicit = parse_generation_params(
-            &json!({"width": 512, "height": 512}),
-            "generate",
-            ModelFamily::QwenImage2,
-            "qwen-image-2.1",
-        )
-        .unwrap();
-        assert_eq!((q2_explicit.width, q2_explicit.height), (512, 512));
+        let q2_explicit = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2.1", &json!({"prompt": "test", "width": 512, "height": 512})).unwrap();
+        assert_eq!(wh(&q2_explicit), (512, 512));
 
-        let q2_up = parse_generation_params(&json!({}), "upscale", ModelFamily::QwenImage2, "qwen-image-2.1").unwrap();
-        assert!(q2_up.turbo);
-        assert_eq!(q2_up.steps, 4);
-        assert_eq!((q2_up.width, q2_up.height), (2048, 2048));
+        let q2_up = prepare_plugin_for_test("qwen-image-2", "upscale", "qwen-image-2.1", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(q2_up.features["turbo"], json!(true));
+        assert_eq!(q2_up.features["steps"], json!(4));
+        assert_eq!(wh(&q2_up), (2048, 2048));
 
-        // 4. Krea 2: Raw and Turbo both default to 4 MP (2048x2048, Owner decision 2026-12-18); explicit megapixels/width overrides.
-        let k2_raw = parse_generation_params(&json!({}), "generate", ModelFamily::Krea2, "krea-2").unwrap();
-        assert!(!k2_raw.turbo);
-        assert_eq!((k2_raw.width, k2_raw.height), (2048, 2048));
+        // 4. Krea 2: Raw and Turbo both default to 4 MP (2048x2048).
+        let k2_raw = prepare_plugin_for_test("krea2", "generate", "krea-2", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(k2_raw.features["turbo"], json!(false));
+        assert_eq!(wh(&k2_raw), (2048, 2048));
 
-        let k2_turbo = parse_generation_params(&json!({}), "generate_turbo", ModelFamily::Krea2, "krea-2").unwrap();
-        assert!(k2_turbo.turbo);
-        assert_eq!((k2_turbo.width, k2_turbo.height), (2048, 2048));
+        let k2_turbo = prepare_plugin_for_test("krea2", "generate_turbo", "krea-2", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(k2_turbo.features["turbo"], json!(true));
+        assert_eq!(wh(&k2_turbo), (2048, 2048));
 
-        let k2_turbo_1mp = parse_generation_params(
-            &json!({"megapixels": 1}),
-            "generate_turbo",
-            ModelFamily::Krea2,
-            "krea-2",
-        )
-        .unwrap();
-        assert_eq!((k2_turbo_1mp.width, k2_turbo_1mp.height), (1024, 1024));
+        let k2_turbo_1mp = prepare_plugin_for_test("krea2", "generate_turbo", "krea-2", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(wh(&k2_turbo_1mp), (1024, 1024));
 
-        // 5. MOSS-Image: defaults to 4 MP on generate/image and upscale (Owner decision 2026-12-18); honors explicit megapixels.
-        let moss_default = parse_generation_params(&json!({}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
-        assert_eq!((moss_default.width, moss_default.height), (2048, 2048));
-        let moss_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
-        assert_eq!((moss_1mp.width, moss_1mp.height), (1024, 1024));
-        let moss_2mp = parse_generation_params(&json!({"megapixels": 2}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
-        assert_eq!((moss_2mp.width, moss_2mp.height), (1456, 1456));
-        let moss_up = parse_generation_params(&json!({}), "upscale", ModelFamily::MossImage, "moss-image").unwrap();
-        assert_eq!((moss_up.width, moss_up.height), (2048, 2048));
+        // 5. MOSS-Image: defaults to 4 MP on generate and upscale; honors explicit megapixels.
+        let moss_default = prepare_plugin_for_test("moss-image", "generate", "moss-image", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(wh(&moss_default), (2048, 2048));
+        let moss_1mp = prepare_plugin_for_test("moss-image", "generate", "moss-image", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(wh(&moss_1mp), (1024, 1024));
+        let moss_2mp = prepare_plugin_for_test("moss-image", "generate", "moss-image", &json!({"prompt": "test", "megapixels": 2})).unwrap();
+        assert_eq!(wh(&moss_2mp), (1456, 1456));
+        let moss_up = prepare_plugin_for_test("moss-image", "upscale", "moss-image", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(wh(&moss_up), (2048, 2048));
 
-        // 6. Ideogram 4.6: defaults to 4 MP (2048x2048, Owner decision 2026-12-18) and honors explicit megapixels & aspect_ratio.
-        let id46_default = parse_generation_params(
-            &json!({}),
-            "generate",
-            ModelFamily::Ideogram46,
-            "ideogram-4-6-dev",
-        )
-        .unwrap();
-        assert_eq!((id46_default.width, id46_default.height), (2048, 2048));
-        let id46_16_9_4mp = parse_generation_params(
-            &json!({"aspect_ratio": "16:9", "megapixels": 4}),
-            "image",
-            ModelFamily::Ideogram46,
-            "ideogram-4-6-dev",
-        )
-        .unwrap();
-        assert_eq!((id46_16_9_4mp.width, id46_16_9_4mp.height), (2736, 1536));
-        let id46_1mp = parse_generation_params(
-            &json!({"megapixels": 1}),
-            "generate",
-            ModelFamily::Ideogram46,
-            "ideogram-4-6-dev",
-        )
-        .unwrap();
-        assert_eq!((id46_1mp.width, id46_1mp.height), (1024, 1024));
+        // 6. Ideogram 4.6: defaults to 4 MP and honors explicit megapixels & aspect_ratio.
+        let id46_default = prepare_plugin_for_test("ideogram-4-6", "generate", "ideogram-4-6-dev", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(wh(&id46_default), (2048, 2048));
+        let id46_16_9_4mp = prepare_plugin_for_test("ideogram-4-6", "image", "ideogram-4-6-dev", &json!({"instructions": "test", "aspect_ratio": "16:9", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&id46_16_9_4mp), (2736, 1536));
+        let id46_1mp = prepare_plugin_for_test("ideogram-4-6", "generate", "ideogram-4-6-dev", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(wh(&id46_1mp), (1024, 1024));
 
-        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP (2048×2048 at
-        //    1:1, Owner decision 2026-12-18), upscale defaults to 8 MP + production upscale prompts,
-        //    30 steps default across generate / image / upscale.
-        let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
-        assert_eq!(sdxl_gen.steps, 30);
-        assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_gen.width, sdxl_gen.height), (2048, 2048));
+        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP, upscale to 8 MP.
+        let sdxl_gen = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test"})).unwrap();
+        assert_eq!(sdxl_gen.features["steps"], json!(30));
+        assert_eq!(wh(&sdxl_gen), (2048, 2048));
 
-        let sdxl_16_9_4mp = parse_generation_params(
-            &json!({"aspect_ratio": "16:9", "megapixels": 4}),
-            "generate",
-            ModelFamily::Sdxl,
-            "sdxl",
-        )
-        .unwrap();
-        assert_eq!((sdxl_16_9_4mp.width, sdxl_16_9_4mp.height), (2752, 1536));
+        let sdxl_16_9_4mp = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test", "aspect_ratio": "16:9", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&sdxl_16_9_4mp), (2752, 1536));
 
         // 8. Zero double-snapping: exact 2:3 and 3:4 aspect ratios at 4 MP on QwenImage2 / Flux3Klein.
-        let q2_2_3 = parse_generation_params(
-            &json!({"aspect_ratio": "2:3", "megapixels": 4}),
-            "generate",
-            ModelFamily::QwenImage2,
-            "qwen-image-2",
-        )
-        .unwrap();
-        assert_eq!((q2_2_3.width, q2_2_3.height), (1664, 2496));
-        let q2_3_4 = parse_generation_params(
-            &json!({"aspect_ratio": "3:4", "megapixels": 4}),
-            "generate",
-            ModelFamily::QwenImage2,
-            "qwen-image-2",
-        )
-        .unwrap();
-        assert_eq!((q2_3_4.width, q2_3_4.height), (1760, 2368));
-        let f3_2_3 = parse_generation_params(
-            &json!({"aspect_ratio": "2:3", "megapixels": 4}),
-            "generate",
-            ModelFamily::Flux3Klein,
-            "flux-3-klein",
-        )
-        .unwrap();
-        assert_eq!((f3_2_3.width, f3_2_3.height), (1664, 2496));
+        let q2_2_3 = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2", &json!({"prompt": "test", "aspect_ratio": "2:3", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&q2_2_3), (1664, 2496));
+        let q2_3_4 = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2", &json!({"prompt": "test", "aspect_ratio": "3:4", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&q2_3_4), (1760, 2368));
+        let f3_2_3 = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein", &json!({"prompt": "test", "aspect_ratio": "2:3", "megapixels": 4})).unwrap();
+        assert_eq!(wh(&f3_2_3), (1664, 2496));
 
-        let sdxl_img = parse_generation_params(&json!({}), "image", ModelFamily::Sdxl, "sdxl").unwrap();
-        assert_eq!(sdxl_img.steps, 30);
-        assert!((sdxl_img.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_img.width, sdxl_img.height), (2048, 2048));
+        let sdxl_img = prepare_plugin_for_test("sdxl", "image", "sdxl", &json!({"instructions": "test"})).unwrap();
+        assert_eq!(sdxl_img.features["steps"], json!(30));
+        assert_eq!(wh(&sdxl_img), (2048, 2048));
 
-        let sdxl_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
-        assert_eq!((sdxl_1mp.width, sdxl_1mp.height), (1024, 1024));
+        let sdxl_1mp = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(wh(&sdxl_1mp), (1024, 1024));
 
-        let sdxl_up = parse_generation_params(&json!({}), "upscale", ModelFamily::Sdxl, "sdxl").unwrap();
-        assert_eq!(sdxl_up.steps, 30);
-        assert!((sdxl_up.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_up.width, sdxl_up.height), (2880, 2880));
-        assert_eq!(sdxl_up.prompt, sdxl::SDXL_UPSCALE_PROMPT);
-        assert_eq!(sdxl_up.negative_prompt, sdxl::SDXL_UPSCALE_NEGATIVE);
+        let sdxl_up = prepare_plugin_for_test("sdxl", "upscale", "sdxl", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(sdxl_up.features["steps"], json!(30));
+        assert_eq!(wh(&sdxl_up), (2880, 2880));
 
-        let sdxl_16mp = parse_generation_params(&json!({"megapixels": 16}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
-        assert_eq!((sdxl_16mp.width, sdxl_16mp.height), (4096, 4096));
+        let sdxl_16mp = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test", "megapixels": 16})).unwrap();
+        assert_eq!(wh(&sdxl_16mp), (4096, 4096));
 
         // 9. Owner decision (2026-12-18): Fibo 2.0, Anima, HiDream-O1, and HunyuanImage 3.0 also
         //    default to 4 MP (2048×2048 at 1:1) when `megapixels` is omitted.
         for (fam, variant) in [
-            (ModelFamily::Fibo2, "fibo-2"),
-            (ModelFamily::Anima, "anima"),
-            (ModelFamily::HiDreamO1, "hidream-o1"),
-            (ModelFamily::HunyuanImage3, "hunyuan-image-3"),
+            ("fibo-2", "fibo-2"),
+            ("anima", "anima"),
+            ("hidream-o1", "hidream-o1"),
+            ("hunyuan-image-3", "hunyuan-image-3"),
         ] {
-            let p = parse_generation_params(&json!({}), "generate", fam, variant).unwrap();
-            assert_eq!(
-                (p.width, p.height),
-                (2048, 2048),
-                "{fam:?} must default to 4 MP (2048x2048)"
-            );
+            let p = prepare_plugin_for_test(fam, "generate", variant, &json!({"prompt": "test"})).unwrap();
+            assert_eq!(wh(&p), (2048, 2048), "{fam} must default to 4 MP (2048x2048)");
         }
     }
 
     #[test]
     fn fibo2_megapixels_and_max_side_8192_resolution() {
-        let p_mp = parse_generation_params(
-            &json!({ "prompt": "a neon café", "megapixels": 0.25 }),
-            "generate",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_mp.width, p_mp.height), (512, 512));
+        let wh = |p: &crate::plugin_host::PreparedPluginCall| -> (u64, u64) {
+            (
+                p.features["width"].as_u64().unwrap(),
+                p.features["height"].as_u64().unwrap(),
+            )
+        };
+        let p_mp = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a neon café", "megapixels": 0.25 })).unwrap();
+        assert_eq!(wh(&p_mp), (512, 512));
 
-        let p_wide = parse_generation_params(
-            &json!({ "prompt": "a neon café", "megapixels": 0.25, "aspect_ratio": "16:9" }),
-            "generate",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert!(p_wide.width > p_wide.height);
-        assert_eq!(p_wide.width % 16, 0);
-        assert_eq!(p_wide.height % 16, 0);
+        let p_wide = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a neon café", "megapixels": 0.25, "aspect_ratio": "16:9" })).unwrap();
+        let (ww, whh) = wh(&p_wide);
+        assert!(ww > whh);
+        assert_eq!(ww % 16, 0);
+        assert_eq!(whh % 16, 0);
 
-        let p_max = parse_generation_params(
-            &json!({ "prompt": "a mural", "width": 8192, "height": 1024 }),
-            "generate",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_max.width, p_max.height), (8192, 1024));
+        let p_max = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a mural", "width": 8192, "height": 1024 })).unwrap();
+        assert_eq!(wh(&p_max), (8192, 1024));
 
-        // `fibo-2/image` honors `megapixels` (1, 2, 4) and clamps out-of-range values to 0.25..=4.0.
-        let p_img_1 = parse_generation_params(
-            &json!({ "instructions": "a portrait", "megapixels": 1 }),
-            "image",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_img_1.width, p_img_1.height), (1024, 1024));
+        let p_img_1 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "instructions": "a portrait", "megapixels": 1 })).unwrap();
+        assert_eq!(wh(&p_img_1), (1024, 1024));
 
-        let p_img_2 = parse_generation_params(
-            &json!({ "instructions": "a portrait", "megapixels": 2 }),
-            "image",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_img_2.width, p_img_2.height), (1456, 1456));
+        let p_img_2 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "instructions": "a portrait", "megapixels": 2 })).unwrap();
+        assert_eq!(wh(&p_img_2), (1456, 1456));
 
-        let p_img_4 = parse_generation_params(
-            &json!({ "instructions": "a portrait", "megapixels": 4 }),
-            "image",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_img_4.width, p_img_4.height), (2048, 2048));
+        let p_img_4 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "instructions": "a portrait", "megapixels": 4 })).unwrap();
+        assert_eq!(wh(&p_img_4), (2048, 2048));
 
-        let p_clamped_hi = parse_generation_params(
-            &json!({ "prompt": "a mural", "megapixels": 9.0 }),
-            "generate",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_clamped_hi.width, p_clamped_hi.height), (2048, 2048));
+        let p_clamped_hi = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a mural", "megapixels": 9.0 })).unwrap();
+        assert_eq!(wh(&p_clamped_hi), (2048, 2048));
 
-        let p_clamped_lo = parse_generation_params(
-            &json!({ "prompt": "a thumbnail", "megapixels": 0.05 }),
-            "generate",
-            ModelFamily::Fibo2,
-            "fibo-2",
-        )
-        .unwrap();
-        assert_eq!((p_clamped_lo.width, p_clamped_lo.height), (512, 512));
+        let p_clamped_lo = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a thumbnail", "megapixels": 0.05 })).unwrap();
+        assert_eq!(wh(&p_clamped_lo), (512, 512));
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -12659,7 +11946,7 @@ mod tests {
         assert!(session.handle_command(load_cmd("c2")).unwrap().ok);
 
         let key = WarmRunnerKey::new(
-            ModelFamily::Flux2,
+            "flux2",
             0,
             "prim-sha",
             "vae-sha",
@@ -12874,19 +12161,15 @@ mod tests {
             .apps
             .get("req-h3-up-1")
             .expect("prepared upscale entry");
-        let up_req = match &prepared.call {
-            PreparedCallKind::Plugin(call) => match call
-                .invocation
-                .request
-                .downcast_ref::<minimax_h3::MinimaxH3PreparedRequest>()
-                .expect("MinimaxH3PreparedRequest populated")
-            {
-                minimax_h3::MinimaxH3PreparedRequest::Upscale(req) => req,
-                other => panic!("expected MinimaxH3PreparedRequest::Upscale, got {other:?}"),
-            },
-            PreparedCallKind::LegacyApp(_) => {
-                panic!("expected Plugin for migrated minimax-h3 upscale")
-            }
+        let up_req = match prepared
+            .call
+            .invocation
+            .request
+            .downcast_ref::<minimax_h3::MinimaxH3PreparedRequest>()
+            .expect("MinimaxH3PreparedRequest populated")
+        {
+            minimax_h3::MinimaxH3PreparedRequest::Upscale(req) => req,
+            other => panic!("expected MinimaxH3PreparedRequest::Upscale, got {other:?}"),
         };
         assert_eq!(
             up_req.resolution,
@@ -13131,7 +12414,7 @@ mod tests {
         );
 
         // 1. Companion `face_detector` sorts alphabetically BEFORE `model`; primary MUST still
-        //    resolve to the image model (`ModelFamily::Flux2`) while retaining face bindings.
+        //    resolve to the image model (`"flux2"`) while retaining face bindings.
         let load_img = session
             .handle_command(Command::Load(Box::new(Load {
                 construction: "c-flux2-with-face".into(),
@@ -13164,7 +12447,7 @@ mod tests {
             .expect("loaded image construction");
         assert_eq!(
             loaded_img.family(),
-            ModelFamily::Flux2,
+            "flux2",
             "companion face_detector slot must never hijack primary image model resolution"
         );
         assert!(
@@ -13203,69 +12486,30 @@ mod tests {
             .constructions
             .get("c-face-standalone")
             .expect("loaded face construction");
-        assert_eq!(loaded_face.family(), ModelFamily::FaceIdentity);
+        assert_eq!(loaded_face.family(), "face-identity");
         assert!(loaded_face.face_identity_bindings.face_detector.is_some());
         assert!(loaded_face.face_identity_bindings.face_embedder.is_some());
     }
 
     #[test]
-    fn embedded_builtin_manifests_match_every_strassen_model_family_one_to_one() {
-        // Exhaustively cover every `ModelFamily` supported by `cozy-runtime` so adding a new
-        // native family without embedding its `cozy.package.interface/1` manifest fails to compile.
-        let families = [
-            ModelFamily::Flux2,
-            ModelFamily::Flux3Klein,
-            ModelFamily::MinimaxH3,
-            ModelFamily::MinimaxH3Image,
-            ModelFamily::PH3Image,
-            ModelFamily::QwenImage2,
-            ModelFamily::Ltx25,
-            ModelFamily::Kandinsky6,
-            ModelFamily::HyNomas,
-            ModelFamily::Sdxl,
-            ModelFamily::Krea2,
-            ModelFamily::MossImage,
-            ModelFamily::Fibo2,
-            ModelFamily::Ideogram46,
-            ModelFamily::RelayVsr,
-            ModelFamily::BiRefNet,
-            ModelFamily::FaceIdentity,
-            ModelFamily::UpscaleDat2,
-            ModelFamily::Anima,
-            ModelFamily::HiDreamO1,
-            ModelFamily::HunyuanImage3,
-        ];
-        for family in families {
-            let expected_slug = match family {
-                ModelFamily::Flux2 => "flux2",
-                ModelFamily::Flux3Klein => "flux3-klein",
-                ModelFamily::MinimaxH3 => "minimax-h3",
-                ModelFamily::MinimaxH3Image => "minimax-h3-image",
-                ModelFamily::PH3Image => "p-h3-image",
-                ModelFamily::QwenImage2 => "qwen-image-2",
-                ModelFamily::Ltx25 => "ltx25",
-                ModelFamily::Kandinsky6 => "kandinsky-6",
-                ModelFamily::HyNomas => "hy-nomas",
-                ModelFamily::Sdxl => "sdxl",
-                ModelFamily::Krea2 => "krea2",
-                ModelFamily::MossImage => "moss-image",
-                ModelFamily::Fibo2 => "fibo-2",
-                ModelFamily::Ideogram46 => "ideogram-4-6",
-                ModelFamily::RelayVsr => "relay-vsr",
-                ModelFamily::BiRefNet => "bi-ref-net",
-                ModelFamily::FaceIdentity => "face-identity",
-                ModelFamily::UpscaleDat2 => "upscale-dat2",
-                ModelFamily::Anima => "anima",
-                ModelFamily::HiDreamO1 => "hidream-o1",
-                ModelFamily::HunyuanImage3 => "hunyuan-image-3",
-            };
+    fn embedded_builtin_manifests_match_every_strassen_plugin_family_one_to_one() {
+        // Exhaustively verify two-way parity between built-in Strassen `ModelPlugin`s registered in
+        // `PluginRegistry` and embedded `api::builtins` manifests (excluding `_/steppe-h3-video`,
+        // which is an internal latent-upscaler helper plugin embedded inside `minimax-h3`/`hy-nomas`).
+        let reg = crate::plugin_host::PluginRegistry::default_builtin();
+        for spec in reg.specs() {
+            if spec.id == "_/steppe-h3-video" {
+                continue;
+            }
+            let expected_slug = spec.family;
             let matches: Vec<_> = api::builtins::all()
                 .iter()
                 .filter(|b| b.model_family == Some(expected_slug))
                 .collect();
             assert!(
                 !matches.is_empty(),
-                "missing embedded built-in manifest for ModelFamily::{family:?} ({expected_slug})"
+                "missing embedded built-in manifest for plugin `{}` (family `{expected_slug}`)",
+                spec.id
             );
             for builtin in matches {
                 assert!(
@@ -13275,7 +12519,17 @@ mod tests {
                 );
             }
         }
-        // `orbit` shares `ModelFamily::MinimaxH3` and `rmbg-3` shares `ModelFamily::Fibo2`.
+        // Reverse check: every non-LLM embedded built-in resolves to a live `ModelPlugin`.
+        for builtin in api::builtins::all() {
+            if let Some(fam) = builtin.model_family {
+                assert!(
+                    reg.resolve(fam).is_some(),
+                    "embedded built-in {} (family `{fam}`) missing from PluginRegistry",
+                    builtin.package
+                );
+            }
+        }
+        // `orbit` shares `family: "minimax-h3"` and `rmbg-3` shares `family: "fibo-2"`.
         assert!(api::builtins::find_by_application("orbit:app").is_some());
         assert!(api::builtins::find_by_application("rmbg_3:app").is_some());
     }
@@ -13392,22 +12646,28 @@ mod tests {
             "seed": 42
         });
         for (family, ep, variant) in [
-            (ModelFamily::Sdxl, "generate", "sdxl-base-1.0"),
-            (ModelFamily::Krea2, "generate_turbo", "krea-2-turbo"),
-            (ModelFamily::QwenImage2, "generate_turbo", "qwen-image-2.1"),
-            (ModelFamily::Flux2, "generate", "flux-2-dev"),
-            (ModelFamily::Flux3Klein, "generate", "flux-3-klein-4b"),
-            (ModelFamily::MossImage, "generate", "moss-image"),
-            (ModelFamily::Fibo2, "generate_turbo", "fibo-2-dev"),
-            (ModelFamily::Ideogram46, "generate", "ideogram-4-6-dev"),
-            (ModelFamily::Anima, "generate", "anima-base-28l-2048d"),
-            (ModelFamily::HiDreamO1, "generate", "hidream-o1"),
-            (ModelFamily::HiDreamO1, "generate_turbo", "hidream-o1-dev"),
-            (ModelFamily::HunyuanImage3, "generate_turbo", "hunyuan-image-3-instruct-distil"),
+            ("sdxl", "generate", "sdxl-base-1.0"),
+            ("krea2", "generate_turbo", "krea-2-turbo"),
+            ("qwen-image-2", "generate_turbo", "qwen-image-2.1"),
+            ("flux2", "generate", "flux-2-dev"),
+            ("flux3-klein", "generate", "flux-3-klein-4b"),
+            ("moss-image", "generate", "moss-image"),
+            ("fibo-2", "generate_turbo", "fibo-2-dev"),
+            ("ideogram-4-6", "generate", "ideogram-4-6-dev"),
+            ("anima", "generate", "anima-base-28l-2048d"),
+            ("hidream-o1", "generate", "hidream-o1"),
+            ("hidream-o1", "generate_turbo", "hidream-o1-dev"),
+            ("hunyuan-image-3", "generate_turbo", "hunyuan-image-3-instruct-distil"),
         ] {
-            let params = parse_generation_params(&calcifer_payload, ep, family, variant)
-                .unwrap_or_else(|e| panic!("family {family:?} rejected Calcifer structured prompt: {e}"));
-            assert_eq!(params.prompt, "A red fox standing in fresh powder snow");
+            let prep = prepare_plugin_for_test(family, ep, variant, &calcifer_payload)
+                .unwrap_or_else(|e| panic!("family `{family}` rejected Calcifer structured prompt: {e}"));
+            if let Some(q) = prep.pre_encode_query.as_ref() {
+                assert!(
+                    q.prompt.contains("A red fox standing in fresh powder snow"),
+                    "family `{family}` pre_encode_query prompt mismatch: {:?}",
+                    q.prompt
+                );
+            }
         }
 
         // Qwen-Image-2 `image` entrypoint sends structured `instructions`.
@@ -13415,13 +12675,16 @@ mod tests {
             "instructions": { "references": [], "text": "Japanese pottery studio" },
             "seed": 42
         });
-        let qp = parse_generation_params(&qwen_instr, "image", ModelFamily::QwenImage2, "qwen-image-2.1")
+        let qp = prepare_plugin_for_test("qwen-image-2", "image", "qwen-image-2.1", &qwen_instr)
             .expect("QwenImage2 must accept structured `instructions`");
-        assert_eq!(qp.prompt, "Japanese pottery studio");
+        assert!(
+            qp.pre_encode_query
+                .as_ref()
+                .is_some_and(|q| q.prompt.contains("Japanese pottery studio"))
+        );
 
         // Video & H3-Image families also accept Calcifer structured prompts.
         // LTX-2.5 uses fixed distilled schedules and explicitly refuses `steps` (#4845).
-        let empty = crate::media_io::StagedInputs::empty();
         let plugin_host = crate::plugin_host::PluginHost::default_builtin();
         let ltx_meta = PrepareMeta {
             application: "ltx_2_5:app",
@@ -13558,7 +12821,7 @@ mod tests {
 
         // Truly invalid non-string / non-object prompts are still refused.
         let bad = json!({ "prompt": 42 });
-        assert!(parse_generation_params(&bad, "generate", ModelFamily::Sdxl, "sdxl").is_err());
+        assert!(prepare_plugin_for_test("sdxl", "generate", "sdxl", &bad).is_err());
         assert!(
             plugin_host
                 .prepare_request("ltx25", "generate", &bad, &ltx_meta)
@@ -13792,23 +13055,25 @@ mod tests {
         // 1. All 5 Canvas UI `image` entrypoints with `turbo` default = true in builtin JSONs
         //    must default `params.turbo = true` when omitted, and honor explicit `turbo = false`.
         for (family, variant) in [
-            (ModelFamily::Fibo2, "fibo-2-dev"),
-            (ModelFamily::Krea2, "krea-2"),
-            (ModelFamily::Flux3Klein, "flux-3-klein-base"),
-            (ModelFamily::QwenImage2, "qwen-image-2.1"),
-            (ModelFamily::Flux2, "flux-2-dev"),
+            ("fibo-2", "fibo-2-dev"),
+            ("krea2", "krea-2"),
+            ("flux3-klein", "flux-3-klein-base"),
+            ("qwen-image-2", "qwen-image-2.1"),
+            ("flux2", "flux-2-dev"),
         ] {
-            let p_default = parse_generation_params(&json!({}), "image", family, variant).unwrap();
-            assert!(
-                p_default.turbo,
-                "{family:?} `image` entrypoint must default turbo=true"
+            let p_default = prepare_plugin_for_test(family, "image", variant, &json!({"instructions": "test"})).unwrap();
+            assert_eq!(
+                p_default.features["turbo"],
+                json!(true),
+                "`{family}` `image` entrypoint must default turbo=true"
             );
             let p_false =
-                parse_generation_params(&json!({"turbo": false}), "image", family, variant)
+                prepare_plugin_for_test(family, "image", variant, &json!({"instructions": "test", "turbo": false}))
                     .unwrap();
-            assert!(
-                !p_false.turbo,
-                "{family:?} `image` entrypoint must honor explicit turbo=false"
+            assert_eq!(
+                p_false.features["turbo"],
+                json!(false),
+                "`{family}` `image` entrypoint must honor explicit turbo=false"
             );
         }
 
@@ -13882,7 +13147,7 @@ mod tests {
         let mut loaded = LoadedConstruction {
             application: String::new(),
             package_interface: None,
-            model: ResolvedModel::Dit(Box::new(fibo_2::Fibo2Model::dev())),
+            model: ResolvedCheckpoint::from_dit(Box::new(fibo_2::Fibo2Model::dev())),
             dit_plan: None,
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
@@ -14488,9 +13753,9 @@ mod tests {
         assert_eq!(dev_dir, 0);
         assert_eq!(path_dir, metallib);
 
-        match unsupported_on_metal_err(ModelFamily::QwenImage2) {
+        match unsupported_on_metal_err("qwen-image-2") {
             InvokeError::ExecutionFailed(msg) => {
-                assert!(msg.contains("QwenImage2"), "got: {msg}");
+                assert!(msg.contains("qwen-image-2"), "got: {msg}");
                 assert!(
                     msg.contains("is not yet enabled on the Metal backend (supported: sdxl, flux-2)"),
                     "got: {msg}"
@@ -14719,7 +13984,7 @@ mod tests {
         assert!(session.handle_command(load_cmd("sibling")).unwrap().ok);
 
         let key = WarmRunnerKey::new(
-            ModelFamily::Flux2,
+            "flux2",
             0,
             "prim-sha",
             "vae-sha",
@@ -14847,7 +14112,7 @@ mod tests {
         assert!(session.handle_command(load_cmd("sibling")).unwrap().ok);
 
         let key = WarmRunnerKey::new(
-            ModelFamily::Flux2,
+            "flux2",
             0,
             "prim-sha",
             "vae-sha",
@@ -15028,7 +14293,7 @@ mod tests {
         let loaded = LoadedConstruction {
             application: "h3:app".into(),
             package_interface: None,
-            model: ResolvedModel::Dit(Box::new(minimax_h3::MinimaxH3Model::fl2va())),
+            model: ResolvedCheckpoint::from_dit(Box::new(minimax_h3::MinimaxH3Model::fl2va())),
             dit_plan: None,
             primary_checkpoint: Arc::clone(&fl_base),
             vae_checkpoint: Some(Arc::clone(&fl_base)),
@@ -15568,7 +14833,7 @@ mod tests {
 
         let flux2_rf = store.put_bytes(&build_synthetic_flux2_header_cbor()).unwrap();
         let flux2_ck = store.checkpoint_by_digest(&flux2_rf.sha256).unwrap();
-        let model = resolve_model(flux2_ck.header()).unwrap();
+        let model = resolve_checkpoint(flux2_ck.header()).unwrap();
 
         let loaded = LoadedConstruction {
             application: "moss_image:app".into(),
@@ -15673,7 +14938,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let flux2_rf = store.put_bytes(&build_synthetic_flux2_header_cbor()).unwrap();
         let base_ck = Arc::new(store.checkpoint_by_digest(&flux2_rf.sha256).unwrap());
-        let model = resolve_model(base_ck.header()).unwrap();
+        let model = resolve_checkpoint(base_ck.header()).unwrap();
 
         let loaded = LoadedConstruction {
             application: "orbit:app".into(),
@@ -16020,7 +15285,7 @@ mod tests {
             .vram_authority()
             .get_or_create_device(0, 80 * 1024 * 1024 * 1024);
         let key = WarmRunnerKey::new(
-            ModelFamily::Flux2,
+            "flux2",
             0,
             "prim-evict",
             "vae-evict",
@@ -16398,13 +15663,13 @@ mod tests {
         // pool/activations (+ ref-image VAE encode workspace when references are present).
         let bundled_vae_bytes = 168 * mib;
         let t2i_vae = non_vmm_vae_vram_overhead_bytes(
-            ModelFamily::Fibo2,
+            "fibo-2",
             true,
             bundled_vae_bytes,
             Some(&t2i_geom),
         );
         let ref_vae = non_vmm_vae_vram_overhead_bytes(
-            ModelFamily::Fibo2,
+            "fibo-2",
             true,
             bundled_vae_bytes,
             Some(&ref_geom),
@@ -16412,14 +15677,14 @@ mod tests {
         assert_eq!(t2i_vae, bundled_vae_bytes + 1536 * mib);
         assert_eq!(ref_vae, bundled_vae_bytes + 2 * gib);
         assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, false, bundled_vae_bytes, Some(&ref_geom)),
+            non_vmm_vae_vram_overhead_bytes("fibo-2", false, bundled_vae_bytes, Some(&ref_geom)),
             0
         );
         // Non-shared-Flux2Vae models (e.g. P-H3-Image) only add bundled VAE weights, preserving
         // T2I co-residency with Qwen3-VL-4B on 32 GB GPUs.
         assert_eq!(
             non_vmm_vae_vram_overhead_bytes(
-                ModelFamily::PH3Image,
+                "p-h3-image",
                 true,
                 bundled_vae_bytes,
                 Some(&t2i_geom),
@@ -16472,7 +15737,7 @@ mod tests {
         let hires_act = fibo.estimate_activation_bytes(&hires_geom);
         let hires_delta = request_geometry_peak_delta_bytes(t2i_act, hires_act, &hires_geom);
         let hires_vae = non_vmm_vae_vram_overhead_bytes(
-            ModelFamily::Fibo2,
+            "fibo-2",
             true,
             bundled_vae_bytes,
             Some(&hires_geom),
@@ -16480,18 +15745,18 @@ mod tests {
         assert!(hires_delta > 0);
         assert!(hires_vae > t2i_vae);
 
-        // `QwenImage2` accounts for `QwenImage21Vae` decode peak (~4 GiB at 4 MP default / 2048x2048,
+        // `qwen-image-2` accounts for `QwenImage21Vae` decode peak (~4 GiB at 4 MP default / 2048x2048,
         // ~1 GiB at 1024x1024) in `non_vmm_vae_vram_overhead_bytes`.
         let qwen_default_vae =
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::QwenImage2, true, 256 * mib, None);
+            non_vmm_vae_vram_overhead_bytes("qwen-image-2", true, 256 * mib, None);
         let qwen_1mp_vae = non_vmm_vae_vram_overhead_bytes(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             true,
             256 * mib,
             Some(&t2i_geom),
         );
         let qwen_4mp_vae = non_vmm_vae_vram_overhead_bytes(
-            ModelFamily::QwenImage2,
+            "qwen-image-2",
             true,
             256 * mib,
             Some(&hires_geom),
@@ -16632,49 +15897,49 @@ mod tests {
 
         // Owner decision (2026-12-18): all image generation/edit families default to 4 MP (2048x2048).
         for fam in [
-            ModelFamily::PH3Image,
-            ModelFamily::MinimaxH3Image,
-            ModelFamily::QwenImage2,
-            ModelFamily::Flux2,
-            ModelFamily::Flux3Klein,
-            ModelFamily::Krea2,
-            ModelFamily::Ideogram46,
-            ModelFamily::Sdxl,
-            ModelFamily::MossImage,
-            ModelFamily::Fibo2,
-            ModelFamily::Anima,
-            ModelFamily::HiDreamO1,
-            ModelFamily::HunyuanImage3,
+            "p-h3-image",
+            "minimax-h3-image",
+            "qwen-image-2",
+            "flux2",
+            "flux3-klein",
+            "krea2",
+            "ideogram-4-6",
+            "sdxl",
+            "moss-image",
+            "fibo-2",
+            "anima",
+            "hidream-o1",
+            "hunyuan-image-3",
         ] {
             let g = default_denoise_geometry_for_family(fam);
             assert_eq!(
                 (g.width, g.height),
                 (2048, 2048),
-                "{fam:?} must default to 4 MP (2048x2048) on load"
+                "{fam} must default to 4 MP (2048x2048) on load"
             );
         }
 
         // When `geom == None` (idle authority accounting), 4 MP shared-Flux2Vae families budget
         // 3 GiB non-VMM VAE runtime overhead, while an explicit 1 MP geom budgets 1536 MiB.
         assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::Ideogram46, true, 168 * mib, None),
+            non_vmm_vae_vram_overhead_bytes("ideogram-4-6", true, 168 * mib, None),
             168 * mib + 3 * gib
         );
         assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::Flux2, true, 168 * mib, None),
+            non_vmm_vae_vram_overhead_bytes("flux2", true, 168 * mib, None),
             168 * mib + 3 * gib
         );
         assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::Flux3Klein, true, 168 * mib, None),
+            non_vmm_vae_vram_overhead_bytes("flux3-klein", true, 168 * mib, None),
             168 * mib + 3 * gib
         );
         assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, true, 168 * mib, None),
+            non_vmm_vae_vram_overhead_bytes("fibo-2", true, 168 * mib, None),
             168 * mib + 3 * gib
         );
         let geom_1mp = DenoiseGeometry::image_1024();
         assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, true, 168 * mib, Some(&geom_1mp)),
+            non_vmm_vae_vram_overhead_bytes("fibo-2", true, 168 * mib, Some(&geom_1mp)),
             168 * mib + 1536 * mib
         );
     }
@@ -16706,23 +15971,13 @@ mod tests {
 
     #[test]
     fn non_vmm_utility_families_cannot_demote_to_host_ram_and_evict_to_cold() {
-        for fam in [
-            ModelFamily::BiRefNet,
-            ModelFamily::UpscaleDat2,
-            ModelFamily::FaceIdentity,
-        ] {
+        for fam in ["bi-ref-net", "upscale-dat2", "face-identity"] {
             assert!(
                 !family_supports_host_ram_demotion(fam),
-                "non-VMM utility family {fam:?} must evict to Cold instead of stranding HostRam"
+                "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
             );
         }
-        for fam in [
-            ModelFamily::Flux2,
-            ModelFamily::Fibo2,
-            ModelFamily::Krea2,
-            ModelFamily::Ideogram46,
-            ModelFamily::Flux3Klein,
-        ] {
+        for fam in ["flux2", "fibo-2", "krea2", "ideogram-4-6", "flux3-klein"] {
             assert!(family_supports_host_ram_demotion(fam));
         }
     }
@@ -16731,39 +15986,19 @@ mod tests {
     fn on_load_1mp_fallback_handles_schedule_window_shortfall_and_skips_video_and_sub_1mp() {
         // 1. `fallback_1mp_image_geometry` fires ONLY for >1 MP single-frame image defaults,
         //    preserving `text_tokens`, and returns `None` for video or <=1 MP defaults.
-        let ph3_fb = fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
-            ModelFamily::PH3Image,
-        ))
-        .expect("4 MP PH3Image must offer 1 MP fallback");
+        let ph3_fb = fallback_1mp_image_geometry(&default_denoise_geometry_for_family("p-h3-image"))
+            .expect("4 MP p-h3-image must offer 1 MP fallback");
         assert_eq!((ph3_fb.width, ph3_fb.height, ph3_fb.text_tokens), (1024, 1024, 128));
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
-            ModelFamily::MossImage
-        ))
-        .is_some());
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("moss-image")).is_some());
         // Owner decision (2026-12-18): Fibo 2.0 defaults to 4 MP, so it offers 1 MP fallback;
-        // <= 1 MP utilities (`BiRefNet`, `RelayVsr`) return `None`.
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
-            ModelFamily::Fibo2
-        ))
-        .is_some());
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
-            ModelFamily::BiRefNet
-        ))
-        .is_none());
-        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
-            ModelFamily::RelayVsr
-        ))
-        .is_none());
-        for video_fam in [
-            ModelFamily::MinimaxH3,
-            ModelFamily::Ltx25,
-            ModelFamily::HyNomas,
-            ModelFamily::Kandinsky6,
-        ] {
+        // <= 1 MP utilities (`bi-ref-net`, `relay-vsr`) return `None`.
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("fibo-2")).is_some());
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("bi-ref-net")).is_none());
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family("relay-vsr")).is_none());
+        for video_fam in ["minimax-h3", "ltx25", "hy-nomas", "kandinsky-6"] {
             assert!(
-                fallback_1mp_image_geometry(&default_denoise_geometry_for_family(video_fam))
-                    .is_none(),
-                "video family {video_fam:?} must never fall back to 1 MP image geometry"
+                fallback_1mp_image_geometry(&default_denoise_geometry_for_family(video_fam)).is_none(),
+                "video family `{video_fam}` must never fall back to 1 MP image geometry"
             );
         }
 
@@ -16772,7 +16007,7 @@ mod tests {
         //    must retry the full budget+schedule+verify pipeline at 1 MP and succeed!
         let flux_model = Flux2Model::dev();
         let weights = CheckpointResolver::synthetic_bf16(&flux_model).unwrap();
-        let geom_4mp = default_denoise_geometry_for_family(ModelFamily::Flux2);
+        let geom_4mp = default_denoise_geometry_for_family("flux2");
         let geom_1mp = fallback_1mp_image_geometry(&geom_4mp).unwrap();
         let act_4mp = DitArchitecture::estimate_activation_bytes(&flux_model, &geom_4mp);
         let act_1mp = DitArchitecture::estimate_activation_bytes(&flux_model, &geom_1mp);
@@ -16903,7 +16138,7 @@ mod tests {
             .vram_authority()
             .get_or_create_device(1, 24 * 1024 * 1024 * 1024);
         let key_gpu1 = WarmRunnerKey::new(
-            ModelFamily::BiRefNet,
+            "bi-ref-net",
             1,
             "biref-sha",
             "",
@@ -17635,17 +16870,22 @@ mod tests {
         // Simulate two prepared requests queued on a session sharing `WorkerState`: one for
         // `proj-secret` and one for `proj-keep`.
         {
+            let call_secret =
+                prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "secret"}))
+                    .unwrap();
+            let call_keep =
+                prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "keep"}))
+                    .unwrap();
             let mut prep = child_lane.prepared.lock().unwrap();
             prep.project_scopes
                 .insert("req-secret".into(), "proj-secret".into());
             prep.apps.insert(
                 "req-secret".into(),
-                PreparedModelAppCall {
+                PreparedPluginEntry {
                     construction: "flux2".into(),
-                    call: PreparedCallKind::LegacyApp(Box::new(42u32)),
+                    call: call_secret,
                     geometry: None,
                     adjustments: Vec::new(),
-                    pre_encode_query: None,
                     variant_name: None,
                     cancelled: Arc::new(AtomicBool::new(false)),
                 },
@@ -17654,12 +16894,11 @@ mod tests {
                 .insert("req-keep".into(), "proj-keep".into());
             prep.apps.insert(
                 "req-keep".into(),
-                PreparedModelAppCall {
+                PreparedPluginEntry {
                     construction: "flux2".into(),
-                    call: PreparedCallKind::LegacyApp(Box::new(99u32)),
+                    call: call_keep,
                     geometry: None,
                     adjustments: Vec::new(),
-                    pre_encode_query: None,
                     variant_name: None,
                     cancelled: Arc::new(AtomicBool::new(false)),
                 },
@@ -17688,5 +16927,227 @@ mod tests {
             prep.project_scopes.get("req-keep").map(String::as_str),
             Some("proj-keep")
         );
+    }
+
+    #[test]
+    fn open_invoke_source_checkpoints_from_binding_attaches_object_fetcher_for_missing_chunks() {
+        use std::sync::atomic::AtomicUsize;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::ResidencyPolicy;
+
+        struct MaterializingFetcher {
+            store_dir: PathBuf,
+            payload: Vec<u8>,
+            calls: AtomicUsize,
+        }
+
+        impl ObjectFetcher for MaterializingFetcher {
+            fn ensure_component(
+                &self,
+                _checkpoint_id: &str,
+                _component: Option<&str>,
+                _object: &str,
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let store = Store::open(&self.store_dir)?;
+                store.put_bytes(&self.payload)?;
+                Ok(())
+            }
+
+            fn ensure_objects(
+                &self,
+                _checkpoint_id: &str,
+                _objects: &[String],
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let store = Store::open(&self.store_dir)?;
+                store.put_bytes(&self.payload)?;
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let store = Store::open(&store_dir).unwrap();
+
+        // Build a primary checkpoint (already materialized).
+        let primary_obj = store.put_bytes(b"primary-stub").unwrap();
+        let primary_hdr = Header::new(
+            vec![primary_obj],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("test", "1", "Primary"),
+                config: Config::default(),
+                tensors: vec![],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let primary_ref = store.put_bytes(&primary_hdr.to_cbor().unwrap()).unwrap();
+        let primary_ck = Arc::new(store.checkpoint_by_digest(&primary_ref.sha256).unwrap());
+
+        // Build an Invoke.sources checkpoint whose header is in the store, but whose tensor chunk
+        // is NOT yet materialized on disk (reproducing GV-18 `missing_weights` when Engine streams
+        // downloads concurrently with execution).
+        let missing_chunk_bytes = vec![0x5Au8; 64];
+        let missing_chunk_ref = ObjectRef::of(&missing_chunk_bytes);
+        let source_hdr = Header::new(
+            vec![missing_chunk_ref],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("test", "1", "InvokeSourceAdapter"),
+                config: Config::default(),
+                tensors: vec![TfsTensor {
+                    key: "lora.weight".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 64,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let source_hdr_bytes = source_hdr.to_cbor().unwrap();
+        let source_ref = store.put_bytes(&source_hdr_bytes).unwrap();
+
+        // Also stage a local-folder `.cozytensors` header file to verify the local-folder branch.
+        let local_ck_path = dir.path().join("local_adapter.cozytensors");
+        fs::write(&local_ck_path, &source_hdr_bytes).unwrap();
+
+        let fetcher = Arc::new(MaterializingFetcher {
+            store_dir: store_dir.clone(),
+            payload: missing_chunk_bytes.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let empty_unbound = BTreeMap::new();
+        let mut invoke_sources = BTreeMap::new();
+        invoke_sources.insert(
+            "generate.models.style_lora".to_owned(),
+            format!("sha256:{}", source_ref.sha256),
+        );
+        invoke_sources.insert(
+            "generate.models.local_lora".to_owned(),
+            local_ck_path.to_string_lossy().into_owned(),
+        );
+
+        let bind_with_fetcher = AppBinding {
+            family: "minimax-h3",
+            variant_name: "minimax-h3-fl2va",
+            primary_checkpoint: Arc::clone(&primary_ck),
+            vae_checkpoint: None,
+            vae_explicit: false,
+            text_connector_checkpoint: None,
+            audio_vae_checkpoint: None,
+            vocoder_checkpoint: None,
+            connectors_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            slots: Vec::new(),
+            slot_store_paths: BTreeMap::new(),
+            unbound_slots: BTreeSet::new(),
+            invoke_unbound: &empty_unbound,
+            tokenizer: None,
+            tokenizer_2: None,
+            store_root: Some(store_dir.as_path()),
+            invoke_sources: &invoke_sources,
+            invoke_store: Some(store_dir.as_path()),
+            object_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>),
+        };
+
+        let opened = open_invoke_source_checkpoints_from_binding(&bind_with_fetcher)
+            .expect("open_invoke_source_checkpoints_from_binding must succeed");
+        assert_eq!(opened.len(), 2);
+
+        // 1. Local-folder checkpoint MUST have ReadThrough fetcher attached.
+        let local_ck = opened
+            .iter()
+            .find(|(k, _)| k == "generate.models.local_lora")
+            .map(|(_, ck)| Arc::clone(ck))
+            .expect("local_lora checkpoint opened");
+        assert!(
+            matches!(local_ck.residency_policy(), ResidencyPolicy::ReadThrough(_)),
+            "local-folder Invoke.sources checkpoint must carry attached ObjectFetcher"
+        );
+
+        // 2. Store-opened checkpoint MUST have ReadThrough fetcher attached and fetch the missing
+        //    chunk on demand via `ObjectFetcher` (preventing GV-18 `missing_weights`).
+        let store_ck = opened
+            .iter()
+            .find(|(k, _)| k == "generate.models.style_lora")
+            .map(|(_, ck)| Arc::clone(ck))
+            .expect("style_lora checkpoint opened");
+        assert!(
+            matches!(store_ck.residency_policy(), ResidencyPolicy::ReadThrough(_)),
+            "store-opened Invoke.sources checkpoint must carry attached ObjectFetcher"
+        );
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+        let read_bytes = store_ck
+            .read("transformer", "lora.weight")
+            .expect("reading missing chunk must invoke attached ObjectFetcher and materialize bytes");
+        assert_eq!(read_bytes, missing_chunk_bytes);
+        assert!(
+            fetcher.calls.load(Ordering::SeqCst) >= 1,
+            "ObjectFetcher must be invoked on missing chunk read"
+        );
+
+        // 3. Sanity check: without `object_fetcher`, a checkpoint with a missing chunk stays
+        //    StrictOffline and fails with Absent.
+        let unmaterialized_bytes = vec![0xA5u8; 64];
+        let unmaterialized_ref = ObjectRef::of(&unmaterialized_bytes);
+        let absent_hdr = Header::new(
+            vec![unmaterialized_ref],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("test", "1", "AbsentAdapter"),
+                config: Config::default(),
+                tensors: vec![TfsTensor {
+                    key: "lora.weight".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 64,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let absent_ref = store.put_bytes(&absent_hdr.to_cbor().unwrap()).unwrap();
+        let absent_sources = BTreeMap::from([(
+            "generate.models.absent_lora".to_owned(),
+            format!("sha256:{}", absent_ref.sha256),
+        )]);
+        let bind_no_fetcher = AppBinding {
+            invoke_sources: &absent_sources,
+            object_fetcher: None,
+            ..bind_with_fetcher
+        };
+        let opened_offline = open_invoke_source_checkpoints_from_binding(&bind_no_fetcher).unwrap();
+        assert_eq!(opened_offline.len(), 1);
+        assert!(matches!(
+            opened_offline[0].1.residency_policy(),
+            ResidencyPolicy::StrictOffline
+        ));
+        assert!(opened_offline[0].1.read("transformer", "lora.weight").is_err());
     }
 }

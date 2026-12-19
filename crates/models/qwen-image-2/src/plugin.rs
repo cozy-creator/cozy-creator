@@ -7,6 +7,8 @@
 //! `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every advertised field is guaranteed to
 //! be consumed.
 
+#![forbid(unsafe_code)]
+
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;

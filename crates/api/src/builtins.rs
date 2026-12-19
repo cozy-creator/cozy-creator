@@ -57,7 +57,7 @@ pub struct BuiltinPackage {
     pub summary: &'static str,
     /// Native runtime that executes this package.
     pub runtime: BuiltinRuntime,
-    /// Matching `cozy_runtime::ModelFamily` kebab-case name, when backed by a Strassen family.
+    /// Canonical Strassen model family slug (`ModelSpec::family`), when backed by a Strassen plugin.
     pub model_family: Option<&'static str>,
     /// Single-source-of-truth [`ModelSpec`] from [`cozy_model_catalog::CATALOG`].
     pub spec: &'static ModelSpec,
