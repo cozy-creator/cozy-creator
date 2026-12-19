@@ -2023,6 +2023,472 @@ pub fn ggml_get_rows(
     ))
 }
 
+/// Graph-capturable device-indexed KV scatter (`strassen_ggml_kv_scatter`, `cr-401` M2C):
+/// reads live token positions `d_pos` (`I32`, first `n_seqs * n_q` elements) directly on GPU and
+/// scatters FP32 `k_src`/`v_src` (`[n_seqs, n_q, n_head_kv, head_dim]`) into fixed-VA
+/// `k_cache`/`v_cache` (`[n_seqs, n_head_kv, kv_capacity, row_storage_elems]`), encoding on-the-fly
+/// to `F16`, `Bf16`, `F8E4m3`, `Q8_0`, or `Q4_0` with optional sliding-window ring modulo (`is_ring`).
+///
+/// On CPU, runs a bit-identical reference mirror so unit tests can verify every format & bound.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_kv_scatter(
+    ctx: &StepCtx,
+    k_src: &Tensor,
+    v_src: &Tensor,
+    d_pos: &Tensor,
+    k_cache: &mut Tensor,
+    v_cache: &mut Tensor,
+    kv_type: GgmlType,
+    n_seqs: usize,
+    n_q: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    kv_capacity: usize,
+    is_ring: bool,
+) -> Result<()> {
+    require_contiguous(k_src, "k_src")?;
+    require_contiguous(v_src, "v_src")?;
+    require_contiguous(d_pos, "d_pos")?;
+    require_contiguous(k_cache, "k_cache")?;
+    require_contiguous(v_cache, "v_cache")?;
+    if !kv_type.is_fattn_kv() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_kv_scatter unsupported kv_type {kv_type:?}"
+        )));
+    }
+    if k_src.dtype() != DType::F32 || v_src.dtype() != DType::F32 || d_pos.dtype() != DType::I32 {
+        return Err(Error::Config(
+            "nn::ggml_kv_scatter expects F32 k_src/v_src and I32 d_pos".into(),
+        ));
+    }
+    if n_seqs == 0 || n_q == 0 || n_head_kv == 0 || head_dim == 0 || kv_capacity == 0 {
+        return Err(Error::Config(format!(
+            "nn::ggml_kv_scatter invalid dims n_seqs={n_seqs}, n_q={n_q}, n_head_kv={n_head_kv}, head_dim={head_dim}, kv_capacity={kv_capacity}"
+        )));
+    }
+    let row_bytes = kv_type.row_bytes(head_dim)?;
+    let expected_src = n_seqs
+        .checked_mul(n_q)
+        .and_then(|v| v.checked_mul(n_head_kv))
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| Error::Config("nn::ggml_kv_scatter src size overflow".into()))?;
+    if k_src.numel() < expected_src || v_src.numel() < expected_src {
+        return Err(Error::Config(format!(
+            "nn::ggml_kv_scatter k_src/v_src numel ({}, {}) < required {expected_src}",
+            k_src.numel(),
+            v_src.numel()
+        )));
+    }
+    if d_pos.numel() < n_seqs * n_q {
+        return Err(Error::Config(format!(
+            "nn::ggml_kv_scatter d_pos numel {} < required {}",
+            d_pos.numel(),
+            n_seqs * n_q
+        )));
+    }
+    let expected_cache_bytes = n_seqs
+        .checked_mul(n_head_kv)
+        .and_then(|v| v.checked_mul(kv_capacity))
+        .and_then(|v| v.checked_mul(row_bytes))
+        .ok_or_else(|| Error::Config("nn::ggml_kv_scatter cache size overflow".into()))?;
+    if k_cache.byte_len() < expected_cache_bytes || v_cache.byte_len() < expected_cache_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_kv_scatter cache bytes ({}, {}) < required {expected_cache_bytes}",
+            k_cache.byte_len(),
+            v_cache.byte_len()
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_kv_scatter(
+            cuda.resolve_va(k_src)?,
+            cuda.resolve_va(v_src)?,
+            cuda.resolve_va(d_pos)?,
+            cuda.resolve_va(k_cache)?,
+            cuda.resolve_va(v_cache)?,
+            kv_type.as_raw(),
+            to_i32(n_seqs, "n_seqs")?,
+            to_i32(n_q, "n_q")?,
+            to_i32(n_head_kv, "n_head_kv")?,
+            to_i32(head_dim, "head_dim")?,
+            to_i32(kv_capacity, "kv_capacity")?,
+            is_ring,
+            cuda.compute_stream(),
+        );
+    }
+
+    // Exact CPU reference mirror matching `strassen_ggml_kv_scatter_*_kernel`.
+    let k_vals = ctx.engine().read_tensor_f32_cpu(k_src)?;
+    let v_vals = ctx.engine().read_tensor_f32_cpu(v_src)?;
+    let pos_raw = ctx.engine().download_tensor_bytes(d_pos)?;
+    let mut k_bytes = ctx.engine().download_tensor_bytes(k_cache)?;
+    let mut v_bytes = ctx.engine().download_tensor_bytes(v_cache)?;
+    let cap_i32 = i32::try_from(kv_capacity)
+        .map_err(|_| Error::Config("kv_capacity overflows i32".into()))?;
+
+    for s in 0..n_seqs {
+        for t in 0..n_q {
+            let p_idx = s * n_q + t;
+            let raw_pos = i32::from_le_bytes([
+                pos_raw[p_idx * 4],
+                pos_raw[p_idx * 4 + 1],
+                pos_raw[p_idx * 4 + 2],
+                pos_raw[p_idx * 4 + 3],
+            ]);
+            if raw_pos < 0 {
+                continue;
+            }
+            let phys_pos = if is_ring { raw_pos % cap_i32 } else { raw_pos };
+            if phys_pos < 0 || phys_pos >= cap_i32 {
+                continue;
+            }
+            let phys = phys_pos as usize;
+            for h in 0..n_head_kv {
+                let src_off = ((s * n_q + t) * n_head_kv + h) * head_dim;
+                let dst_off = ((s * n_head_kv + h) * kv_capacity + phys) * row_bytes;
+                encode_kv_row_cpu(
+                    kv_type,
+                    &k_vals[src_off..src_off + head_dim],
+                    &mut k_bytes[dst_off..dst_off + row_bytes],
+                );
+                encode_kv_row_cpu(
+                    kv_type,
+                    &v_vals[src_off..src_off + head_dim],
+                    &mut v_bytes[dst_off..dst_off + row_bytes],
+                );
+            }
+        }
+    }
+    ctx.engine().upload_into_tensor_bytes(k_cache, &k_bytes)?;
+    ctx.engine().upload_into_tensor_bytes(v_cache, &v_bytes)?;
+    Ok(())
+}
+
+/// Graph-capturable Qwen4Exp QSA sparse indexer update + top-k FP16 mask builder
+/// (`strassen_ggml_qsa_sparse_mask`, `cr-401` M2C).
+///
+/// Scatters `ik` (`[m, indexer_dim]`) into `key_cache` (`[kv_capacity, indexer_dim]`) at GPU
+/// positions `d_pos[0..m]`, updates completed mean-pooled blocks in `pooled_keys`
+/// (`[kv_capacity.div_ceil(pool_size), indexer_dim]`), and when `mask_f16_out` is `Some`,
+/// scores `iq` (`[m, indexer_dim]`) against all complete pooled keys and writes the exact causal
+/// top-`top_k_blocks` FP16 mask (`[1, m, kv_capacity]`, `0.0` allowed / `-inf` masked).
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_qsa_sparse_mask(
+    ctx: &StepCtx,
+    iq: Option<&Tensor>,
+    ik: &Tensor,
+    d_pos: &Tensor,
+    key_cache: &mut Tensor,
+    pooled_keys: &mut Tensor,
+    mask_f16_out: Option<&mut Tensor>,
+    m: usize,
+    indexer_dim: usize,
+    pool_size: usize,
+    top_k_blocks: usize,
+    kv_capacity: usize,
+) -> Result<()> {
+    require_contiguous(ik, "ik")?;
+    require_contiguous(d_pos, "d_pos")?;
+    require_contiguous(key_cache, "key_cache")?;
+    require_contiguous(pooled_keys, "pooled_keys")?;
+    if ik.dtype() != DType::F32
+        || d_pos.dtype() != DType::I32
+        || key_cache.dtype() != DType::F32
+        || pooled_keys.dtype() != DType::F32
+    {
+        return Err(Error::Config(
+            "nn::ggml_qsa_sparse_mask expects F32 ik/key_cache/pooled_keys and I32 d_pos".into(),
+        ));
+    }
+    if m == 0 || indexer_dim == 0 || pool_size == 0 || top_k_blocks == 0 || kv_capacity == 0 {
+        return Err(Error::Config(format!(
+            "nn::ggml_qsa_sparse_mask invalid dims m={m}, indexer_dim={indexer_dim}, pool_size={pool_size}, top_k_blocks={top_k_blocks}, kv_capacity={kv_capacity}"
+        )));
+    }
+    let num_pools = kv_capacity.div_ceil(pool_size);
+    if ik.numel() < m * indexer_dim
+        || d_pos.numel() < m
+        || key_cache.numel() < kv_capacity * indexer_dim
+        || pooled_keys.numel() < num_pools * indexer_dim
+    {
+        return Err(Error::Config(
+            "nn::ggml_qsa_sparse_mask buffer smaller than required".into(),
+        ));
+    }
+    if let Some(ref mask) = mask_f16_out {
+        require_contiguous(mask, "mask_f16_out")?;
+        if mask.dtype() != DType::Fp16 || mask.numel() < m * kv_capacity {
+            return Err(Error::Config(
+                "nn::ggml_qsa_sparse_mask mask_f16_out must be Fp16 with at least m * kv_capacity elems".into(),
+            ));
+        }
+        let iq_t = iq.ok_or_else(|| {
+            Error::Config("nn::ggml_qsa_sparse_mask requires iq when mask_f16_out is Some".into())
+        })?;
+        require_contiguous(iq_t, "iq")?;
+        if iq_t.dtype() != DType::F32 || iq_t.numel() < m * indexer_dim {
+            return Err(Error::Config(
+                "nn::ggml_qsa_sparse_mask iq must be F32 with at least m * indexer_dim elems".into(),
+            ));
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let iq_va = match iq {
+            Some(t) => Some(cuda.resolve_va(t)?),
+            None => None,
+        };
+        let mask_va = match mask_f16_out {
+            Some(ref t) => Some(cuda.resolve_va(t)?),
+            None => None,
+        };
+        return cuda.ops().ggml_qsa_sparse_mask(
+            iq_va,
+            cuda.resolve_va(ik)?,
+            cuda.resolve_va(d_pos)?,
+            cuda.resolve_va(key_cache)?,
+            cuda.resolve_va(pooled_keys)?,
+            mask_va,
+            to_i32(m, "m")?,
+            to_i32(indexer_dim, "indexer_dim")?,
+            to_i32(pool_size, "pool_size")?,
+            to_i32(top_k_blocks, "top_k_blocks")?,
+            to_i32(kv_capacity, "kv_capacity")?,
+            cuda.compute_stream(),
+        );
+    }
+
+    // Exact CPU reference mirror matching `strassen_qsa_*_kernel`.
+    let ik_vals = ctx.engine().read_tensor_f32_cpu(ik)?;
+    let pos_raw = ctx.engine().download_tensor_bytes(d_pos)?;
+    let mut kc_vals = ctx.engine().read_tensor_f32_cpu(key_cache)?;
+    let mut pk_vals = ctx.engine().read_tensor_f32_cpu(pooled_keys)?;
+    let mut positions = Vec::with_capacity(m);
+    for t in 0..m {
+        positions.push(i32::from_le_bytes([
+            pos_raw[t * 4],
+            pos_raw[t * 4 + 1],
+            pos_raw[t * 4 + 2],
+            pos_raw[t * 4 + 3],
+        ]));
+    }
+    for (t, &pos) in positions.iter().enumerate() {
+        if pos >= 0 && (pos as usize) < kv_capacity {
+            let dst = (pos as usize) * indexer_dim;
+            let src = t * indexer_dim;
+            kc_vals[dst..dst + indexer_dim].copy_from_slice(&ik_vals[src..src + indexer_dim]);
+        }
+    }
+    let inv_pool = 1.0_f32 / (pool_size as f32);
+    for &pos in &positions {
+        if pos >= 0 && (pos as usize) < kv_capacity && ((pos as usize) + 1).is_multiple_of(pool_size) {
+            let p = (pos as usize) / pool_size;
+            let start = p * pool_size;
+            for c in 0..indexer_dim {
+                let mut sum = 0.0_f32;
+                for j in 0..pool_size {
+                    sum += kc_vals[(start + j) * indexer_dim + c];
+                }
+                pk_vals[p * indexer_dim + c] = sum * inv_pool;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(key_cache, &kc_vals)?;
+    ctx.engine().write_tensor_f32_cpu(pooled_keys, &pk_vals)?;
+
+    if let (Some(iq_t), Some(mask_t)) = (iq, mask_f16_out) {
+        let iq_vals = ctx.engine().read_tensor_f32_cpu(iq_t)?;
+        let zero_h = 0x0000u16.to_le_bytes();
+        let neg_inf_h = 0xFC00u16.to_le_bytes();
+        let mut mask_bytes = vec![0u8; mask_t.byte_len()];
+        for (t, &raw_pos) in positions.iter().enumerate() {
+            let row_byte_off = t * kv_capacity * 2;
+            if raw_pos < 0 {
+                for k in 0..kv_capacity {
+                    mask_bytes[row_byte_off + k * 2..row_byte_off + k * 2 + 2]
+                        .copy_from_slice(&neg_inf_h);
+                }
+                continue;
+            }
+            let cur_abs = (raw_pos as usize).min(kv_capacity - 1);
+            let my_pool = cur_abs / pool_size;
+            let num_complete = ((cur_abs + 1) / pool_size).min(num_pools);
+            let iq_row = &iq_vals[t * indexer_dim..(t + 1) * indexer_dim];
+            let mut scores = Vec::with_capacity(num_complete);
+            for p in 0..num_complete {
+                let pk_row = &pk_vals[p * indexer_dim..(p + 1) * indexer_dim];
+                let dot: f32 = iq_row.iter().zip(pk_row.iter()).map(|(&a, &b)| a * b).sum();
+                scores.push(dot);
+            }
+            let eff_top_k = top_k_blocks.max(1);
+            let mut selected = vec![false; num_complete];
+            for p in 0..num_complete {
+                let my_score = scores[p];
+                let mut rank = 0usize;
+                for (q, &sq) in scores.iter().enumerate() {
+                    if sq > my_score || (sq == my_score && q < p) {
+                        rank += 1;
+                    }
+                }
+                if rank < eff_top_k {
+                    selected[p] = true;
+                }
+            }
+            for k in 0..kv_capacity {
+                let pk = k / pool_size;
+                let allow = k <= cur_abs && (pk == my_pool || (pk < num_complete && selected[pk]));
+                let bits = if allow { &zero_h } else { &neg_inf_h };
+                mask_bytes[row_byte_off + k * 2..row_byte_off + k * 2 + 2].copy_from_slice(bits);
+            }
+        }
+        ctx.engine().upload_into_tensor_bytes(mask_t, &mask_bytes)?;
+    }
+    Ok(())
+}
+
+fn encode_kv_row_cpu(kv_type: GgmlType, src: &[f32], dst: &mut [u8]) {
+    match kv_type {
+        GgmlType::F16 => {
+            for (i, &v) in src.iter().enumerate() {
+                dst[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16_bits_cpu(v).to_le_bytes());
+            }
+        }
+        GgmlType::Bf16 => {
+            for (i, &v) in src.iter().enumerate() {
+                dst[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16_bits_cpu(v).to_le_bytes());
+            }
+        }
+        GgmlType::F8E4m3 => {
+            for (i, &v) in src.iter().enumerate() {
+                dst[i] = f32_to_fp8_e4m3fn_cpu(v);
+            }
+        }
+        GgmlType::Q8_0 => {
+            let n_blocks = src.len() / 32;
+            for b in 0..n_blocks {
+                let block = &src[b * 32..(b + 1) * 32];
+                let amax = block.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+                let d = amax / 127.0_f32;
+                let inv_d = if d > 0.0 { 1.0_f32 / d } else { 0.0_f32 };
+                let out = &mut dst[b * 34..(b + 1) * 34];
+                out[0..2].copy_from_slice(&f32_to_f16_bits_cpu(d).to_le_bytes());
+                for (i, &v) in block.iter().enumerate() {
+                    let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
+                    out[2 + i] = q as u8;
+                }
+            }
+        }
+        GgmlType::Q4_0 => {
+            let n_blocks = src.len() / 32;
+            for b in 0..n_blocks {
+                let block = &src[b * 32..(b + 1) * 32];
+                let mut max_abs = 0.0_f32;
+                let mut signed_max = 0.0_f32;
+                for &v in block {
+                    if v.abs() > max_abs {
+                        max_abs = v.abs();
+                        signed_max = v;
+                    }
+                }
+                let d = signed_max / -8.0_f32;
+                let inv_d = if d != 0.0 { 1.0_f32 / d } else { 0.0_f32 };
+                let out = &mut dst[b * 18..(b + 1) * 18];
+                out[0..2].copy_from_slice(&f32_to_f16_bits_cpu(d).to_le_bytes());
+                for j in 0..16 {
+                    let q0 = ((block[j] * inv_d + 8.5_f32).floor() as i32).clamp(0, 15) as u8;
+                    let q1 = ((block[j + 16] * inv_d + 8.5_f32).floor() as i32).clamp(0, 15) as u8;
+                    out[2 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn f32_to_bf16_bits_cpu(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if v.is_nan() {
+        return 0x7FC0;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
+#[inline]
+fn f32_to_f16_bits_cpu(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant != 0 {
+            sign | 0x7E00
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - new_exp);
+        let half_m = (m + 0x0000_1000) >> 13;
+        return sign | (half_m as u16);
+    }
+    let rounded_mant = mant + 0x0000_1000;
+    if rounded_mant >= 0x0080_0000 {
+        let e = new_exp + 1;
+        if e >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((e as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | ((rounded_mant >> 13) as u16)
+}
+
+#[inline]
+fn f32_to_fp8_e4m3fn_cpu(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7F;
+    }
+    let sign: u8 = if v.is_sign_negative() { 0x80 } else { 0x00 };
+    let a = v.abs().min(448.0_f32);
+    if a == 0.0 {
+        return sign;
+    }
+    let bits = a.to_bits();
+    let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant_f32 = bits & 0x007F_FFFF;
+    let exp_fp8 = exp_f32 + 7;
+    if exp_fp8 <= 0 {
+        let m = (a * 512.0_f32).round().clamp(0.0, 7.0) as u8;
+        return sign | m;
+    }
+    if exp_fp8 >= 15 {
+        let m = ((mant_f32 + 0x0008_0000) >> 20).min(6) as u8;
+        return sign | (15 << 3) | m;
+    }
+    let mut e = exp_fp8 as u8;
+    let mut m = ((mant_f32 + 0x0008_0000) >> 20) as u8;
+    if m >= 8 {
+        m = 0;
+        e += 1;
+        if e >= 15 {
+            return sign | (15 << 3) | 6;
+        }
+    }
+    sign | (e << 3) | (m & 0x07)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -155,8 +155,31 @@ __global__ void geglu_bf16_kernel(
     out[idx] = f32_to_bf16(val * gelu_gate);
 }
 
+__device__ __forceinline__ float exact_softplus_f32(float v) {
+    if (v > 20.0f) {
+        return v;
+    }
+    if (v < -20.0f) {
+        return expf(v);
+    }
+    return log1pf(expf(v));
+}
+
+__device__ __forceinline__ float load_typed_scalar_f32(
+    const void* ptr,
+    int32_t dtype,
+    int64_t idx) {
+    if (dtype == 0) {
+        return static_cast<const float*>(ptr)[idx];
+    }
+    if (dtype == 1) {
+        return __half2float(static_cast<const __half*>(ptr)[idx]);
+    }
+    return __bfloat162float(static_cast<const __nv_bfloat16*>(ptr)[idx]);
+}
+
 template <typename T>
-__global__ void unary_activation_kernel(
+__global__ void __launch_bounds__(256) unary_activation_kernel(
     const T* __restrict__ src,
     T* __restrict__ dst,
     int op,
@@ -183,8 +206,45 @@ __global__ void unary_activation_kernel(
     } else if (op == 4) {
         // LeakyReLU
         out = v >= 0.0f ? v : v * param;
+    } else if (op == 5) {
+        // Overflow-safe Softplus: log(1 + exp(v))
+        out = exact_softplus_f32(v);
+    } else if (op == 6) {
+        // GELU(approximate="tanh")
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        constexpr float kCoeff = 0.044715f;
+        const float inner = kSqrt2OverPi * (v + kCoeff * v * v * v);
+        out = 0.5f * v * (1.0f + tanhf(inner));
     }
     dst[idx] = store_f32<T>(out);
+}
+
+__global__ void __launch_bounds__(256) gdn_decay_gate_kernel(
+    const float* __restrict__ a,
+    const void* __restrict__ a_log,
+    const void* __restrict__ dt_bias,
+    const float* __restrict__ b_opt,
+    float* __restrict__ g_out,
+    float* __restrict__ beta_out_opt,
+    int64_t rows,
+    int32_t num_v_heads,
+    int32_t a_log_dtype,
+    int32_t dt_bias_dtype) {
+    const int64_t total = rows * static_cast<int64_t>(num_v_heads);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int32_t h = static_cast<int32_t>(idx % num_v_heads);
+        const float raw_a_log = load_typed_scalar_f32(a_log, a_log_dtype, h);
+        const float clamped_a_log = fminf(fmaxf(raw_a_log, -20.0f), 20.0f);
+        const float dtb = load_typed_scalar_f32(dt_bias, dt_bias_dtype, h);
+        const float decay_rate = expf(clamped_a_log);
+        g_out[idx] = -decay_rate * exact_softplus_f32(a[idx] + dtb);
+        if (b_opt != nullptr && beta_out_opt != nullptr) {
+            beta_out_opt[idx] = exact_sigmoid_f32(b_opt[idx]);
+        }
+    }
 }
 
 constexpr float kSnakeEps = 1e-9f;
@@ -426,7 +486,7 @@ STRASSEN_EXPORT int unary_activation_bf16(
     float param,
     int64_t count,
     cudaStream_t stream) {
-    if (op < 0 || op > 4) {
+    if (op < 0 || op > 6) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (count <= 0) {
@@ -448,7 +508,7 @@ STRASSEN_EXPORT int unary_activation_f16(
     float param,
     int64_t count,
     cudaStream_t stream) {
-    if (op < 0 || op > 4) {
+    if (op < 0 || op > 6) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (count <= 0) {
@@ -470,7 +530,7 @@ STRASSEN_EXPORT int unary_activation_f32(
     float param,
     int64_t count,
     cudaStream_t stream) {
-    if (op < 0 || op > 4) {
+    if (op < 0 || op > 6) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (count <= 0) {
@@ -554,6 +614,42 @@ STRASSEN_EXPORT int silu_f32(
     constexpr int kThreads = 256;
     const unsigned int blocks = grid_1d(count, kThreads);
     silu_f32_kernel<<<blocks, kThreads, 0, stream>>>(x, out, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_gdn_decay_gate(
+    const float* a,
+    const void* a_log,
+    const void* dt_bias,
+    const float* b_opt,
+    float* g_out,
+    float* beta_out_opt,
+    int64_t rows,
+    int32_t num_v_heads,
+    int32_t a_log_dtype,
+    int32_t dt_bias_dtype,
+    cudaStream_t stream) {
+    if (rows < 0 || num_v_heads < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || num_v_heads == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (a == nullptr || a_log == nullptr || dt_bias == nullptr || g_out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if ((b_opt == nullptr) != (beta_out_opt == nullptr)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (a_log_dtype < 0 || a_log_dtype > 2 || dt_bias_dtype < 0 || dt_bias_dtype > 2) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int64_t total = rows * static_cast<int64_t>(num_v_heads);
+    constexpr int kThreads = 256;
+    const unsigned int blocks = grid_1d(total, kThreads);
+    gdn_decay_gate_kernel<<<blocks, kThreads, 0, stream>>>(
+        a, a_log, dt_bias, b_opt, g_out, beta_out_opt,
+        rows, num_v_heads, a_log_dtype, dt_bias_dtype);
     return static_cast<int>(cudaGetLastError());
 }
 

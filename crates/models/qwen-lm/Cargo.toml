@@ -11,6 +11,10 @@ publish.workspace = true
 name = "qwen_lm"
 path = "src/lib.rs"
 
+[[bin]]
+name = "qwen-bench"
+path = "src/bin/qwen_bench.rs"
+
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.

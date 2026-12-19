@@ -49,7 +49,8 @@ pub use cuda_decode::{
     DecodeGenerateOutput, DecodeGenerateRequest, DecodeGraphBuffers, DecodeGraphCache,
     DecodeGraphKey, DecodeGraphRunOutcome, DecodeGraphStats, DecodeStepSummary, GgmlWeightBank,
     IncrementalForwardOutput, LoadedWeight, LoadedWeightFormat, QwenDecodeSession,
-    decode_state_config_from_model, forward_incremental_batch, ggml_quant_to_type,
+    SharedDecodeStateBuffers, decode_state_config_from_model, forward_incremental_batch,
+    ggml_quant_to_type,
     predict_mtp_draft_tokens, prefill_hidden_states_cuda, record_cuda_whole_token_decode_graph,
 };
 pub use gdn::{GatedDeltaNetLayer, GdnSpec, PendingGdnToken, causal_conv1d_silu_step, gdn_chunk_forward, gdn_step_single_token};

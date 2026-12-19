@@ -941,6 +941,9 @@ enum LoaderMode {
         allow_float_cast: bool,
         seed: Option<u64>,
     },
+    PersistentMap {
+        tensors: Arc<BTreeMap<String, Tensor>>,
+    },
     Checkpoint {
         spec: Arc<CheckpointSpec>,
         policy: QuantPolicy,
@@ -962,6 +965,10 @@ impl fmt::Debug for LoaderMode {
                 .debug_struct("HostMap")
                 .field("count", &tensors.len())
                 .field("seed", seed)
+                .finish(),
+            Self::PersistentMap { tensors } => f
+                .debug_struct("PersistentMap")
+                .field("count", &tensors.len())
                 .finish(),
             Self::Checkpoint { spec, policy, .. } => f
                 .debug_struct("Checkpoint")
@@ -1206,6 +1213,19 @@ impl WeightLoader {
     /// touching disk or GPU.
     pub fn manifest() -> Self {
         Self::with_mode(LoaderMode::Manifest, None)
+    }
+
+    /// Zero-copy persistent-tensor overlay loader: binds any key present in `tensors` directly to
+    /// its already-resident [`Tensor`] (preserving exact device storage and dtype with zero extra
+    /// VRAM allocation), while keys absent from `tensors` (e.g., matrices served from an external
+    /// `GgmlWeightBank`) receive 0-byte symbolic handles.
+    pub fn from_persistent_tensors(tensors: BTreeMap<String, Tensor>) -> Self {
+        Self::with_mode(
+            LoaderMode::PersistentMap {
+                tensors: Arc::new(tensors),
+            },
+            None,
+        )
     }
 
     /// Deterministic synthetic weight mode (for offline testing and benchmarking).
@@ -1546,8 +1566,13 @@ impl WeightLoader {
         let aligned_part = align_up_256(logical_bytes);
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut persistent_override: Option<Tensor> = None;
         let (lane, host_data, synthetic_seed) = match &st.mode {
             LoaderMode::Manifest => (QuantLane::Bf16, None, None),
+            LoaderMode::PersistentMap { tensors } => {
+                persistent_override = tensors.get(&key).cloned();
+                (QuantLane::Bf16, None, None)
+            }
             LoaderMode::Synthetic { lane, seed } => (
                 if quantizable { *lane } else { QuantLane::Bf16 },
                 None,
@@ -1698,19 +1723,25 @@ impl WeightLoader {
             engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed, shape);
         }
 
-        let slice = WeightSlice {
-            group: group_name.clone(),
-            key: key.clone(),
-            byte_offset: region_offset,
-            byte_len: logical_bytes as usize,
+        let (tensor, actual_shape, actual_dtype) = if let Some(pt) = persistent_override {
+            let s = pt.dim_vec();
+            let d = pt.dtype();
+            (pt, s, d)
+        } else {
+            let slice = WeightSlice {
+                group: group_name.clone(),
+                key: key.clone(),
+                byte_offset: region_offset,
+                byte_len: logical_bytes as usize,
+            };
+            (Tensor::from_weight(slice, shape, dtype)?, shape, dtype)
         };
-        let tensor = Tensor::from_weight(slice, shape, dtype)?;
         Ok(WeightTensor {
             key,
             group: group_name,
             sub_phase: sub_phase_name,
-            shape,
-            dtype,
+            shape: actual_shape,
+            dtype: actual_dtype,
             quantizable,
             lane,
             tensor,
@@ -1725,6 +1756,7 @@ impl WeightLoader {
         match &st.mode {
             LoaderMode::Manifest | LoaderMode::Synthetic { .. } => true,
             LoaderMode::HostMap { tensors, .. } => tensors.contains_key(key),
+            LoaderMode::PersistentMap { tensors } => tensors.contains_key(key),
             LoaderMode::Checkpoint { spec, .. } => spec.contains_key(key),
         }
     }
@@ -2646,7 +2678,7 @@ impl WeightLoader {
                 .map(|g| g.aligned_bytes)
                 .sum();
             (
-                matches!(st.mode, LoaderMode::Manifest),
+                matches!(st.mode, LoaderMode::Manifest | LoaderMode::PersistentMap { .. }),
                 st.vram_budget_bytes,
                 st.activation_budget_bytes,
                 pinned,

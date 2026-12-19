@@ -22,8 +22,8 @@ use strassen_model::{TextEncodeRequest, TextEncoderService};
 
 use crate::config::{QwenArch, QwenLmConfig};
 use crate::cuda_decode::{
-    DecodeGenerateRequest, DecodeGraphCache, DecodeGraphKey, GgmlWeightBank, LoadedWeightFormat,
-    QwenDecodeSession,
+    DecodeGenerateRequest, DecodeGraphBuffers, DecodeGraphCache, DecodeGraphKey, GgmlWeightBank,
+    LoadedWeightFormat, QwenDecodeSession, record_cuda_whole_token_decode_graph,
 };
 use crate::gdn::{PendingGdnToken, gdn_chunk_forward, gdn_step_single_token};
 use crate::kv_cache::{DeviceKvCache, KV_VMM_CHUNK_BYTES, KvCachePlan, KvDType, KvLayerRole};
@@ -1672,4 +1672,527 @@ fn m2b_native_text_encoder_service_implements_trait_with_zero_chat_kv_mutation()
     assert_eq!(chat_snap_before, chat_snap_after);
     assert_eq!(chat_sess.kv_cache.seq_len(), kv_seq_before);
     assert_eq!(chat_sess.kv_cache.va_fingerprint(), kv_va_before);
+}
+
+#[test]
+fn monolithic_decode_graph_zero_no_graph_escapes_across_all_architectures() {
+    let engine = Engine::cpu(SmArch::Sm120);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+    for arch in [
+        QwenArch::Qwen3,
+        QwenArch::Qwen35,
+        QwenArch::Qwen35Moe,
+        QwenArch::Gemma4,
+        QwenArch::Qwen4Exp,
+    ] {
+        let cfg = QwenLmConfig::tiny_for_arch(arch);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+        let model = QwenLmModel::load(cfg.clone(), &loader).unwrap();
+        let bank = GgmlWeightBank::new();
+
+        let kv_plan = KvCachePlan::from_config(&cfg, KvDType::F16, 128, 2, 1).unwrap();
+        let mut kv_cache = DeviceKvCache::allocate(&ctx, kv_plan).unwrap();
+        let mut bufs = DecodeGraphBuffers::allocate(&ctx, &cfg, kv_cache.plan(), 1).unwrap();
+        let mut graph_cache = DecodeGraphCache::new(4, true);
+
+        let key = DecodeGraphKey {
+            model_id: 401,
+            batch_m: 1,
+            kv_capacity: kv_cache.kv_capacity(),
+            has_mtp: false,
+            kv_dtype: KvDType::F16,
+            workspace_va_fingerprint: kv_cache.va_fingerprint() ^ bufs.va_fingerprint(),
+            scratch_gen: engine.graph_scratch_generation(),
+        };
+
+        let ple_win = cfg.ple.as_ref().map(|p| {
+            crate::state_machine::PleTokenWindow::new(
+                p.ngram_size,
+                p.num_heads,
+                p.table_rows,
+                p.eos_token_id,
+                p.image_token_id,
+            )
+        });
+
+        for step in 0..6usize {
+            ctx.begin_step();
+            kv_cache.update_seq_len(&ctx, step + 1).unwrap();
+            let tok = [((step + 3) % cfg.vocab_size) as u32];
+            bufs.upload_step_inputs(&ctx, &tok, &[step as i32]).unwrap();
+            if let Some(ref win) = ple_win {
+                let rows = win.hash_candidates(&tok);
+                bufs.upload_ple_hash_rows(&ctx, &rows).unwrap();
+            }
+            let out = graph_cache
+                .run_whole_token_graph(&mut ctx, &key, |c| {
+                    record_cuda_whole_token_decode_graph(c, &model, &bank, &mut kv_cache, &mut bufs)
+                })
+                .unwrap();
+            let expected = match step {
+                0 => strassen::graph::GraphRunOutcome::Warmup,
+                1 => strassen::graph::GraphRunOutcome::Captured,
+                _ => strassen::graph::GraphRunOutcome::Replayed,
+            };
+            assert_eq!(
+                out.step_outcome, expected,
+                "arch={arch:?} step={step}: unexpected graph outcome"
+            );
+            assert_eq!(
+                ctx.scratch().cursor(),
+                0,
+                "arch={arch:?} step={step}: scratch cursor leaked"
+            );
+        }
+
+        let stats = graph_cache.stats();
+        assert_eq!(
+            stats.step.captures, 1,
+            "arch={arch:?}: must capture exactly ONCE across growing seq_len"
+        );
+        assert_eq!(
+            stats.step.replays, 4,
+            "arch={arch:?}: must replay 4 times with zero recapture"
+        );
+        assert_eq!(
+            stats.step.invalidations, 0,
+            "arch={arch:?}: zero invalidations as seq_len advances"
+        );
+        assert_eq!(
+            stats.max_captured_segments, 1,
+            "arch={arch:?}: monolithic decode graph MUST have exactly 1 unbroken segment"
+        );
+        assert!(
+            !stats.any_eager_segments,
+            "arch={arch:?}: monolithic decode graph MUST have ZERO ctx.no_graph eager escapes"
+        );
+    }
+}
+
+#[test]
+fn gdn_decay_gate_numerical_parity_vs_f64_reference_and_extremes() {
+    use strassen::nn::{UnaryOp, gdn_decay_gate, unary};
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024).unwrap();
+
+    let rows = 3usize;
+    let hv = 11usize;
+    let a_vals: Vec<f32> = [
+        -1000.0_f32, -50.0, -25.0, -20.0, -1.5, 0.0, 1.5, 20.0, 25.0, 50.0, 1000.0,
+        -20.5, -19.5, -0.25, 0.25, 3.0, 19.5, 20.5, 100.0, -100.0, 7.25, -7.25,
+        0.001, -0.001, 10.0, -10.0, 19.99, -19.99, 20.01, -20.01, 42.0, -42.0, 5.5,
+    ]
+    .to_vec();
+    let b_vals: Vec<f32> = a_vals.iter().map(|&v| v * 0.25).collect();
+    let a_log_f32: Vec<f32> = vec![-25.0, -20.0, -5.0, -1.0, 0.0, 0.5, 1.0, 2.0, 5.0, 20.0, 25.0];
+    let dt_bias_f32: Vec<f32> = vec![-3.0, -1.0, -0.5, 0.0, 0.1, 0.5, 1.0, 2.0, 4.0, -2.0, 0.25];
+
+    // Exact f64 overflow-safe softplus reference.
+    let softplus_f64 = |x: f64| -> f64 {
+        if x > 30.0 {
+            x
+        } else if x < -30.0 {
+            x.exp()
+        } else {
+            x.exp().ln_1p()
+        }
+    };
+
+    // 1. Standalone `UnaryOp::Softplus` check on extremes.
+    let a_t = ctx.from_host_f32(&a_vals, [rows, hv]).unwrap();
+    let sp_t = unary(&ctx, &a_t, UnaryOp::Softplus).unwrap();
+    let sp_out = ctx.to_host_f32(&sp_t).unwrap();
+    for (&x, &y) in a_vals.iter().zip(sp_out.iter()) {
+        assert!(y.is_finite(), "softplus({x}) produced non-finite {y}");
+        let expected = softplus_f64(f64::from(x)) as f32;
+        let tol = 1e-5_f32.max(expected.abs() * 1e-5);
+        assert!(
+            (y - expected).abs() <= tol,
+            "softplus({x}): got {y}, expected {expected}"
+        );
+    }
+
+    // 2. Fused `gdn_decay_gate` across F32, BF16, and FP16 `a_log`/`dt_bias` + fused `beta = sigmoid(b)`.
+    let b_t = ctx.from_host_f32(&b_vals, [rows, hv]).unwrap();
+    for param_dt in [DType::F32, DType::Bf16, DType::Fp16] {
+        let a_log_raw = strassen::nn::to_dtype(
+            &ctx,
+            &ctx.from_host_f32(&a_log_f32, [hv]).unwrap(),
+            param_dt,
+        )
+        .unwrap();
+        let dt_bias_raw = strassen::nn::to_dtype(
+            &ctx,
+            &ctx.from_host_f32(&dt_bias_f32, [hv]).unwrap(),
+            param_dt,
+        )
+        .unwrap();
+        let a_log_q = ctx.to_host_f32(&a_log_raw).unwrap();
+        let dt_bias_q = ctx.to_host_f32(&dt_bias_raw).unwrap();
+
+        let mut g_out = ctx.alloc([1, rows, hv], DType::F32).unwrap();
+        let mut beta_out = ctx.alloc([1, rows, hv], DType::F32).unwrap();
+        gdn_decay_gate(
+            &ctx,
+            &a_t,
+            &a_log_raw,
+            &dt_bias_raw,
+            Some(&b_t),
+            &mut g_out,
+            Some(&mut beta_out),
+        )
+        .unwrap();
+
+        let g_got = ctx.to_host_f32(&g_out).unwrap();
+        let beta_got = ctx.to_host_f32(&beta_out).unwrap();
+        for r in 0..rows {
+            for h in 0..hv {
+                let idx = r * hv + h;
+                assert!(g_got[idx].is_finite(), "g non-finite at ({r},{h}) {param_dt:?}");
+                assert!(g_got[idx] <= 0.0, "g must be <= 0, got {}", g_got[idx]);
+                let al = f64::from(a_log_q[h]).clamp(-20.0, 20.0);
+                let g_ref = -(al.exp()) * softplus_f64(f64::from(a_vals[idx]) + f64::from(dt_bias_q[h]));
+                let g_ref_f32 = g_ref as f32;
+                let tol = 1e-4_f32.max(g_ref_f32.abs() * 2e-5);
+                assert!(
+                    (g_got[idx] - g_ref_f32).abs() <= tol,
+                    "g mismatch ({param_dt:?}) at ({r},{h}): got {}, expected {g_ref_f32}",
+                    g_got[idx]
+                );
+
+                let b_ref = (1.0 / (1.0 + (-f64::from(b_vals[idx])).exp())) as f32;
+                assert!(
+                    (beta_got[idx] - b_ref).abs() <= 1e-6,
+                    "beta mismatch at ({r},{h}): got {}, expected {b_ref}",
+                    beta_got[idx]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ggml_kv_scatter_bounds_ring_strided_layout_and_all_five_formats() {
+    use strassen::nn::ggml_kv_scatter;
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 2 * 1024 * 1024).unwrap();
+
+    let n_seqs = 2usize;
+    let n_q = 3usize;
+    let n_head_kv = 4usize;
+    let head_dim = 64usize;
+    let kv_cap = 8usize;
+
+    let total_src = n_seqs * n_q * n_head_kv * head_dim;
+    let k_data: Vec<f32> = (0..total_src)
+        .map(|i| ((i as f32 * 0.137).sin()) * 3.5)
+        .collect();
+    let v_data: Vec<f32> = (0..total_src)
+        .map(|i| ((i as f32 * 0.271).cos()) * 2.5)
+        .collect();
+    let k_src = ctx
+        .from_host_f32(&k_data, [n_seqs, n_q, n_head_kv, head_dim])
+        .unwrap();
+    let v_src = ctx
+        .from_host_f32(&v_data, [n_seqs, n_q, n_head_kv, head_dim])
+        .unwrap();
+
+    // Linear mode with valid, negative, and OOB positions: seq0=[1, -1, 99], seq1=[0, 7, 8].
+    let pos_linear = ctx.from_host_i32(&[1, -1, 99, 0, 7, 8], [n_seqs, n_q]).unwrap();
+    // Ring mode wrapping around kv_cap=8: seq0=[0, 9 (->1), 15 (->7)], seq1=[8 (->0), -2 (skip), 22 (->6)].
+    let pos_ring = ctx.from_host_i32(&[0, 9, 15, 8, -2, 22], [n_seqs, n_q]).unwrap();
+
+    for kv_dtype in [
+        KvDType::F16,
+        KvDType::Bf16,
+        KvDType::Fp8E4m3,
+        KvDType::Q8_0,
+        KvDType::Q4_0,
+    ] {
+        let storage_dt = kv_dtype.storage_dtype();
+        let row_elems = kv_dtype.row_storage_elems(head_dim).unwrap();
+        let row_bytes = kv_dtype.row_bytes(head_dim).unwrap();
+        let sentinel = vec![0x5Au8; n_seqs * n_head_kv * kv_cap * row_bytes];
+
+        // 1. Linear bounds-checked scatter.
+        let mut k_cache = ctx
+            .alloc_persistent([n_seqs, n_head_kv, kv_cap, row_elems], storage_dt)
+            .unwrap();
+        let mut v_cache = ctx
+            .alloc_persistent([n_seqs, n_head_kv, kv_cap, row_elems], storage_dt)
+            .unwrap();
+        let sent_t = strassen::tensor::Tensor::from_host_bytes(
+            sentinel.clone(),
+            [n_seqs, n_head_kv, kv_cap, row_elems],
+            storage_dt,
+        )
+        .unwrap();
+        strassen::nn::copy_into(&ctx, &sent_t, &mut k_cache).unwrap();
+        strassen::nn::copy_into(&ctx, &sent_t, &mut v_cache).unwrap();
+
+        ggml_kv_scatter(
+            &ctx,
+            &k_src,
+            &v_src,
+            &pos_linear,
+            &mut k_cache,
+            &mut v_cache,
+            kv_dtype.ggml_type(),
+            n_seqs,
+            n_q,
+            n_head_kv,
+            head_dim,
+            kv_cap,
+            false,
+        )
+        .unwrap();
+
+        let kb = ctx.to_host_bytes(&k_cache).unwrap();
+        let vb = ctx.to_host_bytes(&v_cache).unwrap();
+        let valid_pairs = [(0usize, 0usize, 1usize), (1, 0, 0), (1, 1, 7)];
+        for &(s, t, phys) in &valid_pairs {
+            for h in 0..n_head_kv {
+                let src_off = ((s * n_q + t) * n_head_kv + h) * head_dim;
+                let dst_off = ((s * n_head_kv + h) * kv_cap + phys) * row_bytes;
+                let exp_k = kv_dtype.encode_f32_row(&k_data[src_off..src_off + head_dim]).unwrap();
+                let exp_v = kv_dtype.encode_f32_row(&v_data[src_off..src_off + head_dim]).unwrap();
+                assert_eq!(
+                    &kb[dst_off..dst_off + row_bytes],
+                    exp_k.as_slice(),
+                    "K scatter mismatch for {kv_dtype:?} at (s={s},h={h},pos={phys})"
+                );
+                assert_eq!(
+                    &vb[dst_off..dst_off + row_bytes],
+                    exp_v.as_slice(),
+                    "V scatter mismatch for {kv_dtype:?} at (s={s},h={h},pos={phys})"
+                );
+            }
+        }
+        // Untouched slots (e.g. s=0, pos=0 and pos=2) MUST keep sentinel 0x5A bytes!
+        for h in 0..n_head_kv {
+            let untouched_off = (h * kv_cap + 2) * row_bytes;
+            assert!(
+                kb[untouched_off..untouched_off + row_bytes].iter().all(|&b| b == 0x5A),
+                "OOB/negative pos corrupted untouched slot for {kv_dtype:?}"
+            );
+        }
+
+        // 2. Sliding-window ring-modulo scatter (`is_ring = true`).
+        strassen::nn::copy_into(&ctx, &sent_t, &mut k_cache).unwrap();
+        strassen::nn::copy_into(&ctx, &sent_t, &mut v_cache).unwrap();
+        ggml_kv_scatter(
+            &ctx,
+            &k_src,
+            &v_src,
+            &pos_ring,
+            &mut k_cache,
+            &mut v_cache,
+            kv_dtype.ggml_type(),
+            n_seqs,
+            n_q,
+            n_head_kv,
+            head_dim,
+            kv_cap,
+            true,
+        )
+        .unwrap();
+        let kb_r = ctx.to_host_bytes(&k_cache).unwrap();
+        for &(s, t, phys) in &[
+            (0usize, 0usize, 0usize),
+            (0, 1, 1),
+            (0, 2, 7),
+            (1, 0, 0),
+            (1, 2, 6),
+        ] {
+            for h in 0..n_head_kv {
+                let src_off = ((s * n_q + t) * n_head_kv + h) * head_dim;
+                let dst_off = ((s * n_head_kv + h) * kv_cap + phys) * row_bytes;
+                let exp_k = kv_dtype.encode_f32_row(&k_data[src_off..src_off + head_dim]).unwrap();
+                assert_eq!(
+                    &kb_r[dst_off..dst_off + row_bytes],
+                    exp_k.as_slice(),
+                    "ring K scatter mismatch for {kv_dtype:?} at (s={s},h={h},phys={phys})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qsa_sparse_mask_ple_gather_conv_and_moe_weighted_sum_parity() {
+    use strassen::nn::{ggml_qsa_sparse_mask, moe_weighted_sum_f32, ple_gather_conv_f32};
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 2 * 1024 * 1024).unwrap();
+
+    // 1. QSA sparse indexer mask parity vs `QsaIndexerState`!
+    let kv_cap = 16usize;
+    let idim = 4usize;
+    let pool_size = 4usize;
+    let top_k_blocks = 1usize;
+    let num_pools = kv_cap.div_ceil(pool_size);
+    let mut d_kc = ctx.alloc_persistent([kv_cap, idim], DType::F32).unwrap();
+    let mut d_pk = ctx.alloc_persistent([num_pools, idim], DType::F32).unwrap();
+    let mut d_mask = ctx.alloc_persistent([1, 2, kv_cap], DType::Fp16).unwrap();
+
+    // Prefill 8 positions (completes pool 0 = [1,0,0,0] and pool 1 = [0,1,0,0]).
+    let mut ik_pre = vec![0.0_f32; 8 * idim];
+    for pos in 0..4 {
+        ik_pre[pos * idim] = 1.0;
+    }
+    for pos in 4..8 {
+        ik_pre[pos * idim + 1] = 2.0;
+    }
+    let ik_pre_t = ctx.from_host_f32(&ik_pre, [8, idim]).unwrap();
+    let pos_pre_t = ctx.from_host_i32(&[0, 1, 2, 3, 4, 5, 6, 7], [8]).unwrap();
+    ggml_qsa_sparse_mask(
+        &ctx,
+        None,
+        &ik_pre_t,
+        &pos_pre_t,
+        &mut d_kc,
+        &mut d_pk,
+        None,
+        8,
+        idim,
+        pool_size,
+        top_k_blocks,
+        kv_cap,
+    )
+    .unwrap();
+
+    // Decode m=2 tokens at positions 8 and 9: token 0 prefers pool 0, token 1 prefers pool 1!
+    let iq_dec = ctx
+        .from_host_f32(&[10.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0], [2, idim])
+        .unwrap();
+    let ik_dec = ctx.from_host_f32(&vec![0.5_f32; 2 * idim], [2, idim]).unwrap();
+    let pos_dec = ctx.from_host_i32(&[8, 9], [2]).unwrap();
+    ggml_qsa_sparse_mask(
+        &ctx,
+        Some(&iq_dec),
+        &ik_dec,
+        &pos_dec,
+        &mut d_kc,
+        &mut d_pk,
+        Some(&mut d_mask),
+        2,
+        idim,
+        pool_size,
+        top_k_blocks,
+        kv_cap,
+    )
+    .unwrap();
+    let mask_raw = ctx.to_host_bytes(&d_mask).unwrap();
+    let allowed = |t: usize, k: usize| -> bool {
+        let off = (t * kv_cap + k) * 2;
+        u16::from_le_bytes([mask_raw[off], mask_raw[off + 1]]) == 0x0000
+    };
+    // Token 0 (pos=8, my_pool=2): pool 0 (0..4) + causal my_pool (8..=8) allowed; pool 1 (4..8) and future (9..16) masked!
+    for k in 0..kv_cap {
+        let exp = (k < 4) || (k == 8);
+        assert_eq!(allowed(0, k), exp, "QSA token 0 mask mismatch at k={k}");
+    }
+    // Token 1 (pos=9, my_pool=2): pool 1 (4..8) + causal my_pool (8..=9) allowed; pool 0 (0..4) and future (10..16) masked!
+    for k in 0..kv_cap {
+        let exp = (4..=9).contains(&k);
+        assert_eq!(allowed(1, k), exp, "QSA token 1 mask mismatch at k={k}");
+    }
+
+    // 2. PLE gather + dilated causal Conv1d parity vs `PleConvHistory`!
+    let table_rows = 8usize;
+    let d_ple = 4usize;
+    let num_heads = 2usize;
+    let k_size = 3usize;
+    let dilation = 2usize;
+    let hist_w = (k_size - 1) * dilation;
+    let table_vals: Vec<f32> = (0..table_rows * d_ple)
+        .map(|i| (i as f32 + 1.0) * 0.25)
+        .collect();
+    let conv_w_vals: Vec<f32> = (0..d_ple * k_size)
+        .map(|i| (i as f32) * 0.3 - 0.5)
+        .collect();
+    let hist_init: Vec<f32> = (0..d_ple * hist_w).map(|i| (i as f32) * 0.1).collect();
+    let hash_rows = [1i32, 3, 2, 5, 0, 7]; // m = 3, num_heads = 2
+
+    let table_t = ctx.from_host_f32(&table_vals, [table_rows, d_ple]).unwrap();
+    let conv_w_t = ctx.from_host_f32(&conv_w_vals, [d_ple, k_size]).unwrap();
+    let hist_in_t = ctx.from_host_f32(&hist_init, [d_ple, hist_w]).unwrap();
+    let hash_t = ctx.from_host_i32(&hash_rows, [3, num_heads]).unwrap();
+    let mut conved_out = ctx.alloc([3, d_ple], DType::F32).unwrap();
+    let mut hist_out = ctx.alloc([d_ple, hist_w], DType::F32).unwrap();
+    ple_gather_conv_f32(
+        &ctx,
+        &table_t,
+        &hash_t,
+        &conv_w_t,
+        Some(&hist_in_t),
+        &mut conved_out,
+        Some(&mut hist_out),
+        k_size,
+        dilation,
+    )
+    .unwrap();
+
+    // Sequential reference matching `incremental_ple_step`.
+    let mut ref_hist = hist_init.clone();
+    let mut ref_out = vec![0.0_f32; 3 * d_ple];
+    for t in 0..3 {
+        let mut col = vec![0.0_f32; d_ple];
+        for h in 0..num_heads {
+            let row = hash_rows[t * num_heads + h] as usize;
+            for c in 0..d_ple {
+                col[c] += table_vals[row * d_ple + c] * 0.5;
+            }
+        }
+        for c in 0..d_ple {
+            let mut acc = 0.0_f32;
+            for tap in 0..k_size {
+                let lag = (k_size - 1 - tap) * dilation;
+                let sample = if lag == 0 {
+                    col[c]
+                } else {
+                    ref_hist[c * hist_w + (hist_w - lag)]
+                };
+                acc += sample * conv_w_vals[c * k_size + tap];
+            }
+            ref_out[t * d_ple + c] = acc;
+            let sl = &mut ref_hist[c * hist_w..(c + 1) * hist_w];
+            sl.copy_within(1..hist_w, 0);
+            sl[hist_w - 1] = col[c];
+        }
+    }
+    let got_out = ctx.to_host_f32(&conved_out).unwrap();
+    let got_hist = ctx.to_host_f32(&hist_out).unwrap();
+    for (i, (&g, &r)) in got_out.iter().zip(ref_out.iter()).enumerate() {
+        assert!((g - r).abs() < 1e-5, "PLE conved mismatch at {i}: {g} vs {r}");
+    }
+    for (i, (&g, &r)) in got_hist.iter().zip(ref_hist.iter()).enumerate() {
+        assert!((g - r).abs() < 1e-5, "PLE hist_out mismatch at {i}: {g} vs {r}");
+    }
+
+    // 3. `moe_weighted_sum_f32` (routed combine + accumulated gated shared expert)!
+    let exp_out = ctx
+        .from_host_f32(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 2.0, 4.0, 6.0, 5.0, 5.0, 5.0], [2, 2, 3])
+        .unwrap();
+    let weights = ctx.from_host_f32(&[0.25, 0.75, 0.5, 0.5], [2, 2]).unwrap();
+    let mut dst = ctx.alloc([2, 3], DType::F32).unwrap();
+    moe_weighted_sum_f32(&ctx, &exp_out, &weights, &mut dst, false).unwrap();
+    let shared = ctx.from_host_f32(&[4.0, 4.0, 4.0, 8.0, 8.0, 8.0], [2, 1, 3]).unwrap();
+    let shared_gate = ctx.from_host_f32(&[0.5, 0.25], [2, 1]).unwrap();
+    moe_weighted_sum_f32(&ctx, &shared, &shared_gate, &mut dst, true).unwrap();
+    let combined = ctx.to_host_f32(&dst).unwrap();
+    let expected = [
+        0.25 * 1.0 + 0.75 * 10.0 + 0.5 * 4.0,
+        0.25 * 2.0 + 0.75 * 20.0 + 0.5 * 4.0,
+        0.25 * 3.0 + 0.75 * 30.0 + 0.5 * 4.0,
+        0.5 * 2.0 + 0.5 * 5.0 + 0.25 * 8.0,
+        0.5 * 4.0 + 0.5 * 5.0 + 0.25 * 8.0,
+        0.5 * 6.0 + 0.5 * 5.0 + 0.25 * 8.0,
+    ];
+    for (i, (&g, &e)) in combined.iter().zip(expected.iter()).enumerate() {
+        assert!((g - e).abs() < 1e-6, "MoE weighted sum mismatch at {i}: {g} vs {e}");
+    }
 }

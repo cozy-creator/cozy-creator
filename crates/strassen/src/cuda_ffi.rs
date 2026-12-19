@@ -12559,6 +12559,133 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Fused GDN log-decay & optional beta sigmoid:
+    /// `g[r, h] = -exp(clamp(A_log[h], -20, 20)) * softplus(a[r, h] + dt_bias[h])`,
+    /// and optionally `beta[r, h] = sigmoid(b[r, h])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decay_gate(
+        &self,
+        a: CuDevicePtr,
+        a_log: CuDevicePtr,
+        dt_bias: CuDevicePtr,
+        b_opt: Option<CuDevicePtr>,
+        g_out: CuDevicePtr,
+        beta_out_opt: Option<CuDevicePtr>,
+        rows: i64,
+        num_v_heads: i32,
+        a_log_dtype: i32,
+        dt_bias_dtype: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().gdn_decay_gate else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_gdn_decay_gate; rebuild sidecar".into(),
+            ));
+        };
+        let b_ptr = b_opt.map_or(std::ptr::null(), |p| p as *const f32);
+        let beta_ptr = beta_out_opt.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid device buffers matching `[rows, num_v_heads]` and dtype tags.
+        check_cu("strassen_gdn_decay_gate", unsafe {
+            func(
+                a as *const f32,
+                a_log as *const c_void,
+                dt_bias as *const c_void,
+                b_ptr,
+                g_out as *mut f32,
+                beta_ptr,
+                rows,
+                num_v_heads,
+                a_log_dtype,
+                dt_bias_dtype,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Weighted MoE expert combine: `dst[t, c] (+)= sum_k expert_out[t, k, c] * weights[t, k]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_weighted_sum_f32(
+        &self,
+        expert_out: CuDevicePtr,
+        weights: CuDevicePtr,
+        dst: CuDevicePtr,
+        m: i32,
+        top_k: i32,
+        hidden: i32,
+        accumulate: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().moe_weighted_sum_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_moe_weighted_sum_f32; rebuild sidecar".into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP32 device buffers `[m, top_k, hidden]`, `[m, top_k]`, `[m, hidden]`.
+        check_cu("strassen_moe_weighted_sum_f32", unsafe {
+            func(
+                expert_out as *const f32,
+                weights as *const f32,
+                dst as *mut f32,
+                m,
+                top_k,
+                hidden,
+                i32::from(accumulate),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Qwen4Exp PLE multi-head table gather + dilated causal Conv1d + optional shifted history output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gather_conv_f32(
+        &self,
+        table: CuDevicePtr,
+        hash_rows: CuDevicePtr,
+        conv_w: CuDevicePtr,
+        hist_in: Option<CuDevicePtr>,
+        conved_out: CuDevicePtr,
+        hist_out: Option<CuDevicePtr>,
+        table_rows: i32,
+        table_dtype: i32,
+        conv_w_dtype: i32,
+        m: i32,
+        num_heads: i32,
+        d_ple: i32,
+        kernel_size: i32,
+        dilation: i32,
+        hist_w: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().ple_gather_conv_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ple_gather_conv_f32; rebuild sidecar".into(),
+            ));
+        };
+        let hist_in_ptr = hist_in.map_or(std::ptr::null(), |p| p as *const f32);
+        let hist_out_ptr = hist_out.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid device buffers matching table/conv dtypes, shapes, and non-aliasing hist_out.
+        check_cu("strassen_ple_gather_conv_f32", unsafe {
+            func(
+                table as *const c_void,
+                hash_rows as *const i32,
+                conv_w as *const c_void,
+                hist_in_ptr,
+                conved_out as *mut f32,
+                hist_out_ptr,
+                table_rows,
+                table_dtype,
+                conv_w_dtype,
+                m,
+                num_heads,
+                d_ple,
+                kernel_size,
+                dilation,
+                hist_w,
+                stream.raw(),
+            )
+        })
+    }
+
     // ========================================================================
     // Category B Opt-In Block-Sparse / INT8 Attention
     // ========================================================================
@@ -18619,6 +18746,85 @@ impl StrassenKernelOps {
                 n_seqs,
                 ntiles_x,
                 n_q,
+                kv_capacity,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Graph-capturable device-indexed KV scatter supporting `F16`, `BF16`, `FP8 E4M3`, `Q8_0`,
+    /// and `Q4_0` KV caches (plus sliding-window ring modulo when `is_ring == true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_kv_scatter(
+        &self,
+        k_src: CuDevicePtr,
+        v_src: CuDevicePtr,
+        d_pos: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        kv_type: i32,
+        n_seqs: i32,
+        n_q: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        kv_capacity: i32,
+        is_ring: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid device buffers for FP32 K/V inputs, I32 `d_pos`, and K/V caches.
+        check_cu("strassen_ggml_kv_scatter", unsafe {
+            (g.kv_scatter)(
+                k_src as *const f32,
+                v_src as *const f32,
+                d_pos as *const i32,
+                k_cache as *mut c_void,
+                v_cache as *mut c_void,
+                kv_type,
+                n_seqs,
+                n_q,
+                n_head_kv,
+                head_dim,
+                kv_capacity,
+                i32::from(is_ring),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Graph-capturable Qwen4Exp QSA sparse indexer update + causal top-k FP16 mask builder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_qsa_sparse_mask(
+        &self,
+        iq: Option<CuDevicePtr>,
+        ik: CuDevicePtr,
+        d_pos: CuDevicePtr,
+        key_cache: CuDevicePtr,
+        pooled_keys: CuDevicePtr,
+        mask_f16_out: Option<CuDevicePtr>,
+        m: i32,
+        indexer_dim: i32,
+        pool_size: i32,
+        top_k_blocks: i32,
+        kv_capacity: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let iq_ptr = iq.map_or(std::ptr::null(), |p| p as *const f32);
+        let mask_ptr = mask_f16_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid device buffers matching `[m, indexer_dim]`, `[kv_capacity, indexer_dim]`, and optional FP16 mask.
+        check_cu("strassen_ggml_qsa_sparse_mask", unsafe {
+            (g.qsa_sparse_mask)(
+                iq_ptr,
+                ik as *const f32,
+                d_pos as *const i32,
+                key_cache as *mut f32,
+                pooled_keys as *mut f32,
+                mask_ptr,
+                m,
+                indexer_dim,
+                pool_size,
+                top_k_blocks,
                 kv_capacity,
                 stream.raw(),
             )

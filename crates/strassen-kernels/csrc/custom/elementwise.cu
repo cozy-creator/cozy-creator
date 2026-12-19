@@ -217,6 +217,144 @@ __global__ void add_bias_nchw_f32_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) moe_weighted_sum_f32_kernel(
+    const float* __restrict__ expert_out,
+    const float* __restrict__ weights,
+    float* __restrict__ dst,
+    int32_t m,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t accumulate) {
+    const int64_t total = static_cast<int64_t>(m) * hidden;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t t = idx / hidden;
+        const int64_t c = idx % hidden;
+        const int64_t w_base = t * top_k;
+        float acc = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            const float w = weights[w_base + k];
+            const float v = expert_out[(w_base + k) * hidden + c];
+            acc += v * w;
+        }
+        if (accumulate != 0) {
+            dst[idx] += acc;
+        } else {
+            dst[idx] = acc;
+        }
+    }
+}
+
+__device__ __forceinline__ float ple_load_typed_f32(
+    const void* ptr,
+    int32_t dtype,
+    int64_t idx) {
+    if (dtype == 0) {
+        return static_cast<const float*>(ptr)[idx];
+    }
+    if (dtype == 1) {
+        return __half2float(static_cast<const __half*>(ptr)[idx]);
+    }
+    return __bfloat162float(static_cast<const __nv_bfloat16*>(ptr)[idx]);
+}
+
+__device__ __forceinline__ float ple_gather_col_f32(
+    const void* table,
+    int32_t table_dtype,
+    const int32_t* hash_rows,
+    int32_t table_rows,
+    int32_t num_heads,
+    int32_t d_ple,
+    int32_t t,
+    int32_t c,
+    float inv_heads) {
+    float acc = 0.0f;
+    const int64_t row_base = static_cast<int64_t>(t) * num_heads;
+    for (int32_t h = 0; h < num_heads; ++h) {
+        const int32_t row = hash_rows[row_base + h];
+        if (row >= 0 && row < table_rows) {
+            const int64_t off = static_cast<int64_t>(row) * d_ple + c;
+            acc += ple_load_typed_f32(table, table_dtype, off) * inv_heads;
+        }
+    }
+    return acc;
+}
+
+__global__ void __launch_bounds__(256) ple_gather_conv_f32_kernel(
+    const void* __restrict__ table,
+    const int32_t* __restrict__ hash_rows,
+    const void* __restrict__ conv_w,
+    const float* __restrict__ hist_in,
+    float* __restrict__ conved_out,
+    int32_t table_rows,
+    int32_t table_dtype,
+    int32_t conv_w_dtype,
+    int32_t m,
+    int32_t num_heads,
+    int32_t d_ple,
+    int32_t kernel_size,
+    int32_t dilation,
+    int32_t hist_w,
+    float inv_heads) {
+    const int64_t total = static_cast<int64_t>(m) * d_ple;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int32_t t = static_cast<int32_t>(idx / d_ple);
+        const int32_t c = static_cast<int32_t>(idx % d_ple);
+        float acc = 0.0f;
+        const int64_t w_base = static_cast<int64_t>(c) * kernel_size;
+        const int64_t h_base = static_cast<int64_t>(c) * hist_w;
+        for (int32_t tap = 0; tap < kernel_size; ++tap) {
+            const int32_t lag = (kernel_size - 1 - tap) * dilation;
+            float sample = 0.0f;
+            if (lag <= t) {
+                sample = ple_gather_col_f32(
+                    table, table_dtype, hash_rows, table_rows, num_heads, d_ple,
+                    t - lag, c, inv_heads);
+            } else if (hist_in != nullptr && (lag - t) <= hist_w) {
+                sample = hist_in[h_base + (hist_w - (lag - t))];
+            }
+            const float w_tap = ple_load_typed_f32(conv_w, conv_w_dtype, w_base + tap);
+            acc += sample * w_tap;
+        }
+        conved_out[idx] = acc;
+    }
+}
+
+__global__ void __launch_bounds__(256) ple_update_hist_f32_kernel(
+    const void* __restrict__ table,
+    const int32_t* __restrict__ hash_rows,
+    const float* __restrict__ hist_in,
+    float* __restrict__ hist_out,
+    int32_t table_rows,
+    int32_t table_dtype,
+    int32_t m,
+    int32_t num_heads,
+    int32_t d_ple,
+    int32_t hist_w,
+    float inv_heads) {
+    const int64_t total = static_cast<int64_t>(d_ple) * hist_w;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int32_t c = static_cast<int32_t>(idx / hist_w);
+        const int32_t j = static_cast<int32_t>(idx % hist_w);
+        const int32_t offset_from_end = hist_w - 1 - j;
+        if (offset_from_end < m) {
+            hist_out[idx] = ple_gather_col_f32(
+                table, table_dtype, hash_rows, table_rows, num_heads, d_ple,
+                m - 1 - offset_from_end, c, inv_heads);
+        } else {
+            hist_out[idx] = hist_in[static_cast<int64_t>(c) * hist_w + (j + m)];
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -698,6 +836,92 @@ STRASSEN_EXPORT int add_bias_nchw_f32(
     add_bias_nchw_f32_kernel<<<blocks, kThreads, 0, stream>>>(
         y, bias, batch, channels, spatial);
     return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_moe_weighted_sum_f32(
+    const float* expert_out,
+    const float* weights,
+    float* dst,
+    int32_t m,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t accumulate,
+    cudaStream_t stream) {
+    if (m < 0 || top_k < 0 || hidden < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (m == 0 || top_k == 0 || hidden == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (expert_out == nullptr || weights == nullptr || dst == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const int64_t total = static_cast<int64_t>(m) * hidden;
+    const unsigned int blocks = grid_1d(total, kThreads);
+    moe_weighted_sum_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+        expert_out, weights, dst, m, top_k, hidden, accumulate);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_ple_gather_conv_f32(
+    const void* table,
+    const int32_t* hash_rows,
+    const void* conv_w,
+    const float* hist_in,
+    float* conved_out,
+    float* hist_out,
+    int32_t table_rows,
+    int32_t table_dtype,
+    int32_t conv_w_dtype,
+    int32_t m,
+    int32_t num_heads,
+    int32_t d_ple,
+    int32_t kernel_size,
+    int32_t dilation,
+    int32_t hist_w,
+    cudaStream_t stream) {
+    if (table_rows <= 0 || m < 0 || num_heads <= 0 || d_ple < 0 ||
+        kernel_size <= 0 || dilation <= 0 || hist_w < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (table_dtype < 0 || table_dtype > 2 || conv_w_dtype < 0 || conv_w_dtype > 2) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if (m == 0 || d_ple == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (table == nullptr || hash_rows == nullptr || conv_w == nullptr || conved_out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (hist_w > 0 && hist_in == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (hist_out != nullptr && hist_w > 0 && hist_out == hist_in) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const float inv_heads = 1.0f / static_cast<float>(num_heads);
+    constexpr int kThreads = 256;
+    const int64_t total_out = static_cast<int64_t>(m) * d_ple;
+    const unsigned int blocks_out = grid_1d(total_out, kThreads);
+    ple_gather_conv_f32_kernel<<<blocks_out, kThreads, 0, stream>>>(
+        table, hash_rows, conv_w, hist_in, conved_out,
+        table_rows, table_dtype, conv_w_dtype,
+        m, num_heads, d_ple, kernel_size, dilation, hist_w, inv_heads);
+    const cudaError_t err1 = cudaGetLastError();
+    if (err1 != cudaSuccess) {
+        return static_cast<int>(err1);
+    }
+    if (hist_out != nullptr && hist_w > 0) {
+        const int64_t total_h = static_cast<int64_t>(d_ple) * hist_w;
+        const unsigned int blocks_h = grid_1d(total_h, kThreads);
+        ple_update_hist_f32_kernel<<<blocks_h, kThreads, 0, stream>>>(
+            table, hash_rows, hist_in, hist_out,
+            table_rows, table_dtype,
+            m, num_heads, d_ple, hist_w, inv_heads);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 }  // extern "C"
