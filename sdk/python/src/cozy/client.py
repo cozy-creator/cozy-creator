@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import concurrent.futures
 import errno
 import hashlib
 import http.client
@@ -14,12 +16,13 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from .errors import (
     CozyAuthError,
@@ -32,6 +35,7 @@ from .errors import (
 from .sse import iter_sse_frames
 from .types import (
     ArtifactRef,
+    CallSpec,
     DiscoverResult,
     GuideRegistry,
     HolderInfo,
@@ -40,20 +44,26 @@ from .types import (
     OutputItem,
     PrefetchResult,
     ProjectInfo,
-    ReleaseResult,
     RewriteResult,
     RouteResult,
     RunEvent,
     RunNote,
     RunRecord,
     RunResult,
+    ScopedArtifact,
     UploadedFile,
+    WorkflowEvent,
+    WorkflowState,
     extract_structured_json,
     normalize_target,
 )
 
+if TYPE_CHECKING:
+    from .models import CozyModels, MediaInput
+
 InputValue: TypeAlias = (
     JsonValue
+    | ScopedArtifact
     | ArtifactRef
     | Path
     | os.PathLike[str]
@@ -62,7 +72,14 @@ InputValue: TypeAlias = (
 )
 
 EventCallback: TypeAlias = Callable[[RunEvent], None]
+WorkflowEventCallback: TypeAlias = Callable[[WorkflowEvent], None]
 RewriteDeltaCallback: TypeAlias = Callable[[JsonObject], None]
+_T = TypeVar("_T")
+_J = TypeVar("_J", bound=JsonValue)
+
+MAX_WORKFLOW_WASM_BYTES = 32 * 1024 * 1024
+_WASM_MAGIC = b"\x00asm"
+_MEMO_INVALID_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 MAX_PREPARE_RETRIES = 5
 DEFAULT_TIMEOUT = 30.0
@@ -710,6 +727,26 @@ class CozyClient:
         self._route_timeout = DEFAULT_ROUTE_TIMEOUT if timeout is None else timeout
         self.stream_timeout = stream_timeout
         self._process_header = process_name or f"cozy-sdk-python/{os.getpid()}"
+        self._memo_lock = threading.Lock()
+        self._memo_store: dict[str, JsonValue] = {}
+        self._models_cache: CozyModels | None = None
+        self._workflows_cache: WorkflowsClient | None = None
+
+    @property
+    def models(self) -> CozyModels:
+        """Typed model endpoint helpers generated from `cozy-model-catalog` (`cozy.models`)."""
+        if self._models_cache is None:
+            from .models import create_models
+
+            self._models_cache = create_models(self)
+        return self._models_cache
+
+    @property
+    def workflows(self) -> WorkflowsClient:
+        """Client for Calcifer / Engine's detached sandboxed `.wasm` workflow API (`/v1/workflows`)."""
+        if self._workflows_cache is None:
+            self._workflows_cache = WorkflowsClient(self)
+        return self._workflows_cache
 
     def _uses_holder(self) -> bool:
         return self._explicit_base_url is None and not os.environ.get("COZY_API_URL", "").strip()
@@ -1444,7 +1481,7 @@ class CozyClient:
         if isinstance(value, (Path, os.PathLike)):
             out.append(Path(value))
             return
-        if value is None or isinstance(value, (bool, int, float, str, ArtifactRef)):
+        if value is None or isinstance(value, (bool, int, float, str, ArtifactRef, ScopedArtifact)):
             return
         if isinstance(value, Mapping):
             for v in value.values():
@@ -1461,6 +1498,8 @@ class CozyClient:
         project: str | None,
         preheld: Mapping[Path, list[tuple[int, int]]] | None = None,
     ) -> JsonValue:
+        if isinstance(value, ScopedArtifact):
+            return value.to_wire()
         if isinstance(value, ArtifactRef):
             return value.to_wire()
         if isinstance(value, (Path, os.PathLike)):
@@ -1529,7 +1568,6 @@ class CozyClient:
         project: str | None = None,
         on: str | Sequence[str] | None = None,
         hub: str | None = None,
-        stays: bool | Sequence[str] = False,
         schema: JsonObject | None = None,
         loras: Sequence[str] | None = None,
         gpus: int | None = None,
@@ -1618,11 +1656,6 @@ class CozyClient:
             body["lane"] = lane
         if warm is not None:
             body["warm"] = warm
-        if isinstance(stays, bool):
-            if stays:
-                body["stays"] = True
-        elif len(list(stays)) > 0:
-            body["stays"] = True
 
         key = idempotency_key or str(uuid.uuid4())
         submit_path = (
@@ -1633,6 +1666,9 @@ class CozyClient:
 
         def download_helper(run_id: str, out_name: str, idx: int, dest: Path | None) -> bytes:
             return self._run_download(run_id, out_name, idx, dest, project=effective_project)
+
+        def release_helper(ref: ArtifactRef) -> None:
+            self._release_artifact_best_effort(ref, project=effective_project)
 
         accumulated_notes: list[RunNote] = []
         prepares = 0
@@ -1713,6 +1749,7 @@ class CozyClient:
                     _parsed_json=parsed_json,
                     _has_parsed_json=has_parsed,
                     _download_fn=download_helper,
+                    _release_fn=release_helper,
                 )
 
             final_run, streamed_text = self._follow_run(
@@ -1748,6 +1785,7 @@ class CozyClient:
                 _parsed_json=parsed_json_final,
                 _has_parsed_json=has_parsed_final,
                 _download_fn=download_helper,
+                _release_fn=release_helper,
             )
 
     def stream_run_events(
@@ -2225,40 +2263,117 @@ class CozyClient:
         data = self._request_json("GET", "/v1/discover", query=query or None)
         return DiscoverResult.from_wire(data)
 
-    def release(
+    def _release_artifact_best_effort(
         self,
-        ref: ArtifactRef | str,
+        ref: ArtifactRef,
         *,
-        machine: str | None = None,
         project: str | None = None,
-    ) -> ReleaseResult:
-        """Release a remote artifact lease early (`POST /v1/artifacts/release`).
+    ) -> None:
+        """Internal early-release optimization invoked by `ScopedArtifact` on context exit.
 
-        Accepts a lease ID (`lease-...`), `artifact:sha256:<hex>`, `run:<id>/<output>`,
-        `sha256:<hex>`, or an `ArtifactRef`.
+        Host (Engine / Calcifer) always owns final cleanup on crashes, cancels, or traps.
         """
-        if isinstance(ref, ArtifactRef):
-            wire = ref.lease_id or ref.to_wire()
-            inferred_machine = ref.machine
-        else:
-            wire = ref.strip()
-            inferred_machine = None
+        wire = (ref.lease_id or ref.to_wire()).strip()
         if not wire:
-            raise CozyError(
-                "Release reference cannot be empty.",
-                kind="usage",
-                code="artifact_ref_invalid",
-            )
-        effective_machine = machine if machine is not None else inferred_machine
-        effective_project = self._resolve_project(project, auto_discover=False)
+            return
         payload: JsonObject = {"reference": wire}
-        if effective_machine:
-            payload["machine"] = effective_machine
-        if effective_project:
-            payload["project"] = effective_project
+        if ref.machine:
+            payload["machine"] = ref.machine
+        if project:
+            payload["project"] = project
+        try:
+            self._request_json("POST", "/v1/artifacts/release", payload=payload, idempotent=True)
+        except Exception:
+            pass
 
-        data = self._request_json("POST", "/v1/artifacts/release", payload=payload, idempotent=True)
-        return ReleaseResult.from_wire(wire, data)
+    def join_all(
+        self,
+        tasks: Sequence[Callable[[], _T]],
+        *,
+        max_concurrency: int = 8,
+    ) -> list[_T]:
+        """Run callables concurrently in a bounded thread pool, preserving exact input order."""
+        if not tasks:
+            return []
+        workers = max(1, min(32, max_concurrency, len(tasks)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(fn) for fn in tasks]
+            return [fut.result() for fut in futures]
+
+    def call_batch(
+        self,
+        specs: Sequence[CallSpec],
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        max_concurrency: int = 8,
+    ) -> list[RunResult]:
+        """Execute a bounded batch of Cozy tool `CallSpec`s in parallel, preserving input order."""
+        def _make_task(spec: CallSpec) -> Callable[[], RunResult]:
+            return lambda: self.run(spec.target, spec.inputs, project=project, on=on)
+
+        tasks: list[Callable[[], RunResult]] = [_make_task(spec) for spec in specs]
+        return self.join_all(tasks, max_concurrency=max_concurrency)
+
+    def memo_get(self, key: str) -> tuple[bool, JsonValue]:
+        """Read `(found, value)` from this client's thread-safe scoped memo store."""
+        _validate_memo_key(key)
+        with self._memo_lock:
+            if key in self._memo_store:
+                return True, self._memo_store[key]
+        return False, None
+
+    def memo_put(self, key: str, value: JsonValue) -> None:
+        """Store a JSON value under `key` in this client's thread-safe scoped memo store."""
+        _validate_memo_key(key)
+        with self._memo_lock:
+            self._memo_store[key] = value
+
+    def memo(self, key: str, compute: Callable[[], _J]) -> _J:
+        """Memoize a JSON-returning computation under `key`."""
+        _validate_memo_key(key)
+        with self._memo_lock:
+            if key in self._memo_store:
+                return self._memo_store[key]  # type: ignore[return-value]
+        value = compute()
+        with self._memo_lock:
+            self._memo_store[key] = value
+        return value
+
+    def ask_json(
+        self,
+        prompt: str,
+        *,
+        images: Sequence[MediaInput] | None = None,
+        model: str = "qwen4/ask",
+        system: str | None = None,
+        schema: JsonObject | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> JsonValue:
+        """Ask a local Cozy LLM/VLM model a single-turn question and return parsed JSON."""
+        target = normalize_target(model if "/" in model else f"{model}/ask")
+        inputs: dict[str, object] = {"prompt": prompt}
+        if images:
+            inputs["images"] = list(images)
+        if system is not None:
+            inputs["system"] = system
+        if max_tokens is not None:
+            inputs["max_tokens"] = max_tokens
+        if temperature is not None:
+            inputs["temperature"] = temperature
+        result = self.run(
+            target,
+            inputs,
+            schema=schema if schema is not None else {"type": "object"},
+            project=project,
+            on=on,
+            timeout=timeout,
+        )
+        return result.json
 
     def prefetch(
         self,
@@ -2281,3 +2396,209 @@ class CozyClient:
             payload["lane"] = lane
         data = self._request_json("PUT", "/v1/upcoming", payload=payload)
         return PrefetchResult.from_wire(data)
+
+
+def _validate_memo_key(key: str) -> None:
+    if not key or len(key) > 256 or _MEMO_INVALID_RE.search(key) is not None:
+        raise CozyError(
+            f"Invalid memo key {key!r}.",
+            kind="usage",
+            code="invalid_memo_key",
+            remedy="Use a non-empty key up to 256 bytes without whitespace or control characters.",
+        )
+
+
+def _validate_wasm_bytes(data: bytes) -> str:
+    if len(data) < 8:
+        raise CozyError(
+            "Workflow payload is smaller than the 8-byte WebAssembly header; only compiled .wasm modules are accepted.",
+            kind="validation",
+            code="wasm_module_invalid",
+        )
+    if len(data) > MAX_WORKFLOW_WASM_BYTES:
+        raise CozyError(
+            f"Workflow .wasm size {len(data)} bytes exceeds {MAX_WORKFLOW_WASM_BYTES // (1024 * 1024)} MiB limit.",
+            kind="validation",
+            code="wasm_module_invalid",
+        )
+    if data[:4] != _WASM_MAGIC:
+        raise CozyError(
+            "Missing WebAssembly magic header (\\0asm): only compiled sandboxed .wasm workflows are accepted.",
+            kind="validation",
+            code="wasm_module_invalid",
+        )
+    return hashlib.sha256(data).hexdigest()
+
+
+class WorkflowsClient:
+    """Client for Calcifer / Engine's detached sandboxed `.wasm` workflow API (`/v1/workflows`)."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def launch(
+        self,
+        wasm: str | Path | os.PathLike[str] | bytes,
+        *,
+        workflow_id: str | None = None,
+        name: str | None = None,
+        params: Mapping[str, JsonValue] | None = None,
+        inputs: Mapping[str, ScopedArtifact | ArtifactRef | Path | os.PathLike[str] | bytes | str] | None = None,
+        timeout_s: int | None = None,
+        machine: str | None = None,
+    ) -> WorkflowState:
+        """Validate `\\0asm` magic, stage local inputs, and launch a `.wasm` workflow (`POST /v1/workflows`)."""
+        inferred_name = name
+        if isinstance(wasm, bytes):
+            raw = wasm
+        else:
+            p = Path(wasm)
+            try:
+                raw = p.read_bytes()
+            except OSError as exc:
+                raise CozyError(
+                    f"Cannot read workflow file {p}: {exc}",
+                    kind="validation",
+                    code="workflow_file_unreadable",
+                ) from exc
+            if not inferred_name:
+                inferred_name = p.name
+
+        wasm_sha256 = _validate_wasm_bytes(raw)
+        wire_inputs: JsonObject = {}
+        if inputs:
+            for k, v in inputs.items():
+                if isinstance(v, ScopedArtifact):
+                    wire_inputs[k] = v.to_wire()
+                elif isinstance(v, ArtifactRef):
+                    wire_inputs[k] = v.to_wire()
+                elif isinstance(v, (Path, os.PathLike, bytes)):
+                    uploaded = self._client.upload_file(v)
+                    wire_inputs[k] = f"staged:{uploaded.digest}"
+                else:
+                    wire_inputs[k] = v
+
+        payload: JsonObject = {
+            "wasm_base64": base64.b64encode(raw).decode("ascii"),
+            "wasm_sha256": wasm_sha256,
+        }
+        if workflow_id:
+            payload["id"] = workflow_id
+        if inferred_name:
+            payload["name"] = inferred_name
+        if params:
+            payload["params"] = dict(params)
+        if wire_inputs:
+            payload["inputs"] = wire_inputs
+        if timeout_s is not None:
+            payload["timeout_s"] = timeout_s
+        if machine:
+            payload["machine"] = machine
+
+        data = self._client._request_json("POST", "/v1/workflows", payload=payload)
+        return WorkflowState.from_wire(data)
+
+    def list(self, *, machine: str | None = None) -> tuple[WorkflowState, ...]:
+        """List active and recent detached workflows (`GET /v1/workflows`)."""
+        query = {"machine": machine.strip()} if machine and machine.strip() else None
+        data = self._client._request_json("GET", "/v1/workflows", query=query)
+        raw_items = data.get("workflows")
+        out: list[WorkflowState] = []
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if isinstance(entry, dict):
+                    out.append(WorkflowState.from_wire(_as_json_object(entry, "GET /v1/workflows")))
+        return tuple(out)
+
+    def get(self, workflow_id: str, *, machine: str | None = None) -> WorkflowState:
+        """Fetch the current snapshot of detached workflow `workflow_id` (`GET /v1/workflows/{id}`)."""
+        path = f"/v1/workflows/{_encode_segment(workflow_id)}"
+        query = {"machine": machine.strip()} if machine and machine.strip() else None
+        data = self._client._request_json("GET", path, query=query)
+        return WorkflowState.from_wire(data)
+
+    def stream_events(
+        self,
+        workflow_id: str,
+        *,
+        machine: str | None = None,
+        after: int = 0,
+        timeout: float | None = None,
+    ) -> Iterator[WorkflowEvent]:
+        """Stream live RAM-only SSE events for workflow `workflow_id` (`GET /v1/workflows/{id}`)."""
+        path = f"/v1/workflows/{_encode_segment(workflow_id)}"
+        query: dict[str, str] = {}
+        if machine and machine.strip():
+            query["machine"] = machine.strip()
+        if after > 0:
+            query["after"] = str(after)
+        extra_headers = {"Last-Event-ID": str(after)} if after > 0 else None
+        conn, resp = self._client._open_stream(
+            "GET",
+            path,
+            query=query or None,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+        try:
+            for frame in iter_sse_frames(resp):
+                if not frame.data.strip():
+                    continue
+                decoded: object = None
+                try:
+                    decoded = json.loads(frame.data)
+                except ValueError as exc:
+                    raise CozyError(
+                        f"Malformed workflow SSE event JSON on {path}: {exc}",
+                        kind="internal",
+                        code="invalid_sse_event",
+                    ) from exc
+                if isinstance(decoded, dict):
+                    yield WorkflowEvent.from_wire(_as_json_object(decoded, path))
+        finally:
+            conn.close()
+
+    def watch(
+        self,
+        workflow_id: str,
+        *,
+        machine: str | None = None,
+        after: int = 0,
+        on_event: WorkflowEventCallback | None = None,
+        timeout: float | None = None,
+    ) -> WorkflowState:
+        """Stream workflow events until terminal `done` and return the final `WorkflowState`."""
+        final_state: WorkflowState | None = None
+        for ev in self.stream_events(workflow_id, machine=machine, after=after, timeout=timeout):
+            if on_event is not None:
+                on_event(ev)
+            if ev.event == "done" and ev.state is not None:
+                final_state = ev.state
+        if final_state is not None:
+            return final_state
+        return self.get(workflow_id, machine=machine)
+
+    def cancel(self, workflow_id: str, *, machine: str | None = None) -> WorkflowState:
+        """Cancel workflow `workflow_id` and active child runs (`DELETE /v1/workflows/{id}`)."""
+        path = f"/v1/workflows/{_encode_segment(workflow_id)}"
+        query = {"machine": machine.strip()} if machine and machine.strip() else None
+        data = self._client._request_json("DELETE", path, query=query, idempotent=True)
+        return WorkflowState.from_wire(data)
+
+    def download_output(
+        self,
+        workflow_id: str,
+        name: str,
+        *,
+        machine: str | None = None,
+        dest: str | Path | None = None,
+    ) -> bytes:
+        """Download an emitted workflow output (`GET /v1/workflows/{id}/outputs/{name}`)."""
+        path = f"/v1/workflows/{_encode_segment(workflow_id)}/outputs/{_encode_segment(name)}"
+        query = {"machine": machine.strip()} if machine and machine.strip() else None
+        _status, _headers, raw = self._client._request_raw("GET", path, query=query, accept="*/*")
+        if dest is not None:
+            dest_path = Path(dest)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(raw)
+        return raw

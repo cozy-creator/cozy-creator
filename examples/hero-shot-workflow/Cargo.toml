@@ -1,0 +1,25 @@
+[package]
+name = "hero-shot-workflow"
+description = "Canonical dual-target Cozy workflow example (flux.3-klein + LLM judge + upscale-models)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+cozy-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+axum.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,6 @@
 /**
- * Typed data models, target normalization, ArtifactRef, and RunResult for @cozy-creator/sdk.
+ * Typed data models, target normalization, RAII ScopedArtifact, ArtifactRef, RunResult, and
+ * detached `.wasm` workflow contracts for @cozy-creator/sdk.
  */
 
 import { CozyError } from "./errors.ts";
@@ -7,6 +8,9 @@ import { CozyError } from "./errors.ts";
 export type JsonScalar = null | boolean | number | string;
 export type JsonValue = JsonScalar | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
+
+export const ASYNC_DISPOSE: typeof Symbol.asyncDispose =
+  Symbol.asyncDispose ?? (Symbol.for("Symbol.asyncDispose") as typeof Symbol.asyncDispose);
 
 export interface ParsedTarget {
   readonly org: string | null;
@@ -33,7 +37,7 @@ function isPassthroughTarget(raw: string): boolean {
   if (raw === "." || raw === ".." || raw === "~") {
     return true;
   }
-  if (raw.endsWith(".py") || raw.endsWith(".wasm") || raw.includes(".wasm/")) {
+  if (raw.endsWith(".wasm") || raw.includes(".wasm/")) {
     return true;
   }
   return false;
@@ -52,7 +56,7 @@ export function parseTarget(raw: string): ParsedTarget {
     throw new CozyError("Target cannot be empty.", {
       kind: "usage",
       code: "target_malformed",
-      remedy: "Pass `[org/]package/function[@release]` (for example `qwen-image-2/image`).",
+      remedy: "Pass `[org/]package/function[@release]` (for example `flux.3-klein/image`).",
     });
   }
   if (isPassthroughTarget(text)) {
@@ -135,7 +139,6 @@ export interface ArtifactRefOptions {
   leaseExpiresAtMs?: number;
   mediaType?: string;
   machine?: string;
-  stays?: boolean;
   url?: string;
   length?: number;
   width?: number;
@@ -144,11 +147,12 @@ export interface ArtifactRefOptions {
 }
 
 /**
- * Reference to a run output artifact that can be chained across runs with zero round-trips.
+ * Detached reference to a Cozy artifact that can be chained across runs with zero round-trips.
  *
  * Wire forms:
  * - `artifact:sha256:<hex>`
  * - `run:<run_id>/<output>` (or `run:<run_id>/<output>/<index>`)
+ * - `attempt:<req>/<kind>/<idx>`
  * - `sha256:<hex>`
  */
 export class ArtifactRef {
@@ -162,7 +166,6 @@ export class ArtifactRef {
   readonly leaseExpiresAtMs?: number;
   readonly mediaType?: string;
   readonly machine?: string;
-  readonly stays: boolean;
   readonly url?: string;
   readonly length?: number;
   readonly width?: number;
@@ -180,7 +183,6 @@ export class ArtifactRef {
     this.leaseExpiresAtMs = options.leaseExpiresAtMs;
     this.mediaType = options.mediaType;
     this.machine = options.machine;
-    this.stays = options.stays ?? false;
     this.url = options.url;
     this.length = options.length;
     this.width = options.width;
@@ -202,7 +204,7 @@ export class ArtifactRef {
       ref = `artifact:sha256:${clean}`;
       sha = `sha256:${clean}`;
     }
-    return new ArtifactRef(ref, { ...options, sha256: sha, stays: options.stays ?? true });
+    return new ArtifactRef(ref, { ...options, sha256: sha });
   }
 
   static fromRun(runId: string, output: string, options: ArtifactRefOptions = {}): ArtifactRef {
@@ -213,17 +215,20 @@ export class ArtifactRef {
       runId,
       output,
       index,
-      stays: options.stays ?? true,
+      runRef: options.runRef ?? ref,
     });
   }
 
   static parse(raw: string): ArtifactRef {
     const text = raw.trim();
     if (text.startsWith("artifact:sha256:")) {
-      return new ArtifactRef(text, { sha256: text.slice("artifact:".length), stays: true });
+      return new ArtifactRef(text, { sha256: text.slice("artifact:".length) });
     }
     if (text.startsWith("sha256:")) {
-      return new ArtifactRef(text, { sha256: text, stays: false });
+      return new ArtifactRef(text, { sha256: text });
+    }
+    if (text.startsWith("attempt:") && text.length > "attempt:".length) {
+      return new ArtifactRef(text);
     }
     if (text.startsWith("run:")) {
       const parts = text.slice("run:".length).split("/");
@@ -232,7 +237,7 @@ export class ArtifactRef {
           runId: parts[0],
           output: parts[1],
           index: 0,
-          stays: true,
+          runRef: text,
         });
       }
       if (parts.length === 3 && parts[0] && parts[1] && /^\d+$/.test(parts[2])) {
@@ -240,14 +245,14 @@ export class ArtifactRef {
           runId: parts[0],
           output: parts[1],
           index: Number.parseInt(parts[2], 10),
-          stays: true,
+          runRef: text,
         });
       }
     }
     throw new CozyError(`Invalid artifact reference: ${JSON.stringify(raw)}.`, {
       kind: "usage",
       code: "artifact_ref_invalid",
-      remedy: "Use `artifact:sha256:<hex>`, `run:<run_id>/<output>`, or `sha256:<hex>`.",
+      remedy: "Use `artifact:sha256:<hex>`, `run:<run_id>/<output>`, `attempt:<id>/<kind>/<idx>`, or `sha256:<hex>`.",
     });
   }
 
@@ -261,6 +266,134 @@ export class ArtifactRef {
 
   toJSON(): string {
     return this.ref;
+  }
+}
+
+export type DownloadFn = (
+  runId: string,
+  name: string,
+  index: number,
+  destPath?: string,
+) => Promise<Uint8Array>;
+
+export type ArtifactReleaseFn = (ref: ArtifactRef) => Promise<void>;
+
+/**
+ * RAII-scoped handle to a Cozy artifact supporting `await using` (`Symbol.asyncDispose`).
+ *
+ * Host-owned lifecycle invariant (`cr-405` / Codex #28):
+ * Disposing a `ScopedArtifact` via `await using` is a best-effort early-release optimization
+ * that frees remote worker leases immediately on scope exit or thrown errors unless `.persist()`
+ * or `.takeHandle()` was called. The Cozy host (Engine / Calcifer) always owns final cleanup on
+ * process crashes, cancellations, timeouts, or traps.
+ */
+export class ScopedArtifact implements AsyncDisposable {
+  readonly ref: ArtifactRef;
+  private persisted = false;
+  private disposed = false;
+  private readonly releaseFn?: ArtifactReleaseFn;
+  private readonly downloadFn?: DownloadFn;
+
+  constructor(
+    ref: ArtifactRef,
+    options: { releaseFn?: ArtifactReleaseFn; downloadFn?: DownloadFn } = {},
+  ) {
+    this.ref = ref;
+    this.releaseFn = options.releaseFn;
+    this.downloadFn = options.downloadFn;
+  }
+
+  get id(): string {
+    return this.ref.ref;
+  }
+
+  get mediaType(): string | undefined {
+    return this.ref.mediaType;
+  }
+
+  get runId(): string | undefined {
+    return this.ref.runId;
+  }
+
+  get output(): string | undefined {
+    return this.ref.output;
+  }
+
+  get index(): number {
+    return this.ref.index;
+  }
+
+  get sha256(): string | undefined {
+    return this.ref.sha256;
+  }
+
+  get leaseId(): string | undefined {
+    return this.ref.leaseId;
+  }
+
+  get machine(): string | undefined {
+    return this.ref.machine;
+  }
+
+  get url(): string | undefined {
+    return this.ref.url;
+  }
+
+  get isPersisted(): boolean {
+    return this.persisted;
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  /** Mark this artifact persisted so scope exit (`await using`) will NOT release it early. */
+  persist(): this {
+    this.persisted = true;
+    return this;
+  }
+
+  /** Detach the underlying `ArtifactRef` without triggering early release on scope exit. */
+  takeHandle(): ArtifactRef {
+    this.persisted = true;
+    return this.ref;
+  }
+
+  toWire(): string {
+    return this.ref.toWire();
+  }
+
+  toString(): string {
+    return this.ref.toString();
+  }
+
+  toJSON(): string {
+    return this.ref.toJSON();
+  }
+
+  async download(dest?: string): Promise<Uint8Array> {
+    if (!this.downloadFn || !this.ref.runId || !this.ref.output) {
+      throw new CozyError("ScopedArtifact is not attached to a downloadable run output.", {
+        kind: "usage",
+        code: "client_detached",
+      });
+    }
+    return this.downloadFn(this.ref.runId, this.ref.output, this.ref.index, dest);
+  }
+
+  async [ASYNC_DISPOSE](): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    if (this.persisted || !this.releaseFn) {
+      return;
+    }
+    try {
+      await this.releaseFn(this.ref);
+    } catch {
+      // Early-release optimization: never mask application errors; host owns final cleanup.
+    }
   }
 }
 
@@ -283,11 +416,18 @@ export function fromFile(path: string, mediaType?: string): LocalFile {
 
 export type InputValue =
   | JsonValue
+  | ScopedArtifact
   | ArtifactRef
   | LocalFile
   | Uint8Array
   | InputValue[]
   | { [key: string]: InputValue };
+
+export interface CallSpec {
+  target: string;
+  input?: Record<string, InputValue>;
+  memoKey?: string;
+}
 
 export interface HolderInfo {
   address: string;
@@ -353,7 +493,6 @@ export interface OutputItem {
   height?: number;
   duration_ms?: number;
   export_error?: string;
-  stays?: boolean;
   artifact?: string;
   run_ref?: string;
   lease_id?: string;
@@ -486,22 +625,54 @@ export interface DiscoverResult {
   query?: string;
 }
 
-export interface ReleasedLease {
-  lease_id: string;
-  machine: string;
-  artifact?: string;
-}
-
-export interface ReleaseResult {
-  ref: string;
-  released: ReleasedLease[];
-  raw: JsonObject;
-}
-
 export interface PrefetchResult {
   machine: string;
   queued: string[];
   raw: JsonObject;
+}
+
+export type WorkflowStatus = "running" | "succeeded" | "failed" | "canceled" | "unknown";
+
+export interface WorkflowOutput {
+  name: string;
+  artifact_ref: string;
+}
+
+export interface WorkflowState {
+  id: string;
+  name?: string;
+  status: WorkflowStatus;
+  wasm_sha256: string;
+  started_at_ms: number;
+  finished_at_ms?: number | null;
+  result?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  outputs?: WorkflowOutput[];
+  child_runs?: string[];
+  fuel_consumed?: number;
+  machine?: string | null;
+}
+
+export interface WorkflowList {
+  workflows: WorkflowState[];
+}
+
+export interface WorkflowEvent {
+  seq: number;
+  at_ms: number;
+  event: "status" | "log" | "progress" | "step" | "output" | "done";
+  state?: WorkflowState;
+  level?: string;
+  message?: string;
+  stage?: string;
+  fraction?: number | null;
+  detail?: string | null;
+  target?: string;
+  run_id?: string;
+  status?: string;
+  name?: string;
+  artifact_ref?: string;
 }
 
 export function outputItemToArtifactRef(
@@ -518,7 +689,6 @@ export function outputItemToArtifactRef(
     leaseExpiresAtMs: item.lease_expires_at_ms,
     mediaType: item.media_type || undefined,
     machine: machine ?? undefined,
-    stays: Boolean(item.stays),
     url: item.url,
     length: item.length,
     width: item.width,
@@ -581,7 +751,12 @@ export function extractStructuredJson(
     if (result.json !== undefined && result.json !== null) {
       return typeof result.json === "string" ? parseJsonPayload(result.json) : result.json;
     }
-    if (schema && schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)) {
+    if (
+      schema &&
+      schema.properties &&
+      typeof schema.properties === "object" &&
+      !Array.isArray(schema.properties)
+    ) {
       const propKeys = Object.keys(schema.properties);
       if (propKeys.some((k) => Object.prototype.hasOwnProperty.call(result, k))) {
         return result;
@@ -613,14 +788,7 @@ export function extractStructuredJson(
   return undefined;
 }
 
-export type DownloadFn = (
-  runId: string,
-  name: string,
-  index: number,
-  destPath?: string,
-) => Promise<Uint8Array>;
-
-export class RunResult<TJson = JsonValue> {
+export class RunResult<TJson = JsonValue> implements AsyncDisposable {
   readonly run: RunRecord;
   readonly notes: RunNote[];
   readonly replay: boolean;
@@ -630,6 +798,8 @@ export class RunResult<TJson = JsonValue> {
   private readonly parsedJson?: JsonValue;
   private readonly hasParsedJson: boolean;
   private readonly downloadFn?: DownloadFn;
+  private readonly releaseFn?: ArtifactReleaseFn;
+  private cachedScopedArtifacts?: ScopedArtifact[];
 
   constructor(params: {
     run: RunRecord;
@@ -641,6 +811,7 @@ export class RunResult<TJson = JsonValue> {
     parsedJson?: JsonValue;
     hasParsedJson?: boolean;
     downloadFn?: DownloadFn;
+    releaseFn?: ArtifactReleaseFn;
   }) {
     this.run = params.run;
     this.notes = params.notes ?? [];
@@ -651,6 +822,7 @@ export class RunResult<TJson = JsonValue> {
     this.parsedJson = params.parsedJson;
     this.hasParsedJson = params.hasParsedJson ?? false;
     this.downloadFn = params.downloadFn;
+    this.releaseFn = params.releaseFn;
   }
 
   get id(): string {
@@ -684,32 +856,39 @@ export class RunResult<TJson = JsonValue> {
     return this.run.output ?? [];
   }
 
-  get artifacts(): ArtifactRef[] {
-    return this.outputs.map((item) =>
-      outputItemToArtifactRef(item, this.run.id, this.run.machine),
-    );
+  get artifacts(): ScopedArtifact[] {
+    if (!this.cachedScopedArtifacts) {
+      this.cachedScopedArtifacts = this.outputs.map(
+        (item) =>
+          new ScopedArtifact(outputItemToArtifactRef(item, this.run.id, this.run.machine), {
+            releaseFn: this.releaseFn,
+            downloadFn: this.downloadFn,
+          }),
+      );
+    }
+    return this.cachedScopedArtifacts;
   }
 
-  get artifact(): ArtifactRef {
-    const first = this.outputs[0];
+  get artifact(): ScopedArtifact {
+    const first = this.artifacts[0];
     if (!first) {
       throw new CozyError(`Run ${JSON.stringify(this.run.id)} produced no output artifacts.`, {
         kind: "not_found",
         code: "output_not_found",
       });
     }
-    return outputItemToArtifactRef(first, this.run.id, this.run.machine);
+    return first;
   }
 
-  output(name: string, index = 0): ArtifactRef {
-    const found = this.outputs.find((item) => item.name === name && item.index === index);
+  output(name: string, index = 0): ScopedArtifact {
+    const found = this.artifacts.find((art) => art.output === name && art.index === index);
     if (!found) {
       throw new CozyError(
         `Run ${JSON.stringify(this.run.id)} has no output ${JSON.stringify(name)} at index ${index}.`,
         { kind: "not_found", code: "output_not_found" },
       );
     }
-    return outputItemToArtifactRef(found, this.run.id, this.run.machine);
+    return found;
   }
 
   async download(options?: { name?: string; index?: number; dest?: string }): Promise<Uint8Array> {
@@ -733,5 +912,13 @@ export class RunResult<TJson = JsonValue> {
       index = first.index;
     }
     return this.downloadFn(this.run.id, name, index, options?.dest);
+  }
+
+  /** Dispose all un-persisted `ScopedArtifact` handles produced by this run. */
+  async [ASYNC_DISPOSE](): Promise<void> {
+    const list = this.artifacts;
+    for (const art of list) {
+      await art[ASYNC_DISPOSE]();
+    }
   }
 }

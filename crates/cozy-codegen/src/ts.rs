@@ -28,10 +28,11 @@ import type {
   JsonValue,
   LocalFile,
   RunResult,
+  ScopedArtifact,
 } from "./types.ts";
 
-/** Media input accepted by Cozy SDK: staged media ID, ArtifactRef, LocalFile, or raw bytes. */
-export type ModelMediaInput = ArtifactRef | LocalFile | Uint8Array | string;
+/** Media input accepted by Cozy SDK: ScopedArtifact, ArtifactRef, LocalFile, raw bytes, or staged ID. */
+export type ModelMediaInput = ScopedArtifact | ArtifactRef | LocalFile | Uint8Array | string;
 
 /** One staged media reference bound inside a structured prompt. */
 export interface ModelPromptReference {

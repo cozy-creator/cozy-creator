@@ -16,6 +16,7 @@ members = [
     "crates/cozy-package",
     "crates/cozy-plugin-spec",
     "crates/cozy-runtime",
+    "crates/cozy-sdk",
     "crates/cozy-wasm-host",
     "crates/cozytensors",
     "crates/engine",
@@ -56,6 +57,7 @@ members = [
     "crates/tensorfs",
     "crates/tensorfs-tools",
     "crates/varena",
+    "examples/hero-shot-workflow",
 ]
 
 [workspace.package]
@@ -77,6 +79,7 @@ cozy-inputs-derive = { path = "crates/cozy-inputs-derive" }
 cozy-model-catalog = { path = "crates/cozy-model-catalog" }
 cozy-package = { path = "crates/cozy-package" }
 cozy-plugin-spec = { path = "crates/cozy-plugin-spec" }
+cozy-sdk = { path = "crates/cozy-sdk" }
 cozy-wasm-host = { path = "crates/cozy-wasm-host", default-features = false }
 cozytensors = { path = "crates/cozytensors" }
 executor-api = { path = "crates/executor-api" }

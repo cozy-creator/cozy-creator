@@ -1,15 +1,19 @@
-"""Zero-dependency pure-Python workflow SDK for Cozy Creator."""
+"""Zero-dependency pure-Python workflow SDK for Cozy Creator (`cr-405`)."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import TypeVar
 
+from . import models
 from .client import (
     CozyClient,
     EventCallback,
     InputValue,
     RewriteDeltaCallback,
+    WorkflowEventCallback,
+    WorkflowsClient,
     default_holder_path,
     discover_connection,
     read_holder,
@@ -21,10 +25,10 @@ from .errors import (
     CozyRunFailedError,
     CozyUnavailableError,
 )
-from . import models
 from .models import (
     ALL_TARGETS,
     MODEL_SPECS,
+    CozyModels,
     MediaInput,
     ModelOutputKind,
     ModelRuntimeKind,
@@ -33,10 +37,13 @@ from .models import (
     PromptInput,
     PromptObject,
     PromptReference,
+    create_models,
 )
 from .sse import SseFrame, iter_sse_frames
 from .types import (
     ArtifactRef,
+    ArtifactReleaseFn,
+    CallSpec,
     DiscoverModel,
     DiscoverResult,
     GuideRegistry,
@@ -52,8 +59,6 @@ from .types import (
     PrefetchResult,
     Progress,
     ProjectInfo,
-    ReleaseResult,
-    ReleasedLease,
     RewriteResult,
     RouteLora,
     RouteResult,
@@ -62,7 +67,12 @@ from .types import (
     RunReason,
     RunRecord,
     RunResult,
+    ScopedArtifact,
     UploadedFile,
+    WorkflowEvent,
+    WorkflowOutput,
+    WorkflowState,
+    WorkflowStatus,
     normalize_target,
     parse_target,
 )
@@ -70,6 +80,8 @@ from .types import (
 __version__ = "0.29.0"
 
 _DEFAULT_CLIENT: CozyClient | None = None
+_T = TypeVar("_T")
+_J = TypeVar("_J", bound=JsonValue)
 
 
 def configure(
@@ -117,7 +129,6 @@ def run(
     project: str | None = None,
     on: str | Sequence[str] | None = None,
     hub: str | None = None,
-    stays: bool | Sequence[str] = False,
     schema: JsonObject | None = None,
     loras: Sequence[str] | None = None,
     gpus: int | None = None,
@@ -136,7 +147,6 @@ def run(
         project=project,
         on=on,
         hub=hub,
-        stays=stays,
         schema=schema,
         loras=loras,
         gpus=gpus,
@@ -148,6 +158,69 @@ def run(
         timeout=timeout,
         **kwargs,
     )
+
+
+def join_all(
+    tasks: Sequence[Callable[[], _T]],
+    *,
+    max_concurrency: int = 8,
+) -> list[_T]:
+    """Run callables concurrently in a bounded thread pool using the default `CozyClient`."""
+    return default_client().join_all(tasks, max_concurrency=max_concurrency)
+
+
+def call_batch(
+    specs: Sequence[CallSpec],
+    *,
+    project: str | None = None,
+    on: str | Sequence[str] | None = None,
+    max_concurrency: int = 8,
+) -> list[RunResult]:
+    """Execute a bounded batch of `CallSpec`s in parallel using the default `CozyClient`."""
+    return default_client().call_batch(
+        specs,
+        project=project,
+        on=on,
+        max_concurrency=max_concurrency,
+    )
+
+
+def memo(key: str, compute: Callable[[], _J]) -> _J:
+    """Memoize a JSON-returning computation under `key` using the default `CozyClient`."""
+    return default_client().memo(key, compute)
+
+
+def ask_json(
+    prompt: str,
+    *,
+    images: Sequence[MediaInput] | None = None,
+    model: str = "qwen4/ask",
+    system: str | None = None,
+    schema: JsonObject | None = None,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    project: str | None = None,
+    on: str | Sequence[str] | None = None,
+    timeout: float | None = None,
+) -> JsonValue:
+    """Ask a local Cozy LLM/VLM model a question and return parsed JSON."""
+    return default_client().ask_json(
+        prompt,
+        images=images,
+        model=model,
+        system=system,
+        schema=schema,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        project=project,
+        on=on,
+        timeout=timeout,
+    )
+
+
+def workflows(client: CozyClient | None = None) -> WorkflowsClient:
+    """Access `/v1/workflows` detached `.wasm` workflow controls."""
+    return (client if client is not None else default_client()).workflows
 
 
 def rewrite(
@@ -217,7 +290,7 @@ def guide(
     *,
     family: str | None = None,
 ) -> GuideRegistry:
-    """Fetch official lineage prompt guides from TensorHub using the default `CozyClient`."""
+    """Fetch official lineage prompt guides through Calcifer using the default `CozyClient`."""
     return default_client().guide(lineage, family=family)
 
 
@@ -231,7 +304,7 @@ def discover(
     nsfw: str | None = None,
     limit: int | None = None,
 ) -> DiscoverResult:
-    """Discover models and LoRAs on TensorHub using the default `CozyClient`."""
+    """Discover models and LoRAs through Calcifer using the default `CozyClient`."""
     return default_client().discover(
         q,
         capability=capability,
@@ -243,18 +316,8 @@ def discover(
     )
 
 
-def release(
-    ref: ArtifactRef | str,
-    *,
-    machine: str | None = None,
-    project: str | None = None,
-) -> ReleaseResult:
-    """Release a remote artifact lease using the default `CozyClient`."""
-    return default_client().release(ref, machine=machine, project=project)
-
-
 def prefetch(
-    models: Sequence[str],
+    models_list: Sequence[str],
     *,
     on: str | None = None,
     machine: str | None = None,
@@ -262,15 +325,18 @@ def prefetch(
     lane: str | None = None,
 ) -> PrefetchResult:
     """Prefetch upcoming models or functions using the default `CozyClient`."""
-    return default_client().prefetch(models, on=on, machine=machine, hub=hub, lane=lane)
+    return default_client().prefetch(models_list, on=on, machine=machine, hub=hub, lane=lane)
 
 
 __all__ = [
     "ALL_TARGETS",
     "ArtifactRef",
+    "ArtifactReleaseFn",
+    "CallSpec",
     "CozyAuthError",
     "CozyClient",
     "CozyError",
+    "CozyModels",
     "CozyRunCanceledError",
     "CozyRunFailedError",
     "CozyUnavailableError",
@@ -300,8 +366,6 @@ __all__ = [
     "PromptInput",
     "PromptObject",
     "PromptReference",
-    "ReleaseResult",
-    "ReleasedLease",
     "RewriteDeltaCallback",
     "RewriteResult",
     "RouteLora",
@@ -311,24 +375,36 @@ __all__ = [
     "RunReason",
     "RunRecord",
     "RunResult",
+    "ScopedArtifact",
     "SseFrame",
     "UploadedFile",
+    "WorkflowEvent",
+    "WorkflowEventCallback",
+    "WorkflowOutput",
+    "WorkflowState",
+    "WorkflowStatus",
+    "WorkflowsClient",
     "__version__",
+    "ask_json",
+    "call_batch",
     "configure",
+    "create_models",
     "default_client",
     "default_holder_path",
     "discover",
     "discover_connection",
     "guide",
     "iter_sse_frames",
+    "join_all",
+    "memo",
     "models",
     "normalize_target",
     "parse_target",
     "prefetch",
     "read_holder",
-    "release",
     "reset_default_client",
     "rewrite",
     "route",
     "run",
+    "workflows",
 ]

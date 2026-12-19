@@ -37,8 +37,10 @@ import {
   ArtifactRef,
   LocalFile,
   RunResult,
+  ScopedArtifact,
   extractStructuredJson,
   normalizeTarget,
+  type CallSpec,
   type DiscoverResult,
   type GuideRegistry,
   type HolderInfo,
@@ -48,15 +50,17 @@ import {
   type OutputItem,
   type PrefetchResult,
   type ProjectInfo,
-  type ReleaseResult,
-  type ReleasedLease,
   type RewriteResult,
   type RouteResult,
   type RunEvent,
   type RunNote,
   type RunRecord,
   type UploadedFile,
+  type WorkflowEvent,
+  type WorkflowList,
+  type WorkflowState,
 } from "./types.ts";
+import { createModels, type CozyModels, type ModelMediaInput } from "./models.gen.ts";
 
 const MAX_PREPARE_RETRIES = 5;
 const MAX_RETRY_ATTEMPTS = 5;
@@ -302,7 +306,6 @@ export interface RunOptions {
   project?: string;
   on?: string | string[];
   hub?: string;
-  stays?: boolean | string[];
   schema?: JsonObject;
   loras?: string[];
   gpus?: number;
@@ -311,6 +314,53 @@ export interface RunOptions {
   idempotencyKey?: string;
   wait?: boolean;
   onEvent?: (event: RunEvent) => void;
+  signal?: AbortSignal;
+}
+
+export interface JoinAllOptions {
+  maxConcurrency?: number;
+  signal?: AbortSignal;
+}
+
+export interface AskJsonOptions {
+  prompt: string;
+  model?: string;
+  system?: string;
+  images?: ModelMediaInput[];
+  schema?: JsonObject;
+  maxTokens?: number;
+  temperature?: number;
+  project?: string;
+  on?: string | string[];
+  signal?: AbortSignal;
+}
+
+export interface WorkflowLaunchOptions {
+  wasm: Uint8Array | LocalFile | string;
+  id?: string;
+  name?: string;
+  params?: JsonObject;
+  inputs?: Record<string, ScopedArtifact | ArtifactRef | LocalFile | Uint8Array | string>;
+  timeoutS?: number;
+  machine?: string;
+  signal?: AbortSignal;
+}
+
+export interface WorkflowQueryOptions {
+  machine?: string;
+  signal?: AbortSignal;
+}
+
+export interface WorkflowWatchOptions {
+  machine?: string;
+  after?: number;
+  onEvent?: (event: WorkflowEvent) => void;
+  signal?: AbortSignal;
+}
+
+export interface WorkflowOutputOptions {
+  machine?: string;
+  dest?: string;
   signal?: AbortSignal;
 }
 
@@ -356,12 +406,6 @@ export interface DiscoverOptions {
   lineage?: string;
   nsfw?: string;
   limit?: number;
-  signal?: AbortSignal;
-}
-
-export interface ReleaseOptions {
-  machine?: string;
-  project?: string;
   signal?: AbortSignal;
 }
 
@@ -514,6 +558,9 @@ export class CozyClient {
   private readonly fetchImpl: typeof globalThis.fetch;
   private cachedConnection?: ResolvedConnection & { pid?: number; fromHolder: boolean };
   private triedStart = false;
+  private readonly memoStore = new Map<string, JsonValue>();
+  private cachedModels?: CozyModels;
+  private cachedWorkflows?: WorkflowsClient;
 
   constructor(options: CozyClientOptions = {}) {
     if (options.baseUrl !== undefined && options.baseUrl.trim().length > 0) {
@@ -1092,6 +1139,22 @@ export class CozyClient {
     return uploaded;
   }
 
+  /** Typed endpoint helpers generated from `cozy-model-catalog` (`models.gen.ts`). */
+  get models(): CozyModels {
+    if (!this.cachedModels) {
+      this.cachedModels = createModels(this);
+    }
+    return this.cachedModels;
+  }
+
+  /** Client for Calcifer / Engine's detached sandboxed `.wasm` workflow API (`/v1/workflows`). */
+  get workflows(): WorkflowsClient {
+    if (!this.cachedWorkflows) {
+      this.cachedWorkflows = new WorkflowsClient(this);
+    }
+    return this.cachedWorkflows;
+  }
+
   private collectUploadSources(
     value: InputValue,
     out: (LocalFile | Uint8Array)[],
@@ -1100,7 +1163,12 @@ export class CozyClient {
       out.push(value);
       return;
     }
-    if (value === null || typeof value !== "object" || value instanceof ArtifactRef) {
+    if (
+      value === null ||
+      typeof value !== "object" ||
+      value instanceof ArtifactRef ||
+      value instanceof ScopedArtifact
+    ) {
       return;
     }
     if (Array.isArray(value)) {
@@ -1120,6 +1188,9 @@ export class CozyClient {
     signal: AbortSignal | undefined,
     preheld?: Map<LocalFile | Uint8Array, { digest: string; held: [number, number][] }>,
   ): Promise<JsonValue> {
+    if (value instanceof ScopedArtifact) {
+      return value.toWire();
+    }
     if (value instanceof ArtifactRef) {
       return value.toWire();
     }
@@ -1239,18 +1310,15 @@ export class CozyClient {
     if (options.warm !== undefined) {
       body.warm = options.warm;
     }
-    if (typeof options.stays === "boolean") {
-      if (options.stays) {
-        body.stays = true;
-      }
-    } else if (Array.isArray(options.stays) && options.stays.length > 0) {
-      body.stays = true;
-    }
 
     const idempotencyKey = options.idempotencyKey ?? randomUuid();
     const submitPath = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/submit`
       : "/v1/runs";
+
+    const releaseFn = async (ref: ArtifactRef): Promise<void> => {
+      await this.releaseArtifactBestEffort(ref, effectiveProject);
+    };
 
     const downloadFn = async (
       runId: string,
@@ -1341,6 +1409,7 @@ export class CozyClient {
           parsedJson,
           hasParsedJson,
           downloadFn,
+          releaseFn,
         });
       }
 
@@ -1366,6 +1435,7 @@ export class CozyClient {
         parsedJson,
         hasParsedJson,
         downloadFn,
+        releaseFn,
       });
     }
   }
@@ -1950,40 +2020,165 @@ export class CozyClient {
     });
   }
 
-  async release(
-    ref: ArtifactRef | string,
-    optionsOrSignal?: ReleaseOptions | AbortSignal,
-  ): Promise<ReleaseResult> {
-    const opts: ReleaseOptions =
-      optionsOrSignal !== undefined && "aborted" in optionsOrSignal
-        ? { signal: optionsOrSignal }
-        : (optionsOrSignal ?? {});
-    const wire = ref instanceof ArtifactRef ? (ref.leaseId ?? ref.toWire()) : ref.trim();
+  /**
+   * Internal early-release optimization called automatically by `ScopedArtifact[Symbol.asyncDispose]`.
+   * Host (Engine / Calcifer) always owns final cleanup on crashes, cancels, or traps.
+   */
+  private async releaseArtifactBestEffort(ref: ArtifactRef, project?: string): Promise<void> {
+    const wire = (ref.leaseId ?? ref.toWire()).trim();
     if (wire.length === 0) {
-      throw new CozyError("Release reference cannot be empty.", {
-        kind: "usage",
-        code: "artifact_ref_invalid",
-      });
+      return;
     }
-    const effectiveMachine = opts.machine ?? (ref instanceof ArtifactRef ? ref.machine : undefined);
-    const effectiveProject = await this.resolveProject(opts.project, false, opts.signal);
     const payload: JsonObject = { reference: wire };
-    if (effectiveMachine) {
-      payload.machine = effectiveMachine;
+    if (ref.machine) {
+      payload.machine = ref.machine;
     }
-    if (effectiveProject) {
-      payload.project = effectiveProject;
+    if (project) {
+      payload.project = project;
     }
+    try {
+      await this.requestJson<JsonObject>("POST", "/v1/artifacts/release", {
+        payload,
+        idempotent: true,
+      });
+    } catch {
+      // Early-release optimization only; host owns final cleanup.
+    }
+  }
 
-    const raw = await this.requestJson<JsonObject>("POST", "/v1/artifacts/release", {
-      payload,
-      signal: opts.signal,
-      idempotent: true,
+  /**
+   * Execute an array of async workflow tasks in parallel with bounded concurrency (default 8),
+   * preserving exact input order.
+   */
+  async joinAll<T>(
+    tasks: readonly (() => Promise<T>)[],
+    options: JoinAllOptions = {},
+  ): Promise<T[]> {
+    if (tasks.length === 0) {
+      return [];
+    }
+    const maxConcurrency = Math.max(1, Math.min(32, Math.floor(options.maxConcurrency ?? 8)));
+    const results = new Array<T>(tasks.length);
+    let nextIdx = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        if (options.signal?.aborted) {
+          throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+        }
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= tasks.length) {
+          return;
+        }
+        results[idx] = await tasks[idx]();
+      }
+    };
+
+    const workers = Array.from(
+      { length: Math.min(maxConcurrency, tasks.length) },
+      () => worker(),
+    );
+    await Promise.all(workers);
+    return results;
+  }
+
+  /** Execute a bounded batch of Cozy tool `CallSpec`s in parallel, preserving input order. */
+  async callBatch<TJson = JsonValue>(
+    specs: readonly CallSpec[],
+    options: JoinAllOptions & { project?: string; on?: string | string[] } = {},
+  ): Promise<RunResult<TJson>[]> {
+    const tasks = specs.map((spec) => async () => {
+      return this.run<TJson>(spec.target, {
+        input: spec.input,
+        project: options.project,
+        on: options.on,
+        signal: options.signal,
+      });
     });
-    const released = Array.isArray(raw.released)
-      ? (raw.released as unknown as ReleasedLease[])
-      : [];
-    return { ref: wire, released, raw };
+    return this.joinAll(tasks, options);
+  }
+
+  /** Read a memoized JSON value by key from this client's scoped memo store. */
+  memoGet<T extends JsonValue = JsonValue>(key: string): T | undefined {
+    validateMemoKey(key);
+    return this.memoStore.get(key) as T | undefined;
+  }
+
+  /** Store a memoized JSON value by key in this client's scoped memo store. */
+  memoPut(key: string, value: JsonValue): void {
+    validateMemoKey(key);
+    this.memoStore.set(key, value);
+  }
+
+  /** Memoize an async computation under `key`, returning the cached value on subsequent calls. */
+  async memo<T extends JsonValue>(key: string, compute: () => Promise<T>): Promise<T> {
+    validateMemoKey(key);
+    if (this.memoStore.has(key)) {
+      return this.memoStore.get(key) as T;
+    }
+    const value = await compute();
+    this.memoStore.set(key, value);
+    return value;
+  }
+
+  /**
+   * Ask a local Cozy LLM/VLM model a single-turn question and decode its structured JSON output
+   * into `T` (defaults to `qwen4/ask`).
+   */
+  async askJson<T = JsonValue>(options: AskJsonOptions): Promise<T> {
+    const target = options.model
+      ? normalizeTarget(options.model.includes("/") ? options.model : `${options.model}/ask`)
+      : "qwen4/ask";
+    const input: Record<string, InputValue> = { prompt: options.prompt };
+    if (options.images && options.images.length > 0) {
+      input.images = options.images as InputValue[];
+    }
+    if (options.system !== undefined) {
+      input.system = options.system;
+    }
+    if (options.maxTokens !== undefined) {
+      input.max_tokens = options.maxTokens;
+    }
+    if (options.temperature !== undefined) {
+      input.temperature = options.temperature;
+    }
+    const result = await this.run<T>(target, {
+      input,
+      schema: options.schema ?? { type: "object" },
+      project: options.project,
+      on: options.on,
+      signal: options.signal,
+    });
+    return result.json;
+  }
+
+  /** @internal */
+  async _workflowRequestJson<T>(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | undefined>;
+      payload?: JsonValue;
+      signal?: AbortSignal;
+      idempotent?: boolean;
+    } = {},
+  ): Promise<T> {
+    return this.requestJson<T>(method, path, options);
+  }
+
+  /** @internal */
+  async _workflowRequestRaw(
+    method: string,
+    path: string,
+    options: {
+      query?: Record<string, string | undefined>;
+      accept?: string;
+      headers?: Record<string, string>;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<Response> {
+    return this.request(method, path, options);
   }
 
   async prefetch(models: string[], options: PrefetchOptions = {}): Promise<PrefetchResult> {
@@ -2010,6 +2205,228 @@ export class CozyClient {
         : [],
       raw,
     };
+  }
+}
+
+const MAX_WORKFLOW_WASM_BYTES = 32 * 1024 * 1024;
+
+function validateMemoKey(key: string): void {
+  if (key.length === 0 || key.length > 256 || /[\s\x00-\x1f\x7f]/.test(key)) {
+    throw new CozyError(`Invalid memo key ${JSON.stringify(key)}.`, {
+      kind: "usage",
+      code: "invalid_memo_key",
+      remedy: "Use a non-empty key up to 256 bytes without whitespace or control characters.",
+    });
+  }
+}
+
+function validateWasmBytes(bytes: Uint8Array): void {
+  if (bytes.byteLength < 8) {
+    throw new CozyError(
+      "Workflow payload is smaller than the 8-byte WebAssembly header; only compiled .wasm modules are accepted.",
+      { kind: "validation", code: "wasm_module_invalid" },
+    );
+  }
+  if (bytes.byteLength > MAX_WORKFLOW_WASM_BYTES) {
+    throw new CozyError(
+      `Workflow .wasm size ${bytes.byteLength} bytes exceeds ${MAX_WORKFLOW_WASM_BYTES / (1024 * 1024)} MiB limit.`,
+      { kind: "validation", code: "wasm_module_invalid" },
+    );
+  }
+  if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+    throw new CozyError(
+      "Missing WebAssembly magic header (\\0asm): only compiled sandboxed .wasm workflows are accepted.",
+      { kind: "validation", code: "wasm_module_invalid" },
+    );
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    let part = "";
+    for (let j = 0; j < sub.byteLength; j += 1) {
+      part += String.fromCharCode(sub[j]);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+/** Client for Calcifer / Engine's detached sandboxed `.wasm` workflow endpoints (`/v1/workflows`). */
+export class WorkflowsClient {
+  private readonly client: CozyClient;
+
+  constructor(client: CozyClient) {
+    this.client = client;
+  }
+
+  /** Validate `\0asm`, stage local inputs, and launch a detached `.wasm` workflow (`POST /v1/workflows`). */
+  async launch(options: WorkflowLaunchOptions): Promise<WorkflowState> {
+    let bytes: Uint8Array;
+    let inferredName = options.name;
+    if (options.wasm instanceof Uint8Array) {
+      bytes = options.wasm;
+    } else {
+      const filePath = options.wasm instanceof LocalFile ? options.wasm.path : options.wasm;
+      bytes = await readBinaryFile(filePath);
+      if (!inferredName) {
+        const segs = filePath.split(/[\\/]/);
+        inferredName = segs[segs.length - 1] || "workflow.wasm";
+      }
+    }
+    validateWasmBytes(bytes);
+    const wasmSha256 = await sha256Hex(bytes);
+
+    const wireInputs: JsonObject = {};
+    if (options.inputs) {
+      for (const [k, v] of Object.entries(options.inputs)) {
+        if (v instanceof ScopedArtifact) {
+          wireInputs[k] = v.toWire();
+        } else if (v instanceof ArtifactRef) {
+          wireInputs[k] = v.toWire();
+        } else if (v instanceof LocalFile || v instanceof Uint8Array) {
+          const uploaded = await this.client.uploadFile(v, { signal: options.signal });
+          wireInputs[k] = `staged:${uploaded.digest}`;
+        } else {
+          wireInputs[k] = v;
+        }
+      }
+    }
+
+    const payload: JsonObject = {
+      wasm_base64: bytesToBase64(bytes),
+      wasm_sha256: wasmSha256,
+    };
+    if (options.id) payload.id = options.id;
+    if (inferredName) payload.name = inferredName;
+    if (options.params && Object.keys(options.params).length > 0) payload.params = options.params;
+    if (Object.keys(wireInputs).length > 0) payload.inputs = wireInputs;
+    if (options.timeoutS !== undefined) payload.timeout_s = options.timeoutS;
+    if (options.machine) payload.machine = options.machine;
+
+    return this.client._workflowRequestJson<WorkflowState>("POST", "/v1/workflows", {
+      payload,
+      signal: options.signal,
+    });
+  }
+
+  /** List active and recent detached workflows (`GET /v1/workflows`). */
+  async list(options: WorkflowQueryOptions = {}): Promise<WorkflowState[]> {
+    const data = await this.client._workflowRequestJson<WorkflowList>("GET", "/v1/workflows", {
+      query: options.machine ? { machine: options.machine } : undefined,
+      signal: options.signal,
+    });
+    return Array.isArray(data.workflows) ? data.workflows : [];
+  }
+
+  /** Fetch the current snapshot of a detached workflow (`GET /v1/workflows/{id}`). */
+  async get(id: string, options: WorkflowQueryOptions = {}): Promise<WorkflowState> {
+    return this.client._workflowRequestJson<WorkflowState>(
+      "GET",
+      `/v1/workflows/${encodeSegment(id)}`,
+      {
+        query: options.machine ? { machine: options.machine } : undefined,
+        signal: options.signal,
+      },
+    );
+  }
+
+  /** Stream live RAM-only SSE events for workflow `id` (`GET /v1/workflows/{id}`). */
+  async *streamEvents(
+    id: string,
+    options: { machine?: string; after?: number; signal?: AbortSignal } = {},
+  ): AsyncGenerator<WorkflowEvent, void, void> {
+    const path = `/v1/workflows/${encodeSegment(id)}`;
+    const after = options.after ?? 0;
+    const response = await this.client._workflowRequestRaw("GET", path, {
+      query: {
+        machine: options.machine,
+        after: after > 0 ? String(after) : undefined,
+      },
+      accept: "text/event-stream",
+      headers: after > 0 ? { "Last-Event-ID": String(after) } : undefined,
+      signal: options.signal,
+    });
+    if (!response.body) {
+      return;
+    }
+    for await (const frame of parseSseStream(response.body)) {
+      if (frame.data.trim().length === 0) {
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(frame.data);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new CozyError(`Malformed workflow SSE event JSON on ${path}: ${detail}`, {
+          kind: "internal",
+          code: "invalid_sse_event",
+        });
+      }
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        yield parsed as WorkflowEvent;
+      }
+    }
+  }
+
+  /** Follow workflow `id` over SSE until its terminal `done` event and return its final state. */
+  async watch(id: string, options: WorkflowWatchOptions = {}): Promise<WorkflowState> {
+    let finalState: WorkflowState | undefined;
+    for await (const ev of this.streamEvents(id, {
+      machine: options.machine,
+      after: options.after,
+      signal: options.signal,
+    })) {
+      options.onEvent?.(ev);
+      if (ev.event === "done" && ev.state) {
+        finalState = ev.state;
+      }
+    }
+    if (finalState) {
+      return finalState;
+    }
+    return this.get(id, { machine: options.machine, signal: options.signal });
+  }
+
+  /** Cancel workflow `id` and propagate cancellation to active child runs (`DELETE /v1/workflows/{id}`). */
+  async cancel(id: string, options: WorkflowQueryOptions = {}): Promise<WorkflowState> {
+    return this.client._workflowRequestJson<WorkflowState>(
+      "DELETE",
+      `/v1/workflows/${encodeSegment(id)}`,
+      {
+        query: options.machine ? { machine: options.machine } : undefined,
+        signal: options.signal,
+        idempotent: true,
+      },
+    );
+  }
+
+  /** Download an emitted workflow output's bytes (`GET /v1/workflows/{id}/outputs/{name}`). */
+  async downloadOutput(
+    id: string,
+    name: string,
+    options: WorkflowOutputOptions = {},
+  ): Promise<Uint8Array> {
+    const path = `/v1/workflows/${encodeSegment(id)}/outputs/${encodeSegment(name)}`;
+    const response = await this.client._workflowRequestRaw("GET", path, {
+      query: options.machine ? { machine: options.machine } : undefined,
+      accept: "*/*",
+      signal: options.signal,
+    });
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (options.dest) {
+      const writer = await openFileWriter(options.dest);
+      try {
+        await writer.write(bytes);
+      } finally {
+        await writer.close();
+      }
+    }
+    return bytes;
   }
 }
 

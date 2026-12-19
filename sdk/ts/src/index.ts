@@ -1,19 +1,25 @@
 /**
- * Zero-dependency TypeScript workflow SDK for Cozy Creator's local HTTP/SSE API.
+ * Zero-dependency TypeScript workflow SDK for Cozy Creator's local HTTP/SSE API (`cr-405`).
  */
 
 import {
   CozyClient,
+  WorkflowsClient,
   normalizeBaseUrl,
   readHolder,
+  type AskJsonOptions,
   type CozyClientOptions,
   type DiscoverOptions,
   type GuideOptions,
+  type JoinAllOptions,
   type PrefetchOptions,
-  type ReleaseOptions,
   type RewriteOptions,
   type RouteOptions,
   type RunOptions,
+  type WorkflowLaunchOptions,
+  type WorkflowOutputOptions,
+  type WorkflowQueryOptions,
+  type WorkflowWatchOptions,
 } from "./client.ts";
 import {
   CozyAuthError,
@@ -41,13 +47,17 @@ import {
   type UploadRangesOptions,
 } from "./upload.ts";
 import {
+  ASYNC_DISPOSE,
   ArtifactRef,
   LocalFile,
   RunResult,
+  ScopedArtifact,
   fromFile,
   normalizeTarget,
   parseTarget,
   type ArtifactRefOptions,
+  type ArtifactReleaseFn,
+  type CallSpec,
   type DiscoverModel,
   type DiscoverResult,
   type GuideRegistry,
@@ -64,8 +74,6 @@ import {
   type PrefetchResult,
   type Progress,
   type ProjectInfo,
-  type ReleaseResult,
-  type ReleasedLease,
   type RewriteResult,
   type RouteLora,
   type RouteResult,
@@ -74,6 +82,11 @@ import {
   type RunReason,
   type RunRecord,
   type UploadedFile,
+  type WorkflowEvent,
+  type WorkflowList,
+  type WorkflowOutput,
+  type WorkflowState,
+  type WorkflowStatus,
 } from "./types.ts";
 
 let cachedDefaultClient: CozyClient | undefined;
@@ -112,6 +125,32 @@ export function models(client: CozyClient = defaultClient()): CozyModels {
   return createModels(client);
 }
 
+export function workflows(client: CozyClient = defaultClient()): WorkflowsClient {
+  return client.workflows;
+}
+
+export function joinAll<T>(
+  tasks: readonly (() => Promise<T>)[],
+  options?: JoinAllOptions,
+): Promise<T[]> {
+  return defaultClient().joinAll(tasks, options);
+}
+
+export function callBatch<TJson = JsonValue>(
+  specs: readonly CallSpec[],
+  options?: JoinAllOptions & { project?: string; on?: string | string[] },
+): Promise<RunResult<TJson>[]> {
+  return defaultClient().callBatch<TJson>(specs, options);
+}
+
+export function memo<T extends JsonValue>(key: string, compute: () => Promise<T>): Promise<T> {
+  return defaultClient().memo<T>(key, compute);
+}
+
+export function askJson<T = JsonValue>(options: AskJsonOptions): Promise<T> {
+  return defaultClient().askJson<T>(options);
+}
+
 export function rewrite(prompt: string, options?: RewriteOptions): Promise<RewriteResult> {
   return defaultClient().rewrite(prompt, options);
 }
@@ -128,18 +167,12 @@ export function discover(queryOrOptions?: string | DiscoverOptions): Promise<Dis
   return defaultClient().discover(queryOrOptions);
 }
 
-export function release(
-  ref: ArtifactRef | string,
-  optionsOrSignal?: ReleaseOptions | AbortSignal,
-): Promise<ReleaseResult> {
-  return defaultClient().release(ref, optionsOrSignal);
-}
-
-export function prefetch(models: string[], options?: PrefetchOptions): Promise<PrefetchResult> {
-  return defaultClient().prefetch(models, options);
+export function prefetch(modelsList: string[], options?: PrefetchOptions): Promise<PrefetchResult> {
+  return defaultClient().prefetch(modelsList, options);
 }
 
 export {
+  ASYNC_DISPOSE,
   ArtifactRef,
   CozyAuthError,
   CozyClient,
@@ -149,14 +182,16 @@ export {
   CozyUnavailableError,
   LocalFile,
   RunResult,
+  ScopedArtifact,
+  WorkflowsClient,
   errorFromResponse,
   fromFile,
+  missingRanges,
   normalizeBaseUrl,
   normalizeTarget,
-  parseSseStream,
-  missingRanges,
   parseHeldMap,
   parseHeldRanges,
+  parseSseStream,
   parseTarget,
   readHolder,
   uploadRanges,
@@ -164,7 +199,10 @@ export {
 
 export type {
   ArtifactRefOptions,
+  ArtifactReleaseFn,
+  AskJsonOptions,
   ByteSource,
+  CallSpec,
   CozyClientOptions,
   CozyErrorOptions,
   DiscoverModel,
@@ -174,6 +212,7 @@ export type {
   GuideRegistry,
   HolderInfo,
   InputValue,
+  JoinAllOptions,
   JsonObject,
   JsonScalar,
   JsonValue,
@@ -186,9 +225,6 @@ export type {
   PrefetchResult,
   Progress,
   ProjectInfo,
-  ReleaseOptions,
-  ReleaseResult,
-  ReleasedLease,
   RewriteOptions,
   RewriteResult,
   RouteLora,
@@ -202,6 +238,15 @@ export type {
   SseFrame,
   UploadRangesOptions,
   UploadedFile,
+  WorkflowEvent,
+  WorkflowLaunchOptions,
+  WorkflowList,
+  WorkflowOutput,
+  WorkflowOutputOptions,
+  WorkflowQueryOptions,
+  WorkflowState,
+  WorkflowStatus,
+  WorkflowWatchOptions,
 };
 
 export * from "./models.gen.ts";
