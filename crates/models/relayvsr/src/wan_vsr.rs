@@ -220,31 +220,30 @@ impl WanKeyframeCache {
         }
 
         let st = self.state.as_mut().expect("WanKeyframeState ensured");
-        if !st.q_ropes.contains_key(&num_slots) {
+        if let std::collections::hash_map::Entry::Vacant(e) = st.q_ropes.entry(num_slots) {
             let qr = ctx.scope(|s| {
                 let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, &[q_rel])?;
                 strassen_components::rope::persist_rope(s, &r)
             })?;
-            st.q_ropes.insert(num_slots, qr);
+            e.insert(qr);
             st.q_rope_frames.insert(num_slots, q_rel);
         }
-        if !st.k_ropes.contains_key(&num_slots) {
+        if let std::collections::hash_map::Entry::Vacant(e) = st.k_ropes.entry(num_slots) {
             let kr = ctx.scope(|s| {
                 let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, k_frames)?;
                 strassen_components::rope::persist_rope(s, &r)
             })?;
-            st.k_ropes.insert(num_slots, kr);
+            e.insert(kr);
             st.k_rope_frames.insert(num_slots, k_frames.to_vec());
         }
-        if !st.graphs.contains_key(&num_slots) {
+        if let std::collections::hash_map::Entry::Vacant(e) = st.graphs.entry(num_slots) {
             let offset = u16::try_from(num_slots.saturating_sub(1)).map_err(|_| {
                 Error::Schedule("WanKeyframeCache num_slots exceeds u16 namespace range".into())
             })?;
             let ns = WAN_KEYFRAME_NS_BASE.checked_add(offset).ok_or_else(|| {
                 Error::Schedule("WanKeyframeCache exhausted StepGraph slot namespaces".into())
             })?;
-            st.graphs
-                .insert(num_slots, StepGraph::with_slot_namespace(self.use_graphs, ns));
+            e.insert(StepGraph::with_slot_namespace(self.use_graphs, ns));
         }
         Ok(())
     }

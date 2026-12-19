@@ -5,7 +5,7 @@ use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, Promp
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale_image", summary = "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.")]
 pub struct UpscaleImageInput {
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "picture", alias = "input")]
     pub image: StagedMedia,
     #[cozy(choices("1080p", "1440p", "2160p"), default = "2160p")]
     pub resolution: String,

@@ -554,3 +554,41 @@ fn infer_split_size(
     }
     Ok((h, w))
 }
+
+/// Structural heuristic identifying a Dual Aggregation Transformer v2 (`upscale-dat2`) component.
+pub fn looks_like_upscale_dat2_component(component: &tensorfs::format::Component) -> bool {
+    let has = |bare: &str| {
+        let prefixed = format!("{COMPONENT_NAME}.{bare}");
+        component
+            .tensors
+            .iter()
+            .any(|t| t.key == bare || t.key == prefixed)
+    };
+    has("conv_first.weight")
+        && has("before_RG.1.weight")
+        && has("layers.0.blocks.0.norm1.weight")
+}
+
+/// Infer [`Dat2Config`] and tensor key prefix (`""` or `"model."`) from a `cozytensors/1` component.
+pub fn infer_dat2_config_from_component(
+    component: &tensorfs::format::Component,
+) -> Result<(Dat2Config, String)> {
+    let mut shapes = BTreeMap::new();
+    for t in &component.tensors {
+        shapes.insert(
+            t.key.clone(),
+            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
+        );
+    }
+    let key_prefix = if shapes.contains_key("conv_first.weight") {
+        String::new()
+    } else if shapes.contains_key("model.conv_first.weight") {
+        "model.".to_owned()
+    } else {
+        return Err(Error::Config(
+            "upscale-dat2 component is missing conv_first.weight".into(),
+        ));
+    };
+    let config = Dat2Config::from_shapes(&shapes)?;
+    Ok((config, key_prefix))
+}

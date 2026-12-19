@@ -105,28 +105,49 @@ fn decode_lora_tensor_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
     }
 }
 
+const COMPOSED_VIEW_COMPONENTS: &[&str] = &["transformer", "unet", "text_encoder", "text_encoder_2"];
+
 fn component_has_lora_payload(comp: &tensorfs::format::Component) -> bool {
-    (comp.name == "transformer" && comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    (COMPOSED_VIEW_COMPONENTS.contains(&comp.name.as_str())
+        && comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
         || comp.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+}
+
+fn has_composed_view_asset(ck: &Checkpoint) -> bool {
+    COMPOSED_VIEW_COMPONENTS.iter().any(|name| {
+        ck.header()
+            .component(name)
+            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    })
+}
+
+fn qualify_lora_target(comp_name: &str, target: String) -> String {
+    if matches!(comp_name, "text_encoder" | "text_encoder_2") {
+        let prefix = format!("{comp_name}.");
+        if target.starts_with(&prefix) {
+            target
+        } else {
+            format!("{prefix}{target}")
+        }
+    } else {
+        target
+    }
 }
 
 /// Resolve the TensorFS component carrying LoRA factors in a standalone or composed adapter
 /// checkpoint.
 ///
 /// Prefers `"transformer"` (matching Cozy composed views and standard Diffusers / `thedeoxen`
-/// control LoRA checkpoints that also carry an empty `"model"` component), then `"model"`
-/// (matching `chinoll/moss-image-edit@0.1.0` and `fal/flux-2-dev-turbo@0.2.0`), then falls back
-/// to any other component containing LoRA tensors.
+/// control LoRA checkpoints that also carry an empty `"model"` component), then `"unet"`
+/// (SDXL LoRAs), then `"model"` (matching `chinoll/moss-image-edit@0.1.0` and
+/// `fal/flux-2-dev-turbo@0.2.0`), then falls back to any other component containing LoRA tensors.
 pub fn resolve_lora_component(ck: &Checkpoint) -> Option<&tensorfs::format::Component> {
-    if let Some(tf) = ck.header().component("transformer")
-        && component_has_lora_payload(tf)
-    {
-        return Some(tf);
-    }
-    if let Some(model) = ck.header().component("model")
-        && component_has_lora_payload(model)
-    {
-        return Some(model);
+    for preferred in ["transformer", "unet", "model"] {
+        if let Some(c) = ck.header().component(preferred)
+            && component_has_lora_payload(c)
+        {
+            return Some(c);
+        }
     }
     ck.header()
         .components()
@@ -180,11 +201,7 @@ pub fn extract_plugin_lora_slots<'a>(
     let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
 
-    if primary_checkpoint
-        .header()
-        .component("transformer")
-        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
-    {
+    if has_composed_view_asset(primary_checkpoint) {
         out.push((
             "__composed_view__".to_owned(),
             Arc::clone(primary_checkpoint),
@@ -273,11 +290,7 @@ pub fn extract_transformer_lora_slots<'a>(
     let primary_sha = &primary_checkpoint.id().sha256;
     let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
 
-    if primary_checkpoint
-        .header()
-        .component("transformer")
-        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
-    {
+    if has_composed_view_asset(primary_checkpoint) {
         out.push((
             "__composed_view__".to_owned(),
             Arc::clone(primary_checkpoint),
@@ -396,8 +409,9 @@ pub fn transformer_adapter_keys(
         .collect()
 }
 
-fn load_composed_view_loras(
+fn load_composed_view_loras_for_component(
     checkpoint: &Checkpoint,
+    comp_name: &str,
     model_label: &str,
     strength_scale: f32,
 ) -> Result<Vec<LoraAdapter>> {
@@ -406,16 +420,16 @@ fn load_composed_view_loras(
             "{model_label} composed LoRA view: non-finite strength scale {strength_scale}"
         )));
     }
-    let comp = checkpoint.component("transformer").map_err(|e| {
+    let comp = checkpoint.component(comp_name).map_err(|e| {
         Error::Weights(format!(
-            "{model_label} composed adapter view missing 'transformer' component: {e}"
+            "{model_label} composed adapter view missing '{comp_name}' component: {e}"
         ))
     })?;
     let graph_bytes = checkpoint
-        .asset("transformer", COMPOSED_ADAPTER_GRAPH_ASSET)
+        .asset(comp_name, COMPOSED_ADAPTER_GRAPH_ASSET)
         .map_err(|e| {
             Error::Weights(format!(
-                "{model_label} composed adapter view missing 'transformer/{COMPOSED_ADAPTER_GRAPH_ASSET}': {e}"
+                "{model_label} composed adapter view missing '{comp_name}/{COMPOSED_ADAPTER_GRAPH_ASSET}': {e}"
             ))
         })?;
     let graph: ComposedAdapterGraph = serde_json::from_slice(&graph_bytes).map_err(|e| {
@@ -426,7 +440,7 @@ fn load_composed_view_loras(
 
     let mut layers_by_alias: BTreeMap<String, Vec<&ComposedAdapterLayer>> = BTreeMap::new();
     for layer in &graph.layers {
-        if layer.component != "transformer" {
+        if layer.component != comp_name {
             continue;
         }
         if layer.kron.is_some() {
@@ -444,7 +458,7 @@ fn load_composed_view_loras(
         let relevant_adapters: Vec<&ComposedAdapterRef> = graph
             .adapters
             .iter()
-            .filter(|a| a.component.is_empty() || a.component == "transformer")
+            .filter(|a| a.component.is_empty() || a.component == comp_name)
             .collect();
         if !relevant_adapters.is_empty()
             && relevant_adapters.iter().all(|a| a.scale == 0.0)
@@ -452,7 +466,7 @@ fn load_composed_view_loras(
             return Ok(Vec::new());
         }
         return Err(Error::Weights(format!(
-            "{model_label} composed adapter view contains no 'transformer' LoRA layers"
+            "{model_label} composed adapter view contains no '{comp_name}' LoRA layers"
         )));
     }
 
@@ -461,7 +475,7 @@ fn load_composed_view_loras(
 
     let mut ordered_aliases: Vec<(String, String, f32)> = Vec::new();
     for (idx, ad) in graph.adapters.iter().enumerate() {
-        if !ad.component.is_empty() && ad.component != "transformer" {
+        if !ad.component.is_empty() && ad.component != comp_name {
             continue;
         }
         let alias = format!("adapter_{idx}");
@@ -509,10 +523,10 @@ fn load_composed_view_loras(
                 ))
             })?;
             let a_raw = checkpoint
-                .read("transformer", &a_key)
+                .read(comp_name, &a_key)
                 .map_err(|e| Error::Weights(format!("read composed tensor {a_key:?}: {e}")))?;
             let b_raw = checkpoint
-                .read("transformer", &b_key)
+                .read(comp_name, &b_key)
                 .map_err(|e| Error::Weights(format!("read composed tensor {b_key:?}: {e}")))?;
             let a_vals = decode_lora_tensor_f32(a_t.dtype.name(), &a_raw)?;
             let b_vals = decode_lora_tensor_f32(b_t.dtype.name(), &b_raw)?;
@@ -539,7 +553,7 @@ fn load_composed_view_loras(
                         "{model_label} composed DoRA view missing magnitude tensor {m_key:?}"
                     ))
                 })?;
-                let m_raw = checkpoint.read("transformer", &m_key).map_err(|e| {
+                let m_raw = checkpoint.read(comp_name, &m_key).map_err(|e| {
                     Error::Weights(format!("read composed DoRA tensor {m_key:?}: {e}"))
                 })?;
                 let m_vals = decode_lora_tensor_f32(m_t.dtype.name(), &m_raw)?;
@@ -553,8 +567,9 @@ fn load_composed_view_loras(
             } else {
                 LoraFormat::StandardLora
             };
+            let target = qualify_lora_target(comp_name, entry.target.clone());
             layer_deltas.push(LoraLayerDelta::new(
-                entry.target.clone(),
+                target,
                 in_features,
                 out_features,
                 rank,
@@ -567,9 +582,9 @@ fn load_composed_view_loras(
         }
 
         let adapter_name = if reference.is_empty() {
-            format!("composed:{alias}")
+            format!("composed:{comp_name}:{alias}")
         } else {
-            format!("composed:{alias}:{reference}")
+            format!("composed:{comp_name}:{alias}:{reference}")
         };
         out.push(LoraAdapter::from_layers(
             adapter_name,
@@ -582,28 +597,36 @@ fn load_composed_view_loras(
     Ok(out)
 }
 
-pub(crate) fn load_standalone_transformer_lora(
+fn load_composed_view_loras(
     checkpoint: &Checkpoint,
+    model_label: &str,
+    strength_scale: f32,
+) -> Result<Vec<LoraAdapter>> {
+    let mut out = Vec::new();
+    for &comp_name in COMPOSED_VIEW_COMPONENTS {
+        if checkpoint
+            .header()
+            .component(comp_name)
+            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+        {
+            out.extend(load_composed_view_loras_for_component(
+                checkpoint,
+                comp_name,
+                model_label,
+                strength_scale,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
+fn load_standalone_component_lora(
+    checkpoint: &Checkpoint,
+    comp: &tensorfs::format::Component,
     model_label: &str,
     adapter_name: &str,
     strength: f32,
 ) -> Result<LoraAdapter> {
-    if !strength.is_finite() {
-        return Err(Error::Weights(format!(
-            "{model_label} LoRA {adapter_name:?}: non-finite strength {strength}"
-        )));
-    }
-    let comp = resolve_lora_component(checkpoint).ok_or_else(|| {
-        let comp_names: Vec<&str> = checkpoint
-            .header()
-            .components()
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        Error::Weights(format!(
-            "{model_label} LoRA {adapter_name:?} missing LoRA component (found components {comp_names:?})"
-        ))
-    })?;
     let comp_name = comp.name.as_str();
 
     let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
@@ -616,6 +639,7 @@ pub(crate) fn load_standalone_transformer_lora(
             for asset_name in [
                 "adapter_config.json",
                 "transformer/adapter_config.json",
+                "unet/adapter_config.json",
                 "model/adapter_config.json",
             ] {
                 if let Ok(bytes) = checkpoint.asset(comp_name, asset_name)
@@ -710,8 +734,9 @@ pub(crate) fn load_standalone_transformer_lora(
         } else {
             p.format
         };
+        let qualified = qualify_lora_target(comp_name, target);
         layers.push(LoraLayerDelta::new(
-            target,
+            qualified,
             in_features,
             out_features,
             rank,
@@ -731,8 +756,87 @@ pub(crate) fn load_standalone_transformer_lora(
     ))
 }
 
-/// Load all active TensorFS `"transformer"` LoRA slots (Cozy composed `model_adapters.json`
-/// views and/or standalone PEFT/Diffusers/Kohya LoRA checkpoints) into a runtime `Arc<LoraSet>`.
+pub(crate) fn load_standalone_transformer_lora(
+    checkpoint: &Checkpoint,
+    model_label: &str,
+    adapter_name: &str,
+    strength: f32,
+) -> Result<LoraAdapter> {
+    if !strength.is_finite() {
+        return Err(Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?}: non-finite strength {strength}"
+        )));
+    }
+    let comp = resolve_lora_component(checkpoint).ok_or_else(|| {
+        let comp_names: Vec<&str> = checkpoint
+            .header()
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?} missing LoRA component (found components {comp_names:?})"
+        ))
+    })?;
+    load_standalone_component_lora(checkpoint, comp, model_label, adapter_name, strength)
+}
+
+fn load_standalone_lora_all_components(
+    checkpoint: &Checkpoint,
+    model_label: &str,
+    adapter_name: &str,
+    strength: f32,
+) -> Result<Vec<LoraAdapter>> {
+    if !strength.is_finite() {
+        return Err(Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?}: non-finite strength {strength}"
+        )));
+    }
+    let mut matching: Vec<&tensorfs::format::Component> = checkpoint
+        .header()
+        .components()
+        .iter()
+        .filter(|c| c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()))
+        .collect();
+    if matching.is_empty() {
+        return Ok(vec![load_standalone_transformer_lora(
+            checkpoint,
+            model_label,
+            adapter_name,
+            strength,
+        )?]);
+    }
+    // Single-component checkpoints (or checkpoints with only transformer/model) load directly.
+    if matching.len() == 1 {
+        return Ok(vec![load_standalone_component_lora(
+            checkpoint,
+            matching[0],
+            model_label,
+            adapter_name,
+            strength,
+        )?]);
+    }
+    // Multi-component LoRAs (e.g. SDXL `unet` + `text_encoder` + `text_encoder_2`): load all
+    // components into one combined adapter (merging their layer lists, with `text_encoder.*` /
+    // `text_encoder_2.*` targets qualified).
+    matching.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut out = Vec::with_capacity(matching.len());
+    for comp in matching {
+        let name = format!("{adapter_name}:{}", comp.name);
+        out.push(load_standalone_component_lora(
+            checkpoint,
+            comp,
+            model_label,
+            &name,
+            strength,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Load all active TensorFS LoRA slots (Cozy composed `model_adapters.json`
+/// views and/or standalone PEFT/Diffusers/Kohya LoRA checkpoints across `transformer`, `unet`,
+/// `text_encoder`, `text_encoder_2`, and `model`) into a runtime `Arc<LoraSet>`.
 pub fn load_transformer_lora_set(
     model_label: &str,
     lora_slots: &[(String, Arc<Checkpoint>, f32)],
@@ -743,19 +847,16 @@ pub fn load_transformer_lora_set(
     let mut set = LoraSet::empty();
     for (slot_name, ck, strength) in lora_slots {
         let sha = &ck.id().sha256;
-        let is_composed = ck
-            .header()
-            .component("transformer")
-            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET));
+        let is_composed = has_composed_view_asset(ck);
         let adapters = if is_composed {
             load_composed_view_loras(ck, model_label, *strength)?
         } else {
-            vec![load_standalone_transformer_lora(
+            load_standalone_lora_all_components(
                 ck,
                 model_label,
                 slot_name.as_str(),
                 *strength,
-            )?]
+            )?
         };
         for (idx, mut adapter) in adapters.into_iter().enumerate() {
             // Globally distinct `adapter.name` so `Engine::lora_cache` never collides across slots.
@@ -831,7 +932,14 @@ fn load_standalone_multi_component_lora(
             let vals = decode_lora_tensor_f32(t.dtype.name(), &raw)
                 .map_err(|e| Error::Weights(format!("decode {}: {e}", t.key)))?;
             let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            let entry = partials.entry(parsed.target_module).or_insert(Partial {
+            let qualified_target = if matches!(comp_name, "text_encoder" | "text_encoder_2")
+                && !parsed.target_module.starts_with(&format!("{comp_name}."))
+            {
+                format!("{comp_name}.{}", parsed.target_module)
+            } else {
+                parsed.target_module
+            };
+            let entry = partials.entry(qualified_target).or_insert(Partial {
                 down: None,
                 up: None,
                 alpha: None,
@@ -918,10 +1026,7 @@ pub fn load_model_lora_set(
     let mut set = LoraSet::empty();
     for (slot_name, ck, strength) in lora_slots {
         let sha = &ck.id().sha256;
-        let is_composed = ck
-            .header()
-            .component("transformer")
-            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET));
+        let is_composed = has_composed_view_asset(ck);
         let adapters = if is_composed {
             load_composed_view_loras(ck, model_label, *strength)?
         } else {

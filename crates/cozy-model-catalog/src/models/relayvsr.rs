@@ -5,7 +5,7 @@ use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, Outp
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "A video upscaled 4x by RelayVSR, then fitted to `resolution`.")]
 pub struct UpscaleInput {
-    #[cozy(staged_media(video))]
+    #[cozy(staged_media(video), alias = "input")]
     pub video: StagedMedia,
     #[cozy(choices("1080p", "1440p", "2160p"), default = "1080p")]
     pub resolution: String,

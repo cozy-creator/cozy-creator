@@ -30,6 +30,33 @@ pub fn deterministic_f32_vec(seed: u64, count: usize, scale: f32) -> Vec<f32> {
     out
 }
 
+/// Deterministic xorshift64* + Box-Muller standard Gaussian `N(0, 1)` F32 noise vector.
+pub fn deterministic_gaussian_f32(seed: u64, count: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(count);
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    if state == 0 {
+        state = 0x517c_c1b7_2722_0a95;
+    }
+    let mut next_u01 = || -> f64 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+    };
+    while out.len() < count {
+        let u1 = next_u01();
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        out.push((r * theta.cos()) as f32);
+        if out.len() < count {
+            out.push((r * theta.sin()) as f32);
+        }
+    }
+    out
+}
+
 fn deterministic_bf16_vec_from_state(mut state: u64, elems: usize, scale: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(elems * 2);
     for _ in 0..elems {

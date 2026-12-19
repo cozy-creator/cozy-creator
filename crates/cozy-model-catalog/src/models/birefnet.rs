@@ -5,9 +5,9 @@ use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, Promp
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "remove_background", summary = "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.")]
 pub struct RemoveBackgroundInput {
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(choices("rgba", "white", "mask"), default = "white")]
+    #[cozy(choices("rgba", "white", "mask"), default = "white", alias = "mode")]
     pub output_mode: String,
     #[cozy(choices("webp", "png"), default = "webp")]
     pub output_format: String,

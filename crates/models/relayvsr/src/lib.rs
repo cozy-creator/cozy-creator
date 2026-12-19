@@ -12,10 +12,16 @@ pub mod attention;
 pub mod config;
 pub mod flash_vsr;
 pub mod pipeline;
+pub mod plugin;
 pub mod wan_vsr;
 
 #[cfg(test)]
 mod tests;
+
+pub use plugin::{
+    RelayVsrInputs, RelayVsrPlugin, RelayVsrSession, build_relayvsr_dry_run_tape,
+    build_relayvsr_graph_key, resolve_relayvsr_flash_component,
+};
 
 pub use attention::{SpatialWindow, local_attention, window_attention};
 pub use config::{

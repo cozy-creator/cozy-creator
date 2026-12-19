@@ -13,6 +13,7 @@ pub mod config;
 pub mod decoder;
 pub mod deform_conv;
 pub mod model;
+pub mod plugin;
 pub mod swin;
 
 #[cfg(test)]
@@ -21,7 +22,12 @@ mod tests;
 pub use config::{
     BiRefNetConfig, CANONICAL_ASPP_PARALLEL_SIZES, CANONICAL_INPUT_SIZE, COMPONENT_NAME,
     CheckpointAudit, DEFAULT_MODEL_ID, DecChannelsInter, DecoderAttention, IMAGENET_MEAN,
-    IMAGENET_STD, LatBlock, MulScaleInput, SqueezeBlock,
+    IMAGENET_STD, LatBlock, MulScaleInput, SqueezeBlock, infer_birefnet_config_from_component,
+    looks_like_birefnet_component,
+};
+pub use plugin::{
+    BiRefNetInputs, BiRefNetOutputMode, BiRefNetPlugin, BiRefNetSession,
+    build_birefnet_dry_run_tape, build_birefnet_graph_key,
 };
 pub use decoder::{BasicDecBlk, BasicLatBlk, BiRefNetDecoder, GdtGate, SimpleConvs};
 pub use deform_conv::{

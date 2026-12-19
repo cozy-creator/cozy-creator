@@ -206,4 +206,23 @@ impl WeightSlots {
             .iter()
             .filter_map(|(k, v)| v.checkpoint.as_ref().map(|ck| (k.as_str(), ck)))
     }
+
+    /// Collect all bound checkpoints deduplicated by content digest, preserving primary slot order.
+    pub fn all_checkpoints(&self) -> Vec<Arc<Checkpoint>> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for priority in ["model", "transformer", "unet", "vae"] {
+            if let Some(ck) = self.checkpoint(priority)
+                && seen.insert(ck.id().sha256.clone())
+            {
+                out.push(Arc::clone(ck));
+            }
+        }
+        for (_, ck) in self.checkpoints() {
+            if seen.insert(ck.id().sha256.clone()) {
+                out.push(Arc::clone(ck));
+            }
+        }
+        out
+    }
 }

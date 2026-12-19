@@ -16,9 +16,19 @@ pub mod hidiffusion;
 pub mod inpaint;
 pub mod ip_adapter;
 pub mod options;
+pub mod plugin;
 pub mod png;
 pub mod scheduler;
 pub mod vae;
+
+pub use crate::plugin::{
+    SDXL_DEFAULT_REFERENCE_STRENGTH, SDXL_DEFAULT_STRENGTH, SDXL_DEFAULT_UPSCALE_DENOISE,
+    SDXL_MAX_REFERENCES, SDXL_UPSCALE_NEGATIVE, SDXL_UPSCALE_PROMPT, SdxlGenerateInputs,
+    SdxlHostConditioning, SdxlImageInputs, SdxlPlugin, SdxlSchedulerKind, SdxlSession,
+    SdxlUpscaleInputs, build_sdxl_dry_run_tape, build_sdxl_graph_key,
+    center_crop_and_resize_rgb8, detect_sdxl_prediction_type, deterministic_gaussian_f32,
+    encode_sdxl_conditioning, load_clip_tokenizer_from_assets, resolve_sdxl_size,
+};
 
 pub use crate::clip::{
     ClipActivation, ClipTextConfig, ClipTextEncoder, ClipTextEncoderModel, ClipTextEncoderOutput,
@@ -1482,7 +1492,14 @@ impl SdxlUnet {
                 let pred = if b == 2 {
                     let uncond = noise_out.narrow(0, 0, 1)?;
                     let cond = noise_out.narrow(0, 1, 1)?;
-                    nn::cfg_blend(s, &uncond, &cond, guidance)?
+                    strassen::diffusion::cfg_blend_f32_or_bf16(
+                        s,
+                        strassen::diffusion::CfgArgs {
+                            cond: &cond,
+                            uncond: &uncond,
+                            scale: guidance,
+                        },
+                    )?
                 } else {
                     noise_out
                 };
@@ -1585,7 +1602,14 @@ impl SdxlUnet {
                 let pred = if b == 2 {
                     let uncond = noise_out.narrow(0, 0, 1)?;
                     let cond = noise_out.narrow(0, 1, 1)?;
-                    nn::cfg_blend(s, &uncond, &cond, guidance)?
+                    strassen::diffusion::cfg_blend_f32_or_bf16(
+                        s,
+                        strassen::diffusion::CfgArgs {
+                            cond: &cond,
+                            uncond: &uncond,
+                            scale: guidance,
+                        },
+                    )?
                 } else {
                     noise_out
                 };
@@ -2189,7 +2213,6 @@ impl DitArchitecture for SdxlModel {
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use flate2::read::ZlibDecoder;
     use strassen::internal::graph::ResidencyMode;

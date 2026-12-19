@@ -980,8 +980,7 @@ mod unit_tests {
         let wv = ctx.to_host_f32(prelu.weight.as_tensor()).unwrap();
         let out = ctx.to_host_f32(&prelu.forward(&ctx, &x_t).unwrap()).unwrap();
         for bi in 0..b {
-            for ci in 0..c {
-                let slope = wv[ci];
+            for (ci, &slope) in wv.iter().enumerate().take(c) {
                 let base = (bi * c + ci) * hw;
                 for i in 0..hw {
                     let v = x_vals[base + i];

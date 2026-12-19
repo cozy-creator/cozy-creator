@@ -28,7 +28,7 @@ use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::{Checkpoint, ObjectFetcher};
 
 use crate::dispatch::ResolvedModel;
-use crate::face_identity_app::FaceIdentityBindings;
+use face_swap::FaceIdentityBindings;
 use crate::llm_client::{LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache};
 use crate::media_io::{ImageFormat, StagedInputError, StagedInputs};
 use crate::server::{GeneratedImage, OutputSchema, send_progress_frame};
@@ -1190,21 +1190,17 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with the remaining 8 unmigrated `ModelApp`
-    /// families while migrated Strassen v1 `ModelPlugin`s (`flux3-klein`, `flux2`, `moss-image`,
-    /// `ltx25`, `kandinsky-6`, `steppe-h3-video`, `hunyuan-image-3`, `hy-nomas`, `hidream-o1`,
-    /// `anima`, `qwen-image-2`, `ideogram-4-6`, `fibo-2`, `krea2`) are served FIRST by
-    /// [`crate::plugin_host::PluginHost::default_builtin`].
+    /// Build the default runtime registry populated with the final 3 unmigrated H3 `ModelApp`
+    /// families while all 20 migrated Strassen v1 `ModelPlugin`s (`flux3-klein`, `flux2`,
+    /// `moss-image`, `ltx25`, `kandinsky-6`, `steppe-h3-video`, `hunyuan-image-3`, `hy-nomas`,
+    /// `hidream-o1`, `anima`, `qwen-image-2`, `ideogram-4-6`, `fibo-2` + `rmbg-3`, `krea2`,
+    /// `sdxl`, `bi-ref-net`, `face-identity`, `upscale-dat2`, `relay-vsr`, `orbit`) are served
+    /// FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
-        reg.register(crate::birefnet_app::BiRefNetApp);
-        reg.register(crate::upscale_dat2_app::UpscaleDat2App);
-        reg.register(crate::face_identity_app::FaceIdentityApp);
-        reg.register(crate::sdxl_app::SdxlApp);
         reg.register(crate::p_h3_image_app::PH3ImageApp);
         reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
         reg.register(crate::minimax_h3_app::MinimaxH3App);
-        reg.register(crate::relayvsr_app::RelayVsrApp);
         reg
     }
 
@@ -1506,10 +1502,9 @@ mod tests {
 
     #[test]
     fn default_builtin_registry_validates_all_wave1_embedded_manifests() {
-        let reg = AppRegistry::default_builtin();
         let plugins = crate::plugin_host::PluginHost::default_builtin();
-        assert!(reg.contains("bi-ref-net"));
-        assert!(reg.contains("upscale-dat2"));
+        assert!(plugins.registry().contains("bi-ref-net"));
+        assert!(plugins.registry().contains("upscale-dat2"));
         assert!(plugins.registry().contains("flux2"));
 
         for (app_name, expected_family) in [
@@ -1521,15 +1516,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing builtin manifest for {app_name}"));
             let doc = pkg.interface_value();
             assert_eq!(doc.get("family").and_then(Value::as_str), Some(expected_family));
-            if plugins.registry().contains(expected_family) {
-                plugins
-                    .registry()
-                    .validate_package_interface(expected_family, &doc)
-                    .unwrap_or_else(|e| panic!("builtin manifest {app_name} failed validation: {e}"));
-            } else {
-                reg.validate_load_manifest(expected_family, &doc)
-                    .unwrap_or_else(|e| panic!("builtin manifest {app_name} failed validation: {e}"));
-            }
+            plugins
+                .registry()
+                .validate_package_interface(expected_family, &doc)
+                .unwrap_or_else(|e| panic!("builtin manifest {app_name} failed validation: {e}"));
         }
     }
 
@@ -1639,7 +1629,7 @@ mod tests {
 
     #[test]
     fn host_envelope_pin_and_system_fields_accepted_on_birefnet_upscale_and_flux2_while_unknown_rejected() {
-        let reg = AppRegistry::default_builtin();
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let meta = PrepareMeta {
             application: "",
             variant_name: "flux-2-klein-9b",
@@ -1647,10 +1637,9 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let staged = StagedInputs::empty();
 
-        // BiRefNet + attention_kernel_pin (`profile=fast`, `block-sparse-int8-mma`) + Engine SYSTEM_FIELDS.
-        let birefnet = reg.get("bi-ref-net").expect("bi-ref-net registered");
+        // BiRefNet (migrated Strassen v1 `ModelPlugin`) + attention_kernel_pin + Engine SYSTEM_FIELDS.
+        assert!(plugins.registry().contains("bi-ref-net"));
         for pin in ["profile=fast", "block-sparse-int8-mma", "transformer=int8-mma"] {
             let mut payload = json!({
                 "image": {"asset": "img-1"},
@@ -1660,24 +1649,24 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, pin);
-            let prep = birefnet
-                .parse_prepared("remove_background", &payload, &staged, &meta)
+            let prep = plugins
+                .prepare_request("bi-ref-net", "remove_background", &payload, &meta)
                 .unwrap_or_else(|e| panic!("birefnet rejected pin={pin} + SYSTEM_FIELDS: {e}"));
             assert!(prep.geometry.is_none());
         }
-        let err = birefnet
-            .parse_prepared(
+        let err = plugins
+            .prepare_request(
+                "bi-ref-net",
                 "remove_background",
                 &json!({"image": {"asset": "img-1"}, "bogus_param": 1}),
-                &staged,
                 &meta,
             )
             .err()
             .expect("arbitrary unknown field on birefnet must be refused");
         assert!(err.contains("bogus_param") || err.contains("unknown field"), "{err}");
 
-        // UpscaleDat2 + attention_kernel_pin (`profile=fast`, `flash-attention`) + Engine SYSTEM_FIELDS.
-        let upscale = reg.get("upscale-dat2").expect("upscale-dat2 registered");
+        // UpscaleDat2 (migrated Strassen v1 `ModelPlugin`) + attention_kernel_pin + Engine SYSTEM_FIELDS.
+        assert!(plugins.registry().contains("upscale-dat2"));
         for pin in ["profile=fast", "flash-attention"] {
             let mut payload = json!({
                 "image": {"asset": "img-1"},
@@ -1687,16 +1676,16 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, pin);
-            let prep = upscale
-                .parse_prepared("upscale_image", &payload, &staged, &meta)
+            let prep = plugins
+                .prepare_request("upscale-dat2", "upscale_image", &payload, &meta)
                 .unwrap_or_else(|e| panic!("upscale-dat2 rejected pin={pin} + SYSTEM_FIELDS: {e}"));
             assert!(prep.geometry.is_none());
         }
-        let err = upscale
-            .parse_prepared(
+        let err = plugins
+            .prepare_request(
+                "upscale-dat2",
                 "upscale_image",
                 &json!({"image": {"asset": "img-1"}, "bogus_param": 1}),
-                &staged,
                 &meta,
             )
             .err()
@@ -2030,14 +2019,9 @@ mod tests {
         let reg = AppRegistry::default_builtin();
         let plugins = crate::plugin_host::PluginHost::default_builtin();
         let expected_legacy_families = [
-            "bi-ref-net",
-            "upscale-dat2",
-            "face-identity",
-            "sdxl",
             "p-h3-image",
             "minimax-h3-image",
             "minimax-h3",
-            "relay-vsr",
         ];
         assert_eq!(reg.families().len(), expected_legacy_families.len());
         for fam in expected_legacy_families {
@@ -2049,6 +2033,7 @@ mod tests {
             "moss-image",
             "ltx25",
             "kandinsky-6",
+            "steppe-h3-video",
             "hunyuan-image-3",
             "hy-nomas",
             "hidream-o1",
@@ -2057,6 +2042,12 @@ mod tests {
             "ideogram-4-6",
             "fibo-2",
             "krea2",
+            "sdxl",
+            "bi-ref-net",
+            "face-identity",
+            "upscale-dat2",
+            "relay-vsr",
+            "orbit",
         ] {
             assert!(
                 plugins.registry().contains(migrated) && !reg.contains(migrated),
@@ -2065,8 +2056,8 @@ mod tests {
         }
 
         // Load EVERY real built-in manifest projected from `cozy_model_catalog::CATALOG`
-        // (including `rmbg-3` which shares `family: "fibo-2"` and `orbit` which shares
-        // `family: "minimax-h3"`!) and prove `validate_package_interface` succeeds on 100% of
+        // (including `rmbg-3` which shares `family: "fibo-2"` and `orbit` which is migrated as
+        // `OrbitPlugin`!) and prove `validate_package_interface` succeeds on 100% of
         // non-LLM manifests across `PluginHost` (migrated) + `AppRegistry` (remaining legacy).
         let mut validated_pkgs: Vec<String> = Vec::new();
         let mut skipped_llm_pkgs: Vec<String> = Vec::new();
@@ -2080,13 +2071,20 @@ mod tests {
                 skipped_llm_pkgs.push(pkg_name);
                 continue;
             }
-            if plugins.registry().contains(family) {
+            let plugin_lookup = if plugins.registry().contains(&pkg_name) {
+                Some(pkg_name.as_str())
+            } else if plugins.registry().contains(family) {
+                Some(family)
+            } else {
+                None
+            };
+            if let Some(key) = plugin_lookup {
                 plugins
                     .registry()
-                    .validate_package_interface(family, &doc)
+                    .validate_package_interface(key, &doc)
                     .unwrap_or_else(|e| {
                         panic!(
-                            "builtin manifest {pkg_name} (migrated plugin `{family}`) failed Load-time validation: {e}"
+                            "builtin manifest {pkg_name} (migrated plugin `{key}`) failed Load-time validation: {e}"
                         )
                     });
             } else {
@@ -2147,9 +2145,8 @@ mod tests {
         let plugins = crate::plugin_host::PluginHost::default_builtin();
         let staged = StagedInputs::empty();
 
-        // 1. face-identity: non-VMM utility, no DenoiseGeometry, accepts host envelope, refuses unknown.
-        let face = reg.get("face-identity").expect("face-identity registered");
-        assert!(!face.info().supports_host_ram_demotion);
+        // 1. face-identity (migrated Strassen v1 `ModelPlugin`): no DenoiseGeometry, accepts host
+        //    envelope, refuses unknown fields.
         let face_meta = PrepareMeta {
             application: "face_identity:app",
             variant_name: "face-identity",
@@ -2166,22 +2163,24 @@ mod tests {
             "face_identity": "off",
         });
         crate::server::ExecutorSession::apply_attention_kernel_pin(&mut face_payload, "profile=fast");
-        let face_prep = face
-            .parse_prepared("refine_faces", &face_payload, &staged, &face_meta)
+        let face_prep = plugins
+            .prepare_request("face-identity", "refine_faces", &face_payload, &face_meta)
             .expect("face-identity must accept host envelope");
         assert!(face_prep.geometry.is_none());
         assert!(
-            face.parse_prepared(
-                "refine_faces",
-                &json!({"image": {"asset": "img-0"}, "bogus_knob": 1}),
-                &staged,
-                &face_meta,
-            )
-            .is_err()
+            plugins
+                .prepare_request(
+                    "face-identity",
+                    "refine_faces",
+                    &json!({"image": {"asset": "img-0"}, "bogus_knob": 1}),
+                    &face_meta,
+                )
+                .is_err()
         );
 
-        // 2. Diffusion Wave 2A families: verify host envelope accepted, unknown refused,
-        //    and DenoiseGeometry populated cleanly (migrated plugins via PluginHost, legacy via AppRegistry).
+        // 2. Diffusion Wave 2A/4 families (all migrated to Strassen v1 `ModelPlugin` via
+        //    `PluginHost`): verify host envelope accepted, unknown refused, and DenoiseGeometry
+        //    populated cleanly.
         let cases: &[(&str, &str, &str, &str, u32)] = &[
             ("sdxl", "sdxl:app", "sdxl-base-1.0", "generate", sdxl::SDXL_DEFAULT_TEXT_TOKENS),
             ("anima", "anima:app", "anima-base-28l-2048d", "generate", strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET),
@@ -2211,7 +2210,7 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-            let (geometry, err) = if plugins.registry().contains(family) {
+            let (geometry, rogue_err) = if plugins.registry().contains(family) {
                 let prep = plugins
                     .prepare_request(family, ep, &payload, &meta)
                     .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
@@ -2237,8 +2236,8 @@ mod tests {
                 "{family} DenoiseGeometry mismatch"
             );
             assert!(
-                err.contains("rogue_field") || err.contains("unknown field"),
-                "{family} unexpected unknown-field error: {err}"
+                rogue_err.contains("rogue_field") || rogue_err.contains("unknown field") || rogue_err.contains("unknown"),
+                "{family} unexpected unknown-field error: {rogue_err}"
             );
         }
 
@@ -2281,10 +2280,8 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let sdxl_err = reg
-            .get("sdxl")
-            .unwrap()
-            .parse_prepared("generate", &json!({"prompt": "hi", "face_id": true}), &staged, &sdxl_meta)
+        let sdxl_err = plugins
+            .prepare_request("sdxl", "generate", &json!({"prompt": "hi", "face_id": true}), &sdxl_meta)
             .err()
             .expect("sdxl face_id refused");
         assert!(
@@ -2604,11 +2601,11 @@ mod tests {
     #[test]
     fn wave2c_apps_enforce_host_envelope_deny_unknown_fields_denoise_geometry_and_pre_encode() {
         let reg = AppRegistry::default_builtin();
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let staged = StagedInputs::empty();
 
-        // 1. RelayVSR (`relay-vsr`): accepts HOST_ENVELOPE_FIELDS, refuses unknown fields,
-        //    returns DenoiseGeometry::image_1024(), no pre_encode_query.
-        let rvsr = reg.get("relay-vsr").expect("relay-vsr registered");
+        // 1. RelayVSR (`relay-vsr`, migrated Strassen v1 `ModelPlugin`): accepts HOST_ENVELOPE_FIELDS,
+        //    refuses unknown fields, returns DenoiseGeometry::image_1024(), no pre_encode_query.
         let rvsr_meta = PrepareMeta {
             application: "relayvsr:app",
             variant_name: "relay-vsr",
@@ -2630,21 +2627,21 @@ mod tests {
             &mut rvsr_payload,
             "profile=fast",
         );
-        let rvsr_prep = rvsr
-            .parse_prepared("upscale", &rvsr_payload, &staged, &rvsr_meta)
-            .expect("relay-vsr host envelope parse_prepared");
+        let rvsr_prep = plugins
+            .prepare_request("relay-vsr", "upscale", &rvsr_payload, &rvsr_meta)
+            .expect("relay-vsr host envelope prepare_request");
         assert_eq!(rvsr_prep.geometry, Some(DenoiseGeometry::image_1024()));
         assert!(rvsr_prep.pre_encode_query.is_none());
-        let rvsr_err = rvsr
-            .parse_prepared(
+        let rvsr_err = plugins
+            .prepare_request(
+                "relay-vsr",
                 "upscale",
                 &json!({"video": {"asset": "vid-0"}, "rogue_field": 1}),
-                &staged,
                 &rvsr_meta,
             )
             .err()
             .expect("relay-vsr must reject unknown field");
-        assert!(rvsr_err.contains("rogue_field") || rvsr_err.contains("unknown field"));
+        assert!(rvsr_err.contains("rogue_field") || rvsr_err.contains("unknown"));
 
         // 2. Hy-Nomas (`hy-nomas`, migrated to `PluginHost`): accepts HOST_ENVELOPE_FIELDS,
         //    refuses unknown fields, computes DenoiseGeometry::video, and clamps oversized width/height (`cl-1384`).

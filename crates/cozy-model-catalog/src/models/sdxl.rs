@@ -8,23 +8,23 @@ use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SO
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "init_image")]
     pub image: Option<StagedMedia>,
-    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
     pub strength: f64,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"canny\",\"depth\",\"inpaint\",\"lineart\",\"pose\",\"sketch\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
     #[cozy(default = 0.4, range(0.0..=2.0), advanced)]
     pub reference_strength: f64,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -37,11 +37,11 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.")]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "init_image")]
     pub image: Option<StagedMedia>,
-    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
     pub strength: f64,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"canny\",\"depth\",\"inpaint\",\"lineart\",\"pose\",\"sketch\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
@@ -60,11 +60,11 @@ pub struct ImageInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras).")]
 pub struct UpscaleInput {
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "init_image")]
     pub image: StagedMedia,
     #[cozy(choices(2, 4, 8), default = 8)]
     pub megapixels: i64,
-    #[cozy(default = 0.2, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.2, gt = 0.0, le = 1.0, advanced, alias = "strength")]
     pub denoise: f64,
     pub seed: Option<u64>,
 }
