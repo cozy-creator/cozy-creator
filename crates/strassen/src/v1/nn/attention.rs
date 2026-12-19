@@ -977,7 +977,7 @@ impl Attention {
                             static WARN_MISSING_INT8_ULYSSES: Once = Once::new();
                             handle_missing_attn_sidecar_symbol(
                                 resolved_backend,
-                                "strassen_attn_fwd",
+                                "attention_forward",
                                 arch,
                                 policy.explicit_backend,
                                 &WARN_MISSING_INT8_ULYSSES,
@@ -1011,7 +1011,7 @@ impl Attention {
                             static WARN_MISSING_SAGE2_ULYSSES: Once = Once::new();
                             handle_missing_attn_sidecar_symbol(
                                 resolved_backend,
-                                "strassen_attn_fwd",
+                                "attention_forward",
                                 arch,
                                 policy.explicit_backend,
                                 &WARN_MISSING_SAGE2_ULYSSES,
@@ -1045,7 +1045,7 @@ impl Attention {
                             static WARN_MISSING_FP8_ULYSSES: Once = Once::new();
                             handle_missing_attn_sidecar_symbol(
                                 resolved_backend,
-                                "strassen_attn_fwd",
+                                "attention_forward",
                                 arch,
                                 policy.explicit_backend,
                                 &WARN_MISSING_FP8_ULYSSES,
@@ -1141,7 +1141,7 @@ impl Attention {
                                 static WARN_MISSING_SOL_ULYSSES: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(
                                     resolved_backend,
-                                    "strassen_attn_fwd",
+                                    "attention_forward",
                                     arch,
                                     policy.explicit_backend,
                                     &WARN_MISSING_SOL_ULYSSES,
@@ -1185,7 +1185,7 @@ impl Attention {
                     static WARN_MISSING_FP16ACC_ULYSSES: Once = Once::new();
                     handle_missing_attn_sidecar_symbol(
                         resolved_backend,
-                        "strassen_flash_sdpa_bf16_fp16acc",
+                        "flash_attention_fp16acc",
                         arch,
                         policy.explicit_backend,
                         &WARN_MISSING_FP16ACC_ULYSSES,
@@ -1974,7 +1974,7 @@ impl Attention {
                                 static WARN_MISSING_INT8_ATTN: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(
                                     resolved_backend,
-                                    "strassen_attn_fwd",
+                                    "attention_forward",
                                     arch,
                                     policy.explicit_backend,
                                     &WARN_MISSING_INT8_ATTN,
@@ -2035,7 +2035,7 @@ impl Attention {
                                 static WARN_MISSING_SAGE2_FP8: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(
                                     resolved_backend,
-                                    "strassen_attn_fwd",
+                                    "attention_forward",
                                     arch,
                                     policy.explicit_backend,
                                     &WARN_MISSING_SAGE2_FP8,
@@ -2096,7 +2096,7 @@ impl Attention {
                                 static WARN_MISSING_FP8_DENSE: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(
                                     resolved_backend,
-                                    "strassen_attn_fwd",
+                                    "attention_forward",
                                     arch,
                                     policy.explicit_backend,
                                     &WARN_MISSING_FP8_DENSE,
@@ -2247,7 +2247,7 @@ impl Attention {
                                     static WARN_MISSING_SOL_ATTN: Once = Once::new();
                                     handle_missing_attn_sidecar_symbol(
                                         resolved_backend,
-                                        "strassen_attn_fwd",
+                                        "attention_forward",
                                         arch,
                                         policy.explicit_backend,
                                         &WARN_MISSING_SOL_ATTN,
@@ -2349,7 +2349,7 @@ impl Attention {
                         static WARN_MISSING_FP16ACC: Once = Once::new();
                         handle_missing_attn_sidecar_symbol(
                             resolved_backend,
-                            "strassen_flash_sdpa_bf16_fp16acc",
+                            "flash_attention_fp16acc",
                             arch,
                             policy.explicit_backend,
                             &WARN_MISSING_FP16ACC,
@@ -3488,7 +3488,7 @@ mod gqa_tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("libstrassen_kernels_sm89.so") && msg.contains("strassen_attn_fwd"),
+            msg.contains("libstrassen_kernels_sm89.so") && msg.contains("attention_forward"),
             "explicit pin missing sidecar symbol must return actionable error, got: {msg}"
         );
     }

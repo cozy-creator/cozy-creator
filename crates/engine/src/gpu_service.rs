@@ -1140,8 +1140,26 @@ pub(crate) struct Pool {
     prewarm: prewarm::Prewarm,
     /// Optional single-flight on-demand sidecar self-healer checked before spawning native GPU executors.
     sidecar_healer: Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>,
+    /// Cached Option B per-GPU worker `Hello` capabilities keyed by `(canonical_binary, multi_call)`,
+    /// populated lazily via a zero-CUDA one-shot `Hello` probe and from live Strassen worker sessions.
+    strassen_capabilities: Mutex<BTreeMap<(PathBuf, bool), CachedStrassenCapabilities>>,
+    /// Serializes cold one-shot `Hello` capability probes without blocking non-probing cache readers.
+    strassen_probe_lock: Mutex<()>,
     // Drop session/resource custody before ending the actual spawning thread.
     launcher: crate::child_launcher::ChildLauncher,
+}
+
+#[derive(Clone, Debug)]
+struct CachedStrassenCapabilities {
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    option_b_worker: bool,
+    parallel_capabilities: Vec<executor_api::ParallelCapability>,
+    probe_failed: bool,
+}
+
+fn binary_file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 impl Drop for Pool {
@@ -1660,6 +1678,8 @@ impl Pool {
                 ahead: Default::default(),
                 prewarm: Default::default(),
                 sidecar_healer: Mutex::new(None),
+                strassen_capabilities: Mutex::new(BTreeMap::new()),
+                strassen_probe_lock: Mutex::new(()),
             }
         });
         // Started once the pool is built: inside `new_cyclic` its first upgrade found no pool and it
@@ -3489,14 +3509,168 @@ impl Pool {
         }
     }
 
-    /// Look up truthful multi-GPU degrees for `(package, entrypoint)` under Option B (`cl-1444`:
-    /// arbitrary per-gang NCCL communicators across `N` permanent per-GPU pure-executor workers).
+    /// Record truthful Option B capabilities observed on a live Strassen worker `Hello` reply.
+    fn record_strassen_hello(
+        &self,
+        native: &crate::native_executor::NativeExecutor,
+        hello: &executor_api::Hello,
+    ) {
+        let (binary, multi_call) = match native {
+            crate::native_executor::NativeExecutor::Strassen(path) => (path.as_path(), false),
+            crate::native_executor::NativeExecutor::StrassenMultiCall(path) => {
+                (path.as_path(), true)
+            }
+            _ => return,
+        };
+        let canonical = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+        let stamp = binary_file_stamp(&canonical);
+        self.strassen_capabilities.lock().unwrap().insert(
+            (canonical, multi_call),
+            CachedStrassenCapabilities {
+                stamp,
+                option_b_worker: hello.option_b_worker > 0,
+                parallel_capabilities: hello.parallel_capabilities.clone(),
+                probe_failed: false,
+            },
+        );
+    }
+
+    /// Query cached Option B `Hello` capabilities for `(binary, multi_call)`, optionally running
+    /// a zero-CUDA one-shot `Hello` probe when `allow_probe` is true and no entry matching the
+    /// binary's current file stamp exists.
+    fn probe_strassen_capabilities(
+        &self,
+        binary: &Path,
+        multi_call: bool,
+        allow_probe: bool,
+    ) -> Option<CachedStrassenCapabilities> {
+        if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let canonical_path = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+        let key = (canonical_path.clone(), multi_call);
+        let stamp = binary_file_stamp(&canonical_path);
+        if let Some(cached) = self.strassen_capabilities.lock().unwrap().get(&key).cloned() {
+            if cached.stamp == stamp {
+                return (!cached.probe_failed).then_some(cached);
+            }
+            if !allow_probe {
+                return (!cached.probe_failed).then_some(cached);
+            }
+        }
+        if !allow_probe || !canonical_path.is_file() {
+            return None;
+        }
+        let _probe_guard = self.strassen_probe_lock.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(cached) = self.strassen_capabilities.lock().unwrap().get(&key).cloned() {
+            if cached.stamp == stamp {
+                return (!cached.probe_failed).then_some(cached);
+            }
+        }
+        let probed = (|| -> io::Result<executor_api::Hello> {
+            let (root, socket, directory) = self.endpoint_in(None)?;
+            struct ProbeCleanup {
+                dir: Option<File>,
+                root: PathBuf,
+            }
+            impl Drop for ProbeCleanup {
+                fn drop(&mut self) {
+                    drop(self.dir.take());
+                    let _ = fs::remove_dir_all(&self.root);
+                }
+            }
+            let _cleanup = ProbeCleanup {
+                dir: Some(directory),
+                root: root.clone(),
+            };
+            let mut seal =
+                Seal::prepare(&self.root, &self.incarnation, "option-b-probe", "")?;
+            seal.group = false;
+            seal.tensorfs_home = Some(self.store.root().to_path_buf());
+            seal.ephemeral_tmp = self.ephemeral_tmp()?;
+            let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
+            let native = if multi_call {
+                crate::native_executor::NativeExecutor::StrassenMultiCall(canonical_path.clone())
+            } else {
+                crate::native_executor::NativeExecutor::Strassen(canonical_path.clone())
+            };
+            let config = ExecutorConfig {
+                native,
+                root,
+                socket,
+                environment,
+                seal,
+                generation_hold: None,
+                cgroup_namespace: Some(platform::contain::namespace(
+                    self.root.parent().unwrap_or(&self.root),
+                )),
+                ephemeral_logs: self.config.zero_trace,
+                sidecar_dir,
+                llm_bin: self.config.llm_bin.clone(),
+            };
+            let executor = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
+            let hello = executor.hello.clone();
+            let _ = executor.terminate();
+            Ok(hello)
+        })();
+        match probed {
+            Ok(hello) => {
+                let cached = CachedStrassenCapabilities {
+                    stamp,
+                    option_b_worker: hello.option_b_worker > 0,
+                    parallel_capabilities: hello.parallel_capabilities,
+                    probe_failed: false,
+                };
+                self.strassen_capabilities
+                    .lock()
+                    .unwrap()
+                    .insert(key, cached.clone());
+                Some(cached)
+            }
+            Err(err) => {
+                tracing::debug!(
+                    binary = %canonical_path.display(),
+                    multi_call,
+                    error = %err,
+                    "Option B cozy-runtime Hello capability probe failed; capping to degree=1"
+                );
+                self.strassen_capabilities.lock().unwrap().insert(
+                    key,
+                    CachedStrassenCapabilities {
+                        stamp,
+                        option_b_worker: false,
+                        parallel_capabilities: Vec::new(),
+                        probe_failed: true,
+                    },
+                );
+                None
+            }
+        }
+    }
+
+    fn strassen_supports_option_b(
+        &self,
+        binary: &Path,
+        multi_call: bool,
+        allow_probe: bool,
+    ) -> bool {
+        self.probe_strassen_capabilities(binary, multi_call, allow_probe)
+            .is_some_and(|caps| caps.option_b_worker)
+    }
+
+    /// Look up truthful multi-GPU degrees for `(package, entrypoint)` solely from the runtime's
+    /// Option B `Hello::parallel_capabilities` (`cl-1444`: arbitrary per-gang NCCL communicators
+    /// across `N` permanent per-GPU pure-executor workers). Fails closed (`None`) whenever the
+    /// binary is not an Option B worker or has not advertised multi-GPU support for `(package, entrypoint)`.
     fn runtime_parallel_degrees(
         &self,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
         package: &str,
         entrypoint: &str,
-        _allow_probe: bool,
+        allow_probe: bool,
     ) -> Option<Vec<u32>> {
         if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
             return None;
@@ -3506,23 +3680,32 @@ impl Pool {
             "ltx-2.5" => "ltx25",
             other => other,
         };
-        let is_strassen = matches!(
-            native_executor,
-            Some(
-                crate::native_executor::NativeExecutor::Strassen(_)
-                    | crate::native_executor::NativeExecutor::StrassenMultiCall(_)
-                    | crate::native_executor::NativeExecutor::StrassenWasm {
-                        uses_custom_gpu_kernels: false,
-                        ..
-                    }
-            )
-        );
-        if !is_strassen || !Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint) {
+        let (binary, multi_call) = match native_executor {
+            Some(crate::native_executor::NativeExecutor::Strassen(path)) => (path.as_path(), false),
+            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
+                (path.as_path(), true)
+            }
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary,
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            }) => (binary.as_path(), *multi_call),
+            _ => return None,
+        };
+        let effective_probe =
+            allow_probe && Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint);
+        let caps = self.probe_strassen_capabilities(binary, multi_call, effective_probe)?;
+        if !caps.option_b_worker || caps.parallel_capabilities.is_empty() {
             return None;
         }
+        let cap = caps.parallel_capabilities.iter().find(|cap| {
+            (cap.family == canonical_family || cap.family == leaf)
+                && (cap.entrypoints.is_empty()
+                    || cap.entrypoints.iter().any(|ep| ep == entrypoint))
+        })?;
         let avail = self.devices.len() as u32;
-        let all_widths: Vec<u32> = (1..=avail).collect();
-        let mut degrees = api::estimate::sanitize_ulysses_degrees(&all_widths, avail);
+        let mut degrees = api::estimate::sanitize_ulysses_degrees(&cap.supported_degrees, avail);
         if !degrees.contains(&1) {
             degrees.push(1);
             degrees.sort_unstable();
@@ -3603,7 +3786,7 @@ impl Pool {
     fn supports_multi_gpu_for_native_with_probe(
         &self,
         native: Option<&crate::native_executor::NativeExecutor>,
-        _allow_probe: bool,
+        allow_probe: bool,
     ) -> bool {
         if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
             return false;
@@ -3611,14 +3794,18 @@ impl Pool {
         match native {
             None => true,
             Some(exec) if exec.supports_multi_gpu_group() => true,
-            Some(
-                crate::native_executor::NativeExecutor::Strassen(_)
-                | crate::native_executor::NativeExecutor::StrassenMultiCall(_)
-                | crate::native_executor::NativeExecutor::StrassenWasm {
-                    uses_custom_gpu_kernels: false,
-                    ..
-                },
-            ) => true,
+            Some(crate::native_executor::NativeExecutor::Strassen(bin)) => {
+                self.strassen_supports_option_b(bin, false, allow_probe)
+            }
+            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(bin)) => {
+                self.strassen_supports_option_b(bin, true, allow_probe)
+            }
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary,
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            }) => self.strassen_supports_option_b(binary, *multi_call, allow_probe),
             Some(_) => false,
         }
     }
@@ -5204,6 +5391,7 @@ impl Pool {
             record(session.executor.terminate().map(|_| ()));
             self.ended(&plan, start);
         }
+        self.strassen_capabilities.lock().unwrap().clear();
         self.stop_watchers();
         match first_error {
             Some(error) => Err(error),
@@ -5680,6 +5868,9 @@ impl Pool {
             &self.launcher,
             &on_birth,
         )?;
+        if let Some(native) = held.record.native_executor.as_ref() {
+            self.record_strassen_hello(native, &executor.hello);
+        }
         executor.retain_until_exit(directory);
         let mode = "native";
         let launch = Launch {
@@ -8097,6 +8288,15 @@ pub(crate) mod node_daemon_tests {
     use std::os::unix::fs::PermissionsExt;
 
     pub(crate) fn write_mock_cozy_runtime(dir: &Path, name: &str, multi_lane: u32) -> PathBuf {
+        write_mock_cozy_runtime_with_caps(dir, name, multi_lane, "[]")
+    }
+
+    pub(crate) fn write_mock_cozy_runtime_with_caps(
+        dir: &Path,
+        name: &str,
+        multi_lane: u32,
+        parallel_caps_json: &str,
+    ) -> PathBuf {
         let path = dir.join(name);
         let script = format!(
             r#"#!/usr/bin/python3
@@ -8107,6 +8307,7 @@ SEALED_NAMES = [
     "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
 ]
 MULTI_LANE = {multi_lane}
+PARALLEL_CAPS = {parallel_caps_json}
 
 def recv_exact(sock, n):
     buf = bytearray()
@@ -8154,7 +8355,9 @@ def serve_conn(sock):
                     "prewarms": 1,
                 }}
                 if MULTI_LANE > 0:
-                    reply["multi_lane"] = MULTI_LANE
+                    reply["option_b_worker"] = MULTI_LANE
+                if PARALLEL_CAPS:
+                    reply["parallel_capabilities"] = PARALLEL_CAPS
                 write_frame(sock, reply)
             elif name == "open_lane":
                 if MULTI_LANE == 0:
@@ -8987,6 +9190,79 @@ if __name__ == "__main__":
         }
         drop(dispatched_b);
         assert!(pool.running.lock().unwrap().is_empty());
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn option_b_hello_probe_unlocks_advertised_ulysses_degrees_and_caps_unadvertised() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg_2gpu: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("2-gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg_2gpu, store).expect("pool");
+
+        let ulysses_bin = write_mock_cozy_runtime_with_caps(
+            dir.path(),
+            "mock-option-b-ulysses",
+            1,
+            r#"[{"family": "minimax-h3", "entrypoints": ["generate", "fl2va_segment", "ref2va_segment", "regenerate_shot"], "supported_degrees": [1, 2, 4, 7, 8]}]"#,
+        );
+        let no_nccl_bin = write_mock_cozy_runtime_with_caps(dir.path(), "mock-option-b-no-nccl", 1, "[]");
+        let legacy_bin = write_mock_cozy_runtime_with_caps(
+            dir.path(),
+            "mock-legacy-no-option-b",
+            0,
+            r#"[{"family": "minimax-h3", "entrypoints": ["generate"], "supported_degrees": [1, 2, 4]}]"#,
+        );
+
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin");
+        let gens_dir = dir.path().join("gens");
+
+        let publish_h3 = |id: &str, bin: &PathBuf| {
+            crate::published::publish_native_generation(
+                &gens_dir,
+                id,
+                "_/minimax-h3",
+                "0.17.0",
+                &h3_builtin.interface_value(),
+                "sha256:h3",
+                &crate::native_executor::NativeExecutor::Strassen(bin.clone()),
+            )
+            .expect("publish h3");
+        };
+        publish_h3("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &ulysses_bin);
+        publish_h3("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", &no_nccl_bin);
+        publish_h3("cccccccccccccccccccccccccccccccc", &legacy_bin);
+
+        let catalog = crate::catalog::Catalog::new(&gens_dir).expect("catalog");
+        let held_ulysses = catalog.resolve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let held_no_nccl = catalog.resolve("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let held_legacy = catalog.resolve("cccccccccccccccccccccccccccccccc").unwrap();
+
+        let generate_entry =
+            api::interface::entrypoint(&held_ulysses.record.interface, "generate").unwrap();
+        let upscale_entry =
+            api::interface::entrypoint(&held_ulysses.record.interface, "upscale").unwrap();
+
+        // 1. Real Option B binary advertising `parallel_capabilities` unlocks `[1, 2]` on 2-GPU host.
+        assert!(pool.supports_multi_gpu_for(&held_ulysses.record));
+        assert_eq!(pool.widths(generate_entry, &held_ulysses.record, 0), vec![1, 2]);
+        assert_eq!(pool.degree_for(generate_entry, Some(&held_ulysses.record), 0), 2);
+        assert_eq!(pool.widths(upscale_entry, &held_ulysses.record, 0), vec![1, 2]);
+        // Cached (non-probing) read after warm probe preserves `[1, 2]` without respawning.
+        assert_eq!(pool.widths_cached(generate_entry, &held_ulysses.record, 0), vec![1, 2]);
+
+        // 2. Option B binary with empty `parallel_capabilities` (non-CUDA / no-NCCL) stays single-GPU `[1]`.
+        assert!(pool.supports_multi_gpu_for(&held_no_nccl.record));
+        assert_eq!(pool.widths(generate_entry, &held_no_nccl.record, 0), vec![1]);
+        assert_eq!(pool.degree_for(generate_entry, Some(&held_no_nccl.record), 0), 1);
+
+        // 3. Legacy binary (`option_b_worker == 0`) fails closed to `false` and `[1]`.
+        assert!(!pool.supports_multi_gpu_for(&held_legacy.record));
+        assert_eq!(pool.widths(generate_entry, &held_legacy.record, 0), vec![1]);
+        assert_eq!(pool.degree_for(generate_entry, Some(&held_legacy.record), 0), 1);
 
         pool.stop().expect("stop pool");
     }

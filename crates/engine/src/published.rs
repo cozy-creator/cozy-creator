@@ -2863,6 +2863,12 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 used_params.insert(param.clone());
                 let promoted_path = format!("{parent_name}.models.{param}");
                 slot_obj.insert("path".into(), Value::String(promoted_path.clone()));
+                if slot_obj.contains_key("slot") {
+                    slot_obj.insert("slot".into(), Value::String(param.clone()));
+                }
+                if slot_obj.contains_key("param") {
+                    slot_obj.insert("param".into(), Value::String(param.clone()));
+                }
                 if !orig_path.is_empty() {
                     slot_obj.insert("source_path".into(), Value::String(orig_path));
                 }
