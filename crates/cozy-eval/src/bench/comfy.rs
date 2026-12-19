@@ -997,7 +997,7 @@ fn upload_pod_bytes(cozy_bin: &Path, pod_name: &str, bytes: &[u8], remote_path: 
         shell_escape_single(remote_path)
     );
     let mut child = cozy_cmd(cozy_bin)
-        .args(["machine", "ssh", pod_name, "--", "sh", "-c", &cmd_str])
+        .args(["machine", "ssh", pod_name, &cmd_str])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1048,7 +1048,7 @@ fn upload_pod_file(cozy_bin: &Path, pod_name: &str, local_path: &Path, remote_pa
 fn download_pod_file(cozy_bin: &Path, pod_name: &str, remote_path: &str) -> Result<Vec<u8>> {
     let cmd_str = format!("cat '{}'", shell_escape_single(remote_path));
     let out = cozy_cmd(cozy_bin)
-        .args(["machine", "ssh", pod_name, "--", "sh", "-c", &cmd_str])
+        .args(["machine", "ssh", pod_name, &cmd_str])
         .output()
         .map_err(|e| {
             EvalError::Runner(format!(
