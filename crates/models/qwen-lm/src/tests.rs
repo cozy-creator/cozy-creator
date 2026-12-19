@@ -4429,3 +4429,66 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
         LlmBackendChoice::NativeStrassen
     );
 }
+
+#[test]
+fn cr401_qwen4_rejects_dense_projection_only_mtp() {
+    let (engine, model) = load_tiny_model(QwenArch::Qwen4Exp, 101);
+    let ctx = cpu_ctx(&engine);
+    let d = model.config.hidden_size;
+    let mut bank = GgmlWeightBank::new();
+    bank.register_plain_tensor("mtp.fc.weight", vec![d, 2 * d],
+        ctx.alloc_persistent([d, 2 * d], DType::F32).unwrap()).unwrap();
+    let decoder = crate::mtp::MtpSpeculativeDecoder::new(
+        &model, Some(&bank), 2, crate::moe_stream::MemoryRegime::Resident,
+    );
+    assert!(decoder.is_err() || !decoder.unwrap().is_enabled());
+}
+
+#[test]
+fn cr401_ple_fp8_row_scales_apply_in_prefill_and_decode() {
+    let ctx = cpu_ctx(&cpu_engine());
+    let mut data = vec![0x38u8; 64*64]; // E4M3FN 1.0
+    data[64] = 0xc0; // -2.0
+    for i in 1..=64 {
+        data.extend((i as f32).to_le_bytes());
+    }
+    let header = Header::new(vec![ObjectRef::of(&data)], None, vec![Component {
+        name: "llm".into(), class: ClassRef::new("cozy", "1", "Qwen4"),
+        config: WireConfig::new(), assets: BTreeMap::new(), config_file: None,
+        tensors: vec![WireTensor {
+            key: "per_layer_token_embd.weight".into(),
+            dtype: WireDtype::BF16, shape: vec![64, 64],
+            body: WireBody::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: vec![
+                    Part { role: "weight".into(), dtype: WireDtype::F8_E4M3,
+                        shape: vec![64,64], chunk: 0, offset: 0, length: 4096 },
+                    Part { role: "scale".into(), dtype: WireDtype::F32,
+                        shape: vec![64], chunk: 0, offset: 4096, length: 256 },
+                ],
+            },
+        }],
+    }], Metadata::new()).unwrap();
+    let bank = GgmlWeightBank::load_from_cozytensors_with_regime(
+        &ctx, &header, "llm", false, false,
+        |loc, dst| {
+            let start = loc.offset as usize;
+            dst.copy_from_slice(&data[start..start+dst.len()]);
+            Ok(())
+        },
+    ).unwrap();
+    let table = bank.host_ple().expect("FP8 PLE must stage only active rows");
+    let ids = [vec![1, 3], vec![1, 5]];
+    let (unique, remap) = table.stage_unique_for_prefill(&ctx, &ids).unwrap();
+    let unique = ctx.to_host_f32(&unique).unwrap();
+    let mut staged = ctx.alloc_persistent([4, 64], DType::F32).unwrap();
+    let mut hash = ctx.alloc_persistent([2, 2], DType::I32).unwrap();
+    table.stage_for_decode_step(&ctx, &ids, &mut staged, &mut hash).unwrap();
+    let staged = ctx.to_host_f32(&staged).unwrap();
+    let index = ctx.to_host_bytes(&remap).unwrap();
+    for (i, expected) in [-4., 4., -4., 6.].into_iter().enumerate() {
+        let row = u32::from_le_bytes(index[i*4..i*4+4].try_into().unwrap()) as usize;
+        assert_eq!(unique[row*64], expected);
+        assert_eq!(staged[i*64], expected);
+    }
+}
