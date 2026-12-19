@@ -293,10 +293,10 @@ impl MtpWeights {
         let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
 
         ctx.scope(|s| {
-            let mut carry_vec = vec![0.0_f32; d];
-            let copy_n = d.min(pending_h.len());
-            carry_vec[..copy_n].copy_from_slice(&pending_h[..copy_n]);
-            let mut carry_t = s.from_host_f32(&carry_vec, [1, d])?;
+            if pending_h.len() != d {
+                return Err(Error::Config(format!("draft carry width {} != {d}", pending_h.len())));
+            }
+            let mut carry_t = s.from_host_f32(pending_h, [1, d])?;
 
             let mut cur_tok = anchor_token;
             let mut drafts = Vec::with_capacity(k);

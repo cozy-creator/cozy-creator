@@ -1405,6 +1405,14 @@ impl DecodeStateMachine {
         token: u32,
         pending_h: Option<Vec<f32>>,
     ) -> StateResult<()> {
+        if let Some(h) = &pending_h
+            && h.len() != self.mtp.hidden_dim
+            && self.step_mode.draft_len() > 0
+        {
+            return Err(StateMachineError::InvalidDimensions(format!(
+                "draft carry width {} != {}", h.len(), self.mtp.hidden_dim
+            )));
+        }
         match &self.phase {
             TransactionPhase::Committed => {}
             TransactionPhase::Overrun { host_pos, .. } => {
@@ -1436,14 +1444,8 @@ impl DecodeStateMachine {
         self.ple_window.push_committed(token);
         self.mtp.mtp_kv_len += 1;
         self.mtp.mtp_indexer.advance_device_position();
-        if let Some(h) = pending_h {
-            if h.len() == self.mtp.hidden_dim {
-                self.mtp.pending_h = h;
-            } else {
-                let copy_n = self.mtp.pending_h.len().min(h.len());
-                self.mtp.pending_h.fill(0.0);
-                self.mtp.pending_h[..copy_n].copy_from_slice(&h[..copy_n]);
-            }
+        if let Some(h) = pending_h && h.len() == self.mtp.hidden_dim {
+            self.mtp.pending_h = h;
         }
         self.penalty_histogram.record_committed(token);
         self.output_stream.push(token);
@@ -1679,20 +1681,25 @@ impl DecodeStateMachine {
         let TransactionPhase::VerifiedPendingCommit(tx) = &self.phase else {
             return Err(StateMachineError::NoActiveDraftTransaction);
         };
-        let tokens = tx.verified_commit_tokens.as_ref()
-            .ok_or(StateMachineError::NoActiveDraftTransaction)?.clone();
-        if tx.staged_outputs.is_some() || hidden.len() < tokens.len() || tokens.is_empty()
+        let tokens = tx
+            .verified_commit_tokens
+            .as_ref()
+            .ok_or(StateMachineError::NoActiveDraftTransaction)?
+            .clone();
+        if tx.staged_outputs.is_some()
+            || hidden.len() < tokens.len()
+            || tokens.is_empty()
             || hidden[tokens.len() - 1].len() != self.mtp.hidden_dim
         {
-            return Err(StateMachineError::InvalidDimensions("invalid device verify carry".into()));
+            return Err(StateMachineError::InvalidDimensions(
+                "invalid device verify carry".into(),
+            ));
         }
         if let Some(g) = &mut self.grammar {
-            // Preserve the live cancellation handle on successful splices.
-            let before = g.clone();
-            if let Err(err) = g.commit_tokens(&tokens) {
-                *g = before;
-                return Err(err);
-            }
+            // Validate without mutating the live matcher, then commit on the
+            // original so its cancellation handle survives success and rejection.
+            g.clone().commit_tokens(&tokens)?;
+            g.commit_tokens(&tokens)?;
         }
         // begin_draft already checked capacity and flushed recurrent deltas.
         self.phase = TransactionPhase::Committed;

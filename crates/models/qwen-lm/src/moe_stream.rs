@@ -291,9 +291,24 @@ impl HostPleTable {
 
     pub(crate) fn with_row_scales(mut self, bytes: &[u8], dtype: DType) -> Result<Self> {
         let scales: Vec<f32> = match dtype {
-            DType::F32 => bytes.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect(),
-            DType::Fp16 => bytes.as_chunks::<2>().0.iter().map(|v| f16_to_f32(u16::from_le_bytes(*v))).collect(),
-            DType::Bf16 => bytes.as_chunks::<2>().0.iter().map(|v| f32::from_bits(u32::from(u16::from_le_bytes(*v)) << 16)).collect(),
+            DType::F32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
+                .collect(),
+            DType::Fp16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f16_to_f32(u16::from_le_bytes(*v)))
+                .collect(),
+            DType::Bf16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f32::from_bits(u32::from(u16::from_le_bytes(*v)) << 16))
+                .collect(),
             _ => return Err(Error::Weights("unsupported PLE scale type".into())),
         };
         if scales.len() != self.table_rows || scales.iter().any(|v| !v.is_finite()) {

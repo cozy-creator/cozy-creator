@@ -196,3 +196,52 @@ fn cr401_disjoint_top_two_prefill_fits_two_slots() {
     }
     assert_eq!(ctx.to_host_f32(&actual).unwrap(), expected);
 }
+
+#[test]
+fn cr401_device_indexer_tracks_positions_without_host_placeholders() {
+    let mut state = DecodeStateMachine::new(
+        tiny_state_config(DecodeStepMode::HostSyncMtp { draft_len: 3 }),
+        None,
+    )
+    .unwrap();
+    for tok in 0..12 {
+        state.step_undrafted_device_token(tok, None).unwrap();
+    }
+    assert_eq!(state.qsa_indexer.seq_len(), 12);
+    assert!(state.qsa_indexer.key_cache.iter().all(Vec::is_empty));
+    assert!(state.mtp.mtp_indexer.key_cache.iter().all(Vec::is_empty));
+}
+
+#[test]
+fn cr401_device_carry_width_mismatch_rejected_before_commit() {
+    let mut state = DecodeStateMachine::new(
+        tiny_state_config(DecodeStepMode::HostSyncMtp { draft_len: 3 }),
+        None,
+    )
+    .unwrap();
+    let width = state.mtp.hidden_dim;
+    assert!(
+        state
+            .step_undrafted_device_token(1, Some(vec![4.; width + 1]))
+            .is_err()
+    );
+    assert_eq!(state.pos_c, 0);
+    assert_eq!(state.kv.kv_seq_len, 0);
+    let (engine, model) = load_tiny_model(QwenArch::Qwen3, 17);
+    let ctx = cpu_ctx(&engine);
+    let d = model.config.hidden_size;
+    let weights = crate::mtp::MtpWeights::from_plain_tensors(
+        ctx.from_host_f32(&vec![1.; d * 2 * d], [d, 2 * d]).unwrap(),
+        None,
+        None,
+        None,
+        1e-6,
+        false,
+    )
+    .unwrap();
+    assert!(
+        weights
+            .predict_drafts(&ctx, &model, None, &vec![1.; d + 1], 1, 1)
+            .is_err()
+    );
+}
