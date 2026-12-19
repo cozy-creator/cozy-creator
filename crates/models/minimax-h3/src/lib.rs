@@ -142,6 +142,7 @@ pub use regenerate::{
     Regenerate2kPlan, RegeneratePreset, RegenerateResolution, ResBlockEmb3D, TemporalConv,
     TemporalWindow, blend_temporal_windows,
 };
+pub use runner::{H3BlockProgress, H3ProgressCallback};
 pub use story::{
     KEEP_LOOK_RETENTION, STORY_SECTIONS, STORY_TASKS, SegmentCall, SegmentCallOptions,
     StoryReference, StoryReferenceKind, description_span, encoder_prompt, expand_voices,

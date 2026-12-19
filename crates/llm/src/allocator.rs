@@ -70,6 +70,8 @@ pub trait DeviceBackend: Send + Sync {
     fn device_vram_room(&self, _device: i32) -> Option<(u64, u64)> {
         None
     }
+    /// Push a software VRAM cap (bytes) into the underlying GPU allocator (`varena::GpuMemoryManager::set_vram_cap`).
+    fn set_vram_cap(&self, _device: i32, _cap_bytes: Option<u64>) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +125,14 @@ impl AllocatorBridge {
     /// `Start.display_limit` arrives from Engine).
     pub fn set_budget(&self, budget_bytes: Option<u64>) {
         let mut st = self.state.lock().expect("allocator lock poisoned");
-        st.budget_bytes = budget_bytes;
+        st.budget_bytes = budget_bytes.filter(|&b| b > 0);
+    }
+
+    /// Push a software VRAM cap (bytes) onto the underlying GPU allocator for `device`
+    /// (`varena::GpuMemoryManager::set_vram_cap`), matching `cozy-runtime`'s hard VRAM ceiling.
+    pub fn set_vram_cap(&self, device: i32, cap_bytes: Option<u64>) {
+        self.backend
+            .set_vram_cap(device, cap_bytes.filter(|&b| b > 0));
     }
 
     /// Return all idle, unpinned physical VRAM pages on `device` back to the CUDA driver.
@@ -833,6 +842,14 @@ impl DeviceBackend for VarenaBackend {
     fn device_vram_room(&self, device: i32) -> Option<(u64, u64)> {
         let st = self.stats(device).ok()?;
         Some((st.free_bytes as u64, st.usable_capacity_bytes as u64))
+    }
+
+    fn set_vram_cap(&self, device: i32, cap_bytes: Option<u64>) {
+        if self.ensure_device_open(device).is_ok()
+            && let Ok(mgr) = varena::GpuMemoryManager::open(device)
+        {
+            mgr.set_vram_cap(cap_bytes.and_then(|c| usize::try_from(c).ok()));
+        }
     }
 }
 

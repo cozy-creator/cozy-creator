@@ -608,7 +608,15 @@ impl Pool {
             gpus: Vec::new(),
             halted: None,
         });
-        let placed = fits.iter().find_map(|&start| self.place(plan, (None, None), Some(start..start + degree), &mut vec![None; self.width()]));
+        let placed = fits.iter().find_map(|&start| {
+            self.place_with_executor(
+                plan,
+                (None, None),
+                Some(start..start + degree),
+                native_executor,
+                &mut vec![None; self.width()],
+            )
+        });
         let Some((start, permit)) = placed.filter(|_| !stop.stop.is_cancelled()) else {
             self.ahead.loading.lock().unwrap().take();
             return Err(("a run holds the GPU".into(), true));

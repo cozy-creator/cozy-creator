@@ -61,6 +61,28 @@ pub struct LlmSidecarResidency {
     pub source: LlmMemorySource,
 }
 
+/// Immediately reconcile `varena`'s single-authority `ExternalVramKind::InProcessLlmGrant` charge
+/// against `vram_bytes` (`0` clears the grant via `credit_external_vram` so post-reclaim
+/// `try_reserve_vram_no_reclaim_on_stream` retries immediately see freed headroom).
+/// Returns the number of external VRAM bytes released (`prev.saturating_sub(vram_bytes)`).
+#[cfg(feature = "cuda")]
+pub(crate) fn reconcile_varena_external_llm_charge(
+    mgr: &varena::GpuMemoryManager,
+    vram_bytes: u64,
+) -> u64 {
+    let prev = mgr.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant);
+    if vram_bytes > 0 {
+        mgr.debit_external_vram(
+            varena::ExternalVramKind::InProcessLlmGrant,
+            0,
+            vram_bytes,
+        );
+    } else {
+        let _ = mgr.credit_external_vram(varena::ExternalVramKind::InProcessLlmGrant, 0);
+    }
+    prev.saturating_sub(vram_bytes)
+}
+
 /// Point-in-time residency breakdown for one physical GPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GpuResidencySnapshot {
@@ -393,29 +415,19 @@ impl GpuDeviceResidency {
     }
 
     pub fn update_llm_residency(&self, residency: LlmSidecarResidency) {
+        #[cfg(feature = "cuda")]
         let vram_bytes = residency.vram_bytes;
         self.state.lock().unwrap_or_else(|e| e.into_inner()).llm = residency;
         // Account the LLM sidecar / in-process LLM grant inside `varena::GpuMemoryManager`'s
         // single device-level table so `--vram-cap` covers the whole device (`var-048`).
         #[cfg(feature = "cuda")]
         if let Some(mgr) = varena::GpuMemoryManager::get(self.gpu_id) {
-            if vram_bytes > 0 {
-                mgr.debit_external_vram(
-                    varena::ExternalVramKind::InProcessLlmGrant,
-                    0,
-                    vram_bytes,
-                );
-            } else {
-                let _ = mgr.credit_external_vram(varena::ExternalVramKind::InProcessLlmGrant, 0);
-            }
+            let _ = reconcile_varena_external_llm_charge(&mgr, vram_bytes);
         }
     }
 
     pub fn update_llm_from_rpc_snapshot(&self, snap: &LlmMemorySnapshot, in_flight: bool) {
-        let vram_bytes = snap
-            .vram_live_bytes
-            .or_else(|| snap.allocator.as_ref().map(|a| a.live_bytes))
-            .unwrap_or(snap.resident_weight_bytes);
+        let vram_bytes = snap.authoritative_vram_bytes().unwrap_or(0);
         let active_allocations = snap.allocator.as_ref().map_or(0, |a| a.active_allocations);
         let host_ram_bytes = snap.host_rss_bytes.unwrap_or(0);
         self.update_llm_residency(LlmSidecarResidency {

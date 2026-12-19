@@ -266,9 +266,9 @@ pub fn run() -> ExitCode {
         let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), budget_bytes);
         ExecutorServer::new_with_config(cli.root.clone(), bridge, config)
     } else {
-        let srv = ExecutorServer::with_live_runtime(cli.root.clone(), config);
+        let mut srv = ExecutorServer::with_live_runtime(cli.root.clone(), config);
         if budget_bytes.is_some() {
-            srv.allocator().set_budget(budget_bytes);
+            srv.set_base_budget(budget_bytes);
         }
         srv
     };

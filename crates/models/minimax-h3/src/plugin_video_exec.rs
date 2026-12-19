@@ -32,7 +32,7 @@ use steppe_h3_video::{
 use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
-use strassen::model::{NoopCallbacks, RunCallbacks};
+use strassen::model::RunCallbacks;
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result, StepYieldGate};
 use strassen_components::fixture::convert_bytes_to_f32;
@@ -86,7 +86,7 @@ use crate::regenerate::{
     H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3D, LatentResizer3DConfig,
     Regenerate2kPlan, RegenerateResolution, blend_temporal_windows, interpolate_trilinear_f32,
 };
-use crate::runner::{MinimaxH3Pipeline, MinimaxH3Weights};
+use crate::runner::{H3BlockProgress, H3ProgressCallback, MinimaxH3Pipeline, MinimaxH3Weights};
 use crate::story as h3_story;
 use crate::video_vae::decoder::{
     H3ViTDecoder, H3ViTDecoderConfig, Rgb8FrameChunk, estimate_h3_video_decode_working_set_bytes,
@@ -1062,6 +1062,40 @@ impl RunCallbacks for SinkRunCallbacks<'_> {
 
     fn on_progress(&mut self, step: usize, total_steps: usize, sigma: f64) {
         self.sink.on_progress(step, total_steps, Some(sigma));
+    }
+}
+
+impl H3ProgressCallback for SinkRunCallbacks<'_> {
+    fn on_block_progress(&mut self, _progress: H3BlockProgress) {
+        // Emit a same-stage liveness heartbeat during slow low-VRAM 50-block striping (`GV-82`);
+        // `cozy-runtime::server::send_stage_frame` turns repeated same-stage notifications into
+        // empty-stage `SubstepProgress` heartbeats that reset `busy_without_progress` without
+        // disturbing `completed/total` steps or `step_ms` / `step_steady_ms` ETA math.
+        self.sink.on_stage("denoising");
+    }
+}
+
+struct WindowHeartbeatCallbacks<'a> {
+    sink: &'a mut dyn strassen_model::RunProgressSink,
+    cancel: Arc<AtomicBool>,
+    yield_gate: Option<Arc<StepYieldGate>>,
+}
+
+impl RunCallbacks for WindowHeartbeatCallbacks<'_> {
+    fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        self.yield_gate.clone()
+    }
+
+    fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
+}
+
+impl H3ProgressCallback for WindowHeartbeatCallbacks<'_> {
+    fn on_block_progress(&mut self, _progress: H3BlockProgress) {
+        self.sink.on_stage("denoising");
     }
 }
 
@@ -3439,7 +3473,7 @@ pub fn execute_minimax_h3_on_session(
                     yield_gate: yield_gate.clone(),
                 };
                 let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-                let denoise = p0.denoise_ref2va(
+                let denoise = p0.denoise_ref2va_with_progress(
                     &mut plan,
                     clips_opt,
                     &schedule,
@@ -3557,7 +3591,7 @@ pub fn execute_minimax_h3_on_session(
                 yield_gate,
             };
             let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-            let denoise = rank0_guard.pipeline().denoise_ref2va(
+            let denoise = rank0_guard.pipeline().denoise_ref2va_with_progress(
                 &mut plan,
                 clips_opt,
                 &schedule,
@@ -4804,7 +4838,7 @@ pub fn execute_minimax_h3_upscale_on_session(
                 cancel: Arc::clone(&cancel_token),
                 yield_gate,
             };
-            let out = guard.pipeline().denoise_ref2va(
+            let out = guard.pipeline().denoise_ref2va_with_progress(
                 &mut packed_plan,
                 None,
                 &schedule,
@@ -4849,15 +4883,20 @@ pub fn execute_minimax_h3_upscale_on_session(
                     packed_plan
                         .build_timestep_plan(&step_sched)
                         .map_err(|e| ModelError::InvalidInput(format!("window timestep_plan: {e}")))?;
-                    let mut noop = NoopCallbacks::new();
-                    let out = guard.pipeline().denoise_ref2va(
+                    let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
+                    let mut win_cb = WindowHeartbeatCallbacks {
+                        sink: sink_ref,
+                        cancel: Arc::clone(&cancel_token),
+                        yield_gate: yield_gate.clone(),
+                    };
+                    let out = guard.pipeline().denoise_ref2va_with_progress(
                         &mut packed_plan,
                         None,
                         &step_sched,
                         &hs_bf16,
                         QuantPolicy::auto(),
                         attn_policy.clone(),
-                        &mut noop,
+                        &mut win_cb,
                     )?;
                     let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
                     win_outputs.push(dl_ctx.to_host_f32(&out.target_video.contiguous(&dl_ctx)?)?);

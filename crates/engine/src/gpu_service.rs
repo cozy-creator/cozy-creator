@@ -660,6 +660,9 @@ struct Session {
     user: Option<load_ahead::SessionUse>,
     /// The on-demand models a predicted request's load built in it ahead, as `<construction>#<parameter>` (cl-1123).
     built: std::collections::BTreeSet<String>,
+    /// Estimated host-RAM footprint (bytes) of standalone `cozy-llama` weights + runtime when
+    /// this session holds a live `NativeExecutor::Llm` process (`MG-1`, D2).
+    llm_host_bytes: u64,
 }
 impl Session {
     fn lane(&self) -> std::ops::Range<usize> {
@@ -1145,6 +1148,15 @@ pub(crate) struct Pool {
     strassen_capabilities: Mutex<BTreeMap<(PathBuf, bool), CachedStrassenCapabilities>>,
     /// Serializes cold one-shot `Hello` capability probes without blocking non-probing cache readers.
     strassen_probe_lock: Mutex<()>,
+    /// Active in-flight standalone `cozy-llama` host-RAM reservations by GPU lane (`MG-1`, D2),
+    /// paired with `NodeScheduler::host_budget` so concurrent multi-GPU LLM jobs cannot exceed
+    /// node host RAM.
+    active_llm_lanes: Mutex<BTreeMap<usize, ActiveLlmLane>>,
+    /// Memoized CPU-resident tensor byte totals (e.g. Qwen4 PLE tables) per `Plan.id`.
+    llm_plan_cpu_bytes_cache: Mutex<BTreeMap<String, u64>>,
+    /// Deterministic test override for live available host RAM (`None` in production).
+    #[cfg(test)]
+    test_host_available_bytes: Mutex<Option<u64>>,
     // Drop session/resource custody before ending the actual spawning thread.
     launcher: crate::child_launcher::ChildLauncher,
 }
@@ -1449,8 +1461,31 @@ impl Device {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ActiveLlmLane {
+    pub(super) env: String,
+    pub(super) construction: String,
+    pub(super) host_bytes: u64,
+    pub(super) active_calls: usize,
+}
+
+pub(super) struct LlmHostLease {
+    pub(super) pool: Arc<Pool>,
+    pub(super) job_id: crate::scheduler::JobId,
+    pub(super) start: usize,
+}
+
+impl Drop for LlmHostLease {
+    fn drop(&mut self) {
+        self.pool.release_llm_host_lease(self.job_id, self.start);
+    }
+}
+
 pub(crate) struct Permit {
     pool: Arc<Pool>,
+    // Field order matters: drop `llm_host_lease` BEFORE `token` so the node-wide
+    // `HostRamBudget` reservation is released before `token::drop` wakes queued dispatchers.
+    llm_host_lease: Option<LlmHostLease>,
     token: crate::scheduler::allocation::Permit,
 }
 /// A deviceless root's allocation (Slurm-style), held while its call runs: its children's GPU
@@ -1680,6 +1715,10 @@ impl Pool {
                 sidecar_healer: Mutex::new(None),
                 strassen_capabilities: Mutex::new(BTreeMap::new()),
                 strassen_probe_lock: Mutex::new(()),
+                active_llm_lanes: Mutex::new(BTreeMap::new()),
+                llm_plan_cpu_bytes_cache: Mutex::new(BTreeMap::new()),
+                #[cfg(test)]
+                test_host_available_bytes: Mutex::new(None),
             }
         });
         // Started once the pool is built: inside `new_cyclic` its first upgrade found no pool and it
@@ -4286,7 +4325,7 @@ impl Pool {
     }
     fn permit(self: &Arc<Self>, root: Option<&RootKey>, family: Option<&RunKey>, devices: std::ops::Range<usize>, claims: &Claims) -> Option<Permit> {
         let token = self.allocations.call(root, family, devices, claims)?;
-        Some(Permit { pool: self.clone(), token })
+        Some(Permit { pool: self.clone(), llm_host_lease: None, token })
     }
     /// Resets transient per-pass interactive waiter state in `Allocations` (`xs-262`).
     pub(crate) fn begin_dispatch_pass(&self) {
@@ -4568,8 +4607,59 @@ impl Pool {
             false => BTreeMap::new(),
         };
         let candidates = rank_placement_starts(starts, degree, &affinity, &hosts, &room);
-        let placed = candidates.iter().find_map(|start| take(*start, claims));
+        let incoming_llm_host_bytes = self.plan_llm_host_ram_bytes(plan, native_executor);
+        let mut placed: Option<(usize, Permit)> = None;
+        let mut host_ram_wait_lanes: Vec<usize> = Vec::new();
+        for start in &candidates {
+            if incoming_llm_host_bytes > 0 {
+                if let Err(wait_lanes) =
+                    self.check_llm_host_ram_for_lane(*start, &plan.executor, incoming_llm_host_bytes)
+                {
+                    for lane_start in wait_lanes {
+                        if !host_ram_wait_lanes.contains(&lane_start) {
+                            host_ram_wait_lanes.push(lane_start);
+                        }
+                    }
+                    continue;
+                }
+            }
+            let Some((_, mut permit)) = take(*start, claims) else {
+                continue;
+            };
+            if incoming_llm_host_bytes > 0 {
+                match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes) {
+                    Ok(lease) => {
+                        permit.llm_host_lease = Some(lease);
+                        placed = Some((*start, permit));
+                        break;
+                    }
+                    Err(wait_lanes) => {
+                        drop(permit);
+                        for lane_start in wait_lanes {
+                            if !host_ram_wait_lanes.contains(&lane_start) {
+                                host_ram_wait_lanes.push(lane_start);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                placed = Some((*start, permit));
+                break;
+            }
+        }
+        let deferred_host_ram = placed.is_none() && !host_ram_wait_lanes.is_empty();
         match (&placed, root) {
+            (None, Some(root)) if lane.is_none() && deferred_host_ram => {
+                host_ram_wait_lanes
+                    .iter()
+                    .flat_map(|start| *start..start + degree)
+                    .for_each(|d| {
+                        if let Some(slot) = claims.get_mut(d) {
+                            slot.get_or_insert_with(|| root.clone());
+                        }
+                    });
+            }
             (None, Some(root)) if lane.is_none() && hosts.is_empty() => {
                 self.allocations.claim(root, degree, claims);
             }
@@ -4711,9 +4801,28 @@ impl Pool {
                 a.device,
             ))
         });
+        let incoming_llm_host_bytes = self.plan_llm_host_ram_bytes(plan, native_executor);
         for cand in candidates {
             let (available, device, headroom) = (cand.available, cand.device, cand.headroom);
+            if incoming_llm_host_bytes > 0
+                && self
+                    .check_llm_host_ram_for_lane(device, &plan.executor, incoming_llm_host_bytes)
+                    .is_err()
+            {
+                continue;
+            }
             if let Some(token) = self.allocations.call_shared_interactive(root, device, headroom) {
+                let llm_host_lease = if incoming_llm_host_bytes > 0 {
+                    match self.commit_llm_host_lease(device, plan, incoming_llm_host_bytes) {
+                        Ok(lease) => Some(lease),
+                        Err(_) => {
+                            drop(token);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 tracing::info!(
                     %root,
                     gpu = %self.devices[device].entry,
@@ -4734,7 +4843,7 @@ impl Pool {
                     "vlm_footprint_bytes": headroom.vlm_footprint_bytes,
                     "vlm_already_warm": headroom.vlm_already_warm,
                 }));
-                return Some((device, Permit { pool: self.clone(), token }));
+                return Some((device, Permit { pool: self.clone(), llm_host_lease, token }));
             }
         }
         None
@@ -4774,10 +4883,32 @@ impl Pool {
             false => BTreeMap::new(),
         };
         let candidates = rank_placement_starts(starts, degree, &affinity, &hosts, &room);
+        let incoming_llm_host_bytes = self.plan_llm_host_ram_bytes(plan, native_executor);
         let mut placed: Option<(usize, Permit)> = None;
         let mut deferred_soonest = false;
+        let mut host_ram_wait_lanes: Vec<usize> = Vec::new();
         for start in &candidates {
             let cand = *start..*start + degree;
+            if incoming_llm_host_bytes > 0 {
+                if let Err(wait_lanes) =
+                    self.check_llm_host_ram_for_lane(*start, &plan.executor, incoming_llm_host_bytes)
+                {
+                    tracing::info!(
+                        root = root.map_or(0, |r| r.seq),
+                        candidate_gpu = *start,
+                        active_llm_gpus = ?wait_lanes,
+                        incoming_host_mib = incoming_llm_host_bytes >> 20,
+                        budget_mib = self.node_scheduler.host_ram_total_budget_bytes() >> 20,
+                        "host-ram-bound: deferring concurrent cozy-llama spawn to wait/reuse warm LLM GPU (MG-1, D2)"
+                    );
+                    for lane_start in wait_lanes {
+                        if !host_ram_wait_lanes.contains(&lane_start) {
+                            host_ram_wait_lanes.push(lane_start);
+                        }
+                    }
+                    continue;
+                }
+            }
             if lane.is_none() && self.devices.len() > 1 {
                 if let Some((warm_lane, wait_ms)) =
                     self.allocations
@@ -4801,11 +4932,42 @@ impl Pool {
                 self.note_gpus(engine, &holder, "release", ended, root);
             }
             if let Some(token) = token {
-                placed = Some((*start, Permit { pool: self.clone(), token }));
-                break;
+                if incoming_llm_host_bytes > 0 {
+                    match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes) {
+                        Ok(lease) => {
+                            placed = Some((
+                                *start,
+                                Permit {
+                                    pool: self.clone(),
+                                    llm_host_lease: Some(lease),
+                                    token,
+                                },
+                            ));
+                            break;
+                        }
+                        Err(wait_lanes) => {
+                            drop(token);
+                            for lane_start in wait_lanes {
+                                if !host_ram_wait_lanes.contains(&lane_start) {
+                                    host_ram_wait_lanes.push(lane_start);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    placed = Some((*start, Permit { pool: self.clone(), llm_host_lease: None, token }));
+                    break;
+                }
             }
         }
-        if placed.is_none() && !deferred_soonest && lane.is_none() && priority.is_interactive() {
+        let deferred_host_ram = placed.is_none() && !host_ram_wait_lanes.is_empty();
+        if placed.is_none()
+            && !deferred_soonest
+            && !deferred_host_ram
+            && lane.is_none()
+            && priority.is_interactive()
+        {
             if let Some(root_key) = root {
                 placed = self.try_shared_interactive_place(
                     engine,
@@ -4818,6 +4980,19 @@ impl Pool {
         }
         match (&placed, root) {
             (None, Some(_)) if deferred_soonest => {}
+            (None, Some(root)) if lane.is_none() && deferred_host_ram => {
+                if priority.is_interactive() {
+                    self.allocations.mark_interactive_waiter(root);
+                }
+                host_ram_wait_lanes
+                    .iter()
+                    .flat_map(|start| *start..start + degree)
+                    .for_each(|d| {
+                        if let Some(slot) = claims.get_mut(d) {
+                            slot.get_or_insert_with(|| root.clone());
+                        }
+                    });
+            }
             (None, Some(root)) if lane.is_none() && hosts.is_empty() => {
                 // High-priority queue fallback (and Phase 3 step-boundary VMM yield hook point
                 // when `priority.is_interactive()` cannot fit in Tier 1 headroom).
@@ -5718,6 +5893,15 @@ impl Pool {
                 session
             }
             None => {
+                let llm_host_bytes =
+                    self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref());
+                if llm_host_bytes > 0 {
+                    self.retire_idle_cozy_llama_on_other_lanes(
+                        start,
+                        self.node_scheduler.host_ram_total_budget_bytes(),
+                        llm_host_bytes,
+                    );
+                }
                 say(engine, id, "starting the executor");
                 let born = Mutex::new(vec![]);
                 let on_birth = |birth: &Birth, cancel: &Cancellation| {
@@ -5962,6 +6146,7 @@ impl Pool {
             kernels_absent: String::new(),
             user: None,
             built: Default::default(),
+            llm_host_bytes: 0,
         })
     }
 
@@ -5984,6 +6169,16 @@ impl Pool {
         sidecar_error: Option<&mut Option<String>>,
     ) -> io::Result<Option<Postprocess>> {
         let (start, degree) = (session.start, plan.degree);
+        let llm_host_bytes =
+            self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref());
+        if llm_host_bytes > 0 {
+            self.retire_idle_cozy_llama_on_other_lanes(
+                start,
+                self.node_scheduler.host_ram_total_budget_bytes(),
+                llm_host_bytes,
+            );
+            session.llm_host_bytes = session.llm_host_bytes.max(llm_host_bytes);
+        }
         // Weightless plans hold their GPUs in one process without forming a group.
         let ranks = if plan.slots.is_empty() { 1 } else { degree.max(1) };
         if degree > 0 {
@@ -7760,6 +7955,7 @@ pub(super) mod gpu_affinity_tests {
             kernels_absent: String::new(),
             user: None,
             built: Default::default(),
+            llm_host_bytes: 0,
         }
     }
 
