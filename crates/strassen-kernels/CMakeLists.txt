@@ -1,12 +1,13 @@
 cmake_minimum_required(VERSION 3.27)
 
 # Per-SM C-ABI CUDA sidecar build (`libstrassen_kernels_sm<SM>.so` / `strassen_kernels_sm<SM>.dll`).
-# Zero Python/PyTorch/Triton dependencies; 5 precision/standard-isolated OBJECT libraries:
+# Zero Python/PyTorch/Triton dependencies; 6 precision/standard-isolated OBJECT libraries:
 #   - sk_exact:     IEEE-754 exact custom kernels (C++20, NEVER compiled with --use_fast_math)
 #   - sk_cudnn:     NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
 #   - sk_adapted:   Cozy-owned CUTLASS adapted kernels + comfy-kitchen shim (C++20)
 #   - sk_upstream:  Third-party upstream comfy-kitchen units only (C++17; ops/adaln.cu NEVER --use_fast_math)
-#   - sk_ggml_cuda: Vendored unmodified MIT ggml-cuda subset + hidden shim/bridge (C++17, -use_fast_math -extended-lambda)
+#   - sk_ggml_cuda: Vendored unmodified MIT ggml-cuda subset + template instantiations (C++17, -use_fast_math -extended-lambda)
+#   - sk_ggml_bridge: Cozy-authored ggml bridge and kernels (C++20, exact, spill checks enabled)
 
 set(STRASSEN_SM "89" CACHE STRING "Target NVIDIA SM architecture (80|86|89|90|100|103|120|121)")
 string(REGEX REPLACE "^sm_?" "" STRASSEN_SM "${STRASSEN_SM}")
@@ -375,7 +376,7 @@ sk_apply_common(sk_adapted 20 TRUE)
 add_library(sk_upstream OBJECT ${_ck_units})
 sk_apply_common(sk_upstream 17 FALSE)
 
-# 5. sk_ggml_cuda: Vendored unmodified MIT `ggml-cuda` subset + hidden Cozy shim/bridge (`cr-401` M2A).
+# 5. sk_ggml_cuda: Vendored unmodified MIT `ggml-cuda` subset + template instantiations (`cr-401` M2A).
 # Compiled with ggml's exact flags (`-use_fast_math -extended-lambda`, C++17, `/Zc:preprocessor` on MSVC),
 # cleanly isolated from Cozy's IEEE/C++20/spill gates (`sk_exact`, `sk_adapted`).
 # Each unmodified upstream `.cu` with `static` launchers (`mmvq.cu`, `gated_delta_net.cu`, `ssm-conv.cu`,
@@ -388,7 +389,6 @@ set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/argsort.cu"
     "${GGML_CUDA_DIR}/getrows.cu"
     "${CSRC_DIR}/shims/ggml_cuda_stubs.cpp"
-    "${CSRC_DIR}/shims/ggml_cuda_bridge.cu"
     "${CSRC_DIR}/shims/ggml/mmvq_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_0.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_1.cu"
@@ -406,7 +406,15 @@ set(GGML_CUDA_SOURCES
 )
 add_library(sk_ggml_cuda OBJECT ${GGML_CUDA_SOURCES})
 sk_apply_common(sk_ggml_cuda 17 FALSE)
-target_include_directories(sk_ggml_cuda PRIVATE
+
+# Keep our kernels under the sk_exact policy even when they use ggml declarations.
+add_library(sk_ggml_bridge OBJECT "${CSRC_DIR}/shims/ggml_cuda_bridge.cu")
+sk_apply_common(sk_ggml_bridge 20 TRUE)
+target_compile_options(sk_ggml_bridge PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+add_library(sk_ggml_headers INTERFACE)
+target_link_libraries(sk_ggml_cuda PRIVATE sk_ggml_headers)
+target_link_libraries(sk_ggml_bridge PRIVATE sk_ggml_headers)
+target_include_directories(sk_ggml_headers INTERFACE
     "${GGML_DIR}/include"
     "${GGML_DIR}/src"
     "${GGML_CUDA_DIR}"
@@ -414,16 +422,16 @@ target_include_directories(sk_ggml_cuda PRIVATE
     "${CSRC_DIR}/shims/ggml")
 # `GGML_CUDA_NO_VMM` prevents `common.cuh` from referencing `cuGetErrorString` (`libcuda` is forbidden).
 # Never define `GGML_SHARED`, `GGML_BACKEND_SHARED`, `GGML_USE_NCCL`, `GGML_CUDA_USE_GRAPHS`, or `GGML_CUDA_USE_CUB`.
-target_compile_definitions(sk_ggml_cuda PRIVATE GGML_CUDA_NO_VMM)
+target_compile_definitions(sk_ggml_headers INTERFACE GGML_CUDA_NO_VMM)
 target_compile_options(sk_ggml_cuda PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:-extended-lambda>")
+    "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>")
+target_compile_options(sk_ggml_headers INTERFACE "$<$<COMPILE_LANGUAGE:CUDA>:-extended-lambda>")
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
     target_compile_options(sk_ggml_cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-compress-mode=size>")
 endif()
 if(MSVC)
-    target_compile_definitions(sk_ggml_cuda PRIVATE NOMINMAX)
-    target_compile_options(sk_ggml_cuda PRIVATE
+    target_compile_definitions(sk_ggml_headers INTERFACE NOMINMAX)
+    target_compile_options(sk_ggml_headers INTERFACE
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>"
         "$<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>"
@@ -434,7 +442,7 @@ endif()
 # forbids any cuBLAS symbol or DLL dependency).
 find_file(_sk_toolkit_cublas_h NAMES cublas_v2.h HINTS ${CUDAToolkit_INCLUDE_DIRS} NO_DEFAULT_PATH)
 if(NOT _sk_toolkit_cublas_h)
-    target_include_directories(sk_ggml_cuda PRIVATE "${CSRC_DIR}/shims/cublas_stub")
+    target_include_directories(sk_ggml_headers INTERFACE "${CSRC_DIR}/shims/cublas_stub")
 endif()
 
 # 6. Final per-SM SHARED sidecar library + POST_BUILD verification
@@ -442,7 +450,7 @@ set(SIDECAR_TARGET "strassen_kernels_sm${STRASSEN_SM}")
 add_library("${SIDECAR_TARGET}" SHARED "${GEN_DIR}/kernel_table.cu"
     $<TARGET_OBJECTS:sk_exact> $<TARGET_OBJECTS:sk_cudnn>
     $<TARGET_OBJECTS:sk_adapted> $<TARGET_OBJECTS:sk_upstream>
-    $<TARGET_OBJECTS:sk_ggml_cuda>)
+    $<TARGET_OBJECTS:sk_ggml_cuda> $<TARGET_OBJECTS:sk_ggml_bridge>)
 sk_apply_common("${SIDECAR_TARGET}" 20 FALSE)
 target_compile_definitions("${SIDECAR_TARGET}" PRIVATE ${TABLE_DEFINES} STRASSEN_BUILT_SM=${STRASSEN_SM})
 if(UNIX AND NOT APPLE)

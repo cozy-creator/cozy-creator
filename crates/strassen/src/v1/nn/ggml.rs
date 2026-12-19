@@ -2936,38 +2936,25 @@ fn f32_to_f16_bits_cpu(v: f32) -> u16 {
     sign | ((new_exp as u16) << 10) | ((rounded_mant >> 13) as u16)
 }
 
+/// E4M3FN with nearest-even rounding and finite saturation, matching the CUDA KV encoder.
 #[inline]
-fn f32_to_fp8_e4m3fn_cpu(v: f32) -> u8 {
+pub fn f32_to_fp8_e4m3fn_cpu(v: f32) -> u8 {
     if v.is_nan() {
-        return 0x7F;
+        return 0x7f;
     }
-    let sign: u8 = if v.is_sign_negative() { 0x80 } else { 0x00 };
-    let a = v.abs().min(448.0_f32);
-    if a == 0.0 {
-        return sign;
+    let sign = ((v.to_bits() >> 24) as u8) & 0x80;
+    let mag = v.abs();
+    if mag >= 448.0 {
+        return sign | 0x7e;
     }
-    let bits = a.to_bits();
-    let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
-    let mant_f32 = bits & 0x007F_FFFF;
-    let exp_fp8 = exp_f32 + 7;
-    if exp_fp8 <= 0 {
-        let m = (a * 512.0_f32).round().clamp(0.0, 7.0) as u8;
-        return sign | m;
+    if mag < 1.0 / 64.0 {
+        // The rounding carry into the smallest normal is valid here, too.
+        return sign | (mag * 512.0).round_ties_even() as u8;
     }
-    if exp_fp8 >= 15 {
-        let m = ((mant_f32 + 0x0008_0000) >> 20).min(6) as u8;
-        return sign | (15 << 3) | m;
-    }
-    let mut e = exp_fp8 as u8;
-    let mut m = ((mant_f32 + 0x0008_0000) >> 20) as u8;
-    if m >= 8 {
-        m = 0;
-        e += 1;
-        if e >= 15 {
-            return sign | (15 << 3) | 6;
-        }
-    }
-    sign | (e << 3) | (m & 0x07)
+    // Drop 20 fraction bits, carrying directly into the exponent before rebiasing.
+    let bits = mag.to_bits();
+    let rounded = bits + 0x0007_ffff + ((bits >> 20) & 1);
+    sign | ((rounded >> 20) - ((127 - 7) << 3)) as u8
 }
 
 #[cfg(test)]
