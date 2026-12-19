@@ -313,7 +313,7 @@ inline bool message_looks_like_oom(const std::string& msg) {
            msg.find("MemoryAllocation") != std::string::npos;
 }
 
-inline PlanStatus classify_fe_error(const fe::error_object& err) {
+inline PlanStatus classify_fe_error(fe::error_object err) {
     if (err.is_good()) return PlanStatus::Ok;
     if (message_looks_like_oom(err.get_message())) return PlanStatus::Oom;
     switch (err.get_code()) {

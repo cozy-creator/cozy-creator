@@ -19,3 +19,6 @@ quantize_q_int8_kernel=8
 block_sparse_select_kernel=8
 block_sparse_merge_pooled_kernel=480
 block_sparse_merge_kernel=460
+attention_int8_mma_kernel=500
+quantize_activations_kernel=240
+svdquant_gemm_kernel=24
