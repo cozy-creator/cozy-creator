@@ -1,7 +1,7 @@
 name: dev-build
 # Builds dev artifacts for any ref, off the dev box:
 #   gh workflow run dev-build.yaml -R cozy-creator/cozy-creator -f ref=<sha> -f build=cozy
-# Artifacts: cozy-<sha> (the runner arch's dev `cozy`, the RC's <x.y.z>-dev+g<sha8> or a release's <version>+dev.g<sha8>, which `cozy machine update --engine <path>`
+# Artifacts: cozy-<sha> (the runner arch's dev `cozy`, the RC's <x.y.z>-rc.<N>+g<sha8> / <x.y.z>-dev+g<sha8> or a release's <version>+dev.g<sha8>, which `cozy machine update --engine <path>`
 # runs on any machine: `ghbuild.sh cozy <ref> cozy`, `-r ubuntu-24.04-arm` for arm64). The cozy binary's release archives
 # are dist's (cozy-publish.yaml).
 on:
@@ -45,6 +45,10 @@ on:
         description: "Optional platform set mapped to Cargo feature ('linux-x86_64' -> strict-kernel-pins-linux-x86_64, 'all' -> strict-kernel-pins)"
         type: string
         default: ''
+      rc_number:
+        description: "Optional positive integer RC number (N) stamping <x.y.z>-rc.<N>+g<sha8> on -dev RC branches"
+        type: string
+        default: ''
   # rc-dev.yaml's builds.
   workflow_call:
     inputs:
@@ -73,6 +77,9 @@ on:
         type: string
         default: ''
       kernel_pins_platform_set:
+        type: string
+        default: ''
+      rc_number:
         type: string
         default: ''
 run-name: dev-build ${{ inputs.ref }} ${{ inputs.build }} ${{ inputs.nonce }}
@@ -127,16 +134,26 @@ jobs:
         with:
           name: ${{ inputs.kernel_pins_artifact }}
           path: target/manylinux/kernel-pins
-      # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's dev version (0.26.0-dev) +g<sha8> by
-      # crates/api/build.rs from COZY_COMMIT (cl-976).
+      # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's monotonic
+      # <x.y.z>-rc.<N>+g<sha8> (when COZY_RC_NUMBER is set) or <x.y.z>-dev+g<sha8> by
+      # crates/api/build.rs from COZY_COMMIT / COZY_RC_NUMBER (cl-976).
       - name: Build cozy
         env:
           FEATURES: ${{ inputs.features }}
           PROFILE: ${{ inputs.profile }}
           KERNEL_PINS_ARTIFACT: ${{ inputs.kernel_pins_artifact }}
           KERNEL_PINS_PLATFORM_SET: ${{ inputs.kernel_pins_platform_set }}
+          COZY_RC_NUMBER: ${{ inputs.rc_number }}
         run: |
           set -euo pipefail
+          if [ -n "${COZY_RC_NUMBER:-}" ]; then
+            case "$COZY_RC_NUMBER" in
+              '' | *[!0-9]* | 0*)
+                echo "::error::invalid rc_number '$COZY_RC_NUMBER' (expected positive integer without leading zeros)"
+                exit 1
+                ;;
+            esac
+          fi
           sha=$(git rev-parse HEAD) arch=$(uname -m) target=$PWD/target/manylinux
           case "$PROFILE" in
             dev) out=debug ;;
@@ -229,7 +246,7 @@ jobs:
           export FEATURES
           # rustc 1.99.1 already defaults to bundled `rust-lld` on `x86_64-unknown-linux-gnu`;
           # `-C linker-features=+lld` is rejected on stable without `-Z unstable-options` (xs-259).
-          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" "${kernel_pins[@]}" \
+          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e COZY_RC_NUMBER="${COZY_RC_NUMBER:-}" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" "${kernel_pins[@]}" \
             -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -w /src \
             "$image" \
             sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'
@@ -237,7 +254,17 @@ jobs:
           install -m 0755 "$target/$out/cozy" "dist/cozy/cozy-linux-$arch"
           (cd dist/cozy && sha256sum "cozy-linux-$arch" > "cozy-linux-$arch.sha256")
           said=$("dist/cozy/cozy-linux-$arch" --version)
-          case $said in *"+dev.g${sha:0:8}" | *"-dev+g${sha:0:8}") echo "$said" ;; *) echo "::error::the dev cozy says $said"; exit 1 ;; esac
+          if [ -n "${COZY_RC_NUMBER:-}" ]; then
+            case $said in
+              *"-rc.${COZY_RC_NUMBER}+g${sha:0:8}") echo "$said" ;;
+              *) echo "::error::the RC cozy says '$said' (expected *-rc.${COZY_RC_NUMBER}+g${sha:0:8})"; exit 1 ;;
+            esac
+          elif [[ "$said" == *"+dev.g${sha:0:8}" || "$said" == *"-dev+g${sha:0:8}" || "$said" =~ -rc\.[1-9][0-9]*\+g${sha:0:8}$ ]]; then
+            echo "$said"
+          else
+            echo "::error::the dev cozy says $said"
+            exit 1
+          fi
           # It carries the pinned provider: the archive's bytes are in it.
           [ -z "$archive" ] || python3 -c 'import sys; sys.exit(open(sys.argv[2], "rb").read() not in open(sys.argv[1], "rb").read())' "dist/cozy/cozy-linux-$arch" "$archive" \
             || { echo "::error::the dev cozy embeds no securefs, so it refuses encrypted projects (vault_dependency_missing, cl-1091)"; exit 1; }

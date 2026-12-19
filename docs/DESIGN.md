@@ -714,7 +714,7 @@ While the workspace is in `0.y.z`:
 
 ### 9.3 RC Cadence, Monotonic SemVer Tags & Release Promotion Playbook
 
-1. **Active RC Branch (`rc/X.Y.Z`):** Workspace `Cargo.toml` carries `X.Y.Z-dev` (binaries stamp `X.Y.Z-dev+g<sha8>`). Every push to `rc/X.Y.Z` runs:
+1. **Active RC Branch (`rc/X.Y.Z`):** Workspace `Cargo.toml` carries `X.Y.Z-dev`; CI RC builds stamp monotonic SemVer prereleases **`X.Y.Z-rc.<N>+g<sha8>`** matching their `vX.Y.Z-rc.<N>` tags (local untagged builds stamp `X.Y.Z-dev+g<sha8>`). Every push to `rc/X.Y.Z` runs:
    - `ci.yaml` (route contracts, safety guards, web build, workspace checks, D5 deterministic unit tests).
    - `journeys.yaml` ($0 CPU `J1`, `J2`, `J7a` + Playwright `UI-1`, `UI-2`, `UI-5`).
    - `rc-dev.yaml` -> `_build-kernels.yaml` (cache hit or build of `kernel-blobs-<hash12>`) -> `dev-build.yaml` (`rc-dev` profile, `strict-kernel-pins-linux-x86_64`) -> Sigstore-attested upload to rolling prerelease `rc-X.Y.Z` with atomic `SHA256SUMS.sigstore.jsonl` -> `SHA256SUMS` swap -> immutable monotonic SemVer tag **`vX.Y.Z-rc.<N>`**.
