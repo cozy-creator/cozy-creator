@@ -28,7 +28,7 @@ use cozytensors::format::{Component as CozyComponent, config_json};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
-use strassen::nn::{GgmlType, contiguous, copy_into, has_ggml_ops, to_dtype};
+use strassen::nn::{GgmlType, copy_into, has_ggml_ops};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
@@ -38,11 +38,10 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use crate::config::{LayerAttentionKind, LayerFfnKind, MropeLayout, PleConfig, QwenArch, QwenLmConfig};
-use crate::cuda_decode::{GgmlWeightBank, LoadedWeightFormat, prefill_hidden_states_cuda};
+use crate::cuda_decode::{GgmlWeightBank, LoadedWeightFormat, prefill_selected_cuda};
 use crate::model::QwenLmModel;
 use crate::prefill::{
-    HiddenStatePacking, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
-    pack_hidden_states,
+    HiddenStatePacking, LayerCapture, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
 };
 use crate::tokenizer::{
     GgufTensorMeta, GgufValue, QwenTokenizer, map_gguf_tensor_name_with_options, parse_gguf_header,
@@ -158,36 +157,20 @@ impl StrassenTokenizerAdapter {
             self.options.max_length.filter(|_| self.options.truncate)
         };
 
-        let mut ids = Vec::with_capacity(
-            body.len() + usize::from(bos_id.is_some()) + usize::from(eos_id.is_some()),
-        );
+        let mut ids = Vec::with_capacity(body.len() + 2);
+        ids.extend(bos_id);
+        ids.extend(body);
+        ids.extend(eos_id);
+        if ids.is_empty() {
+            // Same fallback order as cozy-llama's fallback_empty_hidden_state_tokens.
+            ids = self.tokenizer.encode_with_special_parsing(" ", false);
+            if ids.is_empty() {
+                let specials = self.tokenizer.special_tokens();
+                ids.extend(specials.bos.as_ref().or(specials.eos.as_ref()).map(|(_, id)| *id));
+            }
+        }
         if let Some(cap) = effective_max {
-            if cap == 0 {
-                return Err(Error::TextEncoder(
-                    "StrassenTokenizerAdapter produced empty token sequence (max_tokens=0)".into(),
-                ));
-            }
-            let reserved = usize::from(bos_id.is_some()) + usize::from(eos_id.is_some());
-            let body_cap = cap.saturating_sub(reserved);
-            if let Some(bos) = bos_id {
-                ids.push(bos);
-            }
-            let take = body.len().min(body_cap);
-            ids.extend_from_slice(&body[..take]);
-            if let Some(eos) = eos_id
-                && ids.len() < cap
-            {
-                ids.push(eos);
-            }
             ids.truncate(cap);
-        } else {
-            if let Some(bos) = bos_id {
-                ids.push(bos);
-            }
-            ids.extend_from_slice(&body);
-            if let Some(eos) = eos_id {
-                ids.push(eos);
-            }
         }
 
         if ids.is_empty() {
@@ -738,17 +721,12 @@ impl NativeTextEncoderService {
         let Some(ref bank) = self.ggml_weights else {
             return false;
         };
-        let keys = [
-            "model.layers.0.self_attn.q_proj.weight",
-            "model.layers.0.self_attn.qkv_proj.weight",
-            "model.layers.0.linear_attn.in_proj_qkv.weight",
-            "model.layers.0.mlp.gate_proj.weight",
-            "model.embed_tokens.weight",
-        ];
-        keys.iter().any(|k| {
-            bank.get(k)
-                .is_some_and(|w| !matches!(w.format, LoadedWeightFormat::Plain { .. }))
-        })
+        bank.has_host_ple()
+            || bank.keys().any(|k| {
+                bank.get(k).is_some_and(|w| {
+                    !matches!(w.format, LoadedWeightFormat::Plain { dtype: DType::Bf16 | DType::Fp16 | DType::F32 })
+                })
+            })
     }
 
     /// True when this service has native vision projector weights AND plain Strassen LM weights
@@ -824,11 +802,7 @@ impl NativeTextEncoderService {
                 }
                 "t2va" | "t2va_turbo" | "fl2va" | "fl2va_turbo" | "fl2va_regenerate" | "ref2va"
                 | "ref2va_turbo" | "minimax_h3_image" => {
-                    let formatted = if req.prompt.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        req.prompt.clone()
-                    };
+                    let formatted = req.prompt.clone();
                     return Ok((formatted, req.drop_idx, false, true));
                 }
                 other => {
@@ -877,124 +851,65 @@ impl NativeTextEncoderService {
         spec.drop_prefix_tokens = req.drop_idx;
         spec.packing = packing;
 
-        if let Some(all_count) = req.all_layers_count {
-            if all_count == 0 || all_count > n_layers {
+        if req.max_layer == Some(0) || req.pad_multiple == Some(0) {
+            return Err(Error::Config(
+                "max_layer and pad_multiple must be positive".into(),
+            ));
+        }
+        let explicit = req.all_layers_count.is_some() || !req.layer_indices.is_empty()
+            || req.pre_final_norm || req.include_final_norm;
+        if let Some(count) = req.all_layers_count {
+            if count == 0 || count > n_layers || !req.layer_indices.is_empty() {
                 return Err(Error::Config(format!(
-                    "TextEncodeRequest all_layers_count={all_count} out of range for {n_layers}-layer model"
+                    "all_layers_count must be in 1..={n_layers} and used without layer_indices"
                 )));
             }
             spec.extract_embedding = true;
-            spec.extract_layers = (0..all_count).collect();
+            spec.extract_layers = (0..count).collect();
             spec.hf_hidden_state_index = false;
-            spec.include_final_norm = false;
-            spec.pre_final_norm = false;
-            spec.early_exit_layer = Some(req.max_layer.map_or(all_count, |m| m.min(all_count)));
-            return Ok(spec);
-        }
-
-        if !req.layer_indices.is_empty() {
-            let mut resolved = Vec::with_capacity(req.layer_indices.len());
-            let mut extract_embedding = false;
-            if req.hf_hidden_state_index {
-                let total_hf = n_layers + 1;
-                for &raw_idx in &req.layer_indices {
-                    let hf_idx = if raw_idx < 0 {
-                        let abs = (-raw_idx) as usize;
-                        if abs > total_hf {
-                            return Err(Error::Config(format!(
-                                "TextEncodeRequest HF layer index {raw_idx} out of range for {n_layers}-layer model"
-                            )));
-                        }
-                        total_hf - abs
-                    } else {
-                        let u = raw_idx as usize;
-                        if u >= total_hf {
-                            return Err(Error::Config(format!(
-                                "TextEncodeRequest HF layer index {raw_idx} out of range for {n_layers}-layer model"
-                            )));
-                        }
-                        u
-                    };
-                    if hf_idx == 0 {
-                        extract_embedding = true;
-                    }
-                    resolved.push(hf_idx);
-                }
-            } else {
-                for &raw_idx in &req.layer_indices {
-                    let idx = if raw_idx < 0 {
-                        let abs = (-raw_idx) as usize;
-                        if abs > n_layers {
-                            return Err(Error::Config(format!(
-                                "TextEncodeRequest layer index {raw_idx} out of range for {n_layers}-layer model"
-                            )));
-                        }
-                        n_layers - abs
-                    } else {
-                        let u = raw_idx as usize;
-                        if u >= n_layers {
-                            return Err(Error::Config(format!(
-                                "TextEncodeRequest layer index {raw_idx} out of range for {n_layers}-layer model"
-                            )));
-                        }
-                        u
-                    };
-                    resolved.push(idx);
-                }
-            }
-
-            let target_count = resolved.len() + usize::from(req.include_final_norm);
-            if !req.concat_layers
-                && target_count > 1
-                && matches!(spec.packing, HiddenStatePacking::ConcatLastDim)
-            {
-                return Err(Error::Unsupported(
-                    "NativeTextEncoderService does not support unconcatenated multi-layer row stacking"
-                        .into(),
-                ));
-            }
-
-            let max_needed_from_layers = resolved
+        } else if !req.layer_indices.is_empty() {
+            let limit = n_layers + usize::from(req.hf_hidden_state_index);
+            spec.extract_layers = req
+                .layer_indices
                 .iter()
-                .copied()
-                .map(|idx| if req.hf_hidden_state_index { idx } else { idx + 1 })
-                .max();
-            spec.extract_embedding = extract_embedding;
-            spec.extract_layers = resolved;
+                .map(|&idx| {
+                    let resolved = if idx < 0 {
+                        limit.checked_sub(idx.unsigned_abs() as usize)
+                    } else {
+                        Some(idx as usize).filter(|&i| i < limit)
+                    };
+                    resolved.ok_or_else(|| {
+                        Error::Config(format!(
+                            "layer index {idx} out of range for {n_layers}-layer model"
+                        ))
+                    })
+                })
+                .collect::<Result<_>>()?;
+            spec.extract_embedding = false;
             spec.hf_hidden_state_index = req.hf_hidden_state_index;
+        } else if req.pre_final_norm || req.include_final_norm {
+            spec.extract_embedding = false;
+            spec.extract_layers.clear();
+            spec.hf_hidden_state_index = false;
+        }
+        if explicit {
             spec.include_final_norm = req.include_final_norm;
             spec.pre_final_norm = req.pre_final_norm;
-            spec.early_exit_layer = if req.include_final_norm || req.pre_final_norm {
-                req.max_layer
-            } else {
-                req.max_layer.or(max_needed_from_layers)
-            };
-            return Ok(spec);
-        }
-
-        if req.pre_final_norm {
-            spec.extract_embedding = false;
-            spec.extract_layers.clear();
-            spec.hf_hidden_state_index = false;
-            spec.include_final_norm = req.include_final_norm;
-            spec.pre_final_norm = true;
             spec.early_exit_layer = req.max_layer;
-            return Ok(spec);
-        }
-
-        if req.include_final_norm {
-            spec.extract_embedding = false;
-            spec.extract_layers.clear();
-            spec.hf_hidden_state_index = false;
-            spec.include_final_norm = true;
-            spec.pre_final_norm = false;
+        } else if req.max_layer.is_some() {
             spec.early_exit_layer = req.max_layer;
-            return Ok(spec);
         }
-
-        if let Some(cap) = req.max_layer {
-            spec.early_exit_layer = Some(cap);
+        let plan = LayerCapture::new(&spec, n_layers)?;
+        if !req.concat_layers
+            && plan.output_count(&spec) > 1
+            && spec.packing == HiddenStatePacking::ConcatLastDim
+        {
+            return Err(Error::Unsupported(
+                "NativeTextEncoderService does not support unconcatenated multi-layer row stacking"
+                    .into(),
+            ));
         }
+        spec.early_exit_layer = Some(plan.depth);
         Ok(spec)
     }
 
@@ -1006,36 +921,82 @@ impl NativeTextEncoderService {
         spec: &PrefillExtractSpec,
     ) -> Result<PrefillOutput> {
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
+        let ctx =
+            StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
 
-        if vision.is_some() && self.has_quantized_ggml_weights() {
-            return Err(Error::Unsupported(
-                "CUDA GGML quantized multimodal vision prefill is not yet supported; requires cozy-llama"
-                    .into(),
+        let mut out = self.prefill_in(&ctx, token_ids, vision, spec)?;
+        // The caller cannot retain this private StepCtx. Detach every public tensor
+        // before its scratch arena is dropped, reusing the last state when unstacked.
+        let persist = |t: &Tensor| -> Result<Tensor> {
+            let mut owned = ctx.alloc_persistent(t.dim_vec(), t.dtype())?;
+            copy_into(&ctx, t, &mut owned)?;
+            Ok(owned)
+        };
+        for (_, t) in &mut out.per_layer_states {
+            *t = persist(t)?;
+        }
+        out.hidden_states =
+            if out.per_layer_states.len() == 1 || spec.packing == HiddenStatePacking::Separate {
+                out.per_layer_states
+                    .last()
+                    .expect("non-empty capture")
+                    .1
+                    .clone()
+            } else {
+                persist(&out.hidden_states)?
+            };
+        Ok(out)
+    }
+
+    fn prefill_in(
+        &self,
+        ctx: &StepCtx,
+        token_ids: &[u32],
+        vision: Option<&VisionPrefillInjection>,
+        spec: &PrefillExtractSpec,
+    ) -> Result<PrefillOutput> {
+        if token_ids
+            .iter()
+            .any(|&id| id as usize >= self.model.config.vocab_size)
+        {
+            return Err(Error::Config(
+                "prompt token ID outside model vocabulary".into(),
             ));
         }
-
-        // When CUDA + GGML quantized weights are present and no vision injection is needed,
-        // dispatch CUDA `mmq`/FlashAttention/GDN prefill directly when all model features match!
-        if vision.is_none()
-            && ctx.engine().is_cuda()
-            && has_ggml_ops(&ctx)
-            && let Some(ref bank) = self.ggml_weights
-        {
-            if let Some(reason) = cuda_ggml_prefill_unsupported_reason(&self.model.config, token_ids.len()) {
-                if self.has_quantized_ggml_weights() {
+        if let Some(ref bank) = self.ggml_weights {
+            let unsupported = if vision.is_some() {
+                Some("vision injection requires plain weights")
+            } else if !ctx.engine().is_cuda() || !has_ggml_ops(ctx) {
+                Some("missing CUDA GGML backend")
+            } else if bank.keys().any(|k| {
+                bank.get(k).is_some_and(|w| {
+                    matches!(
+                        w.format,
+                        LoadedWeightFormat::Fp8Rowwise
+                            | LoadedWeightFormat::Nvfp4
+                            | LoadedWeightFormat::Plain {
+                                dtype: DType::Fp8E4m3
+                            }
+                    )
+                })
+            }) {
+                Some("FP8/NVFP4 weights are unsupported in native TE")
+            } else {
+                cuda_ggml_prefill_unsupported_reason(&self.model.config, token_ids.len())
+            };
+            match unsupported {
+                None => return encode_cuda_ggml_prefill(ctx, &self.model, bank, token_ids, spec),
+                Some(reason) if self.has_quantized_ggml_weights() => {
                     return Err(Error::Unsupported(format!(
-                        "CUDA GGML quantized prefill unsupported for {}: {reason}",
+                        "native text prefill unsupported for {}: {reason}",
                         self.model.config.arch.as_str()
                     )));
                 }
-            } else {
-                return encode_cuda_ggml_prefill(&ctx, &self.model, bank, token_ids, spec);
+                Some(_) => {}
             }
         }
-
         self.prefill
-            .encode_hidden_states(&ctx, &self.model, token_ids, vision, spec)
+            .encode_hidden_states(ctx, &self.model, token_ids, vision, spec)
     }
 
     /// Encode pre-tokenized `token_ids` into a host [`TextEncodeOutput`] with optional attention mask.
@@ -1060,95 +1021,70 @@ impl NativeTextEncoderService {
         max_tokens_cap: Option<usize>,
     ) -> Result<TextEncodeOutput> {
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
+        let ctx =
+            StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
 
-        if vision.is_some() && self.has_quantized_ggml_weights() {
-            return Err(Error::Unsupported(
-                "CUDA GGML quantized multimodal vision prefill is not yet supported; requires cozy-llama"
-                    .into(),
+        let real_len = if let Some(ref mask) = attention_mask {
+            let n = mask.iter().take_while(|&&v| v == 1).count();
+            if mask.len() != token_ids.len() || n == 0 || mask[n..].iter().any(|&v| v != 0) {
+                return Err(Error::Config(
+                    "expected a nonempty right-padded binary attention mask matching token IDs"
+                        .into(),
+                ));
+            }
+            n
+        } else {
+            token_ids.len()
+        };
+        if vision.is_some() && real_len != token_ids.len() {
+            return Err(Error::Unsupported("padded multimodal prefill".into()));
+        }
+        // Match cozy-llama: truncate real input, pad its full width, then trim the prefix.
+        let mult = pad_multiple.unwrap_or(1);
+        let padded_len = token_ids
+            .len()
+            .div_ceil(mult)
+            .saturating_mul(mult)
+            .min(max_tokens_cap.unwrap_or(usize::MAX));
+        if padded_len < real_len || spec.drop_prefix_tokens >= real_len {
+            return Err(Error::Config(
+                "prefix or token cap leaves no valid conditioning".into(),
             ));
         }
-
-        let prefill_out = if vision.is_none()
-            && ctx.engine().is_cuda()
-            && has_ggml_ops(&ctx)
-            && let Some(ref bank) = self.ggml_weights
-        {
-            if let Some(reason) =
-                cuda_ggml_prefill_unsupported_reason(&self.model.config, token_ids.len())
-            {
-                if self.has_quantized_ggml_weights() {
-                    return Err(Error::Unsupported(format!(
-                        "CUDA GGML quantized prefill unsupported for {}: {reason}",
-                        self.model.config.arch.as_str()
-                    )));
-                }
-                self.prefill
-                    .encode_hidden_states(&ctx, &self.model, token_ids, None, spec)?
-            } else {
-                encode_cuda_ggml_prefill(&ctx, &self.model, bank, token_ids, spec)?
-            }
-        } else {
-            self.prefill
-                .encode_hidden_states(&ctx, &self.model, token_ids, vision, spec)?
-        };
-
+        let prefill_out = self.prefill_in(&ctx, &token_ids[..real_len], vision, spec)?;
         let mut shape = prefill_out.hidden_states.shape().to_vec();
         let mut hidden_states = ctx.to_host_f32(&prefill_out.hidden_states)?;
-        let mut out_seq_len = prefill_out.seq_len;
-        let out_dim = *shape.last().unwrap_or(&self.model.config.hidden_size);
-
-        let mut trimmed_mask = attention_mask.map(|m| {
-            if spec.drop_prefix_tokens < m.len() {
-                m[spec.drop_prefix_tokens..].to_vec()
-            } else {
-                vec![1u8; out_seq_len]
-            }
+        let out_seq_len = padded_len - spec.drop_prefix_tokens;
+        let out_dim = shape[2];
+        shape[1] = out_seq_len;
+        let len = out_seq_len
+            .checked_mul(out_dim)
+            .ok_or_else(|| Error::Config("padded output size overflow".into()))?;
+        hidden_states
+            .try_reserve_exact(len - hidden_states.len())
+            .map_err(|_| Error::Config("padded output too large".into()))?;
+        hidden_states.resize(len, 0.0);
+        let trimmed_mask = (attention_mask.is_some() || pad_multiple.is_some()).then(|| {
+            let mut mask = vec![1u8; prefill_out.seq_len];
+            mask.resize(out_seq_len, 0);
+            mask
         });
-        let mut image_pad_mask = if return_image_pad_mask {
-            Some(prefill_out.image_pad_mask.iter().map(|&v| v != 0).collect::<Vec<bool>>())
-        } else {
-            None
-        };
+        let image_pad_mask = return_image_pad_mask.then(|| {
+            let pad_id = self.tokenizer.token_to_id("<|image_pad|>");
+            let mut mask = prefill_out
+                .image_pad_mask
+                .iter()
+                .zip(&token_ids[spec.drop_prefix_tokens..real_len])
+                .map(|(&v, &id)| v != 0 || Some(id) == pad_id)
+                .collect::<Vec<_>>();
+            mask.resize(out_seq_len, false);
+            mask
+        });
 
-        // Optional right zero-padding (e.g. FLUX.3-Klein `pad_multiple = 80`, matching
-        // `crates/llm/src/engine.rs::plan_text_hidden_state_batch` + `zero_pad_right`).
-        if let Some(mult) = pad_multiple.filter(|&m| m > 1) {
-            let mut padded_len = out_seq_len.div_ceil(mult).saturating_mul(mult);
-            if let Some(cap) = max_tokens_cap {
-                let effective_cap = cap.saturating_sub(spec.drop_prefix_tokens).max(out_seq_len);
-                padded_len = padded_len.min(effective_cap);
-            }
-            if padded_len > out_seq_len {
-                let pad_count = padded_len - out_seq_len;
-                hidden_states.resize(padded_len * out_dim, 0.0);
-                let mut mask = trimmed_mask.unwrap_or_else(|| vec![1u8; out_seq_len]);
-                mask.resize(out_seq_len, 1u8);
-                mask.extend(std::iter::repeat_n(0u8, pad_count));
-                trimmed_mask = Some(mask);
-                if let Some(ref mut imask) = image_pad_mask {
-                    imask.extend(std::iter::repeat_n(false, pad_count));
-                }
-                out_seq_len = padded_len;
-                if shape.len() >= 2 {
-                    shape[1] = out_seq_len;
-                }
-            } else if trimmed_mask.is_none() {
-                trimmed_mask = Some(vec![1u8; out_seq_len]);
-            }
-        }
-
-        let pooled = if self.config.include_pooled_last_token && out_seq_len > 0 && out_dim > 0 {
-            let last_real_idx = trimmed_mask
-                .as_ref()
-                .and_then(|m| m.iter().rposition(|&v| v != 0))
-                .unwrap_or(out_seq_len - 1)
-                .min(out_seq_len - 1);
-            let start = last_real_idx * out_dim;
-            Some(hidden_states[start..start + out_dim].to_vec())
-        } else {
-            None
-        };
+        let pooled = self.config.include_pooled_last_token.then(|| {
+            let end = prefill_out.seq_len * out_dim;
+            hidden_states[end - out_dim..end].to_vec()
+        });
 
         Ok(TextEncodeOutput {
             hidden_states,
@@ -1159,6 +1095,46 @@ impl NativeTextEncoderService {
             pooled,
             token_count: out_seq_len,
         })
+    }
+
+    fn validate_conditioning(req: &TextEncodeRequest) -> Result<()> {
+        if req.negative_prompt.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Err(Error::Unsupported(
+                "encode negative conditioning separately".into(),
+            ));
+        }
+        if !req.images.is_empty() && (!req.references.is_empty() || req.qwen3vl_mode.is_some()) {
+            return Err(Error::Unsupported(
+                "inline images cannot be mixed with ordered reference modes".into(),
+            ));
+        }
+        if req.pad_multiple.is_some() && (!req.images.is_empty() || !req.references.is_empty()) {
+            return Err(Error::Unsupported(
+                "right-padding with visual references".into(),
+            ));
+        }
+        if req.system_prompt.as_deref().is_some_and(|s| !s.is_empty())
+            && (req.qwen3vl_mode.is_some() || !req.references.is_empty())
+        {
+            return Err(Error::Unsupported(
+                "system prompt with a fixed multimodal template".into(),
+            ));
+        }
+        if !req.references.is_empty() {
+            let mode = req.qwen3vl_mode.as_deref().unwrap_or("ref2va");
+            let images_only = req.references.iter().all(|r| matches!(r, TextEncodeRefMedia::Image(_)));
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "ref2va" | "ref2va_turbo" => {}
+                "fl2va" | "fl2va_turbo" | "fl2va_regenerate" | "minimax_h3_image"
+                | "qwen_image_2" if images_only => {}
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "unsupported reference types for qwen3vl_mode {mode:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn encode_multimodal_request(
@@ -1186,6 +1162,11 @@ impl NativeTextEncoderService {
         };
         let video_pad_id = self.tokenizer.token_to_id("<|video_pad|>");
         let vcfg = vision_tower.config();
+        if req.references.iter().any(|r| matches!(r, TextEncodeRefMedia::Video(vid)
+            if video_pad_id.is_none() || vid.temporal_patch != vcfg.temporal_patch_size
+        )) {
+            return Err(Error::Unsupported("missing video pad token or incompatible temporal patch".into()));
+        }
 
         // Preprocess images / references into a unified VisionPatchBatch + per-item pad-token expansion.
         let mut all_patch_values: Vec<f32> = Vec::new();
@@ -1300,7 +1281,7 @@ impl NativeTextEncoderService {
                 }
             }
 
-            let body = if req.prompt.is_empty() {
+            let body = if mode == "qwen_image_2" && req.prompt.is_empty() {
                 " "
             } else {
                 req.prompt.as_str()
@@ -1338,9 +1319,13 @@ impl NativeTextEncoderService {
             }
         }
 
-        let tokenized = self
-            .tokenizer
-            .tokenize_with_flags(&expanded, req.max_tokens, false, true)?;
+        // Truncating expanded placeholders can silently remove conditioning.
+        let tokenized = self.tokenizer.tokenize_with_flags(
+            &expanded, 0, !req.images.is_empty() && req.add_special_tokens, true,
+        )?;
+        if req.max_tokens > 0 && tokenized.input_ids.len() > req.max_tokens {
+            return Err(Error::Unsupported("multimodal prompt exceeds native token budget".into()));
+        }
         let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
         let vis_out = vision_tower.encode_vision(
             &ctx,
@@ -1373,6 +1358,7 @@ impl NativeTextEncoderService {
 
 impl TextEncoderService for NativeTextEncoderService {
     fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
+        Self::validate_conditioning(req).map_err(ModelError::Strassen)?;
         if req.empty_prompt_zeros && req.prompt.is_empty() && req.images.is_empty() && req.references.is_empty() {
             let dim = req.expected_hidden_dim.unwrap_or(self.model.config.hidden_size);
             return Ok(TextEncodeOutput {
@@ -1478,115 +1464,9 @@ fn encode_cuda_ggml_prefill(
             spec.drop_prefix_tokens
         )));
     }
-    let total_layers = model.layers.len();
-    let max_needed = if spec.include_final_norm || spec.pre_final_norm {
-        total_layers
-    } else {
-        spec.extract_layers
-            .iter()
-            .map(|&idx| if spec.hf_hidden_state_index { idx } else { idx + 1 })
-            .max()
-            .unwrap_or(total_layers)
-    };
-    let needed_layers = spec
-        .early_exit_layer
-        .map_or(max_needed, |cap| max_needed.min(cap))
-        .min(total_layers);
-
-    let layer_states = prefill_hidden_states_cuda(ctx, model, bank, token_ids, needed_layers)?;
-    let need_emb = spec.extract_embedding
-        || (spec.hf_hidden_state_index && spec.extract_layers.contains(&0));
-    let emb_tensor = if need_emb {
-        Some(crate::cuda_decode::embed_tokens_cuda_or_plain(
-            ctx, model, bank, token_ids,
-        )?)
-    } else {
-        None
-    };
-
-    let mut captured: Vec<(String, Tensor)> = Vec::new();
-    let mut pushed_embedding = false;
-    if spec.extract_embedding
-        && !spec.hf_hidden_state_index
-        && let Some(ref emb) = emb_tensor
-    {
-        captured.push(("embedding".into(), emb.clone()));
-        pushed_embedding = true;
-    }
-    for &idx in &spec.extract_layers {
-        if spec.hf_hidden_state_index && idx == 0 {
-            if let Some(ref emb) = emb_tensor {
-                captured.push(("embedding".into(), emb.clone()));
-                pushed_embedding = true;
-            }
-            continue;
-        }
-        let l_idx = if spec.hf_hidden_state_index {
-            idx - 1
-        } else {
-            idx
-        };
-        let t = layer_states.get(l_idx).ok_or_else(|| {
-            Error::Config(format!(
-                "encode_cuda_ggml_prefill requested layer l_out-{l_idx} exceeds executed layers {needed_layers}"
-            ))
-        })?;
-        captured.push((format!("l_out-{l_idx}"), t.clone()));
-    }
-    if spec.extract_embedding
-        && !pushed_embedding
-        && let Some(ref emb) = emb_tensor
-    {
-        captured.insert(0, ("embedding".into(), emb.clone()));
-    }
-    if spec.pre_final_norm
-        && let Some(last) = layer_states.last()
-    {
-        let label = format!("l_out-{}", needed_layers - 1);
-        if !captured.iter().any(|(l, _)| l == &label) {
-            captured.push((label, last.clone()));
-        }
-    }
-    if spec.include_final_norm
-        && let Some(last) = layer_states.last()
-    {
-        let normed = crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, last)?;
-        captured.push(("result_norm".into(), normed));
-    }
-    if captured.is_empty()
-        && let Some(last) = layer_states.last()
-    {
-        captured.push((
-            format!("l_out-{}", needed_layers.saturating_sub(1)),
-            last.clone(),
-        ));
-    }
-
-    let out_seq_len = seq_len - spec.drop_prefix_tokens;
-    let mut per_layer_states = Vec::with_capacity(captured.len());
-    for (label, t) in captured {
-        let sliced = if spec.drop_prefix_tokens > 0 {
-            contiguous(ctx, &t.narrow(1, spec.drop_prefix_tokens, out_seq_len)?)?
-        } else {
-            t
-        };
-        let cast = if sliced.dtype() == spec.output_dtype {
-            sliced
-        } else {
-            to_dtype(ctx, &sliced, spec.output_dtype)?
-        };
-        per_layer_states.push((label, cast));
-    }
-
-    let hidden_states = pack_hidden_states(ctx, &per_layer_states, spec.packing)?;
-
-    Ok(PrefillOutput {
-        hidden_states,
-        per_layer_states,
-        seq_len: out_seq_len,
-        effective_layers_executed: needed_layers,
-        image_pad_mask: vec![0u8; out_seq_len],
-    })
+    let mut capture = LayerCapture::new(spec, model.layers.len())?;
+    let h = prefill_selected_cuda(ctx, model, bank, token_ids, &mut capture)?;
+    capture.finish(ctx, model, &h, spec, &vec![0; seq_len])
 }
 
 // ============================================================================
@@ -2225,6 +2105,370 @@ mod tests {
             tok,
             NativeTextEncoderConfig::default(),
         )
+    }
+
+    #[test]
+    fn c2_capture_matches_independent_early_exits() {
+        let svc = tiny_service(QwenArch::Qwen3, 27);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let bank = GgmlWeightBank::new();
+        let tokens = [2, 6, 9, 13];
+        let run = |depth| {
+            ctx.scope(|s| {
+                let states = crate::prefill_hidden_states_cuda(s, &svc.model, &bank, &tokens, depth)?;
+                states
+                    .iter()
+                    .map(|t| s.to_host_bytes(t))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap()
+        };
+        let all = run(3);
+        let first = run(1);
+        assert_ne!(
+            first[0], all[2],
+            "fixture must distinguish early and late layers"
+        );
+        assert_eq!(all[0], first[0]);
+        assert_eq!(all[1], run(2)[1]);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA, COZY_QWEN_TE_GGUF and COZY_QWEN_TE_SIDECAR"]
+    fn c2_cuda_real_gguf_early_exit_parity() {
+        use strassen::engine::EngineConfig;
+        let sidecar = std::env::var("COZY_QWEN_TE_SIDECAR").unwrap();
+        let gguf = std::env::var("COZY_QWEN_TE_GGUF").unwrap();
+        let engine =
+            Engine::cuda(EngineConfig::new().with_sidecar_path(Path::new(&sidecar))).unwrap();
+        let svc = NativeTextEncoderService::from_gguf_file(
+            engine,
+            Path::new(&gguf),
+            NativeTextEncoderConfig::default(),
+        )
+        .unwrap();
+        assert!(svc.has_quantized_ggml_weights());
+        let n = svc.model.layers.len() as i32;
+        assert!(n >= 3);
+        let indices = [n - 1, 0, n / 2];
+        let req = TextEncodeRequest::new("A red kite in a blue sky", 64).with_dtype("f32");
+        let all = svc
+            .encode(&req.clone().with_layer_indices(indices.to_vec()))
+            .unwrap();
+        let d = svc.model.config.hidden_size;
+        assert!(all.hidden_states.iter().all(|v| v.is_finite()));
+        assert_ne!(all.hidden_states[..d], all.hidden_states[d..2 * d]);
+        for (i, idx) in indices.into_iter().enumerate() {
+            let single = svc
+                .encode(
+                    &req.clone()
+                        .with_layer_indices(vec![idx])
+                        .with_max_layer(idx as usize + 1),
+                )
+                .unwrap();
+            assert_eq!(single.token_count, all.token_count);
+            for (actual, expected) in all
+                .hidden_states
+                .chunks_exact(3 * d)
+                .zip(single.hidden_states.chunks_exact(d))
+            {
+                assert_eq!(&actual[i * d..(i + 1) * d], expected, "layer {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn c2_vision_results_outlive_private_scratch() {
+        let svc = tiny_service(QwenArch::Qwen3, 28);
+        let tokens = [1, 3, 7];
+        let spec = PrefillExtractSpec::layers_concat(vec![0, 2]);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let d = svc.model.config.hidden_size;
+        let vis = VisionPrefillInjection {
+            image_pad_indices: vec![1],
+            merged_grids: vec![(1, 1, 1)],
+            visual_embeds: ctx.from_host_f32(&vec![0.25; d], [1, d]).unwrap(),
+            deepstack_features: Vec::new(),
+            mrope_positions: None,
+        };
+        let expected = svc
+            .prefill
+            .encode_hidden_states(&ctx, &svc.model, &tokens, Some(&vis), &spec)
+            .unwrap();
+        let actual = svc.encode_with_vision(&tokens, Some(&vis), &spec).unwrap();
+        let _other = svc.encode_with_vision(&[4, 5, 6], None, &spec).unwrap();
+        assert_eq!(
+            ctx.to_host_bytes(&actual.hidden_states).unwrap(),
+            ctx.to_host_bytes(&expected.hidden_states).unwrap()
+        );
+        for ((name, t), (reference, r)) in actual
+            .per_layer_states
+            .iter()
+            .zip(&expected.per_layer_states)
+        {
+            assert_eq!(name, reference);
+            assert_eq!(ctx.to_host_bytes(t).unwrap(), ctx.to_host_bytes(r).unwrap());
+        }
+    }
+
+    #[test]
+    fn c2_hf_embedding_keeps_its_requested_position_and_initial_values() {
+        let svc = tiny_service(QwenArch::Qwen3, 29);
+        let encode = |indices| {
+            svc.encode(
+                &TextEncodeRequest::new("red fox", 16)
+                    .with_hf_hidden_state_index(true)
+                    .with_layer_indices(indices),
+            )
+            .unwrap()
+        };
+        let layers = [3, 0, 1].map(|i| encode(vec![i]));
+        let combined = encode(vec![3, 0, 1]);
+        let d = svc.model.config.hidden_size;
+        for t in 0..2 {
+            for (i, single) in layers.iter().enumerate() {
+                let start = (t * 3 + i) * d;
+                assert_eq!(
+                    &combined.hidden_states[start..start + d],
+                    &single.hidden_states[t * d..(t + 1) * d],
+                    "token {t}, target {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c2_precedes_final_norm_and_honors_all_layers_with_norm() {
+        let svc = tiny_service(QwenArch::Qwen3, 30);
+        let req = TextEncodeRequest::new("test", 16);
+        let pre = svc.encode(&req.clone().with_pre_final_norm(true)).unwrap();
+        let post = svc.encode(&req).unwrap();
+        let both = svc
+            .encode(
+                &req.clone()
+                    .with_pre_final_norm(true)
+                    .with_include_final_norm(true),
+            )
+            .unwrap();
+        assert_eq!(
+            both.hidden_states,
+            [pre.hidden_states, post.hidden_states].concat()
+        );
+        let all = svc
+            .encode(&req.with_all_layers_count(2).with_include_final_norm(true))
+            .unwrap();
+        assert_eq!(all.shape[2], 4 * svc.model.config.hidden_size);
+    }
+
+    #[test]
+    fn c2_pads_before_prefix_drop() {
+        let svc = tiny_service(QwenArch::Qwen3, 31);
+        let req = TextEncodeRequest::new("one two three four five", 20)
+            .with_pad_multiple(4)
+            .with_drop_idx(1)
+            .with_return_image_pad_mask(true);
+        let out = svc.encode(&req).unwrap();
+        assert_eq!(out.token_count, 7);
+        assert_eq!(out.attention_mask.unwrap(), [1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(out.image_pad_mask.unwrap(), [false; 7]);
+    }
+
+    #[test]
+    fn c2_zeros_tokenizer_padding() {
+        let svc = tiny_service(QwenArch::Qwen3, 31);
+        let padded = svc
+            .encode_tokens(
+                &[2, 6, 0],
+                Some(vec![1, 1, 0]),
+                &PrefillExtractSpec::default(),
+            )
+            .unwrap();
+        assert!(
+            padded.hidden_states[2 * svc.model.config.hidden_size..]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+    }
+
+    #[test]
+    fn c2_refuses_unrepresentable_or_ambiguous_requests() {
+        let svc = tiny_service(QwenArch::Qwen3, 32);
+        let req = TextEncodeRequest::new("test", 16);
+        for bad in [
+            req.clone().with_max_layer(0),
+            req.clone().with_pad_multiple(0),
+            req.clone().with_negative_prompt("avoid"),
+            req.clone()
+                .with_all_layers_count(2)
+                .with_concat_layers(false),
+            req.clone()
+                .with_all_layers_count(2)
+                .with_layer_indices(vec![1]),
+            req.clone()
+                .with_pre_final_norm(true)
+                .with_include_final_norm(true)
+                .with_concat_layers(false),
+            req.clone().with_layer_indices(vec![1, 1]),
+        ] {
+            assert!(svc.encode(&bad).is_err(), "silently accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn c2_rejects_incompatible_multimodal_fields_before_execution() {
+        let mut svc = tiny_service(QwenArch::Qwen3Vl, 34);
+        svc.tokenizer = Arc::new(MultimodalTestTokenizer::new());
+        let img = TextEncodeRgbImage::new(4, 4, vec![128; 48], None);
+        let inline =
+            TextEncodeRequest::new(DEFAULT_MEDIA_MARKER, 64).with_images(vec![img.clone()]);
+        let refs = TextEncodeRequest::new("hello", 64)
+            .with_references(vec![TextEncodeRefMedia::Image(img)]);
+        for bad in [
+            inline.clone().with_references(refs.references.clone()),
+            inline.with_pad_multiple(8),
+            refs.clone().with_qwen3vl_mode("t2va"),
+            refs.clone().with_qwen3vl_mode("unknown"),
+            refs.with_qwen3vl_mode("qwen_image_2")
+                .with_references(vec![TextEncodeRefMedia::Audio]),
+        ] {
+            assert!(
+                matches!(
+                    svc.encode(&bad),
+                    Err(ModelError::Strassen(Error::Unsupported(_)))
+                ),
+                "expected unsupported: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn c2_text_literal_image_pad_survives_trimming() {
+        let mut svc = tiny_service(QwenArch::Qwen3Vl, 40);
+        svc.tokenizer = Arc::new(MultimodalTestTokenizer::new());
+        let req = TextEncodeRequest::new("a <|image_pad|> b", 8)
+            .with_chat_template_tokens(false, true)
+            .with_drop_idx(1)
+            .with_return_image_pad_mask(true);
+        assert_eq!(
+            svc.encode(&req).unwrap().image_pad_mask.unwrap(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn c2_empty_prompt_fallback_and_tokenizer_truncation() {
+        use strassen::internal::tokenizer::GgufTokenizerMetadata;
+        let tok = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gpt2".to_string(),
+            pre: Some("qwen2".to_string()),
+            tokens: ["Ġ", "a", "<|im_end|>"].map(str::to_owned).to_vec(),
+            token_types: vec![1, 1, 3],
+            eos_token_id: Some(2),
+            ..GgufTokenizerMetadata::default()
+        })
+        .unwrap();
+        let tok = StrassenTokenizerAdapter::for_arch(tok, QwenArch::Qwen3, None, Some(true));
+        assert_eq!(
+            tok.tokenize_with_flags("", 10, false, false)
+                .unwrap()
+                .input_ids,
+            [0]
+        );
+        // The reference truncates the fully tokenized sequence, without reserving an EOS slot.
+        assert_eq!(
+            tok.tokenize_with_flags("aa", 2, true, false)
+                .unwrap()
+                .input_ids,
+            [1, 1]
+        );
+    }
+
+    #[test]
+    fn c2_visual_embeddings_are_isolated_across_images() {
+        let svc = tiny_service(QwenArch::Qwen3Vl, 36);
+        let tower = svc.model.vision.as_ref().unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let images = [0, 255].map(|v| VisionRgbImage::new(4, 4, vec![v; 48]).unwrap());
+        let run = |images: &[VisionRgbImage]| {
+            let patches = preprocess_still_images(images, tower.config()).unwrap();
+            let out = tower.encode_vision(&ctx, &patches.patch_batch).unwrap();
+            ctx.to_host_bytes(&out.visual_embeds).unwrap()
+        };
+        assert_eq!(
+            run(&images),
+            [run(&images[..1]), run(&images[1..])].concat()
+        );
+    }
+
+    #[test]
+    fn c2_full_norm_is_never_computed_from_a_partial_depth() {
+        let svc = tiny_service(QwenArch::Qwen3, 38);
+        let req = TextEncodeRequest::new("hello", 16);
+        for request in [req.clone(), req.with_pre_final_norm(true)] {
+            let normal = svc.encode(&request).unwrap();
+            let capped = svc.encode(&request.with_max_layer(1)).unwrap();
+            assert_eq!(normal, capped);
+        }
+    }
+
+    #[test]
+    fn c2_ggml_extracts_sparse_hf_layers_in_request_order() {
+        let svc = tiny_service(QwenArch::Qwen3, 39);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let bank = GgmlWeightBank::new();
+        let tokens = [2, 6, 9, 13];
+        let run = |indices| {
+            let req = TextEncodeRequest::new("", 16)
+                .with_layer_indices(indices)
+                .with_hf_hidden_state_index(true);
+            let spec = svc.resolve_extract_spec(&req).unwrap();
+            let out = encode_cuda_ggml_prefill(&ctx, &svc.model, &bank, &tokens, &spec).unwrap();
+            out.per_layer_states
+                .iter()
+                .map(|(label, t)| (label.clone(), ctx.to_host_bytes(t).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let indices = [3, 0, 1];
+        let single = indices.map(|i| run(vec![i]).remove(0));
+        assert_eq!(run(indices.to_vec()), single);
+    }
+
+    #[test]
+    fn c2_rejects_invalid_token_and_mask_bounds() {
+        let svc = tiny_service(QwenArch::Qwen3, 37);
+        let spec = PrefillExtractSpec::default();
+        for mask in [vec![1], vec![0, 1], vec![0, 0], vec![1, 2]] {
+            assert!(svc.encode_tokens(&[2, 3], Some(mask), &spec).is_err());
+        }
+        assert!(
+            svc.resolve_extract_spec(
+                &TextEncodeRequest::new("test", 16).with_layer_indices(vec![i32::MIN])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn c2_detects_quantization_in_late_layers_before_plain_dispatch() {
+        let mut svc = tiny_service(QwenArch::Qwen3, 35);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let mut bank = GgmlWeightBank::new();
+        let ty = GgmlType::Q8_0;
+        bank.register_ggml_raw(
+            &ctx,
+            "model.layers.2.self_attn.v_proj.weight",
+            vec![8, 32],
+            ty,
+            &vec![0; ty.row_bytes(32).unwrap() * 8],
+        )
+        .unwrap();
+        svc = svc.with_ggml_weights(Arc::new(bank));
+        assert!(svc.has_quantized_ggml_weights());
+        assert!(matches!(
+            svc.encode(&TextEncodeRequest::new("test", 16)),
+            Err(ModelError::Strassen(Error::Unsupported(_)))
+        ));
     }
 
     /// Minimal tokenizer supporting special `<|image_pad|>` / `<|vision_start|>` / `<|vision_end|>`

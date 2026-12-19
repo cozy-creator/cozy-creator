@@ -6,7 +6,7 @@
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     AttnSpec, Attention, LayerNorm, Linear, RopeLayout, RopeTable, UlyssesMode, add_in_place,
-    gelu, gelu_tanh,
+    cat, contiguous, gelu, gelu_tanh,
 };
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{WeightLoader, WeightTensor};
@@ -889,15 +889,22 @@ impl VisionTower for QwenVisionTower {
     fn encode_vision(&self, ctx: &StepCtx, batch: &VisionPatchBatch) -> Result<VisionEncodeOutput> {
         let m = self.config.spatial_merge_size;
         let patch_dim = self.config.patch_in_features();
-        let total_patches: usize = batch.grid_thw.iter().map(|&(t, h, w)| t * h * w).sum();
-        if total_patches == 0 {
-            return Err(Error::Config("VisionPatchBatch has 0 patches".into()));
+        let total_patches = batch
+            .grid_thw
+            .iter()
+            .try_fold(0usize, |acc, &(t, h, w)| {
+                acc.checked_add(t.checked_mul(h)?.checked_mul(w)?)
+            })
+            .ok_or_else(|| Error::Config("vision grid size overflow".into()))?;
+        if total_patches == 0 || m == 0 ||
+            batch.grid_thw.iter().any(|&(t, h, w)| t == 0 || h == 0 || w == 0)
+        {
+            return Err(Error::Config("empty vision grid or invalid merge size".into()));
         }
-        if batch.patch_values.len() != total_patches * patch_dim {
+        if total_patches.checked_mul(patch_dim) != Some(batch.patch_values.len()) {
             return Err(Error::Config(format!(
-                "VisionPatchBatch patch_values len {} != expected {} ({total_patches} * {patch_dim})",
-                batch.patch_values.len(),
-                total_patches * patch_dim
+                "VisionPatchBatch patch_values len {} != {total_patches} * {patch_dim}",
+                batch.patch_values.len()
             )));
         }
         let mut merged_grids = Vec::with_capacity(batch.grid_thw.len());
@@ -958,16 +965,30 @@ impl VisionTower for QwenVisionTower {
                 None,
                 None,
             )?;
-            let attn_out = blk.attn.forward(
-                ctx,
-                &q,
-                &k,
-                &v,
+            // The vision tower is bidirectional within a spatial grid. Mixing
+            // concatenated grids lets one reference change another's features.
+            let spec = || {
                 AttnSpec::new()
                     .with_layer(idx)
                     .with_causal(false)
-                    .with_ulysses(UlyssesMode::Disabled),
-            )?;
+                    .with_ulysses(UlyssesMode::Disabled)
+            };
+            let attn_out = if batch.grid_thw.len() == 1 && batch.grid_thw[0].0 == 1 {
+                blk.attn.forward(ctx, &q, &k, &v, spec())?
+            } else {
+                let mut chunks = Vec::new();
+                let mut offset = 0;
+                for &(frames, rows, cols) in &batch.grid_thw {
+                    let width = rows * cols;
+                    for _ in 0..frames {
+                        let slice = |t: &Tensor| contiguous(ctx, &t.narrow(1, offset, width)?);
+                        let out = blk.attn.forward(ctx, &slice(&q)?, &slice(&k)?, &slice(&v)?, spec())?;
+                        chunks.push(out);
+                        offset += width;
+                    }
+                }
+                cat(ctx, &chunks.iter().collect::<Vec<_>>(), 1)?
+            };
             let attn_2d = attn_out.view([total_patches, d])?;
             let proj_out = blk.proj.forward(ctx, &attn_2d)?;
             add_in_place(ctx, &mut h, &proj_out)?;
