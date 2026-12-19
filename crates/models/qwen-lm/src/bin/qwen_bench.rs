@@ -11,20 +11,20 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cozytensors::format::{Body, Dtype as WireDtype};
-use cozytensors::{Checkpoint, DirectReaderConfig, ExecLayout};
+use cozytensors::format::{Component as CozyComponent, config_json};
+use cozytensors::{Checkpoint, DirectReaderConfig};
 use qwen_lm::{
     ChatTemplateMode, DecodeStageProfile, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank,
     GgufTensorMeta, GgufValue, KvDType, LayerAttentionKind, LayerFfnKind, MropeLayout,
     NativeTextEncoderConfig, NativeTextEncoderService, PleConfig, PromptTokenizer, QwenArch,
     QwenDecodeSession, QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams,
-    ggml_quant_to_type, map_gguf_tensor_name_with_options, parse_gguf_header, sample_canonical,
+    map_gguf_tensor_name_with_options, parse_gguf_header, sample_canonical,
 };
 use serde::Serialize;
 use strassen::ctx::StepCtx;
@@ -32,7 +32,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::EngineConfig;
 use strassen::engine::Engine;
 use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
-use strassen::nn::{GGML_MATRIX_ROW_PADDING, GgmlType, copy_into};
+use strassen::nn::{GgmlType, copy_into};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
 use strassen::{Error, QuantLane, Result, SmArch};
@@ -875,59 +875,236 @@ fn resolve_tokenizer(
     }
 }
 
-fn wire_dtype_to_strassen(dt: &WireDtype) -> Result<DType> {
-    match dt {
-        WireDtype::F32 => Ok(DType::F32),
-        WireDtype::BF16 => Ok(DType::Bf16),
-        WireDtype::F16 => Ok(DType::Fp16),
-        WireDtype::F8_E4M3 => Ok(DType::Fp8E4m3),
-        WireDtype::I32 => Ok(DType::I32),
-        WireDtype::U8 => Ok(DType::U8),
-        other => Err(Error::Unsupported(format!(
-            "unsupported cozytensors wire dtype {other:?}"
-        ))),
+fn json_value_to_gguf_value(val: &serde_json::Value) -> GgufValue {
+    match val {
+        serde_json::Value::Bool(b) => GgufValue::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u32::try_from(u)
+                    .map(GgufValue::U32)
+                    .unwrap_or(GgufValue::U64(u))
+            } else if let Some(i) = n.as_i64() {
+                i32::try_from(i)
+                    .map(GgufValue::I32)
+                    .unwrap_or(GgufValue::I64(i))
+            } else if let Some(f) = n.as_f64() {
+                GgufValue::F32(f as f32)
+            } else {
+                GgufValue::Other
+            }
+        }
+        serde_json::Value::String(s) => GgufValue::Str(s.clone()),
+        serde_json::Value::Array(arr) => {
+            if arr.iter().all(|v| v.is_string()) {
+                GgufValue::StrArray(
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                )
+            } else if arr
+                .iter()
+                .all(|v| v.as_i64().and_then(|x| i32::try_from(x).ok()).is_some())
+            {
+                GgufValue::I32Array(
+                    arr.iter()
+                        .filter_map(|v| v.as_i64().and_then(|x| i32::try_from(x).ok()))
+                        .collect(),
+                )
+            } else if arr.iter().all(|v| v.as_f64().is_some()) {
+                GgufValue::F32Array(
+                    arr.iter()
+                        .filter_map(|v| v.as_f64().map(|x| x as f32))
+                        .collect(),
+                )
+            } else {
+                GgufValue::Other
+            }
+        }
+        _ => GgufValue::Other,
     }
+}
+
+fn json_map_to_gguf_kv(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<String, GgufValue> {
+    obj.iter()
+        .map(|(k, v)| (k.clone(), json_value_to_gguf_value(v)))
+        .collect()
+}
+
+fn is_gguf_kv_json_object(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    obj.contains_key("general.architecture")
+        || obj.keys().any(|k| k.ends_with(".block_count"))
+}
+
+fn synthetic_gguf_metas_from_component(comp: &CozyComponent) -> Vec<GgufTensorMeta> {
+    comp.tensors
+        .iter()
+        .map(|t| {
+            // `cozytensors` stores canonical row-major shapes; reverse back to GGML `[ne0, ne1, ...]`
+            // order so `qwen_config_from_gguf_kv` inspects identical dimensions to raw `.gguf`.
+            let mut dims_ggml: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            dims_ggml.reverse();
+            GgufTensorMeta {
+                name: t.key.clone(),
+                dims_ggml,
+                ggml_type: 0,
+                offset: 0,
+            }
+        })
+        .collect()
+}
+
+fn parse_config_from_json_value(
+    val: &serde_json::Value,
+    synthetic_tensors: &[GgufTensorMeta],
+) -> Result<(QwenLmConfig, Option<BTreeMap<String, GgufValue>>)> {
+    if let Some(obj) = val.as_object()
+        && is_gguf_kv_json_object(obj)
+    {
+        let kv = json_map_to_gguf_kv(obj);
+        let cfg = qwen_config_from_gguf_kv(&kv, synthetic_tensors)?;
+        return Ok((cfg, Some(kv)));
+    }
+    Ok((QwenLmConfig::from_hf_json(val)?, None))
+}
+
+fn resolve_cozytensors_config_and_kv(
+    ckpt: &Checkpoint,
+    comp: &CozyComponent,
+    model_path: &Path,
+) -> Result<(QwenLmConfig, Option<BTreeMap<String, GgufValue>>)> {
+    let synthetic_tensors = synthetic_gguf_metas_from_component(comp);
+
+    // 1. Sibling `config.json` (folder dir or parent dir) or component `config.json` asset.
+    let direct_cfg_bytes = if model_path.is_dir() && model_path.join("config.json").is_file() {
+        Some(fs::read(model_path.join("config.json")).map_err(Error::Io)?)
+    } else if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
+        Some(bytes)
+    } else if comp.config_name() != "config.json"
+        && let Ok(bytes) = ckpt.asset(&comp.name, comp.config_name())
+    {
+        Some(bytes)
+    } else if let Some(parent) = model_path.parent()
+        && parent.join("config.json").is_file()
+    {
+        Some(fs::read(parent.join("config.json")).map_err(Error::Io)?)
+    } else {
+        None
+    };
+    if let Some(bytes) = direct_cfg_bytes {
+        let cfg_val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Config(format!("invalid config.json: {e}")))?;
+        return parse_config_from_json_value(&cfg_val, &synthetic_tensors);
+    }
+
+    // 2. Inline `comp.config` table (HF JSON or GGUF KV JSON).
+    if !comp.config.is_empty() {
+        let cfg_bytes = config_json(&comp.config);
+        if let Ok(cfg_val) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
+            && let Ok(parsed) = parse_config_from_json_value(&cfg_val, &synthetic_tensors)
+        {
+            return Ok(parsed);
+        }
+    }
+
+    // 3. Embedded GGUF KV metadata assets (`gguf_kv.json`, `gguf_metadata.json`, `metadata.json`,
+    //    or embedded binary GGUF header asset).
+    for asset_name in comp.assets.keys() {
+        let lower = asset_name.to_ascii_lowercase();
+        let is_gguf_json = matches!(
+            lower.as_str(),
+            "gguf_kv.json" | "gguf_metadata.json" | "metadata.json"
+        ) || (lower.contains("gguf") && lower.ends_with(".json"));
+        if is_gguf_json
+            && let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Ok(parsed) = parse_config_from_json_value(&val, &synthetic_tensors)
+        {
+            return Ok(parsed);
+        }
+    }
+
+    let mut gguf_assets: Vec<&String> = comp
+        .assets
+        .keys()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".gguf") || lower.contains("gguf")
+        })
+        .collect();
+    // Prefer non-mmproj GGUF metadata assets first when multimodal checkpoints bundle `mmproj*.gguf`.
+    gguf_assets.sort_by_key(|name| name.to_ascii_lowercase().contains("mmproj"));
+    for asset_name in gguf_assets {
+        if let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
+            && bytes.starts_with(b"GGUF")
+        {
+            let mut cur = Cursor::new(bytes.as_slice());
+            if let Ok(hdr) = parse_gguf_header(&mut cur) {
+                let tensors_ref = if hdr.tensors.is_empty() {
+                    synthetic_tensors.as_slice()
+                } else {
+                    hdr.tensors.as_slice()
+                };
+                if let Ok(cfg) = qwen_config_from_gguf_kv(&hdr.kv, tensors_ref) {
+                    return Ok((cfg, Some(hdr.kv)));
+                }
+            }
+        }
+    }
+
+    Err(Error::Config(format!(
+        "could not locate config.json or embedded GGUF KV metadata for cozytensors checkpoint '{}'",
+        model_path.display()
+    )))
 }
 
 fn load_from_cozytensors_checkpoint(
     ctx: &StepCtx,
     ckpt: &Checkpoint,
     model_path: &Path,
-) -> Result<(QwenLmModel, GgmlWeightBank, Option<Tokenizer>)> {
+) -> Result<LoadedGguf> {
     let header = ckpt.header();
-    // Pick the first text/llm component or the only declared component.
+    // Prefer the component actually carrying LLM embeddings (`token_embd.weight` /
+    // `model.embed_tokens.weight`) so multimodal checkpoints with a leading vision/mmproj
+    // component still select the language model reliably.
     let comp = header
         .components()
         .iter()
         .find(|c| {
-            let n = c.name.to_ascii_lowercase();
-            n.contains("llm") || n.contains("text") || n.contains("language") || n == "model"
+            c.tensors.iter().any(|t| {
+                t.key == "token_embd.weight" || t.key == "model.embed_tokens.weight"
+            })
+        })
+        .or_else(|| {
+            header.components().iter().find(|c| {
+                let n = c.name.to_ascii_lowercase();
+                n.contains("llm") || n.contains("text") || n.contains("language") || n == "model"
+            })
         })
         .or_else(|| header.components().first())
         .ok_or_else(|| Error::Weights("cozytensors checkpoint contains 0 components".into()))?;
 
-    // Resolve `QwenLmConfig` from sibling `config.json` or component asset `config.json`.
-    let cfg_bytes = if model_path.is_dir() && model_path.join("config.json").is_file() {
-        fs::read(model_path.join("config.json")).map_err(Error::Io)?
-    } else if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
-        bytes
-    } else if let Some(parent) = model_path.parent()
-        && parent.join("config.json").is_file()
-    {
-        fs::read(parent.join("config.json")).map_err(Error::Io)?
-    } else {
-        return Err(Error::Config(format!(
-            "could not locate config.json for cozytensors checkpoint '{}'",
-            model_path.display()
-        )));
-    };
-    let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes)
-        .map_err(|e| Error::Config(format!("invalid config.json: {e}")))?;
-    let cfg = QwenLmConfig::from_hf_json(&cfg_val)?;
+    let (mut cfg, gguf_kv) = resolve_cozytensors_config_and_kv(ckpt, comp, model_path)?;
+    // Native GGML `.cozytensors` checkpoints imported from `llama.cpp` GGUFs bake `+ 1.0` into
+    // zero-centered RMSNorm weights (identically to `.gguf` files).
+    let uses_gguf_keys = comp
+        .tensors
+        .iter()
+        .any(|t| t.key == "token_embd.weight" || t.key.starts_with("blk."));
+    if uses_gguf_keys {
+        cfg.zero_centered_rmsnorm = false;
+    }
 
     let hf_tok = if model_path.is_dir() && model_path.join("tokenizer.json").is_file() {
         Tokenizer::from_file(&model_path.join("tokenizer.json")).ok()
     } else if let Ok(bytes) = ckpt.asset(&comp.name, "tokenizer.json") {
+        Tokenizer::from_json_bytes(&bytes).ok()
+    } else if let Some(bytes) = header
+        .components()
+        .iter()
+        .find_map(|c| ckpt.asset(&c.name, "tokenizer.json").ok())
+    {
         Tokenizer::from_json_bytes(&bytes).ok()
     } else if let Some(parent) = model_path.parent()
         && parent.join("tokenizer.json").is_file()
@@ -937,62 +1114,47 @@ fn load_from_cozytensors_checkpoint(
         None
     };
 
-    // Prefer streaming folder DirectReader when backed by a folder, else Checkpoint::bytes_into!
+    let embedded_tok = hf_tok
+        .map(|t| QwenTokenizer::from_hf_tokenizer(t, EncodeOptions::default()))
+        .or_else(|| {
+            gguf_kv
+                .as_ref()
+                .and_then(|kv| QwenTokenizer::from_gguf_kv(kv).ok())
+        });
+    let gguf_vocab = gguf_kv
+        .as_ref()
+        .and_then(|kv| kv.get("tokenizer.ggml.tokens"))
+        .and_then(GgufValue::as_str_slice)
+        .map(<[String]>::to_vec);
+
+    // Prefer streaming folder DirectReader when backed by a folder, else Checkpoint::bytes_into.
+    // Both paths normalize GGUF keys (`token_embd.weight` / `blk.0.*` / `output_norm.weight`)
+    // through `map_gguf_tensor_name_with_options`, split fused MoE `ffn_gate_up_exps.weight`,
+    // normalize squeezed GGUF shapes, and invert GGUF `ssm_a` -> `A_log`.
     let mut bank = if model_path.is_dir() {
-        let dir = model_path.to_path_buf();
-        GgmlWeightBank::load_from_cozytensors_header(
+        GgmlWeightBank::load_from_cozytensors_header_with_options(
             ctx,
             header,
             &comp.name,
+            cfg.post_block_norms,
             |chunk_idx| {
-                let sha = &header.chunks[chunk_idx].sha256;
-                Ok(dir.join("chunks").join(sha))
+                ckpt.chunk_path(chunk_idx).map_err(|e| {
+                    std::io::Error::other(format!("cozytensors chunk {chunk_idx} path failed: {e}"))
+                })
             },
             DirectReaderConfig::default(),
         )?
     } else {
-        let mut bank = GgmlWeightBank::new();
-        for wire in &comp.tensors {
-            let layout = ExecLayout::validate_canonical(wire)
-                .map_err(|e| Error::Weights(format!("canonical ExecLayout check failed: {e}")))?;
-            let shape: Vec<usize> = wire.shape.iter().map(|&d| d as usize).collect();
-            match layout {
-                ExecLayout::Ggml(_) => {
-                    let placement = ExecLayout::ggml_placement(wire)
-                        .map_err(|e| Error::Weights(e.to_string()))?;
-                    let data_bytes = placement.data_bytes as usize;
-                    let alloc_bytes = placement.alloc_bytes as usize;
-                    let mut buf = vec![0u8; alloc_bytes.max(data_bytes + GGML_MATRIX_ROW_PADDING)];
-                    let Body::Encoded { parts, .. } = &wire.body else {
-                        unreachable!();
-                    };
-                    ckpt.bytes_into(&parts[0].at(), &mut buf[..data_bytes])
-                        .map_err(|e| Error::Weights(format!("cozytensors read failed: {e}")))?;
-                    let gtype = ggml_quant_to_type(placement.quant);
-                    bank.register_ggml_raw(ctx, wire.key.clone(), shape, gtype, &buf[..data_bytes])?;
-                }
-                ExecLayout::Plain(ref wdt) => {
-                    let dt = wire_dtype_to_strassen(wdt)?;
-                    let Body::Data(loc) = &wire.body else {
-                        unreachable!();
-                    };
-                    let mut buf = vec![0u8; loc.length as usize];
-                    ckpt.bytes_into(loc, &mut buf)
-                        .map_err(|e| Error::Weights(format!("cozytensors read failed: {e}")))?;
-                    let mut dev = ctx.alloc_persistent(shape.as_slice(), dt)?;
-                    let host = Tensor::from_host_bytes(buf, shape.as_slice(), dt)?;
-                    copy_into(ctx, &host, &mut dev)?;
-                    bank.register_plain_tensor(wire.key.clone(), shape, dev)?;
-                }
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "portable cozytensors tensor {:?} has unsupported layout {other:?}",
-                        wire.key
-                    )));
-                }
-            }
-        }
-        bank
+        GgmlWeightBank::load_from_cozytensors_with_reader(
+            ctx,
+            header,
+            &comp.name,
+            cfg.post_block_norms,
+            |loc, dst| {
+                ckpt.bytes_into(loc, dst)
+                    .map_err(|e| Error::Weights(format!("cozytensors read failed: {e}")))
+            },
+        )?
     };
 
     bank.tie_lm_head_to_embed_tokens_if_missing();
@@ -1000,7 +1162,12 @@ fn load_from_cozytensors_checkpoint(
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
     let _ = bank.fuse_qkv_projections(ctx, &model.config)?;
-    Ok((model, bank, hf_tok))
+    Ok(LoadedGguf {
+        model,
+        bank,
+        embedded_tok,
+        gguf_vocab,
+    })
 }
 
 fn parse_synthetic_arch(tag: &str) -> Result<QwenArch> {
@@ -1084,11 +1251,14 @@ fn load_model_bundle(
     if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cozytensors") {
         let ckpt = Checkpoint::open_file(path)
             .map_err(|e| Error::Weights(format!("open portable cozytensors failed: {e}")))?;
-        let (model, bank, hf_tok) = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
-        let (tokenizer, qwen_tokenizer) = resolve_tokenizer(
-            hf_tok.map(|t| QwenTokenizer::from_hf_tokenizer(t, EncodeOptions::default())),
-            model.config.vocab_size,
-        );
+        let LoadedGguf {
+            model,
+            bank,
+            embedded_tok,
+            gguf_vocab,
+        } = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
+        let (tokenizer, qwen_tokenizer) =
+            resolve_tokenizer(embedded_tok, model.config.vocab_size);
         let quant = bank.quant_summary();
         return Ok(LoadedBundle {
             display_name: path
@@ -1099,18 +1269,21 @@ fn load_model_bundle(
             ggml_bank: Some(bank),
             tokenizer,
             qwen_tokenizer,
-            gguf_vocab: None,
+            gguf_vocab,
         });
     }
 
     // 3. Directory: check `.cozytensors` folder, then `.gguf`, then `.safetensors`.
     if path.is_dir() {
         if let Ok(ckpt) = Checkpoint::open_folder(path, None) {
-            let (model, bank, hf_tok) = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
-            let (tokenizer, qwen_tokenizer) = resolve_tokenizer(
-                hf_tok.map(|t| QwenTokenizer::from_hf_tokenizer(t, EncodeOptions::default())),
-                model.config.vocab_size,
-            );
+            let LoadedGguf {
+                model,
+                bank,
+                embedded_tok,
+                gguf_vocab,
+            } = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
+            let (tokenizer, qwen_tokenizer) =
+                resolve_tokenizer(embedded_tok, model.config.vocab_size);
             let quant = bank.quant_summary();
             return Ok(LoadedBundle {
                 display_name: path
@@ -1121,7 +1294,7 @@ fn load_model_bundle(
                 ggml_bank: Some(bank),
                 tokenizer,
                 qwen_tokenizer,
-                gguf_vocab: None,
+                gguf_vocab,
             });
         }
 
@@ -2020,6 +2193,160 @@ mod tests {
             &loaded.model,
             "gguf-tied-smoke",
             7,
+            DecodeStepMode::SingleStepOverlap,
+            KvDType::F16,
+            128,
+            None,
+            false,
+        )
+        .unwrap();
+        let logits = sess
+            .prefill_prompt(&ctx, &loaded.model, Some(&loaded.bank), &[1, 2, 3])
+            .unwrap();
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let (summary, next_logits) = sess
+            .step_from_logits(
+                &mut ctx,
+                &loaded.model,
+                Some(&loaded.bank),
+                &logits,
+                SamplingParams::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(summary.committed_tokens.len(), 1);
+        assert_eq!(next_logits.len(), vocab);
+        assert!(next_logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn cozytensors_gguf_keyed_folder_checkpoint_loads_and_decodes() {
+        use cozytensors::format::{
+            ALIGN, Body as WireBody, ClassRef, Component, Config as WireConfig,
+            Dtype as WireDtype, Header, Location, Metadata, ObjectRef, Tensor as WireTensor,
+        };
+
+        // Tiny 1-layer tied-embedding Qwen3 folder checkpoint whose wire keys are native GGUF
+        // names (`token_embd.weight`, `blk.0.*`, `output_norm.weight`) and whose config lives
+        // inside `comp.config` as GGUF KV entries (no sibling `config.json`).
+        let d = 16usize;
+        let vocab = 32usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let hd = 8usize;
+        let inter = 32usize;
+
+        let tensor_specs: Vec<(&str, Vec<u64>)> = vec![
+            ("token_embd.weight", vec![vocab as u64, d as u64]),
+            ("output_norm.weight", vec![d as u64]),
+            ("blk.0.attn_norm.weight", vec![d as u64]),
+            ("blk.0.ffn_norm.weight", vec![d as u64]),
+            ("blk.0.attn_q.weight", vec![(n_heads * hd) as u64, d as u64]),
+            ("blk.0.attn_k.weight", vec![(n_kv * hd) as u64, d as u64]),
+            ("blk.0.attn_v.weight", vec![(n_kv * hd) as u64, d as u64]),
+            ("blk.0.attn_output.weight", vec![d as u64, (n_heads * hd) as u64]),
+            ("blk.0.attn_q_norm.weight", vec![hd as u64]),
+            ("blk.0.attn_k_norm.weight", vec![hd as u64]),
+            ("blk.0.ffn_gate.weight", vec![inter as u64, d as u64]),
+            ("blk.0.ffn_up.weight", vec![inter as u64, d as u64]),
+            ("blk.0.ffn_down.weight", vec![d as u64, inter as u64]),
+        ];
+
+        let mut chunk_data = Vec::new();
+        let mut wire_tensors = Vec::with_capacity(tensor_specs.len());
+        for (idx, (name, shape)) in tensor_specs.iter().enumerate() {
+            let off = chunk_data.len().next_multiple_of(ALIGN as usize);
+            chunk_data.resize(off, 0);
+            let n_elems: usize = shape.iter().map(|&x| x as usize).product();
+            for j in 0..n_elems {
+                let v = if name.contains("norm") {
+                    1.0_f32
+                } else {
+                    (((idx * 29 + j) as f32) * 0.13).sin() * 0.05
+                };
+                chunk_data.extend_from_slice(&v.to_le_bytes());
+            }
+            wire_tensors.push(WireTensor {
+                key: (*name).into(),
+                dtype: WireDtype::F32,
+                shape: shape.clone(),
+                body: WireBody::Data(Location {
+                    chunk: 0,
+                    offset: off as u64,
+                    length: (n_elems * 4) as u64,
+                }),
+            });
+        }
+        let final_len = chunk_data.len().next_multiple_of(ALIGN as usize);
+        chunk_data.resize(final_len, 0);
+
+        let mut wire_cfg = WireConfig::new();
+        wire_cfg.insert("general.architecture".into(), serde_json::json!("qwen3"));
+        wire_cfg.insert("qwen3.block_count".into(), serde_json::json!(1));
+        wire_cfg.insert("qwen3.embedding_length".into(), serde_json::json!(d));
+        wire_cfg.insert(
+            "qwen3.attention.head_count".into(),
+            serde_json::json!(n_heads),
+        );
+        wire_cfg.insert(
+            "qwen3.attention.head_count_kv".into(),
+            serde_json::json!(n_kv),
+        );
+        wire_cfg.insert("qwen3.attention.key_length".into(), serde_json::json!(hd));
+        wire_cfg.insert(
+            "qwen3.feed_forward_length".into(),
+            serde_json::json!(inter),
+        );
+
+        let chunk_ref = ObjectRef::of(&chunk_data);
+        let header = Header::new(
+            vec![chunk_ref.clone()],
+            None,
+            vec![Component {
+                name: "llm".into(),
+                class: ClassRef::new("cozy", "1", "Qwen3"),
+                config: wire_cfg,
+                tensors: wire_tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .expect("build cozytensors header");
+
+        let dir = std::env::temp_dir().join(format!(
+            "qwen_bench_cozytensors_gguf_{}",
+            std::process::id()
+        ));
+        let chunks_dir = dir.join("chunks");
+        fs::create_dir_all(&chunks_dir).expect("create temp cozytensors dir");
+        fs::write(chunks_dir.join(&chunk_ref.sha256), &chunk_data).expect("write chunk");
+        fs::write(
+            dir.join("model.cozytensors"),
+            header.to_cbor().expect("encode header"),
+        )
+        .expect("write header");
+
+        let ckpt = Checkpoint::open_folder(&dir, None).expect("open cozytensors folder");
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let loaded = load_from_cozytensors_checkpoint(&ctx, &ckpt, &dir)
+            .expect("load_from_cozytensors_checkpoint with GGUF keys");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!loaded.model.config.zero_centered_rmsnorm);
+        assert!(loaded.bank.get("model.embed_tokens.weight").is_some());
+        assert!(loaded.bank.get("lm_head.weight").is_some());
+        assert!(loaded.bank.get("model.norm.weight").is_some());
+        assert!(loaded.bank.get("token_embd.weight").is_none());
+
+        let mut sess = QwenDecodeSession::new(
+            &ctx,
+            &loaded.model,
+            "cozytensors-gguf-smoke",
+            11,
             DecodeStepMode::SingleStepOverlap,
             KvDType::F16,
             128,

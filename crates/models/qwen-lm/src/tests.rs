@@ -1141,6 +1141,320 @@ fn m2b_ggml_weight_bank_validates_row_tail_padding_moe_stride_and_direct_reader(
 }
 
 #[test]
+fn m2b_cozytensors_header_maps_gguf_keys_splits_moe_and_inverts_ssm_a() {
+    use strassen::nn::GgmlType;
+
+    let engine = cpu_engine();
+    let ctx = cpu_ctx(&engine);
+
+    // Build a native GGUF-keyed `.cozytensors` chunk packing:
+    // 1. `token_embd.weight` (GGML Q8_0 `[16, 64]`) -> `model.embed_tokens.weight`
+    // 2. `blk.0.attn_q.weight` (GGML Q4K `[8, 256]`) -> `model.layers.0.self_attn.q_proj.weight`
+    // 3. `blk.0.ffn_gate_up_exps.weight` (GGML Q8_0 `[2, 8, 64]`) -> split into
+    //    `model.layers.0.mlp.experts.{gate_proj,up_proj}.weight` `[2, 4, 64]`
+    // 4. `blk.0.attn_norm.weight` (Plain BF16 `[16]`) -> `model.layers.0.input_layernorm.weight`
+    // 5. `blk.0.ffn_norm.weight` (Plain BF16 `[16]`) -> `model.layers.0.post_attention_layernorm.weight`
+    // 6. `output_norm.weight` (Plain BF16 `[16]`) -> `model.norm.weight`
+    // 7. `blk.0.ffn_gate_inp_shexp.weight` (Plain F32 `[8]`) -> squeezed `[1, 8]` `...shared_expert_gate.weight`
+    // 8. `blk.0.ssm_conv1d.weight` (Plain F32 `[4, 1, 3]`) -> `[4, 3]` `...linear_attn.conv1d.weight`
+    // 9. `blk.0.ssm_a` (Plain F32 `[4]` negative `-exp(A_log)`) -> inverted `...linear_attn.A_log`
+    let mut chunk_data = Vec::new();
+    let push_aligned = |buf: &mut Vec<u8>, bytes: &[u8]| -> u64 {
+        let off = buf.len().next_multiple_of(ALIGN as usize);
+        buf.resize(off, 0);
+        buf.extend_from_slice(bytes);
+        off as u64
+    };
+
+    // 1. token_embd.weight (Q8_0 `[16, 64]`)
+    let (mut emb_wire, emb_data_len, _) =
+        make_ggml_wire_tensor("token_embd.weight", GgmlQuant::Q8_0, vec![16, 64], 0);
+    let emb_payload: Vec<u8> = (0..emb_data_len).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+    let emb_off = push_aligned(&mut chunk_data, &emb_payload);
+    if let WireBody::Encoded { ref mut parts, .. } = emb_wire.body {
+        parts[0].offset = emb_off;
+    }
+
+    // 2. blk.0.attn_q.weight (Q4K `[8, 256]`)
+    let (mut q_wire, q_data_len, _) =
+        make_ggml_wire_tensor("blk.0.attn_q.weight", GgmlQuant::Q4K, vec![8, 256], 0);
+    let q_payload: Vec<u8> = (0..q_data_len).map(|i| ((i * 7 + 1) % 241) as u8).collect();
+    let q_off = push_aligned(&mut chunk_data, &q_payload);
+    if let WireBody::Encoded { ref mut parts, .. } = q_wire.body {
+        parts[0].offset = q_off;
+    }
+
+    // 3. blk.0.ffn_gate_up_exps.weight (Q8_0 `[E=2, 2*inter=8, cols=64]`)
+    let (mut moe_wire, moe_data_len, _) = make_ggml_wire_tensor(
+        "blk.0.ffn_gate_up_exps.weight",
+        GgmlQuant::Q8_0,
+        vec![2, 8, 64],
+        0,
+    );
+    let row_bytes_q8 = GgmlQuant::Q8_0.struct_bytes() as usize * (64 / GgmlQuant::Q8_0.block_size() as usize);
+    let half_exp_bytes = 4 * row_bytes_q8;
+    let full_exp_bytes = 8 * row_bytes_q8;
+    assert_eq!(moe_data_len, 2 * full_exp_bytes);
+    let mut moe_payload = vec![0u8; moe_data_len];
+    // Mark gate vs up halves distinctively per expert so split can be verified byte-for-byte.
+    moe_payload[0..half_exp_bytes].fill(0x11);
+    moe_payload[half_exp_bytes..full_exp_bytes].fill(0x22);
+    moe_payload[full_exp_bytes..full_exp_bytes + half_exp_bytes].fill(0x33);
+    moe_payload[full_exp_bytes + half_exp_bytes..2 * full_exp_bytes].fill(0x44);
+    let moe_off = push_aligned(&mut chunk_data, &moe_payload);
+    if let WireBody::Encoded { ref mut parts, .. } = moe_wire.body {
+        parts[0].offset = moe_off;
+    }
+
+    // 4-6. Plain BF16 norms (`attn_norm`, `ffn_norm`, `output_norm`)
+    let mut bf16_ones = Vec::with_capacity(32);
+    for _ in 0..16 {
+        bf16_ones.extend_from_slice(&0x3F80u16.to_le_bytes());
+    }
+    let attn_norm_off = push_aligned(&mut chunk_data, &bf16_ones);
+    let attn_norm_wire = WireTensor {
+        key: "blk.0.attn_norm.weight".into(),
+        dtype: WireDtype::BF16,
+        shape: vec![16],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: attn_norm_off,
+            length: bf16_ones.len() as u64,
+        }),
+    };
+    let ffn_norm_off = push_aligned(&mut chunk_data, &bf16_ones);
+    let ffn_norm_wire = WireTensor {
+        key: "blk.0.ffn_norm.weight".into(),
+        dtype: WireDtype::BF16,
+        shape: vec![16],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: ffn_norm_off,
+            length: bf16_ones.len() as u64,
+        }),
+    };
+    let out_norm_off = push_aligned(&mut chunk_data, &bf16_ones);
+    let out_norm_wire = WireTensor {
+        key: "output_norm.weight".into(),
+        dtype: WireDtype::BF16,
+        shape: vec![16],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: out_norm_off,
+            length: bf16_ones.len() as u64,
+        }),
+    };
+
+    // 7. blk.0.ffn_gate_inp_shexp.weight (`[8]` -> `[1, 8]`)
+    let shexp_vals: Vec<f32> = (0..8).map(|i| 0.25 * (i as f32 + 1.0)).collect();
+    let shexp_bytes: Vec<u8> = shexp_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let shexp_off = push_aligned(&mut chunk_data, &shexp_bytes);
+    let shexp_wire = WireTensor {
+        key: "blk.0.ffn_gate_inp_shexp.weight".into(),
+        dtype: WireDtype::F32,
+        shape: vec![8],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: shexp_off,
+            length: shexp_bytes.len() as u64,
+        }),
+    };
+
+    // 8. blk.0.ssm_conv1d.weight (`[4, 1, 3]` -> `[4, 3]`)
+    let conv_vals: Vec<f32> = (0..12).map(|i| (i as f32) * 0.1).collect();
+    let conv_bytes: Vec<u8> = conv_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let conv_off = push_aligned(&mut chunk_data, &conv_bytes);
+    let conv_wire = WireTensor {
+        key: "blk.0.ssm_conv1d.weight".into(),
+        dtype: WireDtype::F32,
+        shape: vec![4, 1, 3],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: conv_off,
+            length: conv_bytes.len() as u64,
+        }),
+    };
+
+    // 9. blk.0.ssm_a (`-exp(A_log)` -> `A_log`)
+    let expected_a_log = [-1.5_f32, -0.5, 0.25, 1.0];
+    let ssm_a_bytes: Vec<u8> = expected_a_log
+        .iter()
+        .flat_map(|&a| (-a.exp()).to_le_bytes())
+        .collect();
+    let ssm_a_off = push_aligned(&mut chunk_data, &ssm_a_bytes);
+    let ssm_a_wire = WireTensor {
+        key: "blk.0.ssm_a".into(),
+        dtype: WireDtype::F32,
+        shape: vec![4],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: ssm_a_off,
+            length: ssm_a_bytes.len() as u64,
+        }),
+    };
+
+    let final_len = chunk_data.len().next_multiple_of(ALIGN as usize);
+    chunk_data.resize(final_len, 0);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "qwen_lm_m2b_gguf_cozytensors_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let chunk_file = tmp_dir.join("chunk0.bin");
+    std::fs::write(&chunk_file, &chunk_data).unwrap();
+
+    let header = Header::new(
+        vec![ObjectRef::of(&chunk_data)],
+        None,
+        vec![Component {
+            name: "llm".into(),
+            class: ClassRef::new("cozy", "1", "Qwen3"),
+            config: WireConfig::new(),
+            tensors: vec![
+                emb_wire,
+                q_wire,
+                moe_wire,
+                attn_norm_wire,
+                ffn_norm_wire.clone(),
+                out_norm_wire,
+                shexp_wire,
+                conv_wire,
+                ssm_a_wire,
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        }],
+        Metadata::new(),
+    )
+    .unwrap();
+
+    let bank = GgmlWeightBank::load_from_cozytensors_header(
+        &ctx,
+        &header,
+        "llm",
+        |idx| {
+            assert_eq!(idx, 0);
+            Ok(chunk_file.clone())
+        },
+        DirectReaderConfig {
+            threads: 2,
+            window_bytes: 64 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+
+    // Verify mapped GGUF keys (and that raw unmapped GGUF keys are NOT stored).
+    assert!(bank.get("token_embd.weight").is_none());
+    assert!(bank.get("blk.0.attn_q.weight").is_none());
+    assert!(bank.get("blk.0.ffn_gate_up_exps.weight").is_none());
+
+    let (emb_t, emb_ty, _) = bank
+        .get_ggml_matrix("model.embed_tokens.weight", 16, 64)
+        .unwrap()
+        .expect("token_embd.weight must map to model.embed_tokens.weight");
+    assert_eq!(emb_ty, GgmlType::Q8_0);
+    assert_eq!(&ctx.to_host_bytes(emb_t).unwrap()[..emb_data_len], &emb_payload[..]);
+
+    let (q_t, q_ty, _) = bank
+        .get_ggml_matrix("model.layers.0.self_attn.q_proj.weight", 8, 256)
+        .unwrap()
+        .expect("blk.0.attn_q.weight must map to model.layers.0.self_attn.q_proj.weight");
+    assert_eq!(q_ty, GgmlType::Q4K);
+    assert_eq!(&ctx.to_host_bytes(q_t).unwrap()[..q_data_len], &q_payload[..]);
+
+    // Verify fused MoE split `[2, 8, 64]` -> gate `[2, 4, 64]` + up `[2, 4, 64]`.
+    let (gate_t, gate_ty, _) = bank
+        .get_ggml_moe_stack("model.layers.0.mlp.experts.gate_proj.weight", 2, 4, 64)
+        .unwrap()
+        .expect("gate_proj split from ffn_gate_up_exps");
+    let (up_t, up_ty, _) = bank
+        .get_ggml_moe_stack("model.layers.0.mlp.experts.up_proj.weight", 2, 4, 64)
+        .unwrap()
+        .expect("up_proj split from ffn_gate_up_exps");
+    assert_eq!(gate_ty, GgmlType::Q8_0);
+    assert_eq!(up_ty, GgmlType::Q8_0);
+    let gate_host = ctx.to_host_bytes(gate_t).unwrap();
+    let up_host = ctx.to_host_bytes(up_t).unwrap();
+    assert!(gate_host[..half_exp_bytes].iter().all(|&b| b == 0x11));
+    assert!(gate_host[half_exp_bytes..2 * half_exp_bytes].iter().all(|&b| b == 0x33));
+    assert!(up_host[..half_exp_bytes].iter().all(|&b| b == 0x22));
+    assert!(up_host[half_exp_bytes..2 * half_exp_bytes].iter().all(|&b| b == 0x44));
+
+    assert!(bank.get("model.layers.0.input_layernorm.weight").is_some());
+    assert!(bank.get("model.layers.0.post_attention_layernorm.weight").is_some());
+    assert!(bank.get("model.norm.weight").is_some());
+
+    let shexp = bank
+        .get("model.layers.0.mlp.shared_expert_gate.weight")
+        .expect("shared_expert_gate mapped");
+    assert_eq!(shexp.logical_shape, vec![1, 8]);
+    assert_eq!(shexp.tensor.shape(), &[1, 8]);
+
+    let conv = bank
+        .get("model.layers.0.linear_attn.conv1d.weight")
+        .expect("conv1d mapped");
+    assert_eq!(conv.logical_shape, vec![4, 3]);
+    assert_eq!(conv.tensor.shape(), &[4, 3]);
+
+    let a_log = bank
+        .get("model.layers.0.linear_attn.A_log")
+        .expect("ssm_a mapped to A_log");
+    let a_log_vals = ctx.to_host_f32(&a_log.tensor).unwrap();
+    for (got, want) in a_log_vals.iter().zip(expected_a_log.iter()) {
+        assert!(
+            (got - want).abs() < 1e-5,
+            "ssm_a inversion mismatch: got {got}, want {want}"
+        );
+    }
+
+    // Verify Gemma4 4-norm auto-detection: when `.post_ffw_norm.weight` is present,
+    // `blk.0.ffn_norm.weight` maps to `pre_feedforward_layernorm.weight` instead.
+    let post_ffw_wire = WireTensor {
+        key: "blk.0.post_ffw_norm.weight".into(),
+        dtype: WireDtype::BF16,
+        shape: vec![16],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: ffn_norm_off,
+            length: bf16_ones.len() as u64,
+        }),
+    };
+    let g4_header = Header::new(
+        vec![ObjectRef::of(&chunk_data)],
+        None,
+        vec![Component {
+            name: "llm".into(),
+            class: ClassRef::new("cozy", "1", "Gemma4"),
+            config: WireConfig::new(),
+            tensors: vec![ffn_norm_wire, post_ffw_wire],
+            assets: BTreeMap::new(),
+            config_file: None,
+        }],
+        Metadata::new(),
+    )
+    .unwrap();
+    let g4_bank = GgmlWeightBank::load_from_cozytensors_header(
+        &ctx,
+        &g4_header,
+        "llm",
+        |_| Ok(chunk_file.clone()),
+        DirectReaderConfig {
+            threads: 1,
+            window_bytes: 64 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(g4_bank.get("model.layers.0.pre_feedforward_layernorm.weight").is_some());
+    assert!(g4_bank.get("model.layers.0.post_feedforward_layernorm.weight").is_some());
+    assert!(g4_bank.get("model.layers.0.post_attention_layernorm.weight").is_none());
+}
+
+#[test]
 fn m2b_kv_cache_plan_fixed_va_codecs_sliding_window_and_gemma4_shared_kv() {
     let engine = cpu_engine();
     let ctx = cpu_ctx(&engine);

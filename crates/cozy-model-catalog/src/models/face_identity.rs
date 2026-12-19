@@ -88,6 +88,7 @@ const REFINE_FACES_SLOTS: &[SlotSpec] = &[
             ("embed", &["face_embedder"]),
         ],
         loras: Some(&[]),
+        needs: Some("size(request.references) > 0"),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY

@@ -1277,8 +1277,9 @@ impl StepCtx {
         self.from_host_bf16(&bytes, shape)
     }
 
-    /// Update an existing persistent BF16 tensor in-place from host bytes (preserving its VA
-    /// across denoising steps and warm-runner calls); rejected loudly during CUDA graph capture.
+    /// Update an existing persistent or scratch BF16 tensor in-place from host bytes (preserving
+    /// its VA across denoising steps and warm-runner calls, and allowing zero-allocation host-to-
+    /// scratch streaming); rejected loudly during CUDA graph capture.
     pub fn upload_bf16_into(&self, dst: &mut Tensor, data: &[u8]) -> Result<()> {
         self.reject_if_capturing("upload_bf16_into")?;
         if dst.dtype() != DType::Bf16 {
@@ -1288,7 +1289,7 @@ impl StepCtx {
             )));
         }
         self.record_host_transfer();
-        self.engine.upload_into_persistent(dst, data)
+        self.engine.upload_into_tensor_bytes(dst, data)
     }
 
     /// Update an existing persistent FP32 tensor in-place from an `f32` slice (preserving its VA

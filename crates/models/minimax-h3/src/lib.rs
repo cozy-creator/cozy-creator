@@ -1624,6 +1624,11 @@ pub struct VmmStreamingPlan {
 /// VAE tiles, and runtime overhead under a 6 GiB VRAM cap.
 pub const H3_LOW_VRAM_ACTIVATION_CAP_BYTES: u64 = 5 * (1u64 << 29);
 
+/// Tighter preferred ceiling (`1.75 GiB`) for peak simultaneous live DiT activations under a
+/// `<= 6.5 GiB` VRAM cap so 15s 768p runs reserve ample headroom for CUDA/cuBLAS/cuDNN baseline
+/// overhead, `varena` safety slack, VMM scratch growth cushion, and double-buffered DiT blocks.
+pub const H3_TIGHT_6G_ACTIVATION_CAP_BYTES: u64 = 1792 * 1024 * 1024;
+
 /// Configuration for algorithmic low-VRAM DiT activation striping/tiling (`cr-408` Finding #15):
 /// - **Head-group striped K/V** (`head_group_size` heads materialized at a time instead of all 56);
 /// - **Query-chunked attention** (`query_chunk_tokens` query rows per native SDPA call);
@@ -1958,18 +1963,19 @@ impl MinimaxH3Model {
         } else {
             0
         };
-        // Sub-phase 1a: `k_grp` + `v_grp` (`2 * S * h_g * hd`) plus chunked `n1` (`H`),
-        // `k_all`/`v_all` (`2 * inner`), and contiguous head-group slices `k_g_c`/`v_g_c` (`2 * group_dim`).
+        // Sub-phase 1a: `k_grp` + `v_grp` (`2 * S * h_g * hd`) plus chunked `n1` (`H`) and
+        // sequentially scoped K/V projections (`k_all`/`k_g_c` rewound before `v_all`/`v_g_c`,
+        // so at most `inner + group_dim` is live simultaneously).
         let kv_group_bytes = b * 2 * s * group_dim * 2;
-        let kv_proj_chunk_bytes = b * q_chunk * (h + 2 * inner + 2 * group_dim) * 2;
+        let kv_proj_chunk_bytes = b * q_chunk * (h + inner + group_dim) * 2;
         let kv_phase_peak_bytes = packed_hidden_bytes
             .saturating_add(device_attn_out_bytes)
             .saturating_add(kv_group_bytes)
             .saturating_add(kv_proj_chunk_bytes)
             .saturating_add(workspace_bytes);
 
-        // Sub-phase 1b: `k_grp` + `v_grp` plus chunked `n1` (`H`), `q_all` (`inner`),
-        // `q_g_c` (`group_dim`), and `o_g_c` (`group_dim`).
+        // Sub-phase 1b: `k_grp` + `v_grp` plus `q_g_c` (`group_dim`) and scoped `n1` (`H`),
+        // `q_all` (`inner`), contiguous staging (`group_dim`) rewound before SDPA allocates `o_g_c`.
         let q_sdpa_chunk_bytes = b * q_chunk * (h + inner + 2 * group_dim) * 2;
         let sdpa_phase_peak_bytes = packed_hidden_bytes
             .saturating_add(device_attn_out_bytes)
@@ -2021,6 +2027,11 @@ impl MinimaxH3Model {
     /// chunked attention path would leave less than `3.5 GiB` of weight/VAE/runtime headroom under
     /// `vram_budget_bytes` (e.g., 6 GiB or 8 GiB GPUs on 15s geometries).
     ///
+    /// Under tight `<= 6.5 GiB` budgets, prefers a tighter `1.75 GiB` activation ceiling with
+    /// `<= 1024`-token chunks so `k_grp`/`v_grp` + scratch growth cushion leave generous headroom
+    /// for CUDA/cuBLAS/cuDNN baseline overhead and streamed DiT blocks, falling back to the
+    /// `2.5 GiB` ceiling only when `packed_hidden` itself exceeds `1.75 GiB` (e.g. unwindowed 1080p).
+    ///
     /// Returns `None` whenever the full-speed fused CUDA Graph path already fits with ample
     /// headroom (24–80+ GiB GPUs, or 5s clips on 8+ GiB GPUs) so high-VRAM throughput is untouched.
     pub fn recommended_activation_striping(
@@ -2033,14 +2044,23 @@ impl MinimaxH3Model {
             return None;
         }
         const GIB: u64 = 1 << 30;
-        const MIN_HEADROOM_FOR_UNSTRIPED: u64 = 3 * GIB + 512 * (1 << 20);
+        const MIB: u64 = 1 << 20;
+        const MIN_HEADROOM_FOR_UNSTRIPED: u64 = 3 * GIB + 512 * MIB;
         let auto_chunk = Self::recommended_chunk_tokens(Some(budget), total_tokens);
         let unstriped_peak = self.estimate_activation_bytes_chunked(1, total_tokens, auto_chunk);
         if budget.saturating_sub(unstriped_peak) >= MIN_HEADROOM_FOR_UNSTRIPED {
             return None;
         }
 
-        let target_peak = H3_LOW_VRAM_ACTIVATION_CAP_BYTES.min(budget / 2);
+        let hard_cap = H3_LOW_VRAM_ACTIVATION_CAP_BYTES.min(budget / 2);
+        let (preferred_cap, chunk_candidates): (u64, &[usize]) = if budget <= 6 * GIB + 512 * MIB {
+            (H3_TIGHT_6G_ACTIVATION_CAP_BYTES.min(hard_cap), &[1024, 512, 256])
+        } else if budget <= 8 * GIB + 512 * MIB {
+            ((2 * GIB).min(hard_cap), &[1024, 512, 256])
+        } else {
+            (hard_cap, &[2048, 1024, 512, 256])
+        };
+
         let heads = (self.config.num_attention_heads as usize).max(1);
         let mut head_candidates: Vec<usize> = (1..=heads / 2)
             .rev()
@@ -2050,19 +2070,30 @@ impl MinimaxH3Model {
             head_candidates.push(1);
         }
 
-        for &chunk in &[2048usize, 1024, 512, 256] {
-            let eff_chunk = chunk.min(total_tokens.max(1));
-            for &h_g in &head_candidates {
-                let candidate = H3ActivationStripeConfig {
-                    query_chunk_tokens: eff_chunk,
-                    head_group_size: h_g,
-                    ffn_chunk_tokens: eff_chunk,
-                    host_stage_attn_out: true,
-                };
-                if self.estimate_activation_bytes_striped(1, total_tokens, candidate) <= target_peak
-                {
-                    return Some(candidate);
+        let caps = if preferred_cap < hard_cap {
+            [preferred_cap, hard_cap]
+        } else {
+            [hard_cap, hard_cap]
+        };
+        for target_peak in caps {
+            for &chunk in chunk_candidates {
+                let eff_chunk = chunk.min(total_tokens.max(1));
+                for &h_g in &head_candidates {
+                    let candidate = H3ActivationStripeConfig {
+                        query_chunk_tokens: eff_chunk,
+                        head_group_size: h_g,
+                        ffn_chunk_tokens: eff_chunk,
+                        host_stage_attn_out: true,
+                    };
+                    if self.estimate_activation_bytes_striped(1, total_tokens, candidate)
+                        <= target_peak
+                    {
+                        return Some(candidate);
+                    }
                 }
+            }
+            if preferred_cap == hard_cap {
+                break;
             }
         }
 

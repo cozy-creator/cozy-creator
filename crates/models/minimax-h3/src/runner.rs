@@ -1078,6 +1078,8 @@ impl MinimaxH3Block {
 
                     // Sub-phase 1a: Stream K/V projections chunk-by-chunk, extract heads
                     // `h_start..h_start+h_g`, apply per-head `norm_k` + split-half RoPE.
+                    // K and V projections run in separate inner scopes so `k_all` rewinds
+                    // immediately before `v_all` allocates.
                     s_grp.chunked(s_r, q_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
@@ -1095,46 +1097,53 @@ impl MinimaxH3Block {
                             &n1,
                             &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
                         )?;
-                        let k_all = self.attn.to_k.forward_prepared(cs, &prep_kv)?;
-                        let v_all = self.attn.to_v.forward_prepared(cs, &prep_kv)?;
-
-                        let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
-                        let mut k_g_c = contiguous(cs, &k_2d)?.view([1, len, h_g, hd])?;
-                        rope.slice(range.clone())?.apply_in_place(
-                            cs,
-                            &mut k_g_c,
-                            Some(&self.attn.norm_k),
-                        )?;
-                        let mut k_dst = k_grp.narrow(1, range.start, len)?;
-                        copy_into(cs, &k_g_c, &mut k_dst)?;
-
-                        let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
-                        let v_g_c = contiguous(cs, &v_2d)?.view([1, len, h_g, hd])?;
-                        let mut v_dst = v_grp.narrow(1, range.start, len)?;
-                        copy_into(cs, &v_g_c, &mut v_dst)
+                        cs.scope(|sk| {
+                            let k_all = self.attn.to_k.forward_prepared(sk, &prep_kv)?;
+                            let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
+                            let mut k_g_c = contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
+                            rope.slice(range.clone())?.apply_in_place(
+                                sk,
+                                &mut k_g_c,
+                                Some(&self.attn.norm_k),
+                            )?;
+                            let mut k_dst = k_grp.narrow(1, range.start, len)?;
+                            copy_into(sk, &k_g_c, &mut k_dst)
+                        })?;
+                        cs.scope(|sv| {
+                            let v_all = self.attn.to_v.forward_prepared(sv, &prep_kv)?;
+                            let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
+                            let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
+                            let mut v_dst = v_grp.narrow(1, range.start, len)?;
+                            copy_into(sv, &v_g_c, &mut v_dst)
+                        })
                     })?;
 
                     // Sub-phase 1b: Query-chunked SDPA against `k_grp`/`v_grp`.
+                    // Compute `q_g_c` inside `scoped_out` so `n1`, `prep_q`, and `q_all` rewind
+                    // before SDPA allocates `o_g_c` and any attention workspace.
                     s_grp.chunked(s_r, q_chunk, |cs, range| {
                         let len = range.end - range.start;
-                        let n1 = norm_adaln_chunk(
-                            cs,
-                            packed_hidden,
-                            &self.attn.norm1,
-                            adaln_mod,
-                            segments,
-                            range.clone(),
-                            0,
-                            1,
-                        )?;
-                        let prep_q = Linear::prepare_int8_input(
-                            cs,
-                            &n1,
-                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                        )?;
-                        let q_all = self.attn.to_q.forward_prepared(cs, &prep_q)?;
-                        let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
-                        let mut q_g_c = contiguous(cs, &q_2d)?.view([1, len, h_g, hd])?;
+                        let mut q_g_c = cs.scoped_out([1, len, h_g, hd], DType::Bf16, |sq, out| {
+                            let n1 = norm_adaln_chunk(
+                                sq,
+                                packed_hidden,
+                                &self.attn.norm1,
+                                adaln_mod,
+                                segments,
+                                range.clone(),
+                                0,
+                                1,
+                            )?;
+                            let prep_q = Linear::prepare_int8_input(
+                                sq,
+                                &n1,
+                                &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                            )?;
+                            let q_all = self.attn.to_q.forward_prepared(sq, &prep_q)?;
+                            let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
+                            let q_c = contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
+                            copy_into(sq, &q_c, out)
+                        })?;
                         rope.slice(range.clone())?.apply_in_place(
                             cs,
                             &mut q_g_c,
@@ -1188,7 +1197,9 @@ impl MinimaxH3Block {
             }
 
             // Phase 2: All `k_grp`/`v_grp` buffers are now freed. Stream assembled `attn_out`
-            // chunks into `to_out` + fused residual + `norm2` + SwiGLU FFN + residual.
+            // chunks directly into the already-mapped scratch slab (`cs.alloc` + `upload_bf16_into`,
+            // zero extra persistent `DeviceBuf` allocation!) for `to_out` + fused residual +
+            // `norm2` + SwiGLU FFN + residual.
             let row_bytes_full = self.inner_dim * 2;
             s.scope(|s_ffn| {
                 let reuse_w4a8 = s_r > ffn_chunk;
@@ -1208,7 +1219,9 @@ impl MinimaxH3Block {
                         StripedAttnAccum::Host(host_buf) => {
                             let start_b = range.start * row_bytes_full;
                             let end_b = range.end * row_bytes_full;
-                            cs.from_host_bf16(&host_buf[start_b..end_b], [len, self.inner_dim])?
+                            let mut buf = cs.alloc([len, self.inner_dim], DType::Bf16)?;
+                            cs.upload_bf16_into(&mut buf, &host_buf[start_b..end_b])?;
+                            buf
                         }
                         StripedAttnAccum::Device(dev_buf) => dev_buf.narrow(0, range.start, len)?,
                     };

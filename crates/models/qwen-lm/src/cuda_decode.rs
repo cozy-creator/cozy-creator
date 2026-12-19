@@ -22,7 +22,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use cozytensors::format::{Body, Dtype as WireDtype, Header, Tensor as WireTensor};
+use cozytensors::format::{Body, Dtype as WireDtype, Header, Location, Tensor as WireTensor};
 use cozytensors::{
     DirectPlan, DirectReader, DirectReaderConfig, DirectSpan, ExecLayout, GgmlExpertStack,
     GgmlPlacement, GgmlQuant, HostSliceSink, validate_ggml_row_tail_zeroed,
@@ -62,6 +62,7 @@ use crate::state_machine::{
     GrammarState, PleTokenWindow, PrefixSnapshot, QsaIndexerState, SamplingParams,
     StateMachineError, TokenMask, VerifyTokenOutputs, sample_canonical,
 };
+use crate::tokenizer::map_gguf_tensor_name_with_options;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -399,6 +400,18 @@ impl GgmlWeightBank {
         wire: &WireTensor,
         raw_bytes_with_tail: &[u8],
     ) -> Result<()> {
+        self.register_ggml_tensor_with_key(ctx, wire.key.clone(), wire, raw_bytes_with_tail)
+    }
+
+    /// Register a canonical [`ExecLayout::Ggml`] tensor under an explicit canonical key (for
+    /// example after normalizing GGUF keys via [`map_gguf_tensor_name_with_options`]).
+    pub fn register_ggml_tensor_with_key(
+        &mut self,
+        ctx: &StepCtx,
+        canonical_key: impl Into<String>,
+        wire: &WireTensor,
+        raw_bytes_with_tail: &[u8],
+    ) -> Result<()> {
         let placement = ExecLayout::ggml_placement(wire)
             .map_err(|e| Error::Weights(format!("GGML placement validation failed: {e}")))?;
         validate_ggml_row_tail_zeroed(&placement, raw_bytes_with_tail)
@@ -428,10 +441,11 @@ impl GgmlWeightBank {
         copy_into(ctx, &host, &mut dev)?;
 
         let ggml_type = ggml_quant_to_type(placement.quant);
+        let key = canonical_key.into();
         self.weights.insert(
-            wire.key.clone(),
+            key.clone(),
             LoadedWeight {
-                key: wire.key.clone(),
+                key,
                 logical_shape,
                 format: LoadedWeightFormat::Ggml {
                     quant: placement.quant,
@@ -472,11 +486,16 @@ impl GgmlWeightBank {
 
     /// Load an entire component from a `cozytensors/1` [`Header`] using [`DirectReader`] with
     /// zero GGUF transcoding and strict [`ExecLayout::validate_canonical`] enforcement.
+    ///
+    /// Wire tensor keys are normalized through [`map_gguf_tensor_name_with_options`] (a no-op for
+    /// already-HF keys such as `model.layers.0.*`, while seamlessly mapping native GGUF-keyed
+    /// `.cozytensors` checkpoints such as `token_embd.weight` / `blk.0.*` / `output_norm.weight`),
+    /// auto-detecting Gemma4 4-norm layouts when any tensor ends with `.post_ffw_norm.weight`.
     pub fn load_from_cozytensors_header<F>(
         ctx: &StepCtx,
         header: &Header,
         component: &str,
-        mut chunk_path: F,
+        chunk_path: F,
         reader_cfg: DirectReaderConfig,
     ) -> Result<Self>
     where
@@ -487,14 +506,74 @@ impl GgmlWeightBank {
                 "GgmlWeightBank: cozytensors header missing component {component:?}"
             ))
         })?;
+        let post_block_norms = comp
+            .tensors
+            .iter()
+            .any(|t| t.key.ends_with(".post_ffw_norm.weight"));
+        Self::load_from_cozytensors_header_with_options(
+            ctx,
+            header,
+            component,
+            post_block_norms,
+            chunk_path,
+            reader_cfg,
+        )
+    }
+
+    /// Variant of [`Self::load_from_cozytensors_header`] accepting explicit `post_block_norms`
+    /// control for GGUF-keyed checkpoints.
+    pub fn load_from_cozytensors_header_with_options<F>(
+        ctx: &StepCtx,
+        header: &Header,
+        component: &str,
+        post_block_norms: bool,
+        mut chunk_path: F,
+        reader_cfg: DirectReaderConfig,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize) -> io::Result<PathBuf>,
+    {
         let reader = DirectReader::new(reader_cfg);
+        Self::load_from_cozytensors_with_reader(
+            ctx,
+            header,
+            component,
+            post_block_norms,
+            |loc, dst| {
+                read_location_via_direct_reader(&reader, header, loc, &mut chunk_path, dst)
+            },
+        )
+    }
+
+    /// Load an entire `cozytensors/1` component using a custom byte reader (`DirectReader` for
+    /// folder checkpoints or `Checkpoint::bytes_into` for portable single-file `.cozytensors`),
+    /// normalizing GGUF keys via [`map_gguf_tensor_name_with_options`], splitting fused MoE
+    /// `ffn_gate_up_exps.weight` stacks into `gate_proj` + `up_proj`, normalizing squeezed GGUF
+    /// shapes (`shared_expert_gate`, 3D `conv1d`), and inverting GGUF `ssm_a` (`-exp(A_log)`)
+    /// back into `A_log`.
+    pub fn load_from_cozytensors_with_reader<R>(
+        ctx: &StepCtx,
+        header: &Header,
+        component: &str,
+        post_block_norms: bool,
+        mut read_location: R,
+    ) -> Result<Self>
+    where
+        R: FnMut(&Location, &mut [u8]) -> Result<()>,
+    {
+        let comp = header.component(component).ok_or_else(|| {
+            Error::Weights(format!(
+                "GgmlWeightBank: cozytensors header missing component {component:?}"
+            ))
+        })?;
         let mut bank = Self::new();
 
         for wire in &comp.tensors {
             let layout = ExecLayout::validate_canonical(wire)
                 .map_err(|e| Error::Weights(format!("canonical ExecLayout check failed: {e}")))?;
 
-            let logical_shape: Vec<usize> = wire
+            let canonical_key = map_gguf_tensor_name_with_options(&wire.key, post_block_norms);
+            let mut logical_shape: Vec<usize> = wire
                 .shape
                 .iter()
                 .map(|&d| {
@@ -503,6 +582,19 @@ impl GgmlWeightBank {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+
+            // Normalize GGUF squeezed / 3D shapes to match `QwenLmModel`:
+            // - `ffn_gate_inp_shexp.weight` is stored 1D `[d]` in GGUF -> `[1, d]`
+            // - `ssm_conv1d.weight` may be `[qkv_dim, 1, k]` -> `[qkv_dim, k]`
+            if canonical_key.ends_with(".mlp.shared_expert_gate.weight") && logical_shape.len() == 1
+            {
+                logical_shape = vec![1, logical_shape[0]];
+            } else if canonical_key.ends_with(".linear_attn.conv1d.weight")
+                && logical_shape.len() == 3
+                && logical_shape[1] == 1
+            {
+                logical_shape = vec![logical_shape[0], logical_shape[2]];
+            }
 
             match layout {
                 ExecLayout::Ggml(_) => {
@@ -518,14 +610,54 @@ impl GgmlWeightBank {
                         unreachable!("ExecLayout::Ggml requires Body::Encoded");
                     };
                     let loc = parts[0].at();
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        &loc,
-                        &mut chunk_path,
-                        &mut buf[..data_bytes],
-                    )?;
-                    bank.register_ggml_tensor(ctx, wire, &buf[..alloc_bytes])?;
+                    read_location(&loc, &mut buf[..data_bytes])?;
+
+                    // Zero-transcoding split of fused MoE `[E, 2 * inter, d]`
+                    // `ffn_gate_up_exps.weight` into separate `[E, inter, d]` `gate_proj` and
+                    // `up_proj` GGML stacks for fused SwiGLU `mmvq`.
+                    if let Some(prefix) =
+                        canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
+                        && logical_shape.len() == 3
+                        && logical_shape[1].is_multiple_of(2)
+                    {
+                        let n_exp = logical_shape[0];
+                        let inter = logical_shape[1] / 2;
+                        let cols = logical_shape[2];
+                        let row_bytes = usize::try_from(placement.row_bytes)
+                            .map_err(|_| Error::Weights("GGML row_bytes overflow".into()))?;
+                        let half_exp_bytes = inter * row_bytes;
+                        let full_exp_bytes = logical_shape[1] * row_bytes;
+                        let mut gate_raw = vec![0u8; n_exp * half_exp_bytes];
+                        let mut up_raw = vec![0u8; n_exp * half_exp_bytes];
+                        for e in 0..n_exp {
+                            let src_base = e * full_exp_bytes;
+                            let dst_base = e * half_exp_bytes;
+                            gate_raw[dst_base..dst_base + half_exp_bytes]
+                                .copy_from_slice(&buf[src_base..src_base + half_exp_bytes]);
+                            up_raw[dst_base..dst_base + half_exp_bytes].copy_from_slice(
+                                &buf[src_base + half_exp_bytes..src_base + full_exp_bytes],
+                            );
+                        }
+                        let half_shape = vec![n_exp, inter, cols];
+                        let gtype = ggml_quant_to_type(placement.quant);
+                        bank.register_ggml_raw(
+                            ctx,
+                            format!("{prefix}.mlp.experts.gate_proj.weight"),
+                            half_shape.clone(),
+                            gtype,
+                            &gate_raw,
+                        )?;
+                        bank.register_ggml_raw(
+                            ctx,
+                            format!("{prefix}.mlp.experts.up_proj.weight"),
+                            half_shape,
+                            gtype,
+                            &up_raw,
+                        )?;
+                        continue;
+                    }
+
+                    bank.register_ggml_tensor_with_key(ctx, canonical_key, wire, &buf[..alloc_bytes])?;
                 }
                 ExecLayout::Plain(ref wire_dt) => {
                     let dt = wire_dtype_to_strassen(wire_dt)?;
@@ -535,17 +667,71 @@ impl GgmlWeightBank {
                     let byte_len = usize::try_from(loc.length)
                         .map_err(|_| Error::Weights("plain tensor length overflow".into()))?;
                     let mut buf = vec![0u8; byte_len];
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        loc,
-                        &mut chunk_path,
-                        &mut buf,
-                    )?;
+                    read_location(loc, &mut buf)?;
+
+                    if let Some(prefix) =
+                        canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
+                        && logical_shape.len() == 3
+                        && logical_shape[1].is_multiple_of(2)
+                    {
+                        let n_exp = logical_shape[0];
+                        let inter = logical_shape[1] / 2;
+                        let cols = logical_shape[2];
+                        let row_bytes = cols * dt.byte_size();
+                        let half_exp_bytes = inter * row_bytes;
+                        let full_exp_bytes = logical_shape[1] * row_bytes;
+                        let mut gate_raw = vec![0u8; n_exp * half_exp_bytes];
+                        let mut up_raw = vec![0u8; n_exp * half_exp_bytes];
+                        for e in 0..n_exp {
+                            let src_base = e * full_exp_bytes;
+                            let dst_base = e * half_exp_bytes;
+                            gate_raw[dst_base..dst_base + half_exp_bytes]
+                                .copy_from_slice(&buf[src_base..src_base + half_exp_bytes]);
+                            up_raw[dst_base..dst_base + half_exp_bytes].copy_from_slice(
+                                &buf[src_base + half_exp_bytes..src_base + full_exp_bytes],
+                            );
+                        }
+                        let half_shape = vec![n_exp, inter, cols];
+                        for (k, bytes) in [
+                            (format!("{prefix}.mlp.experts.gate_proj.weight"), gate_raw),
+                            (format!("{prefix}.mlp.experts.up_proj.weight"), up_raw),
+                        ] {
+                            let mut dev = ctx.alloc_persistent(half_shape.as_slice(), dt)?;
+                            let host = Tensor::from_host_bytes(bytes, half_shape.as_slice(), dt)?;
+                            copy_into(ctx, &host, &mut dev)?;
+                            bank.register_plain_tensor(k, half_shape.clone(), dev)?;
+                        }
+                        continue;
+                    }
+
+                    // `llama.cpp` GGUFs store `blk.{i}.ssm_a = -exp(A_log)` (strictly negative
+                    // F32), whereas `qwen-lm`'s `gdn_decay_gate` computes `-exp(A_log)`. Invert
+                    // back to `A_log` when loading GGUF-keyed `ssm_a` tensors.
+                    if (wire.key.ends_with(".ssm_a") || wire.key.ends_with(".ssm_a.weight"))
+                        && canonical_key.ends_with(".linear_attn.A_log")
+                        && dt == DType::F32
+                        && buf.len().is_multiple_of(4)
+                    {
+                        let vals: Vec<f32> = buf
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect();
+                        if !vals.is_empty() && vals.iter().all(|&v| v < 0.0) {
+                            let mut converted = Vec::with_capacity(buf.len());
+                            for v in vals {
+                                let a_log = (-v).max(1e-30_f32).ln();
+                                converted.extend_from_slice(&a_log.to_le_bytes());
+                            }
+                            buf = converted;
+                        }
+                    }
+
                     let mut dev = ctx.alloc_persistent(logical_shape.as_slice(), dt)?;
                     let host = Tensor::from_host_bytes(buf, logical_shape.as_slice(), dt)?;
                     copy_into(ctx, &host, &mut dev)?;
-                    bank.register_plain_tensor(wire.key.clone(), logical_shape, dev)?;
+                    bank.register_plain_tensor(canonical_key, logical_shape, dev)?;
                 }
                 ExecLayout::Fp8Rowwise => {
                     let Body::Encoded { parts, .. } = &wire.body else {
@@ -565,20 +751,8 @@ impl GgmlWeightBank {
                         .map_err(|_| Error::Weights("Fp8Rowwise scale len overflow".into()))?;
                     let mut w_buf = vec![0u8; w_len];
                     let mut s_buf = vec![0u8; s_len];
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        &w_part.at(),
-                        &mut chunk_path,
-                        &mut w_buf,
-                    )?;
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        &s_part.at(),
-                        &mut chunk_path,
-                        &mut s_buf,
-                    )?;
+                    read_location(&w_part.at(), &mut w_buf)?;
+                    read_location(&s_part.at(), &mut s_buf)?;
                     let mut w_dev = ctx.alloc_persistent(logical_shape.as_slice(), DType::Fp8E4m3)?;
                     let w_host =
                         Tensor::from_host_bytes(w_buf, logical_shape.as_slice(), DType::Fp8E4m3)?;
@@ -591,9 +765,9 @@ impl GgmlWeightBank {
                     copy_into(ctx, &s_host, &mut s_dev)?;
 
                     bank.weights.insert(
-                        wire.key.clone(),
+                        canonical_key.clone(),
                         LoadedWeight {
-                            key: wire.key.clone(),
+                            key: canonical_key,
                             logical_shape,
                             format: LoadedWeightFormat::Fp8Rowwise,
                             tensor: w_dev,
@@ -618,27 +792,9 @@ impl GgmlWeightBank {
                     let mut w_buf = vec![0u8; w_part.length as usize];
                     let mut s_buf = vec![0u8; s_part.length as usize];
                     let mut s2_buf = vec![0u8; s2_part.length as usize];
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        &w_part.at(),
-                        &mut chunk_path,
-                        &mut w_buf,
-                    )?;
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        &s_part.at(),
-                        &mut chunk_path,
-                        &mut s_buf,
-                    )?;
-                    read_location_via_direct_reader(
-                        &reader,
-                        header,
-                        &s2_part.at(),
-                        &mut chunk_path,
-                        &mut s2_buf,
-                    )?;
+                    read_location(&w_part.at(), &mut w_buf)?;
+                    read_location(&s_part.at(), &mut s_buf)?;
+                    read_location(&s2_part.at(), &mut s2_buf)?;
                     let mut w_dev = ctx.alloc_persistent([w_buf.len()], DType::U8)?;
                     copy_into(
                         ctx,
@@ -659,9 +815,9 @@ impl GgmlWeightBank {
                         &mut s2_dev,
                     )?;
                     bank.weights.insert(
-                        wire.key.clone(),
+                        canonical_key.clone(),
                         LoadedWeight {
-                            key: wire.key.clone(),
+                            key: canonical_key,
                             logical_shape,
                             format: LoadedWeightFormat::Nvfp4,
                             tensor: w_dev,

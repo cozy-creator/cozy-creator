@@ -119,6 +119,13 @@ const H3_MAX_CONDITIONER_VISION_TOKENS: usize = 32_768;
 const H3_REF_SHORT_EDGE_LADDER: [u32; 6] = [2048, 1536, 1024, 768, 512, 256];
 /// Initial scratch slab reservation (256 MiB) for strict-FP32 CUDA Audio VAE execution.
 pub const H3_AUDIO_VAE_CUDA_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+/// Compact initial scratch slab reservation (16 MiB) for strict-FP32 CUDA Audio VAE execution on
+/// low-VRAM (`<= 8.5 GiB`) GPUs so `audio_ctx` does not pin 256 MiB of idle VMM scratch during
+/// 50-block DiT denoising (`StepCtx` auto-grows cleanly on demand during audio decode).
+pub const H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+/// VRAM budget cutoff (`8.5 GiB`) below which MiniMax-H3 eagerly releases idle companion scratch
+/// slabs across stage boundaries (`encode -> denoise -> audio/video decode`).
+const H3_LOW_VRAM_SCRATCH_BUDGET_BYTES: u64 = 8 * (1u64 << 30) + 512 * (1u64 << 20);
 /// Initial scratch slab reservation (64 MiB) for strict-FP32 CPU Audio VAE fallback.
 pub const H3_AUDIO_VAE_CPU_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 
@@ -675,7 +682,12 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
 /// Build the strict-FP32 [`StepCtx`] for `H3AudioVae`.
 pub fn build_audio_vae_step_ctx(engine: &Arc<Engine>) -> Result<StepCtx> {
     if engine.is_cuda() {
-        return StepCtx::with_engine(Arc::clone(engine), H3_AUDIO_VAE_CUDA_SCRATCH_BYTES);
+        let scratch = if engine.vram_budget_bytes() <= H3_LOW_VRAM_SCRATCH_BUDGET_BYTES {
+            H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES
+        } else {
+            H3_AUDIO_VAE_CUDA_SCRATCH_BYTES
+        };
+        return StepCtx::with_engine(Arc::clone(engine), scratch);
     }
     Ok(StepCtx::new(H3_AUDIO_VAE_CPU_SCRATCH_BYTES))
 }
@@ -3268,6 +3280,19 @@ pub fn execute_minimax_h3_on_session(
         }
     }
 
+    // Release the conditioning-stage scratch arena BEFORE 50-block DiT denoising begins so its
+    // 128+ MiB pinned VMM scratch lease does not eat into the 6 GiB DiT VRAM budget. Under tight
+    // `<= 8.5 GiB` budgets, also trim any oversized `audio_ctx` scratch left over from a prior
+    // audio decode.
+    drop(device_ctx);
+    let low_vram_budget = engine.vram_budget_bytes() <= H3_LOW_VRAM_SCRATCH_BUDGET_BYTES;
+    if low_vram_budget
+        && engine.is_cuda()
+        && session.audio_ctx.scratch().capacity_bytes() > H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES
+    {
+        session.audio_ctx = build_audio_vae_step_ctx(&engine)?;
+    }
+
     // 4. Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order.
     let mut plan = Ref2VaPackedPlan::build(
         &token_tags,
@@ -3544,10 +3569,23 @@ pub fn execute_minimax_h3_on_session(
             if cancel_token.load(Ordering::Acquire) {
                 return Err(ModelError::Cancelled);
             }
-            let v_f32 = device_ctx.to_host_f32(&denoise.target_video)?;
-            let a_f32 = device_ctx.to_host_f32(&denoise.target_audio)?;
             let a_rows = denoise.target_audio.dim(0)?;
             let a_cols = denoise.target_audio.dim(1)?;
+            let (v_f32, a_f32) = match rank0_guard.pipeline().with_cached_ctx_mut(|c| {
+                Ok((
+                    c.to_host_f32(&denoise.target_video)?,
+                    c.to_host_f32(&denoise.target_audio)?,
+                ))
+            }) {
+                Some(res) => res?,
+                None => {
+                    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096)?;
+                    (
+                        dl_ctx.to_host_f32(&denoise.target_video)?,
+                        dl_ctx.to_host_f32(&denoise.target_audio)?,
+                    )
+                }
+            };
             drop(denoise);
             (v_f32, a_f32, a_rows, a_cols)
         }
@@ -3584,8 +3622,7 @@ pub fn execute_minimax_h3_on_session(
         unpatchify_video_latents(&target_video_packed_f32, v_channels, f_lat, h_lat, w_lat)
             .map_err(|e| ModelError::Execution(format!("unpatchify_video_latents failed: {e}")))?;
 
-    drop(device_ctx);
-    if eff_req.steppe_upscale.is_some() {
+    if eff_req.steppe_upscale.is_some() || low_vram_budget {
         session.pipeline.clear_cached_ctx();
         engine.release_ephemeral_buffers();
     }
