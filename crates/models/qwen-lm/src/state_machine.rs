@@ -1500,10 +1500,15 @@ impl DecodeStateMachine {
         let mut used_ff_tokens = false;
         let (masks, valid_grammar_draft_prefix) = if let Some(ref mut g) = self.grammar {
             let ff = g.compute_ff_tokens();
-            if !ff.is_empty() {
-                let requested = if effective_drafts.is_empty() { max_k } else { effective_drafts.len() };
-                effective_drafts = ff.into_iter().take(requested).collect();
+            if !ff.is_empty() && !effective_drafts.is_empty() {
+                let take = ff.len().min(effective_drafts.len());
+                effective_drafts.truncate(take);
+                effective_drafts.copy_from_slice(&ff[..take]);
                 used_ff_tokens = true;
+            } else if !ff.is_empty() {
+                // No proposed draft. The grammar can still force an entire prefix.
+                effective_drafts.extend(ff.into_iter().take(max_k));
+                used_ff_tokens = !effective_drafts.is_empty();
             }
             g.compute_tentative_draft_masks(&effective_drafts)?
         } else {
