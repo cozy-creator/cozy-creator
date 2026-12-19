@@ -6,17 +6,19 @@
 //!      - Starts two isolated Calcifer homes (`peer_a` & `peer_b`, ephemeral loopback ports,
 //!        never setting `COZY_HOME`).
 //!      - `peer_b`: `cozy machine share --tier vault --json` -> single-use pairing token.
-//!      - `peer_a`: `cozy machine join --token-file <tok> --name peer_b --json`.
-//!      - `peer_a`: creates encrypted `_journey_zk_src` with unique canary text node and runs
-//!        `cozy vault sync peer_b --json`.
-//!      - Scans `peer_b`'s entire home directory on disk and asserts **ZERO plaintext occurrences**
-//!        of the canary anywhere on `peer_b`!
-//!      - `peer_a`: runs `cozy vault clone peer_b <vault_id> <dest> --passphrase-file <pass> --json`
-//!        and verifies identical node content & SHA-256 digest!
+//!      - `peer_a`: `cozy machine join --token-file <tok> --name peer-b --json`.
+//!      - `peer_a`: creates encrypted `_journey_zk_src` with BOTH a unique canary text node AND
+//!        a real imported binary PNG media take (`zk_media.1`), then runs `cozy vault sync peer-b --json`.
+//!      - Scans `peer_b`'s entire home directory on disk and asserts **ZERO plaintext canary OR
+//!        raw binary media leaks** anywhere on `peer_b`!
+//!      - Removes the original local project, runs `cozy vault clone peer-b <vault_id> <dest> --passphrase-file <pass> --json`,
+//!        and verifies exact **SHA-256 parity of the YAML, take metadata, AND binary media blob**!
 //! - **J7b (`gpu`):**
-//!   - Runs `cozy machine show` + `logs`, hot-swaps via `cozy machine update <machine>` when
-//!     `--swap-engine` or `--swap-strassen` is provided, verifies `ready`, and executes an
-//!     immediate post-swap real GPU render verified via `strassen-media`.
+//!   - Requires `--swap-engine` and/or `--swap-strassen` (NEVER passes with `swapped=false`),
+//!     records worker versions/digests before & after `cozy machine update`, verifies `ready`,
+//!     and executes an immediate post-swap real GPU render verified via `strassen-media`.
+use std::path::Path;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -25,7 +27,7 @@ use crate::{
         CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, random_hex,
         scan_dir_for_plaintext,
     },
-    journeys::{require_gpu_machine, resolve_take_file},
+    journeys::{require_gpu_machine, resolve_take_details},
     media::verify_image,
 };
 
@@ -37,20 +39,25 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     let machines = listed
         .get("machines")
         .and_then(Value::as_array)
-        .ok_or_else(|| JourneyError::Assertion(format!("machine ls missing machines array: {listed}")))?;
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!("machine ls missing machines array: {listed}"))
+        })?;
     let has_local = machines
         .iter()
         .any(|m| m.get("name").and_then(Value::as_str) == Some("local"));
     if has_local {
         let _ = runner.run_raw("machine show local", &["machine", "show", "local", "--json"], &cwd)?;
-        let _ = runner.run_raw("machine logs local", &["machine", "logs", "local", "--lines", "20"], &cwd)?;
+        let _ = runner.run_raw(
+            "machine logs local",
+            &["machine", "logs", "local", "--lines", "20"],
+            &cwd,
+        )?;
     }
 
-    // 2. Two-Calcifer zero-knowledge VaultPeer sync & clone.
-    let peer_a = IsolatedHome::start(&config.cozy_bin, false)?;
+    // 2. Two-Calcifer zero-knowledge VaultPeer sync & clone (YAML + take metadata + binary media blob).
+    let peer_a = IsolatedHome::start(&config.cozy_bin)?;
     let peer_b = IsolatedHome::start_with_config(
         &config.cozy_bin,
-        false,
         Some("[machine]\nvault_enabled = true\n"),
     )?;
     let runner_a = CozyRunner::new(peer_a.env());
@@ -65,7 +72,9 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         .get("token")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| JourneyError::Assertion(format!("machine share missing token: {shared}")))?;
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!("machine share missing token: {shared}"))
+        })?;
     let token_file = peer_a.path().join("peer_b_token.txt");
     std::fs::write(&token_file, token)?;
 
@@ -89,11 +98,18 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     }
 
     let mut src_proj = ScratchProject::allocate("j7a_zk_src", peer_a.env(), config.keep_on_failure)?;
-    let mut clone_proj = ScratchProject::allocate("j7a_zk_clone", peer_a.env(), config.keep_on_failure)?;
+    let mut clone_proj =
+        ScratchProject::allocate("j7a_zk_clone", peer_a.env(), config.keep_on_failure)?;
     let pass_text = format!("cozy-j7a-zk-{}", random_hex(8));
     let pass_file = src_proj.write_support_file("pass.txt", &pass_text)?;
     let clone_pass_file = clone_proj.write_support_file("pass.txt", &pass_text)?;
     let canary = format!("COZY_VAULT_PEER_ZERO_KNOWLEDGE_CANARY_{}", random_hex(10));
+
+    // Create a unique non-blank 64x64 binary PNG media asset outside the project directory.
+    let (png_bytes, media_canary_slice) = build_unique_test_png()?;
+    let original_png_sha256 = hex::encode(Sha256::digest(&png_bytes));
+    let src_png_path = src_proj.support_dir.join("zk_media.png");
+    std::fs::write(&src_png_path, &png_bytes)?;
 
     runner_a.run_json(
         "peer_a: create encrypted source project",
@@ -108,22 +124,42 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &src_proj.support_dir,
     )?;
 
-    let node_yaml = format!(
-        "zk_note:\n  kind: text\n  text: \"{canary}\"\n"
+    let nodes_yaml = format!(
+        "zk_note:\n  kind: text\n  text: \"{canary}\"\nzk_media:\n  kind: image\n  takes:\n    - file: \"{}\"\n",
+        src_png_path.display()
     );
     runner_a.run_ok_stdin(
-        "peer_a: apply canary node",
+        "peer_a: apply canary text node and binary media take",
         &["apply", "-f", "-"],
         &src_proj.path,
-        &node_yaml,
-    )?;
-    let src_nodes = runner_a.run_json(
-        "peer_a: get source nodes",
-        &["get", "--all", "--json"],
-        &src_proj.path,
+        &nodes_yaml,
     )?;
 
-    // Sync encrypted CRDT deltas + blobs to peer-b.
+    // Capture source YAML, take metadata, and raw binary media blob SHA-256 before sync.
+    let src_yaml_rec = runner_a.run_ok(
+        "peer_a: read source YAML",
+        &["get", "zk_note", "zk_media"],
+        &src_proj.path,
+    )?;
+    let src_yaml_sha256 = hex::encode(Sha256::digest(src_yaml_rec.stdout.as_bytes()));
+    let src_nodes = runner_a.run_json(
+        "peer_a: get source nodes full",
+        &["get", "--all", "--full", "--json"],
+        &src_proj.path,
+    )?;
+    let src_take = resolve_take_details(&runner_a, &src_proj.path, "zk_media", 1)?;
+    let (_, src_img_metrics) =
+        verify_image(&src_take.path, 64, 64, 5.0).map_err(JourneyError::Assertion)?;
+    let src_blob_bytes = std::fs::read(&src_take.path)?;
+    let src_blob_sha256 = hex::encode(Sha256::digest(&src_blob_bytes));
+    if src_blob_sha256 != original_png_sha256 {
+        return Err(JourneyError::Assertion(format!(
+            "imported zk_media.1 blob SHA-256 mismatch: imported={src_blob_sha256} != original={original_png_sha256}"
+        )));
+    }
+    let src_take_meta_sha256 = canonical_take_meta_sha256(&src_take.take)?;
+
+    // Sync encrypted CRDT deltas + encrypted media blobs to peer-b.
     let synced = runner_a.run_json(
         "peer_a: vault sync peer-b",
         &["vault", "sync", "peer-b", "--json"],
@@ -133,14 +169,22 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         .get("vault_id")
         .and_then(Value::as_str)
         .filter(|s| s.len() == 64)
-        .ok_or_else(|| JourneyError::Assertion(format!("vault sync missing 64-hex vault_id: {synced}")))?
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!("vault sync missing 64-hex vault_id: {synced}"))
+        })?
         .to_owned();
 
-    // Verify ZERO plaintext canary bytes anywhere on peer-b's storage!
-    let leaked = scan_dir_for_plaintext(peer_b.path(), canary.as_bytes())?;
-    if !leaked.is_empty() {
+    // Verify ZERO plaintext canary OR raw binary media bytes anywhere on peer-b's storage!
+    let leaked_text = scan_dir_for_plaintext(peer_b.path(), canary.as_bytes())?;
+    if !leaked_text.is_empty() {
         return Err(JourneyError::Assertion(format!(
-            "ZERO-KNOWLEDGE VIOLATION: peer-b holds plaintext canary in {leaked:?}"
+            "ZERO-KNOWLEDGE VIOLATION: peer-b holds plaintext text canary in {leaked_text:?}"
+        )));
+    }
+    let leaked_media = scan_dir_for_plaintext(peer_b.path(), &media_canary_slice)?;
+    if !leaked_media.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "ZERO-KNOWLEDGE VIOLATION: peer-b holds unencrypted media bytes in {leaked_media:?}"
         )));
     }
 
@@ -149,7 +193,8 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     src_proj.mark_succeeded();
     drop(src_proj);
 
-    // Clone back from peer-b into a fresh scratch directory and verify exact content + digest parity.
+    // Clone back from peer-b into a fresh scratch directory and verify exact parity of YAML,
+    // take metadata, AND binary media blob!
     runner_a.run_json(
         "peer_a: vault clone from peer-b",
         &[
@@ -164,9 +209,16 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         ],
         &clone_proj.support_dir,
     )?;
+
+    let cloned_yaml_rec = runner_a.run_ok(
+        "peer_a: read cloned YAML",
+        &["get", "zk_note", "zk_media"],
+        &clone_proj.path,
+    )?;
+    let cloned_yaml_sha256 = hex::encode(Sha256::digest(cloned_yaml_rec.stdout.as_bytes()));
     let cloned_nodes = runner_a.run_json(
-        "peer_a: get cloned nodes",
-        &["get", "--all", "--json"],
+        "peer_a: get cloned nodes full",
+        &["get", "--all", "--full", "--json"],
         &clone_proj.path,
     )?;
 
@@ -180,13 +232,32 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         .unwrap_or_default();
     if src_text != canary || cloned_text != canary {
         return Err(JourneyError::Assertion(format!(
-            "vault clone content mismatch: src={src_text:?}, cloned={cloned_text:?}"
+            "vault clone text content mismatch: src={src_text:?}, cloned={cloned_text:?}"
         )));
     }
-    let src_digest = hex::encode(Sha256::digest(src_text.as_bytes()));
-    let cloned_digest = hex::encode(Sha256::digest(cloned_text.as_bytes()));
-    if src_digest != cloned_digest {
-        return Err(JourneyError::Assertion("SHA-256 digest mismatch after vault clone".into()));
+    if src_yaml_sha256 != cloned_yaml_sha256 {
+        return Err(JourneyError::Assertion(format!(
+            "vault clone YAML SHA-256 mismatch: src={src_yaml_sha256} != cloned={cloned_yaml_sha256}\nsrc_yaml:\n{}\ncloned_yaml:\n{}",
+            src_yaml_rec.stdout, cloned_yaml_rec.stdout
+        )));
+    }
+
+    let cloned_take = resolve_take_details(&runner_a, &clone_proj.path, "zk_media", 1)?;
+    let (_, cloned_img_metrics) =
+        verify_image(&cloned_take.path, 64, 64, 5.0).map_err(JourneyError::Assertion)?;
+    let cloned_take_meta_sha256 = canonical_take_meta_sha256(&cloned_take.take)?;
+    if src_take_meta_sha256 != cloned_take_meta_sha256 {
+        return Err(JourneyError::Assertion(format!(
+            "vault clone take metadata SHA-256 mismatch: src={src_take_meta_sha256} != cloned={cloned_take_meta_sha256} (src={}, cloned={})",
+            src_take.take, cloned_take.take
+        )));
+    }
+    let cloned_blob_bytes = std::fs::read(&cloned_take.path)?;
+    let cloned_blob_sha256 = hex::encode(Sha256::digest(&cloned_blob_bytes));
+    if cloned_blob_sha256 != src_blob_sha256 || cloned_blob_sha256 != original_png_sha256 {
+        return Err(JourneyError::Assertion(format!(
+            "vault clone binary media blob SHA-256 mismatch: cloned={cloned_blob_sha256}, src={src_blob_sha256}, original={original_png_sha256}"
+        )));
     }
 
     clone_proj.mark_succeeded();
@@ -197,14 +268,30 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     Ok(json!({
         "machines_listed": machines.len(),
         "vault_id": vault_id,
-        "peer_b_plaintext_leaks": 0,
-        "cloned_sha256": cloned_digest,
+        "peer_b_plaintext_text_leaks": 0,
+        "peer_b_plaintext_media_leaks": 0,
+        "yaml_sha256": cloned_yaml_sha256,
+        "take_meta_sha256": cloned_take_meta_sha256,
+        "media_blob_sha256": cloned_blob_sha256,
+        "media_blob_bytes": cloned_blob_bytes.len(),
+        "src_image": src_img_metrics,
+        "cloned_image": cloned_img_metrics,
     }))
 }
 
 pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
+    if config.swap_engine.is_none() && config.swap_strassen.is_none() {
+        return Err(JourneyError::Assertion(
+            "J7b requires --swap-engine <VERSION|PATH> and/or --swap-strassen <TAG|PATH>; refusing to pass J7b without executing a real hot-swap".into(),
+        ));
+    }
+
     let machine = require_gpu_machine(config);
-    let mut scratch = ScratchProject::allocate("j7b_hotswap", runner.env().clone(), config.keep_on_failure)?;
+    let mut scratch = ScratchProject::allocate(
+        "j7b_hotswap",
+        runner.env().clone(),
+        config.keep_on_failure,
+    )?;
     let proj_str = scratch.path.to_string_lossy().into_owned();
     let pass = scratch.write_support_file("pass.txt", &format!("cozy-j7b-{}", random_hex(8)))?;
 
@@ -232,21 +319,26 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &scratch.path,
     )?;
 
-    let mut swapped = false;
-    if config.swap_engine.is_some() || config.swap_strassen.is_some() {
-        let mut args: Vec<String> = vec!["machine".into(), "update".into(), machine.clone()];
-        if let Some(eng) = &config.swap_engine {
-            args.push("--engine".into());
-            args.push(eng.clone());
-        }
-        if let Some(strassen) = &config.swap_strassen {
-            args.push("--strassen".into());
-            args.push(strassen.clone());
-        }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        runner.run_ok("hot-swap machine update", &arg_refs, &scratch.path)?;
-        swapped = true;
+    let candidate_engine_sha256 = config
+        .swap_engine
+        .as_deref()
+        .and_then(|p| hash_if_local_file(Path::new(p)));
+    let candidate_strassen_sha256 = config
+        .swap_strassen
+        .as_deref()
+        .and_then(|p| hash_if_local_file(Path::new(p)));
+
+    let mut args: Vec<String> = vec!["machine".into(), "update".into(), machine.clone()];
+    if let Some(eng) = &config.swap_engine {
+        args.push("--engine".into());
+        args.push(eng.clone());
     }
+    if let Some(strassen) = &config.swap_strassen {
+        args.push("--strassen".into());
+        args.push(strassen.clone());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    runner.run_ok("hot-swap machine update", &arg_refs, &scratch.path)?;
 
     let after = runner.run_json(
         "machine show after swap",
@@ -275,16 +367,81 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &["render", "post_swap", "--on", &machine, "--json"],
         &scratch.path,
     )?;
-    let (img_path, img_sha) = resolve_take_file(runner, &scratch.path, "post_swap", 1)?;
-    let (_, metrics) = verify_image(&img_path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
+    let post = resolve_take_details(runner, &scratch.path, "post_swap", 1)?;
+    let (_, metrics) = verify_image(&post.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
 
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
-        "swapped": swapped,
+        "swapped": true,
+        "swap_engine": config.swap_engine,
+        "swap_strassen": config.swap_strassen,
+        "candidate_engine_sha256": candidate_engine_sha256,
+        "candidate_strassen_sha256": candidate_strassen_sha256,
         "state_before": before.get("state"),
+        "version_before": before.pointer("/status/version"),
+        "executor_before": before.pointer("/status/node/executor_sha256"),
         "state_after": after.get("state"),
-        "post_swap_sha256": img_sha,
+        "version_after": after.pointer("/status/version"),
+        "executor_after": after.pointer("/status/node/executor_sha256"),
+        "post_swap_sha256": post.sha256,
         "post_swap_image": metrics,
     }))
+}
+
+/// Build a unique non-blank 64x64 RGB PNG image plus a 32-byte raw slice from its payload
+/// to verify zero plaintext media leaks on `peer_b`.
+fn build_unique_test_png() -> Result<(Vec<u8>, Vec<u8>), JourneyError> {
+    let width = 64u32;
+    let height = 64u32;
+    let mut salt = [0u8; 32];
+    if getrandom::fill(&mut salt).is_err() {
+        for (idx, b) in salt.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_mul(37).wrapping_add(13);
+        }
+    }
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let s = salt[((y * width + x) as usize) % salt.len()];
+            let r = ((x * 4) as u8).wrapping_add(s);
+            let g = ((y * 4) as u8).wrapping_add(s.rotate_left(3));
+            let b = (((x ^ y) * 3) as u8).wrapping_add(s.rotate_right(2));
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
+    let png = strassen_media::encode_png_rgb(&rgb, width, height)
+        .map_err(|e| JourneyError::Assertion(format!("failed to encode J7a test PNG: {e}")))?;
+    if png.len() < 96 {
+        return Err(JourneyError::Assertion(format!(
+            "encoded J7a test PNG unexpectedly tiny ({} bytes)",
+            png.len()
+        )));
+    }
+    let mid = png.len() / 2;
+    let slice = png[mid.saturating_sub(16)..mid.saturating_sub(16) + 32].to_vec();
+    Ok((png, slice))
+}
+
+/// Canonical SHA-256 of immutable take metadata fields (`number`, `sha256`, `file`, `width`, `height`).
+fn canonical_take_meta_sha256(take: &Value) -> Result<String, JourneyError> {
+    let canonical = json!({
+        "number": take.get("number"),
+        "sha256": take.get("sha256"),
+        "file": take.get("file"),
+        "width": take.get("width"),
+        "height": take.get("height"),
+    });
+    let bytes = serde_json::to_vec(&canonical)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn hash_if_local_file(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
 }

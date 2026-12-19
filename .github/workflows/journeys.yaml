@@ -1,17 +1,19 @@
 name: journeys
-# Real end-to-end user journeys (xs-275):
+# Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278):
 # - Nightly ($0/day on ubuntu-24.04, only when active rc/* moved): CLI CPU journeys (J1, J2, J7a)
-#   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with screenshot gallery upload.
-# - Manual workflow_dispatch (`scope=gpu|all`, `sku`, hard `usd_cap`): rents 1 GPU pod, runs
-#   J3–J7b + UI-3/UI-4 + cozy-eval, uploads candidate.json + verdict.txt + screenshot gallery,
-#   and ALWAYS terminates the rental in an `always()` teardown step.
+#   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with canonical receipt.json + screenshots.
+# - Manual workflow_dispatch (`scope=gpu|all`, `sku`, `gpus`, hard total `usd_cap`, optional candidate
+#   release binary via `tag` / `release_binary_url`): enforces fail-closed total-cost budget, captures
+#   `rental.accepted` ID immediately before boot completes, runs J3–J7b + UI-3/UI-4 (+ optional real
+#   cozy-eval), emits canonical receipt.json bound to tested_binary_sha256 + git_sha, and verifies
+#   termination + $0.00/hr BEFORE deleting isolated home.
 on:
   schedule:
     - cron: '15 7 * * *'
   workflow_dispatch:
     inputs:
       scope:
-        description: "Journey scope to run: cpu (free), gpu (1 rented pod), or all"
+        description: "Journey scope to run: cpu (free), gpu (rented pod), or all"
         type: choice
         options:
           - cpu
@@ -19,7 +21,7 @@ on:
           - all
         default: cpu
       journeys:
-        description: "Optional comma-separated CLI journey filter (e.g. J1,J2,J7a or J3,J5)"
+        description: "Optional comma-separated CLI journey filter (e.g. J1,J2,J7a or J3,J5; marks receipt filtered=true)"
         type: string
         required: false
         default: ""
@@ -28,26 +30,49 @@ on:
         type: string
         required: false
         default: "rtx-pro-6000-blackwell"
+      gpus:
+        description: "Number of GPUs to rent for gpu/all runs (default: 2 for multi-GPU J6b interactive preemption)"
+        type: string
+        required: false
+        default: "2"
       usd_cap:
-        description: "Hard USD spend cap for GPU dispatch (refused if quote exceeds cap)"
+        description: "Hard total USD spend cap for GPU dispatch (refused if hourly_rate * max_duration_hours exceeds cap)"
         type: string
         required: false
         default: "4.00"
       verify_graph:
-        description: "Enable --verify-graph CUDA graph parity check on GPU runs"
+        description: "Require CUDA graph parity verification telemetry on GPU runs (fails closed if build/machine does not emit it)"
         type: boolean
         required: false
-        default: true
+        default: false
       run_eval:
-        description: "Run cozy-eval smoke quality/speed suite on the same GPU pod"
+        description: "Run real cozy-eval run + score suite on the same GPU pod"
         type: boolean
         required: false
         default: false
       tag:
-        description: "Optional candidate release tag (e.g. v0.29.0) to stamp into candidate.json for cozy-promote"
+        description: "Optional candidate release tag (e.g. v0.29.0) to qualify the exact published release binary"
         type: string
         required: false
         default: ""
+      release_binary_url:
+        description: "Optional direct HTTPS URL to a candidate release cozy tarball (.tar.gz) or binary to test"
+        type: string
+        required: false
+        default: ""
+      release_binary_sha256:
+        description: "Optional expected SHA-256 of release_binary_url (tarball or binary) for fail-closed verification"
+        type: string
+        required: false
+        default: ""
+      build_profile:
+        description: "Cargo build profile when not testing a release binary (release, rc-dev, or debug)"
+        type: choice
+        options:
+          - rc-dev
+          - release
+          - debug
+        default: rc-dev
 
 concurrency:
   group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ github.ref }}
@@ -124,31 +149,112 @@ jobs:
           install: false
       - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build web/app, cozy binary, and cozy-journeys
+      - name: Prepare pinned encrypted filesystem helper & verify FUSE
         run: |
-          pnpm --dir web/app install --frozen-lockfile
-          pnpm --dir web/app build
-          cargo build --locked --bin cozy --bin cozy-journeys
+          set -euo pipefail
+          [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner"; exit 1; }
+          command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
+            || { echo "::error::fusermount/fusermount3 unavailable on runner"; exit 1; }
+          python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+      - name: Resolve candidate cozy binary and build cozy-journeys
+        id: bin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || '' }}
+          RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
+          RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
+          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+        run: |
+          set -euo pipefail
+          CAND_DIR="$RUNNER_TEMP/candidate-bin"
+          mkdir -p "$CAND_DIR"
+          if [ -n "$RELEASE_BINARY_URL" ]; then
+            echo "Downloading candidate release binary from $RELEASE_BINARY_URL"
+            curl -fsSL "$RELEASE_BINARY_URL" -o "$CAND_DIR/download"
+            if [ -n "$RELEASE_BINARY_SHA256" ]; then
+              got_sha=$(sha256sum "$CAND_DIR/download" | awk '{print $1}')
+              [ "${got_sha,,}" = "${RELEASE_BINARY_SHA256,,}" ] \
+                || { echo "::error::release_binary_url sha256 mismatch ($got_sha != $RELEASE_BINARY_SHA256)"; exit 1; }
+            fi
+            if tar -tzf "$CAND_DIR/download" >/dev/null 2>&1; then
+              tar -xzf "$CAND_DIR/download" -C "$CAND_DIR"
+              COZY_BIN=$(find "$CAND_DIR" -maxdepth 3 -type f -name cozy | head -n 1)
+            else
+              mv "$CAND_DIR/download" "$CAND_DIR/cozy"
+              COZY_BIN="$CAND_DIR/cozy"
+            fi
+            [ -n "$COZY_BIN" ] && [ -f "$COZY_BIN" ] || { echo "::error::could not locate cozy binary in release_binary_url"; exit 1; }
+            chmod +x "$COZY_BIN"
+            "$COZY_BIN" --version
+            cargo build --locked --bin cozy-journeys
+            JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+          elif [ -n "$TAG" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Downloading exact candidate release binary for tag $TAG"
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -D "$CAND_DIR" --clobber
+            if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$CAND_DIR" --clobber 2>/dev/null && [ -s "$CAND_DIR/SHA256SUMS" ]; then
+              sums_file="$CAND_DIR/SHA256SUMS"
+            else
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D "$CAND_DIR" --clobber
+              sums_file="$CAND_DIR/sha256.sum"
+            fi
+            expected_tgz=$(awk '$2 == "cozy-x86_64-unknown-linux-gnu.tar.gz" || $2 == "*cozy-x86_64-unknown-linux-gnu.tar.gz" {print tolower($1); exit}' "$sums_file")
+            got_tgz=$(sha256sum "$CAND_DIR/cozy-x86_64-unknown-linux-gnu.tar.gz" | awk '{print tolower($1)}')
+            [ -n "$expected_tgz" ] && [ "$got_tgz" = "$expected_tgz" ] \
+              || { echo "::error::release tarball sha256 mismatch ($got_tgz != ${expected_tgz:-missing})"; exit 1; }
+            tar -xzf "$CAND_DIR/cozy-x86_64-unknown-linux-gnu.tar.gz" -C "$CAND_DIR"
+            COZY_BIN="$CAND_DIR/cozy-x86_64-unknown-linux-gnu/cozy"
+            chmod +x "$COZY_BIN"
+            "$COZY_BIN" --version
+            cargo build --locked --bin cozy-journeys
+            JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+          else
+            pnpm --dir web/app install --frozen-lockfile
+            pnpm --dir web/app build
+            case "$BUILD_PROFILE" in
+              release)
+                cargo build --locked --release --bin cozy --bin cozy-journeys
+                COZY_BIN="$PWD/target/release/cozy"
+                JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
+                ;;
+              rc-dev)
+                cargo build --locked --profile rc-dev --bin cozy --bin cozy-journeys
+                COZY_BIN="$PWD/target/rc-dev/cozy"
+                JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
+                ;;
+              *)
+                cargo build --locked --bin cozy --bin cozy-journeys
+                COZY_BIN="$PWD/target/debug/cozy"
+                JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+                ;;
+            esac
+          fi
+          echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
+          echo "journeys_bin=$JOURNEYS_BIN" >> "$GITHUB_OUTPUT"
+          echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: Run real CPU CLI journeys (J1, J2, J7a)
         env:
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
+          JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cli-artifacts"
-          args=(--scope cpu --isolated-home --cozy-bin "$PWD/target/debug/cozy" --artifacts "$RUNNER_TEMP/cli-artifacts")
+          resolved_sha=$(git rev-parse HEAD)
+          args=(--scope cpu --isolated-home --cozy-bin "$COZY_BIN" --git-sha "$resolved_sha" --artifacts "$RUNNER_TEMP/cli-artifacts")
           if [ -n "$JOURNEY_FILTER" ]; then
             args+=(--journey "$JOURNEY_FILTER")
           fi
-          ./target/debug/cozy-journeys "${args[@]}"
+          "$JOURNEYS_BIN" "${args[@]}"
       - name: Stamp candidate metadata
         if: always()
         env:
+          COZY_SHA: ${{ steps.bin.outputs.cozy_sha }}
           TAG: ${{ inputs.tag || '' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cli-artifacts"
-          cozy_sha=$(sha256sum "$PWD/target/debug/cozy" | awk '{print $1}')
-          jq -n --arg sha "$cozy_sha" --arg commit "$GITHUB_SHA" --arg tag "$TAG" --arg scope "cpu" \
+          resolved_sha=$(git rev-parse HEAD)
+          jq -n --arg sha "$COZY_SHA" --arg commit "$resolved_sha" --arg tag "$TAG" --arg scope "cpu" \
             '{cozy_sha256: $sha, commit: $commit, tag: $tag, scope: $scope}' \
             > "$RUNNER_TEMP/cli-artifacts/candidate.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -175,16 +281,85 @@ jobs:
           package-json-file: web/app/package.json
           install: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build web/app and cozy binary
+      - name: Prepare pinned encrypted filesystem helper & verify FUSE
         run: |
-          pnpm --dir web/app install --frozen-lockfile
-          pnpm --dir web/app build
-          cargo build --locked --bin cozy
+          set -euo pipefail
+          [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner"; exit 1; }
+          command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
+            || { echo "::error::fusermount/fusermount3 unavailable on runner"; exit 1; }
+          python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+      - name: Resolve candidate cozy binary
+        id: bin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || '' }}
+          RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
+          RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
+          BUILD_PROFILE: ${{ inputs.build_profile || 'debug' }}
+        run: |
+          set -euo pipefail
+          CAND_DIR="$RUNNER_TEMP/candidate-bin"
+          mkdir -p "$CAND_DIR"
+          if [ -n "$RELEASE_BINARY_URL" ]; then
+            curl -fsSL "$RELEASE_BINARY_URL" -o "$CAND_DIR/download"
+            if [ -n "$RELEASE_BINARY_SHA256" ]; then
+              got_sha=$(sha256sum "$CAND_DIR/download" | awk '{print $1}')
+              [ "${got_sha,,}" = "${RELEASE_BINARY_SHA256,,}" ] \
+                || { echo "::error::release_binary_url sha256 mismatch ($got_sha != $RELEASE_BINARY_SHA256)"; exit 1; }
+            fi
+            if tar -tzf "$CAND_DIR/download" >/dev/null 2>&1; then
+              tar -xzf "$CAND_DIR/download" -C "$CAND_DIR"
+              COZY_BIN=$(find "$CAND_DIR" -maxdepth 3 -type f -name cozy | head -n 1)
+            else
+              mv "$CAND_DIR/download" "$CAND_DIR/cozy"
+              COZY_BIN="$CAND_DIR/cozy"
+            fi
+            chmod +x "$COZY_BIN"
+            "$COZY_BIN" --version
+          elif [ -n "$TAG" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -D "$CAND_DIR" --clobber
+            if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$CAND_DIR" --clobber 2>/dev/null && [ -s "$CAND_DIR/SHA256SUMS" ]; then
+              sums_file="$CAND_DIR/SHA256SUMS"
+            else
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D "$CAND_DIR" --clobber
+              sums_file="$CAND_DIR/sha256.sum"
+            fi
+            expected_tgz=$(awk '$2 == "cozy-x86_64-unknown-linux-gnu.tar.gz" || $2 == "*cozy-x86_64-unknown-linux-gnu.tar.gz" {print tolower($1); exit}' "$sums_file")
+            got_tgz=$(sha256sum "$CAND_DIR/cozy-x86_64-unknown-linux-gnu.tar.gz" | awk '{print tolower($1)}')
+            [ -n "$expected_tgz" ] && [ "$got_tgz" = "$expected_tgz" ] \
+              || { echo "::error::release tarball sha256 mismatch ($got_tgz != ${expected_tgz:-missing})"; exit 1; }
+            tar -xzf "$CAND_DIR/cozy-x86_64-unknown-linux-gnu.tar.gz" -C "$CAND_DIR"
+            COZY_BIN="$CAND_DIR/cozy-x86_64-unknown-linux-gnu/cozy"
+            chmod +x "$COZY_BIN"
+            "$COZY_BIN" --version
+          else
+            pnpm --dir web/app install --frozen-lockfile
+            pnpm --dir web/app build
+            case "$BUILD_PROFILE" in
+              release)
+                cargo build --locked --release --bin cozy
+                COZY_BIN="$PWD/target/release/cozy"
+                ;;
+              rc-dev)
+                cargo build --locked --profile rc-dev --bin cozy
+                COZY_BIN="$PWD/target/rc-dev/cozy"
+                ;;
+              *)
+                cargo build --locked --bin cozy
+                COZY_BIN="$PWD/target/debug/cozy"
+                ;;
+            esac
+          fi
+          echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
+          echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: Install web/journeys and Chromium
         run: |
           pnpm --dir web/journeys install
           pnpm --dir web/journeys exec playwright install chromium --with-deps
       - name: Start isolated Calcifer and run UI-1, UI-2, UI-5
+        env:
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
+          COZY_SHA: ${{ steps.bin.outputs.cozy_sha }}
         run: |
           set -euo pipefail
           ISO_HOME=$(mktemp -d)
@@ -194,7 +369,6 @@ jobs:
           export XDG_CACHE_HOME="$ISO_HOME/cache"
           export XDG_CONFIG_HOME="$ISO_HOME/config"
           unset COZY_HOME || true
-          export COZY_BIN="$PWD/target/debug/cozy"
           OPEN_JSON=$("$COZY_BIN" open --port 18818 --json)
           UI_URL=$(jq -r '.url' <<< "$OPEN_JSON")
           echo "Live isolated Calcifer UI URL: $UI_URL"
@@ -208,7 +382,43 @@ jobs:
           trap cleanup EXIT
           export COZY_UI_URL="${UI_URL%/}"
           export COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/ui-artifacts"
+          set +e
           pnpm --dir web/journeys test:cpu
+          pw_exit=$?
+          set -e
+
+          resolved_sha=$(git rev-parse HEAD)
+          verdict="FAIL"
+          if [ "$pw_exit" -eq 0 ]; then
+            verdict="PASS"
+          fi
+          cells_json="[]"
+          if [ -f "$RUNNER_TEMP/ui-artifacts/playwright-report.json" ]; then
+            cells_json=$(jq -c '
+              [ .. | objects | select(has("title") and has("ok")) | select(.ok == true)
+                | (.title | capture("(?<cell>UI-[0-9]+)") | .cell) ]
+              | unique
+            ' "$RUNNER_TEMP/ui-artifacts/playwright-report.json")
+          fi
+          echo "$verdict" > "$RUNNER_TEMP/ui-artifacts/verdict.txt"
+          jq -n \
+            --arg schema "cozy.journey-receipt/1" \
+            --arg verdict "$verdict" \
+            --arg git_sha "$resolved_sha" \
+            --arg tested_binary_sha256 "$COZY_SHA" \
+            --arg scope "cpu" \
+            --argjson filtered false \
+            --argjson completed_cells "$cells_json" \
+            '{
+              schema: $schema,
+              verdict: $verdict,
+              git_sha: $git_sha,
+              tested_binary_sha256: $tested_binary_sha256,
+              scope: $scope,
+              filtered: $filtered,
+              completed_cells: $completed_cells
+            }' > "$RUNNER_TEMP/ui-artifacts/receipt.json"
+          exit "$pw_exit"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -234,50 +444,240 @@ jobs:
           install: false
       - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build cozy, cozy-journeys, and web/app
+      - name: Prepare pinned encrypted filesystem helper & verify FUSE before rent
         run: |
-          pnpm --dir web/app install --frozen-lockfile
-          pnpm --dir web/app build
-          cargo build --locked --profile rc-dev --bin cozy --bin cozy-journeys --bin cozy-eval
+          set -euo pipefail
+          [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner; refusing to rent paid GPU pod"; exit 1; }
+          command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
+            || { echo "::error::fusermount/fusermount3 unavailable on runner; refusing to rent paid GPU pod"; exit 1; }
+          python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+      - name: Resolve candidate cozy binary and build journey harnesses
+        id: bin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || '' }}
+          RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
+          RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
+          BUILD_PROFILE: ${{ inputs.build_profile || 'rc-dev' }}
+        run: |
+          set -euo pipefail
+          CAND_DIR="$RUNNER_TEMP/candidate-bin"
+          mkdir -p "$CAND_DIR"
+          if [ -n "$RELEASE_BINARY_URL" ]; then
+            echo "Downloading candidate release binary from $RELEASE_BINARY_URL"
+            curl -fsSL "$RELEASE_BINARY_URL" -o "$CAND_DIR/download"
+            if [ -n "$RELEASE_BINARY_SHA256" ]; then
+              got_sha=$(sha256sum "$CAND_DIR/download" | awk '{print $1}')
+              [ "${got_sha,,}" = "${RELEASE_BINARY_SHA256,,}" ] \
+                || { echo "::error::release_binary_url sha256 mismatch ($got_sha != $RELEASE_BINARY_SHA256)"; exit 1; }
+            fi
+            if tar -tzf "$CAND_DIR/download" >/dev/null 2>&1; then
+              tar -xzf "$CAND_DIR/download" -C "$CAND_DIR"
+              COZY_BIN=$(find "$CAND_DIR" -maxdepth 3 -type f -name cozy | head -n 1)
+            else
+              mv "$CAND_DIR/download" "$CAND_DIR/cozy"
+              COZY_BIN="$CAND_DIR/cozy"
+            fi
+            [ -n "$COZY_BIN" ] && [ -f "$COZY_BIN" ] || { echo "::error::could not locate cozy binary in release_binary_url"; exit 1; }
+            chmod +x "$COZY_BIN"
+            "$COZY_BIN" --version
+            cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
+            JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
+            EVAL_BIN="$PWD/target/rc-dev/cozy-eval"
+          elif [ -n "$TAG" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Downloading exact candidate release binary for tag $TAG"
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -D "$CAND_DIR" --clobber
+            if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$CAND_DIR" --clobber 2>/dev/null && [ -s "$CAND_DIR/SHA256SUMS" ]; then
+              sums_file="$CAND_DIR/SHA256SUMS"
+            else
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D "$CAND_DIR" --clobber
+              sums_file="$CAND_DIR/sha256.sum"
+            fi
+            expected_tgz=$(awk '$2 == "cozy-x86_64-unknown-linux-gnu.tar.gz" || $2 == "*cozy-x86_64-unknown-linux-gnu.tar.gz" {print tolower($1); exit}' "$sums_file")
+            got_tgz=$(sha256sum "$CAND_DIR/cozy-x86_64-unknown-linux-gnu.tar.gz" | awk '{print tolower($1)}')
+            [ -n "$expected_tgz" ] && [ "$got_tgz" = "$expected_tgz" ] \
+              || { echo "::error::release tarball sha256 mismatch ($got_tgz != ${expected_tgz:-missing})"; exit 1; }
+            tar -xzf "$CAND_DIR/cozy-x86_64-unknown-linux-gnu.tar.gz" -C "$CAND_DIR"
+            COZY_BIN="$CAND_DIR/cozy-x86_64-unknown-linux-gnu/cozy"
+            chmod +x "$COZY_BIN"
+            "$COZY_BIN" --version
+            cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
+            JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
+            EVAL_BIN="$PWD/target/rc-dev/cozy-eval"
+          else
+            pnpm --dir web/app install --frozen-lockfile
+            pnpm --dir web/app build
+            case "$BUILD_PROFILE" in
+              release)
+                cargo build --locked --release --bin cozy --bin cozy-journeys --bin cozy-eval
+                COZY_BIN="$PWD/target/release/cozy"
+                JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
+                EVAL_BIN="$PWD/target/release/cozy-eval"
+                ;;
+              debug)
+                cargo build --locked --bin cozy --bin cozy-journeys --bin cozy-eval
+                COZY_BIN="$PWD/target/debug/cozy"
+                JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
+                EVAL_BIN="$PWD/target/debug/cozy-eval"
+                ;;
+              *)
+                cargo build --locked --profile rc-dev --bin cozy --bin cozy-journeys --bin cozy-eval
+                COZY_BIN="$PWD/target/rc-dev/cozy"
+                JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
+                EVAL_BIN="$PWD/target/rc-dev/cozy-eval"
+                ;;
+            esac
+          fi
           pnpm --dir web/journeys install
           pnpm --dir web/journeys exec playwright install chromium --with-deps
-      - name: Rent single GPU pod (guarded by usd_cap)
+          echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
+          echo "journeys_bin=$JOURNEYS_BIN" >> "$GITHUB_OUTPUT"
+          echo "eval_bin=$EVAL_BIN" >> "$GITHUB_OUTPUT"
+          echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - name: Rent GPU pod (fail-closed total budget & immediate rental.accepted persistence)
         id: rent
         env:
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
           SKU: ${{ inputs.sku }}
+          GPUS: ${{ inputs.gpus || '2' }}
           USD_CAP: ${{ inputs.usd_cap }}
+          JOB_TIMEOUT_MINUTES: "90"
+          SHUTDOWN_MARGIN_MINUTES: "10"
           COZY_HUB_TOKEN: ${{ secrets.COZY_HUB_TOKEN }}
         run: |
           set -euo pipefail
+          [[ "$GPUS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::gpus must be a positive integer, got '$GPUS'"; exit 1; }
+          [[ "$USD_CAP" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "::error::usd_cap must be a positive decimal USD amount, got '$USD_CAP'"; exit 1; }
+
           ISO_HOME=$(mktemp -d)
           mkdir -p "$ISO_HOME/run" "$ISO_HOME/cache" "$ISO_HOME/config" "$RUNNER_TEMP/gpu-artifacts"
+          # Persist ISO_HOME outside temp home immediately so always() teardown can ALWAYS find it.
+          printf '%s\n' "$ISO_HOME" > "$RUNNER_TEMP/gpu-iso-home.txt"
           echo "iso_home=$ISO_HOME" >> "$GITHUB_OUTPUT"
+
           export HOME="$ISO_HOME"
           export XDG_RUNTIME_DIR="$ISO_HOME/run"
           export XDG_CACHE_HOME="$ISO_HOME/cache"
           export XDG_CONFIG_HOME="$ISO_HOME/config"
           unset COZY_HOME || true
-          COZY_BIN="$PWD/target/rc-dev/cozy"
+
           "$COZY_BIN" open --port 18828 --json > "$RUNNER_TEMP/gpu-open.json"
-          # Quote check against hard USD cap before accepting rental.
-          quote_json=$("$COZY_BIN" machine rent "$SKU" --json 2>&1 || true)
-          micros=$(jq -r 'select(.quote) | .quote.usd_micros_per_hour' <<< "$quote_json" 2>/dev/null | head -n 1 || true)
-          if [ -n "$micros" ]; then
-            awk -v m="$micros" -v cap="$USD_CAP" 'BEGIN { if ((m / 1000000.0) > cap) exit 1 }' \
-              || { echo "::error::Hourly rate ($micros micros/hr) exceeds usd_cap ($USD_CAP)"; exit 1; }
+
+          # 1. Fail-closed total cost budget check BEFORE placing any paid rental order.
+          #    Invoking without --yes emits the live `rental.quote` NDJSON event and refuses without purchasing.
+          quote_json=$("$COZY_BIN" machine rent "$SKU" --gpus "$GPUS" --json 2>&1 || true)
+          micros=$(jq -Rs '
+            split("\n")
+            | map(fromjson? | select(type == "object" and .type == "rental.quote") | .quote.usd_micros_per_hour | select(type == "number" and . > 0))
+            | first // empty
+          ' <<< "$quote_json")
+          if [ -z "$micros" ]; then
+            echo "::error::Failed to parse positive usd_micros_per_hour from rental quote (fail-closed); refusing to rent."
+            echo "Quote output:"
+            echo "$quote_json"
+            exit 1
           fi
-          rented=$("$COZY_BIN" machine rent "$SKU" --yes --json | tail -n 1)
-          pod=$(jq -er '.machine.name // .name // empty' <<< "$rented")
-          echo "pod=$pod" >> "$GITHUB_OUTPUT"
-          echo "Rented GPU pod: $pod (SKU=$SKU, usd_cap=$USD_CAP)"
+          awk -v m="$micros" -v mins="$JOB_TIMEOUT_MINUTES" -v margin="$SHUTDOWN_MARGIN_MINUTES" -v cap="$USD_CAP" 'BEGIN {
+            if (m <= 0 || mins <= 0 || cap <= 0) exit 2;
+            hourly = m / 1000000.0;
+            max_hours = (mins + margin) / 60.0;
+            max_total = hourly * max_hours;
+            printf "Rental quote: %s micro-USD/hr ($%.4f/hr) * %.2fh (timeout+margin) = $%.4f max total vs usd_cap=$%.2f\n", m, hourly, max_hours, max_total, cap;
+            if (max_total > cap) exit 1;
+          }' || {
+            echo "::error::Refusing paid rental: max_total_usd exceeds usd_cap=$USD_CAP (hourly_micros=$micros, gpus=$GPUS, timeout=${JOB_TIMEOUT_MINUTES}m+${SHUTDOWN_MARGIN_MINUTES}m margin)"
+            exit 1
+          }
+
+          # 2. Stream `cozy machine rent --yes --json` line-by-line and persist `rental.accepted`
+          #    IMMEDIATELY as it arrives (BEFORE boot completes) outside `$ISO_HOME`.
+          RENTAL_STATE_FILE="$RUNNER_TEMP/rented-pod.env"
+          : > "$RENTAL_STATE_FILE"
+          FIFO="$RUNNER_TEMP/rent-stream.fifo"
+          rm -f "$FIFO"
+          mkfifo "$FIFO"
+
+          "$COZY_BIN" machine rent "$SKU" --gpus "$GPUS" --yes --json > "$FIFO" &
+          rent_pid=$!
+
+          accepted_id=""
+          accepted_name=""
+          ready_name=""
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            ev_type=$(jq -r '.type // empty' <<< "$line" 2>/dev/null || true)
+            case "$ev_type" in
+              rental.quote)
+                live_micros=$(jq -r '.quote.usd_micros_per_hour // empty' <<< "$line" 2>/dev/null || true)
+                echo "Accepted-order quote event: usd_micros_per_hour=${live_micros:-unknown}"
+                ;;
+              rental.accepted)
+                accepted_id=$(jq -r '.rental_id // empty' <<< "$line" 2>/dev/null || true)
+                accepted_name=$(jq -r '.name // empty' <<< "$line" 2>/dev/null || true)
+                {
+                  printf 'RENTAL_ID=%q\n' "${accepted_id}"
+                  printf 'POD_NAME=%q\n' "${accepted_name}"
+                  printf 'RENTAL_SKU=%q\n' "${SKU}"
+                  printf 'RENTAL_GPUS=%q\n' "${GPUS}"
+                } > "$RENTAL_STATE_FILE"
+                if [ -n "$accepted_id" ]; then
+                  echo "rental_id=$accepted_id" >> "$GITHUB_OUTPUT"
+                fi
+                if [ -n "$accepted_name" ]; then
+                  echo "pod=$accepted_name" >> "$GITHUB_OUTPUT"
+                fi
+                echo "Persisted rental.accepted immediately: rental_id=${accepted_id:-none} name=${accepted_name:-none}"
+                ;;
+              rental.ready)
+                ready_name=$(jq -r '.machine.name // .name // empty' <<< "$line" 2>/dev/null || true)
+                ready_id=$(jq -r '.machine.rental_id // .rental_id // empty' <<< "$line" 2>/dev/null || true)
+                if [ -n "$ready_id" ]; then
+                  accepted_id="$ready_id"
+                fi
+                if [ -n "$ready_name" ]; then
+                  accepted_name="$ready_name"
+                fi
+                {
+                  printf 'RENTAL_ID=%q\n' "${accepted_id}"
+                  printf 'POD_NAME=%q\n' "${accepted_name}"
+                  printf 'RENTAL_SKU=%q\n' "${SKU}"
+                  printf 'RENTAL_GPUS=%q\n' "${GPUS}"
+                } > "$RENTAL_STATE_FILE"
+                ;;
+            esac
+          done < "$FIFO"
+
+          set +e
+          wait "$rent_pid"
+          rent_exit=$?
+          set -e
+          rm -f "$FIFO"
+
+          if [ "$rent_exit" -ne 0 ]; then
+            echo "::error::cozy machine rent exited with status $rent_exit (rental_id=${accepted_id:-none}, pod=${accepted_name:-none}); teardown step will terminate any accepted order."
+            exit "$rent_exit"
+          fi
+          final_pod="${ready_name:-$accepted_name}"
+          [ -n "$final_pod" ] || { echo "::error::rental succeeded without a machine name"; exit 1; }
+          echo "pod=$final_pod" >> "$GITHUB_OUTPUT"
+          if [ -n "$accepted_id" ]; then
+            echo "rental_id=$accepted_id" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Rented GPU pod ready: $final_pod (rental_id=${accepted_id:-none}, SKU=$SKU, gpus=$GPUS, usd_cap=$USD_CAP)"
       - name: Run GPU CLI & UI journeys (J3–J7b, UI-3, UI-4)
         env:
           ISO_HOME: ${{ steps.rent.outputs.iso_home }}
           POD: ${{ steps.rent.outputs.pod }}
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
+          COZY_SHA: ${{ steps.bin.outputs.cozy_sha }}
+          JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}
+          EVAL_BIN: ${{ steps.bin.outputs.eval_bin }}
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
           VERIFY_GRAPH: ${{ inputs.verify_graph }}
           RUN_EVAL: ${{ inputs.run_eval }}
           TAG: ${{ inputs.tag || '' }}
+          SKU: ${{ inputs.sku }}
+          GPUS: ${{ inputs.gpus || '2' }}
         run: |
           set -euo pipefail
           export HOME="$ISO_HOME"
@@ -285,53 +685,189 @@ jobs:
           export XDG_CACHE_HOME="$ISO_HOME/cache"
           export XDG_CONFIG_HOME="$ISO_HOME/config"
           unset COZY_HOME || true
-          export COZY_BIN="$PWD/target/rc-dev/cozy"
           export COZY_JOURNEY_MACHINE="$POD"
           export COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/gpu-artifacts"
           UI_URL=$(jq -r '.url' "$RUNNER_TEMP/gpu-open.json")
           export COZY_UI_URL="${UI_URL%/}"
+          resolved_sha=$(git rev-parse HEAD)
 
-          args=(--scope gpu --on "$POD" --cozy-bin "$COZY_BIN" --artifacts "$RUNNER_TEMP/gpu-artifacts/cli")
+          args=(
+            --scope gpu
+            --on "$POD"
+            --cozy-bin "$COZY_BIN"
+            --swap-engine "$COZY_BIN"
+            --git-sha "$resolved_sha"
+            --artifacts "$RUNNER_TEMP/gpu-artifacts/cli"
+          )
           if [ -n "$JOURNEY_FILTER" ]; then
             args+=(--journey "$JOURNEY_FILTER")
           fi
           if [ "$VERIFY_GRAPH" = "true" ]; then
             args+=(--verify-graph)
           fi
-          ./target/rc-dev/cozy-journeys "${args[@]}"
+          "$JOURNEYS_BIN" "${args[@]}"
+
+          set +e
           pnpm --dir web/journeys test:gpu
+          pw_exit=$?
+          set -e
+
+          ui_verdict="FAIL"
+          if [ "$pw_exit" -eq 0 ]; then
+            ui_verdict="PASS"
+          fi
+          ui_cells="[]"
+          if [ -f "$RUNNER_TEMP/gpu-artifacts/playwright-report.json" ]; then
+            ui_cells=$(jq -c '
+              [ .. | objects | select(has("title") and has("ok")) | select(.ok == true)
+                | (.title | capture("(?<cell>UI-[0-9]+)") | .cell) ]
+              | unique
+            ' "$RUNNER_TEMP/gpu-artifacts/playwright-report.json")
+          fi
+          echo "$ui_verdict" > "$RUNNER_TEMP/gpu-artifacts/ui-verdict.txt"
+          jq -n \
+            --arg schema "cozy.journey-receipt/1" \
+            --arg verdict "$ui_verdict" \
+            --arg git_sha "$resolved_sha" \
+            --arg tested_binary_sha256 "$COZY_SHA" \
+            --arg scope "gpu" \
+            --argjson filtered false \
+            --argjson completed_cells "$ui_cells" \
+            '{
+              schema: $schema,
+              verdict: $verdict,
+              git_sha: $git_sha,
+              tested_binary_sha256: $tested_binary_sha256,
+              scope: $scope,
+              filtered: $filtered,
+              completed_cells: $completed_cells
+            }' > "$RUNNER_TEMP/gpu-artifacts/ui-receipt.json"
+          if [ "$pw_exit" -ne 0 ]; then
+            exit "$pw_exit"
+          fi
 
           if [ "$RUN_EVAL" = "true" ]; then
-            ./target/rc-dev/cozy-eval --help > "$RUNNER_TEMP/gpu-artifacts/cozy-eval-ready.txt"
+            "$EVAL_BIN" run \
+              --machine "$POD" \
+              --cozy-bin "$COZY_BIN" \
+              --models flux-3-klein \
+              --tracks t2i \
+              --results-dir "$RUNNER_TEMP/gpu-artifacts/eval_results"
+            "$EVAL_BIN" score \
+              --results-dir "$RUNNER_TEMP/gpu-artifacts/eval_results" \
+              --out-dir "$RUNNER_TEMP/gpu-artifacts/eval_reports" \
+              --cozy-bin "$COZY_BIN" \
+              --tracks t2i
+            [ -s "$RUNNER_TEMP/gpu-artifacts/eval_reports/scores.json" ] \
+              || { echo "::error::cozy-eval score did not produce scores.json"; exit 1; }
           fi
 
-          cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')
-          jq -n --arg sha "$cozy_sha" --arg commit "$GITHUB_SHA" --arg tag "$TAG" --arg sku "${{ inputs.sku }}" \
-            '{cozy_sha256: $sha, commit: $commit, tag: $tag, scope: "gpu", sku: $sku}' \
+          jq -n --arg sha "$COZY_SHA" --arg commit "$resolved_sha" --arg tag "$TAG" --arg sku "$SKU" --arg gpus "$GPUS" \
+            '{cozy_sha256: $sha, commit: $commit, tag: $tag, scope: "gpu", sku: $sku, gpus: ($gpus | tonumber)}' \
             > "$RUNNER_TEMP/gpu-artifacts/candidate.json"
           cp "$RUNNER_TEMP/gpu-artifacts/cli/verdict.txt" "$RUNNER_TEMP/gpu-artifacts/verdict.txt"
-      - name: Teardown rented GPU pod (always)
+      - name: Teardown rented GPU pod and verify $0.00/hr before cleanup (always)
         if: always()
         env:
-          ISO_HOME: ${{ steps.rent.outputs.iso_home }}
-          POD: ${{ steps.rent.outputs.pod }}
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
+          STEP_ISO_HOME: ${{ steps.rent.outputs.iso_home }}
+          STEP_RENTAL_ID: ${{ steps.rent.outputs.rental_id }}
+          STEP_POD: ${{ steps.rent.outputs.pod }}
+          COZY_HUB_TOKEN: ${{ secrets.COZY_HUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -n "$ISO_HOME" ]; then
-            export HOME="$ISO_HOME"
-            export XDG_RUNTIME_DIR="$ISO_HOME/run"
-            export XDG_CACHE_HOME="$ISO_HOME/cache"
-            export XDG_CONFIG_HOME="$ISO_HOME/config"
-            unset COZY_HOME || true
-            if [ -n "$POD" ]; then
-              "$PWD/target/rc-dev/cozy" machine end "$POD" --force --yes || true
-            fi
-            if [ -f "$ISO_HOME/.cozy/run/calcifer.lock.holder" ]; then
-              pid=$(jq -r '.pid // empty' "$ISO_HOME/.cozy/run/calcifer.lock.holder" || true)
-              [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
-            fi
-            rm -rf "$ISO_HOME"
+          ISO_HOME="${STEP_ISO_HOME:-}"
+          if [ -z "$ISO_HOME" ] && [ -f "$RUNNER_TEMP/gpu-iso-home.txt" ]; then
+            ISO_HOME=$(tr -d '\r\n' < "$RUNNER_TEMP/gpu-iso-home.txt")
           fi
+          if [ -z "$ISO_HOME" ] || [ ! -d "$ISO_HOME" ]; then
+            echo "No isolated home was created; nothing to tear down."
+            exit 0
+          fi
+
+          RENTAL_ID="${STEP_RENTAL_ID:-}"
+          POD_NAME="${STEP_POD:-}"
+          if [ -f "$RUNNER_TEMP/rented-pod.env" ]; then
+            # shellcheck disable=SC1090
+            source "$RUNNER_TEMP/rented-pod.env"
+          fi
+
+          export HOME="$ISO_HOME"
+          export XDG_RUNTIME_DIR="$ISO_HOME/run"
+          export XDG_CACHE_HOME="$ISO_HOME/cache"
+          export XDG_CONFIG_HOME="$ISO_HOME/config"
+          unset COZY_HOME || true
+
+          if [ -z "${COZY_BIN:-}" ] || [ ! -x "$COZY_BIN" ]; then
+            echo "::error::CRITICAL: cozy binary unavailable during teardown while ISO_HOME=$ISO_HOME exists (rental_id=${RENTAL_ID:-none}, pod=${POD_NAME:-none}); preserving ISO_HOME."
+            exit 1
+          fi
+
+          # Collect target rental ID/name plus any live rentals visible to this isolated Calcifer.
+          declare -a targets=()
+          if [ -n "${RENTAL_ID:-}" ]; then
+            targets+=("$RENTAL_ID")
+          elif [ -n "${POD_NAME:-}" ]; then
+            targets+=("$POD_NAME")
+          fi
+
+          ls_json=$("$COZY_BIN" machine ls --json 2>/dev/null || true)
+          if [ -n "$ls_json" ]; then
+            while IFS= read -r live_id; do
+              [ -n "$live_id" ] || continue
+              seen=false
+              for t in "${targets[@]}"; do
+                [ "$t" = "$live_id" ] && seen=true
+              done
+              if [ "$seen" = "false" ]; then
+                targets+=("$live_id")
+              fi
+            done < <(jq -r '.machines[]? | select(.kind == "rental" and .state != "ended") | (.rental_id // .name // empty)' <<< "$ls_json")
+          fi
+
+          # Retry `cozy machine end <id> --force --yes --json` and verify termination + $0.00/hr via `cozy machine ls --json`.
+          verified_zero=false
+          for attempt in 1 2 3; do
+            for target in "${targets[@]}"; do
+              echo "Teardown attempt $attempt: ending rental $target"
+              "$COZY_BIN" machine end "$target" --force --yes --json || echo "Warning: machine end $target attempt $attempt returned non-zero"
+            done
+            verify_json=$("$COZY_BIN" machine ls --json 2>&1 || true)
+            live_count=$(jq -r '.rentals.count // -1' <<< "$verify_json" 2>/dev/null || echo "-1")
+            live_micros=$(jq -r '.rentals.usd_micros_per_hour // -1' <<< "$verify_json" 2>/dev/null || echo "-1")
+            unanswered_count=$(jq -r '(.unanswered // []) | length' <<< "$verify_json" 2>/dev/null || echo "-1")
+            still_alive=$(jq -r --arg rid "${RENTAL_ID:-}" --arg pname "${POD_NAME:-}" '
+              [ .machines[]?
+                | select(.state != "ended")
+                | select(
+                    (.kind == "rental")
+                    or ($rid != "" and (.rental_id == $rid or .name == $rid))
+                    or ($pname != "" and (.name == $pname or .rental_id == $pname))
+                  )
+              ] | length
+            ' <<< "$verify_json" 2>/dev/null || echo "-1")
+            echo "Teardown verification attempt $attempt: live_rentals=$live_count, usd_micros_per_hour=$live_micros, unanswered=$unanswered_count, matching_alive=$still_alive"
+            if [ "$live_count" = "0" ] && [ "$live_micros" = "0" ] && [ "$unanswered_count" = "0" ] && [ "$still_alive" = "0" ]; then
+              verified_zero=true
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$verified_zero" != "true" ]; then
+            echo "::error::CRITICAL: Could not confirm termination and \$0.00/hr for rental (rental_id=${RENTAL_ID:-none}, pod=${POD_NAME:-none})! Preserving ISO_HOME=$ISO_HOME and failing teardown."
+            exit 1
+          fi
+
+          # ONLY delete isolated home AFTER termination and $0.00/hr are verified!
+          if [ -f "$ISO_HOME/.cozy/run/calcifer.lock.holder" ]; then
+            pid=$(jq -r '.pid // empty' "$ISO_HOME/.cozy/run/calcifer.lock.holder" || true)
+            [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+            sleep 1
+          fi
+          rm -rf "$ISO_HOME"
+          rm -f "$RUNNER_TEMP/gpu-iso-home.txt" "$RUNNER_TEMP/rented-pod.env"
+          echo "Verified GPU rental terminated (\$0.00/hr) and cleaned up isolated home."
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

@@ -1,5 +1,6 @@
 //! Shared zero-mock journey harness: protected-path guard, real `cozy` subprocess runner,
-//! RAII scratch project cleanup, RAII isolated Calcifer homes, and RAII GPU limit guard.
+//! RAII scratch project cleanup, RAII isolated Calcifer homes, RAII GPU limit guard, and
+//! real CUDA graph parity telemetry verification.
 use std::{
     ffi::OsStr,
     net::{Ipv4Addr, TcpListener},
@@ -10,7 +11,7 @@ use std::{
 };
 
 use jiff::Timestamp;
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::report::StepRecord;
@@ -51,8 +52,10 @@ pub struct HarnessConfig {
     pub upscale_tool: String,
     pub video_tool: String,
     pub gpu_limit: String,
+    pub interactive_sla_ms: u64,
     pub swap_engine: Option<String>,
     pub swap_strassen: Option<String>,
+    pub git_sha: Option<String>,
 }
 
 /// Compact UTC timestamp safe for filenames (`YYYYMMDDTHHMMSSZ`).
@@ -119,7 +122,6 @@ pub fn assert_scratch_project_path(path: &Path) -> Result<(), JourneyError> {
 pub struct CozyEnv {
     pub cozy_bin: PathBuf,
     pub isolated_root: Option<PathBuf>,
-    pub verify_graph: bool,
 }
 
 impl CozyEnv {
@@ -127,7 +129,6 @@ impl CozyEnv {
         Self {
             cozy_bin: config.cozy_bin.clone(),
             isolated_root,
-            verify_graph: config.verify_graph,
         }
     }
 
@@ -150,9 +151,6 @@ impl CozyEnv {
                 .env("XDG_RUNTIME_DIR", &run_dir)
                 .env("XDG_CACHE_HOME", &cache_dir)
                 .env("XDG_CONFIG_HOME", &config_dir);
-        }
-        if self.verify_graph {
-            cmd.env("COZY_VERIFY_GRAPH", "1");
         }
         cmd
     }
@@ -477,13 +475,12 @@ pub struct IsolatedHome {
 }
 
 impl IsolatedHome {
-    pub fn start(cozy_bin: &Path, verify_graph: bool) -> Result<Self, JourneyError> {
-        Self::start_with_config(cozy_bin, verify_graph, None)
+    pub fn start(cozy_bin: &Path) -> Result<Self, JourneyError> {
+        Self::start_with_config(cozy_bin, None)
     }
 
     pub fn start_with_config(
         cozy_bin: &Path,
-        verify_graph: bool,
         config_toml: Option<&str>,
     ) -> Result<Self, JourneyError> {
         let dir = tempfile::Builder::new()
@@ -498,7 +495,6 @@ impl IsolatedHome {
         let env = CozyEnv {
             cozy_bin: cozy_bin.to_path_buf(),
             isolated_root: Some(dir.path().to_path_buf()),
-            verify_graph,
         };
         let port_str = port.to_string();
         let output = env
@@ -543,11 +539,46 @@ impl Drop for IsolatedHome {
     }
 }
 
-/// RAII guard that applies `--gpu-memory-limit <limit>` on a machine and restores `off` on Drop.
+/// Read the machine's current GPU memory limit in bytes from `cozy machine show --json`
+/// (`0` means unlimited / `off`).
+pub fn read_machine_gpu_limit_bytes(
+    runner: &CozyRunner,
+    machine: &str,
+    cwd: &Path,
+    label: &str,
+) -> Result<u64, JourneyError> {
+    let shown = runner.run_json(label, &["machine", "show", machine, "--json"], cwd)?;
+    let gpus = shown
+        .pointer("/status/gpus")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!(
+                "{label}: machine {machine} status.gpus missing from machine show output: {shown}"
+            ))
+        })?;
+    if gpus.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "{label}: machine {machine} reported 0 GPUs in status.gpus"
+        )));
+    }
+    let limit = gpus
+        .iter()
+        .filter_map(|g| g.get("memory_limit_bytes").and_then(Value::as_u64))
+        .find(|&b| b > 0)
+        .unwrap_or(0);
+    Ok(limit)
+}
+
+/// RAII guard that captures a machine's **prior** `--gpu-memory-limit`, applies a new limit,
+/// and restores that exact prior limit via [`GpuLimitGuard::restore`] (with a fallback on `Drop`).
 pub struct GpuLimitGuard {
     machine: String,
+    prior_limit_bytes: u64,
+    prior_limit_arg: String,
+    applied_limit_bytes: u64,
     env: CozyEnv,
     cwd: PathBuf,
+    restored: bool,
 }
 
 impl GpuLimitGuard {
@@ -557,29 +588,279 @@ impl GpuLimitGuard {
         limit: &str,
         cwd: &Path,
     ) -> Result<Self, JourneyError> {
+        let expected_limit_bytes = if limit.eq_ignore_ascii_case("off") {
+            0
+        } else {
+            api::config::parse_size(limit).map_err(|e| {
+                JourneyError::Assertion(format!("invalid --gpu-limit {limit:?}: {e}"))
+            })?
+        };
+        let prior_limit_bytes = read_machine_gpu_limit_bytes(
+            runner,
+            machine,
+            cwd,
+            "capture prior gpu memory limit",
+        )?;
+        let prior_limit_arg = if prior_limit_bytes == 0 {
+            "off".to_owned()
+        } else {
+            format!("{prior_limit_bytes}B")
+        };
+
         runner.run_ok(
             "set gpu memory limit",
             &["machine", "update", machine, "--gpu-memory-limit", limit],
             cwd,
         )?;
+
+        let observed = read_machine_gpu_limit_bytes(
+            runner,
+            machine,
+            cwd,
+            "verify applied gpu memory limit",
+        )?;
+        if expected_limit_bytes > 0 && observed != expected_limit_bytes {
+            // Immediately try to restore prior limit before failing!
+            let _ = runner.run_raw(
+                "rollback gpu memory limit after mismatch",
+                &[
+                    "machine",
+                    "update",
+                    machine,
+                    "--gpu-memory-limit",
+                    &prior_limit_arg,
+                ],
+                cwd,
+            );
+            return Err(JourneyError::Assertion(format!(
+                "machine {machine} reported memory_limit_bytes={observed} after setting --gpu-memory-limit {limit} (expected {expected_limit_bytes})"
+            )));
+        }
+
         Ok(Self {
             machine: machine.to_owned(),
+            prior_limit_bytes,
+            prior_limit_arg,
+            applied_limit_bytes: observed,
             env: runner.env().clone(),
             cwd: cwd.to_path_buf(),
+            restored: false,
         })
+    }
+
+    pub fn prior_limit_bytes(&self) -> u64 {
+        self.prior_limit_bytes
+    }
+
+    pub fn prior_limit_arg(&self) -> &str {
+        &self.prior_limit_arg
+    }
+
+    pub fn applied_limit_bytes(&self) -> u64 {
+        self.applied_limit_bytes
+    }
+
+    /// Explicitly restore the machine's exact prior GPU memory limit and surface any failure.
+    pub fn restore(mut self, runner: &CozyRunner) -> Result<(), JourneyError> {
+        runner.run_ok(
+            "restore prior gpu memory limit",
+            &[
+                "machine",
+                "update",
+                &self.machine,
+                "--gpu-memory-limit",
+                &self.prior_limit_arg,
+            ],
+            &self.cwd,
+        )?;
+        let after = read_machine_gpu_limit_bytes(
+            runner,
+            &self.machine,
+            &self.cwd,
+            "verify restored prior gpu memory limit",
+        )?;
+        self.restored = true;
+        if after != self.prior_limit_bytes {
+            return Err(JourneyError::Assertion(format!(
+                "failed to restore prior GPU memory limit on {}: expected {} bytes ({}), observed {} bytes",
+                self.machine, self.prior_limit_bytes, self.prior_limit_arg, after
+            )));
+        }
+        Ok(())
     }
 }
 
 impl Drop for GpuLimitGuard {
     fn drop(&mut self) {
-        let _ = self
+        if self.restored {
+            return;
+        }
+        match self
             .env
             .build_command(
-                &["machine", "update", &self.machine, "--gpu-memory-limit", "off"],
+                &[
+                    "machine",
+                    "update",
+                    &self.machine,
+                    "--gpu-memory-limit",
+                    &self.prior_limit_arg,
+                ],
                 &self.cwd,
             )
-            .output();
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                eprintln!(
+                    "cozy-journeys: ERROR: GpuLimitGuard failed to restore --gpu-memory-limit {} on {} during Drop (exit {:?}): {}",
+                    self.prior_limit_arg,
+                    self.machine,
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "cozy-journeys: ERROR: GpuLimitGuard failed to spawn restore command (--gpu-memory-limit {} on {}) during Drop: {err}",
+                    self.prior_limit_arg, self.machine
+                );
+            }
+        }
     }
+}
+
+/// Inspect real runtime telemetry and machine logs for proof of CUDA graph parity verification.
+///
+/// Never claims `verified: true` merely because `--verify-graph` was passed: if `--verify-graph`
+/// is requested against a build or machine that does not emit real CUDA graph parity audit
+/// telemetry (or emits a `replay_mismatch`), fails closed with an explicit actionable error.
+pub fn verify_graph_parity_evidence(
+    runner: &CozyRunner,
+    project_dir: &Path,
+    machine: &str,
+    run_numbers: &[u64],
+    requested: bool,
+) -> Result<Value, JourneyError> {
+    if !requested {
+        return Ok(json!({
+            "requested": false,
+            "verified": false,
+        }));
+    }
+    if run_numbers.is_empty() {
+        return Err(JourneyError::Assertion(
+            "--verify-graph requested, but no GPU run IDs were recorded to verify graph parity telemetry".into(),
+        ));
+    }
+
+    let mut telemetry_hits: Vec<Value> = Vec::new();
+    let mut mismatches: Vec<String> = Vec::new();
+
+    for &run_num in run_numbers {
+        let run_str = run_num.to_string();
+        let full = runner.run_json(
+            &format!("inspect run {run_num} for CUDA graph parity telemetry"),
+            &["run", "show", &run_str, "--full", "--json"],
+            project_dir,
+        )?;
+        // Check for any explicit replay_mismatch in warnings/reason/measurements.
+        let full_text = full.to_string();
+        if full_text.contains("replay_mismatch") {
+            mismatches.push(format!("run {run_num} reported replay_mismatch"));
+        }
+        if let Some(meas) = full.get("measurements") {
+            if let Some(audit) = meas
+                .get("cuda_graph_audit")
+                .or_else(|| meas.get("graph_parity"))
+                .or_else(|| meas.get("cuda_graph_replay_audit"))
+            {
+                let passed = audit
+                    .get("passed")
+                    .or_else(|| audit.get("verified"))
+                    .and_then(Value::as_bool);
+                let checked = audit
+                    .get("replays_audited")
+                    .or_else(|| audit.get("checked"))
+                    .or_else(|| audit.get("verified_replays"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let bad = audit
+                    .get("mismatches")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if bad > 0 || passed == Some(false) {
+                    mismatches.push(format!("run {run_num} failed CUDA graph audit: {audit}"));
+                } else if passed == Some(true) || checked > 0 {
+                    telemetry_hits.push(json!({
+                        "source": "run.measurements",
+                        "run": run_num,
+                        "audit": audit,
+                    }));
+                }
+            }
+            if let Some(obs) = meas.get("observations").and_then(Value::as_array) {
+                for row in obs {
+                    let name = row.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if name.contains("cuda_graph_audit")
+                        || name.contains("graph_parity")
+                        || name.contains("replay_audit")
+                    {
+                        telemetry_hits.push(json!({
+                            "source": "run.measurements.observations",
+                            "run": run_num,
+                            "observation": row,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let logs = runner.run_raw(
+        "inspect machine logs for CUDA graph parity audit",
+        &["machine", "logs", machine, "--lines", "250"],
+        project_dir,
+    )?;
+    let combined_logs = format!("{}\n{}", logs.stdout, logs.stderr);
+    for line in combined_logs.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("replay_mismatch") {
+            mismatches.push(format!("machine log mismatch: {}", truncate(line.trim(), 200)));
+        } else if (lower.contains("cuda_graph_replay_audit")
+            || lower.contains("graph_parity_verified")
+            || lower.contains("cuda graph replay audit"))
+            && (lower.contains("verified")
+                || lower.contains("passed")
+                || lower.contains("ok")
+                || lower.contains("audited="))
+            && !lower.contains("cuda_graph_replay_audit\": false")
+            && !lower.contains("cuda_graph_replay_audit=false")
+        {
+            telemetry_hits.push(json!({
+                "source": "machine.logs",
+                "line": truncate(line.trim(), 240),
+            }));
+        }
+    }
+
+    if !mismatches.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "--verify-graph detected CUDA graph replay mismatch(es) on {machine}: {}",
+            mismatches.join("; ")
+        )));
+    }
+    if telemetry_hits.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "--verify-graph was requested, but neither run telemetry (runs {run_numbers:?}) nor machine logs on `{machine}` emitted CUDA graph parity audit verification evidence. Enable `dev = true` and `machine.cuda_graph_replay_audit = true` on `{machine}` with a runtime build that emits graph-parity verification telemetry, or omit `--verify-graph`."
+        )));
+    }
+
+    Ok(json!({
+        "requested": true,
+        "verified": true,
+        "evidence_count": telemetry_hits.len(),
+        "evidence": telemetry_hits,
+    }))
 }
 
 /// Recursively scan all files under `root` and return any file paths containing `needle` in raw bytes.
@@ -603,6 +884,7 @@ pub fn scan_dir_for_plaintext(root: &Path, needle: &[u8]) -> Result<Vec<PathBuf>
             if ft.is_dir() {
                 stack.push(p);
             } else if ft.is_file()
+                && !needle.is_empty()
                 && let Ok(bytes) = std::fs::read(&p)
                 && bytes.windows(needle.len()).any(|w| w == needle)
             {

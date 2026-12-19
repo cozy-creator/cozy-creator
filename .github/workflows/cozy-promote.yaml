@@ -1,8 +1,9 @@
 name: cozy-promote
 # A cozy candidate (cozy-publish.yaml) is a GitHub prerelease, which `cozy update`, the tensorhub.com installer and
 # Homebrew don't follow. Once journeys.yaml (and optional cozy-eval) runs pass on a trusted branch, verify checks every
-# run ID, confirms candidate digests match the prerelease assets, and promote (behind the `promote` approval environment)
-# makes it Latest and updates Homebrew's formula (xs-249, xs-275).
+# run ID, confirms canonical receipt.json files bind complete unfiltered cell coverage (J1–J7b + UI-1–UI-5) to the
+# EXACT candidate release binary SHA-256 and release commit SHA, verifies cozy.rb against SHA256SUMS, and promote
+# (behind the `promote` approval environment) makes it Latest and updates Homebrew's formula (xs-249, xs-275, xs-278).
 #   gh workflow run cozy-promote.yaml -R cozy-creator/cozy-creator -f tag=v0.29.0 -f journey_runs=<journeys.yaml run id(s)> [-f eval_runs=<cozy-eval run id(s)>]
 on:
   workflow_dispatch:
@@ -53,11 +54,44 @@ jobs:
           persist-credentials: false
           path: creator
       - id: verify
-        name: Verify journeys.yaml + cozy-eval runs, candidate digests, and Homebrew formula
+        name: Verify candidate digests, receipt.json coverage, journeys.yaml + cozy-eval runs, and Homebrew formula
         run: |
           set -euo pipefail
           [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] \
             || { echo "::error::$TAG is not a candidate (a prerelease)"; exit 1; }
+
+          # 1. Resolve the exact commit SHA of the candidate release tag (peeling annotated tags).
+          tag_commit_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+          [ -n "$tag_commit_sha" ] \
+            || { echo "::error::Could not resolve commit SHA for release tag $TAG"; exit 1; }
+
+          # 2. Download candidate release assets and verify SHA256SUMS + exact candidate binary SHA-256 FIRST
+          #    so every journey receipt is strictly bound to this exact candidate executable.
+          mkdir -p c
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -p cozy.rb -D c --clobber
+          if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D c --clobber 2>/dev/null && [ -s c/SHA256SUMS ]; then
+            sums_file=c/SHA256SUMS
+          else
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D c --clobber
+            sums_file=c/sha256.sum
+          fi
+          sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
+
+          declare -A manifest_sums
+          while read -r digest fname _; do
+            [ -n "$digest" ] && [ -n "$fname" ] || continue
+            manifest_sums["${fname#\*}"]="${digest,,}"
+          done < "$sums_file"
+
+          tarball_sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu.tar.gz | awk '{print tolower($1)}')
+          expected_tarball_sha="${manifest_sums[cozy-x86_64-unknown-linux-gnu.tar.gz]:-}"
+          [ -n "$expected_tarball_sha" ] && [ "$tarball_sha" = "$expected_tarball_sha" ] \
+            || { echo "::error::cozy-x86_64-unknown-linux-gnu.tar.gz digest mismatch ($tarball_sha != ${expected_tarball_sha:-missing})"; exit 1; }
+
+          tar -xzf c/cozy-x86_64-unknown-linux-gnu.tar.gz -C c
+          candidate_bin_sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu/cozy | awk '{print tolower($1)}')
+          [ -n "$candidate_bin_sha" ] || { echo "::error::could not hash unpacked candidate cozy binary"; exit 1; }
+          echo "Candidate release $TAG commit=$tag_commit_sha binary_sha256=$candidate_bin_sha"
 
           verify_trusted_run() {
             local run_id=$1
@@ -82,27 +116,72 @@ jobs:
             echo "$head_sha"
           }
 
-          # Verify every journeys.yaml run ID and inspect downloaded verdict.txt + candidate.json.
+          # 3. Verify every journeys.yaml run ID, require canonical receipt.json files bound to the EXACT
+          #    candidate binary SHA-256 and release commit SHA, reject filtered runs, and aggregate completed_cells.
           runs_norm=${JOURNEY_RUNS//,/ }
           read -ra journey_ids <<< "$runs_norm"
           [ "${#journey_ids[@]}" -gt 0 ] || { echo "::error::journey_runs must name at least one numeric journeys.yaml run ID"; exit 1; }
-          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" -q '.object.sha' 2>/dev/null || true)
+
+          declare -A verified_cells=()
+          total_receipts=0
           mkdir -p verified-runs
           for id in "${journey_ids[@]}"; do
             run_sha=$(verify_trusted_run "$id" ".github/workflows/journeys.yaml")
             run_dir="verified-runs/run-$id"
             mkdir -p "$run_dir"
             gh run download "$id" -R "$GITHUB_REPOSITORY" -D "$run_dir"
-            verdict_files=$(find "$run_dir" -name verdict.txt)
+
+            verdict_files=$(find "$run_dir" -type f \( -name 'verdict.txt' -o -name 'ui-verdict.txt' \))
             [ -n "$verdict_files" ] || { echo "::error::journeys run $id uploaded no verdict.txt artifact"; exit 1; }
             while IFS= read -r vf; do
               verdict=$(tr -d '[:space:]' < "$vf")
               [ "$verdict" = "PASS" ] || { echo "::error::journeys run $id verdict in $vf is '$verdict' != PASS"; exit 1; }
             done <<< "$verdict_files"
-            echo "Verified journeys.yaml run $id (commit $run_sha, verdict PASS)"
-          done
 
-          # Verify optional cozy-eval run IDs when provided.
+            receipt_files=$(find "$run_dir" -type f \( -name 'receipt.json' -o -name 'ui-receipt.json' \))
+            [ -n "$receipt_files" ] || { echo "::error::journeys run $id uploaded no canonical receipt.json artifact"; exit 1; }
+            while IFS= read -r rf; do
+              [ -n "$rf" ] || continue
+              total_receipts=$((total_receipts + 1))
+              r_verdict=$(jq -r '.verdict // empty' "$rf")
+              r_filtered=$(jq -r 'if has("filtered") then (.filtered | tostring) else "missing" end' "$rf")
+              r_bin_sha=$(jq -r '(.tested_binary_sha256 // "") | ascii_downcase' "$rf")
+              r_git_sha=$(jq -r '(.git_sha // "") | ascii_downcase' "$rf")
+
+              [ "$r_verdict" = "PASS" ] \
+                || { echo "::error::receipt $rf verdict is '$r_verdict' != PASS"; exit 1; }
+              [ "$r_filtered" = "false" ] \
+                || { echo "::error::receipt $rf was filtered (filtered=$r_filtered); promotion requires unfiltered runs"; exit 1; }
+              [ "$r_bin_sha" = "$candidate_bin_sha" ] \
+                || { echo "::error::receipt $rf tested_binary_sha256 ($r_bin_sha) != candidate release binary SHA-256 ($candidate_bin_sha)"; exit 1; }
+              [ "$r_git_sha" = "${tag_commit_sha,,}" ] \
+                || { echo "::error::receipt $rf git_sha ($r_git_sha) != candidate tag $TAG commit ($tag_commit_sha)"; exit 1; }
+
+              while IFS= read -r cell; do
+                [ -n "$cell" ] || continue
+                verified_cells["$cell"]=1
+              done < <(jq -r '.completed_cells[]? // empty' "$rf")
+              echo "Verified receipt $rf (run $id, commit $r_git_sha, binary $r_bin_sha)"
+            done <<< "$receipt_files"
+            echo "Verified journeys.yaml run $id (workflow head $run_sha)"
+          done
+          [ "$total_receipts" -gt 0 ] || { echo "::error::No valid receipt.json files verified"; exit 1; }
+
+          # 4. Require COMPLETE cell coverage across J1–J7b AND UI-1–UI-5 before promotion!
+          required_cells=(J1 J2 J3 J4 J5 J6a J6b J7a J7b UI-1 UI-2 UI-3 UI-4 UI-5)
+          missing_cells=()
+          for cell in "${required_cells[@]}"; do
+            if [ -z "${verified_cells[$cell]:-}" ]; then
+              missing_cells+=("$cell")
+            fi
+          done
+          if [ "${#missing_cells[@]}" -gt 0 ]; then
+            echo "::error::Incomplete journey coverage for $TAG! Missing required cell(s): ${missing_cells[*]}"
+            exit 1
+          fi
+          echo "Verified complete cell coverage: ${required_cells[*]}"
+
+          # 5. Verify optional cozy-eval run IDs when provided.
           eval_norm=${EVAL_RUNS//,/ }
           read -ra eval_ids <<< "$eval_norm"
           for eid in "${eval_ids[@]}"; do
@@ -111,29 +190,11 @@ jobs:
             echo "Verified cozy-eval run $eid (commit $eval_sha)"
           done
 
-          # Download candidate release assets and verify SHA256SUMS + cozy.rb consistency.
-          mkdir -p c
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -p cozy.rb -D c --clobber
-          if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D c --clobber 2>/dev/null && [ -s c/SHA256SUMS ]; then
-            sums_file=c/SHA256SUMS
-          else
-            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D c --clobber
-            sums_file=c/sha256.sum
-          fi
-          sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
-          tar -xzf c/cozy-x86_64-unknown-linux-gnu.tar.gz -C c
-          sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu/cozy | cut -d' ' -f1)
-
-          # Verify cozy.rb version, URLs, and SHA-256 digests against the release checksum manifest.
+          # 6. Verify cozy.rb version, URLs, and SHA-256 digests against the release checksum manifest.
           expected_ver="${TAG#v}"
           expected_prefix="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/"
           rb_ver=$(sed -nE 's/^[[:space:]]*version[[:space:]]+"([^"]+)"[[:space:]]*$/\1/p' c/cozy.rb)
           [ "$rb_ver" = "$expected_ver" ] || { echo "::error::cozy.rb version '$rb_ver' != expected '$expected_ver'"; exit 1; }
-          declare -A manifest_sums
-          while read -r digest fname _; do
-            [ -n "$digest" ] && [ -n "$fname" ] || continue
-            manifest_sums["${fname#\*}"]="${digest,,}"
-          done < "$sums_file"
           verified_count=0
           pending_asset=""
           while IFS= read -r line; do
@@ -159,14 +220,15 @@ jobs:
           {
             echo "### Promotion verification passed for \`$TAG\`"
             echo ""
-            echo "- Verified \`journeys.yaml\` runs: \`${journey_ids[*]}\`"
+            echo "- Verified \`journeys.yaml\` runs: \`${journey_ids[*]}\` ($total_receipts receipt(s))"
+            echo "- Verified complete cell coverage: \`${required_cells[*]}\`"
             if [ "${#eval_ids[@]}" -gt 0 ]; then
               echo "- Verified \`cozy-eval\` runs: \`${eval_ids[*]}\`"
             fi
-            echo "- Verified \`cozy_sha256\`: \`$sha\`"
+            echo "- Verified candidate commit: \`$tag_commit_sha\`"
+            echo "- Verified candidate \`cozy\` binary SHA-256: \`$candidate_bin_sha\`"
             echo "- Verified \`cozy_sums_sha256\`: \`$sums_sha\`"
             echo "- Verified \`cozy.rb\` ($verified_count platform tarballs match \`$(basename "$sums_file")\`)"
-            echo "- Tag object: \`${tag_sha:-unknown}\`"
             echo "- Dry run: \`${{ inputs.dry_run }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 

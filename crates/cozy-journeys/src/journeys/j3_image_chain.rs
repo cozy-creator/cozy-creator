@@ -2,21 +2,30 @@
 //!
 //! Verifies with `strassen-media` (zero mocks):
 //! - Base image renders Takes 1 & 2 (`--seed 101,102`), both non-blank, Take 1 != Take 2.
-//! - Downstream edit referencing `<base.1>` preserves aspect ratio (within 2%) and has
+//! - Downstream edit referencing `<base.1>` preserves aspect ratio (within 3%) and has
 //!   non-zero pixel delta vs `<base.1>` (catches no-op copy bugs).
 //! - Downstream upscale referencing `<edit_base.1>` has strictly larger dimensions and non-blank variance.
 //! - `cozy inspect base.1 --json` and `cozy compare base.1 edit_base.1 --json` succeed with digests.
+//! - When `--verify-graph` is requested, inspects real run telemetry and machine logs for CUDA graph
+//!   parity verification evidence and fails closed if absent or mismatched.
 use serde_json::{Value, json};
 
 use crate::{
-    harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex},
-    journeys::{require_gpu_machine, resolve_take_file},
+    harness::{
+        CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex,
+        verify_graph_parity_evidence,
+    },
+    journeys::{require_gpu_machine, resolve_take_details},
     media::{compare_images, verify_image},
 };
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     let machine = require_gpu_machine(config);
-    let mut scratch = ScratchProject::allocate("j3_image_chain", runner.env().clone(), config.keep_on_failure)?;
+    let mut scratch = ScratchProject::allocate(
+        "j3_image_chain",
+        runner.env().clone(),
+        config.keep_on_failure,
+    )?;
     let proj_str = scratch.path.to_string_lossy().into_owned();
     let pass = scratch.write_support_file("pass.txt", &format!("cozy-j3-{}", random_hex(8)))?;
 
@@ -62,12 +71,12 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         ],
         &scratch.path,
     )?;
-    let (base1_path, base1_sha) = resolve_take_file(runner, &scratch.path, "base", 1)?;
-    let (base2_path, _) = resolve_take_file(runner, &scratch.path, "base", 2)?;
+    let base1 = resolve_take_details(runner, &scratch.path, "base", 1)?;
+    let base2 = resolve_take_details(runner, &scratch.path, "base", 2)?;
     let (base1_img, base1_metrics) =
-        verify_image(&base1_path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
+        verify_image(&base1.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
     let (base2_img, base2_metrics) =
-        verify_image(&base2_path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
+        verify_image(&base2.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
     let takes_delta = compare_images(&base1_img, &base2_img);
     if takes_delta.mae_0_255 < 1.0 {
         return Err(JourneyError::Assertion(format!(
@@ -92,9 +101,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &["render", "edit_base", "--on", &machine, "--seed", "202", "--json"],
         &scratch.path,
     )?;
-    let (edit_path, edit_sha) = resolve_take_file(runner, &scratch.path, "edit_base", 1)?;
+    let edit1 = resolve_take_details(runner, &scratch.path, "edit_base", 1)?;
     let (edit_img, edit_metrics) =
-        verify_image(&edit_path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
+        verify_image(&edit1.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
     let edit_delta = compare_images(&base1_img, &edit_img);
     if edit_delta.aspect_ratio_delta > 0.03 {
         return Err(JourneyError::Assertion(format!(
@@ -125,9 +134,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &["render", "upscale_base", "--on", &machine, "--json"],
         &scratch.path,
     )?;
-    let (up_path, up_sha) = resolve_take_file(runner, &scratch.path, "upscale_base", 1)?;
+    let up1 = resolve_take_details(runner, &scratch.path, "upscale_base", 1)?;
     let (_up_img, up_metrics) = verify_image(
-        &up_path,
+        &up1.path,
         edit_metrics.width + 1,
         edit_metrics.height + 1,
         5.0,
@@ -146,17 +155,35 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
 
+    // 5. Real CUDA graph parity verification (fails closed when requested without real telemetry).
+    let run_numbers: Vec<u64> = [
+        base1.run_number,
+        base2.run_number,
+        edit1.run_number,
+        up1.run_number,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let graph_parity = verify_graph_parity_evidence(
+        runner,
+        &scratch.path,
+        &machine,
+        &run_numbers,
+        config.verify_graph,
+    )?;
+
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
-        "verify_graph": config.verify_graph,
+        "verify_graph": graph_parity,
         "base_1": base1_metrics,
         "base_2": base2_metrics,
         "takes_delta": takes_delta,
         "edit_1": edit_metrics,
         "edit_delta_vs_base": edit_delta,
         "upscale_1": up_metrics,
-        "digests": { "base_1": base1_sha, "edit_1": edit_sha, "upscale_1": up_sha },
+        "digests": { "base_1": base1.sha256, "edit_1": edit1.sha256, "upscale_1": up1.sha256 },
         "inspect_take": inspected.get("take"),
         "compare_ok": compared.get("url").is_some() || compared.get("takes").is_some(),
     }))

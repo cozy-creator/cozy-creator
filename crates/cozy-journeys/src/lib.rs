@@ -18,7 +18,7 @@ use clap::{Parser, ValueEnum};
 use crate::{
     harness::{HarnessConfig, guard_environment},
     journeys::{JourneyId, parse_journey_list, run_suite},
-    report::write_suite_summary,
+    report::{ReceiptContext, write_suite_summary},
 };
 
 /// Which journey tier to run.
@@ -30,6 +30,16 @@ pub enum Scope {
     Gpu,
     /// Every CLI journey (J1–J7).
     All,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::All => "all",
+        }
+    }
 }
 
 /// Real end-to-end Cozy user journey runner (`xs-275`).
@@ -52,7 +62,7 @@ pub struct Cli {
     #[arg(long = "on", visible_alias = "machine", value_name = "MACHINE")]
     pub on: Option<String>,
 
-    /// Directory to write structured JSON reports, step transcripts, and `verdict.txt`.
+    /// Directory to write structured JSON reports, step transcripts, `verdict.txt`, and `receipt.json`.
     #[arg(long, value_name = "DIR")]
     pub artifacts: Option<PathBuf>,
 
@@ -68,7 +78,8 @@ pub struct Cli {
     #[arg(long)]
     pub keep_on_failure: bool,
 
-    /// Enable `--verify-graph` CUDA graph parity verification hook on GPU journeys (J3/J5).
+    /// Require real CUDA graph parity verification telemetry on GPU journeys (J3/J5); fails closed
+    /// if the build or machine does not emit graph-parity verification telemetry.
     #[arg(long)]
     pub verify_graph: bool,
 
@@ -92,13 +103,21 @@ pub struct Cli {
     #[arg(long, default_value = "6GiB")]
     pub gpu_limit: String,
 
-    /// Optional `--engine` target for J7b hot-swap test.
+    /// Maximum allowed latency (ms) for J6b interactive preemption burst while background video denoises.
+    #[arg(long, default_value_t = 30_000)]
+    pub interactive_sla_ms: u64,
+
+    /// Required `--engine` target for J7b hot-swap test (unless `--swap-strassen` is given).
     #[arg(long)]
     pub swap_engine: Option<String>,
 
-    /// Optional `--strassen` target for J7b hot-swap test.
+    /// Required `--strassen` target for J7b hot-swap test (unless `--swap-engine` is given).
     #[arg(long)]
     pub swap_strassen: Option<String>,
+
+    /// Explicit Git commit SHA to record in `receipt.json` (defaults to `GITHUB_SHA` or `git rev-parse HEAD`).
+    #[arg(long)]
+    pub git_sha: Option<String>,
 }
 
 /// Run the CLI and return a process exit code (`0` on all pass, `1` on failure, `2` on usage/guard error).
@@ -108,7 +127,8 @@ pub async fn cli_main() -> ExitCode {
         eprintln!("cozy-journeys: environment guard refused execution: {err}");
         return ExitCode::from(2);
     }
-    let selected: Vec<JourneyId> = if cli.journeys.is_empty() {
+    let filtered = !cli.journeys.is_empty();
+    let selected: Vec<JourneyId> = if !filtered {
         JourneyId::for_scope(cli.scope)
     } else {
         match parse_journey_list(&cli.journeys) {
@@ -132,7 +152,7 @@ pub async fn cli_main() -> ExitCode {
     }
 
     let config = HarnessConfig {
-        cozy_bin: cli.cozy_bin,
+        cozy_bin: cli.cozy_bin.clone(),
         isolated_home: cli.isolated_home,
         keep_on_failure: cli.keep_on_failure,
         machine: cli.on,
@@ -143,21 +163,34 @@ pub async fn cli_main() -> ExitCode {
         upscale_tool: cli.upscale_tool,
         video_tool: cli.video_tool,
         gpu_limit: cli.gpu_limit,
+        interactive_sla_ms: cli.interactive_sla_ms,
         swap_engine: cli.swap_engine,
         swap_strassen: cli.swap_strassen,
+        git_sha: cli.git_sha.clone(),
     };
 
     let summary = run_suite(&config, &selected).await;
-    if let Err(err) = write_suite_summary(&artifacts_dir, &summary) {
-        eprintln!("cozy-journeys: failed to write summary: {err}");
-        return ExitCode::FAILURE;
-    }
+    let receipt_ctx = ReceiptContext {
+        cozy_bin: cli.cozy_bin,
+        scope: cli.scope.as_str().to_owned(),
+        filtered,
+        git_sha: cli.git_sha,
+    };
+    let receipt = match write_suite_summary(&artifacts_dir, &summary, &receipt_ctx) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("cozy-journeys: failed to write summary/receipt: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     println!(
-        "\ncozy-journeys verdict: {} ({}/{} passed, artifacts: {})",
+        "\ncozy-journeys verdict: {} ({}/{} passed, binary_sha256: {}, filtered: {}, artifacts: {})",
         summary.verdict,
         summary.passed,
         summary.total,
+        receipt.tested_binary_sha256,
+        receipt.filtered,
         artifacts_dir.display()
     );
     if summary.failed == 0 {

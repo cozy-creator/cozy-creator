@@ -7,7 +7,10 @@ pub mod j5_video_edit;
 pub mod j6_gpu_stress;
 pub mod j7_machine_vault_peer;
 
-use std::time::Instant;
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use serde_json::{Value, json};
 
@@ -132,7 +135,7 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
     // If `--isolated-home` is requested (e.g. GitHub Actions CPU runner), start one shared
     // ephemeral Calcifer instance for the suite and stop it on Drop.
     let isolated_home = if config.isolated_home {
-        match IsolatedHome::start(&config.cozy_bin, config.verify_graph) {
+        match IsolatedHome::start(&config.cozy_bin) {
             Ok(home) => Some(home),
             Err(err) => {
                 return SuiteSummary {
@@ -243,13 +246,24 @@ pub(crate) fn require_gpu_machine(config: &HarnessConfig) -> String {
         .unwrap_or_else(|| "local".to_owned())
 }
 
-/// Extract a take's local file path from `cozy get <node> --takes --full --json`.
-pub(crate) fn resolve_take_file(
+/// Resolved local file path plus structured take metadata for a rendered or imported take.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedTake {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub run_number: Option<u64>,
+    pub view_root: PathBuf,
+    pub take: Value,
+}
+
+/// Extract a take's local file path, digest, run number, vault view root, and full metadata
+/// from `cozy get <node>.<take> --full --json`.
+pub(crate) fn resolve_take_details(
     runner: &CozyRunner,
-    project_dir: &std::path::Path,
+    project_dir: &Path,
     node_name: &str,
     take_number: u32,
-) -> Result<(std::path::PathBuf, String), JourneyError> {
+) -> Result<ResolvedTake, JourneyError> {
     let take_ref = format!("{node_name}.{take_number}");
     let doc = runner.run_json(
         &format!("get {take_ref} full"),
@@ -267,38 +281,59 @@ pub(crate) fn resolve_take_file(
     let take = takes
         .iter()
         .find(|t| t.get("number").and_then(Value::as_u64) == Some(u64::from(take_number)))
-        .ok_or_else(|| JourneyError::Assertion(format!("take {take_ref} not found")))?;
-    let sha = take
+        .ok_or_else(|| JourneyError::Assertion(format!("take {take_ref} not found")))?
+        .clone();
+    let sha256 = take
         .get("sha256")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let run_number = take.get("run").and_then(Value::as_u64);
     let rel_file = take
         .get("file")
         .and_then(Value::as_str)
         .ok_or_else(|| JourneyError::Assertion(format!("take {take_ref} has no `file` field")))?;
 
     // Check mounted view first (encrypted projects), then project directory directly.
-    let vault = runner.run_json("vault status for take file", &["vault", "status", "--json"], project_dir)?;
-    let root = vault
+    let vault = runner.run_json(
+        "vault status for take file",
+        &["vault", "status", "--json"],
+        project_dir,
+    )?;
+    let view_root = vault
         .get("view")
         .and_then(Value::as_str)
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_else(|| project_dir.to_path_buf());
-    let candidate = root.join(rel_file);
+    let candidate = view_root.join(rel_file);
     if candidate.is_file() {
-        return Ok((candidate, sha));
+        return Ok(ResolvedTake {
+            path: candidate,
+            sha256,
+            run_number,
+            view_root,
+            take,
+        });
     }
     let direct = project_dir.join(rel_file);
     if direct.is_file() {
-        return Ok((direct, sha));
+        return Ok(ResolvedTake {
+            path: direct,
+            sha256,
+            run_number,
+            view_root,
+            take,
+        });
     }
     // Fallback: export the take's run outputs into a temporary directory via `cozy run show -o`.
-    if let Some(run_num) = take.get("run").and_then(Value::as_u64) {
+    if let Some(run_num) = run_number {
         let export_dir = project_dir
             .parent()
             .unwrap_or(project_dir)
-            .join(format!("_export_{node_name}_{take_number}_{}", crate::harness::random_hex(3)));
+            .join(format!(
+                "_export_{node_name}_{take_number}_{}",
+                crate::harness::random_hex(3)
+            ));
         std::fs::create_dir_all(&export_dir)?;
         let run_str = run_num.to_string();
         runner.run_ok(
@@ -308,12 +343,32 @@ pub(crate) fn resolve_take_file(
         )?;
         for entry in std::fs::read_dir(&export_dir)?.flatten() {
             if entry.path().is_file() {
-                return Ok((entry.path(), sha));
+                return Ok(ResolvedTake {
+                    path: entry.path(),
+                    sha256,
+                    run_number,
+                    view_root,
+                    take,
+                });
             }
         }
     }
     Err(JourneyError::Assertion(format!(
         "could not locate local media file for {take_ref} (rel={rel_file}, root={})",
-        root.display()
+        view_root.display()
     )))
+}
+
+/// Fetch a full settled run record (`cozy run show <id> --full --json`) including `request`,
+/// `measurements`, and `report`.
+pub(crate) fn fetch_run_full(
+    runner: &CozyRunner,
+    project_dir: &Path,
+    run_ref: &str,
+) -> Result<Value, JourneyError> {
+    runner.run_json(
+        &format!("run show {run_ref} --full"),
+        &["run", "show", run_ref, "--full", "--json"],
+        project_dir,
+    )
 }
