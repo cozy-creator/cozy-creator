@@ -1403,23 +1403,91 @@ fn decoded_video_f32_to_rgb8_frames(
     Ok((f as u32, w as u32, h as u32, rgb_all))
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Resolve an exact rational frame rate `(fps_num, fps_den, exact_fps)` for LTX-2.5 MP4 muxing
+/// and output metadata so fractional frame rates (e.g. NTSC `23.976` -> `24000/1001`,
+/// `29.97` -> `30000/1001`, or arbitrary decimals like `24.5` -> `49/2`) are never rounded to
+/// integer during muxing while reporting a mismatched fractional rate in metadata.
+fn resolve_ltx25_mux_fps(fps: f64, probe_rational: Option<(u32, u32)>) -> (u32, u32, f64) {
+    if let Some((num, den)) = probe_rational
+        && num > 0
+        && den > 0
+    {
+        let g = gcd_u32(num, den);
+        let (n, d) = (num / g, den / g);
+        return (n, d, f64::from(n) / f64::from(d));
+    }
+    if !fps.is_finite() || fps <= 0.0 {
+        return (24, 1, 24.0);
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() < 1e-6 {
+        let n = (rounded.max(1.0)) as u32;
+        return (n, 1, f64::from(n));
+    }
+    const NTSC_BASES: [u32; 5] = [24, 30, 48, 60, 120];
+    for base in NTSC_BASES {
+        let num = base * 1000;
+        let den = 1001u32;
+        let rate = f64::from(num) / f64::from(den);
+        if (fps - rate).abs() < 1e-3 {
+            return (num, den, rate);
+        }
+    }
+    let den = 1000u32;
+    let num = (fps * f64::from(den)).round().max(1.0) as u32;
+    let g = gcd_u32(num, den);
+    let (n, d) = (num / g, den / g);
+    (n, d, f64::from(n) / f64::from(d))
+}
+
+fn build_ltx25_mp4_config(
+    mp4_path: &Path,
+    width: u32,
+    height: u32,
+    fps_rational: (u32, u32),
+    audio_sample_rate: Option<u32>,
+) -> Mp4StreamWriterConfig {
+    let (fps_num, fps_den) = fps_rational;
+    let mut cfg = Mp4StreamWriterConfig::new(mp4_path, width, height).with_preset("ultrafast");
+    cfg = if fps_den <= 1 {
+        cfg.with_fps(fps_num.max(1))
+    } else {
+        cfg.with_fps_rational(fps_num.max(1), fps_den)
+    };
+    cfg.audio = audio_sample_rate.map(|sr| Mp4AudioConfig {
+        sample_rate: sr,
+        channels: 2,
+        bitrate_kbps: 192,
+    });
+    cfg
+}
+
 fn mux_ltx25_mp4(
     work_dir: &Path,
     width: u32,
     height: u32,
-    fps: u32,
+    fps_rational: (u32, u32),
     num_frames: u32,
     rgb_all: &[u8],
     audio_waveform: Option<(&[f32], [usize; 3], u32)>,
 ) -> Result<Vec<u8>> {
     let mp4_path = work_dir.join("ltx25_out.mp4");
-    let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, width, height).with_preset("ultrafast");
-    cfg.fps = fps.max(1);
-    cfg.audio = audio_waveform.map(|(_, _shape, sr)| Mp4AudioConfig {
-        sample_rate: sr,
-        channels: 2,
-        bitrate_kbps: 192,
-    });
+    let cfg = build_ltx25_mp4_config(
+        &mp4_path,
+        width,
+        height,
+        fps_rational,
+        audio_waveform.map(|(_, _shape, sr)| sr),
+    );
     let mut writer = Mp4StreamWriter::start(cfg)
         .map_err(|e| ModelError::Execution(format!("MP4 mux start: {e}")))?;
     writer
@@ -2059,12 +2127,9 @@ impl Ltx25Plugin {
         let probe = probe_mp4(video_path).map_err(|e| {
             ModelError::Execution(format!("failed to probe LTX-2.5 retake video: {e}"))
         })?;
-        let probe_fps = probe.fps();
-        let fps = if probe_fps.is_finite() && probe_fps > 0.0 {
-            probe_fps
-        } else {
-            req.fps
-        };
+        let probe_rational =
+            (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
+        let (fps_num, fps_den, fps) = resolve_ltx25_mux_fps(req.fps, probe_rational);
         let decoded = Mp4Reader::read_video_frames_rgb8(video_path, 0, None).map_err(|e| {
             ModelError::Execution(format!(
                 "failed to decode LTX-2.5 retake video {}: {e}",
@@ -2375,7 +2440,7 @@ impl Ltx25Plugin {
                 work_dir,
                 canvas_w,
                 canvas_h,
-                fps.round() as u32,
+                (fps_num, fps_den),
                 total_frames as u32,
                 &final_rgb,
                 audio_tuple,
@@ -2421,12 +2486,9 @@ impl Ltx25Plugin {
         let probe = probe_mp4(take_path).map_err(|e| {
             ModelError::Execution(format!("failed to probe LTX-2.5 pickup take: {e}"))
         })?;
-        let probe_fps = probe.fps();
-        let fps = if probe_fps.is_finite() && probe_fps > 0.0 {
-            probe_fps
-        } else {
-            req.fps
-        };
+        let probe_rational =
+            (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
+        let (fps_num, fps_den, fps) = resolve_ltx25_mux_fps(req.fps, probe_rational);
         let decoded =
             Mp4Reader::read_video_frames_rgb8(take_path, 0, Some(pickup.out_frame as usize))
                 .map_err(|e| {
@@ -2631,7 +2693,7 @@ impl Ltx25Plugin {
             work_dir,
             dec_w,
             dec_h,
-            fps.round() as u32,
+            (fps_num, fps_den),
             out_frames as u32,
             cont_rgb,
             audio_tuple,
@@ -2888,6 +2950,7 @@ impl Ltx25Plugin {
             );
         }
 
+        let (fps_num, fps_den, exact_fps) = resolve_ltx25_mux_fps(req.fps, None);
         let (s1_w, s1_h, s2_w, s2_h, epi_dims, total_steps, two_stage_plan, dfr_plan) = if req.dfr {
             let _ = dfr_resolve_canvas(effective_num_frames).map_err(map_ltx_err)?;
             let spatial_div = 1u32 << req.spatial_upscalings;
@@ -2900,7 +2963,7 @@ impl Ltx25Plugin {
                 effective_num_frames,
                 req.width,
                 req.height,
-                req.fps,
+                exact_fps,
                 req.seed,
             );
             dfr_req.spatial_upscalings = req.spatial_upscalings;
@@ -2911,7 +2974,7 @@ impl Ltx25Plugin {
                 effective_num_frames,
                 req.height,
                 req.width,
-                req.fps,
+                exact_fps,
             )
             .map_err(map_ltx_err)?;
             let sw1 = (plan.stage1_grid.latent_width as u32) * LTX25_VAE_SPATIAL_STRIDE;
@@ -3197,7 +3260,7 @@ impl Ltx25Plugin {
             &work_dir,
             decoded_w,
             decoded_h,
-            req.fps.round() as u32,
+            (fps_num, fps_den),
             decoded_frames,
             &rgb_all,
             audio_tuple,
@@ -3210,7 +3273,7 @@ impl Ltx25Plugin {
             decoded_w,
             decoded_h,
             decoded_frames,
-            req.fps,
+            exact_fps,
             has_audio,
             ts_out.audio_output_sample_rate,
             req.seed,
@@ -3649,5 +3712,35 @@ mod tests {
         taps.record_f32("decoded_audio", None, vec![1, 2, 48000], &[0.02_f32; 64]);
         let report = taps.to_report("_/ltx-2.5", "bf16", 42);
         assert_eq!(report.taps.len(), 3);
+    }
+
+    #[test]
+    fn rational_fps_preserved_across_mux_config_and_live_mp4() {
+        assert_eq!(resolve_ltx25_mux_fps(24.0, None), (24, 1, 24.0));
+        assert_eq!(resolve_ltx25_mux_fps(23.976, None), (24000, 1001, 24000.0 / 1001.0));
+        assert_eq!(resolve_ltx25_mux_fps(29.97, None), (30000, 1001, 30000.0 / 1001.0));
+        assert_eq!(resolve_ltx25_mux_fps(24.5, None), (49, 2, 24.5));
+        assert_eq!(resolve_ltx25_mux_fps(24.0, Some((30000, 1001))), (30000, 1001, 30000.0 / 1001.0));
+        assert_eq!(resolve_ltx25_mux_fps(24.0, Some((48, 2))), (24, 1, 24.0));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(build_ltx25_mp4_config(&dir.path().join("n.mp4"), 32, 32, (24000, 1001), None).fps_rational, Some((24000, 1001)));
+        let cfg_int = build_ltx25_mp4_config(&dir.path().join("i.mp4"), 32, 32, (24, 1), None);
+        assert_eq!((cfg_int.fps_rational, cfg_int.fps), (None, 24));
+
+        if !strassen_media::mux::ffmpeg_available() || !strassen_media::mux::ffprobe_available() {
+            return;
+        }
+        let rgb = vec![120u8; 8 * 32 * 32 * 3];
+        for (req_fps, exp_num, exp_den) in [(23.976, 24000u32, 1001u32), (29.97, 30000, 1001)] {
+            let (num, den, exact) = resolve_ltx25_mux_fps(req_fps, None);
+            let sub = dir.path().join(format!("mux_{exp_num}_{exp_den}"));
+            fs::create_dir_all(&sub).unwrap();
+            let mp4 = sub.join("verified.mp4");
+            fs::write(&mp4, mux_ltx25_mp4(&sub, 32, 32, (num, den), 8, &rgb, None).unwrap()).unwrap();
+            let probed = probe_mp4(&mp4).unwrap();
+            assert_eq!((probed.fps_num, probed.fps_den), (exp_num, exp_den));
+            assert!((probed.fps() - exact).abs() < 1e-6);
+        }
     }
 }

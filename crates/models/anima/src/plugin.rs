@@ -25,10 +25,7 @@ use cozy_plugin_spec::{
 use serde_json::{Value, json};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
-use strassen::adapter::{
-    AttentionPolicy, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole,
-    ModelWorkload, parse_lora_key,
-};
+use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
@@ -38,15 +35,16 @@ use strassen::internal::tokenizer::TokenizerKind;
 use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::media::{ImageOutputFormat, encode_image_rgba};
 #[cfg(feature = "cuda")]
 use strassen_components::vae::qwen_image::QwenImage21VaeConfig;
+use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, cover_crop_region, resize_cover_crop_rgb8};
 use strassen_model::{
-    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    TextEncodeRequest, WeightSlots,
+    ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, ModelError, ModelPlugin, ModelSession,
+    PrepareMeta, PreparedInvocation, Result, RunCtx, TextEncodeRequest, WeightSlots,
 };
+#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
 use crate::conditioner::AnimaTextConditioner;
@@ -54,8 +52,8 @@ use crate::conditioner::AnimaTextConditioner;
 use crate::config::{ANIMA_CONDITIONER_COMPONENT, ANIMA_TRANSFORMER_COMPONENT, anima_vae_config};
 use crate::config::{
     ANIMA_CARD_NEGATIVE, ANIMA_INPAINT_FADE_PX, ANIMA_INPAINT_FREED_SIGMA, ANIMA_INPAINT_GROW_PX,
-    ANIMA_MAX_MEGAPIXELS, ANIMA_MAX_TEXT_TOKENS, ANIMA_MIN_MEGAPIXELS, AnimaConfig,
-    AnimaTextConditionerConfig, default_guidance, default_steps, resolve_anima_size,
+    ANIMA_MAX_MEGAPIXELS, ANIMA_MAX_TEXT_TOKENS, ANIMA_MIN_MEGAPIXELS, ANIMA_PATCH_PX,
+    AnimaConfig, AnimaTextConditionerConfig, default_guidance, default_steps, resolve_anima_size,
 };
 use crate::model::CosmosTransformer3DModel;
 use crate::pipeline::{
@@ -155,6 +153,7 @@ struct NormalizedAnimaRequest {
     inpaint_control: Option<StagedMedia>,
     loras: Vec<AnimaLoraSpec>,
     output_format: ImageFormat,
+    adjustments: Vec<Value>,
 }
 
 /// Build the canonical `Qwen3-0.6B` [`TextEncodeRequest`] for Anima (`FinalNorm`, raw prompt with
@@ -346,11 +345,25 @@ fn finalize_normalized_request(
     let (default_w, default_h) =
         resolve_anima_size(aspect_ratio_str.as_deref(), megapixels)
             .map_err(ModelError::InvalidInput)?;
-    let (width, height) = match (width_opt, height_opt) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, default_h),
-        (None, Some(h)) => (default_w, h),
-        (None, None) => (default_w, default_h),
+    let mut adjustments = Vec::new();
+    let (width, height) = if width_opt.is_some() || height_opt.is_some() {
+        let req_w = u64::from(width_opt.unwrap_or(default_w));
+        let req_h = u64::from(height_opt.unwrap_or(default_h));
+        let size_rule = SizeRule::new(ANIMA_PATCH_PX, 64, 4096);
+        let (snapped_w, snapped_h, warning) = size_rule.snap_explicit_size(req_w, req_h);
+        if let Some(msg) = warning {
+            adjustments.push(json!({
+                "field": "size",
+                "kind": "adjusted",
+                "requested": format!("{req_w}x{req_h}"),
+                "applied": format!("{snapped_w}x{snapped_h}"),
+                "reason": msg,
+                "source": "handler",
+            }));
+        }
+        (snapped_w, snapped_h)
+    } else {
+        (default_w, default_h)
     };
 
     let steps = match steps_opt {
@@ -414,6 +427,7 @@ fn finalize_normalized_request(
         inpaint_control,
         loras,
         output_format,
+        adjustments,
     })
 }
 
@@ -588,18 +602,24 @@ fn build_prepared_invocation(
     let text_pre_encode = (!req.prompt_text.is_empty())
         .then(|| anima_text_encode_request(&req.prompt_text, None));
 
+    let mut lora_activations = BTreeMap::new();
+    for spec in &req.loras {
+        lora_activations.insert(spec.slot.clone(), spec.strength);
+    }
+
     let entrypoint = req.entrypoint.clone();
     let turbo = req.turbo;
+    let adjustments = req.adjustments.clone();
     PreparedInvocation {
         entrypoint,
         request: Box::new(req),
         features,
         geometry: Some(geometry),
-        adjustments: Vec::new(),
+        adjustments,
         text_pre_encode,
         turbo,
         variant_override: None,
-        lora_activations: BTreeMap::new(),
+        lora_activations,
         session_key_tags: BTreeMap::new(),
     }
 }
@@ -759,16 +779,10 @@ impl AnimaPlugin {
         let noise_source = self.noise_source;
         let use_graphs = self.use_graphs;
 
-        // Build request-level explicit `payload.loras` override if specified; otherwise use
-        // ambient `ctx.loras()` / warm session `pipeline.loras`.
-        let explicit_lora_set = if !req.loras.is_empty() {
-            Some(load_explicit_anima_lora_set(ctx.weights(), &req.loras)?)
-        } else {
-            None
-        };
+        validate_requested_lora_slots(ctx.weights(), &req.loras)?;
         let ctx_loras = Arc::clone(ctx.loras());
 
-        let (src_dim, t5_tokenizer, prev_loras) = {
+        let (src_dim, t5_tokenizer) = {
             let sess = ctx
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<AnimaSession>())
@@ -788,16 +802,12 @@ impl AnimaPlugin {
             sess.pipeline.set_noise_source(noise_source);
             sess.pipeline.graphs_enabled = use_graphs;
 
-            let prev = Arc::clone(&sess.pipeline.loras);
-            if let Some(ref custom) = explicit_lora_set {
-                sess.pipeline.set_loras(Arc::clone(custom));
-            } else if !ctx_loras.is_empty() {
+            if !ctx_loras.is_empty() {
                 sess.pipeline.set_loras(Arc::clone(&ctx_loras));
             }
             (
                 sess.pipeline.conditioner.config.source_dim,
                 Arc::clone(&sess.t5_tokenizer),
-                prev,
             )
         };
 
@@ -994,14 +1004,6 @@ impl AnimaPlugin {
             Ok(())
         })();
 
-        // Restore session's ambient LoRA set if request-level `payload.loras` overrode it.
-        if explicit_lora_set.is_some()
-            && let Some(sess) = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<AnimaSession>())
-        {
-            sess.pipeline.set_loras(prev_loras);
-        }
         batch_result?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -1030,6 +1032,20 @@ impl ModelPlugin for AnimaPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &ANIMA_SPEC
+    }
+
+    fn validate_before_load(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let req = prepared
+            .request
+            .downcast_ref::<NormalizedAnimaRequest>()
+            .ok_or_else(|| {
+                ModelError::InvalidInput("Anima received mismatched prepared request type".into())
+            })?;
+        validate_requested_lora_slots(weights, &req.loras)
     }
 
     fn load_session(
@@ -1443,116 +1459,21 @@ fn load_anima_t5_tokenizer(
     ))
 }
 
-fn load_explicit_anima_lora_set(
-    weights: &WeightSlots,
-    specs: &[AnimaLoraSpec],
-) -> Result<Arc<LoraSet>> {
-    let mut set = LoraSet::empty();
+fn validate_requested_lora_slots(weights: &WeightSlots, specs: &[AnimaLoraSpec]) -> Result<()> {
+    let adapter_slots = weights.resource::<Vec<AdapterCheckpointSlot>>(ADAPTER_SLOTS_RESOURCE_KEY);
     for spec in specs {
-        let ck = weights.checkpoint(&spec.slot).ok_or_else(|| {
-            ModelError::InvalidInput(format!(
+        let bound = weights.checkpoint(&spec.slot).is_some()
+            || adapter_slots
+                .as_ref()
+                .is_some_and(|slots| slots.iter().any(|s| s.slot_name == spec.slot));
+        if !bound {
+            return Err(ModelError::InvalidInput(format!(
                 "requested Anima LoRA slot {:?} is not bound",
                 spec.slot
-            ))
-        })?;
-        if spec.strength == 0.0 {
-            continue;
-        }
-        let name = format!("{}:{}", spec.slot, ck.id().sha256);
-        let adapter = load_anima_lora_adapter_from_checkpoint(&name, ck, spec.strength)?;
-        set.push(adapter);
-    }
-    Ok(Arc::new(set))
-}
-
-fn load_anima_lora_adapter_from_checkpoint(
-    name: &str,
-    ck: &Checkpoint,
-    strength: f32,
-) -> Result<LoraAdapter> {
-    struct Partial {
-        down: Option<(Vec<usize>, Vec<f32>)>,
-        up: Option<(Vec<usize>, Vec<f32>)>,
-        alpha: Option<f32>,
-    }
-    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
-    let mut config_alpha: Option<f32> = None;
-
-    for comp in ck.components() {
-        let cfg_json: Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-                .unwrap_or(Value::Null);
-        if config_alpha.is_none() {
-            config_alpha = cfg_json
-                .get("lora_alpha")
-                .and_then(Value::as_f64)
-                .map(|v| v as f32);
-        }
-        for t in &comp.tensors {
-            let Some(parsed) = parse_lora_key(&t.key) else {
-                continue;
-            };
-            let raw = ck.read(&comp.name, &t.key).map_err(|e| {
-                ModelError::Weights(format!("read Anima LoRA {}:{}: {e}", name, t.key))
-            })?;
-            let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
-                .map_err(|e| ModelError::Weights(format!("decode LoRA {}: {e}", t.key)))?;
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            let entry = partials.entry(parsed.target_module).or_insert(Partial {
-                down: None,
-                up: None,
-                alpha: None,
-            });
-            match parsed.role {
-                LoraTensorRole::Down => entry.down = Some((shape, vals)),
-                LoraTensorRole::Up => entry.up = Some((shape, vals)),
-                LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
-                _ => {}
-            }
-        }
-    }
-
-    if partials.is_empty() {
-        return Err(ModelError::Weights(format!(
-            "Anima LoRA {name:?} contains no recognized LoRA tensors"
-        )));
-    }
-
-    let mut layers = Vec::with_capacity(partials.len());
-    for (target, p) in partials {
-        let (down_shape, down) = p.down.ok_or_else(|| {
-            ModelError::Weights(format!("Anima LoRA {name:?} {target} missing lora_A"))
-        })?;
-        let (up_shape, up) = p.up.ok_or_else(|| {
-            ModelError::Weights(format!("Anima LoRA {name:?} {target} missing lora_B"))
-        })?;
-        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
-            return Err(ModelError::Weights(format!(
-                "Anima LoRA {name:?} {target} invalid shapes down={down_shape:?} up={up_shape:?}"
             )));
         }
-        let (rank, in_features) = (down_shape[0], down_shape[1]);
-        let out_features = up_shape[0];
-        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
-        layers.push(LoraLayerDelta::new(
-            target,
-            in_features,
-            out_features,
-            rank,
-            alpha,
-            down,
-            up,
-            None,
-            LoraFormat::DiffusersLora,
-        )?);
     }
-
-    Ok(LoraAdapter::from_layers(
-        name,
-        LoraFormat::DiffusersLora,
-        strength,
-        layers,
-    ))
+    Ok(())
 }
 
 fn validate_text_embed_shape(
@@ -1836,5 +1757,60 @@ mod tests {
         let mut rec = TapRecorder::enabled();
         rec.record_f32("v.step0", Some(0), vec![1, 16, 4, 4], &[0.1_f32; 256]);
         assert!(rec.samples().iter().any(|s| s.name == "v.step0"));
+    }
+
+    #[test]
+    fn explicit_size_snapping_emits_adjustment_warning() {
+        let plugin = AnimaPlugin::new();
+        let meta = PrepareMeta::default();
+
+        let prep = plugin.prepare("generate", json!({"prompt": "sakura", "width": 1000, "height": 777}), &meta).unwrap();
+        assert_eq!((&prep.features["width"], &prep.features["height"]), (&json!(1008), &json!(784)));
+        assert_eq!(prep.adjustments.len(), 1);
+        assert_eq!(
+            (&prep.adjustments[0]["field"], &prep.adjustments[0]["kind"], &prep.adjustments[0]["requested"], &prep.adjustments[0]["applied"], &prep.adjustments[0]["source"]),
+            (&json!("size"), &json!("adjusted"), &json!("1000x777"), &json!("1008x784"), &json!("handler"))
+        );
+
+        let single = plugin.prepare("generate", json!({"prompt": "sakura", "width": 1003}), &meta).unwrap();
+        assert_eq!((&single.features["width"], &single.features["height"]), (&json!(1008), &json!(2048)));
+        assert_eq!(single.adjustments[0]["applied"], json!("1008x2048"));
+
+        let clamped = plugin.prepare("generate", json!({"prompt": "sakura", "width": 32, "height": 5000}), &meta).unwrap();
+        assert_eq!((&clamped.features["width"], &clamped.features["height"]), (&json!(64), &json!(4096)));
+        assert_eq!(clamped.adjustments.len(), 1);
+
+        let exact = plugin.prepare("generate", json!({"prompt": "sakura", "width": 1024, "height": 1024}), &meta).unwrap();
+        assert!(exact.adjustments.is_empty());
+    }
+
+    #[test]
+    fn payload_loras_map_to_per_slot_activations_and_validate_bound_slots() {
+        let plugin = AnimaPlugin::new();
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "1girl", "loras": [{"slot": "style_a", "strength": 0.65}, {"slot": "muted_b", "strength": 0.0}]}), &PrepareMeta::default())
+            .unwrap();
+        assert_eq!(prep.lora_activations.len(), 2);
+        assert!((prep.lora_activations["style_a"] - 0.65).abs() < 1e-6);
+        assert_eq!(prep.lora_activations["muted_b"], 0.0);
+
+        let err = plugin.validate_before_load(&prep, &WeightSlots::new()).unwrap_err().to_string();
+        assert!(err.contains("style_a") && err.contains("not bound"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(tmp.path()).unwrap();
+        let obj = store.put_bytes(&[0u8; 16]).unwrap();
+        let hdr = tensorfs::format::Header::new(
+            vec![obj], None,
+            vec![tensorfs::format::Component { name: "transformer".into(), class: tensorfs::format::ClassRef::new("cozy", "0", "lora"), config: tensorfs::format::Config::new(), tensors: vec![], assets: BTreeMap::new(), config_file: None }],
+            BTreeMap::new(),
+        ).unwrap();
+        let ck = Arc::new(store.checkpoint(&store.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
+        let mut weights = WeightSlots::new();
+        for slot in ["style_a", "muted_b", "ambient_c"] {
+            weights.insert_checkpoint(slot, Arc::clone(&ck), None);
+        }
+        assert!(plugin.validate_before_load(&prep, &weights).is_ok());
+        assert!(!prep.lora_activations.contains_key("ambient_c"));
     }
 }

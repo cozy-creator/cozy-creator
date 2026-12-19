@@ -33,6 +33,7 @@ use strassen::internal::tokenizer::Tokenizer;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::media::{ImageOutputFormat, encode_image_rgb};
+use strassen_media::fit::SizeRule;
 use strassen_media::image::RgbImage;
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
@@ -44,7 +45,7 @@ use tensorfs::store::Checkpoint;
 #[cfg(feature = "cuda")]
 use crate::config::{HIDREAM_O1_BOI_TOKEN, HIDREAM_O1_COMPONENT_NAME};
 use crate::config::{
-    HIDREAM_O1_MAX_PICTURES, HiDreamO1Config, default_guidance, default_steps,
+    HIDREAM_O1_MAX_PICTURES, HIDREAM_O1_PATCH, HiDreamO1Config, default_guidance, default_steps,
     resolve_hidream_o1_size,
 };
 use crate::layout::{NormalizedBox, PlacedReference};
@@ -148,6 +149,7 @@ struct NormalizedHiDreamRequest {
     num_images: u32,
     turbo: bool,
     output_format: ImageFormat,
+    adjustments: Vec<Value>,
 }
 
 fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
@@ -406,12 +408,36 @@ fn finalize_normalized_request(
 
     let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
     let aspect_ratio_f64 = aspect_ratio.as_ref().map(AspectRatio::ratio);
-    let explicit_dimensions = width_opt.is_some() && height_opt.is_some();
-    let (planned_width, planned_height) = if let (Some(w), Some(h)) = (width_opt, height_opt) {
-        (w, h)
+    let (default_w, default_h) = resolve_hidream_o1_size(aspect_ratio_str.as_deref(), megapixels)
+        .map_err(ModelError::InvalidInput)?;
+    let explicit_dimensions = width_opt.is_some() || height_opt.is_some();
+    let mut adjustments = Vec::new();
+    let (planned_width, planned_height) = if explicit_dimensions {
+        let req_w = u64::from(width_opt.unwrap_or(default_w));
+        let req_h = u64::from(height_opt.unwrap_or(default_h));
+        let size_rule = SizeRule::new(HIDREAM_O1_PATCH as u32, 64, 4096);
+        let (snapped_w, snapped_h, warning) = size_rule.snap_explicit_size(req_w, req_h);
+        if let Some(msg) = warning {
+            tracing::warn!(
+                model = "hidream-o1",
+                requested_width = req_w,
+                requested_height = req_h,
+                applied_width = snapped_w,
+                applied_height = snapped_h,
+                "{msg}"
+            );
+            adjustments.push(json!({
+                "field": "size",
+                "kind": "adjusted",
+                "requested": format!("{req_w}x{req_h}"),
+                "applied": format!("{snapped_w}x{snapped_h}"),
+                "reason": msg,
+                "source": "handler",
+            }));
+        }
+        (snapped_w, snapped_h)
     } else {
-        resolve_hidream_o1_size(aspect_ratio_str.as_deref(), megapixels)
-            .map_err(ModelError::InvalidInput)?
+        (default_w, default_h)
     };
 
     let effective_turbo = turbo
@@ -474,6 +500,7 @@ fn finalize_normalized_request(
         num_images: num_images.max(1),
         turbo: effective_turbo,
         output_format,
+        adjustments,
     })
 }
 
@@ -628,12 +655,13 @@ fn build_prepared_invocation(
 
     let entrypoint = req.entrypoint.clone();
     let turbo = req.turbo;
+    let adjustments = req.adjustments.clone();
     PreparedInvocation {
         entrypoint,
         request: Box::new(req),
         features,
         geometry: Some(geometry),
-        adjustments: Vec::new(),
+        adjustments,
         text_pre_encode: None,
         turbo,
         variant_override: None,
@@ -1414,5 +1442,35 @@ mod tests {
         let mut rec = TapRecorder::enabled();
         rec.record_f32("v.step0", Some(0), vec![1, 4, 3072], &[0.0_f32; 16]);
         assert!(rec.samples().iter().any(|s| s.name == "v.step0"));
+    }
+
+    #[test]
+    fn explicit_size_snapping_and_single_sided_dimensions_emit_adjustment_warning() {
+        let plugin = HiDreamO1Plugin::new();
+        let meta = PrepareMeta::default();
+
+        let prep = plugin.prepare("generate", json!({"prompt": "a cat", "width": 1000, "height": 777}), &meta).unwrap();
+        assert_eq!((&prep.features["width"], &prep.features["height"]), (&json!(992), &json!(768)));
+        assert_eq!(prep.adjustments.len(), 1);
+        assert_eq!(
+            (&prep.adjustments[0]["field"], &prep.adjustments[0]["kind"], &prep.adjustments[0]["requested"], &prep.adjustments[0]["applied"], &prep.adjustments[0]["source"]),
+            (&json!("size"), &json!("adjusted"), &json!("1000x777"), &json!("992x768"), &json!("handler"))
+        );
+        assert!(prep.request.downcast_ref::<NormalizedHiDreamRequest>().unwrap().explicit_dimensions);
+
+        let (default_w, default_h) = resolve_hidream_o1_size(None, None).unwrap();
+        let single_w = plugin.prepare("generate", json!({"prompt": "a cat", "width": 1000}), &meta).unwrap();
+        assert_eq!((&single_w.features["width"], &single_w.features["height"]), (&json!(992), &json!(default_h)));
+        assert_eq!(single_w.adjustments[0]["applied"], json!(format!("992x{default_h}")));
+        assert!(single_w.request.downcast_ref::<NormalizedHiDreamRequest>().unwrap().explicit_dimensions);
+
+        let single_h = plugin.prepare("generate", json!({"prompt": "a cat", "height": 1024}), &meta).unwrap();
+        assert_eq!((&single_h.features["width"], &single_h.features["height"]), (&json!(default_w), &json!(1024)));
+        assert!(single_h.adjustments.is_empty());
+        assert!(single_h.request.downcast_ref::<NormalizedHiDreamRequest>().unwrap().explicit_dimensions);
+
+        let clamped = plugin.prepare("generate", json!({"prompt": "a cat", "width": 32, "height": 5000}), &meta).unwrap();
+        assert_eq!((&clamped.features["width"], &clamped.features["height"]), (&json!(64), &json!(4096)));
+        assert_eq!(clamped.adjustments.len(), 1);
     }
 }

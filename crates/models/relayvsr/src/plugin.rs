@@ -596,10 +596,9 @@ impl RelayVsrPlugin {
             .ok_or_else(|| ModelError::Execution("relayvsr missing work_dir".into()))?
             .to_path_buf();
 
-        let mut local_session: Option<Box<dyn ModelSession>> = None;
         if ctx.session_mut().is_none() {
             let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            local_session = Some(sess);
+            ctx.set_local_session(sess);
         }
 
         let cancel_flag = Arc::clone(ctx.cancellation());
@@ -627,17 +626,15 @@ impl RelayVsrPlugin {
         let mut first_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
         let mut last_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
 
-        // Run pipeline (streaming or sequential) with session borrow scoped cleanly before emitting.
+        // Run pipeline (streaming or sequential) with session + live progress sink borrowed
+        // disjointly so every decoded frame across temporal windows reports progress.
         let (mp4_bytes, out_w, out_h, total_frames, has_audio, keyframes_generated, warnings, peak_vram_bytes) = {
-            let session_ref: &mut RelayVsrSession = match local_session.as_deref_mut() {
-                Some(s) => s.as_any_mut().downcast_mut::<RelayVsrSession>(),
-                None => ctx
-                    .session_mut()
-                    .and_then(|s| s.as_any_mut().downcast_mut::<RelayVsrSession>()),
-            }
-            .ok_or_else(|| {
-                ModelError::Execution("relayvsr session missing or type mismatch".into())
-            })?;
+            let (_ctx_step, sess_opt, sink) = ctx.run_parts_mut();
+            let session_ref: &mut RelayVsrSession = sess_opt
+                .and_then(|s| s.as_any_mut().downcast_mut::<RelayVsrSession>())
+                .ok_or_else(|| {
+                    ModelError::Execution("relayvsr session missing or type mismatch".into())
+                })?;
 
             let scratch_bytes = if session_ref.engine.is_cuda() {
                 256 * 1024 * 1024
@@ -657,38 +654,60 @@ impl RelayVsrPlugin {
                 }
             };
 
+            sink.on_stage("upscaling");
             match stream_target {
                 None => {
-                    let up = session_ref
-                        .pipeline
-                        .upscale_rgb_frames(step_ctx, &frames, &options)?;
+                    let n_frames = frames.len();
+                    let progress_total = n_frames.max(1);
+                    let mut finished: Vec<RgbFrame> = Vec::with_capacity(n_frames);
+                    let mut frame_idx = 0usize;
+                    let (keyframes_generated, warnings) =
+                        session_ref.pipeline.upscale_rgb_frames_streaming(
+                            step_ctx,
+                            &frames,
+                            &options,
+                            |frame| {
+                                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    return Err(StrassenError::Cancelled);
+                                }
+                                finished.push(frame);
+                                frame_idx += 1;
+                                sink.on_progress(frame_idx, progress_total, None);
+                                Ok(())
+                            },
+                        )?;
+                    if n_frames == 0 {
+                        sink.on_progress(1, 1, None);
+                    }
                     if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                         return Err(ModelError::Cancelled);
                     }
                     if taps_enabled {
-                        if let Some(first) = up.frames.first() {
+                        if let Some(first) = finished.first() {
                             first_frame_tap = Some((first.width, first.height, first.rgb.clone()));
                         }
-                        if let Some(last) = up.frames.last() {
+                        if let Some(last) = finished.last() {
                             last_frame_tap = Some((last.width, last.height, last.rgb.clone()));
                         }
                     }
+                    sink.on_stage("muxing");
                     let (bytes, w, h, has_audio) = mux_relayvsr_mp4_with_rational(
                         &work_dir,
-                        &up.frames,
+                        &finished,
                         fps,
                         fps_rational,
                         src_audio.as_ref(),
                     )?;
+                    sink.on_progress(1, 1, None);
                     let peak = step_ctx.engine().mem_info().map_or(0, |(used, _)| used);
                     (
                         bytes,
                         w,
                         h,
-                        up.frames.len() as u32,
+                        finished.len() as u32,
                         has_audio,
-                        up.keyframes_generated,
-                        up.warnings,
+                        keyframes_generated,
+                        warnings,
                         peak,
                     )
                 }
@@ -765,6 +784,7 @@ impl RelayVsrPlugin {
 
                 let mut send_failed = false;
                 let mut frame_idx = 0usize;
+                let progress_total = n_frames.max(1);
                 let engine_for_yield = Arc::clone(&session_ref.engine);
                 let up_res = session_ref.pipeline.upscale_rgb_frames_streaming(
                     step_ctx,
@@ -791,6 +811,7 @@ impl RelayVsrPlugin {
                             ));
                         }
                         frame_idx += 1;
+                        sink.on_progress(frame_idx, progress_total, None);
                         if frame_idx < n_frames
                             && frame_idx.is_multiple_of(options.window_size)
                             && let Some(gate) = yield_gate.as_ref()
@@ -829,11 +850,13 @@ impl RelayVsrPlugin {
                     return Err(ModelError::Cancelled);
                 }
 
+                sink.on_stage("muxing");
                 let _ = tx.send(None);
                 drop(tx);
                 let mp4_bytes = mux_handle.join().map_err(|_| {
                     ModelError::Execution("MP4 mux worker panicked".into())
                 })??;
+                sink.on_progress(1, 1, None);
                 Ok((mp4_bytes, keyframes_generated, warnings))
             })?;
 
@@ -851,11 +874,6 @@ impl RelayVsrPlugin {
                 }
             }
         };
-
-        ctx.set_stage("upscaling");
-        ctx.progress(1, 2);
-        ctx.set_stage("muxing");
-        ctx.progress(2, 2);
 
         if taps_enabled {
             if let Some((fw, fh, rgb)) = first_frame_tap {
@@ -1364,5 +1382,31 @@ mod tests {
         fs::write(&s_out_path, &s_mp4).unwrap();
         let s_probe = Mp4Reader::probe(&s_out_path).unwrap();
         assert!(!s_probe.has_audio);
+    }
+
+    #[test]
+    fn relayvsr_streams_incremental_progress_across_temporal_windows() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = RelayVsrConfig::tiny_test();
+        let wan_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 81);
+        let flash_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 83);
+        let pipe = RelayVsrPipeline::load(&wan_wl, &flash_wl, &cfg, DType::F32).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // 5 frames with window_size=3 exercises 2 temporal windows ([0..3] and [2..5]).
+        let req = NormalizedRelayVsrRequest {
+            video: RelayVideoSource::InlineFrames { width: 8, height: 8, fps: 24.0, frames_rgb: vec![vec![110u8; 8 * 8 * 3]; 5] },
+            resolution: Resolution::Hd1080p, aspect_ratio: None, window_size: 3, seed: 7, fps_override: None,
+        };
+        let mut harness = LocalRunHarness::new()
+            .with_engine(Arc::clone(&engine))
+            .with_session(Box::new(RelayVsrSession::from_pipeline(engine, pipe)));
+        let mut ctx = harness.ctx().unwrap().with_work_dir(dir.path());
+        assert!(matches!(RelayVsrPlugin::new().execute_normalized(&mut ctx, req).unwrap(), ModelOutput::Video(ref v) if v.frame_count == 5));
+        drop(ctx);
+        assert_eq!(harness.sink.stages, vec!["upscaling", "muxing"]);
+        assert_eq!(harness.sink.progress_events, vec![(1, 5, None), (2, 5, None), (3, 5, None), (4, 5, None), (5, 5, None), (1, 1, None)]);
     }
 }
