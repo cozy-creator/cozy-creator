@@ -1941,6 +1941,9 @@ components:
         executor_sha256:
           type: string
           description: SHA-256 hex digest of the active executor binary/bundle on this machine.
+        sidecar_schema_hash:
+          type: string
+          description: Verified Strassen CUDA kernel sidecar ABI schema hash (`0x` + 16 lowercase hex digits).
         gpus: {type: array, items: {$ref: '#/components/schemas/Gpu'}, description: Measured at boot.}
         gpu_problems:
           type: array

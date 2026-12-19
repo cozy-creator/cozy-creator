@@ -143,6 +143,9 @@ pub struct NodeStatus {
     /// SHA-256 hex digest of the running Engine binary on a development rental.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub engine_sha256: String,
+    /// Verified Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_schema_hash: Option<String>,
     /// `os/arch`.
     pub platform: String,
     /// Distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`); empty when unread.
@@ -221,6 +224,7 @@ mod tests {
             executor_backend: "strassen".into(),
             executor_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
+            sidecar_schema_hash: Some("0x0123456789abcdef".into()),
             platform: "linux/x86_64".into(),
             os_release: "Ubuntu 24.04 (6.8)".into(),
             memory_bytes: 64 << 30,
@@ -251,6 +255,7 @@ mod tests {
             serde_json::json!(["carried_objects", "objects_batch", "remote_build", "remote_artifacts_v1"])
         );
         assert_eq!(frame_wire["executor_sha256"], "a".repeat(64));
+        assert_eq!(frame_wire["sidecar_schema_hash"], "0x0123456789abcdef");
         assert_eq!(frame_wire["started_at_ms"], 1_700_000_000_000i64);
 
         let parsed_frame: StatusFrame = serde_json::from_value(frame_wire).unwrap();
@@ -279,6 +284,7 @@ mod tests {
             serde_json::json!(["carried_objects", "objects_batch", "remote_build", "remote_artifacts_v1"])
         );
         assert_eq!(status_wire["executor_sha256"], "a".repeat(64));
+        assert_eq!(status_wire["sidecar_schema_hash"], "0x0123456789abcdef");
         assert_eq!(status_wire["started_at_ms"], 1_700_000_000_000i64);
 
         let parsed_status: MachineStatus = serde_json::from_value(status_wire).unwrap();

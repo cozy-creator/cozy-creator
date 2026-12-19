@@ -1166,6 +1166,7 @@ struct CachedStrassenCapabilities {
     stamp: Option<(u64, Option<std::time::SystemTime>)>,
     option_b_worker: bool,
     parallel_capabilities: Vec<executor_api::ParallelCapability>,
+    sidecar_schema_hash: Option<String>,
     probe_failed: bool,
 }
 
@@ -3549,7 +3550,7 @@ impl Pool {
     }
 
     /// Record truthful Option B capabilities observed on a live Strassen worker `Hello` reply.
-    fn record_strassen_hello(
+    pub(crate) fn record_strassen_hello(
         &self,
         native: &crate::native_executor::NativeExecutor,
         hello: &executor_api::Hello,
@@ -3569,9 +3570,38 @@ impl Pool {
                 stamp,
                 option_b_worker: hello.option_b_worker > 0,
                 parallel_capabilities: hello.parallel_capabilities.clone(),
+                sidecar_schema_hash: hello
+                    .sidecar_schema_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 probe_failed: false,
             },
         );
+    }
+
+    /// Most recently observed non-empty `Hello::sidecar_schema_hash` from a Strassen worker, if any.
+    pub(crate) fn observed_sidecar_schema_hash(&self) -> Option<String> {
+        self.strassen_capabilities
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|caps| !caps.probe_failed)
+            .find_map(|caps| {
+                caps.sidecar_schema_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    /// Live worker `Hello::sidecar_schema_hash`, falling back to this binary's compiled-in
+    /// `SIDECAR_SCHEMA_HASH` (`0x{:016x}`) while idle.
+    pub(crate) fn sidecar_schema_hash(&self) -> String {
+        self.observed_sidecar_schema_hash()
+            .unwrap_or_else(|| format!("0x{:016x}", strassen_kernels::abi::SIDECAR_SCHEMA_HASH))
     }
 
     /// Query cached Option B `Hello` capabilities for `(binary, multi_call)`, optionally running
@@ -3661,6 +3691,12 @@ impl Pool {
                     stamp,
                     option_b_worker: hello.option_b_worker > 0,
                     parallel_capabilities: hello.parallel_capabilities,
+                    sidecar_schema_hash: hello
+                        .sidecar_schema_hash
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     probe_failed: false,
                 };
                 self.strassen_capabilities
@@ -3682,6 +3718,7 @@ impl Pool {
                         stamp,
                         option_b_worker: false,
                         parallel_capabilities: Vec::new(),
+                        sidecar_schema_hash: None,
                         probe_failed: true,
                     },
                 );

@@ -91,6 +91,11 @@ on:
         type: string
         required: false
         default: "10.0"
+      bootstrap_new_sku:
+        description: "Allow bootstrapping a brand-new GPU SKU with zero prior benchmark ledger baseline (emits BOOTSTRAP verdict)"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ github.ref }}
@@ -841,10 +846,18 @@ jobs:
       - name: Snapshot benchmark ledger (read-only, isolated from journey process tree)
         env:
           TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
+          BOOTSTRAP_NEW_SKU: ${{ inputs.bootstrap_new_sku }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ledger-snapshot/benchmarks"
-          [ -n "${TRACKER_LEDGER_KEY:-}" ] || { echo "TRACKER_LEDGER_KEY unset; proceeding with empty ledger snapshot"; exit 0; }
+          if [ -z "${TRACKER_LEDGER_KEY:-}" ]; then
+            if [ "${BOOTSTRAP_NEW_SKU:-false}" = "true" ]; then
+              echo "TRACKER_LEDGER_KEY unset; proceeding with empty ledger snapshot (bootstrap_new_sku=true)"
+              exit 0
+            fi
+            echo "::error::TRACKER_LEDGER_KEY is unset and bootstrap_new_sku=false; refusing fail-open empty benchmark ledger"
+            exit 1
+          fi
           ssh_key="$RUNNER_TEMP/tracker-ro.key"
           trap 'rm -f "$ssh_key"' EXIT
           umask 077
@@ -857,8 +870,11 @@ jobs:
               cp -a "$RUNNER_TEMP/ledger-snapshot-repo/benchmarks/." "$RUNNER_TEMP/ledger-snapshot/benchmarks/"
             fi
             rm -rf "$RUNNER_TEMP/ledger-snapshot-repo"
+          elif [ "${BOOTSTRAP_NEW_SKU:-false}" = "true" ]; then
+            echo "::warning::benchmark ledger snapshot failed; bench-judge will run in bootstrap mode (bootstrap_new_sku=true)"
           else
-            echo "::warning::benchmark ledger snapshot failed; bench-judge will run with empty snapshot"
+            echo "::error::benchmark ledger snapshot failed and bootstrap_new_sku=false; refusing fail-open perf judge"
+            exit 1
           fi
       - name: Run GPU CLI & UI journeys (J3–J7b, UI-3, UI-4) + bench ledger & 10% warm-perf judge
         env:
@@ -873,6 +889,7 @@ jobs:
           VERIFY_GRAPH: ${{ inputs.verify_graph }}
           RUN_EVAL: ${{ inputs.run_eval }}
           MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct || '10.0' }}
+          BOOTSTRAP_NEW_SKU: ${{ inputs.bootstrap_new_sku }}
           TAG: ${{ inputs.tag || '' }}
           SKU: ${{ inputs.sku }}
           GPUS: ${{ inputs.gpus || '2' }}
@@ -987,13 +1004,18 @@ jobs:
             --candidate "$RUNNER_TEMP/gpu-artifacts" \
             --sku "$SKU" \
             --out "$RUNNER_TEMP/gpu-artifacts/ledger.jsonl"
-          "$JOURNEYS_BIN" bench-judge \
-            --ledger "$RUNNER_TEMP/ledger-snapshot/benchmarks" \
-            --candidate "$RUNNER_TEMP/gpu-artifacts" \
-            --sku "$SKU" \
-            --max-regression-pct "$MAX_REGRESSION_PCT" \
-            --allow-empty-ledger \
+          judge_args=(
+            bench-judge
+            --ledger "$RUNNER_TEMP/ledger-snapshot/benchmarks"
+            --candidate "$RUNNER_TEMP/gpu-artifacts"
+            --sku "$SKU"
+            --max-regression-pct "$MAX_REGRESSION_PCT"
             --out "$RUNNER_TEMP/gpu-artifacts/bench-judge.json"
+          )
+          if [ "${BOOTSTRAP_NEW_SKU:-false}" = "true" ]; then
+            judge_args+=(--allow-empty-ledger)
+          fi
+          "$JOURNEYS_BIN" "${judge_args[@]}"
       - name: Append benchmark ledger rows to tracker (isolated, unfiltered passing runs only)
         if: success() && (inputs.journeys || '') == ''
         env:

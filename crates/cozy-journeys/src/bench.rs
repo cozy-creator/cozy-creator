@@ -1205,33 +1205,58 @@ pub fn run_bench_judge(args: &BenchJudgeArgs) -> ExitCode {
         .or_else(|| candidate_rows.first().map(|r| r.sku.clone()))
         .unwrap_or_else(|| "unknown".to_owned());
 
-    let baseline_rows = if args.ledger.exists() {
-        match load_baseline_ledger(&args.ledger, Some(&effective_sku)) {
+    let report = if args.ledger.exists() {
+        let baseline_rows = match load_baseline_ledger(&args.ledger, Some(&effective_sku)) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("cozy-journeys bench-judge: failed to load ledger: {err}");
                 return ExitCode::FAILURE;
             }
-        }
+        };
+        judge_warm_regression(
+            &baseline_rows,
+            &candidate_rows,
+            &effective_sku,
+            args.max_regression_pct,
+            args.rolling_window,
+            args.floor_ms,
+            args.allow_empty_ledger,
+        )
     } else if args.allow_empty_ledger {
-        Vec::new()
+        judge_warm_regression(
+            &[],
+            &candidate_rows,
+            &effective_sku,
+            args.max_regression_pct,
+            args.rolling_window,
+            args.floor_ms,
+            true,
+        )
     } else {
-        eprintln!(
-            "cozy-journeys bench-judge: benchmark ledger {} does not exist",
+        let limit_pct = if args.max_regression_pct.is_finite() && args.max_regression_pct >= 0.0 {
+            args.max_regression_pct
+        } else {
+            DEFAULT_MAX_REGRESSION_PCT
+        };
+        let msg = format!(
+            "benchmark ledger {} does not exist (pass --allow-empty-ledger only when bootstrapping a new SKU)",
             args.ledger.display()
         );
-        return ExitCode::FAILURE;
+        BenchJudgeReport {
+            schema: BENCH_JUDGE_SCHEMA.to_owned(),
+            verdict: "FAIL".to_owned(),
+            passed: false,
+            sku: effective_sku,
+            max_regression_pct: limit_pct,
+            rolling_window: args.rolling_window.max(1),
+            evaluated_cells: 0,
+            passed_cells: 0,
+            failed_cells: 0,
+            summary: format!("bench-judge FAILED: {msg}"),
+            failures: vec![msg],
+            cells: Vec::new(),
+        }
     };
-
-    let report = judge_warm_regression(
-        &baseline_rows,
-        &candidate_rows,
-        &effective_sku,
-        args.max_regression_pct,
-        args.rolling_window,
-        args.floor_ms,
-        args.allow_empty_ledger,
-    );
 
     if let Some(out_path) = &args.out {
         if let Some(parent) = out_path.parent()
@@ -1615,6 +1640,72 @@ mod tests {
         let boot = judge_warm_regression(&[], &cand, "rtx-pro-6000-blackwell", 10.0, 10, 0.0, true);
         assert!(boot.passed);
         assert_eq!(boot.verdict, "BOOTSTRAP");
+    }
+
+    #[test]
+    fn run_bench_judge_missing_or_empty_ledger_fails_closed_unless_explicitly_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cand_file = tmp.path().join("candidate.jsonl");
+        write_ledger_rows(&cand_file, &[make_row("J3", 1000.0)], false).unwrap();
+
+        let missing_ledger = tmp.path().join("does-not-exist");
+        let missing_out = tmp.path().join("missing-judge.json");
+        let missing_code = run_bench_judge(&BenchJudgeArgs {
+            ledger: missing_ledger.clone(),
+            candidate: cand_file.clone(),
+            sku: Some("rtx-pro-6000-blackwell".into()),
+            max_regression_pct: 10.0,
+            rolling_window: 10,
+            floor_ms: 0.0,
+            allow_empty_ledger: false,
+            out: Some(missing_out.clone()),
+        });
+        assert_eq!(missing_code, ExitCode::FAILURE);
+        let missing_report: BenchJudgeReport =
+            serde_json::from_slice(&std::fs::read(&missing_out).unwrap()).unwrap();
+        assert!(!missing_report.passed);
+        assert_eq!(missing_report.verdict, "FAIL");
+        assert!(
+            missing_report.failures.iter().any(|f| f.contains("does not exist")),
+            "expected missing ledger reason, got: {:?}",
+            missing_report.failures
+        );
+
+        let empty_dir = tmp.path().join("empty-benchmarks");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_out = tmp.path().join("empty-judge.json");
+        let empty_code = run_bench_judge(&BenchJudgeArgs {
+            ledger: empty_dir,
+            candidate: cand_file.clone(),
+            sku: Some("rtx-pro-6000-blackwell".into()),
+            max_regression_pct: 10.0,
+            rolling_window: 10,
+            floor_ms: 0.0,
+            allow_empty_ledger: false,
+            out: Some(empty_out.clone()),
+        });
+        assert_eq!(empty_code, ExitCode::FAILURE);
+        let empty_report: BenchJudgeReport =
+            serde_json::from_slice(&std::fs::read(&empty_out).unwrap()).unwrap();
+        assert!(!empty_report.passed);
+        assert_eq!(empty_report.verdict, "FAIL");
+
+        let boot_out = tmp.path().join("boot-judge.json");
+        let boot_code = run_bench_judge(&BenchJudgeArgs {
+            ledger: missing_ledger,
+            candidate: cand_file,
+            sku: Some("rtx-pro-6000-blackwell".into()),
+            max_regression_pct: 10.0,
+            rolling_window: 10,
+            floor_ms: 0.0,
+            allow_empty_ledger: true,
+            out: Some(boot_out.clone()),
+        });
+        assert_eq!(boot_code, ExitCode::SUCCESS);
+        let boot_report: BenchJudgeReport =
+            serde_json::from_slice(&std::fs::read(&boot_out).unwrap()).unwrap();
+        assert!(boot_report.passed);
+        assert_eq!(boot_report.verdict, "BOOTSTRAP");
     }
 
     #[test]

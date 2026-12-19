@@ -3032,6 +3032,10 @@ impl ExecutorSession {
             crate::ulysses_runtime::compiled_parallel_capabilities()
         };
         let previews = u32::from(self.supports_live_previews());
+        let sidecar_schema_hash = Some(format!(
+            "0x{:016x}",
+            strassen::internal::kernels::SIDECAR_SCHEMA_HASH
+        ));
         Frame {
             reply: "hello".into(),
             ok: true,
@@ -3052,6 +3056,7 @@ impl ExecutorSession {
                 nccl_version: self.worker_state.nccl_version_int(),
                 parallel_capabilities,
                 step_yield: 1,
+                sidecar_schema_hash,
             },
             ..Frame::default()
         }
@@ -16041,6 +16046,10 @@ mod tests {
         let hello = isolated.on_hello();
         assert!(hello.ok);
         assert_eq!(hello.hello.option_b_worker, 0);
+        assert_eq!(
+            hello.hello.sidecar_schema_hash.as_deref(),
+            Some(format!("0x{:016x}", strassen::internal::kernels::SIDECAR_SCHEMA_HASH).as_str())
+        );
         assert!(
             hello
                 .hello
