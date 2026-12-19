@@ -2227,6 +2227,270 @@ mod tests {
         )
     }
 
+    #[test]
+    fn c2_capture_matches_independent_early_exits() {
+        let svc = tiny_service(QwenArch::Qwen3, 27);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let bank = GgmlWeightBank::new();
+        let tokens = [2, 6, 9, 13];
+        let run = |depth| {
+            ctx.scope(|s| {
+                let states = prefill_hidden_states_cuda(s, &svc.model, &bank, &tokens, depth)?;
+                states
+                    .iter()
+                    .map(|t| s.to_host_bytes(t))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap()
+        };
+        let all = run(3);
+        let first = run(1);
+        assert_ne!(
+            first[0], all[2],
+            "fixture must distinguish early and late layers"
+        );
+        assert_eq!(all[0], first[0]);
+        assert_eq!(all[1], run(2)[1]);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA, COZY_QWEN_TE_GGUF and COZY_QWEN_TE_SIDECAR"]
+    fn c2_cuda_real_gguf_early_exit_parity() {
+        use strassen::engine::EngineConfig;
+        let sidecar = std::env::var("COZY_QWEN_TE_SIDECAR").unwrap();
+        let gguf = std::env::var("COZY_QWEN_TE_GGUF").unwrap();
+        let engine =
+            Engine::cuda(EngineConfig::new().with_sidecar_path(Path::new(&sidecar))).unwrap();
+        let svc = NativeTextEncoderService::from_gguf_file(
+            engine,
+            Path::new(&gguf),
+            NativeTextEncoderConfig::default(),
+        )
+        .unwrap();
+        assert!(svc.has_quantized_ggml_weights());
+        let n = svc.model.layers.len() as i32;
+        assert!(n >= 3);
+        let indices = [n - 1, 0, n / 2];
+        let req = TextEncodeRequest::new("A red kite in a blue sky", 64).with_dtype("f32");
+        let all = svc
+            .encode(&req.clone().with_layer_indices(indices.to_vec()))
+            .unwrap();
+        let d = svc.model.config.hidden_size;
+        assert!(all.hidden_states.iter().all(|v| v.is_finite()));
+        assert_ne!(all.hidden_states[..d], all.hidden_states[d..2 * d]);
+        for (i, idx) in indices.into_iter().enumerate() {
+            let single = svc
+                .encode(
+                    &req.clone()
+                        .with_layer_indices(vec![idx])
+                        .with_max_layer(idx as usize + 1),
+                )
+                .unwrap();
+            assert_eq!(single.token_count, all.token_count);
+            for (actual, expected) in all
+                .hidden_states
+                .chunks_exact(3 * d)
+                .zip(single.hidden_states.chunks_exact(d))
+            {
+                assert_eq!(&actual[i * d..(i + 1) * d], expected, "layer {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn c2_vision_results_outlive_private_scratch() {
+        let svc = tiny_service(QwenArch::Qwen3, 28);
+        let tokens = [1, 3, 7];
+        let spec = PrefillExtractSpec::layers_concat(vec![0, 2]);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let d = svc.model.config.hidden_size;
+        let vis = VisionPrefillInjection {
+            image_pad_indices: vec![1],
+            merged_grids: vec![(1, 1, 1)],
+            visual_embeds: ctx.from_host_f32(&vec![0.25; d], [1, d]).unwrap(),
+            deepstack_features: Vec::new(),
+            mrope_positions: None,
+        };
+        let expected = svc
+            .prefill
+            .encode_hidden_states(&ctx, &svc.model, &tokens, Some(&vis), &spec)
+            .unwrap();
+        let actual = svc.encode_with_vision(&tokens, Some(&vis), &spec).unwrap();
+        let _other = svc.encode_with_vision(&[4, 5, 6], None, &spec).unwrap();
+        assert_eq!(
+            ctx.to_host_bytes(&actual.hidden_states).unwrap(),
+            ctx.to_host_bytes(&expected.hidden_states).unwrap()
+        );
+        for ((name, t), (reference, r)) in actual
+            .per_layer_states
+            .iter()
+            .zip(&expected.per_layer_states)
+        {
+            assert_eq!(name, reference);
+            assert_eq!(ctx.to_host_bytes(t).unwrap(), ctx.to_host_bytes(r).unwrap());
+        }
+    }
+
+    #[test]
+    fn c2_hf_embedding_keeps_its_requested_position_and_initial_values() {
+        let svc = tiny_service(QwenArch::Qwen3, 29);
+        let encode = |indices| {
+            svc.encode(
+                &TextEncodeRequest::new("red fox", 16)
+                    .with_hf_hidden_state_index(true)
+                    .with_layer_indices(indices),
+            )
+            .unwrap()
+        };
+        let layers = [3, 0, 1].map(|i| encode(vec![i]));
+        let combined = encode(vec![3, 0, 1]);
+        let d = svc.model.config.hidden_size;
+        for t in 0..2 {
+            for (i, single) in layers.iter().enumerate() {
+                let start = (t * 3 + i) * d;
+                assert_eq!(
+                    &combined.hidden_states[start..start + d],
+                    &single.hidden_states[t * d..(t + 1) * d],
+                    "token {t}, target {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c2_precedes_final_norm_and_honors_all_layers_with_norm() {
+        let svc = tiny_service(QwenArch::Qwen3, 30);
+        let req = TextEncodeRequest::new("test", 16);
+        let pre = svc.encode(&req.clone().with_pre_final_norm(true)).unwrap();
+        let post = svc.encode(&req).unwrap();
+        let both = svc
+            .encode(
+                &req.clone()
+                    .with_pre_final_norm(true)
+                    .with_include_final_norm(true),
+            )
+            .unwrap();
+        assert_eq!(
+            both.hidden_states,
+            [pre.hidden_states, post.hidden_states].concat()
+        );
+        let all = svc
+            .encode(&req.with_all_layers_count(2).with_include_final_norm(true))
+            .unwrap();
+        assert_eq!(all.shape[2], 4 * svc.model.config.hidden_size);
+    }
+
+    #[test]
+    fn c2_pads_before_prefix_drop() {
+        let svc = tiny_service(QwenArch::Qwen3, 31);
+        let req = TextEncodeRequest::new("one two three four five", 20)
+            .with_pad_multiple(4)
+            .with_drop_idx(1)
+            .with_return_image_pad_mask(true);
+        let out = svc.encode(&req).unwrap();
+        assert_eq!(out.token_count, 7);
+        assert_eq!(out.attention_mask.unwrap(), [1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(out.image_pad_mask.unwrap(), [false; 7]);
+    }
+
+    #[test]
+    fn c2_zeros_tokenizer_padding() {
+        let svc = tiny_service(QwenArch::Qwen3, 31);
+        let padded = svc
+            .encode_tokens(
+                &[2, 6, 0],
+                Some(vec![1, 1, 0]),
+                &PrefillExtractSpec::default(),
+            )
+            .unwrap();
+        assert!(
+            padded.hidden_states[2 * svc.model.config.hidden_size..]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+    }
+
+    #[test]
+    fn c2_refuses_unrepresentable_or_ambiguous_requests() {
+        let svc = tiny_service(QwenArch::Qwen3, 32);
+        let req = TextEncodeRequest::new("test", 16);
+        for bad in [
+            req.clone().with_max_layer(0),
+            req.clone().with_pad_multiple(0),
+            req.clone().with_negative_prompt("avoid"),
+            req.clone()
+                .with_all_layers_count(2)
+                .with_concat_layers(false),
+            req.clone()
+                .with_all_layers_count(2)
+                .with_layer_indices(vec![1]),
+            req.clone()
+                .with_pre_final_norm(true)
+                .with_include_final_norm(true)
+                .with_concat_layers(false),
+            req.clone().with_layer_indices(vec![1, 1]),
+            req.clone().with_layer_indices(vec![i32::MIN]),
+        ] {
+            assert!(svc.encode(&bad).is_err(), "silently accepted {bad:?}");
+        }
+        for mask in [vec![1], vec![0, 1], vec![0, 0], vec![1, 2]] {
+            assert!(
+                svc.encode_tokens(&[2, 3], Some(mask), &PrefillExtractSpec::default())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn c2_rejects_incompatible_multimodal_fields_before_execution() {
+        let mut svc = tiny_service(QwenArch::Qwen3Vl, 34);
+        svc.tokenizer = Arc::new(MultimodalTestTokenizer::new());
+        let img = TextEncodeRgbImage::new(4, 4, vec![128; 48], None);
+        let inline =
+            TextEncodeRequest::new(DEFAULT_MEDIA_MARKER, 64).with_images(vec![img.clone()]);
+        let refs = TextEncodeRequest::new("hello", 64)
+            .with_references(vec![TextEncodeRefMedia::Image(img)]);
+        for bad in [
+            inline.clone().with_references(refs.references.clone()),
+            inline.with_pad_multiple(8),
+            refs.clone().with_qwen3vl_mode("t2va"),
+            refs.clone().with_qwen3vl_mode("unknown"),
+            refs.with_qwen3vl_mode("qwen_image_2")
+                .with_references(vec![TextEncodeRefMedia::Audio]),
+        ] {
+            assert!(
+                matches!(
+                    svc.encode(&bad),
+                    Err(ModelError::Strassen(Error::Unsupported(_)))
+                ),
+                "expected unsupported: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn c2_detects_quantization_in_late_layers_before_plain_dispatch() {
+        let mut svc = tiny_service(QwenArch::Qwen3, 35);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let mut bank = GgmlWeightBank::new();
+        let ty = GgmlType::Q8_0;
+        bank.register_ggml_raw(
+            &ctx,
+            "model.layers.2.self_attn.v_proj.weight",
+            vec![8, 32],
+            ty,
+            &vec![0; ty.row_bytes(32).unwrap() * 8],
+        )
+        .unwrap();
+        svc = svc.with_ggml_weights(Arc::new(bank));
+        assert!(svc.has_quantized_ggml_weights());
+        assert!(matches!(
+            svc.encode(&TextEncodeRequest::new("test", 16)),
+            Err(ModelError::Strassen(Error::Unsupported(_)))
+        ));
+    }
+
     /// Minimal tokenizer supporting special `<|image_pad|>` / `<|vision_start|>` / `<|vision_end|>`
     /// tokens for deterministic CPU multimodal tests.
     struct MultimodalTestTokenizer {
