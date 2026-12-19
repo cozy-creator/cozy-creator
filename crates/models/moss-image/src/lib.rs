@@ -1,5 +1,5 @@
-//! MOSS-Image 5B single-stream DiT (`MOSSImageTransformer`, 463 tensors) built cleanly on
-//! `strassen::v1` (`#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`).
+//! MOSS-Image 5B single-stream DiT (`MOSSImageTransformer`, 463 tensors) and Strassen v1
+//! [`MossImagePlugin`] (`#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`).
 //!
 //! Architecture parity with `OpenMOSS-Team/MOSS-Image-SFT` (`packages/moss-image`):
 //! - 2-block `TextProjection` (`text_embedder.proj` + `text_embedder.blocks.{0, 1}`) over
@@ -14,11 +14,13 @@
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod config;
-pub mod lora;
 pub mod model;
+pub mod plugin;
 
 #[cfg(test)]
 mod tests;
@@ -29,18 +31,22 @@ pub use config::{
     ManifestBijectionReport, MossImageConfig, MossImageModel, looks_like_moss_image_component,
     moss_tensor_lane,
 };
-pub use lora::{
-    load_moss_composed_view_loras, load_moss_lora_from_checkpoint, load_moss_loras_from_checkpoint,
-    resolve_moss_lora_component,
-};
 pub use model::{
-    MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImageGenerateRequest,
-    MossImagePipeline, MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock,
-    TextProjection, build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions,
-    moss_image_positions_with_offset, moss_joint_positions, moss_joint_positions_with_offset,
-    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
-    moss_text_positions_with_offset, moss_timestep_sinusoidal_bf16, moss_vae_config,
-    prepare_moss_control_rgb, prepare_moss_reference_rgb,
+    MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossPinnedModules,
+    MossRefKvCache, MossStepLayout, MossVae, SLOT_JOINT_HIDDEN_CFG_PACKED, SLOT_JOINT_HIDDEN_COND,
+    SLOT_LATENT_X, SLOT_MOD_BLOCK, SLOT_MOD_HEAD, SLOT_PRED_OUT, SLOT_PRED_UNCOND,
+    SLOT_REF_LATENTS, SLOT_T_SIN, SLOT_TEXT_HIDDEN_COND, SLOT_TEXT_HIDDEN_UNCOND, TextBlock,
+    TextProjection, build_moss_rope_table, moss_cfg_geometry_hash, moss_gaussian_latent_bf16,
+    moss_image_positions, moss_image_positions_with_offset, moss_joint_positions,
+    moss_joint_positions_with_offset, moss_reference_positions, moss_step_geometry_hash,
+    moss_text_positions, moss_text_positions_with_offset, moss_timestep_sinusoidal_bf16,
+    moss_vae_config, prepare_moss_control_rgb, prepare_moss_reference_rgb,
+};
+pub use plugin::{
+    MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_UPSCALE_DENOISE, MOSS_UPSCALE_PROMPT,
+    MossControlInputs, MossControlKind, MossEditInputs, MossGenerateInputs, MossImageCanvasInputs,
+    MossImagePlugin, MossImageSession, MossImageToImageInputs, MossNoiseSource,
+    MossTextToImageInputs, MossUpscaleInputs, moss_image_text_encode_request,
 };
 pub use strassen::scheduler::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,

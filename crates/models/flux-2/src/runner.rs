@@ -615,10 +615,9 @@ pub mod gpu {
                 (li.latent_bf16.clone(), li.text_embeds_bf16.clone())
             } else {
                 (
-                    deterministic_bf16_vec(
+                    crate::gaussian_latent_bf16(
                         config.seed ^ 0x464c_5558_3200_0001,
                         img_tokens * model_cfg.in_channels as usize,
-                        0.5,
                     ),
                     deterministic_bf16_vec(
                         config.seed ^ 0x464c_5558_3200_0002,

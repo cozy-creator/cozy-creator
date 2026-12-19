@@ -22,6 +22,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod aspect;
+pub mod edit_frame;
 pub mod edit_preserve;
 pub mod fit;
 pub mod image;
@@ -65,12 +66,18 @@ pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, parse_aspect_pair,
     picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
+pub use edit_frame::{
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, PreparedEditFrame, aspect_ratio_mismatches,
+    outpaint_paste_allowed, prepare_edit_frame, prepare_edit_frame_rgba8,
+    prepare_edit_frame_with_feather, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+};
 pub use edit_preserve::{
     KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
     KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
     KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
-    Kept, SourceImage, is_transparent, keep_unchanged, keep_unchanged_with_config,
-    preserve_unchanged_rgb8,
+    Kept, SourceImage, blend_outpaint_mask_rgb8, is_transparent, keep_unchanged,
+    keep_unchanged_with_config, preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked,
+    preserve_unchanged_rgba8_masked,
 };
 pub use fit::{SizeRule, VideoCanvasRule, cover, video_canvas};
 pub use image::{

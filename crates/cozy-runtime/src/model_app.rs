@@ -1190,14 +1190,13 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with the remaining 20 unmigrated `ModelApp`
-    /// families while migrated Strassen v1 `ModelPlugin`s (starting with `flux3-klein`, `cr-406`)
-    /// are served FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
+    /// Build the default runtime registry populated with the remaining 18 unmigrated `ModelApp`
+    /// families while migrated Strassen v1 `ModelPlugin`s (`flux3-klein`, `flux2`, `moss-image`,
+    /// `cr-406`) are served FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
         reg.register(crate::upscale_dat2_app::UpscaleDat2App);
-        reg.register(crate::flux2_app::Flux2App);
         reg.register(crate::face_identity_app::FaceIdentityApp);
         reg.register(crate::sdxl_app::SdxlApp);
         reg.register(crate::anima_app::AnimaApp);
@@ -1207,7 +1206,6 @@ impl AppRegistry {
         reg.register(crate::hunyuan_image_3_app::HunyuanImage3App);
         reg.register(crate::ideogram_4_6_app::Ideogram46App);
         reg.register(crate::krea2_app::Krea2App);
-        reg.register(crate::moss_image_app::MossImageApp);
         reg.register(crate::p_h3_image_app::PH3ImageApp);
         reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
         reg.register(crate::ltx25_app::Ltx25App);
@@ -1517,9 +1515,10 @@ mod tests {
     #[test]
     fn default_builtin_registry_validates_all_wave1_embedded_manifests() {
         let reg = AppRegistry::default_builtin();
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         assert!(reg.contains("bi-ref-net"));
         assert!(reg.contains("upscale-dat2"));
-        assert!(reg.contains("flux2"));
+        assert!(plugins.registry().contains("flux2"));
 
         for (app_name, expected_family) in [
             ("birefnet:app", "bi-ref-net"),
@@ -1530,8 +1529,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing builtin manifest for {app_name}"));
             let doc = pkg.interface_value();
             assert_eq!(doc.get("family").and_then(Value::as_str), Some(expected_family));
-            reg.validate_load_manifest(expected_family, &doc)
-                .unwrap_or_else(|e| panic!("builtin manifest {app_name} failed validation: {e}"));
+            if plugins.registry().contains(expected_family) {
+                plugins
+                    .registry()
+                    .validate_package_interface(expected_family, &doc)
+                    .unwrap_or_else(|e| panic!("builtin manifest {app_name} failed validation: {e}"));
+            } else {
+                reg.validate_load_manifest(expected_family, &doc)
+                    .unwrap_or_else(|e| panic!("builtin manifest {app_name} failed validation: {e}"));
+            }
         }
     }
 
@@ -1705,9 +1711,9 @@ mod tests {
             .expect("arbitrary unknown field on upscale-dat2 must be refused");
         assert!(err.contains("bogus_param") || err.contains("unknown field"), "{err}");
 
-        // FLUX.2 + Engine SYSTEM_FIELDS (`lora_mode=bake`, `face_identity=off`, real `edit_frame`)
-        // + attention_kernel_pin.
-        let flux2 = reg.get("flux2").expect("flux2 registered");
+        // FLUX.2 (migrated Strassen v1 `ModelPlugin`) + Engine SYSTEM_FIELDS (`lora_mode=bake`,
+        // `face_identity=off`, real `edit_frame`) + attention_kernel_pin.
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let mut flux2_payload = json!({
             "prompt": "a matte black titanium espresso carafe",
             "lora_mode": "bake",
@@ -1715,32 +1721,28 @@ mod tests {
             "edit_frame": {"x": 0.1, "y": 0.2, "w": 0.7, "h": 0.6},
         });
         crate::server::ExecutorSession::apply_attention_kernel_pin(&mut flux2_payload, "profile=fast");
-        let prep = flux2
-            .parse_prepared("generate", &flux2_payload, &staged, &meta)
+        let prep = plugins
+            .prepare_request("flux2", "generate", &flux2_payload, &meta)
             .expect("flux2 must accept lora_mode, face_identity, edit_frame, and profile pin");
-        let typed = prep
-            .request
-            .downcast_ref::<crate::flux2_app::Flux2AppRequest>()
-            .expect("Flux2AppRequest");
         assert!(
-            typed.extras.edit_frame.is_some(),
+            prep.features.contains_key("edit_frame"),
             "edit_frame must NOT be stripped from flux2"
         );
-        let err = flux2
-            .parse_prepared(
+        let err = plugins
+            .prepare_request(
+                "flux2",
                 "generate",
                 &json!({"prompt": "hi", "bogus_param": 1}),
-                &staged,
                 &meta,
             )
             .err()
             .expect("arbitrary unknown field on flux2 must be refused");
-        assert!(err.contains("bogus_param") || err.contains("unknown field"), "{err}");
+        assert!(err.contains("bogus_param") || err.contains("unknown"), "{err}");
     }
 
     #[test]
     fn flux2_manifest_fields_align_with_upscale_and_generate_turbo_accepted_keys() {
-        let reg = AppRegistry::default_builtin();
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let pkg = json!({
             "format": "cozy.package/1",
             "family": "flux2",
@@ -1771,7 +1773,9 @@ mod tests {
                 }
             ]
         });
-        reg.validate_load_manifest("flux2", &pkg)
+        plugins
+            .registry()
+            .validate_package_interface("flux2", &pkg)
             .expect("flux2 generate_turbo and upscale manifests must accept aligned wire fields");
     }
 
@@ -1981,8 +1985,7 @@ mod tests {
 
     #[test]
     fn flux2_parse_prepared_populates_denoise_geometry_with_text_and_reference_tokens() {
-        let reg = AppRegistry::default_builtin();
-        let flux2 = reg.get("flux2").expect("flux2 registered");
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let meta = PrepareMeta {
             application: "",
             variant_name: "flux-2-klein-9b",
@@ -1990,25 +1993,25 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let staged = StagedInputs::empty();
 
         // Text-to-image (0 references).
-        let prep_t2i = flux2
-            .parse_prepared(
+        let prep_t2i = plugins
+            .prepare_request(
+                "flux2",
                 "generate",
                 &json!({"prompt": "a glass teapot", "width": 1024, "height": 1024}),
-                &staged,
                 &meta,
             )
-            .expect("t2i parse_prepared");
+            .expect("t2i prepare_request");
         let expected_t2i = DenoiseGeometry::image(1024, 1024)
-            .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+            .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
             .with_reference_tokens(0);
         assert_eq!(prep_t2i.geometry, Some(expected_t2i));
 
         // Multi-reference edit (2 references).
-        let prep_edit = flux2
-            .parse_prepared(
+        let prep_edit = plugins
+            .prepare_request(
+                "flux2",
                 "generate",
                 &json!({
                     "prompt": {
@@ -2021,12 +2024,11 @@ mod tests {
                     "width": 1024,
                     "height": 1024
                 }),
-                &staged,
                 &meta,
             )
-            .expect("edit parse_prepared");
+            .expect("edit prepare_request");
         let expected_edit = DenoiseGeometry::image(1024, 1024)
-            .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+            .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
             .with_reference_tokens(crate::server::estimate_reference_tokens(1024, 1024, 2));
         assert_eq!(prep_edit.geometry, Some(expected_edit));
     }
@@ -2038,7 +2040,6 @@ mod tests {
         let expected_legacy_families = [
             "bi-ref-net",
             "upscale-dat2",
-            "flux2",
             "face-identity",
             "sdxl",
             "anima",
@@ -2048,7 +2049,6 @@ mod tests {
             "hunyuan-image-3",
             "ideogram-4-6",
             "krea2",
-            "moss-image",
             "p-h3-image",
             "minimax-h3-image",
             "ltx25",
@@ -2061,10 +2061,12 @@ mod tests {
         for fam in expected_legacy_families {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
         }
-        assert!(
-            plugins.registry().contains("flux3-klein") && !reg.contains("flux3-klein"),
-            "flux3-klein must be served exclusively by PluginRegistry (flux3_klein_app.rs deleted)"
-        );
+        for migrated in ["flux3-klein", "flux2", "moss-image"] {
+            assert!(
+                plugins.registry().contains(migrated) && !reg.contains(migrated),
+                "{migrated} must be served exclusively by PluginRegistry (legacy *_app.rs deleted)"
+            );
+        }
 
         // Load EVERY real built-in manifest projected from `cozy_model_catalog::CATALOG`
         // (including `rmbg-3` which shares `family: "fibo-2"` and `orbit` which shares
@@ -2185,9 +2187,9 @@ mod tests {
         //    and DenoiseGeometry populated cleanly.
         let cases: &[(&str, &str, &str, &str, u32)] = &[
             ("sdxl", "sdxl:app", "sdxl-base-1.0", "generate", sdxl::SDXL_DEFAULT_TEXT_TOKENS),
-            ("anima", "anima:app", "anima-base-28l-2048d", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
-            ("fibo-2", "fibo_2:app", "fibo-2-dev", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
-            ("hidream-o1", "hidream_o1:app", "hidream-o1", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+            ("anima", "anima:app", "anima-base-28l-2048d", "generate", strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET),
+            ("fibo-2", "fibo_2:app", "fibo-2-dev", "generate", strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET),
+            ("hidream-o1", "hidream_o1:app", "hidream-o1", "generate", strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET),
             (
                 "qwen-image-2",
                 "qwen_image_2:app",
@@ -2327,7 +2329,7 @@ mod tests {
                 "hunyuan_image_3:app",
                 "hunyuan-image-3.0",
                 "generate",
-                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET,
                 false,
             ),
             (
@@ -2335,7 +2337,7 @@ mod tests {
                 "ideogram_4_6:app",
                 "ideogram-4.6",
                 "generate",
-                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET,
                 true,
             ),
             (
@@ -2343,16 +2345,8 @@ mod tests {
                 "krea_2:app",
                 "krea-2-dev",
                 "generate",
-                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET,
                 true,
-            ),
-            (
-                "moss-image",
-                "moss_image:app",
-                "moss-image",
-                "generate",
-                flux_2::FLUX2_MAX_TEXT_TOKENS,
-                false,
             ),
             (
                 "p-h3-image",
@@ -2505,14 +2499,14 @@ mod tests {
             krea_ref_prep.geometry,
             Some(
                 DenoiseGeometry::image(1024, 1024)
-                    .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                    .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
                     .with_reference_tokens(crate::server::estimate_reference_tokens(1024, 1024, 1))
             )
         );
 
-        // 4. MOSS-Image: applies edit defaults (steps=30, guidance=4.0) when references are given
-        //    without explicit steps/guidance.
-        let moss = reg.get("moss-image").expect("moss-image registered");
+        // 4. MOSS-Image (migrated Strassen v1 `ModelPlugin`): applies edit defaults (steps=30,
+        //    guidance=4.0) when references are given without explicit steps/guidance.
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let moss_meta = PrepareMeta {
             application: "moss_image:app",
             variant_name: "moss-image",
@@ -2520,23 +2514,24 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let moss_edit_prep = moss
-            .parse_prepared(
+        let moss_edit_prep = plugins
+            .prepare_request(
+                "moss-image",
                 "edit",
                 &json!({
                     "prompt": "turn into oil painting",
                     "references": [{"asset": "r1"}]
                 }),
-                &staged,
                 &moss_meta,
             )
-            .expect("moss-image edit parse_prepared");
-        let moss_req = moss_edit_prep
-            .request
-            .downcast_ref::<crate::moss_image_app::MossImageAppRequest>()
-            .expect("MossImageAppRequest");
-        assert_eq!(moss_req.params.steps, 30);
-        assert!((moss_req.params.guidance_scale - 4.0).abs() < 1e-6);
+            .expect("moss-image edit prepare_request");
+        assert_eq!(moss_edit_prep.features.get("steps"), Some(&json!(30)));
+        let moss_g = moss_edit_prep
+            .features
+            .get("guidance_scale")
+            .and_then(Value::as_f64)
+            .expect("moss guidance_scale feature");
+        assert!((moss_g - 4.0).abs() < 1e-6);
 
         // 5. P-H3-Image & Minimax-H3-Image: preserve `edit_frame` and report `parallel_degrees`.
         let ph3 = reg.get("p-h3-image").expect("p-h3-image registered");

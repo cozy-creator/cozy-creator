@@ -1879,13 +1879,18 @@ dependencies = [
 name = "flux-2"
 version = "0.29.0-dev"
 dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
  "serde",
  "serde_json",
  "strassen",
  "strassen-components",
  "strassen-media",
+ "strassen-model",
+ "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -2983,12 +2988,17 @@ dependencies = [
 name = "moss-image"
 version = "0.29.0-dev"
 dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
  "serde",
  "serde_json",
  "strassen",
  "strassen-components",
  "strassen-media",
+ "strassen-model",
+ "tempfile",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]

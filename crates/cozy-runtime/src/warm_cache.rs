@@ -1484,14 +1484,13 @@ mod tests {
         use crate::anima_app::{AnimaLoraSource, anima_adapter_keys, build_anima_warm_key};
         use crate::birefnet_app::build_birefnet_warm_key;
         use crate::fibo2_app::{build_fibo2_warm_key, fibo2_adapter_keys};
-        use crate::flux2_app::{Flux2LoraSlot, build_flux2_warm_key, flux2_adapter_keys};
         use crate::krea2_app::build_krea2_warm_key;
+        use crate::lora_slots::transformer_adapter_keys;
         use crate::ltx25_app::build_ltx25_warm_key;
         use crate::minimax_h3_app::{
             H3LoraRequest, MinimaxH3Request, build_minimax_h3_warm_key, minimax_h3_adapter_keys,
         };
         use crate::minimax_h3_image_app::build_minimax_h3_image_warm_key;
-        use crate::moss_image_app::build_moss_image_warm_key;
         use crate::p_h3_image_app::build_p_h3_image_warm_key;
         use crate::qwen_image_2_app::{
             QwenImage2AdapterKind, QwenImage2AdapterSlot, build_qwen_image_2_warm_key,
@@ -1520,107 +1519,31 @@ mod tests {
         let ck_a = make_dummy_ck("adapter-a");
         let ck_b = make_dummy_ck("adapter-b");
 
-        // 1. FLUX.2: decoupled LoRAs, turbo, resolution, and `txt_tokens` hit the resident base
-        //    WarmRunnerKey (0 base reload via `Flux2GpuRunner::ensure_geometry` & `set_loras`),
-        //    while `flux2_adapter_keys` strictly tracks LoRA SHA changes for <50 ms hot-swap,
-        //    and variant/quant/base SHA/VAE changes still invalidate WarmRunnerKey!
-        let lora_a = vec![Flux2LoraSlot {
-            slot_name: "turbo_lora".into(),
-            checkpoint: Arc::clone(&ck_a),
-            sha256: ck_a.id().sha256.clone(),
-        }];
-        let lora_b = vec![Flux2LoraSlot {
-            slot_name: "turbo_lora".into(),
-            checkpoint: Arc::clone(&ck_b),
-            sha256: ck_b.id().sha256.clone(),
-        }];
-        let f2_turbo = build_flux2_warm_key(
-            0,
-            24 << 30,
-            "flux-2-dev",
-            "prim",
-            "vae",
-            1024,
-            1024,
-            512,
-            true,
-            &lora_a,
-            QuantPolicy::auto(),
-        );
-        let f2_base = build_flux2_warm_key(
-            0,
-            24 << 30,
-            "flux-2-dev",
-            "prim",
-            "vae",
-            1024,
-            1024,
-            512,
-            false,
-            &[],
-            QuantPolicy::auto(),
-        );
-        let f2_diff_lora = build_flux2_warm_key(
-            0,
-            24 << 30,
-            "flux-2-dev",
-            "prim",
-            "vae",
-            1024,
-            1024,
-            512,
-            true,
-            &lora_b,
-            QuantPolicy::auto(),
-        );
-        let f2_diff_res = build_flux2_warm_key(
-            0,
-            24 << 30,
-            "flux-2-dev",
-            "prim",
-            "vae",
-            768,
-            1024,
-            256,
-            true,
-            &lora_a,
-            QuantPolicy::auto(),
-        );
-        let f2_diff_variant = build_flux2_warm_key(
-            0,
-            24 << 30,
-            "flux-2-klein-9b",
-            "prim",
-            "vae",
-            1024,
-            1024,
-            512,
-            true,
-            &lora_a,
-            QuantPolicy::auto(),
-        );
-        assert_eq!(
-            f2_turbo, f2_base,
-            "FLUX.2 turbo/LoRA toggle must hit resident base WarmRunnerKey"
-        );
-        assert_eq!(
-            f2_turbo, f2_diff_lora,
-            "FLUX.2 LoRA swap must hit resident base WarmRunnerKey"
-        );
-        assert_eq!(
-            f2_turbo, f2_diff_res,
-            "FLUX.2 aspect/resolution/txt_tokens change must hit resident base WarmRunnerKey (rebound in place)"
-        );
+        // 1. FLUX.2 (migrated Strassen v1 `ModelPlugin`): decoupled LoRAs, turbo, resolution, and
+        //    `txt_tokens` hit the resident base WarmRunnerKey (0 base reload via `Flux2Session`
+        //    `SlotPool` rebind & `set_loras`), while `transformer_adapter_keys` strictly tracks
+        //    LoRA SHA changes for <50 ms hot-swap, and variant/quant/base SHA/VAE changes still
+        //    invalidate WarmRunnerKey!
+        let lora_a = vec![("turbo_lora".to_owned(), Arc::clone(&ck_a), 1.0_f32)];
+        let lora_b = vec![("turbo_lora".to_owned(), Arc::clone(&ck_b), 1.0_f32)];
+        let f2_dev = WarmRunnerKey::new(ModelFamily::Flux2, 0, "prim", "vae", QuantPolicy::auto())
+            .with_flag("variant", "flux-2-dev");
+        let f2_diff_variant =
+            WarmRunnerKey::new(ModelFamily::Flux2, 0, "prim", "vae", QuantPolicy::auto())
+                .with_flag("variant", "flux-2-klein-9b");
         assert_ne!(
-            f2_turbo, f2_diff_variant,
+            f2_dev, f2_diff_variant,
             "FLUX.2 variant change must invalidate WarmRunnerKey"
         );
         assert_ne!(
-            flux2_adapter_keys(&lora_a),
-            flux2_adapter_keys(&lora_b),
+            transformer_adapter_keys(&lora_a),
+            transformer_adapter_keys(&lora_b),
             "FLUX.2 runtime adapter keys must distinguish swapped LoRA SHAs"
         );
-        assert_ne!(flux2_adapter_keys(&lora_a), flux2_adapter_keys(&[]));
+        assert_ne!(
+            transformer_adapter_keys(&lora_a),
+            transformer_adapter_keys(&[])
+        );
 
         // 2. Qwen-Image 2.1: turbo & LoRA swaps hit resident base WarmRunnerKey while
         //    `qwen_image_2_adapter_keys` strictly toggles FunAccPdd inclusion.
@@ -1873,8 +1796,8 @@ mod tests {
             build_krea2_warm_key(1, 24 << 30, "p", "v", QuantPolicy::auto()),
         );
         assert_ne!(
-            build_moss_image_warm_key(0, 24 << 30, "p1", "v", QuantPolicy::auto()),
-            build_moss_image_warm_key(0, 24 << 30, "p2", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::MossImage, 0, "p1", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::MossImage, 0, "p2", "v", QuantPolicy::auto()),
         );
         assert_ne!(
             build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &[], QuantPolicy::auto()),

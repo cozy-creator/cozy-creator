@@ -8,7 +8,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cozy_plugin_spec::{ModelInputs, ModelOutput, ModelSpec, StagedInputs};
+use cozy_plugin_spec::{InputFieldSpec, ModelInputs, ModelOutput, ModelSpec, StagedInputs};
 use serde_json::Value;
 use strassen::adapter::LoraSet;
 use strassen::{DenoiseGeometry, Engine};
@@ -101,6 +101,9 @@ pub struct PreparedInvocation {
     /// Hint selecting the turbo/distilled slot (`model`) vs full/base slot (`full`).
     pub turbo: bool,
     pub variant_override: Option<String>,
+    /// Explicit companion LoRA slot activations `(slot_name -> strength)` requested by the plugin
+    /// for this invocation (e.g., `"turbo_lora" => 1.0`, `"edit_lora" => 1.0`, `"depth" => 0.85`).
+    pub lora_activations: BTreeMap<String, f32>,
 }
 
 impl std::fmt::Debug for PreparedInvocation {
@@ -113,6 +116,7 @@ impl std::fmt::Debug for PreparedInvocation {
             .field("has_text_pre_encode", &self.text_pre_encode.is_some())
             .field("turbo", &self.turbo)
             .field("variant_override", &self.variant_override)
+            .field("lora_activations", &self.lora_activations)
             .finish()
     }
 }
@@ -124,6 +128,14 @@ pub trait ModelPlugin: Send + Sync {
 
     /// Canonical static specification (`slug`, aliases, entrypoints, slots, canvas/prompting).
     fn spec(&self) -> &'static ModelSpec;
+
+    /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint` (including any runtime/wire-only
+    /// compatibility fields flattened onto the plugin's `#[derive(ModelInputs)]` contract).
+    ///
+    /// Defaults to the public catalog entrypoint fields from [`ModelPlugin::spec`].
+    fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
+        self.spec().entrypoint(entrypoint).map(|ep| ep.fields)
+    }
 
     /// Execute one validated primary-entrypoint invocation against `ctx`.
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput>;
@@ -171,6 +183,7 @@ pub trait ModelPlugin: Send + Sync {
             text_pre_encode: None,
             turbo: false,
             variant_override: None,
+            lora_activations: BTreeMap::new(),
         })
     }
 
@@ -211,6 +224,9 @@ pub trait ModelPlugin: Send + Sync {
 pub trait ErasedModelPlugin: Send + Sync {
     /// Static model specification.
     fn plugin_spec(&self) -> &'static ModelSpec;
+
+    /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint`.
+    fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]>;
 
     /// Construct a resident warm [`ModelSession`] from `engine` and `weights`.
     fn load_session(
@@ -253,6 +269,10 @@ pub trait ErasedModelPlugin: Send + Sync {
 impl<P: ModelPlugin> ErasedModelPlugin for P {
     fn plugin_spec(&self) -> &'static ModelSpec {
         ModelPlugin::spec(self)
+    }
+
+    fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
+        ModelPlugin::wire_fields_for_entrypoint(self, entrypoint)
     }
 
     fn load_session(

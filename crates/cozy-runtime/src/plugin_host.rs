@@ -34,7 +34,9 @@ use thiserror::Error;
 
 use crate::dispatch::ModelFamily;
 use crate::llm_client::{
-    LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache, resolve_hidden_states_cached,
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage,
+    Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
+    resolve_hidden_states_with_client,
 };
 use crate::media_io::{
     BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
@@ -46,9 +48,9 @@ use crate::model_app::{
 };
 use crate::server::{GeneratedImage, OutputSchema, send_progress_frame};
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::model_app::WarmModelAppRunner;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunnerKey};
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -105,6 +107,10 @@ impl PluginRegistry {
         let mut reg = Self::new();
         reg.register(flux_3_klein::Flux3KleinPlugin::new())
             .expect("built-in Flux3KleinPlugin registration must never collide");
+        reg.register(flux_2::Flux2Plugin::new())
+            .expect("built-in Flux2Plugin registration must never collide");
+        reg.register(moss_image::MossImagePlugin::new())
+            .expect("built-in MossImagePlugin registration must never collide");
         reg
     }
 
@@ -273,8 +279,10 @@ impl PluginRegistry {
                         spec.id, retired.reason
                     ));
                 }
-                let accepted = ep_spec
-                    .fields
+                let accepted_fields = plugin
+                    .wire_fields_for_entrypoint(ep_name)
+                    .unwrap_or(ep_spec.fields);
+                let accepted = accepted_fields
                     .iter()
                     .any(|f| f.name == field_name || f.aliases.contains(&field_name.as_str()));
                 if !accepted {
@@ -316,7 +324,7 @@ impl std::fmt::Debug for DispatchRoute {
 /// zero base-weight reload.
 pub struct WarmPluginRunner {
     session: Box<dyn ModelSession>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
 }
 
@@ -365,10 +373,10 @@ impl Runner for WarmPluginRunner {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct PluginPlaceholderRunner;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 impl Runner for PluginPlaceholderRunner {
     fn engines(&self) -> Vec<Arc<Engine>> {
         Vec::new()
@@ -389,9 +397,55 @@ impl Runner for PluginPlaceholderRunner {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn build_plugin_engine(
+    device: i32,
+    sidecar_path: &Path,
+    vram_cap_bytes: Option<u64>,
+) -> Result<Arc<Engine>> {
+    #[cfg(feature = "cuda")]
+    {
+        Engine::cuda(
+            strassen::engine::EngineConfig::new()
+                .with_device(device)
+                .with_sidecar_path(sidecar_path)
+                .with_optional_vram_budget_bytes(vram_cap_bytes),
+        )
+    }
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    {
+        let _ = (device, sidecar_path);
+        Engine::metal(
+            strassen::engine::EngineConfig::new()
+                .with_optional_vram_budget_bytes(vram_cap_bytes),
+        )
+    }
+}
+
+fn parse_qwen3vl_mode(raw: &str) -> Option<Qwen3VlMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "t2va" => Some(Qwen3VlMode::T2va),
+        "fl2va" => Some(Qwen3VlMode::Fl2va),
+        "ref2va" => Some(Qwen3VlMode::Ref2va),
+        "minimax_h3_image" => Some(Qwen3VlMode::MinimaxH3Image),
+        "qwen_image_2" => Some(Qwen3VlMode::QwenImage2),
+        _ => None,
+    }
+}
+
 /// Convert a generic [`TextEncodeRequest`] from any `ModelPlugin` into `cozy-runtime`'s
 /// [`LlmHiddenStateQuery`] for live `cozy-llama` hidden-state extraction and pre-encode overlap.
 pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenStateQuery {
+    let images = req
+        .images
+        .iter()
+        .map(|img| LlmRgbImage {
+            width: img.width,
+            height: img.height,
+            rgb: img.rgb.clone(),
+            id: img.id.clone(),
+        })
+        .collect();
     LlmHiddenStateQuery {
         prompt: req.prompt.clone(),
         layers: req
@@ -403,21 +457,36 @@ pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenSta
         packing: None,
         hf_hidden_state_index: req.hf_hidden_state_index,
         include_final_norm: false,
-        pre_final_norm: false,
+        pre_final_norm: req.pre_final_norm,
         concat_layers: req.concat_layers,
         add_special_tokens: req.add_special_tokens,
         parse_special: req.parse_special,
-        qwen3vl_mode: None,
+        qwen3vl_mode: req.qwen3vl_mode.as_deref().and_then(parse_qwen3vl_mode),
         references: Vec::new(),
         pad_multiple: req.pad_multiple,
         max_length: (req.max_tokens > 0).then_some(req.max_tokens),
-        drop_idx: 0,
+        drop_idx: req.drop_idx,
         return_image_pad_mask: false,
         dtype: None,
         max_layer: req.max_layer,
-        images: Vec::new(),
+        images,
         expected_hidden_dim: req.expected_hidden_dim,
     }
+}
+
+fn try_text_encode_request_to_llm_query(
+    req: &TextEncodeRequest,
+) -> strassen_model::Result<LlmHiddenStateQuery> {
+    let mut images = Vec::with_capacity(req.images.len());
+    for img in &req.images {
+        let mut llm_img = LlmRgbImage::new(img.width, img.height, img.rgb.clone())
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        llm_img.id = img.id.clone();
+        images.push(llm_img);
+    }
+    let mut q = text_encode_request_to_llm_query(req);
+    q.images = images;
+    Ok(q)
 }
 
 /// Live [`TextEncoderService`] adapter backed by `cozy-runtime`'s persistent
@@ -447,7 +516,7 @@ impl<'a> LlmClientTextEncoder<'a> {
 
 impl TextEncoderService for LlmClientTextEncoder<'_> {
     fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
-        let query = text_encode_request_to_llm_query(req);
+        let query = try_text_encode_request_to_llm_query(req)?;
         let hs = resolve_hidden_states_cached(
             &self.cfg,
             self.cache,
@@ -455,12 +524,147 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             &query,
             &self.label,
         )
-        .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
+        .map_err(|e| match e {
+            Error::Cancelled => ModelError::Cancelled,
+            other => ModelError::TextEncoder(other.to_string()),
+        })?;
         Ok(TextEncodeOutput::from_bf16(
             hs.hidden_states_bf16,
             hs.seq_len,
             hs.hidden_dim,
         ))
+    }
+
+    fn encode_batch(
+        &self,
+        reqs: &[TextEncodeRequest],
+    ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if reqs.len() == 1 {
+            return Ok(vec![self.encode(&reqs[0])?]);
+        }
+
+        let queries: Vec<LlmHiddenStateQuery> = reqs
+            .iter()
+            .map(try_text_encode_request_to_llm_query)
+            .collect::<strassen_model::Result<Vec<_>>>()?;
+
+        let eff = self.cfg.with_env_defaults();
+        if self.precomputed_override.is_some() || eff.precomputed_safetensors.is_some() {
+            let mut out = Vec::with_capacity(queries.len());
+            for q in &queries {
+                let hs = resolve_hidden_states_cached(
+                    &self.cfg,
+                    self.cache,
+                    self.precomputed_override,
+                    q,
+                    &self.label,
+                )
+                .map_err(|e| match e {
+                    Error::Cancelled => ModelError::Cancelled,
+                    other => ModelError::TextEncoder(other.to_string()),
+                })?;
+                out.push(TextEncodeOutput::from_bf16(
+                    hs.hidden_states_bf16,
+                    hs.seq_len,
+                    hs.hidden_dim,
+                ));
+            }
+            return Ok(out);
+        }
+
+        let needs_live_llm = eff.endpoint.is_some() || eff.auto_spawn;
+
+        // Check stage memoization BEFORE checking out `cozy-llama` so 100% memo hits return in
+        // 0 ms without waking TE or triggering VRAM relief.
+        let mut results: Vec<Option<ExtractedHiddenStates>> = vec![None; queries.len()];
+        let mut pendings: Vec<Option<crate::stage_memo::StageMemoPendingStore>> =
+            (0..queries.len()).map(|_| None).collect();
+        if needs_live_llm
+            && let Some(memo) = eff.stage_memo.0.as_ref()
+        {
+            for (i, q) in queries.iter().enumerate() {
+                if let Some(prev_idx) = reqs[..i].iter().position(|prev| prev == &reqs[i]) {
+                    if let Some(ref hs) = results[prev_idx] {
+                        results[i] = Some(hs.clone());
+                    }
+                    continue;
+                }
+                let (hit, pending) = memo.lookup_or_claim_bf16(&eff, q);
+                if let Some(ref hs) = hit {
+                    crate::stage_memo::check_memo_hidden_dim(hs, q.expected_hidden_dim)
+                        .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
+                }
+                results[i] = hit;
+                pendings[i] = Some(pending);
+            }
+        }
+
+        if !results.iter().all(Option::is_some) {
+            let mut computed_flags = vec![false; queries.len()];
+            let mut encode_missing = |client: &mut Option<CozyLlamaClient>,
+                                      active_cfg: &LlmClientConfig|
+             -> Result<()> {
+                for i in 0..queries.len() {
+                    if results[i].is_some() {
+                        continue;
+                    }
+                    if let Some(prev_idx) = reqs[..i].iter().position(|prev| prev == &reqs[i])
+                        && let Some(ref hs) = results[prev_idx]
+                    {
+                        results[i] = Some(hs.clone());
+                        continue;
+                    }
+                    let hs = resolve_hidden_states_with_client(
+                        active_cfg,
+                        client,
+                        self.precomputed_override,
+                        &queries[i],
+                        &self.label,
+                    )?;
+                    results[i] = Some(hs);
+                    computed_flags[i] = true;
+                }
+                Ok(())
+            };
+
+            let batch_res = match (self.cache, needs_live_llm) {
+                (Some(cache), true) => cache.with_checked_out_routed(&eff, encode_missing),
+                (Some(cache), false) => cache.with_checked_out(|c| encode_missing(c, &self.cfg)),
+                (None, _) => {
+                    let mut local_client = None;
+                    encode_missing(&mut local_client, &self.cfg)
+                }
+            };
+            batch_res.map_err(|e| match e {
+                Error::Cancelled => ModelError::Cancelled,
+                other => ModelError::TextEncoder(other.to_string()),
+            })?;
+
+            for i in 0..queries.len() {
+                if computed_flags[i]
+                    && let Some(ref hs) = results[i]
+                    && let Some(pending) = pendings[i].take()
+                {
+                    pending.commit_bf16(hs);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(queries.len());
+        for slot in results {
+            let hs = slot.ok_or_else(|| {
+                ModelError::TextEncoder("text encoder batch produced missing hidden states".into())
+            })?;
+            out.push(TextEncodeOutput::from_bf16(
+                hs.hidden_states_bf16,
+                hs.seq_len,
+                hs.hidden_dim,
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -707,11 +911,36 @@ impl PluginHost {
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         // Strip unconsumed host envelope fields with explicit adjustment warnings while retaining
-        // `profile`/`attention_backend`/`attention_kernel` as host-consumed, then drop those three
-        // before handing the strict model payload to the plugin's `#[derive(ModelInputs)]` parser.
+        // `profile`/`attention_backend`/`attention_kernel` as host-consumed, plus any host-envelope
+        // field explicitly declared by this plugin entrypoint (e.g. `edit_frame` for `flux-2`),
+        // then drop the three host-only execution controls before handing the strict model payload
+        // to the plugin's `#[derive(ModelInputs)]` parser.
+        let mut consumed_host_fields: Vec<&str> =
+            vec!["profile", "attention_backend", "attention_kernel"];
+        let ep_lookup = if entrypoint.is_empty() {
+            spec.entrypoints
+                .first()
+                .map(|e| e.name)
+                .unwrap_or(entrypoint)
+        } else {
+            entrypoint
+        };
+        if let Some(ep_fields) = plugin
+            .wire_fields_for_entrypoint(ep_lookup)
+            .or_else(|| spec.entrypoint(ep_lookup).map(|ep| ep.fields))
+        {
+            for &env_field in &["edit_frame", "lora_mode", "face_identity"] {
+                if ep_fields
+                    .iter()
+                    .any(|f| f.name == env_field || f.aliases.contains(&env_field))
+                {
+                    consumed_host_fields.push(env_field);
+                }
+            }
+        }
         let (mut sanitized, mut adjustments) = strip_unconsumed_host_fields_with_adjustments(
             &normalized,
-            &["profile", "attention_backend", "attention_kernel"],
+            &consumed_host_fields,
             id_or_family,
             entrypoint,
         );
@@ -792,7 +1021,7 @@ impl PluginHost {
         load_ctx: &LoadCtx<'_>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             let plugin = self
                 .registry
@@ -838,7 +1067,8 @@ impl PluginHost {
                 &active_dit.id().sha256,
                 &vae_warm_tag,
                 load_ctx.quant_policy.clone(),
-            );
+            )
+            .with_flag("variant", bind.variant_name);
 
             let mut lease = warm_cache.acquire_typed_lease(
                 warm_key,
@@ -860,11 +1090,10 @@ impl PluginHost {
                     let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
                 },
                 || -> Result<WarmPluginRunner> {
-                    let engine = Engine::cuda(
-                        strassen::engine::EngineConfig::new()
-                            .with_device(load_ctx.device)
-                            .with_sidecar_path(load_ctx.sidecar_path)
-                            .with_optional_vram_budget_bytes(load_ctx.vram_cap_bytes),
+                    let engine = build_plugin_engine(
+                        load_ctx.device,
+                        load_ctx.sidecar_path,
+                        load_ctx.vram_cap_bytes,
                     )?;
                     let mut load_weights = strassen_model::WeightSlots::new();
                     load_weights.insert_checkpoint(
@@ -913,11 +1142,8 @@ impl PluginHost {
                     let (shared_entry, hit) = shared_flux2_vae.get_or_try_insert_with(
                         vae_key.clone(),
                         || -> Result<SharedFlux2VaeEntry> {
-                            let vae_engine = Engine::cuda(
-                                strassen::engine::EngineConfig::new()
-                                    .with_device(policies.device)
-                                    .with_sidecar_path(&policies.sidecar_path),
-                            )?;
+                            let vae_engine =
+                                build_plugin_engine(policies.device, &policies.sidecar_path, None)?;
                             let vae = strassen_components::vae::autoencoder_kl::Flux2Vae::from_checkpoint(
                                 Arc::clone(&vae_engine),
                                 Arc::clone(vae_ckpt),
@@ -947,10 +1173,22 @@ impl PluginHost {
             }
 
             // Hot-swap transformer LoRAs on the warm session without reloading base weights.
-            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+            // Combines `Load.models` + per-invoke `Invoke.sources` (needed for companion adapters
+            // like `edit_lora`, control LoRAs, and `turbo_lora`) gated by `call.invocation.lora_activations`.
+            let invoke_sources = bind.open_invoke_source_checkpoints()?;
+            let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
                 &active_dit,
                 bind.active_slots()
-                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+                    .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck))),
+                &call.invocation.lora_activations,
+            );
+            let active_lora_slot_names: Vec<String> = lora_slots
+                .iter()
+                .map(|(name, _, _)| name.clone())
+                .collect();
+            run_weights.insert_resource(
+                strassen_model::ACTIVE_LORA_SLOTS_RESOURCE_KEY,
+                Arc::new(active_lora_slot_names),
             );
             let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
             if lease.active_adapters != requested_adapters {
@@ -1052,11 +1290,11 @@ impl PluginHost {
             exec_outcome
         }
 
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             let _ = (id_or_family, bind, warm_cache, call, load_ctx, run_ctx);
             Err(Error::Unsupported(
-                "ModelPlugin GPU execution requires a CUDA build (`cozy-runtime --features cuda`)"
+                "ModelPlugin GPU execution requires a CUDA or Metal build (`cozy-runtime --features cuda`)"
                     .into(),
             ))
         }
@@ -1088,7 +1326,7 @@ impl PluginHost {
     }
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 fn convert_plugin_output(
     model_out: ModelOutput,
     emitted_images: Vec<strassen_model::EmittedImage>,
@@ -1182,7 +1420,7 @@ fn convert_plugin_output(
     }
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 fn convert_bound_references(
     records: Vec<strassen_model::BoundReferenceRecord>,
 ) -> Vec<BoundReference> {
@@ -1390,7 +1628,7 @@ mod tests {
         }
 
         // Unmigrated models still fall back cleanly to `ModelFamily`.
-        for legacy in ["sdxl", "flux2", "moss-image", "qwen-image-2", "ltx25"] {
+        for legacy in ["sdxl", "qwen-image-2", "ltx25"] {
             assert!(
                 matches!(host.resolve_route(legacy), Some(DispatchRoute::LegacyFamily(_))),
                 "expected unmigrated `{legacy}` to stay on LegacyFamily"
@@ -1531,5 +1769,338 @@ mod tests {
             .unwrap();
         host.resolve_prepared_inputs("flux3-klein", &mut up_call_ok, &staged_map)
             .expect("staged sha256 ref must resolve cleanly");
+    }
+
+    #[test]
+    fn default_builtin_routes_flux2_to_plugin_validates_manifest_and_preserves_edit_frame() {
+        let host = PluginHost::default_builtin();
+
+        for key in [
+            "flux2",
+            "flux-2",
+            "_/flux-2",
+            "_/flux2",
+            "flux-2-klein",
+            "_/flux-2-klein",
+            "_/flux.2-klein",
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_route(key),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/flux-2"
+                ),
+                "expected `{key}` to route to Flux2Plugin"
+            );
+        }
+
+        let builtin = api::builtins::find("flux-2").expect("built-in flux-2 package exists");
+        host.registry()
+            .validate_package_interface("flux2", &builtin.interface_value())
+            .expect("real built-in flux-2 cozy.package/1 manifest must validate cleanly");
+
+        // 1. FLUX.2 Dev (`turbo: true` default): pre_encode_query matches Dev Mistral-Small-3.2,
+        //    activates `turbo_lora`, preserves `edit_frame` without emitting `"ignored"`, and
+        //    emits `"ignored"` for `lora_mode`.
+        let dev_meta = HostPrepareMeta {
+            application: "flux_2:app",
+            variant_name: "flux-2-dev",
+            block_count: 56,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let mut dev_payload = json!({
+            "prompt": "a lantern on a wooden pier",
+            "width": 1024,
+            "height": 1024,
+            "lora_mode": "bake",
+            "edit_frame": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.6 }
+        });
+        crate::server::ExecutorSession::apply_attention_kernel_pin(
+            &mut dev_payload,
+            "profile=fast",
+        );
+        let dev_prep = host
+            .prepare_request("flux2", "generate", &dev_payload, &dev_meta)
+            .expect("flux2 dev prepare_request must succeed");
+        assert_eq!(dev_prep.profile, InferenceProfile::Fast);
+        assert_eq!(
+            dev_prep.invocation.lora_activations.get("turbo_lora").copied(),
+            Some(1.0)
+        );
+        assert!(
+            dev_prep
+                .adjustments
+                .iter()
+                .any(|a| a["field"] == "lora_mode" && a["kind"] == "ignored")
+        );
+        assert!(
+            !dev_prep
+                .adjustments
+                .iter()
+                .any(|a| a["field"] == "edit_frame"),
+            "flux-2 must consume edit_frame, never strip it as ignored"
+        );
+        let expected_dev_q = LlmHiddenStateQuery::flux2(
+            "a lantern on a wooden pier",
+            crate::llm_client::Flux2EncoderProfile::Dev,
+        );
+        let actual_dev_q = dev_prep
+            .pre_encode_query
+            .as_ref()
+            .expect("flux-2 dev pre_encode_query must be populated");
+        assert_eq!(actual_dev_q.prompt, expected_dev_q.prompt);
+        assert_eq!(actual_dev_q.layers, expected_dev_q.layers);
+        assert_eq!(actual_dev_q.max_layer, expected_dev_q.max_layer);
+        assert_eq!(
+            actual_dev_q.expected_hidden_dim,
+            expected_dev_q.expected_hidden_dim
+        );
+        assert_eq!(actual_dev_q.max_length, expected_dev_q.max_length);
+
+        // 2. FLUX.2 Dev (`turbo: false`) & Klein 9B do NOT activate `turbo_lora`.
+        let dev_base = host
+            .prepare_request(
+                "flux2",
+                "generate",
+                &json!({"prompt": "a lantern", "turbo": false}),
+                &dev_meta,
+            )
+            .unwrap();
+        assert!(!dev_base.invocation.lora_activations.contains_key("turbo_lora"));
+
+        let klein_meta = HostPrepareMeta {
+            application: "flux_2:app",
+            variant_name: "flux-2-klein-9b",
+            block_count: 32,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let klein_prep = host
+            .prepare_request("flux2", "generate", &json!({"prompt": "a cabin"}), &klein_meta)
+            .unwrap();
+        assert!(!klein_prep.invocation.lora_activations.contains_key("turbo_lora"));
+        let expected_klein_q = LlmHiddenStateQuery::flux2(
+            "a cabin",
+            crate::llm_client::Flux2EncoderProfile::Klein9B,
+        );
+        let actual_klein_q = klein_prep.pre_encode_query.as_ref().unwrap();
+        assert_eq!(actual_klein_q.prompt, expected_klein_q.prompt);
+        assert_eq!(actual_klein_q.layers, expected_klein_q.layers);
+        assert_eq!(actual_klein_q.max_layer, expected_klein_q.max_layer);
+        assert_eq!(
+            actual_klein_q.expected_hidden_dim,
+            expected_klein_q.expected_hidden_dim
+        );
+
+        // 3. Retired `keep_unchanged` and unknown fields fail loudly.
+        let retired = host
+            .prepare_request(
+                "flux2",
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &dev_meta,
+            )
+            .err()
+            .expect("keep_unchanged must be refused");
+        assert!(retired.contains("keep_unchanged") || retired.contains("retired"));
+        let rogue = host
+            .prepare_request(
+                "flux2",
+                "generate",
+                &json!({"prompt": "hi", "mystery_param": 1}),
+                &dev_meta,
+            )
+            .err()
+            .expect("unknown field must be refused");
+        assert!(rogue.contains("mystery_param") || rogue.contains("unknown"));
+
+        // 4. Staged input resolution maps missing refs to NotStaged and resolves staged sha256 refs.
+        let mut up_call = host
+            .prepare_request(
+                "flux2",
+                "upscale",
+                &json!({"image": {"file": "missing-flux2-ref"}}),
+                &dev_meta,
+            )
+            .unwrap();
+        let err = host
+            .resolve_prepared_inputs("flux2", &mut up_call, &BTreeMap::new())
+            .expect_err("unstaged ref must return NotStaged");
+        assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-flux2-ref"));
+
+        let hex = "b".repeat(64);
+        let mut staged_map = BTreeMap::new();
+        staged_map.insert(
+            "image".to_owned(),
+            executor_api::InputFile {
+                local: PathBuf::from("/spool/inputs/000-image.png"),
+                media_type: "image/png".to_owned(),
+                digest: format!("sha256:{hex}"),
+                length: 256,
+                order: 0,
+            },
+        );
+        let mut up_call_ok = host
+            .prepare_request(
+                "flux2",
+                "upscale",
+                &json!({"image": {"file": format!("sha256:{hex}")}}),
+                &dev_meta,
+            )
+            .unwrap();
+        host.resolve_prepared_inputs("flux2", &mut up_call_ok, &staged_map)
+            .expect("staged sha256 ref must resolve cleanly");
+    }
+
+    #[test]
+    fn default_builtin_routes_moss_image_to_plugin_validates_manifest_and_companion_loras() {
+        let host = PluginHost::default_builtin();
+
+        for key in ["moss-image", "_/moss-image"] {
+            assert!(
+                matches!(
+                    host.resolve_route(key),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/moss-image"
+                ),
+                "expected `{key}` to route to MossImagePlugin"
+            );
+        }
+
+        let builtin = api::builtins::find("moss-image").expect("built-in moss-image package exists");
+        host.registry()
+            .validate_package_interface("moss-image", &builtin.interface_value())
+            .expect("real built-in moss-image cozy.package/1 manifest must validate cleanly");
+
+        let meta = HostPrepareMeta {
+            application: "moss_image:app",
+            variant_name: "moss-image",
+            block_count: 34,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+
+        // 1. Plain T2I: zero companion LoRA activations, strips `edit_frame` with `"ignored"`,
+        //    and populates `pre_encode_query` matching `LlmHiddenStateQuery::moss_image_qwen35`.
+        let t2i = host
+            .prepare_request(
+                "moss-image",
+                "generate",
+                &json!({
+                    "prompt": "a quiet mountain temple at dawn",
+                    "width": 1024,
+                    "height": 1024,
+                    "edit_frame": { "x": 0.1, "y": 0.2, "w": 0.7, "h": 0.6 }
+                }),
+                &meta,
+            )
+            .expect("moss-image T2I prepare_request must succeed");
+        assert!(t2i.invocation.lora_activations.is_empty());
+        assert!(
+            t2i.adjustments
+                .iter()
+                .any(|a| a["field"] == "edit_frame" && a["kind"] == "ignored")
+        );
+        let expected_q = LlmHiddenStateQuery::moss_image_qwen35(
+            "a quiet mountain temple at dawn",
+            Some(4096),
+        );
+        let actual_q = t2i
+            .pre_encode_query
+            .as_ref()
+            .expect("moss-image T2I pre_encode_query must be populated");
+        assert_eq!(actual_q.prompt, expected_q.prompt);
+        assert_eq!(actual_q.layers, expected_q.layers);
+        assert_eq!(actual_q.add_special_tokens, expected_q.add_special_tokens);
+        assert_eq!(actual_q.parse_special, expected_q.parse_special);
+        assert_eq!(actual_q.max_length, expected_q.max_length);
+        assert_eq!(actual_q.expected_hidden_dim, expected_q.expected_hidden_dim);
+
+        // 2. Edit entrypoint activates `edit_lora` at strength 1.0 when reference images are given.
+        let hex = "c".repeat(64);
+        let mut edit_call = host
+            .prepare_request(
+                "moss-image",
+                "edit",
+                &json!({
+                    "prompt": "make the sky golden sunset",
+                    "references": [{"file": format!("sha256:{hex}"), "role": "edit"}]
+                }),
+                &meta,
+            )
+            .expect("moss-image edit prepare_request must succeed");
+        assert_eq!(
+            edit_call.invocation.lora_activations.get("edit_lora").copied(),
+            Some(1.0)
+        );
+        let mut staged_map = BTreeMap::new();
+        staged_map.insert(
+            "image".to_owned(),
+            executor_api::InputFile {
+                local: PathBuf::from("/spool/inputs/000-edit.png"),
+                media_type: "image/png".to_owned(),
+                digest: format!("sha256:{hex}"),
+                length: 256,
+                order: 0,
+            },
+        );
+        host.resolve_prepared_inputs("moss-image", &mut edit_call, &staged_map)
+            .expect("staged edit ref must resolve");
+
+        // 3. Control entrypoint activates `depth` at requested strength (and NOT `edit_lora`).
+        let ctrl_call = host
+            .prepare_request(
+                "moss-image",
+                "control",
+                &json!({
+                    "prompt": "a glass greenhouse",
+                    "control": [{
+                        "kind": "depth",
+                        "image": {"file": format!("sha256:{hex}")},
+                        "strength": 0.75
+                    }]
+                }),
+                &meta,
+            )
+            .expect("moss-image control prepare_request must succeed");
+        assert_eq!(
+            ctrl_call.invocation.lora_activations.get("depth").copied(),
+            Some(0.75)
+        );
+        assert!(!ctrl_call.invocation.lora_activations.contains_key("edit_lora"));
+
+        // 4. Retired `keep_unchanged` and unknown fields fail loudly; missing staged ref -> NotStaged.
+        let retired = host
+            .prepare_request(
+                "moss-image",
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &meta,
+            )
+            .err()
+            .expect("keep_unchanged must be refused");
+        assert!(retired.contains("keep_unchanged") || retired.contains("retired"));
+        let rogue = host
+            .prepare_request(
+                "moss-image",
+                "generate",
+                &json!({"prompt": "hi", "rogue_moss_param": 7}),
+                &meta,
+            )
+            .err()
+            .expect("unknown field must be refused");
+        assert!(rogue.contains("rogue_moss_param") || rogue.contains("unknown"));
+
+        let mut missing_up = host
+            .prepare_request(
+                "moss-image",
+                "upscale",
+                &json!({"image": {"file": "missing-moss-ref"}}),
+                &meta,
+            )
+            .unwrap();
+        let err = host
+            .resolve_prepared_inputs("moss-image", &mut missing_up, &BTreeMap::new())
+            .expect_err("unstaged ref must return NotStaged");
+        assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-moss-ref"));
     }
 }

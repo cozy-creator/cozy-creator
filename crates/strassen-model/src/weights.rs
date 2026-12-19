@@ -12,6 +12,10 @@ use tensorfs::store::Checkpoint;
 
 use crate::error::{ModelError, Result};
 
+/// Host-attached resource key storing `Vec<String>` of active LoRA slot names bound for the
+/// current invocation (e.g. `"turbo_lora"`, `"__composed_view__"`, `"edit_lora"`, `"depth"`).
+pub const ACTIVE_LORA_SLOTS_RESOURCE_KEY: &str = "active_lora_slots";
+
 /// One bound model weight slot (e.g., `"transformer"`, `"vae"`, `"text_encoder"`).
 #[derive(Clone)]
 pub struct BoundWeightSlot {

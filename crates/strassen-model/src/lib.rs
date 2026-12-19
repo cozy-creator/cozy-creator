@@ -37,9 +37,9 @@ pub use crate::plugin::{
 };
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
-    NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncoderService,
+    NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncodeRgbImage, TextEncoderService,
 };
-pub use crate::weights::{BoundWeightSlot, WeightSlots};
+pub use crate::weights::{ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundWeightSlot, WeightSlots};
 
 #[cfg(test)]
 mod tests {

@@ -40,7 +40,6 @@ use crate::face_identity_app::{FaceIdentityBindings, extract_face_identity_bindi
 use crate::fibo2_app::Fibo2RequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
-use crate::flux2_app::default_flux2_guidance;
 use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
@@ -68,7 +67,6 @@ use crate::model_app::{
 use crate::model_need::{
     AnswerDemux, FrameSink, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher,
 };
-use crate::moss_image_app::MossImageRequestExtras;
 use crate::worker_state::WorkerState;
 #[cfg(test)]
 use crate::orbit_app::OrbitRequest;
@@ -9540,7 +9538,8 @@ pub(crate) fn parse_generation_params(
             moss_image::MOSS_EDIT_DEFAULT_MEGAPIXELS
         });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        crate::moss_image_app::resolve_moss_size(rw, rh, target_mp)?
+        moss_image::resolve_moss_edit_dimensions(rw, rh, Some(target_mp))
+            .map_err(|e| e.to_string())?
     } else if family == ModelFamily::Ideogram46 {
         let target_mp = explicit_megapixels
             .unwrap_or(crate::ideogram_4_6_app::IDEOGRAM46_DEFAULT_MEGAPIXELS);
@@ -9640,7 +9639,7 @@ pub(crate) fn parse_generation_params(
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(true),
             ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, true),
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, true),
-            ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
+            ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
@@ -9655,7 +9654,7 @@ pub(crate) fn parse_generation_params(
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(false),
             ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, false),
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
-            ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
+            ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
@@ -9683,10 +9682,10 @@ pub(crate) fn parse_generation_params(
 
     let default_guidance = match family {
         ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
-        ModelFamily::Flux2 => default_flux2_guidance(variant, turbo),
+        ModelFamily::Flux2 => flux_2::default_flux2_guidance(variant, turbo),
         ModelFamily::Flux3Klein => flux_3_klein::default_guidance(variant, turbo),
         ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
-        ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
+        ModelFamily::MossImage => moss_image::MOSS_DEFAULT_GUIDANCE,
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_guidance(),
         ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
@@ -15425,32 +15424,35 @@ mod tests {
         assert_eq!(source_slots[0].0, "edit_lora");
         assert_eq!(source_slots[0].1.id().sha256, edit_ck.id().sha256);
 
-        // Feed into `extract_moss_image_lora_slots` + `load_moss_image_lora_set`:
-        // edit mode MUST select `edit_lora` and load its LoRA layer delta; T2I MUST exclude it.
-        let edit_loras = crate::moss_image_app::extract_moss_image_lora_slots(
+        // Feed into `extract_plugin_lora_slots` + `load_transformer_lora_set`:
+        // edit mode (`edit_lora: 1.0`) MUST select `edit_lora` and load its LoRA layer delta;
+        // T2I (no activations) MUST exclude it.
+        let mut edit_activations = BTreeMap::new();
+        edit_activations.insert("edit_lora".to_owned(), 1.0_f32);
+        let edit_loras = crate::lora_slots::extract_plugin_lora_slots(
             &primary_ck,
-            true,
             loaded_slots
                 .iter()
                 .filter(|(k, _)| !is_slot_unbound(&invoke, k))
                 .map(|(k, s)| (k.as_str(), &s.checkpoint))
                 .chain(source_slots.iter().map(|(k, ck)| (k.as_str(), ck))),
+            &edit_activations,
         );
         assert_eq!(edit_loras.len(), 1);
         assert_eq!(edit_loras[0].0, "edit_lora");
-        let lora_set = crate::moss_image_app::load_moss_image_lora_set(&edit_loras)
+        let lora_set = crate::lora_slots::load_transformer_lora_set("MOSS-Image", &edit_loras)
             .expect("load chinoll-style model-component edit_lora");
         assert_eq!(lora_set.len(), 1);
         assert_eq!(lora_set.deltas_for("layers.0.proj.q").len(), 1);
 
-        let t2i_loras = crate::moss_image_app::extract_moss_image_lora_slots(
+        let t2i_loras = crate::lora_slots::extract_plugin_lora_slots(
             &primary_ck,
-            false,
             loaded_slots
                 .iter()
                 .filter(|(k, _)| !is_slot_unbound(&invoke, k))
                 .map(|(k, s)| (k.as_str(), &s.checkpoint))
                 .chain(source_slots.iter().map(|(k, ck)| (k.as_str(), ck))),
+            &BTreeMap::new(),
         );
         assert!(t2i_loras.is_empty(), "T2I must exclude edit_lora");
 

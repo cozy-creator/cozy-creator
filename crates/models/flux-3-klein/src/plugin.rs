@@ -657,6 +657,7 @@ fn build_prepared_invocation(
         text_pre_encode,
         turbo,
         variant_override: None,
+        lora_activations: BTreeMap::new(),
     }
 }
 
@@ -1665,6 +1666,19 @@ impl ModelPlugin for Flux3KleinPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &FLUX3_KLEIN_SPEC
+    }
+
+    fn wire_fields_for_entrypoint(
+        &self,
+        entrypoint: &str,
+    ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
+        match entrypoint {
+            "" | "generate" => Some(Flux3GenerateInputs::FIELDS),
+            "generate_turbo" => Some(Flux3GenerateTurboInputs::FIELDS),
+            "image" => Some(Flux3ImageInputs::FIELDS),
+            "upscale" => Some(Flux3UpscaleInputs::FIELDS),
+            _ => None,
+        }
     }
 
     fn load_session(

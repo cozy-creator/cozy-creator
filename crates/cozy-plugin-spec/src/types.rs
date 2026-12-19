@@ -1052,6 +1052,7 @@ fn parse_prompt_reference_obj(
         .remove("name")
         .or_else(|| r_obj.remove("key"))
         .or_else(|| r_obj.remove("id"))
+        .or_else(|| r_obj.remove("label"))
     {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
         Some(_) => {
@@ -1066,6 +1067,7 @@ fn parse_prompt_reference_obj(
         .remove("media")
         .or_else(|| r_obj.remove("file"))
         .or_else(|| r_obj.remove("asset"))
+        .or_else(|| r_obj.remove("ref"))
         .or_else(|| r_obj.remove("image"));
     let mut media = match media_val {
         Some(serde_json::Value::Null) | None => StagedMedia::new(placeholder_key)?,
