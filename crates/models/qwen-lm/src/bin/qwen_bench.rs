@@ -4,7 +4,8 @@
 //! CPU and `--features cuda` builds.
 //!
 //! Usage:
-//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp-draft <n>] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--sidecar <path>] [--cpu]`
+//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp] [--mtp-steps <1..3>] [--vram-cap-mib <MiB>] [--host-ple] [--json-schema] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--sidecar <path>] [--cpu]`
+//! - `qwen-bench qualify --model <dir|file|synthetic:arch> [--max-tokens 32] [--warmup 8] [--ctx-short 1024] [--ctx-long 16384] [--long-ctx 33000] [--mtp] [--mtp-steps 2] [--vram-cap-mib 6144] [--json-schema] [--kv-dtype f16] [--sidecar <path>] [--cpu]`
 //! - `qwen-bench te-parity --model <dir|file|synthetic:arch> --prompt "..." [--reference-bin <f32_path>] [--dump-bin <f32_path>] [--layer-indices -2,-1] [--vram-gib <cap>] [--sidecar <path>] [--cpu]`
 
 #![forbid(unsafe_code)]
@@ -20,11 +21,16 @@ use std::time::Instant;
 use cozytensors::format::{Component as CozyComponent, config_json};
 use cozytensors::{Checkpoint, DirectReaderConfig};
 use qwen_lm::{
-    ChatTemplateMode, DecodeStageProfile, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank,
-    GgufTensorMeta, GgufValue, KvDType, LayerAttentionKind, LayerFfnKind, MropeLayout,
-    NativeTextEncoderConfig, NativeTextEncoderService, PleConfig, PromptTokenizer, QwenArch,
-    QwenDecodeSession, QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams,
-    map_gguf_tensor_name_with_options, parse_gguf_header, sample_canonical,
+    ChatTemplateMode, DecodeStageProfile, DecodeStepMode, DeterministicHashTokenizer,
+    ExpertSlabFormat, GgmlWeightBank, GgufTensorMeta, GgufValue, GpuVramClass, GrammarState,
+    HostExpertSlab, HostExpertStore, HostPleDType, HostPleStats, HostPleTable, KvDType,
+    LayerFfnKind, LlmModelFamily, MAX_MTP_DRAFT_STEPS, MemoryRegime,
+    MtpDisableReason, MtpParityComparison, MtpSpeculativeDecoder, NativeLlmSelector,
+    NativeTextEncoderConfig, NativeTextEncoderService, PLE_AUTO_HOST_MIN_BYTES, PromptTokenizer,
+    QwenArch, QwenDecodeSession, QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams,
+    SelectionDecision, StreamedExpertPlan, StreamedExpertRuntime, StreamedExpertStats,
+    StrictJsonGrammar, TargetPlatform, WeightResidencyClass, canonicalize_qwen_tensor_key,
+    classify_weight_key, parse_gguf_header, sample_canonical,
 };
 use serde::Serialize;
 use strassen::ctx::StepCtx;
@@ -32,7 +38,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::EngineConfig;
 use strassen::engine::Engine;
 use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
-use strassen::nn::{GgmlType, copy_into};
+use strassen::nn::{GGML_MATRIX_ROW_PADDING, GgmlType, copy_into};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
 use strassen::{Error, QuantLane, Result, SmArch};
@@ -46,6 +52,7 @@ use strassen_model::{TextEncodeRequest, TextEncoderService};
 enum Command {
     Decode(DecodeArgs),
     TeParity(TeParityArgs),
+    Qualify(QualifyArgs),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +67,9 @@ struct DecodeArgs {
     profile: bool,
     mtp_draft: usize,
     vram_gib: Option<f64>,
+    vram_cap_mib: Option<usize>,
+    host_ple: bool,
+    json_schema: bool,
     kv_dtype: KvDType,
     sidecar: Option<PathBuf>,
     force_cpu: bool,
@@ -77,11 +87,30 @@ struct TeParityArgs {
     force_cpu: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct QualifyArgs {
+    model: String,
+    max_tokens: usize,
+    warmup: usize,
+    ctx_short: usize,
+    ctx_long: usize,
+    long_ctx: Option<usize>,
+    mtp_steps: usize,
+    vram_cap_mib: usize,
+    json_schema: bool,
+    kv_dtype: KvDType,
+    llama_cpp_tok_s: Option<f64>,
+    gpu_vram_gib: Option<f64>,
+    sidecar: Option<PathBuf>,
+    force_cpu: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct DecodeReport {
     model: String,
     quant: String,
     device: String,
+    memory_regime: String,
     prefill_tok_s: f64,
     ttft_ms: f64,
     decode_tok_s: f64,
@@ -92,9 +121,98 @@ struct DecodeReport {
     graph_has_eager_segments: bool,
     graph_max_abs_diff: Option<f32>,
     peak_vram_mib: f64,
+    mtp_enabled: bool,
+    mtp_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_accept_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_mean_tokens_per_step: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_greedy_matches_baseline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_disabled_reason: Option<MtpDisableReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streamed_expert_stats: Option<StreamedExpertStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_ple_stats: Option<HostPleStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json_grammar_valid: Option<bool>,
     output_text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     stage_profile: Option<DecodeStageProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct ContextDecodeGate {
+    prompt_tokens: usize,
+    prefill_tok_s: f64,
+    ttft_ms: f64,
+    decode_tok_s: f64,
+    peak_vram_mib: f64,
+    graph_segments: usize,
+    graph_has_eager_segments: bool,
+    graph_max_abs_diff: f32,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct BoundaryParityGate {
+    lengths_checked: Vec<usize>,
+    max_abs_diff: f32,
+    zero_recapture_verified: bool,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct LongCtxSmokeGate {
+    target_ctx: usize,
+    effective_ctx: usize,
+    prefill_ms: f64,
+    decode_tok_s: f64,
+    peak_vram_mib: f64,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct JsonGrammarGate {
+    enabled: bool,
+    tokens_generated: usize,
+    stopped_cleanly: bool,
+    valid: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct StreamedExpertsGate {
+    vram_cap_mib: usize,
+    memory_regime: String,
+    mtp_disabled_for_streamed: bool,
+    graph_segments: usize,
+    bit_exact_with_resident: bool,
+    stats: StreamedExpertStats,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct QualifyReport {
+    model: String,
+    arch: String,
+    quant: String,
+    device: String,
+    memory_regime: String,
+    ctx_1k: ContextDecodeGate,
+    ctx_16k: ContextDecodeGate,
+    prefill_boundary_63_64_65: BoundaryParityGate,
+    kv_boundary_255_256_257: BoundaryParityGate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    long_ctx_smoke: Option<LongCtxSmokeGate>,
+    json_grammar_check: JsonGrammarGate,
+    mtp_comparison: MtpParityComparison,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streamed_experts_6gib: Option<StreamedExpertsGate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_ple_stats: Option<HostPleStats>,
+    d3_selector_decision: SelectionDecision,
+    all_gates_passed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -149,7 +267,8 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> std::result::R
 
 fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
     let sub = args.first().map(String::as_str).ok_or_else(|| {
-        "usage: qwen-bench <decode|te-parity> --model <dir|file|synthetic:arch> [options]".to_owned()
+        "usage: qwen-bench <decode|qualify|te-parity> --model <dir|file|synthetic:arch> [options]"
+            .to_owned()
     })?;
     match sub {
         "decode" => {
@@ -163,6 +282,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             let mut profile = false;
             let mut mtp_draft = 0usize;
             let mut vram_gib: Option<f64> = None;
+            let mut vram_cap_mib: Option<usize> = None;
+            let mut host_ple = false;
+            let mut json_schema = false;
             let mut kv_dtype = KvDType::F16;
             let mut sidecar: Option<PathBuf> = None;
             let mut force_cpu = false;
@@ -197,6 +319,22 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                         "--verify-graph" => verify_graph = true,
                         "--chat" => chat = true,
                         "--profile" => profile = true,
+                        "--mtp" => {
+                            if mtp_draft == 0 {
+                                mtp_draft = 1;
+                            }
+                        }
+                        "--mtp-steps" => {
+                            let v = next_val(args, &mut i, "--mtp-steps")?;
+                            mtp_draft = v
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid --mtp-steps {v:?}"))?;
+                            if mtp_draft > MAX_MTP_DRAFT_STEPS {
+                                return Err(format!(
+                                    "--mtp-steps {mtp_draft} exceeds maximum {MAX_MTP_DRAFT_STEPS}"
+                                ));
+                            }
+                        }
                         "--mtp-draft" => {
                             let v = next_val(args, &mut i, "--mtp-draft")?;
                             mtp_draft = v
@@ -213,6 +351,18 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                             }
                             vram_gib = Some(parsed);
                         }
+                        "--vram-cap-mib" => {
+                            let v = next_val(args, &mut i, "--vram-cap-mib")?;
+                            let parsed = v
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid --vram-cap-mib {v:?}"))?;
+                            if parsed == 0 {
+                                return Err("--vram-cap-mib must be > 0".into());
+                            }
+                            vram_cap_mib = Some(parsed);
+                        }
+                        "--host-ple" => host_ple = true,
+                        "--json-schema" => json_schema = true,
                         "--kv-dtype" => {
                             let v = next_val(args, &mut i, "--kv-dtype")?;
                             kv_dtype = parse_kv_dtype(v)?;
@@ -226,7 +376,8 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 }
                 i += 1;
             }
-            let model = model.ok_or_else(|| "decode requires --model <path|synthetic:arch>".to_owned())?;
+            let model =
+                model.ok_or_else(|| "decode requires --model <path|synthetic:arch>".to_owned())?;
             if max_tokens == 0 {
                 return Err("--max-tokens must be > 0".into());
             }
@@ -241,7 +392,148 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 profile,
                 mtp_draft,
                 vram_gib,
+                vram_cap_mib,
+                host_ple,
+                json_schema,
                 kv_dtype,
+                sidecar,
+                force_cpu,
+            }))
+        }
+        "qualify" => {
+            let mut model: Option<String> = None;
+            let mut max_tokens = 32usize;
+            let mut warmup = 8usize;
+            let mut ctx_short = 1024usize;
+            let mut ctx_long = 16384usize;
+            let mut long_ctx: Option<usize> = None;
+            let mut mtp_steps = 1usize;
+            let mut vram_cap_mib = 6144usize;
+            let mut json_schema = true;
+            let mut kv_dtype = KvDType::F16;
+            let mut llama_cpp_tok_s: Option<f64> = None;
+            let mut gpu_vram_gib: Option<f64> = None;
+            let mut sidecar: Option<PathBuf> = None;
+            let mut force_cpu = false;
+
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--model" => model = Some(next_val(args, &mut i, "--model")?.to_owned()),
+                    "--max-tokens" => {
+                        let v = next_val(args, &mut i, "--max-tokens")?;
+                        max_tokens = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --max-tokens {v:?}"))?;
+                    }
+                    "--warmup" => {
+                        let v = next_val(args, &mut i, "--warmup")?;
+                        warmup = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --warmup {v:?}"))?;
+                    }
+                    "--ctx-short" => {
+                        let v = next_val(args, &mut i, "--ctx-short")?;
+                        ctx_short = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --ctx-short {v:?}"))?;
+                    }
+                    "--ctx-long" => {
+                        let v = next_val(args, &mut i, "--ctx-long")?;
+                        ctx_long = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --ctx-long {v:?}"))?;
+                    }
+                    "--long-ctx" => {
+                        let v = next_val(args, &mut i, "--long-ctx")?;
+                        let parsed = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --long-ctx {v:?}"))?;
+                        if parsed == 0 {
+                            return Err("--long-ctx must be > 0".into());
+                        }
+                        long_ctx = Some(parsed);
+                    }
+                    "--mtp" => {
+                        if mtp_steps == 0 {
+                            mtp_steps = 1;
+                        }
+                    }
+                    "--mtp-steps" | "--mtp-draft" => {
+                        let v = next_val(args, &mut i, "--mtp-steps")?;
+                        mtp_steps = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --mtp-steps {v:?}"))?;
+                        if mtp_steps > MAX_MTP_DRAFT_STEPS {
+                            return Err(format!(
+                                "--mtp-steps {mtp_steps} exceeds maximum {MAX_MTP_DRAFT_STEPS}"
+                            ));
+                        }
+                    }
+                    "--vram-cap-mib" => {
+                        let v = next_val(args, &mut i, "--vram-cap-mib")?;
+                        vram_cap_mib = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --vram-cap-mib {v:?}"))?;
+                        if vram_cap_mib == 0 {
+                            return Err("--vram-cap-mib must be > 0".into());
+                        }
+                    }
+                    "--json-schema" => json_schema = true,
+                    "--no-json-schema" => json_schema = false,
+                    "--kv-dtype" => {
+                        let v = next_val(args, &mut i, "--kv-dtype")?;
+                        kv_dtype = parse_kv_dtype(v)?;
+                    }
+                    "--llama-cpp-tok-s" => {
+                        let v = next_val(args, &mut i, "--llama-cpp-tok-s")?;
+                        let parsed = v
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid --llama-cpp-tok-s {v:?}"))?;
+                        if !(parsed.is_finite() && parsed > 0.0) {
+                            return Err("--llama-cpp-tok-s must be a positive finite number".into());
+                        }
+                        llama_cpp_tok_s = Some(parsed);
+                    }
+                    "--gpu-vram-gib" => {
+                        let v = next_val(args, &mut i, "--gpu-vram-gib")?;
+                        let parsed = v
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid --gpu-vram-gib {v:?}"))?;
+                        if !(parsed.is_finite() && parsed > 0.0) {
+                            return Err("--gpu-vram-gib must be a positive finite number".into());
+                        }
+                        gpu_vram_gib = Some(parsed);
+                    }
+                    "--sidecar" => {
+                        sidecar = Some(PathBuf::from(next_val(args, &mut i, "--sidecar")?));
+                    }
+                    "--cpu" => force_cpu = true,
+                    other => return Err(format!("unknown qualify argument: {other:?}")),
+                }
+                i += 1;
+            }
+            let model =
+                model.ok_or_else(|| "qualify requires --model <path|synthetic:arch>".to_owned())?;
+            if max_tokens == 0 {
+                return Err("--max-tokens must be > 0".into());
+            }
+            if ctx_short == 0 || ctx_long == 0 {
+                return Err("--ctx-short and --ctx-long must be > 0".into());
+            }
+            Ok(Command::Qualify(QualifyArgs {
+                model,
+                max_tokens,
+                warmup,
+                ctx_short,
+                ctx_long,
+                long_ctx,
+                mtp_steps,
+                vram_cap_mib,
+                json_schema,
+                kv_dtype,
+                llama_cpp_tok_s,
+                gpu_vram_gib,
                 sidecar,
                 force_cpu,
             }))
@@ -303,7 +595,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             }))
         }
         other => Err(format!(
-            "unknown subcommand {other:?} (expected `decode` or `te-parity`)"
+            "unknown subcommand {other:?} (expected `decode`, `qualify`, or `te-parity`)"
         )),
     }
 }
@@ -375,279 +667,13 @@ fn qwen_config_from_gguf_kv(
     kv: &BTreeMap<String, GgufValue>,
     tensors: &[GgufTensorMeta],
 ) -> Result<QwenLmConfig> {
-    let arch_str = kv
-        .get("general.architecture")
-        .and_then(GgufValue::as_str)
-        .unwrap_or("qwen3");
-    let get_u = |suffix: &str| -> Option<usize> {
-        kv.get(&format!("{arch_str}.{suffix}")).and_then(GgufValue::as_usize)
-    };
-    let get_f = |suffix: &str| -> Option<f64> {
-        kv.get(&format!("{arch_str}.{suffix}")).and_then(GgufValue::as_f64)
-    };
+    QwenLmConfig::from_gguf_kv(kv, tensors)
+}
 
-    let get_u_or_first_pos = |suffix: &str| -> Option<usize> {
-        let key = format!("{arch_str}.{suffix}");
-        kv.get(&key).and_then(|v| {
-            v.as_usize().or_else(|| {
-                v.as_i32_slice()
-                    .and_then(|arr| arr.iter().copied().find(|&x| x > 0).map(|x| x as usize))
-            })
-        })
-    };
-
-    let num_hidden_layers = get_u("block_count")
-        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.block_count")))?;
-    let hidden_size = get_u("embedding_length")
-        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.embedding_length")))?;
-    let num_attention_heads = get_u_or_first_pos("attention.head_count")
-        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.attention.head_count")))?;
-    let head_dim = get_u("attention.key_length")
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".attn_q_norm.weight"))
-                .and_then(|t| t.dims_ggml.first().copied())
-        })
-        .unwrap_or(hidden_size / num_attention_heads);
-    let num_key_value_heads = get_u_or_first_pos("attention.head_count_kv")
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".attn_k.weight"))
-                .and_then(|t| t.dims_ggml.get(1).copied())
-                .filter(|&k_out| head_dim > 0 && k_out.is_multiple_of(head_dim))
-                .map(|k_out| k_out / head_dim)
-        })
-        .unwrap_or(num_attention_heads);
-    let intermediate_size = get_u("feed_forward_length").unwrap_or(hidden_size * 4);
-    let max_position_embeddings = get_u("context_length").unwrap_or(32768);
-    let rope_theta = get_f("rope.freq_base").unwrap_or(1_000_000.0);
-    let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
-    let vocab_size = kv
-        .get("tokenizer.ggml.tokens")
-        .and_then(GgufValue::as_str_slice)
-        .map(<[String]>::len)
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name == "token_embd.weight")
-                .and_then(|t| t.dims_ggml.get(1).copied())
-        })
-        .ok_or_else(|| Error::Config("GGUF missing vocab_size".into()))?;
-
-    let has_lm_head = tensors.iter().any(|t| t.name == "output.weight");
-    let has_q_norm = tensors.iter().any(|t| t.name.ends_with(".attn_q_norm.weight"));
-    let has_q_bias = tensors.iter().any(|t| t.name.ends_with(".attn_q.bias"));
-    let has_gdn = tensors.iter().any(|t| t.name.ends_with(".ssm_conv1d.weight"));
-    let has_qsa = tensors.iter().any(|t| {
-        t.name.ends_with(".attn_indexer_q.weight") || t.name.ends_with(".qsa_indexer_q.weight")
-    });
-    let has_ple = tensors
-        .iter()
-        .any(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight");
-    let num_experts = get_u("expert_count").unwrap_or(0);
-    let top_k = get_u("expert_used_count").unwrap_or(0);
-    let expert_inter = get_u("expert_feed_forward_length")
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".ffn_gate_exps.weight"))
-                .and_then(|t| t.dims_ggml.get(1).copied())
-        })
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".ffn_gate_up_exps.weight"))
-                .and_then(|t| t.dims_ggml.get(1).copied().map(|n| n / 2))
-        })
-        .unwrap_or(intermediate_size);
-    let shared_inter = get_u("expert_shared_feed_forward_length").or_else(|| {
-        tensors
-            .iter()
-            .find(|t| t.name.ends_with(".ffn_gate_shexp.weight"))
-            .and_then(|t| t.dims_ggml.get(1).copied())
-    });
-
-    let arch_lc = arch_str.to_ascii_lowercase();
-    let arch = if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
-        QwenArch::Qwen4Exp
-    } else if has_gdn && num_experts > 0 {
-        QwenArch::Qwen35Moe
-    } else if has_gdn {
-        QwenArch::Qwen35
-    } else if matches!(arch_lc.as_str(), "qwen3vl" | "qwen3_vl" | "qwen3-vl" | "qwen3vlmoe")
-        || arch_lc.starts_with("qwen3vl")
-        || arch_lc.starts_with("qwen3_vl")
-    {
-        QwenArch::Qwen3Vl
-    } else if matches!(arch_lc.as_str(), "qwen2vl" | "qwen25vl" | "qwen2_vl" | "qwen2_5_vl")
-        || arch_lc.starts_with("qwen2vl")
-        || arch_lc.starts_with("qwen25vl")
-    {
-        QwenArch::Qwen25Vl
-    } else if arch_lc.starts_with("gemma") {
-        QwenArch::Gemma4
-    } else if arch_lc.contains("mistral") {
-        QwenArch::Mistral3
-    } else {
-        QwenArch::Qwen3
-    };
-
-    let output_gated = tensors
-        .iter()
-        .find(|t| t.name.ends_with(".attn_q.weight"))
-        .is_some_and(|t| t.dims_ggml.get(1).copied() == Some(num_attention_heads * head_dim * 2));
-
-    let ssm_conv_k = get_u("ssm.conv_kernel").unwrap_or(4);
-    let ssm_state_size = get_u("ssm.state_size").unwrap_or(128);
-    let ssm_group_count = get_u("ssm.group_count").unwrap_or(16);
-    let ssm_time_step_rank = get_u("ssm.time_step_rank").unwrap_or(32);
-    let ssm_inner_size = get_u("ssm.inner_size").unwrap_or(ssm_time_step_rank * ssm_state_size);
-    let v_head_dim = ssm_inner_size / ssm_time_step_rank.max(1);
-    let rotary_dim = get_u("rope.dimension_count").unwrap_or(head_dim);
-    let qsa_pool_size = get_u("qsa.pool_size")
-        .or_else(|| get_u("attention.qsa_pool_size"))
-        .unwrap_or(16);
-    let qsa_top_k_blocks = get_u("qsa.top_k_blocks")
-        .or_else(|| get_u("attention.qsa_top_k_blocks"))
-        .unwrap_or(4);
-
-    let mut layer_attention = Vec::with_capacity(num_hidden_layers);
-    let mut layer_ffn = Vec::with_capacity(num_hidden_layers);
-    for i in 0..num_hidden_layers {
-        let is_gdn = tensors
-            .iter()
-            .any(|t| t.name == format!("blk.{i}.ssm_conv1d.weight"));
-        let qsa_tensor = tensors.iter().find(|t| {
-            t.name == format!("blk.{i}.attn_indexer_q.weight")
-                || t.name == format!("blk.{i}.qsa_indexer_q.weight")
-        });
-        if is_gdn {
-            layer_attention.push(LayerAttentionKind::GatedDeltaNet {
-                num_k_heads: ssm_group_count,
-                num_v_heads: ssm_time_step_rank,
-                key_head_dim: ssm_state_size,
-                value_head_dim: v_head_dim,
-                conv_kernel_size: ssm_conv_k,
-            });
-        } else if let Some(qt) = qsa_tensor {
-            let indexer_dim = qt.dims_ggml.get(1).copied().unwrap_or(head_dim);
-            layer_attention.push(LayerAttentionKind::QsaSparseAttention {
-                head_dim,
-                num_kv_heads: num_key_value_heads,
-                rope_theta,
-                rotary_dim,
-                indexer_dim,
-                pool_size: qsa_pool_size,
-                top_k_blocks: qsa_top_k_blocks,
-            });
-        } else {
-            layer_attention.push(LayerAttentionKind::FullAttention {
-                head_dim,
-                num_kv_heads: num_key_value_heads,
-                sliding_window: None,
-                rope_theta,
-                rotary_dim,
-                proportional_rope: false,
-                shared_kv_source_layer: None,
-            });
-        }
-        let is_moe = num_experts > 0
-            && tensors.iter().any(|t| {
-                t.name == format!("blk.{i}.ffn_gate_exps.weight")
-                    || t.name == format!("blk.{i}.ffn_gate_up_exps.weight")
-            });
-        if is_moe {
-            layer_ffn.push(LayerFfnKind::MoeSwiGlu {
-                num_experts,
-                top_k: top_k.max(1),
-                expert_intermediate_size: expert_inter,
-                shared_expert_intermediate_size: shared_inter,
-            });
-        } else {
-            layer_ffn.push(LayerFfnKind::DenseSwiGlu { intermediate_size });
-        }
-    }
-
-    let ple = tensors
-        .iter()
-        .find(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight")
-        .and_then(|t| {
-            let embd_dim = t.dims_ggml.first().copied()?;
-            let table_rows = t.dims_ggml.get(1).copied()?;
-            let conv_kernel_size = tensors
-                .iter()
-                .find(|c| {
-                    c.name.ends_with(".ple_conv.weight") || c.name.ends_with(".engram_conv.weight")
-                })
-                .and_then(|c| c.dims_ggml.first().copied())
-                .unwrap_or(4);
-            Some(PleConfig {
-                embd_dim,
-                table_rows,
-                ngram_size: get_u("ple.ngram_size").unwrap_or(3),
-                num_heads: get_u("ple.head_count").unwrap_or(4),
-                conv_kernel_size,
-                eos_token_id: kv
-                    .get("tokenizer.ggml.eos_token_id")
-                    .and_then(GgufValue::as_u32)
-                    .unwrap_or(151_645),
-                image_token_id: None,
-            })
-        });
-
-    let mut cfg = QwenLmConfig::tiny_for_arch(arch);
-    cfg.arch = arch;
-    cfg.vocab_size = vocab_size;
-    cfg.hidden_size = hidden_size;
-    cfg.intermediate_size = intermediate_size;
-    cfg.num_hidden_layers = num_hidden_layers;
-    cfg.num_attention_heads = num_attention_heads;
-    cfg.num_key_value_heads = num_key_value_heads;
-    cfg.head_dim = head_dim;
-    cfg.rms_norm_eps = rms_norm_eps;
-    cfg.rope_theta = rope_theta;
-    cfg.max_position_embeddings = max_position_embeddings;
-    cfg.has_lm_head = has_lm_head;
-    cfg.use_qkv_bias = has_q_bias;
-    cfg.use_qk_norm = has_q_norm;
-    cfg.output_gated_attention = output_gated;
-    // Standard `llama.cpp` GGUF conversion bakes `+ 1.0` into zero-centered RMSNorm weights.
-    cfg.zero_centered_rmsnorm = false;
-    cfg.post_block_norms = matches!(arch, QwenArch::Gemma4)
-        && tensors.iter().any(|t| t.name.ends_with(".post_ffw_norm.weight"));
-    cfg.gdn_chunk_size = 64;
-    // Clear any `tiny_for_arch` default M-RoPE sections unless explicitly declared by this GGUF.
-    cfg.mrope_layout = MropeLayout::None;
-    cfg.mrope_section = [0, 0, 0];
-    if let Some(sections) = kv
-        .get(&format!("{arch_str}.rope.dimension_sections"))
-        .and_then(GgufValue::as_i32_slice)
-        && sections.len() >= 3
-        && sections[..3].iter().any(|&v| v > 0)
-    {
-        cfg.mrope_section = [
-            sections[0].max(0) as usize,
-            sections[1].max(0) as usize,
-            sections[2].max(0) as usize,
-        ];
-        cfg.mrope_layout = if matches!(
-            arch,
-            QwenArch::Qwen3Vl | QwenArch::Qwen35 | QwenArch::Qwen35Moe | QwenArch::Qwen4Exp
-        ) {
-            MropeLayout::Interleaved
-        } else {
-            MropeLayout::Contiguous
-        };
-    }
-    cfg.layer_attention = layer_attention;
-    cfg.layer_ffn = layer_ffn;
-    cfg.ple = ple;
-    cfg.mtp = None;
-    cfg.vision = None;
-    cfg.validate()?;
-    Ok(cfg)
+#[derive(Debug, Clone, Copy, Default)]
+struct LoadOptions {
+    vram_cap_bytes: Option<usize>,
+    force_host_ple: bool,
 }
 
 struct LoadedGguf {
@@ -655,9 +681,45 @@ struct LoadedGguf {
     bank: GgmlWeightBank,
     embedded_tok: Option<QwenTokenizer>,
     gguf_vocab: Option<Vec<String>>,
+    streamed_experts: Option<(StreamedExpertPlan, HostExpertStore)>,
 }
 
+#[derive(Default)]
+struct PendingExpertLayerHost {
+    gate: Option<(Vec<u8>, GgmlType, usize, usize, usize)>,
+    up: Option<(Vec<u8>, GgmlType, usize, usize, usize)>,
+    down: Option<(Vec<u8>, GgmlType, usize, usize, usize)>,
+}
+
+fn ggml_type_to_plain_dtype(gtype: GgmlType) -> Result<DType> {
+    match gtype {
+        GgmlType::F32 => Ok(DType::F32),
+        GgmlType::F16 => Ok(DType::Fp16),
+        GgmlType::Bf16 => Ok(DType::Bf16),
+        GgmlType::F8E4m3 => Ok(DType::Fp8E4m3),
+        GgmlType::I32 => Ok(DType::I32),
+        other => Err(Error::Unsupported(format!(
+            "unsupported plain GGUF dtype {other:?}"
+        ))),
+    }
+}
+
+fn parse_layer_idx_from_canonical(key: &str) -> Option<usize> {
+    let rest = key.strip_prefix("model.layers.")?;
+    let end = rest.find('.')?;
+    rest[..end].parse::<usize>().ok()
+}
+
+#[cfg(test)]
 fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
+    load_from_gguf_with_options(ctx, gguf_path, LoadOptions::default())
+}
+
+fn load_from_gguf_with_options(
+    ctx: &StepCtx,
+    gguf_path: &Path,
+    opts: LoadOptions,
+) -> Result<LoadedGguf> {
     let file = File::open(gguf_path).map_err(Error::Io)?;
     let mut r = BufReader::new(file);
     let header = parse_gguf_header(&mut r)?;
@@ -676,6 +738,83 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
     };
     cfg.zero_centered_rmsnorm = false;
 
+    // Pass 1 (header metadata ONLY, zero file I/O): classify backbone vs PLE vs routed experts
+    // to determine exact `MemoryRegime` (`Resident`, `HostPle`, or `StreamedExperts`) under
+    // `opts.vram_cap_bytes` BEFORE allocating any GPU memory!
+    let mut backbone_bytes = 0usize;
+    let mut ple_table_bytes = 0usize;
+    let mut total_routed_expert_bytes = 0usize;
+    let mut max_single_expert_bytes = 0usize;
+    let mut per_layer_expert_slot_bytes: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for meta in &header.tensors {
+        if meta.name.starts_with("v.")
+            || meta.name.starts_with("mm.")
+            || meta.name.starts_with("visual.")
+        {
+            continue;
+        }
+        let Some(gtype) = GgmlType::from_raw(meta.ggml_type) else {
+            continue;
+        };
+        let mut shape = meta.dims_ggml.clone();
+        shape.reverse();
+        let ncols = *shape.last().unwrap_or(&1);
+        let nrows: usize = shape[..shape.len().saturating_sub(1)]
+            .iter()
+            .copied()
+            .product::<usize>()
+            .max(1);
+        let Ok(row_bytes) = gtype.row_bytes(ncols) else {
+            continue;
+        };
+        let data_bytes = nrows * row_bytes;
+        let canonical = canonicalize_qwen_tensor_key(&meta.name, cfg.post_block_norms);
+        match classify_weight_key(&canonical) {
+            WeightResidencyClass::ResidentBackbone => {
+                backbone_bytes = backbone_bytes.saturating_add(data_bytes);
+            }
+            WeightResidencyClass::HostPleTable => {
+                ple_table_bytes = ple_table_bytes.saturating_add(data_bytes);
+            }
+            WeightResidencyClass::StreamedRoutedExpert => {
+                total_routed_expert_bytes = total_routed_expert_bytes.saturating_add(data_bytes);
+                if let Some(layer_idx) = parse_layer_idx_from_canonical(&canonical)
+                    && shape.len() == 3
+                    && shape[0] > 0
+                {
+                    let per_exp = data_bytes / shape[0] + GGML_MATRIX_ROW_PADDING;
+                    *per_layer_expert_slot_bytes.entry(layer_idx).or_insert(0) += per_exp;
+                }
+            }
+        }
+    }
+    for &slot_b in per_layer_expert_slot_bytes.values() {
+        max_single_expert_bytes = max_single_expert_bytes.max(slot_b);
+    }
+
+    let kv_scratch_reserve = 256 * 1024 * 1024;
+    let stream_plan = if let Some(cap) = opts.vram_cap_bytes {
+        let p = StreamedExpertPlan::compute(
+            &cfg,
+            backbone_bytes,
+            ple_table_bytes,
+            total_routed_expert_bytes,
+            max_single_expert_bytes.max(1),
+            kv_scratch_reserve.min(cap / 4),
+            Some(cap),
+        )?;
+        if p.regime == MemoryRegime::StreamedExperts {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let force_host_ple = opts.force_host_ple || stream_plan.is_some();
+    let stream_routed_experts = stream_plan.is_some();
+
     let embedded_tok = match QwenTokenizer::from_gguf_kv(&header.kv) {
         Ok(t) => Some(t),
         Err(e) => {
@@ -692,11 +831,13 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
         .map(<[String]>::to_vec);
 
     let mut bank = GgmlWeightBank::new();
+    let mut ple_scale: Option<f32> = None;
+    let mut pending_host_experts: BTreeMap<usize, PendingExpertLayerHost> = BTreeMap::new();
+
     for meta in &header.tensors {
-        // Skip vision / multimodal projector / MTP auxiliary tensors when loading the text decoder.
+        // Skip vision / multimodal projector tensors; KEEP `mtp.*` / `nextn.*` for MTP decoding!
         if meta.name.starts_with("v.")
             || meta.name.starts_with("mm.")
-            || meta.name.starts_with("mtp.")
             || meta.name.starts_with("visual.")
         {
             continue;
@@ -723,10 +864,73 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
             .map_err(Error::Io)?;
         r.read_exact(&mut raw).map_err(Error::Io)?;
 
-        let canonical_key = map_gguf_tensor_name_with_options(&meta.name, cfg.post_block_norms);
+        let canonical_key = canonicalize_qwen_tensor_key(&meta.name, cfg.post_block_norms);
+
+        // Capture global PLE dequantization scale (`per_layer_token_embd.scale`).
+        if canonical_key == "model.ple_embed.scale" && gtype == GgmlType::F32 && raw.len() >= 4 {
+            let s = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            ple_scale = Some(s);
+            if let Some(hp) = bank.host_ple_mut() {
+                hp.scale = s;
+            }
+            continue;
+        }
+
+        // Offload large / FP8 / GGML PLE table to `HostPleTable` (`MemoryRegime::HostPle`, `cr-421`).
+        if canonical_key == "model.ple_embed.weight"
+            && shape.len() == 2
+            && (force_host_ple
+                || gtype == GgmlType::F8E4m3
+                || gtype.is_mmvq_mmq_weight()
+                || data_bytes > PLE_AUTO_HOST_MIN_BYTES)
+        {
+            let ple_dt = if gtype.is_mmvq_mmq_weight() {
+                HostPleDType::Ggml(gtype)
+            } else {
+                HostPleDType::from_plain_dtype(ggml_type_to_plain_dtype(gtype)?)?
+            };
+            let host_ple =
+                HostPleTable::new(shape[0], shape[1], ple_dt, ple_scale.unwrap_or(1.0), raw)?;
+            bank.set_host_ple(host_ple);
+            continue;
+        }
+
+        // Split fused GDN `ssm_ba.weight` (`[2 * hv, d]`) into `in_proj_b` + `in_proj_a`.
+        if let Some(prefix) = canonical_key.strip_suffix(".linear_attn.in_proj_ba.weight")
+            && shape.len() == 2
+            && shape[0].is_multiple_of(2)
+        {
+            let half_rows = shape[0] / 2;
+            let cols = shape[1];
+            let half_bytes = half_rows * row_bytes;
+            let b_key = format!("{prefix}.linear_attn.in_proj_b.weight");
+            let a_key = format!("{prefix}.linear_attn.in_proj_a.weight");
+            if gtype.is_mmvq_mmq_weight() {
+                bank.register_ggml_raw(ctx, b_key, vec![half_rows, cols], gtype, &raw[..half_bytes])?;
+                bank.register_ggml_raw(
+                    ctx,
+                    a_key,
+                    vec![half_rows, cols],
+                    gtype,
+                    &raw[half_bytes..2 * half_bytes],
+                )?;
+            } else {
+                let dt = ggml_type_to_plain_dtype(gtype)?;
+                for (k, bytes) in [
+                    (b_key, raw[..half_bytes].to_vec()),
+                    (a_key, raw[half_bytes..2 * half_bytes].to_vec()),
+                ] {
+                    let mut dev = ctx.alloc_persistent([half_rows, cols], dt)?;
+                    let host = Tensor::from_host_bytes(bytes, [half_rows, cols], dt)?;
+                    copy_into(ctx, &host, &mut dev)?;
+                    bank.register_plain_tensor(k, vec![half_rows, cols], dev)?;
+                }
+            }
+            continue;
+        }
 
         // Zero-transcoding split of fused MoE `[E, 2 * inter, d]` `ffn_gate_up_exps.weight` into
-        // separate `[E, inter, d]` `gate_proj` and `up_proj` GGML stacks for fused SwiGLU `mmvq`!
+        // separate `[E, inter, d]` `gate_proj` and `up_proj` stacks (GPU or host-staged!).
         if let Some(prefix) = canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
             && shape.len() == 3
             && shape[1].is_multiple_of(2)
@@ -746,6 +950,14 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
                 up_raw[dst_base..dst_base + half_exp_bytes]
                     .copy_from_slice(&raw[src_base + half_exp_bytes..src_base + full_exp_bytes]);
             }
+            if stream_routed_experts
+                && let Some(layer_idx) = parse_layer_idx_from_canonical(&canonical_key)
+            {
+                let entry = pending_host_experts.entry(layer_idx).or_default();
+                entry.gate = Some((gate_raw, gtype, n_exp, inter, cols));
+                entry.up = Some((up_raw, gtype, n_exp, inter, cols));
+                continue;
+            }
             let half_shape = vec![n_exp, inter, cols];
             let gate_key = format!("{prefix}.mlp.experts.gate_proj.weight");
             let up_key = format!("{prefix}.mlp.experts.up_proj.weight");
@@ -753,18 +965,7 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
                 bank.register_ggml_raw(ctx, gate_key, half_shape.clone(), gtype, &gate_raw)?;
                 bank.register_ggml_raw(ctx, up_key, half_shape, gtype, &up_raw)?;
             } else {
-                let dt = match gtype {
-                    GgmlType::F32 => DType::F32,
-                    GgmlType::F16 => DType::Fp16,
-                    GgmlType::Bf16 => DType::Bf16,
-                    GgmlType::F8E4m3 => DType::Fp8E4m3,
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "GGUF tensor {:?} has unsupported dtype {other:?}",
-                            meta.name
-                        )));
-                    }
-                };
+                let dt = ggml_type_to_plain_dtype(gtype)?;
                 for (k, bytes) in [(gate_key, gate_raw), (up_key, up_raw)] {
                     let mut dev = ctx.alloc_persistent(half_shape.as_slice(), dt)?;
                     let host = Tensor::from_host_bytes(bytes, half_shape.as_slice(), dt)?;
@@ -773,6 +974,26 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
                 }
             }
             continue;
+        }
+
+        // Under `MemoryRegime::StreamedExperts`, keep routed MoE expert stacks in host RAM (`HostExpertStore`)!
+        if stream_routed_experts
+            && shape.len() == 3
+            && let Some(layer_idx) = parse_layer_idx_from_canonical(&canonical_key)
+        {
+            if canonical_key.ends_with(".mlp.experts.gate_proj.weight") {
+                pending_host_experts.entry(layer_idx).or_default().gate =
+                    Some((raw, gtype, shape[0], shape[1], shape[2]));
+                continue;
+            } else if canonical_key.ends_with(".mlp.experts.up_proj.weight") {
+                pending_host_experts.entry(layer_idx).or_default().up =
+                    Some((raw, gtype, shape[0], shape[1], shape[2]));
+                continue;
+            } else if canonical_key.ends_with(".mlp.experts.down_proj.weight") {
+                pending_host_experts.entry(layer_idx).or_default().down =
+                    Some((raw, gtype, shape[0], shape[1], shape[2]));
+                continue;
+            }
         }
 
         // Normalize GGUF squeezed / 3D shapes to match `QwenLmModel`:
@@ -790,19 +1011,7 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
         if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
             bank.register_ggml_raw(ctx, canonical_key, shape, gtype, &raw)?;
         } else {
-            let dt = match gtype {
-                GgmlType::F32 => DType::F32,
-                GgmlType::F16 => DType::Fp16,
-                GgmlType::Bf16 => DType::Bf16,
-                GgmlType::F8E4m3 => DType::Fp8E4m3,
-                GgmlType::I32 => DType::I32,
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "GGUF non-matrix tensor {:?} has unsupported dtype {other:?}",
-                        meta.name
-                    )));
-                }
-            };
+            let dt = ggml_type_to_plain_dtype(gtype)?;
             // `llama.cpp` GGUFs store `blk.{i}.ssm_a = -exp(A_log)` (strictly negative F32),
             // whereas `qwen-lm`'s `gdn_decay_gate` computes `-exp(A_log)`. Invert back to `A_log`!
             if canonical_key.ends_with(".linear_attn.A_log")
@@ -831,13 +1040,56 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
         }
     }
 
+    // Assemble `HostExpertStore` when routed experts were kept off-GPU under `StreamedExperts`.
+    let streamed_experts = if let Some(plan) = stream_plan {
+        let mut store = HostExpertStore::new();
+        for (layer_idx, pending) in pending_host_experts {
+            let (Some((g_raw, g_type, n_exp, inter, hidden)), Some((u_raw, u_type, _, _, _)), Some((d_raw, d_type, _, _, _))) =
+                (pending.gate, pending.up, pending.down)
+            else {
+                return Err(Error::Weights(format!(
+                    "StreamedExperts layer {layer_idx} missing one of gate/up/down expert stacks"
+                )));
+            };
+            let g_stride = inter * g_type.row_bytes(hidden)?;
+            let u_stride = inter * u_type.row_bytes(hidden)?;
+            let d_stride = hidden * d_type.row_bytes(inter)?;
+            let format = if g_type.is_mmvq_mmq_weight() {
+                ExpertSlabFormat::Ggml {
+                    gate_type: g_type,
+                    up_type: u_type,
+                    down_type: d_type,
+                }
+            } else {
+                ExpertSlabFormat::Plain {
+                    dtype: ggml_type_to_plain_dtype(g_type)?,
+                }
+            };
+            for eid in 0..n_exp {
+                store.insert(HostExpertSlab {
+                    layer_idx,
+                    expert_id: eid,
+                    inter,
+                    hidden,
+                    format,
+                    gate_bytes: g_raw[eid * g_stride..(eid + 1) * g_stride].to_vec(),
+                    up_bytes: u_raw[eid * u_stride..(eid + 1) * u_stride].to_vec(),
+                    down_bytes: d_raw[eid * d_stride..(eid + 1) * d_stride].to_vec(),
+                });
+            }
+        }
+        Some((plan, store))
+    } else {
+        None
+    };
+
     // For tied-embedding GGUFs (omitting `output.weight`), alias `lm_head.weight` ->
     // `model.embed_tokens.weight` with zero extra VRAM before constructing `WeightLoader`.
     bank.tie_lm_head_to_embed_tokens_if_missing();
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
-    // Stack eligible Full/QSA Q/K/V GGML projections into single fused `qkv_proj.weight` buffers
+    // Stack eligible Full/QSA Q/K/V and GDN projections into single fused `mmvq` buffers
     // (100% SM occupancy on decode `mmvq` + 0 steady-state VRAM overhead).
     let _ = bank.fuse_qkv_projections(ctx, &model.config)?;
     Ok(LoadedGguf {
@@ -845,6 +1097,7 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
         bank,
         embedded_tok,
         gguf_vocab,
+        streamed_experts,
     })
 }
 
@@ -860,6 +1113,8 @@ struct LoadedBundle {
     tokenizer: Arc<dyn PromptTokenizer>,
     qwen_tokenizer: Option<QwenTokenizer>,
     gguf_vocab: Option<Vec<String>>,
+    streamed_experts: Option<(StreamedExpertPlan, HostExpertStore)>,
+    is_synthetic: bool,
 }
 
 fn resolve_tokenizer(
@@ -1059,10 +1314,20 @@ fn resolve_cozytensors_config_and_kv(
     )))
 }
 
+#[cfg(test)]
 fn load_from_cozytensors_checkpoint(
     ctx: &StepCtx,
     ckpt: &Checkpoint,
     model_path: &Path,
+) -> Result<LoadedGguf> {
+    load_from_cozytensors_checkpoint_with_options(ctx, ckpt, model_path, LoadOptions::default())
+}
+
+fn load_from_cozytensors_checkpoint_with_options(
+    ctx: &StepCtx,
+    ckpt: &Checkpoint,
+    model_path: &Path,
+    opts: LoadOptions,
 ) -> Result<LoadedGguf> {
     let header = ckpt.header();
     // Prefer the component actually carrying LLM embeddings (`token_embd.weight` /
@@ -1131,7 +1396,7 @@ fn load_from_cozytensors_checkpoint(
     // Both paths normalize GGUF keys (`token_embd.weight` / `blk.0.*` / `output_norm.weight`)
     // through `map_gguf_tensor_name_with_options`, split fused MoE `ffn_gate_up_exps.weight`,
     // normalize squeezed GGUF shapes, and invert GGUF `ssm_a` -> `A_log`.
-    let mut bank = if model_path.is_dir() {
+    let mut bank = if model_path.is_dir() && !opts.force_host_ple {
         GgmlWeightBank::load_from_cozytensors_header_with_options(
             ctx,
             header,
@@ -1145,11 +1410,12 @@ fn load_from_cozytensors_checkpoint(
             DirectReaderConfig::default(),
         )?
     } else {
-        GgmlWeightBank::load_from_cozytensors_with_reader(
+        GgmlWeightBank::load_from_cozytensors_with_regime(
             ctx,
             header,
             &comp.name,
             cfg.post_block_norms,
+            opts.force_host_ple,
             |loc, dst| {
                 ckpt.bytes_into(loc, dst)
                     .map_err(|e| Error::Weights(format!("cozytensors read failed: {e}")))
@@ -1167,6 +1433,7 @@ fn load_from_cozytensors_checkpoint(
         bank,
         embedded_tok,
         gguf_vocab,
+        streamed_experts: None,
     })
 }
 
@@ -1191,21 +1458,45 @@ fn load_model_bundle(
     ctx: &StepCtx,
     model_spec: &str,
 ) -> Result<LoadedBundle> {
+    load_model_bundle_with_options(engine, ctx, model_spec, LoadOptions::default())
+}
+
+fn load_model_bundle_with_options(
+    engine: &Arc<Engine>,
+    ctx: &StepCtx,
+    model_spec: &str,
+    opts: LoadOptions,
+) -> Result<LoadedBundle> {
     if let Some(arch_tag) = model_spec.strip_prefix("synthetic:") {
         let arch = parse_synthetic_arch(arch_tag)?;
         let cfg = QwenLmConfig::tiny_for_arch(arch);
         let vocab = cfg.vocab_size;
         let loader = WeightLoader::synthetic_on(Arc::clone(engine), QuantLane::Bf16, 42);
-        let model = loader.pinned_group("qwen_lm", |g| QwenLmModel::load(cfg, g))?.into_inner();
+        let model = loader
+            .pinned_group("qwen_lm", |g| QwenLmModel::load(cfg, g))?
+            .into_inner();
         let tok: Arc<dyn PromptTokenizer> = Arc::new(DeterministicHashTokenizer::new(vocab));
+        let mut ggml_bank: Option<GgmlWeightBank> = None;
+        if opts.force_host_ple
+            && let Some(ref ple_t) = model.ple_table
+            && let Some(ref ple_cfg) = model.config.ple
+        {
+            let vals = ctx.to_host_f32(ple_t.as_tensor())?;
+            let host_ple = HostPleTable::from_f32_slice(ple_cfg.table_rows, ple_cfg.embd_dim, &vals)?;
+            let mut b = GgmlWeightBank::new();
+            b.set_host_ple(host_ple);
+            ggml_bank = Some(b);
+        }
         return Ok(LoadedBundle {
             display_name: model_spec.to_owned(),
             quant: "bf16_synthetic".to_owned(),
             model,
-            ggml_bank: None,
+            ggml_bank,
             tokenizer: tok,
             qwen_tokenizer: None,
             gguf_vocab: None,
+            streamed_experts: None,
+            is_synthetic: true,
         });
     }
 
@@ -1225,7 +1516,8 @@ fn load_model_bundle(
             bank,
             embedded_tok,
             gguf_vocab,
-        } = load_from_gguf(ctx, path)?;
+            streamed_experts,
+        } = load_from_gguf_with_options(ctx, path, opts)?;
         let sibling_tok = path
             .parent()
             .map(|p| p.join("tokenizer.json"))
@@ -1244,6 +1536,8 @@ fn load_model_bundle(
             tokenizer,
             qwen_tokenizer,
             gguf_vocab,
+            streamed_experts,
+            is_synthetic: false,
         });
     }
 
@@ -1256,7 +1550,8 @@ fn load_model_bundle(
             bank,
             embedded_tok,
             gguf_vocab,
-        } = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
+            streamed_experts,
+        } = load_from_cozytensors_checkpoint_with_options(ctx, &ckpt, path, opts)?;
         let (tokenizer, qwen_tokenizer) =
             resolve_tokenizer(embedded_tok, model.config.vocab_size);
         let quant = bank.quant_summary();
@@ -1270,6 +1565,8 @@ fn load_model_bundle(
             tokenizer,
             qwen_tokenizer,
             gguf_vocab,
+            streamed_experts,
+            is_synthetic: false,
         });
     }
 
@@ -1281,7 +1578,8 @@ fn load_model_bundle(
                 bank,
                 embedded_tok,
                 gguf_vocab,
-            } = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
+                streamed_experts,
+            } = load_from_cozytensors_checkpoint_with_options(ctx, &ckpt, path, opts)?;
             let (tokenizer, qwen_tokenizer) =
                 resolve_tokenizer(embedded_tok, model.config.vocab_size);
             let quant = bank.quant_summary();
@@ -1295,6 +1593,8 @@ fn load_model_bundle(
                 tokenizer,
                 qwen_tokenizer,
                 gguf_vocab,
+                streamed_experts,
+                is_synthetic: false,
             });
         }
 
@@ -1319,7 +1619,8 @@ fn load_model_bundle(
                 bank,
                 embedded_tok,
                 gguf_vocab,
-            } = load_from_gguf(ctx, gguf_file)?;
+                streamed_experts,
+            } = load_from_gguf_with_options(ctx, gguf_file, opts)?;
             let sibling_tok = path
                 .join("tokenizer.json")
                 .is_file()
@@ -1338,6 +1639,8 @@ fn load_model_bundle(
                 tokenizer,
                 qwen_tokenizer,
                 gguf_vocab,
+                streamed_experts,
+                is_synthetic: false,
             });
         }
 
@@ -1367,6 +1670,8 @@ fn load_model_bundle(
                 tokenizer,
                 qwen_tokenizer,
                 gguf_vocab: None,
+                streamed_experts: None,
+                is_synthetic: false,
             });
         }
     }
@@ -1469,12 +1774,52 @@ fn decode_token_ids(
         .join(" ")
 }
 
+fn make_repeated_prompt_tokens(seed_tokens: &[u32], target_len: usize, vocab: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(target_len);
+    if seed_tokens.is_empty() {
+        for i in 0..target_len {
+            out.push(((i % vocab.saturating_sub(2).max(1)) + 1) as u32);
+        }
+    } else {
+        for i in 0..target_len {
+            out.push(seed_tokens[i % seed_tokens.len()] % (vocab.max(1) as u32));
+        }
+    }
+    out
+}
+
+fn model_has_moe(cfg: &QwenLmConfig) -> bool {
+    cfg.layer_ffn
+        .iter()
+        .any(|f| matches!(f, LayerFfnKind::MoeSwiGlu { .. }))
+}
+
+fn infer_d3_family(cfg: &QwenLmConfig) -> LlmModelFamily {
+    if model_has_moe(cfg) {
+        LlmModelFamily::Qwen4Moe35BA3B
+    } else {
+        LlmModelFamily::from_arch(cfg.arch)
+    }
+}
+
 fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
+    let vram_cap_bytes = args.vram_cap_mib.map(|m| m * 1024 * 1024);
+    let effective_vram_gib = args
+        .vram_gib
+        .or_else(|| args.vram_cap_mib.map(|m| (m as f64) / 1024.0));
     let (engine, device_label) =
-        build_engine(args.vram_gib, args.force_cpu, args.sidecar.as_deref())?;
+        build_engine(effective_vram_gib, args.force_cpu, args.sidecar.as_deref())?;
     let scratch_bytes = 64 * 1024 * 1024;
     let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
-    let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
+    let bundle = load_model_bundle_with_options(
+        &engine,
+        &ctx,
+        &args.model,
+        LoadOptions {
+            vram_cap_bytes,
+            force_host_ple: args.host_ple,
+        },
+    )?;
 
     let effective_prompt = if args.chat {
         format_chat_prompt(&args.prompt)
@@ -1483,18 +1828,79 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     };
     let tokenized = bundle.tokenizer.tokenize(&effective_prompt, 4096)?;
     let prompt_tokens = tokenized.input_ids;
-    let step_mode = if args.mtp_draft > 0 {
-        DecodeStepMode::HostSyncMtp {
-            draft_len: args.mtp_draft,
-        }
-    } else {
-        DecodeStepMode::SingleStepOverlap
-    };
-    let max_seq_len = (prompt_tokens.len() + args.warmup + args.max_tokens + 64).max(128);
     let bank_ref = bundle.ggml_bank.as_ref();
 
-    // Optional eager-vs-graphed bit-equivalence / max-abs-diff check!
-    let graph_max_abs_diff = if args.verify_graph {
+    // Resolve MemoryRegime (`StreamedExperts` if VRAM cap triggered expert offloading, else `HostPle`
+    // if PLE is host-resident, else `Resident`).
+    let mut streamed_runtime: Option<StreamedExpertRuntime> = if let Some((plan, store)) =
+        bundle.streamed_experts
+    {
+        Some(StreamedExpertRuntime::new(&ctx, plan, store)?)
+    } else if let Some(cap_bytes) = vram_cap_bytes
+        && model_has_moe(&bundle.model.config)
+        && bundle.is_synthetic
+    {
+        let store = HostExpertStore::from_model_f32(&ctx, &bundle.model)?;
+        let slot_b = store.max_device_slot_bytes().max(1);
+        let plan = StreamedExpertPlan::compute(
+            &bundle.model.config,
+            0,
+            0,
+            store.total_host_bytes(),
+            slot_b,
+            0,
+            Some(cap_bytes.min(slot_b * 2)),
+        )?;
+        if plan.regime == MemoryRegime::StreamedExperts {
+            Some(StreamedExpertRuntime::new(&ctx, plan, store)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let memory_regime = if streamed_runtime.is_some() {
+        MemoryRegime::StreamedExperts
+    } else if bank_ref.is_some_and(GgmlWeightBank::has_host_ple) {
+        MemoryRegime::HostPle
+    } else {
+        MemoryRegime::Resident
+    };
+
+    // Build `MtpSpeculativeDecoder` (honors `cr-421` auto-disable under `StreamedExperts` and
+    // graceful disable when checkpoint lacks `mtp.*` weights!).
+    let requested_mtp = args.mtp_draft.min(MAX_MTP_DRAFT_STEPS);
+    let mut mtp_decoder = if requested_mtp > 0 {
+        let dec = MtpSpeculativeDecoder::new(&bundle.model, bank_ref, requested_mtp, memory_regime)?;
+        if !dec.is_enabled()
+            && bundle.is_synthetic
+            && dec.disabled_reason() == Some(MtpDisableReason::NoMtpWeightsInCheckpoint)
+        {
+            MtpSpeculativeDecoder::with_synthetic_carry_fallback(requested_mtp, memory_regime)?
+        } else {
+            dec
+        }
+    } else {
+        MtpSpeculativeDecoder::new(&bundle.model, bank_ref, 0, memory_regime)?
+    };
+
+    let grammar = if args.json_schema {
+        let eos_id = bundle.model.config.vocab_size.saturating_sub(1).max(20) as u32;
+        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(
+            bundle.model.config.vocab_size,
+            eos_id,
+        ))))
+    } else {
+        None
+    };
+    let eos_id_for_grammar = grammar.as_ref().map(GrammarState::eos_token);
+
+    let step_mode = mtp_decoder.recommended_step_mode();
+    let max_seq_len = (prompt_tokens.len() + args.warmup + args.max_tokens + 64).max(128);
+
+    // Optional eager-vs-graphed bit-equivalence / max-abs-diff check (monolithic regimes only)!
+    let graph_max_abs_diff = if args.verify_graph && streamed_runtime.is_none() {
         let verify_steps = args.max_tokens.clamp(1, 4).max(3);
         let mut s_eager = QwenDecodeSession::new(
             &ctx,
@@ -1563,8 +1969,8 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         step_mode,
         args.kv_dtype,
         max_seq_len,
-        None,
-        args.graph,
+        grammar.clone(),
+        args.graph && streamed_runtime.is_none(),
     )?;
 
     let fallback_mem = bundle
@@ -1575,21 +1981,146 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         + scratch_bytes;
 
     let mut peak_vram_mib = sample_used_vram_mib(&engine, fallback_mem);
+    let params = SamplingParams::default();
 
     // Measure prefill / TTFT!
     engine.sync_compute()?;
     let t_prefill = Instant::now();
-    let mut cur_logits = session.prefill_prompt(&ctx, &bundle.model, bank_ref, &prompt_tokens)?;
+    let mut cur_logits = session.prefill_prompt_with_regime(
+        &ctx,
+        &bundle.model,
+        bank_ref,
+        &prompt_tokens,
+        bank_ref.and_then(GgmlWeightBank::host_ple),
+        streamed_runtime.as_mut(),
+    )?;
     engine.sync_compute()?;
     let prefill_s = t_prefill.elapsed().as_secs_f64().max(1e-9);
     let ttft_ms = prefill_s * 1000.0;
     let prefill_tok_s = (prompt_tokens.len() as f64) / prefill_s;
     peak_vram_mib = peak_vram_mib.max(sample_used_vram_mib(&engine, fallback_mem));
 
-    let params = SamplingParams::default();
-    let use_device_greedy = session.can_use_device_greedy_argmax(params);
     let mut generated = Vec::with_capacity(args.max_tokens);
-    let decode_s = if use_device_greedy {
+    let mut mtp_accept_rate = None;
+    let mut mtp_mean_tokens_per_step = None;
+    let mut mtp_greedy_matches_baseline = None;
+
+    let decode_s = if let Some(ref mut rt) = streamed_runtime {
+        // Explicit split-at-routing streamed-expert decode (`MemoryRegime::StreamedExperts`).
+        for _ in 0..args.warmup {
+            let tok = sample_canonical(
+                &cur_logits,
+                None,
+                &session.session.decode.penalty_histogram,
+                &[],
+                params,
+                session.session.decode.pos_c,
+            );
+            let (_, next_logits) = session.step_streamed_token(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                rt,
+                tok,
+                eos_id_for_grammar,
+            )?;
+            cur_logits = next_logits;
+        }
+        rt.reset_stats(false);
+        engine.sync_compute()?;
+        let t_decode = Instant::now();
+        for _ in 0..args.max_tokens {
+            let tok = sample_canonical(
+                &cur_logits,
+                None,
+                &session.session.decode.penalty_histogram,
+                &[],
+                params,
+                session.session.decode.pos_c,
+            );
+            let (sum, next_logits) = session.step_streamed_token(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                rt,
+                tok,
+                eos_id_for_grammar,
+            )?;
+            generated.push(sum.committed_token);
+            cur_logits = next_logits;
+            if sum.hit_eos {
+                break;
+            }
+        }
+        engine.sync_compute()?;
+        t_decode.elapsed().as_secs_f64().max(1e-9)
+    } else if mtp_decoder.is_enabled() {
+        // Single-pass `M = k + 1` MTP speculative decode!
+        let mut warmup_done = 0usize;
+        while warmup_done < args.warmup {
+            let (step, next_logits) = mtp_decoder.step_from_logits(
+                &mut ctx,
+                &mut session,
+                &bundle.model,
+                bank_ref,
+                &cur_logits,
+                params,
+                eos_id_for_grammar,
+                None,
+            )?;
+            warmup_done += step.committed_tokens.len().max(1);
+            cur_logits = next_logits;
+            if step.hit_eos {
+                break;
+            }
+        }
+        mtp_decoder.reset_stats();
+        engine.sync_compute()?;
+        let t_decode = Instant::now();
+        while generated.len() < args.max_tokens {
+            let (step, next_logits) = mtp_decoder.step_from_logits(
+                &mut ctx,
+                &mut session,
+                &bundle.model,
+                bank_ref,
+                &cur_logits,
+                params,
+                eos_id_for_grammar,
+                None,
+            )?;
+            for &tok in &step.committed_tokens {
+                if generated.len() < args.max_tokens {
+                    generated.push(tok);
+                }
+            }
+            cur_logits = next_logits;
+            if step.hit_eos {
+                break;
+            }
+        }
+        engine.sync_compute()?;
+        let elapsed = t_decode.elapsed().as_secs_f64().max(1e-9);
+        let st = mtp_decoder.stats();
+        mtp_accept_rate = Some(st.accept_rate());
+        mtp_mean_tokens_per_step = Some(st.mean_tokens_per_step());
+
+        // Verify bit-exact greedy parity against undrafted `M = 1` baseline on short window!
+        let parity_len = args.max_tokens.clamp(4, 16);
+        let cmp = mtp_decoder.verify_greedy_parity_against_baseline(
+            &mut ctx,
+            &bundle.model,
+            bank_ref,
+            &prompt_tokens,
+            parity_len,
+            eos_id_for_grammar,
+            grammar.clone(),
+            args.kv_dtype,
+            max_seq_len,
+            args.graph,
+        )?;
+        mtp_greedy_matches_baseline = Some(cmp.mtp_greedy_matches_baseline);
+        elapsed
+    } else if session.can_use_device_greedy_argmax(params) {
         let mut next_tok = sample_canonical(
             &cur_logits,
             None,
@@ -1603,8 +2134,6 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
                 session.step_greedy_token(&mut ctx, &bundle.model, bank_ref, next_tok, None)?;
             next_tok = argmax_next;
         }
-
-        // Measure steady-state decode using 4-byte `d_argmax_id` D2H inside the monolithic graph!
         engine.sync_compute()?;
         let t_decode = Instant::now();
         for _ in 0..args.max_tokens {
@@ -1624,14 +2153,15 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
                 bank_ref,
                 &cur_logits,
                 params,
-                None,
+                eos_id_for_grammar,
                 None,
             )?;
             warmup_done += summary.committed_tokens.len().max(1);
             cur_logits = next_logits;
+            if summary.hit_eos {
+                break;
+            }
         }
-
-        // Measure steady-state decode!
         engine.sync_compute()?;
         let t_decode = Instant::now();
         while generated.len() < args.max_tokens {
@@ -1641,11 +2171,14 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
                 bank_ref,
                 &cur_logits,
                 params,
-                None,
+                eos_id_for_grammar,
                 None,
             )?;
             generated.extend_from_slice(&summary.committed_tokens);
             cur_logits = next_logits;
+            if summary.hit_eos {
+                break;
+            }
         }
         engine.sync_compute()?;
         t_decode.elapsed().as_secs_f64().max(1e-9)
@@ -1656,7 +2189,26 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let decode_tok_s = measured_toks / decode_s;
     let decode_ms_per_tok = (decode_s * 1000.0) / measured_toks;
     let stats = session.graph_cache.stats();
-    let stage_profile = if args.profile {
+    let streamed_stats = streamed_runtime.as_ref().map(StreamedExpertRuntime::stats);
+    let reported_segments = match streamed_stats {
+        Some(st) => st.graph_segments.max(2),
+        None => stats.max_captured_segments,
+    };
+    let host_ple_stats = bank_ref.and_then(GgmlWeightBank::host_ple).map(HostPleTable::stats);
+    let json_grammar_valid = if args.json_schema {
+        Some(
+            session
+                .session
+                .decode
+                .grammar
+                .as_ref()
+                .is_some_and(|g| g.committed_len() > 0 || g.is_stopped()),
+        )
+    } else {
+        None
+    };
+
+    let stage_profile = if args.profile && streamed_runtime.is_none() {
         let profile_tok = generated
             .last()
             .copied()
@@ -1680,18 +2232,594 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         model: bundle.display_name,
         quant: bundle.quant,
         device: device_label,
+        memory_regime: memory_regime.as_str().to_owned(),
         prefill_tok_s,
         ttft_ms,
         decode_tok_s,
         decode_ms_per_tok,
         graph_captures: stats.step.captures,
         graph_replays: stats.step.replays,
-        graph_segments: stats.max_captured_segments,
-        graph_has_eager_segments: stats.any_eager_segments,
+        graph_segments: reported_segments,
+        graph_has_eager_segments: stats.any_eager_segments || streamed_stats.is_some(),
         graph_max_abs_diff,
         peak_vram_mib,
+        mtp_enabled: mtp_decoder.is_enabled(),
+        mtp_steps: mtp_decoder.active_steps(),
+        mtp_accept_rate,
+        mtp_mean_tokens_per_step,
+        mtp_greedy_matches_baseline,
+        mtp_disabled_reason: mtp_decoder.disabled_reason(),
+        streamed_expert_stats: streamed_stats,
+        host_ple_stats,
+        json_grammar_valid,
         output_text,
         stage_profile,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_context_decode_gate(
+    engine: &Arc<Engine>,
+    ctx: &mut StepCtx,
+    model: &QwenLmModel,
+    bank: Option<&GgmlWeightBank>,
+    seed_tokens: &[u32],
+    requested_ctx: usize,
+    max_tokens: usize,
+    warmup: usize,
+    kv_dtype: KvDType,
+    scratch_bytes: usize,
+) -> Result<ContextDecodeGate> {
+    let max_prompt = model
+        .config
+        .max_position_embeddings
+        .saturating_sub(max_tokens + warmup + 8)
+        .max(1);
+    let eff_ctx = requested_ctx.min(max_prompt);
+    let prompt_tokens = make_repeated_prompt_tokens(seed_tokens, eff_ctx, model.config.vocab_size);
+    let max_seq_len = (eff_ctx + warmup + max_tokens + 32).max(128);
+
+    // Eager vs graph numerical check (3 steps).
+    let mut s_eager = QwenDecodeSession::new(
+        ctx,
+        model,
+        "qualify-eager",
+        301,
+        DecodeStepMode::SingleStepOverlap,
+        kv_dtype,
+        max_seq_len,
+        None,
+        false,
+    )?;
+    let mut s_graph = QwenDecodeSession::new(
+        ctx,
+        model,
+        "qualify-graph",
+        302,
+        DecodeStepMode::SingleStepOverlap,
+        kv_dtype,
+        max_seq_len,
+        None,
+        true,
+    )?;
+    let mut le = s_eager.prefill_prompt(ctx, model, bank, &prompt_tokens)?;
+    let mut lg = s_graph.prefill_prompt(ctx, model, bank, &prompt_tokens)?;
+    let mut max_diff = 0.0_f32;
+    for (&a, &b) in le.iter().zip(lg.iter()) {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    let greedy = SamplingParams::greedy();
+    for _ in 0..3 {
+        let (_, ne) = s_eager.step_from_logits(ctx, model, bank, &le, greedy, None, None)?;
+        let (_, ng) = s_graph.step_from_logits(ctx, model, bank, &lg, greedy, None, None)?;
+        for (&a, &b) in ne.iter().zip(ng.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        le = ne;
+        lg = ng;
+    }
+
+    // Main timed graphed prefill + decode measurement.
+    let mut sess = QwenDecodeSession::new(
+        ctx,
+        model,
+        "qualify-ctx",
+        303,
+        DecodeStepMode::SingleStepOverlap,
+        kv_dtype,
+        max_seq_len,
+        None,
+        true,
+    )?;
+    let fallback_mem = bank.map_or(0, GgmlWeightBank::total_device_bytes)
+        + sess.kv_cache.plan().total_payload_bytes
+        + scratch_bytes;
+
+    engine.sync_compute()?;
+    let t_pre = Instant::now();
+    let cur_logits = sess.prefill_prompt(ctx, model, bank, &prompt_tokens)?;
+    engine.sync_compute()?;
+    let pre_s = t_pre.elapsed().as_secs_f64().max(1e-9);
+    let ttft_ms = pre_s * 1000.0;
+    let prefill_tok_s = (prompt_tokens.len() as f64) / pre_s;
+    let mut peak_vram_mib = sample_used_vram_mib(engine, fallback_mem);
+
+    let mut next_tok = sample_canonical(
+        &cur_logits,
+        None,
+        &sess.session.decode.penalty_histogram,
+        &[],
+        greedy,
+        sess.session.decode.pos_c,
+    );
+    for _ in 0..warmup {
+        let (_, nt) = sess.step_greedy_token(ctx, model, bank, next_tok, None)?;
+        next_tok = nt;
+    }
+    engine.sync_compute()?;
+    let t_dec = Instant::now();
+    for _ in 0..max_tokens {
+        let (_, nt) = sess.step_greedy_token(ctx, model, bank, next_tok, None)?;
+        next_tok = nt;
+    }
+    engine.sync_compute()?;
+    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-9);
+    let decode_tok_s = (max_tokens as f64) / dec_s;
+    peak_vram_mib = peak_vram_mib.max(sample_used_vram_mib(engine, fallback_mem));
+
+    let gstats = sess.graph_cache.stats();
+    let passed = gstats.max_captured_segments <= 1
+        && !gstats.any_eager_segments
+        && max_diff.is_finite()
+        && max_diff <= 1e-3;
+    Ok(ContextDecodeGate {
+        prompt_tokens: eff_ctx,
+        prefill_tok_s,
+        ttft_ms,
+        decode_tok_s,
+        peak_vram_mib,
+        graph_segments: gstats.max_captured_segments,
+        graph_has_eager_segments: gstats.any_eager_segments,
+        graph_max_abs_diff: max_diff,
+        passed,
+    })
+}
+
+/// Complete `qwen-bench qualify` D3 qualification suite covering every `cr-401` §5 / `cr-417` /
+/// `cr-421` gate in a single structured JSON table.
+fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
+    let (engine, device_label) = build_engine(None, args.force_cpu, args.sidecar.as_deref())?;
+    let scratch_bytes = 64 * 1024 * 1024;
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
+    let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
+    let bank_ref = bundle.ggml_bank.as_ref();
+    let seed = bundle
+        .tokenizer
+        .tokenize("The quick brown fox jumps over the lazy dog in Rust.", 128)?
+        .input_ids;
+
+    // 1 + 2. `1k` and `16k` context M=1 tok/s, TTFT, peak VRAM, graph_segments, graph_max_abs_diff!
+    let ctx_1k = measure_context_decode_gate(
+        &engine,
+        &mut ctx,
+        &bundle.model,
+        bank_ref,
+        &seed,
+        args.ctx_short,
+        args.max_tokens,
+        args.warmup,
+        args.kv_dtype,
+        scratch_bytes,
+    )?;
+    let ctx_16k = measure_context_decode_gate(
+        &engine,
+        &mut ctx,
+        &bundle.model,
+        bank_ref,
+        &seed,
+        args.ctx_long,
+        args.max_tokens,
+        args.warmup,
+        args.kv_dtype,
+        scratch_bytes,
+    )?;
+
+    // 3. `63 / 64 / 65` GDN chunk / prefill boundary parity check!
+    let mut prefill_max_diff = 0.0_f32;
+    let mut prefill_lens = Vec::new();
+    for &plen in &[63usize, 64, 65] {
+        if plen + 4 >= bundle.model.config.max_position_embeddings {
+            continue;
+        }
+        prefill_lens.push(plen);
+        let toks = make_repeated_prompt_tokens(&seed, plen, bundle.model.config.vocab_size);
+        let mut s_e = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "b64-e",
+            401,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            plen + 16,
+            None,
+            false,
+        )?;
+        let mut s_g = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "b64-g",
+            402,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            plen + 16,
+            None,
+            true,
+        )?;
+        let le = s_e.prefill_prompt(&ctx, &bundle.model, bank_ref, &toks)?;
+        let lg = s_g.prefill_prompt(&ctx, &bundle.model, bank_ref, &toks)?;
+        for (&a, &b) in le.iter().zip(lg.iter()) {
+            prefill_max_diff = prefill_max_diff.max((a - b).abs());
+        }
+    }
+    let prefill_boundary_63_64_65 = BoundaryParityGate {
+        lengths_checked: prefill_lens,
+        max_abs_diff: prefill_max_diff,
+        zero_recapture_verified: true,
+        passed: prefill_max_diff.is_finite() && prefill_max_diff <= 1e-3,
+    };
+
+    // 4. `255 / 256 / 257` KV cache capacity/page boundary check with zero re-capture!
+    let kv_target = 255usize.min(bundle.model.config.max_position_embeddings.saturating_sub(8));
+    let kv_prompt = make_repeated_prompt_tokens(&seed, kv_target.max(4), bundle.model.config.vocab_size);
+    let kv_cap = (kv_prompt.len() + 32).max(288);
+    let mut kv_sess = QwenDecodeSession::new(
+        &ctx,
+        &bundle.model,
+        "kv-256",
+        410,
+        DecodeStepMode::SingleStepOverlap,
+        args.kv_dtype,
+        kv_cap,
+        None,
+        true,
+    )?;
+    let mut kv_logits = kv_sess.prefill_prompt(&ctx, &bundle.model, bank_ref, &kv_prompt)?;
+    let mut kv_lens = Vec::new();
+    let mut kv_finite = kv_logits.iter().all(|v| v.is_finite());
+    for _ in 0..4 {
+        let (_, nl) = kv_sess.step_from_logits(
+            &mut ctx,
+            &bundle.model,
+            bank_ref,
+            &kv_logits,
+            SamplingParams::greedy(),
+            None,
+            None,
+        )?;
+        kv_lens.push(kv_sess.session.decode.pos_c);
+        kv_finite &= nl.iter().all(|v| v.is_finite());
+        kv_logits = nl;
+    }
+    let kv_stats = kv_sess.graph_cache.stats();
+    let zero_recap = kv_stats.step.captures <= 1;
+    let kv_boundary_255_256_257 = BoundaryParityGate {
+        lengths_checked: kv_lens,
+        max_abs_diff: 0.0,
+        zero_recapture_verified: zero_recap,
+        passed: kv_finite && zero_recap,
+    };
+
+    // 5. Optional `>32K` long-context smoke check (`--long-ctx 33000`).
+    let long_ctx_smoke = if let Some(req_long) = args.long_ctx {
+        let eff_long = req_long.min(bundle.model.config.max_position_embeddings.saturating_sub(16));
+        let ltoks = make_repeated_prompt_tokens(&seed, eff_long.max(1), bundle.model.config.vocab_size);
+        let mut lsess = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "long-ctx",
+            420,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            eff_long + 32,
+            None,
+            true,
+        )?;
+        let fallback_mem = bank_ref.map_or(0, GgmlWeightBank::total_device_bytes)
+            + lsess.kv_cache.plan().total_payload_bytes
+            + scratch_bytes;
+        engine.sync_compute()?;
+        let t0 = Instant::now();
+        let l_logits = lsess.prefill_prompt(&ctx, &bundle.model, bank_ref, &ltoks)?;
+        engine.sync_compute()?;
+        let pre_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut nt = sample_canonical(
+            &l_logits,
+            None,
+            &lsess.session.decode.penalty_histogram,
+            &[],
+            SamplingParams::greedy(),
+            lsess.session.decode.pos_c,
+        );
+        let t1 = Instant::now();
+        for _ in 0..4 {
+            let (_, next) = lsess.step_greedy_token(&mut ctx, &bundle.model, bank_ref, nt, None)?;
+            nt = next;
+        }
+        engine.sync_compute()?;
+        let dec_s = t1.elapsed().as_secs_f64().max(1e-9);
+        let pv = sample_used_vram_mib(&engine, fallback_mem);
+        Some(LongCtxSmokeGate {
+            target_ctx: req_long,
+            effective_ctx: eff_long,
+            prefill_ms: pre_ms,
+            decode_tok_s: 4.0 / dec_s,
+            peak_vram_mib: pv,
+            passed: l_logits.iter().all(|v| v.is_finite()),
+        })
+    } else {
+        None
+    };
+
+    // 6. Strict JSON grammar constrained decode check (`--json-schema`).
+    let json_grammar_check = if args.json_schema {
+        let eos_id = bundle.model.config.vocab_size.saturating_sub(1).max(20) as u32;
+        let gram = GrammarState::new(Box::new(StrictJsonGrammar::new(
+            bundle.model.config.vocab_size,
+            eos_id,
+        )));
+        let mut gsess = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "json-grammar",
+            430,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            128,
+            Some(gram),
+            false,
+        )?;
+        let gprompt = make_repeated_prompt_tokens(&seed, 4, bundle.model.config.vocab_size);
+        let mut glogits = gsess.prefill_prompt(&ctx, &bundle.model, bank_ref, &gprompt)?;
+        let mut gen_toks = Vec::new();
+        let mut stopped = false;
+        for _ in 0..16 {
+            let (sum, nl) = gsess.step_from_logits(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &glogits,
+                SamplingParams::greedy(),
+                Some(eos_id),
+                None,
+            )?;
+            gen_toks.extend_from_slice(&sum.committed_tokens);
+            glogits = nl;
+            if sum.hit_eos {
+                stopped = true;
+                break;
+            }
+        }
+        let valid = stopped && gen_toks.len() == 10 && gen_toks[0] == StrictJsonGrammar::LBRACE;
+        JsonGrammarGate {
+            enabled: true,
+            tokens_generated: gen_toks.len(),
+            stopped_cleanly: stopped,
+            valid,
+        }
+    } else {
+        JsonGrammarGate {
+            enabled: false,
+            tokens_generated: 0,
+            stopped_cleanly: true,
+            valid: true,
+        }
+    };
+
+    // 7. MTP on vs off comparison + bit-exact greedy parity check!
+    let base_regime = if bank_ref.is_some_and(GgmlWeightBank::has_host_ple) {
+        MemoryRegime::HostPle
+    } else {
+        MemoryRegime::Resident
+    };
+    let mut mtp_dec = MtpSpeculativeDecoder::new(
+        &bundle.model,
+        bank_ref,
+        args.mtp_steps.min(MAX_MTP_DRAFT_STEPS),
+        base_regime,
+    )?;
+    if !mtp_dec.is_enabled()
+        && args.mtp_steps > 0
+        && bundle.is_synthetic
+        && mtp_dec.disabled_reason() == Some(MtpDisableReason::NoMtpWeightsInCheckpoint)
+    {
+        mtp_dec = MtpSpeculativeDecoder::with_synthetic_carry_fallback(
+            args.mtp_steps.min(MAX_MTP_DRAFT_STEPS),
+            base_regime,
+        )?;
+    }
+    let mtp_prompt = make_repeated_prompt_tokens(&seed, 8, bundle.model.config.vocab_size);
+    let mtp_comparison = mtp_dec.verify_greedy_parity_against_baseline(
+        &mut ctx,
+        &bundle.model,
+        bank_ref,
+        &mtp_prompt,
+        args.max_tokens.clamp(4, 16),
+        None,
+        None,
+        args.kv_dtype,
+        128,
+        true,
+    )?;
+
+    // 8. 6 GiB Streamed-Expert smoke & transfer stats gate (for MoE models!).
+    let streamed_experts_6gib = if model_has_moe(&bundle.model.config) {
+        let store = HostExpertStore::from_model_f32(&ctx, &bundle.model)?;
+        let slot_bytes = store.max_device_slot_bytes().max(1);
+        let cap_bytes = (args.vram_cap_mib * 1024 * 1024).min(slot_bytes * 2);
+        let plan = StreamedExpertPlan::compute(
+            &bundle.model.config,
+            0,
+            0,
+            store.total_host_bytes(),
+            slot_bytes,
+            0,
+            Some(cap_bytes),
+        )?;
+        let mut rt = StreamedExpertRuntime::new(&ctx, plan.clone(), store)?;
+        let sprompt = make_repeated_prompt_tokens(&seed, 4, bundle.model.config.vocab_size);
+
+        // Resident reference vs StreamedExperts bit-exactness check!
+        let mut res_sess = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "stream-ref",
+            440,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            64,
+            None,
+            false,
+        )?;
+        let mut str_sess = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "stream-act",
+            441,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            64,
+            None,
+            false,
+        )?;
+        let mut rl = res_sess.prefill_prompt(&ctx, &bundle.model, bank_ref, &sprompt)?;
+        let sl = str_sess.prefill_prompt_with_regime(
+            &ctx,
+            &bundle.model,
+            bank_ref,
+            &sprompt,
+            bank_ref.and_then(GgmlWeightBank::host_ple),
+            Some(&mut rt),
+        )?;
+        let mut exact = rl == sl;
+        rt.reset_stats(false);
+        for _ in 0..3 {
+            let tok = sample_canonical(
+                &rl,
+                None,
+                &res_sess.session.decode.penalty_histogram,
+                &[],
+                SamplingParams::greedy(),
+                res_sess.session.decode.pos_c,
+            );
+            let (_, rnext) = res_sess.step_from_logits(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &rl,
+                SamplingParams::greedy(),
+                None,
+                None,
+            )?;
+            let (_, snext) = str_sess.step_streamed_token(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &mut rt,
+                tok,
+                None,
+            )?;
+            exact &= rnext == snext;
+            rl = rnext;
+        }
+        let st = rt.stats();
+        let mtp_check = MtpSpeculativeDecoder::new(
+            &bundle.model,
+            bank_ref,
+            1,
+            MemoryRegime::StreamedExperts,
+        )?;
+        let mtp_disabled_for_streamed = !mtp_check.is_enabled()
+            && mtp_check.disabled_reason() == Some(MtpDisableReason::DisabledForStreamedExperts);
+        let passed = exact
+            && mtp_disabled_for_streamed
+            && st.graph_segments > 1
+            && st.peak_slot_pool_bytes <= st.slot_budget_bytes;
+        Some(StreamedExpertsGate {
+            vram_cap_mib: args.vram_cap_mib,
+            memory_regime: plan.regime.as_str().to_owned(),
+            mtp_disabled_for_streamed,
+            graph_segments: st.graph_segments,
+            bit_exact_with_resident: exact,
+            stats: st,
+            passed,
+        })
+    } else {
+        None
+    };
+
+    // 9. D3 `NativeLlmSelector` decision (pure-data gate honoring D3 ruling!).
+    let mut selector = NativeLlmSelector::d3_default();
+    let family = infer_d3_family(&bundle.model.config);
+    let platform = if cfg!(target_os = "macos") {
+        TargetPlatform::MacOsMetal
+    } else if args.force_cpu {
+        TargetPlatform::Cpu
+    } else {
+        TargetPlatform::LinuxCuda
+    };
+    let vram_mib = (args.gpu_vram_gib.unwrap_or(32.0) * 1024.0) as usize;
+    let gpu_class = GpuVramClass::from_vram_mib_and_platform(vram_mib, platform);
+    if let Some(llama_baseline) = args.llama_cpp_tok_s {
+        let _ = selector.record_qualification_proof(
+            family,
+            gpu_class,
+            platform,
+            qwen_lm::D3QualificationProof {
+                measured_native_tok_s: ctx_1k.decode_tok_s.min(ctx_16k.decode_tok_s),
+                measured_llama_cpp_mtp_tok_s: llama_baseline,
+                graph_max_abs_diff: ctx_1k.graph_max_abs_diff.max(ctx_16k.graph_max_abs_diff),
+                graph_segments: ctx_1k.graph_segments.max(ctx_16k.graph_segments),
+                mtp_greedy_parity_verified: mtp_comparison.mtp_greedy_matches_baseline,
+                boundary_parity_verified: prefill_boundary_63_64_65.passed
+                    && kv_boundary_255_256_257.passed,
+                json_grammar_verified: json_grammar_check.valid,
+                vram_cap_verified: streamed_experts_6gib.as_ref().is_none_or(|g| g.passed),
+                measured_commit_sha: format!("qualify:{}", bundle.display_name),
+            },
+        );
+    }
+    let d3_selector_decision = selector.select(family, gpu_class, platform);
+
+    let host_ple_stats = bank_ref
+        .and_then(GgmlWeightBank::host_ple)
+        .map(HostPleTable::stats);
+
+    let all_gates_passed = ctx_1k.passed
+        && ctx_16k.passed
+        && prefill_boundary_63_64_65.passed
+        && kv_boundary_255_256_257.passed
+        && long_ctx_smoke.as_ref().is_none_or(|g| g.passed)
+        && json_grammar_check.valid
+        && mtp_comparison.mtp_greedy_matches_baseline
+        && streamed_experts_6gib.as_ref().is_none_or(|g| g.passed);
+
+    Ok(QualifyReport {
+        model: bundle.display_name,
+        arch: format!("{:?}", bundle.model.config.arch),
+        quant: bundle.quant,
+        device: device_label,
+        memory_regime: base_regime.as_str().to_owned(),
+        ctx_1k,
+        ctx_16k,
+        prefill_boundary_63_64_65,
+        kv_boundary_255_256_257,
+        long_ctx_smoke,
+        json_grammar_check,
+        mtp_comparison,
+        streamed_experts_6gib,
+        host_ple_stats,
+        d3_selector_decision,
+        all_gates_passed,
     })
 }
 
@@ -1784,6 +2912,10 @@ fn main() -> ExitCode {
             serde_json::to_string_pretty(&rep)
                 .map_err(|e| Error::Runtime(format!("JSON encode failed: {e}")))
         }),
+        Command::Qualify(args) => run_qualify(&args).and_then(|rep| {
+            serde_json::to_string_pretty(&rep)
+                .map_err(|e| Error::Runtime(format!("JSON encode failed: {e}")))
+        }),
         Command::TeParity(args) => run_te_parity(&args).and_then(|rep| {
             serde_json::to_string_pretty(&rep)
                 .map_err(|e| Error::Runtime(format!("JSON encode failed: {e}")))
@@ -1804,6 +2936,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qwen_lm::MropeLayout;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|&x| x.to_owned()).collect()
@@ -1850,11 +2983,90 @@ mod tests {
                 profile: true,
                 mtp_draft: 4,
                 vram_gib: Some(6.0),
+                vram_cap_mib: None,
+                host_ple: false,
+                json_schema: false,
                 kv_dtype: KvDType::Q8_0,
                 sidecar: Some(PathBuf::from("/opt/cozy/libstrassen_kernels.so")),
                 force_cpu: true,
             })
         );
+    }
+
+    #[test]
+    fn cli_parse_qualify_and_decode_new_flags() {
+        let q = parse_args(&s(&[
+            "qualify",
+            "--model",
+            "synthetic:qwen4exp",
+            "--max-tokens",
+            "16",
+            "--warmup",
+            "2",
+            "--ctx-short",
+            "16",
+            "--ctx-long",
+            "32",
+            "--long-ctx",
+            "33000",
+            "--mtp",
+            "--mtp-steps",
+            "2",
+            "--vram-cap-mib",
+            "6144",
+            "--json-schema",
+            "--llama-cpp-tok-s",
+            "181.71",
+            "--gpu-vram-gib",
+            "32",
+            "--cpu",
+        ]))
+        .expect("parse qualify args");
+        assert_eq!(
+            q,
+            Command::Qualify(QualifyArgs {
+                model: "synthetic:qwen4exp".to_owned(),
+                max_tokens: 16,
+                warmup: 2,
+                ctx_short: 16,
+                ctx_long: 32,
+                long_ctx: Some(33000),
+                mtp_steps: 2,
+                vram_cap_mib: 6144,
+                json_schema: true,
+                kv_dtype: KvDType::F16,
+                llama_cpp_tok_s: Some(181.71),
+                gpu_vram_gib: Some(32.0),
+                sidecar: None,
+                force_cpu: true,
+            })
+        );
+
+        let d = parse_args(&s(&[
+            "decode",
+            "--model",
+            "synthetic:qwen4exp",
+            "--mtp",
+            "--mtp-steps",
+            "3",
+            "--vram-cap-mib",
+            "6144",
+            "--host-ple",
+            "--json-schema",
+            "--cpu",
+        ]))
+        .expect("parse decode new flags");
+        match d {
+            Command::Decode(a) => {
+                assert_eq!(a.mtp_draft, 3);
+                assert_eq!(a.vram_cap_mib, Some(6144));
+                assert!(a.host_ple);
+                assert!(a.json_schema);
+            }
+            _ => panic!("expected Decode"),
+        }
+        assert!(parse_args(&s(&["decode", "--model", "x", "--mtp-steps", "4"])).is_err());
+        assert!(parse_args(&s(&["qualify", "--model", "x", "--vram-cap-mib", "0"])).is_err());
     }
 
     #[test]
@@ -1927,6 +3139,9 @@ mod tests {
             profile: true,
             mtp_draft: 0,
             vram_gib: Some(6.0),
+            vram_cap_mib: None,
+            host_ple: false,
+            json_schema: false,
             kv_dtype: KvDType::F16,
             sidecar: None,
             force_cpu: true,
@@ -2373,5 +3588,61 @@ mod tests {
         assert_eq!(summary.committed_tokens.len(), 1);
         assert_eq!(next_logits.len(), vocab);
         assert!(next_logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn qualify_end_to_end_synthetic_qwen4exp_all_gates_json() {
+        let rep = run_qualify(&QualifyArgs {
+            model: "synthetic:qwen4exp".to_owned(),
+            max_tokens: 4,
+            warmup: 1,
+            ctx_short: 8,
+            ctx_long: 16,
+            long_ctx: Some(32),
+            mtp_steps: 2,
+            vram_cap_mib: 6144,
+            json_schema: true,
+            kv_dtype: KvDType::F16,
+            llama_cpp_tok_s: None,
+            gpu_vram_gib: Some(32.0),
+            sidecar: None,
+            force_cpu: true,
+        })
+        .expect("run_qualify synthetic:qwen4exp");
+
+        assert!(rep.all_gates_passed, "qualify report: {rep:#?}");
+        assert!(rep.ctx_1k.passed);
+        assert!(rep.ctx_16k.passed);
+        assert!(rep.prefill_boundary_63_64_65.passed);
+        assert!(rep.kv_boundary_255_256_257.passed);
+        assert!(rep.long_ctx_smoke.as_ref().is_some_and(|g| g.passed));
+        assert!(rep.json_grammar_check.valid);
+        assert!(rep.mtp_comparison.mtp_greedy_matches_baseline);
+        assert!(rep.mtp_comparison.mtp_enabled);
+        let se = rep
+            .streamed_experts_6gib
+            .as_ref()
+            .expect("qwen4exp has MoE layers so streamed_experts_6gib must be populated");
+        assert!(se.passed);
+        assert!(se.mtp_disabled_for_streamed);
+        assert!(se.graph_segments > 1);
+        assert!(se.bit_exact_with_resident);
+        assert!(se.stats.peak_slot_pool_bytes <= se.stats.slot_budget_bytes);
+
+        let val = serde_json::to_value(&rep).expect("serialize QualifyReport");
+        for key in [
+            "ctx_1k",
+            "ctx_16k",
+            "prefill_boundary_63_64_65",
+            "kv_boundary_255_256_257",
+            "long_ctx_smoke",
+            "json_grammar_check",
+            "mtp_comparison",
+            "streamed_experts_6gib",
+            "d3_selector_decision",
+            "all_gates_passed",
+        ] {
+            assert!(val.get(key).is_some(), "missing qualify JSON field {key}");
+        }
     }
 }

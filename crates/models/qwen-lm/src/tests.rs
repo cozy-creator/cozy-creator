@@ -3768,3 +3768,664 @@ fn m2e_coalesced_step_meta_upload_and_profile_smoke() {
     assert_eq!(prof.total_layers, model.layers.len());
     assert!(prof.total_us >= 0.0 && prof.total_us.is_finite());
 }
+
+// ============================================================================
+// cr-401 M2F + cr-417 + cr-421 Tests: Qwen4-35B-A3B MoE, Host-PLE, MTP, Streamed Experts, D3 Selector
+// ============================================================================
+
+#[test]
+fn m2f_qwen4exp_and_qwen35moe_gguf_metadata_and_mixed_quant_fusion() {
+    use strassen::nn::GgmlType;
+
+    use crate::config::{LayerAttentionKind, LayerFfnKind};
+    use crate::cuda_decode::canonicalize_qwen_tensor_key;
+    use crate::tokenizer::{GgufTensorMeta, GgufValue};
+
+    // 1. Canonical tensor key normalization for real qwen35moe / qwen4exp / MTP / PLE / HF-VL keys.
+    assert_eq!(
+        canonicalize_qwen_tensor_key("model.language_model.layers.3.self_attn.q_proj.weight", false),
+        "model.layers.3.self_attn.q_proj.weight"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("blk.2.ssm_ba.weight", false),
+        "model.layers.2.linear_attn.in_proj_ba.weight"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("blk.2.ssm_beta_alpha.weight", false),
+        "model.layers.2.linear_attn.in_proj_ba.weight"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("per_layer_token_embd.weight", false),
+        "model.ple_embed.weight"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("per_layer_token_embd.scale", false),
+        "model.ple_embed.scale"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("mtp.fc.weight", false),
+        "mtp.fc.weight"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("model.mtp.pre_fc_norm_embedding.weight", false),
+        "mtp.pre_fc_norm_embedding.weight"
+    );
+    assert_eq!(
+        canonicalize_qwen_tensor_key("nextn.eh_proj.weight", false),
+        "mtp.fc.weight"
+    );
+
+    // 2. `QwenLmConfig::from_gguf_kv` parses real `qwen4exp` metadata with hybrid GDN + Full/QSA,
+    //    256 routed experts + shared expert, PLE, and MTP detection.
+    let mut kv = BTreeMap::new();
+    kv.insert("general.architecture".into(), GgufValue::Str("qwen4exp".into()));
+    kv.insert("qwen4exp.block_count".into(), GgufValue::U32(4));
+    kv.insert("qwen4exp.embedding_length".into(), GgufValue::U32(64));
+    kv.insert("qwen4exp.attention.head_count".into(), GgufValue::U32(4));
+    kv.insert(
+        "qwen4exp.attention.head_count_kv".into(),
+        GgufValue::I32Array(vec![0, 2, 0, 2]),
+    );
+    kv.insert("qwen4exp.attention.key_length".into(), GgufValue::U32(16));
+    kv.insert("qwen4exp.feed_forward_length".into(), GgufValue::U32(128));
+    kv.insert("qwen4exp.expert_count".into(), GgufValue::U32(8));
+    kv.insert("qwen4exp.expert_used_count".into(), GgufValue::U32(2));
+    kv.insert("qwen4exp.expert_feed_forward_length".into(), GgufValue::U32(32));
+    kv.insert("qwen4exp.expert_shared_feed_forward_length".into(), GgufValue::U32(32));
+    kv.insert("qwen4exp.ssm.conv_kernel".into(), GgufValue::U32(4));
+    kv.insert("qwen4exp.ssm.state_size".into(), GgufValue::U32(16));
+    kv.insert("qwen4exp.ssm.group_count".into(), GgufValue::U32(2));
+    kv.insert("qwen4exp.ssm.time_step_rank".into(), GgufValue::U32(4));
+    kv.insert("qwen4exp.ssm.inner_size".into(), GgufValue::U32(64));
+    kv.insert("qwen4exp.ple.ngram_size".into(), GgufValue::U32(3));
+    kv.insert("qwen4exp.ple.head_count".into(), GgufValue::U32(4));
+    kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(255));
+
+    let tensors = vec![
+        GgufTensorMeta { name: "token_embd.weight".into(), dims_ggml: vec![64, 256], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "output.weight".into(), dims_ggml: vec![64, 256], ggml_type: 14, offset: 0 },
+        GgufTensorMeta { name: "per_layer_token_embd.weight".into(), dims_ggml: vec![32, 128], ggml_type: 40, offset: 0 },
+        GgufTensorMeta { name: "blk.0.ssm_conv1d.weight".into(), dims_ggml: vec![4, 128], ggml_type: 0, offset: 0 },
+        GgufTensorMeta { name: "blk.0.ffn_gate_exps.weight".into(), dims_ggml: vec![64, 32, 8], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "blk.1.attn_q.weight".into(), dims_ggml: vec![64, 128], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "blk.1.attn_indexer_q.weight".into(), dims_ggml: vec![64, 16], ggml_type: 8, offset: 0 },
+        GgufTensorMeta { name: "blk.1.ffn_gate_exps.weight".into(), dims_ggml: vec![64, 32, 8], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "blk.2.ssm_conv1d.weight".into(), dims_ggml: vec![4, 128], ggml_type: 0, offset: 0 },
+        GgufTensorMeta { name: "blk.2.ffn_gate_exps.weight".into(), dims_ggml: vec![64, 32, 8], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "blk.3.attn_q.weight".into(), dims_ggml: vec![64, 128], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "blk.3.ffn_gate_exps.weight".into(), dims_ggml: vec![64, 32, 8], ggml_type: 12, offset: 0 },
+        GgufTensorMeta { name: "blk.0.ple_conv.weight".into(), dims_ggml: vec![4, 32], ggml_type: 0, offset: 0 },
+        GgufTensorMeta { name: "mtp.fc.weight".into(), dims_ggml: vec![128, 64], ggml_type: 8, offset: 0 },
+    ];
+    let cfg = QwenLmConfig::from_gguf_kv(&kv, &tensors).expect("parse qwen4exp GGUF KV");
+    assert_eq!(cfg.arch, QwenArch::Qwen4Exp);
+    assert!(cfg.output_gated_attention);
+    assert!(cfg.ple.is_some());
+    assert!(cfg.mtp.is_some(), "must detect mtp.* tensors into cfg.mtp");
+    assert!(matches!(cfg.layer_attention[0], LayerAttentionKind::GatedDeltaNet { .. }));
+    assert!(matches!(cfg.layer_attention[1], LayerAttentionKind::QsaSparseAttention { .. }));
+    assert!(matches!(cfg.layer_attention[3], LayerAttentionKind::FullAttention { .. }));
+    assert!(matches!(
+        cfg.layer_ffn[0],
+        LayerFfnKind::MoeSwiGlu {
+            num_experts: 8,
+            top_k: 2,
+            expert_intermediate_size: 32,
+            shared_expert_intermediate_size: Some(32),
+        }
+    ));
+
+    // 3. Verify mixed-precision Q4_K_M fusion (`q`/`k` = Q4_K, `v` = Q6_K -> `qk_proj.weight` +
+    //    GDN `in_proj_qkv` + `in_proj_z` = Q4_K -> `in_proj_qkvz.weight`, `a`+`b` F32 -> `in_proj_ab.weight`).
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    let mut cfg_fuse = cfg.clone();
+    cfg_fuse.hidden_size = 256;
+    cfg_fuse.num_hidden_layers = 2;
+    cfg_fuse.layer_attention = vec![
+        LayerAttentionKind::GatedDeltaNet {
+            num_k_heads: 2,
+            num_v_heads: 4,
+            key_head_dim: 16,
+            value_head_dim: 16,
+            conv_kernel_size: 4,
+        },
+        LayerAttentionKind::FullAttention {
+            head_dim: 64,
+            num_kv_heads: 2,
+            sliding_window: None,
+            rope_theta: 1_000_000.0,
+            rotary_dim: 64,
+            proportional_rope: false,
+            shared_kv_source_layer: None,
+        },
+    ];
+    cfg_fuse.layer_ffn = vec![
+        LayerFfnKind::DenseSwiGlu { intermediate_size: 512 },
+        LayerFfnKind::DenseSwiGlu { intermediate_size: 512 },
+    ];
+    let mut bank = GgmlWeightBank::new();
+    let q4k_row = GgmlType::Q4K.row_bytes(256).unwrap();
+    let q6k_row = GgmlType::Q6K.row_bytes(256).unwrap();
+    // Layer 0 (GDN): qkv + z in Q4_K, a + b in F32
+    bank.register_ggml_raw(&ctx, "model.layers.0.linear_attn.in_proj_qkv.weight", vec![128, 256], GgmlType::Q4K, &vec![0u8; 128 * q4k_row]).unwrap();
+    bank.register_ggml_raw(&ctx, "model.layers.0.linear_attn.in_proj_z.weight", vec![64, 256], GgmlType::Q4K, &vec![0u8; 64 * q4k_row]).unwrap();
+    let a_dev = ctx.from_host_f32(&vec![0.1_f32; 4 * 256], [4, 256]).unwrap();
+    let b_dev = ctx.from_host_f32(&vec![0.2_f32; 4 * 256], [4, 256]).unwrap();
+    let mut a_p = ctx.alloc_persistent([4, 256], DType::F32).unwrap();
+    let mut b_p = ctx.alloc_persistent([4, 256], DType::F32).unwrap();
+    strassen::nn::copy_into(&ctx, &a_dev, &mut a_p).unwrap();
+    strassen::nn::copy_into(&ctx, &b_dev, &mut b_p).unwrap();
+    bank.register_plain_tensor("model.layers.0.linear_attn.in_proj_a.weight", vec![4, 256], a_p).unwrap();
+    bank.register_plain_tensor("model.layers.0.linear_attn.in_proj_b.weight", vec![4, 256], b_p).unwrap();
+    // Layer 1 (FullAttn): q + k in Q4_K, v in Q6_K -> must fuse q+k into `qk_proj.weight`!
+    bank.register_ggml_raw(&ctx, "model.layers.1.self_attn.q_proj.weight", vec![512, 256], GgmlType::Q4K, &vec![0u8; 512 * q4k_row]).unwrap();
+    bank.register_ggml_raw(&ctx, "model.layers.1.self_attn.k_proj.weight", vec![128, 256], GgmlType::Q4K, &vec![0u8; 128 * q4k_row]).unwrap();
+    bank.register_ggml_raw(&ctx, "model.layers.1.self_attn.v_proj.weight", vec![128, 256], GgmlType::Q6K, &vec![0u8; 128 * q6k_row]).unwrap();
+
+    let fused_count = bank.fuse_qkv_projections(&ctx, &cfg_fuse).unwrap();
+    assert_eq!(fused_count, 2);
+    assert!(bank.get("model.layers.0.linear_attn.in_proj_qkvz.weight").is_some());
+    assert!(bank.get("model.layers.0.linear_attn.in_proj_ab.weight").is_some());
+    assert!(bank.get("model.layers.1.self_attn.qk_proj.weight").is_some());
+    assert!(bank.get("model.layers.1.self_attn.v_proj.weight").is_some());
+    assert!(bank.get("model.layers.1.self_attn.q_proj.weight").is_none());
+}
+
+#[test]
+fn cr421_host_ple_matches_resident_ple_bit_for_bit_and_tracks_transfers() {
+    use crate::moe_stream::{HostPleDType, HostPleTable, MemoryRegime};
+
+    let (engine, model) = load_tiny_model(QwenArch::Qwen4Exp, 2026);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    let ple_cfg = model.config.ple.as_ref().expect("Qwen4Exp has PLE");
+    let ple_vals = ctx.to_host_f32(model.ple_table.as_ref().unwrap().as_tensor()).unwrap();
+    let host_ple = HostPleTable::from_f32_slice(ple_cfg.table_rows, ple_cfg.embd_dim, &ple_vals).unwrap();
+    let mut bank_host_ple = GgmlWeightBank::new();
+    bank_host_ple.set_host_ple(host_ple);
+    assert_eq!(bank_host_ple.memory_regime(), MemoryRegime::HostPle);
+
+    let prompt = [3u32, 7, 11, 15, 19];
+    let mut res_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "ple-resident",
+        1,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        64,
+        None,
+        false,
+    )
+    .unwrap();
+    let mut host_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "ple-host",
+        2,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        64,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let mut l_res = res_sess.prefill_prompt(&ctx, &model, None, &prompt).unwrap();
+    let mut l_host = host_sess
+        .prefill_prompt(&ctx, &model, Some(&bank_host_ple), &prompt)
+        .unwrap();
+    assert_eq!(l_res, l_host, "HostPle prefill must match Resident PLE bit-for-bit");
+
+    for _ in 0..4 {
+        let (s_res, nl_res) = res_sess
+            .step_from_logits(&mut ctx, &model, None, &l_res, SamplingParams::greedy(), None, None)
+            .unwrap();
+        let (s_host, nl_host) = host_sess
+            .step_from_logits(
+                &mut ctx,
+                &model,
+                Some(&bank_host_ple),
+                &l_host,
+                SamplingParams::greedy(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(s_res.committed_tokens, s_host.committed_tokens);
+        assert_eq!(nl_res, nl_host, "HostPle decode must match Resident PLE bit-for-bit");
+        l_res = nl_res;
+        l_host = nl_host;
+    }
+
+    let st = bank_host_ple.host_ple().unwrap().stats();
+    assert!(st.gathers >= 5);
+    assert!(st.rows_transferred > 0);
+    assert_eq!(
+        st.bytes_transferred,
+        st.rows_transferred * (ple_cfg.embd_dim as u64) * 4
+    );
+
+    // Verify FP8 E4M3 + scale and BF16 row decoders directly.
+    let fp8_bytes = vec![0x38u8, 0x3C, 0xB8, 0x00]; // 1.0, 1.5, -1.0, 0.0 in FP8 E4M3FN
+    let fp8_tbl = HostPleTable::new(1, 4, HostPleDType::Fp8E4m3, 2.0, fp8_bytes).unwrap();
+    let mut decoded = [0.0_f32; 4];
+    fp8_tbl.decode_row_into_f32(0, &mut decoded).unwrap();
+    assert_eq!(decoded, [2.0, 3.0, -2.0, 0.0]);
+
+    let bf16_vals = [1.5_f32, -0.5, 4.0, 0.25];
+    let mut bf16_bytes = Vec::new();
+    for v in bf16_vals {
+        let hi = (v.to_bits() >> 16) as u16;
+        bf16_bytes.extend_from_slice(&hi.to_le_bytes());
+    }
+    let bf16_tbl = HostPleTable::new(1, 4, HostPleDType::Bf16, 1.0, bf16_bytes).unwrap();
+    bf16_tbl.decode_row_into_f32(0, &mut decoded).unwrap();
+    assert_eq!(decoded, bf16_vals);
+}
+
+#[test]
+fn cr417_streamed_experts_lru_accounting_vram_cap_and_resident_bit_equivalence() {
+    use crate::moe_stream::{
+        HostExpertStore, MemoryRegime, StreamedExpertPlan, StreamedExpertRuntime,
+    };
+
+    let (engine, model) = load_tiny_model(QwenArch::Qwen4Exp, 417);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    let store = HostExpertStore::from_model_f32(&ctx, &model).unwrap();
+    let slot_bytes = store.max_device_slot_bytes();
+    assert!(slot_bytes > 0);
+
+    // Tight budget holding strictly `top_k = 2` expert slots across all MoE layers!
+    let top_k = 2usize;
+    let tight_budget = slot_bytes * top_k;
+    let plan = StreamedExpertPlan::compute(
+        &model.config,
+        0,
+        0,
+        store.total_host_bytes(),
+        slot_bytes,
+        0,
+        Some(tight_budget),
+    )
+    .unwrap();
+    assert_eq!(plan.regime, MemoryRegime::StreamedExperts);
+    assert!(!plan.mtp_allowed, "StreamedExperts MUST auto-disable MTP per cr-421");
+    assert!(plan.expected_graph_segments > 1);
+    assert_eq!(plan.max_cached_expert_slots, top_k);
+    assert!(plan.expert_slot_budget_bytes <= tight_budget);
+
+    // Reject budget strictly below `top_k` active slots (must fail loudly, never silently OOM).
+    assert!(
+        StreamedExpertPlan::compute(
+            &model.config,
+            0,
+            0,
+            store.total_host_bytes(),
+            slot_bytes,
+            0,
+            Some(slot_bytes - 1),
+        )
+        .is_err()
+    );
+
+    // Verify deterministic LRU hit/miss/eviction accounting & intra-layer pinning when slots == top_k.
+    let mut lru_rt = StreamedExpertRuntime::new(&ctx, plan.clone(), store.clone()).unwrap();
+    let m1 = lru_rt.materialize_layer_experts(&ctx, 0, &[0, 1]).unwrap();
+    assert_eq!(m1.len(), 2);
+    assert_eq!(lru_rt.stats().misses, 2);
+    assert_eq!(lru_rt.stats().hits, 0);
+    assert_eq!(lru_rt.stats().evictions, 0);
+    assert_eq!(lru_rt.stats().bytes_transferred, (2 * slot_bytes) as u64);
+
+    // Repeat same experts -> 2 hits, 0 misses, 0 extra bytes transferred!
+    let _ = lru_rt.materialize_layer_experts(&ctx, 0, &[0, 1]).unwrap();
+    assert_eq!(lru_rt.stats().hits, 2);
+    assert_eq!(lru_rt.stats().misses, 2);
+
+    // Request `[1, 2]` -> expert 1 hits & stays pinned while expert 0 is evicted for expert 2!
+    let m3 = lru_rt.materialize_layer_experts(&ctx, 0, &[1, 2]).unwrap();
+    assert_eq!(m3.len(), 2);
+    assert_eq!(lru_rt.stats().hits, 3);
+    assert_eq!(lru_rt.stats().misses, 3);
+    assert_eq!(lru_rt.stats().evictions, 1);
+    assert!(lru_rt.stats().peak_slot_pool_bytes <= plan.expert_slot_budget_bytes);
+
+    // End-to-end bit-exact equivalence between `MemoryRegime::Resident` and `MemoryRegime::StreamedExperts`!
+    let mut rt = StreamedExpertRuntime::new(&ctx, plan, store).unwrap();
+    let prompt = [2u32, 5, 9, 13];
+    let mut res_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "res-moe",
+        10,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        64,
+        None,
+        false,
+    )
+    .unwrap();
+    let mut str_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "str-moe",
+        11,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        64,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let mut r_logits = res_sess.prefill_prompt(&ctx, &model, None, &prompt).unwrap();
+    let mut s_logits = str_sess
+        .prefill_prompt_with_regime(&ctx, &model, None, &prompt, None, Some(&mut rt))
+        .unwrap();
+    assert_eq!(r_logits, s_logits, "StreamedExperts prefill must be bit-exact with Resident");
+
+    rt.reset_stats(false);
+    for _ in 0..4 {
+        let tok = sample_canonical(
+            &r_logits,
+            None,
+            &res_sess.session.decode.penalty_histogram,
+            &[],
+            SamplingParams::greedy(),
+            res_sess.session.decode.pos_c,
+        );
+        let (r_sum, r_next) = res_sess
+            .step_from_logits(&mut ctx, &model, None, &r_logits, SamplingParams::greedy(), None, None)
+            .unwrap();
+        let (s_sum, s_next) = str_sess
+            .step_streamed_token(&mut ctx, &model, None, &mut rt, tok, None)
+            .unwrap();
+        assert_eq!(r_sum.committed_tokens, vec![s_sum.committed_token]);
+        assert_eq!(r_next, s_next, "StreamedExperts decode must be bit-exact with Resident");
+        assert!(
+            s_sum.graph_segments > 1,
+            "StreamedExperts MUST report graph_segments > 1 honestly (got {})",
+            s_sum.graph_segments
+        );
+        r_logits = r_next;
+        s_logits = s_next;
+    }
+    let _ = s_logits;
+    let final_st = rt.stats();
+    assert!(final_st.graph_segments > 1);
+    assert!(final_st.peak_slot_pool_bytes <= final_st.slot_budget_bytes);
+    assert!(final_st.hits + final_st.misses > 0);
+}
+
+#[test]
+fn cr417_cr421_mtp_speculative_decoder_weights_disable_rules_and_bit_exact_parity() {
+    use strassen::tensor::Tensor;
+
+    use crate::moe_stream::MemoryRegime;
+    use crate::mtp::{MtpDisableReason, MtpSpeculativeDecoder, MtpWeights};
+
+    let (engine, model_dense) = load_tiny_model(QwenArch::Qwen3, 901);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+    // 1. Gracefully disabled when checkpoint has no `mtp.*` weights.
+    let empty_bank = GgmlWeightBank::new();
+    let dec_none = MtpSpeculativeDecoder::new(
+        &model_dense,
+        Some(&empty_bank),
+        2,
+        MemoryRegime::Resident,
+    )
+    .unwrap();
+    assert!(!dec_none.is_enabled());
+    assert_eq!(
+        dec_none.disabled_reason(),
+        Some(MtpDisableReason::NoMtpWeightsInCheckpoint)
+    );
+
+    // 2. Loads real `mtp.*` weights (`mtp.fc`, `enorm`, `hnorm`, `norm`) from `GgmlWeightBank`!
+    let d = model_dense.config.hidden_size;
+    let mut bank_with_mtp = GgmlWeightBank::new();
+    let make_persist = |vals: Vec<f32>, shape: &[usize]| -> Tensor {
+        let mut dev = ctx.alloc_persistent(shape, DType::F32).unwrap();
+        let host = ctx.from_host_f32(&vals, shape).unwrap();
+        strassen::nn::copy_into(&ctx, &host, &mut dev).unwrap();
+        dev
+    };
+    let fc_vals: Vec<f32> = (0..d * 2 * d)
+        .map(|i| (((i * 17 + 3) as f32) * 0.03).sin() * 0.2)
+        .collect();
+    bank_with_mtp
+        .register_plain_tensor("mtp.fc.weight", vec![d, 2 * d], make_persist(fc_vals, &[d, 2 * d]))
+        .unwrap();
+    bank_with_mtp
+        .register_plain_tensor(
+            "mtp.pre_fc_norm_embedding.weight",
+            vec![d],
+            make_persist(vec![1.0; d], &[d]),
+        )
+        .unwrap();
+    bank_with_mtp
+        .register_plain_tensor(
+            "mtp.pre_fc_norm_hidden.weight",
+            vec![d],
+            make_persist(vec![1.0; d], &[d]),
+        )
+        .unwrap();
+    bank_with_mtp
+        .register_plain_tensor("mtp.norm.weight", vec![d], make_persist(vec![1.0; d], &[d]))
+        .unwrap();
+
+    let loaded_w = MtpWeights::try_load_from_bank(&model_dense, &bank_with_mtp)
+        .unwrap()
+        .expect("must detect & load mtp.* weights");
+    assert_eq!(loaded_w.loaded_keys.len(), 4);
+
+    // 3. Automatically disabled under `MemoryRegime::StreamedExperts` EVEN when real `mtp.*` weights exist!
+    let dec_streamed = MtpSpeculativeDecoder::new(
+        &model_dense,
+        Some(&bank_with_mtp),
+        2,
+        MemoryRegime::StreamedExperts,
+    )
+    .unwrap();
+    assert!(!dec_streamed.is_enabled());
+    assert_eq!(
+        dec_streamed.disabled_reason(),
+        Some(MtpDisableReason::DisabledForStreamedExperts)
+    );
+
+    // 4. Bit-exact greedy parity (`k = 1, 2, 3`) using real loaded `mtp.*` weights on dense Qwen3!
+    for k in 1..=3 {
+        let mut dec = MtpSpeculativeDecoder::new(
+            &model_dense,
+            Some(&bank_with_mtp),
+            k,
+            MemoryRegime::Resident,
+        )
+        .unwrap();
+        assert!(dec.is_enabled());
+        let cmp = dec
+            .verify_greedy_parity_against_baseline(
+                &mut ctx,
+                &model_dense,
+                None,
+                &[1, 2, 3, 4],
+                10,
+                None,
+                None,
+                KvDType::F16,
+                64,
+                false,
+            )
+            .unwrap();
+        assert!(
+            cmp.mtp_greedy_matches_baseline,
+            "k={k} MTP tokens {:?} != baseline {:?}",
+            cmp.mtp_tokens, cmp.baseline_tokens
+        );
+        assert!(cmp.stats.total_drafts_proposed > 0);
+    }
+
+    // 5. Bit-exact greedy parity on full hybrid Qwen4Exp (GDN + QSA + MoE + PLE + StrictJsonGrammar)!
+    let (engine_q4, model_q4) = load_tiny_model(QwenArch::Qwen4Exp, 902);
+    let mut ctx_q4 = StepCtx::with_engine(Arc::clone(&engine_q4), 8 * 1024 * 1024).unwrap();
+    let eos_id = (model_q4.config.vocab_size - 1) as u32;
+    let grammar = GrammarState::new(Box::new(StrictJsonGrammar::new(
+        model_q4.config.vocab_size,
+        eos_id,
+    )));
+    let mut dec_q4 =
+        MtpSpeculativeDecoder::with_synthetic_carry_fallback(2, MemoryRegime::HostPle).unwrap();
+    let cmp_q4 = dec_q4
+        .verify_greedy_parity_against_baseline(
+            &mut ctx_q4,
+            &model_q4,
+            None,
+            &[2, 5, 8],
+            12,
+            Some(eos_id),
+            Some(grammar),
+            KvDType::F16,
+            64,
+            false,
+        )
+        .unwrap();
+    assert!(
+        cmp_q4.mtp_greedy_matches_baseline,
+        "Qwen4Exp+Grammar MTP tokens {:?} != baseline {:?}",
+        cmp_q4.mtp_tokens, cmp_q4.baseline_tokens
+    );
+    assert_eq!(cmp_q4.mtp_tokens.len(), 10);
+    assert_eq!(cmp_q4.mtp_tokens[0], StrictJsonGrammar::LBRACE);
+    assert_eq!(cmp_q4.mtp_tokens[9], eos_id);
+}
+
+#[test]
+fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
+    use crate::moe_stream::MemoryRegime;
+    use crate::selector::{
+        D3QualificationProof, GpuVramClass, LlmBackendChoice, LlmModelFamily, NativeLlmSelector,
+        TargetPlatform,
+    };
+
+    let mut sel = NativeLlmSelector::d3_default();
+
+    // 1. Qwen3 dense CUDA >= 12 GiB defaults to NativeStrassen.
+    for gpu in [
+        GpuVramClass::Mid12To16GiB,
+        GpuVramClass::High24GiB,
+        GpuVramClass::Blackwell32GiBPlus,
+    ] {
+        let d = sel.select(LlmModelFamily::Qwen3Dense, gpu, TargetPlatform::LinuxCuda);
+        assert_eq!(d.backend, LlmBackendChoice::NativeStrassen);
+        assert!(d.meets_d3_gate);
+    }
+
+    // 2. Qwen4-35B-A3B, 27B small-card, and Apple Metal MUST default to CozyLlamaFallback!
+    let q4_5090 = sel.select(
+        LlmModelFamily::Qwen4Moe35BA3B,
+        GpuVramClass::Blackwell32GiBPlus,
+        TargetPlatform::LinuxCuda,
+    );
+    assert_eq!(q4_5090.backend, LlmBackendChoice::CozyLlamaFallback);
+    assert_eq!(q4_5090.memory_regime, MemoryRegime::HostPle);
+    assert_eq!(q4_5090.llama_cpp_baseline_tok_s, Some(181.71));
+
+    let q4_6gib = sel.select(
+        LlmModelFamily::Qwen4Moe35BA3B,
+        GpuVramClass::Small6To8GiB,
+        TargetPlatform::LinuxCuda,
+    );
+    assert_eq!(q4_6gib.backend, LlmBackendChoice::CozyLlamaFallback);
+    assert_eq!(q4_6gib.memory_regime, MemoryRegime::StreamedExperts);
+    assert!(!q4_6gib.mtp_allowed);
+
+    let q35_small = sel.select(
+        LlmModelFamily::Qwen35Dense,
+        GpuVramClass::Small6To8GiB,
+        TargetPlatform::LinuxCuda,
+    );
+    assert_eq!(q35_small.backend, LlmBackendChoice::CozyLlamaFallback);
+
+    let metal = sel.select(
+        LlmModelFamily::Qwen3Dense,
+        GpuVramClass::AppleUnifiedMemory,
+        TargetPlatform::MacOsMetal,
+    );
+    assert_eq!(metal.backend, LlmBackendChoice::CozyLlamaFallback);
+
+    // 3. Reject sub-baseline proof (< 181.71 tok/s) or incomplete parity proof!
+    let sub_baseline = D3QualificationProof {
+        measured_native_tok_s: 175.0,
+        measured_llama_cpp_mtp_tok_s: 181.71,
+        graph_max_abs_diff: 0.0,
+        graph_segments: 1,
+        mtp_greedy_parity_verified: true,
+        boundary_parity_verified: true,
+        json_grammar_verified: true,
+        vram_cap_verified: true,
+        measured_commit_sha: "abc1234".into(),
+    };
+    assert!(
+        sel.record_qualification_proof(
+            LlmModelFamily::Qwen4Moe35BA3B,
+            GpuVramClass::Blackwell32GiBPlus,
+            TargetPlatform::LinuxCuda,
+            sub_baseline,
+        )
+        .is_err()
+    );
+
+    let missing_mtp_parity = D3QualificationProof {
+        measured_native_tok_s: 195.0,
+        measured_llama_cpp_mtp_tok_s: 181.71,
+        graph_max_abs_diff: 0.0,
+        graph_segments: 1,
+        mtp_greedy_parity_verified: false,
+        boundary_parity_verified: true,
+        json_grammar_verified: true,
+        vram_cap_verified: true,
+        measured_commit_sha: "abc1234".into(),
+    };
+    assert!(
+        sel.record_qualification_proof(
+            LlmModelFamily::Qwen4Moe35BA3B,
+            GpuVramClass::Blackwell32GiBPlus,
+            TargetPlatform::LinuxCuda,
+            missing_mtp_parity,
+        )
+        .is_err()
+    );
+
+    // 4. Promote ONLY when full D3 proof >= 181.71 tok/s + all gates pass!
+    let passing = D3QualificationProof {
+        measured_native_tok_s: 192.4,
+        measured_llama_cpp_mtp_tok_s: 181.71,
+        graph_max_abs_diff: 0.0,
+        graph_segments: 1,
+        mtp_greedy_parity_verified: true,
+        boundary_parity_verified: true,
+        json_grammar_verified: true,
+        vram_cap_verified: true,
+        measured_commit_sha: "deadbeef01".into(),
+    };
+    let promoted = sel
+        .record_qualification_proof(
+            LlmModelFamily::Qwen4Moe35BA3B,
+            GpuVramClass::Blackwell32GiBPlus,
+            TargetPlatform::LinuxCuda,
+            passing,
+        )
+        .unwrap();
+    assert_eq!(promoted, LlmBackendChoice::NativeStrassen);
+    assert_eq!(
+        sel.select(
+            LlmModelFamily::Qwen4Moe35BA3B,
+            GpuVramClass::Blackwell32GiBPlus,
+            TargetPlatform::LinuxCuda,
+        )
+        .backend,
+        LlmBackendChoice::NativeStrassen
+    );
+}
