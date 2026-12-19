@@ -12,9 +12,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::{Error, Result};
+
+use crate::tokenizer::{GgufTensorMeta, GgufValue};
 
 /// Supported LLM and diffusion text-encoder architecture variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,8 +82,13 @@ impl QwenArch {
             | "qwen35moe" => Some(Self::Qwen35Moe),
             "Qwen4ExpForConditionalGeneration"
             | "Qwen4ExpForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4ForConditionalGeneration"
             | "Qwen4ForCausalLM"
             | "qwen4exp"
+            | "qwen4_moe"
+            | "qwen4moe"
             | "qwen4" => Some(Self::Qwen4Exp),
             "Mistral3ForConditionalGeneration"
             | "Mistral3Model"
@@ -653,6 +662,45 @@ impl QwenLmConfig {
             }
         }
 
+        let ple = if let (Some(table_rows), Some(embd_dim)) = (
+            opt_usize(&["ple_table_rows", "ple_vocab_size", "engram_vocab_size"]),
+            opt_usize(&["ple_embd_dim", "ple_embedding_length", "engram_dim"]),
+        ) {
+            Some(PleConfig {
+                ngram_size: opt_usize(&["ple_ngram_size", "engram_ngram_size"]).unwrap_or(3),
+                conv_kernel_size: opt_usize(&["ple_conv_kernel_size", "engram_conv_kernel"])
+                    .unwrap_or(4),
+                num_heads: opt_usize(&["ple_num_heads", "engram_num_heads"]).unwrap_or(4),
+                table_rows,
+                embd_dim,
+                eos_token_id: opt_usize(&["eos_token_id"]).unwrap_or(151_645) as u32,
+                image_token_id: opt_usize(&["image_token_id"]).map(|v| v as u32),
+            })
+        } else {
+            None
+        };
+
+        let mtp_layers = opt_usize(&[
+            "num_nextn_predict_layers",
+            "mtp_num_hidden_layers",
+            "mtp_depth",
+        ])
+        .unwrap_or(0);
+        let mtp = if mtp_layers > 0 {
+            Some(MtpConfig {
+                max_draft_tokens: mtp_layers.clamp(1, 3),
+                hidden_size,
+                head_dim,
+                num_heads: num_attention_heads,
+                num_kv_heads: num_key_value_heads,
+                indexer_dim: opt_usize(&["qsa_indexer_dim"]).unwrap_or(head_dim / 2).max(4),
+                pool_size: opt_usize(&["qsa_pool_size"]).unwrap_or(16).max(1),
+                head_identity: format!("{}-mtp-v1", arch.as_str()),
+            })
+        } else {
+            None
+        };
+
         let cfg = Self {
             arch,
             vocab_size,
@@ -679,10 +727,449 @@ impl QwenLmConfig {
             layer_attention,
             layer_ffn,
             vision: None,
-            ple: None,
-            mtp: None,
+            ple,
+            mtp,
             gdn_chunk_size: 64,
         };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Derive a canonical [`QwenLmConfig`] directly from parsed GGUF v2/v3 KV metadata and tensor
+    /// directory (`qwen3`, `qwen25vl`, `qwen3vl`, `qwen35`, `qwen35moe`, `qwen4exp`, `mistral3`,
+    /// `gemma4`), including hybrid Gated DeltaNet + Full/QSA attention, 256-expert MoE + shared
+    /// expert, Qwen4Exp PLE tables (`per_layer_token_embd.*`), and MTP draft heads (`mtp.*`).
+    pub fn from_gguf_kv(
+        kv: &BTreeMap<String, GgufValue>,
+        tensors: &[GgufTensorMeta],
+    ) -> Result<Self> {
+        let arch_str = kv
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("qwen3");
+        let get_u = |suffix: &str| -> Option<usize> {
+            kv.get(&format!("{arch_str}.{suffix}"))
+                .and_then(GgufValue::as_usize)
+        };
+        let get_f = |suffix: &str| -> Option<f64> {
+            kv.get(&format!("{arch_str}.{suffix}"))
+                .and_then(GgufValue::as_f64)
+        };
+        let get_u_or_first_pos = |suffix: &str| -> Option<usize> {
+            let key = format!("{arch_str}.{suffix}");
+            kv.get(&key).and_then(|v| {
+                v.as_usize().or_else(|| {
+                    v.as_i32_slice()
+                        .and_then(|arr| arr.iter().copied().find(|&x| x > 0).map(|x| x as usize))
+                })
+            })
+        };
+
+        let num_hidden_layers = get_u("block_count")
+            .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.block_count")))?;
+        let hidden_size = get_u("embedding_length")
+            .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.embedding_length")))?;
+        let num_attention_heads = get_u_or_first_pos("attention.head_count")
+            .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.attention.head_count")))?;
+        let head_dim = get_u("attention.key_length")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".attn_q_norm.weight"))
+                    .and_then(|t| t.dims_ggml.first().copied())
+            })
+            .unwrap_or(hidden_size / num_attention_heads.max(1));
+        let num_key_value_heads = get_u_or_first_pos("attention.head_count_kv")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".attn_k.weight"))
+                    .and_then(|t| t.dims_ggml.get(1).copied())
+                    .filter(|&k_out| head_dim > 0 && k_out.is_multiple_of(head_dim))
+                    .map(|k_out| k_out / head_dim)
+            })
+            .unwrap_or(num_attention_heads);
+        let intermediate_size = get_u("feed_forward_length").unwrap_or(hidden_size * 4);
+        let max_position_embeddings = get_u("context_length").unwrap_or(32_768);
+        let rope_theta = get_f("rope.freq_base").unwrap_or(1_000_000.0);
+        let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
+        let vocab_size = kv
+            .get("tokenizer.ggml.tokens")
+            .and_then(GgufValue::as_str_slice)
+            .map(<[String]>::len)
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name == "token_embd.weight")
+                    .and_then(|t| t.dims_ggml.get(1).copied())
+            })
+            .ok_or_else(|| Error::Config("GGUF missing vocab_size".into()))?;
+
+        let has_lm_head = tensors.iter().any(|t| t.name == "output.weight");
+        let has_q_norm = tensors
+            .iter()
+            .any(|t| t.name.ends_with(".attn_q_norm.weight"));
+        let has_q_bias = tensors.iter().any(|t| t.name.ends_with(".attn_q.bias"));
+        let has_gdn = tensors
+            .iter()
+            .any(|t| t.name.ends_with(".ssm_conv1d.weight") || t.name.ends_with(".ssm_a"))
+            || get_u("ssm.state_size").is_some();
+        let has_qsa = tensors.iter().any(|t| {
+            t.name.ends_with(".attn_indexer_q.weight") || t.name.ends_with(".qsa_indexer_q.weight")
+        });
+        let has_ple = tensors
+            .iter()
+            .any(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight");
+        let has_mtp_tensors = tensors.iter().any(|t| {
+            t.name.starts_with("mtp.")
+                || t.name.starts_with("model.mtp.")
+                || t.name.starts_with("nextn.")
+        });
+
+        let num_experts = get_u("expert_count")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| {
+                        t.name.ends_with(".ffn_gate_exps.weight")
+                            || t.name.ends_with(".ffn_gate_up_exps.weight")
+                            || t.name.ends_with(".ffn_down_exps.weight")
+                    })
+                    .and_then(|t| t.dims_ggml.get(2).copied())
+            })
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ffn_gate_inp.weight"))
+                    .and_then(|t| t.dims_ggml.get(1).copied())
+            })
+            .unwrap_or(0);
+        let top_k = get_u("expert_used_count").unwrap_or(if num_experts >= 64 {
+            8
+        } else if num_experts > 0 {
+            2
+        } else {
+            0
+        });
+        let expert_inter = get_u("expert_feed_forward_length")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ffn_gate_exps.weight"))
+                    .and_then(|t| t.dims_ggml.get(1).copied())
+            })
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ffn_gate_up_exps.weight"))
+                    .and_then(|t| t.dims_ggml.get(1).copied().map(|n| n / 2))
+            })
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ffn_down_exps.weight"))
+                    .and_then(|t| t.dims_ggml.first().copied())
+            })
+            .unwrap_or(intermediate_size);
+        let shared_inter = get_u("expert_shared_feed_forward_length")
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| {
+                        t.name.ends_with(".ffn_gate_shexp.weight")
+                            || t.name.ends_with(".ffn_up_shexp.weight")
+                    })
+                    .and_then(|t| t.dims_ggml.get(1).copied())
+            });
+
+        let arch_lc = arch_str.to_ascii_lowercase();
+        let arch = if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
+            QwenArch::Qwen4Exp
+        } else if (arch_lc == "qwen35moe" || arch_lc == "qwen3_5_moe")
+            || (has_gdn && num_experts > 0)
+        {
+            QwenArch::Qwen35Moe
+        } else if arch_lc == "qwen35" || arch_lc == "qwen3_5" || has_gdn {
+            QwenArch::Qwen35
+        } else if matches!(
+            arch_lc.as_str(),
+            "qwen3vl" | "qwen3_vl" | "qwen3-vl" | "qwen3vlmoe"
+        ) || arch_lc.starts_with("qwen3vl")
+            || arch_lc.starts_with("qwen3_vl")
+        {
+            QwenArch::Qwen3Vl
+        } else if matches!(
+            arch_lc.as_str(),
+            "qwen2vl" | "qwen25vl" | "qwen2_vl" | "qwen2_5_vl"
+        ) || arch_lc.starts_with("qwen2vl")
+            || arch_lc.starts_with("qwen25vl")
+        {
+            QwenArch::Qwen25Vl
+        } else if arch_lc.starts_with("gemma") {
+            QwenArch::Gemma4
+        } else if arch_lc.contains("mistral") {
+            QwenArch::Mistral3
+        } else {
+            QwenArch::Qwen3
+        };
+
+        let output_gated = tensors
+            .iter()
+            .find(|t| t.name.ends_with(".attn_q.weight"))
+            .map_or_else(
+                || arch.uses_output_gated_attention(),
+                |t| t.dims_ggml.get(1).copied() == Some(num_attention_heads * head_dim * 2),
+            );
+
+        let ssm_conv_k = get_u("ssm.conv_kernel")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ssm_conv1d.weight"))
+                    .and_then(|t| t.dims_ggml.first().copied())
+            })
+            .unwrap_or(4);
+        let ssm_state_size = get_u("ssm.state_size")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ssm_norm.weight"))
+                    .and_then(|t| t.dims_ggml.first().copied())
+            })
+            .unwrap_or(128);
+        let ssm_time_step_rank = get_u("ssm.time_step_rank")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ssm_a") || t.name.ends_with(".ssm_a.weight"))
+                    .and_then(|t| t.dims_ggml.first().copied())
+            })
+            .unwrap_or(32);
+        let ssm_inner_size = get_u("ssm.inner_size")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ssm_out.weight"))
+                    .and_then(|t| t.dims_ggml.first().copied())
+            })
+            .unwrap_or(ssm_time_step_rank * ssm_state_size);
+        let v_head_dim = ssm_inner_size / ssm_time_step_rank.max(1);
+        let ssm_group_count = get_u("ssm.group_count")
+            .or_else(|| {
+                tensors
+                    .iter()
+                    .find(|t| t.name.ends_with(".ssm_conv1d.weight"))
+                    .and_then(|t| t.dims_ggml.get(1).copied())
+                    .and_then(|qkv_dim| qkv_dim.checked_sub(ssm_inner_size))
+                    .filter(|&two_kd| ssm_state_size > 0 && two_kd.is_multiple_of(2 * ssm_state_size))
+                    .map(|two_kd| two_kd / (2 * ssm_state_size))
+            })
+            .unwrap_or(16);
+        let rotary_dim = get_u("rope.dimension_count")
+            .unwrap_or(head_dim)
+            .min(head_dim)
+            .max(2)
+            & !1;
+        let full_attn_interval = get_u("full_attention_interval").unwrap_or(4).max(1);
+        let qsa_pool_size = get_u("qsa.pool_size")
+            .or_else(|| get_u("attention.qsa_pool_size"))
+            .unwrap_or(16);
+        let qsa_top_k_blocks = get_u("qsa.top_k_blocks")
+            .or_else(|| get_u("attention.qsa_top_k_blocks"))
+            .unwrap_or(4);
+        let kv_heads_per_layer = kv
+            .get(&format!("{arch_str}.attention.head_count_kv"))
+            .and_then(GgufValue::as_i32_slice);
+        let has_blk_tensors = tensors.iter().any(|t| t.name.starts_with("blk."));
+
+        let mut layer_attention = Vec::with_capacity(num_hidden_layers);
+        let mut layer_ffn = Vec::with_capacity(num_hidden_layers);
+        for i in 0..num_hidden_layers {
+            let is_gdn = if has_blk_tensors {
+                tensors.iter().any(|t| {
+                    t.name == format!("blk.{i}.ssm_conv1d.weight")
+                        || t.name == format!("blk.{i}.ssm_a")
+                        || t.name == format!("blk.{i}.ssm_a.weight")
+                })
+            } else if let Some(arr) = kv_heads_per_layer {
+                arr.get(i).copied() == Some(0)
+            } else {
+                has_gdn && (i + 1) % full_attn_interval != 0
+            };
+            let qsa_tensor = tensors.iter().find(|t| {
+                t.name == format!("blk.{i}.attn_indexer_q.weight")
+                    || t.name == format!("blk.{i}.qsa_indexer_q.weight")
+            });
+            if is_gdn {
+                layer_attention.push(LayerAttentionKind::GatedDeltaNet {
+                    num_k_heads: ssm_group_count,
+                    num_v_heads: ssm_time_step_rank,
+                    key_head_dim: ssm_state_size,
+                    value_head_dim: v_head_dim,
+                    conv_kernel_size: ssm_conv_k,
+                });
+            } else if let Some(qt) = qsa_tensor {
+                let indexer_dim = qt.dims_ggml.get(1).copied().unwrap_or(head_dim);
+                layer_attention.push(LayerAttentionKind::QsaSparseAttention {
+                    head_dim,
+                    num_kv_heads: num_key_value_heads,
+                    rope_theta,
+                    rotary_dim,
+                    indexer_dim,
+                    pool_size: qsa_pool_size,
+                    top_k_blocks: qsa_top_k_blocks,
+                });
+            } else {
+                let layer_kv_heads = kv_heads_per_layer
+                    .and_then(|arr| arr.get(i).copied())
+                    .filter(|&v| v > 0)
+                    .map_or(num_key_value_heads, |v| v as usize);
+                layer_attention.push(LayerAttentionKind::FullAttention {
+                    head_dim,
+                    num_kv_heads: layer_kv_heads,
+                    sliding_window: None,
+                    rope_theta,
+                    rotary_dim,
+                    proportional_rope: false,
+                    shared_kv_source_layer: None,
+                });
+            }
+
+            let is_moe = num_experts > 0
+                && (!has_blk_tensors
+                    || tensors.iter().any(|t| {
+                        t.name == format!("blk.{i}.ffn_gate_exps.weight")
+                            || t.name == format!("blk.{i}.ffn_gate_up_exps.weight")
+                            || t.name == format!("blk.{i}.ffn_down_exps.weight")
+                    }));
+            if is_moe {
+                layer_ffn.push(LayerFfnKind::MoeSwiGlu {
+                    num_experts,
+                    top_k: top_k.min(num_experts).max(1),
+                    expert_intermediate_size: expert_inter,
+                    shared_expert_intermediate_size: shared_inter,
+                });
+            } else {
+                layer_ffn.push(LayerFfnKind::DenseSwiGlu { intermediate_size });
+            }
+        }
+
+        let ple = tensors
+            .iter()
+            .find(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight")
+            .and_then(|t| {
+                let embd_dim = t.dims_ggml.first().copied()?;
+                let table_rows = t.dims_ggml.get(1).copied()?;
+                let conv_kernel_size = get_u("ple.conv_kernel")
+                    .or_else(|| get_u("engram.conv_kernel"))
+                    .or_else(|| {
+                        tensors
+                            .iter()
+                            .find(|c| {
+                                c.name.ends_with(".ple_conv.weight")
+                                    || c.name.ends_with(".engram_conv.weight")
+                            })
+                            .and_then(|c| c.dims_ggml.first().copied())
+                    })
+                    .unwrap_or(4);
+                Some(PleConfig {
+                    embd_dim,
+                    table_rows,
+                    ngram_size: get_u("ple.ngram_size")
+                        .or_else(|| get_u("engram.ngram_size"))
+                        .or_else(|| get_u("per_layer_embd_ngram"))
+                        .unwrap_or(3),
+                    num_heads: get_u("ple.head_count")
+                        .or_else(|| get_u("engram.head_count"))
+                        .or_else(|| get_u("per_layer_embd_heads"))
+                        .unwrap_or(4),
+                    conv_kernel_size,
+                    eos_token_id: kv
+                        .get("tokenizer.ggml.eos_token_id")
+                        .and_then(GgufValue::as_u32)
+                        .unwrap_or(151_645),
+                    image_token_id: kv
+                        .get("tokenizer.ggml.image_token_id")
+                        .and_then(GgufValue::as_u32),
+                })
+            });
+
+        let mtp_draft_kv = get_u("nextn_predict_layers")
+            .or_else(|| get_u("mtp.block_count"))
+            .or_else(|| get_u("mtp.draft_tokens"));
+        let mtp = if has_mtp_tensors || mtp_draft_kv.is_some_and(|n| n > 0) {
+            let max_draft_tokens = mtp_draft_kv.unwrap_or(3).clamp(1, 3);
+            let mtp_indexer_dim = tensors
+                .iter()
+                .find(|t| t.name.contains("mtp") && t.name.contains("indexer_q"))
+                .and_then(|t| t.dims_ggml.get(1).copied())
+                .unwrap_or((head_dim / 2).max(4));
+            Some(MtpConfig {
+                max_draft_tokens,
+                hidden_size,
+                head_dim,
+                num_heads: num_attention_heads,
+                num_kv_heads: num_key_value_heads,
+                indexer_dim: mtp_indexer_dim,
+                pool_size: qsa_pool_size.max(1),
+                head_identity: format!("{arch_str}-mtp-gguf"),
+            })
+        } else {
+            None
+        };
+
+        let mut cfg = Self::tiny_for_arch(arch);
+        cfg.arch = arch;
+        cfg.vocab_size = vocab_size;
+        cfg.hidden_size = hidden_size;
+        cfg.intermediate_size = intermediate_size;
+        cfg.num_hidden_layers = num_hidden_layers;
+        cfg.num_attention_heads = num_attention_heads;
+        cfg.num_key_value_heads = num_key_value_heads;
+        cfg.head_dim = head_dim;
+        cfg.rms_norm_eps = rms_norm_eps;
+        cfg.rope_theta = rope_theta;
+        cfg.max_position_embeddings = max_position_embeddings;
+        cfg.has_lm_head = has_lm_head;
+        cfg.use_qkv_bias = has_q_bias;
+        cfg.use_qk_norm = has_q_norm;
+        cfg.output_gated_attention = output_gated;
+        // Standard `llama.cpp` GGUF conversion bakes `+ 1.0` into zero-centered RMSNorm weights.
+        cfg.zero_centered_rmsnorm = false;
+        cfg.post_block_norms = matches!(arch, QwenArch::Gemma4)
+            && tensors
+                .iter()
+                .any(|t| t.name.ends_with(".post_ffw_norm.weight"));
+        cfg.gdn_chunk_size = 64;
+        // Clear any `tiny_for_arch` default M-RoPE sections unless explicitly declared by this GGUF.
+        cfg.mrope_layout = MropeLayout::None;
+        cfg.mrope_section = [0, 0, 0];
+        if let Some(sections) = kv
+            .get(&format!("{arch_str}.rope.dimension_sections"))
+            .and_then(GgufValue::as_i32_slice)
+            && sections.len() >= 3
+            && sections[..3].iter().any(|&v| v > 0)
+        {
+            cfg.mrope_section = [
+                sections[0].max(0) as usize,
+                sections[1].max(0) as usize,
+                sections[2].max(0) as usize,
+            ];
+            cfg.mrope_layout = if matches!(
+                arch,
+                QwenArch::Qwen3Vl | QwenArch::Qwen35 | QwenArch::Qwen35Moe | QwenArch::Qwen4Exp
+            ) {
+                MropeLayout::Interleaved
+            } else {
+                MropeLayout::Contiguous
+            };
+        }
+        cfg.layer_attention = layer_attention;
+        cfg.layer_ffn = layer_ffn;
+        cfg.ple = ple;
+        cfg.mtp = mtp;
+        cfg.vision = None;
         cfg.validate()?;
         Ok(cfg)
     }

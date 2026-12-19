@@ -57,6 +57,10 @@ use crate::model::{
     QwenLmModel, add_bias_2d_in_place, linear_forward_match_weight_dtype,
     rms_norm_match_weight_dtype,
 };
+use crate::moe_stream::{
+    HostPleDType, HostPleTable, MemoryRegime, PLE_AUTO_HOST_MIN_BYTES, StreamedExpertRuntime,
+    moe_routing_from_fp32_logits,
+};
 use crate::state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
     GrammarState, PleTokenWindow, PrefixSnapshot, QsaIndexerState, SamplingParams,
@@ -153,12 +157,74 @@ impl LoadedWeight {
     }
 }
 
+/// Canonicalize a GGUF, HuggingFace multimodal (`model.language_model.*`), Qwen4Exp PLE
+/// (`per_layer_token_embd.*`), or MTP (`mtp.*` / `model.mtp.*` / `nextn.*`) tensor key into
+/// `qwen-lm`'s canonical internal key.
+pub fn canonicalize_qwen_tensor_key(name: &str, post_block_norms: bool) -> String {
+    if let Some(rest) = name.strip_prefix("model.language_model.") {
+        return format!("model.{rest}");
+    }
+    match name {
+        "per_layer_token_embd.scale" | "engram_embd.scale" => {
+            return "model.ple_embed.scale".to_owned();
+        }
+        "mtp.enorm.weight"
+        | "model.mtp.pre_fc_norm_embedding.weight"
+        | "nextn.enorm.weight"
+        | "mtp.pre_fc_norm_embedding.weight" => {
+            return "mtp.pre_fc_norm_embedding.weight".to_owned();
+        }
+        "mtp.hnorm.weight"
+        | "model.mtp.pre_fc_norm_hidden.weight"
+        | "nextn.hnorm.weight"
+        | "mtp.pre_fc_norm_hidden.weight" => {
+            return "mtp.pre_fc_norm_hidden.weight".to_owned();
+        }
+        "mtp.eh_proj.weight"
+        | "mtp.proj.weight"
+        | "model.mtp.fc.weight"
+        | "nextn.eh_proj.weight"
+        | "mtp.fc.weight" => {
+            return "mtp.fc.weight".to_owned();
+        }
+        "mtp.output_norm.weight"
+        | "mtp.shared_head.norm.weight"
+        | "model.mtp.norm.weight"
+        | "nextn.shared_head.norm.weight"
+        | "mtp.norm.weight" => {
+            return "mtp.norm.weight".to_owned();
+        }
+        _ => {}
+    }
+    if let Some(rest) = name.strip_prefix("model.mtp.") {
+        return format!("mtp.{rest}");
+    }
+    if let Some(rest) = name.strip_prefix("mtp.blk.")
+        && let Some((idx, tail)) = rest.split_once('.')
+    {
+        let mapped = map_gguf_tensor_name_with_options(&format!("blk.{idx}.{tail}"), post_block_norms);
+        if let Some(layer_tail) = mapped.strip_prefix(&format!("model.layers.{idx}.")) {
+            return format!("mtp.layers.{idx}.{layer_tail}");
+        }
+        return format!("mtp.layers.{idx}.{tail}");
+    }
+    if let Some(rest) = name.strip_prefix("blk.")
+        && let Some((idx, tail)) = rest.split_once('.')
+        && tail == "ssm_beta_alpha.weight"
+    {
+        return format!("model.layers.{idx}.linear_attn.in_proj_ba.weight");
+    }
+    map_gguf_tensor_name_with_options(name, post_block_norms)
+}
+
 /// Device-resident quantized weight bank reading canonical `cozytensors/1` GGML (`Q4K`/`Q5K`/
 /// `Q6K`/`Q8_0`/`Q5_0`/`Q5_1`) and plain (`F16`/`BF16`/`FP8`/`NVFP4`) tensors directly via
-/// [`cozytensors::DirectReader`] with zero GGUF transcoding.
+/// [`cozytensors::DirectReader`] with zero GGUF transcoding, plus optional host-resident PLE table
+/// (`MemoryRegime::HostPle`, `cr-421`).
 #[derive(Debug, Default, Clone)]
 pub struct GgmlWeightBank {
     weights: BTreeMap<String, LoadedWeight>,
+    host_ple: Option<HostPleTable>,
 }
 
 impl GgmlWeightBank {
@@ -166,7 +232,42 @@ impl GgmlWeightBank {
     pub fn new() -> Self {
         Self {
             weights: BTreeMap::new(),
+            host_ple: None,
         }
+    }
+
+    /// Attach a host-resident PLE table (`MemoryRegime::HostPle`, `cr-421`) so giant Qwen4Exp
+    /// `per_layer_token_embd.*` tables (~13.4 GiB) never consume GPU VRAM.
+    pub fn set_host_ple(&mut self, table: HostPleTable) {
+        self.host_ple = Some(table);
+    }
+
+    /// True iff a host-resident PLE table is attached (`MemoryRegime::HostPle`).
+    #[inline]
+    pub fn has_host_ple(&self) -> bool {
+        self.host_ple.is_some()
+    }
+
+    /// Borrow the attached host-resident PLE table, if present.
+    #[inline]
+    pub fn host_ple(&self) -> Option<&HostPleTable> {
+        self.host_ple.as_ref()
+    }
+
+    /// Mutably borrow the attached host-resident PLE table, if present.
+    #[inline]
+    pub fn host_ple_mut(&mut self) -> Option<&mut HostPleTable> {
+        self.host_ple.as_mut()
+    }
+
+    /// Remove and return the attached host-resident PLE table, if present.
+    pub fn take_host_ple(&mut self) -> Option<HostPleTable> {
+        self.host_ple.take()
+    }
+
+    /// Iterate over all loaded weight keys in deterministic sorted order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.weights.keys().map(String::as_str)
     }
 
     /// Number of loaded weight tensors.
@@ -209,6 +310,17 @@ impl GgmlWeightBank {
     /// Look up a loaded weight tensor by canonical key.
     pub fn get(&self, key: &str) -> Option<&LoadedWeight> {
         self.weights.get(key)
+    }
+
+    /// Reported baseline [`MemoryRegime`] of this weight bank (`HostPle` when PLE is host-staged,
+    /// otherwise `Resident`; upgraded to `StreamedExperts` when paired with a [`StreamedExpertRuntime`]).
+    #[inline]
+    pub fn memory_regime(&self) -> MemoryRegime {
+        if self.host_ple.is_some() {
+            MemoryRegime::HostPle
+        } else {
+            MemoryRegime::Resident
+        }
     }
 
     /// Alias an already-loaded persistent weight (`src_key`) under `dst_key` with zero extra VRAM
@@ -547,15 +659,37 @@ impl GgmlWeightBank {
 
     /// Load an entire `cozytensors/1` component using a custom byte reader (`DirectReader` for
     /// folder checkpoints or `Checkpoint::bytes_into` for portable single-file `.cozytensors`),
-    /// normalizing GGUF keys via [`map_gguf_tensor_name_with_options`], splitting fused MoE
-    /// `ffn_gate_up_exps.weight` stacks into `gate_proj` + `up_proj`, normalizing squeezed GGUF
-    /// shapes (`shared_expert_gate`, 3D `conv1d`), and inverting GGUF `ssm_a` (`-exp(A_log)`)
-    /// back into `A_log`.
+    /// normalizing GGUF/HF/MTP/PLE keys via [`canonicalize_qwen_tensor_key`], splitting fused MoE
+    /// `ffn_gate_up_exps.weight` and fused GDN `ssm_ba.weight` stacks, offloading huge/FP8 PLE
+    /// tables to [`HostPleTable`], normalizing squeezed GGUF shapes, and inverting GGUF `ssm_a`.
     pub fn load_from_cozytensors_with_reader<R>(
         ctx: &StepCtx,
         header: &Header,
         component: &str,
         post_block_norms: bool,
+        read_location: R,
+    ) -> Result<Self>
+    where
+        R: FnMut(&Location, &mut [u8]) -> Result<()>,
+    {
+        Self::load_from_cozytensors_with_regime(
+            ctx,
+            header,
+            component,
+            post_block_norms,
+            false,
+            read_location,
+        )
+    }
+
+    /// Variant of [`Self::load_from_cozytensors_with_reader`] with explicit `force_host_ple`
+    /// control (`MemoryRegime::HostPle`, `cr-421`).
+    pub fn load_from_cozytensors_with_regime<R>(
+        ctx: &StepCtx,
+        header: &Header,
+        component: &str,
+        post_block_norms: bool,
+        force_host_ple: bool,
         mut read_location: R,
     ) -> Result<Self>
     where
@@ -567,12 +701,13 @@ impl GgmlWeightBank {
             ))
         })?;
         let mut bank = Self::new();
+        let mut ple_scale: Option<f32> = None;
 
         for wire in &comp.tensors {
             let layout = ExecLayout::validate_canonical(wire)
                 .map_err(|e| Error::Weights(format!("canonical ExecLayout check failed: {e}")))?;
 
-            let canonical_key = map_gguf_tensor_name_with_options(&wire.key, post_block_norms);
+            let canonical_key = canonicalize_qwen_tensor_key(&wire.key, post_block_norms);
             let mut logical_shape: Vec<usize> = wire
                 .shape
                 .iter()
@@ -611,6 +746,51 @@ impl GgmlWeightBank {
                     };
                     let loc = parts[0].at();
                     read_location(&loc, &mut buf[..data_bytes])?;
+
+                    // Host-resident PLE table (`cr-421`): quantized PLE tables ALWAYS stay host-resident
+                    // because `ple_gather_conv_f32` expects dense FP32/FP16/BF16 staged rows.
+                    if canonical_key == "model.ple_embed.weight" && logical_shape.len() == 2 {
+                        let gtype = ggml_quant_to_type(placement.quant);
+                        buf.truncate(data_bytes);
+                        let host_ple = HostPleTable::new(
+                            logical_shape[0],
+                            logical_shape[1],
+                            HostPleDType::Ggml(gtype),
+                            ple_scale.unwrap_or(1.0),
+                            buf,
+                        )?;
+                        bank.set_host_ple(host_ple);
+                        continue;
+                    }
+
+                    // Split fused GDN `ssm_ba.weight` (`[2 * hv, d]`) into `in_proj_b` + `in_proj_a`.
+                    if let Some(prefix) =
+                        canonical_key.strip_suffix(".linear_attn.in_proj_ba.weight")
+                        && logical_shape.len() == 2
+                        && logical_shape[0].is_multiple_of(2)
+                    {
+                        let half_rows = logical_shape[0] / 2;
+                        let cols = logical_shape[1];
+                        let row_bytes = usize::try_from(placement.row_bytes)
+                            .map_err(|_| Error::Weights("GGML row_bytes overflow".into()))?;
+                        let half_bytes = half_rows * row_bytes;
+                        let gtype = ggml_quant_to_type(placement.quant);
+                        bank.register_ggml_raw(
+                            ctx,
+                            format!("{prefix}.linear_attn.in_proj_b.weight"),
+                            vec![half_rows, cols],
+                            gtype,
+                            &buf[..half_bytes],
+                        )?;
+                        bank.register_ggml_raw(
+                            ctx,
+                            format!("{prefix}.linear_attn.in_proj_a.weight"),
+                            vec![half_rows, cols],
+                            gtype,
+                            &buf[half_bytes..2 * half_bytes],
+                        )?;
+                        continue;
+                    }
 
                     // Zero-transcoding split of fused MoE `[E, 2 * inter, d]`
                     // `ffn_gate_up_exps.weight` into separate `[E, inter, d]` `gate_proj` and
@@ -668,6 +848,65 @@ impl GgmlWeightBank {
                         .map_err(|_| Error::Weights("plain tensor length overflow".into()))?;
                     let mut buf = vec![0u8; byte_len];
                     read_location(loc, &mut buf)?;
+
+                    if canonical_key == "model.ple_embed.scale"
+                        && dt == DType::F32
+                        && buf.len() >= 4
+                    {
+                        let s = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                        ple_scale = Some(s);
+                        if let Some(ref mut hp) = bank.host_ple {
+                            hp.scale = s;
+                        }
+                        continue;
+                    }
+
+                    // Keep PLE table in pageable host RAM (`MemoryRegime::HostPle`) whenever
+                    // explicitly requested, stored as FP8 E4M3 (unsupported by resident GPU
+                    // `ple_gather_conv_f32`), or larger than `PLE_AUTO_HOST_MIN_BYTES` (4 GiB).
+                    if canonical_key == "model.ple_embed.weight"
+                        && logical_shape.len() == 2
+                        && (force_host_ple
+                            || dt == DType::Fp8E4m3
+                            || byte_len > PLE_AUTO_HOST_MIN_BYTES)
+                    {
+                        let ple_dt = HostPleDType::from_plain_dtype(dt)?;
+                        let host_ple = HostPleTable::new(
+                            logical_shape[0],
+                            logical_shape[1],
+                            ple_dt,
+                            ple_scale.unwrap_or(1.0),
+                            buf,
+                        )?;
+                        bank.set_host_ple(host_ple);
+                        continue;
+                    }
+
+                    if let Some(prefix) =
+                        canonical_key.strip_suffix(".linear_attn.in_proj_ba.weight")
+                        && logical_shape.len() == 2
+                        && logical_shape[0].is_multiple_of(2)
+                    {
+                        let half_rows = logical_shape[0] / 2;
+                        let cols = logical_shape[1];
+                        let half_bytes = half_rows * cols * dt.byte_size();
+                        for (k, bytes) in [
+                            (
+                                format!("{prefix}.linear_attn.in_proj_b.weight"),
+                                buf[..half_bytes].to_vec(),
+                            ),
+                            (
+                                format!("{prefix}.linear_attn.in_proj_a.weight"),
+                                buf[half_bytes..2 * half_bytes].to_vec(),
+                            ),
+                        ] {
+                            let mut dev = ctx.alloc_persistent([half_rows, cols], dt)?;
+                            let host = Tensor::from_host_bytes(bytes, [half_rows, cols], dt)?;
+                            copy_into(ctx, &host, &mut dev)?;
+                            bank.register_plain_tensor(k, vec![half_rows, cols], dev)?;
+                        }
+                        continue;
+                    }
 
                     if let Some(prefix) =
                         canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
@@ -901,164 +1140,327 @@ impl GgmlWeightBank {
         Ok(Some((&entry.tensor, ggml_type, placement)))
     }
 
-    /// Fuse contiguous 2D GGML `q_proj`, `k_proj`, and `v_proj` weights into ONE stacked
-    /// `[q_dim + k_dim + v_dim, hidden_size]` matrix (`model.layers.{i}.self_attn.qkv_proj.weight`)
-    /// for every eligible FullAttention / QSA layer (`cr-401` M2E).
-    ///
-    /// Eligible layers:
-    /// - `!cfg.use_qkv_bias`
-    /// - `FullAttention { shared_kv_source_layer: None, .. }` or `QsaSparseAttention`
-    /// - `q_proj.weight`, `k_proj.weight`, `v_proj.weight` all exist in `self` as 2D GGML matrices
-    ///   with identical `GgmlType` (`is_mmvq_mmq_weight()`) and `in_features == cfg.hidden_size`.
-    ///
-    /// Copies raw quantized payloads `[Q; K; V]` via D2D `copy_into` (stripping each individual
-    /// `GGML_MATRIX_ROW_PADDING` tail and appending ONE zeroed tail at the end) and immediately
-    /// drops the 3 separate matrices so steady-state VRAM overhead is <= 0 bytes.
-    /// Returns the number of fused QKV layers.
-    pub fn fuse_qkv_projections(&mut self, ctx: &StepCtx, cfg: &QwenLmConfig) -> Result<usize> {
-        if cfg.use_qkv_bias {
-            return Ok(0);
+    /// Look up a validated 3D stacked plain (`F32`/`Fp16`/`Bf16`) MoE weight `[E, rows, cols]`.
+    pub fn get_plain_moe_stack(
+        &self,
+        key: &str,
+        expected_experts: usize,
+        expected_rows: usize,
+        expected_cols: usize,
+    ) -> Result<Option<&Tensor>> {
+        let Some(entry) = self.weights.get(key) else {
+            return Ok(None);
+        };
+        let LoadedWeightFormat::Plain { .. } = entry.format else {
+            return Ok(None);
+        };
+        if entry.logical_shape != [expected_experts, expected_rows, expected_cols] {
+            return Err(Error::Weights(format!(
+                "GgmlWeightBank {key:?} plain MoE stack {:?} != expected [{expected_experts}, {expected_rows}, {expected_cols}]",
+                entry.logical_shape
+            )));
         }
+        Ok(Some(&entry.tensor))
+    }
+
+    /// Look up a validated 2D plain (`F32`/`Fp16`/`Bf16`) matrix `[expected_rows, expected_cols]`.
+    pub fn get_plain_matrix(
+        &self,
+        key: &str,
+        expected_rows: usize,
+        expected_cols: usize,
+    ) -> Result<Option<&Tensor>> {
+        let Some(entry) = self.weights.get(key) else {
+            return Ok(None);
+        };
+        let LoadedWeightFormat::Plain { .. } = entry.format else {
+            return Ok(None);
+        };
+        if entry.logical_shape != [expected_rows, expected_cols] {
+            return Err(Error::Weights(format!(
+                "GgmlWeightBank {key:?} plain matrix {:?} != expected [{expected_rows}, {expected_cols}]",
+                entry.logical_shape
+            )));
+        }
+        Ok(Some(&entry.tensor))
+    }
+
+    /// Stack multiple contiguous 2D GGML matrices sharing identical `GgmlType` and `in_features == cols`
+    /// into ONE row-concatenated persistent matrix `dst_key`, immediately dropping the source keys
+    /// so steady-state VRAM overhead is `<= 0` bytes.
+    fn fuse_ggml_row_stack(
+        &mut self,
+        ctx: &StepCtx,
+        src_keys: &[String],
+        dst_key: String,
+        cols: usize,
+    ) -> Result<bool> {
+        if src_keys.len() < 2 {
+            return Ok(false);
+        }
+        if self.weights.contains_key(&dst_key) {
+            return Ok(true);
+        }
+        let mut first_quant: Option<(GgmlQuant, GgmlType)> = None;
+        let mut row_counts = Vec::with_capacity(src_keys.len());
+        for k in src_keys {
+            let Some(w) = self.weights.get(k) else {
+                return Ok(false);
+            };
+            let LoadedWeightFormat::Ggml {
+                quant, ggml_type, ..
+            } = w.format
+            else {
+                return Ok(false);
+            };
+            if !ggml_type.is_mmvq_mmq_weight()
+                || w.logical_shape.len() != 2
+                || w.logical_shape[1] != cols
+                || w.logical_shape[0] == 0
+            {
+                return Ok(false);
+            }
+            if let Some((_, expected_ty)) = first_quant {
+                if ggml_type != expected_ty {
+                    return Ok(false);
+                }
+            } else {
+                first_quant = Some((quant, ggml_type));
+            }
+            row_counts.push(w.logical_shape[0]);
+        }
+        let Some((quant, ggml_type)) = first_quant else {
+            return Ok(false);
+        };
+        let row_bytes = ggml_type.row_bytes(cols)?;
+        let total_rows: usize = row_counts.iter().sum();
+        let total_data = total_rows * row_bytes;
+        let device_len = total_data + GGML_MATRIX_ROW_PADDING;
+
+        let fused_dev = ctx.alloc_persistent([device_len], DType::U8)?;
+        {
+            let mut offset = 0usize;
+            for (k, &rows) in src_keys.iter().zip(&row_counts) {
+                let data_len = rows * row_bytes;
+                let src_t = &self.weights[k].tensor;
+                let mut dst_slice = fused_dev.narrow(0, offset, data_len)?;
+                copy_into(ctx, &src_t.narrow(0, 0, data_len)?, &mut dst_slice)?;
+                offset += data_len;
+            }
+            let zeros = Tensor::from_host_bytes(
+                vec![0u8; GGML_MATRIX_ROW_PADDING],
+                [GGML_MATRIX_ROW_PADDING],
+                DType::U8,
+            )?;
+            let mut dst_tail = fused_dev.narrow(0, total_data, GGML_MATRIX_ROW_PADDING)?;
+            copy_into(ctx, &zeros, &mut dst_tail)?;
+        }
+
+        for k in src_keys {
+            self.weights.remove(k);
+        }
+
+        let placement = GgmlPlacement {
+            quant,
+            row_elements: cols as u64,
+            row_bytes: row_bytes as u64,
+            total_rows: total_rows as u64,
+            data_bytes: total_data as u64,
+            zeroed_tail_bytes: GGML_MATRIX_ROW_PADDING as u64,
+            alloc_bytes: device_len as u64,
+            moe_experts: None,
+        };
+        self.weights.insert(
+            dst_key.clone(),
+            LoadedWeight {
+                key: dst_key,
+                logical_shape: vec![total_rows, cols],
+                format: LoadedWeightFormat::Ggml {
+                    quant,
+                    ggml_type,
+                    placement,
+                },
+                tensor: fused_dev,
+                scale: None,
+                scale_2: None,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Stack two contiguous 2D plain (`F32`/`Fp16`/`Bf16`) matrices sharing identical `DType` and
+    /// `in_features == cols` into ONE row-concatenated persistent matrix `dst_key`, keeping
+    /// originals intact if needed or dropping them cleanly (`<= 0` steady-state VRAM overhead).
+    fn fuse_plain_row_stack(
+        &mut self,
+        ctx: &StepCtx,
+        src_keys: &[String],
+        dst_key: String,
+        cols: usize,
+    ) -> Result<bool> {
+        if src_keys.len() < 2 {
+            return Ok(false);
+        }
+        if self.weights.contains_key(&dst_key) {
+            return Ok(true);
+        }
+        let mut first_dt: Option<DType> = None;
+        let mut row_counts = Vec::with_capacity(src_keys.len());
+        for k in src_keys {
+            let Some(w) = self.weights.get(k) else {
+                return Ok(false);
+            };
+            let LoadedWeightFormat::Plain { dtype } = w.format else {
+                return Ok(false);
+            };
+            if !matches!(dtype, DType::F32 | DType::Fp16 | DType::Bf16)
+                || w.logical_shape.len() != 2
+                || w.logical_shape[1] != cols
+                || w.logical_shape[0] == 0
+            {
+                return Ok(false);
+            }
+            if let Some(expected_dt) = first_dt {
+                if dtype != expected_dt {
+                    return Ok(false);
+                }
+            } else {
+                first_dt = Some(dtype);
+            }
+            row_counts.push(w.logical_shape[0]);
+        }
+        let Some(dtype) = first_dt else {
+            return Ok(false);
+        };
+        let total_rows: usize = row_counts.iter().sum();
+        let fused_dev = ctx.alloc_persistent([total_rows, cols], dtype)?;
+        {
+            let mut row_off = 0usize;
+            for (k, &rows) in src_keys.iter().zip(&row_counts) {
+                let src_t = &self.weights[k].tensor;
+                let mut dst_slice = fused_dev.narrow(0, row_off, rows)?;
+                copy_into(ctx, src_t, &mut dst_slice)?;
+                row_off += rows;
+            }
+        }
+        self.register_plain_tensor(dst_key, vec![total_rows, cols], fused_dev)?;
+        Ok(true)
+    }
+
+    /// Fuse contiguous 2D input projections across BOTH Full/QSA attention layers AND hybrid Gated
+    /// DeltaNet (`GDN`) layers (`cr-401` M2E / M2F):
+    /// - Full / QSA Attention (`!cfg.use_qkv_bias`, owned KV):
+    ///   - `q_proj + k_proj + v_proj` -> `self_attn.qkv_proj.weight` (identical GGML type), OR
+    ///   - `q_proj + k_proj` -> `self_attn.qk_proj.weight` when `v_proj` uses a different quant
+    ///     (common in real `Q4_K_M` checkpoints where `q/k` are `Q4_K` and `v` is `Q6_K`!).
+    /// - Gated DeltaNet (`GDN`, 30/40 layers in `qwen4-35b-a3b`):
+    ///   - `in_proj_qkv + in_proj_z + in_proj_a + in_proj_b` -> `linear_attn.in_proj_qkvzab.weight`
+    ///     when all 4 share GGML type, OR
+    ///   - `in_proj_qkv + in_proj_z` -> `linear_attn.in_proj_qkvz.weight` AND
+    ///     `in_proj_a + in_proj_b` -> `linear_attn.in_proj_ab.weight` (GGML or plain float!).
+    ///
+    /// Returns the number of fused attention + GDN layers.
+    pub fn fuse_qkv_projections(&mut self, ctx: &StepCtx, cfg: &QwenLmConfig) -> Result<usize> {
         let d = cfg.hidden_size;
         let mut fused = 0usize;
         for (layer_idx, attn) in cfg.layer_attention.iter().enumerate() {
-            let eligible = matches!(
-                attn,
+            match attn {
                 LayerAttentionKind::FullAttention {
                     shared_kv_source_layer: None,
                     ..
-                } | LayerAttentionKind::QsaSparseAttention { .. }
-            );
-            if !eligible {
-                continue;
-            }
-            let sa = format!("model.layers.{layer_idx}.self_attn");
-            let qkv_key = format!("{sa}.qkv_proj.weight");
-            if self.weights.contains_key(&qkv_key) {
-                fused += 1;
-                continue;
-            }
-            let q_key = format!("{sa}.q_proj.weight");
-            let k_key = format!("{sa}.k_proj.weight");
-            let v_key = format!("{sa}.v_proj.weight");
-
-            let meta_opt = (|| -> Option<(GgmlQuant, GgmlType, usize, usize, usize)> {
-                let qw = self.weights.get(&q_key)?;
-                let kw = self.weights.get(&k_key)?;
-                let vw = self.weights.get(&v_key)?;
-                let LoadedWeightFormat::Ggml {
-                    quant: q_quant,
-                    ggml_type: q_type,
+                }
+                | LayerAttentionKind::QsaSparseAttention { .. } => {
+                    if cfg.use_qkv_bias {
+                        continue;
+                    }
+                    let sa = format!("model.layers.{layer_idx}.self_attn");
+                    let q_key = format!("{sa}.q_proj.weight");
+                    let k_key = format!("{sa}.k_proj.weight");
+                    let v_key = format!("{sa}.v_proj.weight");
+                    let fused_layer = self.fuse_ggml_row_stack(
+                        ctx,
+                        &[q_key.clone(), k_key.clone(), v_key],
+                        format!("{sa}.qkv_proj.weight"),
+                        d,
+                    )? || self.fuse_ggml_row_stack(
+                        ctx,
+                        &[q_key, k_key],
+                        format!("{sa}.qk_proj.weight"),
+                        d,
+                    )?;
+                    if fused_layer {
+                        fused += 1;
+                    }
+                }
+                LayerAttentionKind::GatedDeltaNet { .. } => {
+                    let la = format!("model.layers.{layer_idx}.linear_attn");
+                    let qkv_key = format!("{la}.in_proj_qkv.weight");
+                    let z_key = format!("{la}.in_proj_z.weight");
+                    let a_key = format!("{la}.in_proj_a.weight");
+                    let b_key = format!("{la}.in_proj_b.weight");
+                    if self.fuse_ggml_row_stack(
+                        ctx,
+                        &[
+                            qkv_key.clone(),
+                            z_key.clone(),
+                            a_key.clone(),
+                            b_key.clone(),
+                        ],
+                        format!("{la}.in_proj_qkvzab.weight"),
+                        d,
+                    )? {
+                        fused += 1;
+                    } else {
+                        let fused_qkvz = self.fuse_ggml_row_stack(
+                            ctx,
+                            &[qkv_key, z_key],
+                            format!("{la}.in_proj_qkvz.weight"),
+                            d,
+                        )?;
+                        let fused_ab = self.fuse_ggml_row_stack(
+                            ctx,
+                            &[a_key.clone(), b_key.clone()],
+                            format!("{la}.in_proj_ab.weight"),
+                            d,
+                        )? || self.fuse_plain_row_stack(
+                            ctx,
+                            &[a_key, b_key],
+                            format!("{la}.in_proj_ab.weight"),
+                            d,
+                        )?;
+                        if fused_qkvz || fused_ab {
+                            fused += 1;
+                        }
+                    }
+                }
+                LayerAttentionKind::FullAttention {
+                    shared_kv_source_layer: Some(_),
                     ..
-                } = qw.format
-                else {
-                    return None;
-                };
-                let LoadedWeightFormat::Ggml {
-                    ggml_type: k_type, ..
-                } = kw.format
-                else {
-                    return None;
-                };
-                let LoadedWeightFormat::Ggml {
-                    ggml_type: v_type, ..
-                } = vw.format
-                else {
-                    return None;
-                };
-                if q_type != k_type || q_type != v_type || !q_type.is_mmvq_mmq_weight() {
-                    return None;
-                }
-                if qw.logical_shape.len() != 2
-                    || kw.logical_shape.len() != 2
-                    || vw.logical_shape.len() != 2
-                {
-                    return None;
-                }
-                if qw.logical_shape[1] != d || kw.logical_shape[1] != d || vw.logical_shape[1] != d {
-                    return None;
-                }
-                let q_rows = qw.logical_shape[0];
-                let k_rows = kw.logical_shape[0];
-                let v_rows = vw.logical_shape[0];
-                if q_rows == 0 || k_rows == 0 || v_rows == 0 {
-                    return None;
-                }
-                Some((q_quant, q_type, q_rows, k_rows, v_rows))
-            })();
-
-            let Some((quant, ggml_type, q_rows, k_rows, v_rows)) = meta_opt else {
-                continue;
-            };
-            let row_bytes = ggml_type.row_bytes(d)?;
-            let q_data = q_rows * row_bytes;
-            let k_data = k_rows * row_bytes;
-            let v_data = v_rows * row_bytes;
-            let total_rows = q_rows + k_rows + v_rows;
-            let total_data = q_data + k_data + v_data;
-            let device_len = total_data + GGML_MATRIX_ROW_PADDING;
-
-            let fused_dev = ctx.alloc_persistent([device_len], DType::U8)?;
-            {
-                let q_t = &self.weights[&q_key].tensor;
-                let k_t = &self.weights[&k_key].tensor;
-                let v_t = &self.weights[&v_key].tensor;
-                let mut dst_q = fused_dev.narrow(0, 0, q_data)?;
-                copy_into(ctx, &q_t.narrow(0, 0, q_data)?, &mut dst_q)?;
-                let mut dst_k = fused_dev.narrow(0, q_data, k_data)?;
-                copy_into(ctx, &k_t.narrow(0, 0, k_data)?, &mut dst_k)?;
-                let mut dst_v = fused_dev.narrow(0, q_data + k_data, v_data)?;
-                copy_into(ctx, &v_t.narrow(0, 0, v_data)?, &mut dst_v)?;
-                let zeros = Tensor::from_host_bytes(
-                    vec![0u8; GGML_MATRIX_ROW_PADDING],
-                    [GGML_MATRIX_ROW_PADDING],
-                    DType::U8,
-                )?;
-                let mut dst_tail = fused_dev.narrow(0, total_data, GGML_MATRIX_ROW_PADDING)?;
-                copy_into(ctx, &zeros, &mut dst_tail)?;
+                } => {}
             }
-
-            // Drop the 3 separate matrices immediately so peak extra VRAM stays bounded to 1 layer.
-            self.weights.remove(&q_key);
-            self.weights.remove(&k_key);
-            self.weights.remove(&v_key);
-
-            let placement = GgmlPlacement {
-                quant,
-                row_elements: d as u64,
-                row_bytes: row_bytes as u64,
-                total_rows: total_rows as u64,
-                data_bytes: total_data as u64,
-                zeroed_tail_bytes: GGML_MATRIX_ROW_PADDING as u64,
-                alloc_bytes: device_len as u64,
-                moe_experts: None,
-            };
-            self.weights.insert(
-                qkv_key.clone(),
-                LoadedWeight {
-                    key: qkv_key,
-                    logical_shape: vec![total_rows, d],
-                    format: LoadedWeightFormat::Ggml {
-                        quant,
-                        ggml_type,
-                        placement,
-                    },
-                    tensor: fused_dev,
-                    scale: None,
-                    scale_2: None,
-                },
-            );
-            fused += 1;
         }
         Ok(fused)
     }
 
-    /// Count how many layers currently have fused `{sa}.qkv_proj.weight` GGML weights loaded.
+    /// Count how many layers currently have fused attention (`qkv_proj` / `qk_proj`) or fused GDN
+    /// (`in_proj_qkvzab` / `in_proj_qkvz` / `in_proj_ab`) weights loaded.
     pub fn fused_qkv_layer_count(&self, cfg: &QwenLmConfig) -> usize {
         (0..cfg.num_hidden_layers)
             .filter(|&i| {
                 self.weights
                     .contains_key(&format!("model.layers.{i}.self_attn.qkv_proj.weight"))
+                    || self
+                        .weights
+                        .contains_key(&format!("model.layers.{i}.self_attn.qk_proj.weight"))
+                    || self
+                        .weights
+                        .contains_key(&format!("model.layers.{i}.linear_attn.in_proj_qkvzab.weight"))
+                    || self
+                        .weights
+                        .contains_key(&format!("model.layers.{i}.linear_attn.in_proj_qkvz.weight"))
+                    || self
+                        .weights
+                        .contains_key(&format!("model.layers.{i}.linear_attn.in_proj_ab.weight"))
             })
             .count()
     }
@@ -1339,6 +1741,10 @@ pub struct DecodeGraphBuffers {
     pub d_qsa_mask_f16: Option<Tensor>,
     /// Pre-step uploaded PLE multi-head hash rows (`I32 [batch_m, num_heads]`).
     pub d_ple_hash_rows: Option<Tensor>,
+    /// Pre-step staged PLE rows (`F32 [batch_m * num_heads, d_ple]`) for `MemoryRegime::HostPle`
+    /// (`cr-421`): allows giant 13.4 GiB PLE tables to remain in pageable host RAM while keeping
+    /// the entire decode token inside ONE unbroken 1-segment CUDA graph!
+    pub d_ple_staged_rows: Option<Tensor>,
     /// Persistent PLE dilated Conv1d history (`F32 [d_ple, hist_w]`), shared across batch widths.
     pub d_ple_conv_history: Option<Tensor>,
     /// Backup PLE dilated Conv1d history (`F32 [d_ple, hist_w]`) for atomic MTP GPU rollback.
@@ -1448,7 +1854,20 @@ impl DecodeGraphBuffers {
         let d_seq_len = d_step_meta.narrow(0, batch_m * 5, n_seqs)?;
         let d_hidden = ctx.alloc_persistent([batch_m, d], DType::F32)?;
         let d_norm = ctx.alloc_persistent([batch_m, d], DType::F32)?;
-        let q8_bytes = batch_m * GgmlType::q8_1_row_bytes(max_k);
+        let moe_q8_bytes = cfg
+            .layer_ffn
+            .iter()
+            .filter_map(|f| match *f {
+                LayerFfnKind::MoeSwiGlu {
+                    top_k,
+                    expert_intermediate_size,
+                    ..
+                } => Some(batch_m * top_k * GgmlType::q8_1_row_bytes(expert_intermediate_size)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let q8_bytes = (batch_m * GgmlType::q8_1_row_bytes(max_k)).max(moe_q8_bytes);
         let d_act_q8_1 = ctx.alloc_persistent([q8_bytes], DType::U8)?;
         let d_logits = ctx.alloc_persistent([batch_m, cfg.vocab_size], DType::F32)?;
         let d_argmax_id = ctx.alloc_persistent([1], DType::I32)?;
@@ -1608,10 +2027,14 @@ impl DecodeGraphBuffers {
         } else {
             None
         };
-        let d_ple_hash_rows = if let Some(ref ple) = cfg.ple {
-            Some(ctx.alloc_persistent([batch_m, ple.num_heads.max(1)], DType::I32)?)
+        let (d_ple_hash_rows, d_ple_staged_rows) = if let Some(ref ple) = cfg.ple {
+            let nh = ple.num_heads.max(1);
+            (
+                Some(ctx.alloc_persistent([batch_m, nh], DType::I32)?),
+                Some(ctx.alloc_persistent([batch_m * nh, ple.embd_dim], DType::F32)?),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let mut fp = FNV_OFFSET;
@@ -1646,6 +2069,9 @@ impl DecodeGraphBuffers {
         if let Some(ref hr) = d_ple_hash_rows {
             fp = fnv_mix_u64(fp, persistent_id(hr)?);
         }
+        if let Some(ref sr) = d_ple_staged_rows {
+            fp = fnv_mix_u64(fp, persistent_id(sr)?);
+        }
         if let Some(ref ph) = d_ple_conv_history {
             fp = fnv_mix_u64(fp, persistent_id(ph)?);
         }
@@ -1676,6 +2102,7 @@ impl DecodeGraphBuffers {
             d_qsa_pooled_keys,
             d_qsa_mask_f16,
             d_ple_hash_rows,
+            d_ple_staged_rows,
             d_ple_conv_history,
             d_ple_conv_history_backup,
             va_fingerprint: fp,
@@ -1811,6 +2238,24 @@ impl DecodeGraphBuffers {
         }
         let host = Tensor::from_host_bytes(bytes, [self.batch_m, num_heads], DType::I32)?;
         copy_into(ctx, &host, dst)
+    }
+
+    /// Stage active host-resident PLE rows (`MemoryRegime::HostPle`, `cr-421`) into fixed-VA
+    /// `d_ple_staged_rows` (`F32 [batch_m * num_heads, d_ple]`) and write identity row indices into
+    /// `d_ple_hash_rows` ahead of whole-token 1-segment CUDA graph replay.
+    pub fn upload_ple_staged_rows(
+        &mut self,
+        ctx: &StepCtx,
+        host_ple: &HostPleTable,
+        hash_rows: &[Vec<usize>],
+    ) -> Result<()> {
+        let (Some(ref mut staged_dst), Some(ref mut hash_dst)) = (
+            self.d_ple_staged_rows.as_mut(),
+            self.d_ple_hash_rows.as_mut(),
+        ) else {
+            return Ok(());
+        };
+        host_ple.stage_for_decode_step(ctx, hash_rows, staged_dst, hash_dst)
     }
 }
 
@@ -1965,6 +2410,53 @@ fn decode_linear_proj_into(
     copy_into(ctx, &out_f32, dst_f32)
 }
 
+/// Zero-copy decode linear projection returning an FP32 `[m, out_features]` tensor directly
+/// (avoids extra D2D `copy_into` when the weight is plain `F32`/`Fp16`/`Bf16` such as GDN
+/// `in_proj_a`/`in_proj_b` or MoE `shared_expert_gate`).
+fn decode_linear_proj(
+    ctx: &StepCtx,
+    bank: Option<&GgmlWeightBank>,
+    key: &str,
+    fallback: &Linear,
+    x_f32: &Tensor,
+    x_q8_1: &Tensor,
+    fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<Tensor> {
+    let m = x_f32.dim(0)?;
+    if ctx.engine().is_cuda()
+        && has_ggml_ops(ctx)
+        && let Some(b) = bank
+        && let Some((w_u8, w_type, _)) =
+            b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
+    {
+        let mut dst_f32 = ctx.alloc([m, fallback.out_features], DType::F32)?;
+        let has_fusion = fusion.is_some();
+        ggml_mmvq_into(
+            ctx,
+            w_u8,
+            w_type,
+            x_q8_1,
+            &mut dst_f32,
+            fallback.out_features,
+            fallback.in_features,
+            m,
+            fusion,
+        )?;
+        if !has_fusion
+            && let Some(ref bias) = fallback.bias
+        {
+            add_bias_2d_in_place(ctx, &mut dst_f32, bias.as_tensor())?;
+        }
+        return Ok(dst_f32);
+    }
+    let out = linear_forward_match_weight_dtype(ctx, fallback, x_f32)?;
+    if out.dtype() == DType::F32 {
+        Ok(out)
+    } else {
+        to_dtype(ctx, &out, DType::F32)
+    }
+}
+
 /// Execute CUDA GGML quantized prefill hidden states (`M >= 1`, optimized for `M > 8` via
 /// `ggml_get_rows` + `ggml_mmq` + `ggml_rope_mrope` + `ggml_kv_scatter` + cuDNN FlashAttention +
 /// `ggml_ssm_conv` + `gdn_decay_gate` + `ggml_gdn_step` chunked Tensor Core MMA prefill +
@@ -1981,6 +2473,7 @@ pub fn prefill_hidden_states_cuda(
 ) -> Result<Vec<Tensor>> {
     prefill_cuda_impl(
         ctx, model, bank, token_ids, max_layers, 0, true, None, None, None, None, None, None, None,
+        None, None,
     )
 }
 
@@ -2001,6 +2494,8 @@ fn prefill_into_device_kv_cuda(
     qsa_pooled_keys: &mut [Tensor],
     ple_conv_history: Option<&mut Tensor>,
     ple_window: Option<&PleTokenWindow>,
+    host_ple: Option<&HostPleTable>,
+    streamed: Option<&mut StreamedExpertRuntime>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     ctx.scope(|s| {
         let layers = prefill_cuda_impl(
@@ -2018,6 +2513,8 @@ fn prefill_into_device_kv_cuda(
             Some(qsa_pooled_keys),
             ple_conv_history,
             ple_window,
+            host_ple,
+            streamed,
         )?;
         let last_h = layers
             .last()
@@ -2066,6 +2563,8 @@ fn prefill_cuda_impl(
     mut qsa_pooled_keys: Option<&mut [Tensor]>,
     mut ple_conv_history: Option<&mut Tensor>,
     ple_window: Option<&PleTokenWindow>,
+    host_ple: Option<&HostPleTable>,
+    mut streamed: Option<&mut StreamedExpertRuntime>,
 ) -> Result<Vec<Tensor>> {
     let seq_len = token_ids.len();
     let d = model.config.hidden_size;
@@ -2082,29 +2581,36 @@ fn prefill_cuda_impl(
     }
     let pos_dev = ctx.from_host_i32(&pos_data, [seq_len * 4])?;
 
-    // Precompute PLE hash rows ONCE for the entire prompt if PLE is active.
-    let ple_hash_dev: Option<Tensor> = if let Some(ref ple_cfg) = model.config.ple {
-        let win = ple_window.cloned().unwrap_or_else(|| {
-            PleTokenWindow::new(
-                ple_cfg.ngram_size,
-                ple_cfg.num_heads,
-                ple_cfg.table_rows,
-                ple_cfg.eos_token_id,
-                ple_cfg.image_token_id,
-            )
-        });
-        let rows = win.hash_candidates(token_ids);
-        let num_heads = ple_cfg.num_heads.max(1);
-        let mut flat = Vec::with_capacity(seq_len * num_heads);
-        for r in &rows {
-            for &idx in r {
-                flat.push(idx as i32);
+    // Precompute PLE hash rows ONCE for the entire prompt if PLE is active; under
+    // `MemoryRegime::HostPle`, deduplicate & upload ONLY the unique prompt rows to GPU!
+    let (ple_staged_table_dev, ple_hash_dev): (Option<Tensor>, Option<Tensor>) =
+        if let Some(ref ple_cfg) = model.config.ple {
+            let win = ple_window.cloned().unwrap_or_else(|| {
+                PleTokenWindow::new(
+                    ple_cfg.ngram_size,
+                    ple_cfg.num_heads,
+                    ple_cfg.table_rows,
+                    ple_cfg.eos_token_id,
+                    ple_cfg.image_token_id,
+                )
+            });
+            let rows = win.hash_candidates(token_ids);
+            if let Some(hp) = host_ple.or_else(|| bank.host_ple()) {
+                let (tbl, idx) = hp.stage_unique_for_prefill(ctx, &rows)?;
+                (Some(tbl), Some(idx))
+            } else {
+                let num_heads = ple_cfg.num_heads.max(1);
+                let mut flat = Vec::with_capacity(seq_len * num_heads);
+                for r in &rows {
+                    for &idx in r {
+                        flat.push(idx as i32);
+                    }
+                }
+                (None, Some(ctx.from_host_i32(&flat, [seq_len, num_heads])?))
             }
-        }
-        Some(ctx.from_host_i32(&flat, [seq_len, num_heads])?)
-    } else {
-        None
-    };
+        } else {
+            (None, None)
+        };
     let last_ple_layer = model
         .layers
         .iter()
@@ -2142,7 +2648,8 @@ fn prefill_cuda_impl(
                          ple_h: &mut Option<&mut Tensor>,
                          sh_kv: &mut [Option<(Tensor, Tensor)>],
                          g_idx: &mut usize,
-                         q_idx: &mut usize|
+                         q_idx: &mut usize,
+                         rt_opt: &mut Option<&mut StreamedExpertRuntime>|
          -> Result<()> {
             let x_norm = rms_norm_match_weight_dtype(s, &layer.input_layernorm, h_buf)?;
             let x_2d = x_norm.view([seq_len, d])?;
@@ -2220,10 +2727,14 @@ fn prefill_cuda_impl(
             };
             add_in_place(s, h_buf, &attn_resid)?;
 
-            // GPU-native Qwen4Exp PLE injection during prefill (zero host round-trip!).
+            // GPU-native Qwen4Exp PLE injection during prefill (supports both GPU-resident PLE and
+            // `MemoryRegime::HostPle` unique-row staged GPU tables with zero OOM!).
+            let ple_table_ref = ple_staged_table_dev
+                .as_ref()
+                .or_else(|| model.ple_table.as_ref().map(|t| t.as_tensor()));
             if let (Some(ple_cfg), Some(ple_table), Some(ple_proj), Some(hash_dev)) = (
                 &model.config.ple,
-                &model.ple_table,
+                ple_table_ref,
                 &layer.ple_proj,
                 &ple_hash_dev,
             ) {
@@ -2234,7 +2745,7 @@ fn prefill_cuda_impl(
                     let mut next_hist = s.alloc_like(hist_ref)?;
                     ple_gather_conv_f32(
                         s,
-                        ple_table.as_tensor(),
+                        ple_table,
                         hash_dev,
                         ple_proj.conv_weight.as_tensor(),
                         Some(hist_ref),
@@ -2247,7 +2758,7 @@ fn prefill_cuda_impl(
                 } else {
                     ple_gather_conv_f32(
                         s,
-                        ple_table.as_tensor(),
+                        ple_table,
                         hash_dev,
                         ple_proj.conv_weight.as_tensor(),
                         ple_h.as_deref(),
@@ -2314,7 +2825,21 @@ fn prefill_cuda_impl(
                     .view([1, seq_len, d])?
                 }
                 DecoderFfn::Moe(moe) => {
-                    forward_moe_dense_or_ggml(s, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?
+                    if let Some(rt) = rt_opt.as_deref_mut() {
+                        forward_moe_streamed_cuda_or_host(
+                            s,
+                            Some(bank),
+                            &prefix,
+                            layer_idx,
+                            moe,
+                            &x_ffn,
+                            seq_len,
+                            d,
+                            rt,
+                        )?
+                    } else {
+                        forward_moe_dense_or_ggml(s, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?
+                    }
                 }
             };
             let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
@@ -2339,6 +2864,7 @@ fn prefill_cuda_impl(
                 &mut shared_kv,
                 &mut gdn_idx,
                 &mut qsa_idx,
+                &mut streamed,
             )?;
         } else {
             // Reclaim all transient per-layer scratch (`q_raw`, `attn`, `gate`/`up`/`act`, MMQ Q8_1)
@@ -2356,6 +2882,7 @@ fn prefill_cuda_impl(
                     &mut shared_kv,
                     &mut gdn_idx,
                     &mut qsa_idx,
+                    &mut streamed,
                 )
             })?;
         }
@@ -2392,7 +2919,7 @@ fn prefill_full_attn_cuda(
     let kv_dim = full.num_kv_heads * full.head_dim;
     let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
 
-    let (q_raw, fused_kv_raw) = if use_cuda_ggml
+    let (q_raw, fused_kv_raw): (Tensor, Option<(Tensor, Tensor)>) = if use_cuda_ggml
         && full.shared_kv_source_layer.is_none()
         && let Some((qkv_u8, qkv_type, _)) =
             bank.get_ggml_matrix(&format!("{sa}.qkv_proj.weight"), q_out_dim + 2 * kv_dim, d)?
@@ -2421,6 +2948,33 @@ fn prefill_full_attn_cuda(
                 contiguous(ctx, &qkv.narrow(1, q_out_dim + kv_dim, kv_dim)?)?,
             )
         };
+        (q_s, Some((k_s, v_s)))
+    } else if use_cuda_ggml
+        && full.shared_kv_source_layer.is_none()
+        && let Some((qk_u8, qk_type, _)) =
+            bank.get_ggml_matrix(&format!("{sa}.qk_proj.weight"), q_out_dim + kv_dim, d)?
+        && let Some(vp) = full.v_proj.as_ref()
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 {
+            to_dtype(ctx, x_2d, DType::Bf16)?
+        } else {
+            x_2d.clone()
+        };
+        let qk_f32 = ggml_mmq(ctx, qk_u8, qk_type, &x_mmq, q_out_dim + kv_dim, d, None)?;
+        let qk = if x_2d.dtype() == DType::F32 {
+            qk_f32
+        } else {
+            to_dtype(ctx, &qk_f32, x_2d.dtype())?
+        };
+        let (q_s, k_s) = if seq_len == 1 {
+            (qk.narrow(1, 0, q_out_dim)?, qk.narrow(1, q_out_dim, kv_dim)?)
+        } else {
+            (
+                contiguous(ctx, &qk.narrow(1, 0, q_out_dim)?)?,
+                contiguous(ctx, &qk.narrow(1, q_out_dim, kv_dim)?)?,
+            )
+        };
+        let v_s = prefill_linear_proj(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d)?;
         (q_s, Some((k_s, v_s)))
     } else {
         (
@@ -2593,22 +3147,108 @@ fn prefill_gdn_cuda(
     {
         let la = format!("{layer_prefix}.linear_attn");
         let x_2d = x_norm.view([seq_len, d])?;
-        let qkv = prefill_linear_proj(ctx, Some(bank), &format!("{la}.in_proj_qkv.weight"), &gdn.qkv_proj, &x_2d)?;
-        let z = prefill_linear_proj(ctx, Some(bank), &format!("{la}.in_proj_z.weight"), &gdn.z_proj, &x_2d)?;
-        let a = prefill_linear_proj(
-            ctx,
-            Some(bank),
-            &format!("{la}.in_proj_a.weight"),
-            &gdn.a_proj,
-            &x_2d,
-        )?;
-        let b = prefill_linear_proj(
-            ctx,
-            Some(bank),
-            &format!("{la}.in_proj_b.weight"),
-            &gdn.b_proj,
-            &x_2d,
-        )?;
+        let val_dim = gdn.spec.value_dim();
+        let x_mmq = if x_2d.dtype() == DType::Fp16 {
+            to_dtype(ctx, &x_2d, DType::Bf16)?
+        } else {
+            x_2d.clone()
+        };
+        let (qkv, z, a, b) = if let Some((w_u8, w_type, _)) = bank.get_ggml_matrix(
+            &format!("{la}.in_proj_qkvzab.weight"),
+            qkv_dim + val_dim + 2 * hv,
+            d,
+        )? {
+            let fused_f32 = ggml_mmq(ctx, w_u8, w_type, &x_mmq, qkv_dim + val_dim + 2 * hv, d, None)?;
+            let slice_col = |off: usize, len: usize| -> Result<Tensor> {
+                if seq_len == 1 {
+                    fused_f32.narrow(1, off, len)
+                } else {
+                    contiguous(ctx, &fused_f32.narrow(1, off, len)?)
+                }
+            };
+            (
+                slice_col(0, qkv_dim)?,
+                slice_col(qkv_dim, val_dim)?,
+                slice_col(qkv_dim + val_dim, hv)?,
+                slice_col(qkv_dim + val_dim + hv, hv)?,
+            )
+        } else {
+            let (qkv, z) = if let Some((w_u8, w_type, _)) =
+                bank.get_ggml_matrix(&format!("{la}.in_proj_qkvz.weight"), qkv_dim + val_dim, d)?
+            {
+                let qkvz_f32 = ggml_mmq(ctx, w_u8, w_type, &x_mmq, qkv_dim + val_dim, d, None)?;
+                if seq_len == 1 {
+                    (qkvz_f32.narrow(1, 0, qkv_dim)?, qkvz_f32.narrow(1, qkv_dim, val_dim)?)
+                } else {
+                    (
+                        contiguous(ctx, &qkvz_f32.narrow(1, 0, qkv_dim)?)?,
+                        contiguous(ctx, &qkvz_f32.narrow(1, qkv_dim, val_dim)?)?,
+                    )
+                }
+            } else {
+                (
+                    prefill_linear_proj(
+                        ctx,
+                        Some(bank),
+                        &format!("{la}.in_proj_qkv.weight"),
+                        &gdn.qkv_proj,
+                        &x_2d,
+                    )?,
+                    prefill_linear_proj(
+                        ctx,
+                        Some(bank),
+                        &format!("{la}.in_proj_z.weight"),
+                        &gdn.z_proj,
+                        &x_2d,
+                    )?,
+                )
+            };
+            let (a, b) = if let Some((w_u8, w_type, _)) =
+                bank.get_ggml_matrix(&format!("{la}.in_proj_ab.weight"), 2 * hv, d)?
+            {
+                let ab_f32 = ggml_mmq(ctx, w_u8, w_type, &x_mmq, 2 * hv, d, None)?;
+                if seq_len == 1 {
+                    (ab_f32.narrow(1, 0, hv)?, ab_f32.narrow(1, hv, hv)?)
+                } else {
+                    (
+                        contiguous(ctx, &ab_f32.narrow(1, 0, hv)?)?,
+                        contiguous(ctx, &ab_f32.narrow(1, hv, hv)?)?,
+                    )
+                }
+            } else if let Some(w_plain) =
+                bank.get_plain_matrix(&format!("{la}.in_proj_ab.weight"), 2 * hv, d)?
+            {
+                let x_f32 = to_dtype(ctx, &x_2d, DType::F32)?;
+                let w_f32 = to_dtype(ctx, w_plain, DType::F32)?;
+                let ab_f32 = strassen::nn::bmm_nt_f32(ctx, &x_f32, &w_f32)?;
+                if seq_len == 1 {
+                    (ab_f32.narrow(1, 0, hv)?, ab_f32.narrow(1, hv, hv)?)
+                } else {
+                    (
+                        contiguous(ctx, &ab_f32.narrow(1, 0, hv)?)?,
+                        contiguous(ctx, &ab_f32.narrow(1, hv, hv)?)?,
+                    )
+                }
+            } else {
+                (
+                    prefill_linear_proj(
+                        ctx,
+                        Some(bank),
+                        &format!("{la}.in_proj_a.weight"),
+                        &gdn.a_proj,
+                        &x_2d,
+                    )?,
+                    prefill_linear_proj(
+                        ctx,
+                        Some(bank),
+                        &format!("{la}.in_proj_b.weight"),
+                        &gdn.b_proj,
+                        &x_2d,
+                    )?,
+                )
+            };
+            (qkv, z, a, b)
+        };
 
         let qkv_f32 = to_dtype(ctx, &qkv, DType::F32)?;
         let conv_w_f32 = to_dtype(ctx, gdn.conv1d_weight.as_tensor(), DType::F32)?;
@@ -2720,14 +3360,29 @@ fn forward_moe_dense_or_ggml(
     hidden: usize,
 ) -> Result<Tensor> {
     let x_2d = x.view([seq_len, hidden])?;
-    let routing = moe_route_topk(ctx, &x_2d, &moe.router_weight, moe.top_k)?;
+    let n_experts = moe.experts.len();
+    let inter = moe.experts[0].gate_proj.out_features;
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let routing = if use_cuda_ggml
+        && let Some(b) = bank
+        && let Some((rw_u8, rw_type, _)) =
+            b.get_ggml_matrix(&format!("{layer_prefix}.mlp.gate.weight"), n_experts, hidden)?
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 {
+            to_dtype(ctx, &x_2d, DType::Bf16)?
+        } else {
+            x_2d.clone()
+        };
+        let logits_f32 = ggml_mmq(ctx, rw_u8, rw_type, &x_mmq, n_experts, hidden, None)?;
+        let logits_host = ctx.to_host_f32(&logits_f32)?;
+        moe_routing_from_fp32_logits(&logits_host, seq_len, n_experts, moe.top_k)?
+    } else {
+        moe_route_topk(ctx, &x_2d, &moe.router_weight, moe.top_k)?
+    };
     let total_assignments = routing.sorted_token_indices.len();
     let gathered = moe_gather_rows(ctx, &x_2d, &routing.sorted_token_indices)?;
     let expert_outputs = ctx.alloc([total_assignments, hidden], x.dtype())?;
 
-    let n_experts = moe.experts.len();
-    let inter = moe.experts[0].gate_proj.out_features;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
     let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
     let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
     let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
@@ -2750,6 +3405,18 @@ fn forward_moe_dense_or_ggml(
             (u_u8, u_type, u_moe.expert_stride_bytes as usize),
             (dn_u8, dn_type, dn_moe.expert_stride_bytes as usize),
         ))
+    } else {
+        None
+    };
+    let stacked_plain = if stacked_ggml.is_none()
+        && let Some(b) = bank
+        && let (Some(g_t), Some(u_t), Some(dn_t)) = (
+            b.get_plain_moe_stack(&gate_stack, n_experts, inter, hidden)?,
+            b.get_plain_moe_stack(&up_stack, n_experts, inter, hidden)?,
+            b.get_plain_moe_stack(&down_stack, n_experts, hidden, inter)?,
+        )
+    {
+        Some((g_t, u_t, dn_t))
     } else {
         None
     };
@@ -2776,6 +3443,21 @@ fn forward_moe_dense_or_ggml(
             let up = ggml_mmq(ctx, &u_w, u_type, &x_mmq, inter, hidden, None)?;
             let act = swiglu_split(ctx, &gate, &up)?;
             let out_f32 = ggml_mmq(ctx, &dn_w, dn_type, &act, hidden, inter, None)?;
+            if x.dtype() == DType::F32 {
+                out_f32
+            } else {
+                to_dtype(ctx, &out_f32, x.dtype())?
+            }
+        } else if let Some((g_stack, u_stack, dn_stack)) = stacked_plain {
+            let x_f32 = to_dtype(ctx, &slice_in, DType::F32)?;
+            let g_w = to_dtype(ctx, &g_stack.narrow(0, e, 1)?.view([inter, hidden])?, DType::F32)?;
+            let u_w = to_dtype(ctx, &u_stack.narrow(0, e, 1)?.view([inter, hidden])?, DType::F32)?;
+            let dn_w =
+                to_dtype(ctx, &dn_stack.narrow(0, e, 1)?.view([hidden, inter])?, DType::F32)?;
+            let gate = strassen::nn::bmm_nt_f32(ctx, &x_f32, &g_w)?;
+            let up = strassen::nn::bmm_nt_f32(ctx, &x_f32, &u_w)?;
+            let act = swiglu_split(ctx, &gate, &up)?;
+            let out_f32 = strassen::nn::bmm_nt_f32(ctx, &act, &dn_w)?;
             if x.dtype() == DType::F32 {
                 out_f32
             } else {
@@ -2846,6 +3528,129 @@ fn forward_moe_dense_or_ggml(
             add_in_place(ctx, &mut combined, &shared_out)?;
         }
     }
+    combined.view([1, seq_len, hidden])
+}
+
+/// Prefill MoE execution under [`MemoryRegime::StreamedExperts`]: executes Segment A (router +
+/// explicit host ID readback), materializes active experts in chunks strictly bounded by the
+/// `varena` LRU slot capacity (safe even when `seq_len` activates more experts than fit at once!),
+/// and executes Segment B (routed expert projections + weighted combine + resident shared expert).
+#[allow(clippy::too_many_arguments)]
+fn forward_moe_streamed_cuda_or_host(
+    ctx: &StepCtx,
+    bank: Option<&GgmlWeightBank>,
+    layer_prefix: &str,
+    layer_idx: usize,
+    moe: &MoeMlpLayer,
+    x: &Tensor,
+    seq_len: usize,
+    hidden: usize,
+    rt: &mut StreamedExpertRuntime,
+) -> Result<Tensor> {
+    let x_2d = x.view([seq_len, hidden])?;
+    let n_experts = moe.experts.len();
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let routing = if use_cuda_ggml
+        && let Some(b) = bank
+        && let Some((rw_u8, rw_type, _)) =
+            b.get_ggml_matrix(&format!("{layer_prefix}.mlp.gate.weight"), n_experts, hidden)?
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 {
+            to_dtype(ctx, &x_2d, DType::Bf16)?
+        } else {
+            x_2d.clone()
+        };
+        let logits_f32 = ggml_mmq(ctx, rw_u8, rw_type, &x_mmq, n_experts, hidden, None)?;
+        let logits_host = ctx.to_host_f32(&logits_f32)?;
+        moe_routing_from_fp32_logits(&logits_host, seq_len, n_experts, moe.top_k)?
+    } else {
+        moe_route_topk(ctx, &x_2d, &moe.router_weight, moe.top_k)?
+    };
+    let active_experts = routing.active_experts();
+    rt.record_segment_boundary();
+
+    let total_assignments = routing.sorted_token_indices.len();
+    let gathered = moe_gather_rows(ctx, &x_2d, &routing.sorted_token_indices)?;
+    let expert_outputs = ctx.alloc([total_assignments, hidden], x.dtype())?;
+    let chunk_cap = rt.stats().max_slots_capacity.max(1);
+
+    for chunk in active_experts.chunks(chunk_cap) {
+        let slot_map = rt.materialize_layer_experts(ctx, layer_idx, chunk)?;
+        for &e in chunk {
+            let count = routing.counts[e];
+            let offset = routing.offsets[e];
+            let slice_in = contiguous(ctx, &gathered.narrow(0, offset, count)?)?;
+            let exp_f32 = rt.execute_materialized_slot(ctx, slot_map[&e], &slice_in)?;
+            let exp_out = if x.dtype() == DType::F32 {
+                exp_f32
+            } else {
+                to_dtype(ctx, &exp_f32, x.dtype())?
+            };
+            let mut dst_slice = expert_outputs.narrow(0, offset, count)?;
+            copy_into(ctx, &exp_out, &mut dst_slice)?;
+        }
+    }
+
+    let mut combined = moe_combine_scatter_add(ctx, &expert_outputs, &routing)?;
+    if let Some(ref shared) = moe.shared_expert {
+        let sp = format!("{layer_prefix}.mlp.shared_expert");
+        let gate = prefill_linear_proj(
+            ctx,
+            bank,
+            &format!("{sp}.gate_proj.weight"),
+            &shared.gate_proj,
+            &x_2d,
+        )?;
+        let up = prefill_linear_proj(
+            ctx,
+            bank,
+            &format!("{sp}.up_proj.weight"),
+            &shared.up_proj,
+            &x_2d,
+        )?;
+        let act = if shared.use_geglu {
+            let g = gelu_tanh(ctx, &gate)?;
+            mul(ctx, &g, &up)?
+        } else {
+            swiglu_split(ctx, &gate, &up)?
+        };
+        let shared_out = prefill_linear_proj(
+            ctx,
+            bank,
+            &format!("{sp}.down_proj.weight"),
+            &shared.down_proj,
+            &act,
+        )?;
+        if let Some(ref sgate) = moe.shared_expert_gate {
+            let sg_raw = prefill_linear_proj(
+                ctx,
+                bank,
+                &format!("{layer_prefix}.mlp.shared_expert_gate.weight"),
+                sgate,
+                &x_2d,
+            )?;
+            let sg_f32 = to_dtype(ctx, &sg_raw, DType::F32)?;
+            let sg_w = unary(ctx, &sg_f32, UnaryOp::Sigmoid)?;
+            let sh_f32 = to_dtype(ctx, &shared_out, DType::F32)?;
+            let mut gated_f32 = ctx.alloc([seq_len, hidden], DType::F32)?;
+            moe_weighted_sum_f32(
+                ctx,
+                &sh_f32.view([seq_len, 1, hidden])?,
+                &sg_w,
+                &mut gated_f32,
+                false,
+            )?;
+            let gated_cast = if combined.dtype() == DType::F32 {
+                gated_f32
+            } else {
+                to_dtype(ctx, &gated_f32, combined.dtype())?
+            };
+            add_in_place(ctx, &mut combined, &gated_cast)?;
+        } else {
+            add_in_place(ctx, &mut combined, &shared_out)?;
+        }
+    }
+    rt.record_segment_boundary();
     combined.view([1, seq_len, hidden])
 }
 
@@ -2969,6 +3774,17 @@ fn layer_attn_needs_fp32_norm(
             {
                 return Ok(false);
             }
+            if has_owned_kv
+                && let Some(vp) = &full.v_proj
+                && bank
+                    .get_ggml_matrix(&format!("{sa}.qk_proj.weight"), q_out + kv_out, d)?
+                    .is_some()
+                && bank
+                    .get_ggml_matrix(&format!("{sa}.v_proj.weight"), vp.out_features, d)?
+                    .is_some()
+            {
+                return Ok(false);
+            }
             let q_ok = bank
                 .get_ggml_matrix(&format!("{sa}.q_proj.weight"), q_out, d)?
                 .is_some();
@@ -3000,9 +3816,24 @@ fn layer_attn_needs_fp32_norm(
                     .get_ggml_matrix(&format!("{sa}.indexer_k_proj.weight"), qsa.indexer_dim, d)?
                     .is_some();
             let qkv_fused_ok = has_owned_kv
-                && bank
+                && (bank
                     .get_ggml_matrix(&format!("{sa}.qkv_proj.weight"), q_out + 2 * kv_out, d)?
-                    .is_some();
+                    .is_some()
+                    || (full.v_proj.as_ref().is_some_and(|vp| {
+                        bank.get_ggml_matrix(&format!("{sa}.qk_proj.weight"), q_out + kv_out, d)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                            && bank
+                                .get_ggml_matrix(
+                                    &format!("{sa}.v_proj.weight"),
+                                    vp.out_features,
+                                    d,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                    })));
             if qkv_fused_ok {
                 return Ok(!idx_ok);
             }
@@ -3024,35 +3855,38 @@ fn layer_attn_needs_fp32_norm(
         }
         DecoderAttention::GatedDeltaNet(gdn) => {
             let la = format!("{lp}.linear_attn");
-            let all_ggml = bank
+            let qkv_out = gdn.qkv_proj.out_features;
+            let z_out = gdn.z_proj.out_features;
+            let hv = gdn.a_proj.out_features;
+            if bank
                 .get_ggml_matrix(
-                    &format!("{la}.in_proj_qkv.weight"),
-                    gdn.qkv_proj.out_features,
+                    &format!("{la}.in_proj_qkvzab.weight"),
+                    qkv_out + z_out + 2 * hv,
                     d,
                 )?
                 .is_some()
-                && bank
-                    .get_ggml_matrix(
-                        &format!("{la}.in_proj_z.weight"),
-                        gdn.z_proj.out_features,
-                        d,
-                    )?
+            {
+                return Ok(false);
+            }
+            let qkvz_ggml = bank
+                .get_ggml_matrix(&format!("{la}.in_proj_qkvz.weight"), qkv_out + z_out, d)?
+                .is_some()
+                || (bank
+                    .get_ggml_matrix(&format!("{la}.in_proj_qkv.weight"), qkv_out, d)?
                     .is_some()
-                && bank
-                    .get_ggml_matrix(
-                        &format!("{la}.in_proj_a.weight"),
-                        gdn.a_proj.out_features,
-                        d,
-                    )?
+                    && bank
+                        .get_ggml_matrix(&format!("{la}.in_proj_z.weight"), z_out, d)?
+                        .is_some());
+            let ab_ggml = bank
+                .get_ggml_matrix(&format!("{la}.in_proj_ab.weight"), 2 * hv, d)?
+                .is_some()
+                || (bank
+                    .get_ggml_matrix(&format!("{la}.in_proj_a.weight"), hv, d)?
                     .is_some()
-                && bank
-                    .get_ggml_matrix(
-                        &format!("{la}.in_proj_b.weight"),
-                        gdn.b_proj.out_features,
-                        d,
-                    )?
-                    .is_some();
-            Ok(!all_ggml)
+                    && bank
+                        .get_ggml_matrix(&format!("{la}.in_proj_b.weight"), hv, d)?
+                        .is_some());
+            Ok(!(qkvz_ggml && ab_ggml))
         }
     }
 }
@@ -3079,7 +3913,30 @@ fn layer_ffn_needs_fp32_norm(
                 .is_some();
             Ok(!(g_ok && u_ok))
         }
-        DecoderFfn::Moe(_) => Ok(true),
+        DecoderFfn::Moe(moe) => {
+            let n_exp = moe.experts.len();
+            let router_ggml = bank
+                .get_ggml_matrix(&format!("{lp}.mlp.gate.weight"), n_exp, d)?
+                .is_some();
+            let shared_ok = if let Some(ref shared) = moe.shared_expert {
+                let sp = format!("{lp}.mlp.shared_expert");
+                let s_inter = shared.gate_proj.out_features;
+                bank.get_ggml_matrix(&format!("{sp}.gate_proj.weight"), s_inter, d)?
+                    .is_some()
+                    && bank
+                        .get_ggml_matrix(&format!("{sp}.up_proj.weight"), s_inter, d)?
+                        .is_some()
+            } else {
+                true
+            };
+            let sgate_ok = if moe.shared_expert_gate.is_some() {
+                bank.get_ggml_matrix(&format!("{lp}.mlp.shared_expert_gate.weight"), 1, d)?
+                    .is_some()
+            } else {
+                true
+            };
+            Ok(!(router_ggml && shared_ok && sgate_ok))
+        }
     }
 }
 
@@ -3097,7 +3954,7 @@ pub fn record_cuda_whole_token_decode_graph(
     kv_cache: &mut DeviceKvCache,
     bufs: &mut DecodeGraphBuffers,
 ) -> Result<()> {
-    record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv_cache, bufs, None)
+    record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv_cache, bufs, None, None)
 }
 
 fn record_cuda_whole_token_decode_graph_inner(
@@ -3106,6 +3963,7 @@ fn record_cuda_whole_token_decode_graph_inner(
     bank: &GgmlWeightBank,
     kv_cache: &mut DeviceKvCache,
     bufs: &mut DecodeGraphBuffers,
+    mut streamed: Option<&mut StreamedExpertRuntime>,
     mut prof: Option<&mut DecodeStageProfile>,
 ) -> Result<()> {
     let m = bufs.batch_m;
@@ -3176,10 +4034,11 @@ fn record_cuda_whole_token_decode_graph_inner(
         }
 
         let has_ple_on_layer = model.config.ple.is_some()
-            && model.ple_table.is_some()
+            && (bank.has_host_ple() || model.ple_table.is_some())
             && layer.ple_proj.is_some()
             && bufs.d_ple_hash_rows.is_some();
-        let ffn_need_fp32_norm = layer_ffn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml)?;
+        let ffn_need_fp32_norm = streamed.is_some()
+            || layer_ffn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml)?;
         let fused_post_attn = if use_cuda_ggml
             && layer.post_attn_out_norm.is_none()
             && !has_ple_on_layer
@@ -3242,21 +4101,28 @@ fn record_cuda_whole_token_decode_graph_inner(
             }
         }
 
-        // Optional GPU-native Qwen4Exp PLE injection inside the single monolithic CUDA graph!
+        // Optional GPU-native Qwen4Exp PLE injection inside the single monolithic CUDA graph
+        // (supports both resident GPU PLE and `MemoryRegime::HostPle` fixed-VA staged rows!).
+        let ple_table_opt = if bank.has_host_ple() {
+            bufs.d_ple_staged_rows.as_ref()
+        } else {
+            model.ple_table.as_ref().map(|t| t.as_tensor())
+        };
         if let (Some(ple_cfg), Some(ple_table), Some(ple_proj)) =
-            (&model.config.ple, &model.ple_table, &layer.ple_proj)
+            (&model.config.ple, ple_table_opt, &layer.ple_proj)
             && let Some(ref hash_rows) = bufs.d_ple_hash_rows
         {
             let is_last_ple = last_ple_layer == Some(layer_idx);
             let d_ple = ple_cfg.embd_dim;
             let hash_rows = hash_rows.clone();
+            let ple_table = ple_table.clone();
             ctx.scope(|s| {
                 let mut conved = s.alloc([m, d_ple], DType::F32)?;
                 if is_last_ple && let Some(ref mut hist_ref) = bufs.d_ple_conv_history {
                     let mut next_hist = s.alloc_like(hist_ref)?;
                     ple_gather_conv_f32(
                         s,
-                        ple_table.as_tensor(),
+                        &ple_table,
                         &hash_rows,
                         ple_proj.conv_weight.as_tensor(),
                         Some(hist_ref),
@@ -3269,7 +4135,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                 } else {
                     ple_gather_conv_f32(
                         s,
-                        ple_table.as_tensor(),
+                        &ple_table,
                         &hash_rows,
                         ple_proj.conv_weight.as_tensor(),
                         bufs.d_ple_conv_history.as_ref(),
@@ -3482,16 +4348,31 @@ fn record_cuda_whole_token_decode_graph_inner(
                     }
                 }
                 DecoderFfn::Moe(moe) => {
-                    did_fuse_next = decode_moe_graph_layer(
-                        s,
-                        bank,
-                        &lp,
-                        moe,
-                        layer.post_ffn_out_norm.as_ref(),
-                        fused_post_ffn,
-                        bufs,
-                        prof.as_deref_mut(),
-                    )?;
+                    if let Some(rt) = streamed.as_deref_mut() {
+                        did_fuse_next = decode_moe_streamed_cuda_layer(
+                            s,
+                            bank,
+                            &lp,
+                            layer_idx,
+                            moe,
+                            layer.post_ffn_out_norm.as_ref(),
+                            fused_post_ffn,
+                            bufs,
+                            rt,
+                            prof.as_deref_mut(),
+                        )?;
+                    } else {
+                        did_fuse_next = decode_moe_graph_layer(
+                            s,
+                            bank,
+                            &lp,
+                            moe,
+                            layer.post_ffn_out_norm.as_ref(),
+                            fused_post_ffn,
+                            bufs,
+                            prof.as_deref_mut(),
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -3555,7 +4436,11 @@ fn record_cuda_whole_token_decode_graph_inner(
             })?;
         }
         Ok(())
-    })
+    })?;
+    if let Some(rt) = streamed {
+        rt.record_tail_segment();
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3669,6 +4554,49 @@ fn decode_full_attn_graph_layer(
                             contiguous(s, &qkv_raw.narrow(1, q_out_dim + kv_dim, kv_dim)?)?,
                         )
                     };
+                    Ok((q_s, Some((k_s, v_s))))
+                } else if use_cuda_ggml
+                    && has_owned_kv
+                    && let Some((qk_u8, qk_type, _)) = bank.get_ggml_matrix(
+                        &format!("{sa}.qk_proj.weight"),
+                        q_out_dim + kv_dim,
+                        d,
+                    )?
+                    && let Some(vp) = &full.v_proj
+                {
+                    // Mixed-precision Q4_K_M fusion (`q`+`k` fused `mmvq`, separate `v` `mmvq` e.g. Q6_K).
+                    let mut qk_raw = s.alloc([m, q_out_dim + kv_dim], DType::F32)?;
+                    ggml_mmvq_into(
+                        s,
+                        qk_u8,
+                        qk_type,
+                        &bufs.d_act_q8_1,
+                        &mut qk_raw,
+                        q_out_dim + kv_dim,
+                        d,
+                        m,
+                        None,
+                    )?;
+                    let (q_s, k_s) = if m == 1 {
+                        (
+                            qk_raw.narrow(1, 0, q_out_dim)?,
+                            qk_raw.narrow(1, q_out_dim, kv_dim)?,
+                        )
+                    } else {
+                        (
+                            contiguous(s, &qk_raw.narrow(1, 0, q_out_dim)?)?,
+                            contiguous(s, &qk_raw.narrow(1, q_out_dim, kv_dim)?)?,
+                        )
+                    };
+                    let v_s = decode_linear_proj(
+                        s,
+                        Some(bank),
+                        &format!("{sa}.v_proj.weight"),
+                        vp,
+                        &bufs.d_norm,
+                        &bufs.d_act_q8_1,
+                        None,
+                    )?;
                     Ok((q_s, Some((k_s, v_s))))
                 } else {
                     let mut q_buf = s.alloc([m, q_out_dim], DType::F32)?;
@@ -3939,52 +4867,140 @@ fn decode_gdn_graph_layer(
     // GPU `gdn_decay_gate` (`g` + `beta`) -> `ggml_gdn_step` -> gated head RMSNorm -> O-proj ->
     // fused `add_rms_norm_q8_1` (or residual add)! ZERO `ctx.no_graph` escapes!
     ctx.scope(|s| {
-        let mut qkv = s.alloc([m, qkv_dim], DType::F32)?;
-        let mut z = s.alloc([m, val_dim], DType::F32)?;
-        let mut a = s.alloc([m, hv], DType::F32)?;
-        let mut b = s.alloc([m, hv], DType::F32)?;
-        time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.qkv_mmvq_us), || {
-            decode_linear_proj_into(
-                s,
-                Some(bank),
-                &format!("{la}.in_proj_qkv.weight"),
-                &gdn.qkv_proj,
-                &bufs.d_norm,
-                &bufs.d_act_q8_1,
-                &mut qkv,
-                None,
-            )?;
-            decode_linear_proj_into(
-                s,
-                Some(bank),
-                &format!("{la}.in_proj_z.weight"),
-                &gdn.z_proj,
-                &bufs.d_norm,
-                &bufs.d_act_q8_1,
-                &mut z,
-                None,
-            )?;
-            decode_linear_proj_into(
-                s,
-                Some(bank),
-                &format!("{la}.in_proj_a.weight"),
-                &gdn.a_proj,
-                &bufs.d_norm,
-                &bufs.d_act_q8_1,
-                &mut a,
-                None,
-            )?;
-            decode_linear_proj_into(
-                s,
-                Some(bank),
-                &format!("{la}.in_proj_b.weight"),
-                &gdn.b_proj,
-                &bufs.d_norm,
-                &bufs.d_act_q8_1,
-                &mut b,
-                None,
-            )
-        })?;
+        let (qkv, z, a, b) = time_decode_stage(
+            s,
+            prof.as_deref_mut().map(|p| &mut p.qkv_mmvq_us),
+            || -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+                let slice_cols = |mat: &Tensor, off: usize, len: usize| -> Result<Tensor> {
+                    if m == 1 {
+                        mat.narrow(1, off, len)
+                    } else {
+                        contiguous(s, &mat.narrow(1, off, len)?)
+                    }
+                };
+                if use_cuda_ggml
+                    && let Some((w_u8, w_type, _)) = bank.get_ggml_matrix(
+                        &format!("{la}.in_proj_qkvzab.weight"),
+                        qkv_dim + val_dim + 2 * hv,
+                        d,
+                    )?
+                {
+                    let mut fused = s.alloc([m, qkv_dim + val_dim + 2 * hv], DType::F32)?;
+                    ggml_mmvq_into(
+                        s,
+                        w_u8,
+                        w_type,
+                        &bufs.d_act_q8_1,
+                        &mut fused,
+                        qkv_dim + val_dim + 2 * hv,
+                        d,
+                        m,
+                        None,
+                    )?;
+                    return Ok((
+                        slice_cols(&fused, 0, qkv_dim)?,
+                        slice_cols(&fused, qkv_dim, val_dim)?,
+                        slice_cols(&fused, qkv_dim + val_dim, hv)?,
+                        slice_cols(&fused, qkv_dim + val_dim + hv, hv)?,
+                    ));
+                }
+                let (qkv_t, z_t) = if use_cuda_ggml
+                    && let Some((w_u8, w_type, _)) = bank.get_ggml_matrix(
+                        &format!("{la}.in_proj_qkvz.weight"),
+                        qkv_dim + val_dim,
+                        d,
+                    )?
+                {
+                    let mut qkvz = s.alloc([m, qkv_dim + val_dim], DType::F32)?;
+                    ggml_mmvq_into(
+                        s,
+                        w_u8,
+                        w_type,
+                        &bufs.d_act_q8_1,
+                        &mut qkvz,
+                        qkv_dim + val_dim,
+                        d,
+                        m,
+                        None,
+                    )?;
+                    (
+                        slice_cols(&qkvz, 0, qkv_dim)?,
+                        slice_cols(&qkvz, qkv_dim, val_dim)?,
+                    )
+                } else {
+                    (
+                        decode_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{la}.in_proj_qkv.weight"),
+                            &gdn.qkv_proj,
+                            &bufs.d_norm,
+                            &bufs.d_act_q8_1,
+                            None,
+                        )?,
+                        decode_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{la}.in_proj_z.weight"),
+                            &gdn.z_proj,
+                            &bufs.d_norm,
+                            &bufs.d_act_q8_1,
+                            None,
+                        )?,
+                    )
+                };
+                let (a_t, b_t) = if use_cuda_ggml
+                    && let Some((w_u8, w_type, _)) =
+                        bank.get_ggml_matrix(&format!("{la}.in_proj_ab.weight"), 2 * hv, d)?
+                {
+                    let mut ab = s.alloc([m, 2 * hv], DType::F32)?;
+                    ggml_mmvq_into(
+                        s,
+                        w_u8,
+                        w_type,
+                        &bufs.d_act_q8_1,
+                        &mut ab,
+                        2 * hv,
+                        d,
+                        m,
+                        None,
+                    )?;
+                    (slice_cols(&ab, 0, hv)?, slice_cols(&ab, hv, hv)?)
+                } else if let Some(w_plain) =
+                    bank.get_plain_matrix(&format!("{la}.in_proj_ab.weight"), 2 * hv, d)?
+                {
+                    let w_f32 = if w_plain.dtype() == DType::F32 {
+                        w_plain.clone()
+                    } else {
+                        to_dtype(s, w_plain, DType::F32)?
+                    };
+                    let ab = strassen::nn::bmm_nt_f32(s, &bufs.d_norm, &w_f32)?;
+                    (slice_cols(&ab, 0, hv)?, slice_cols(&ab, hv, hv)?)
+                } else {
+                    (
+                        decode_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{la}.in_proj_a.weight"),
+                            &gdn.a_proj,
+                            &bufs.d_norm,
+                            &bufs.d_act_q8_1,
+                            None,
+                        )?,
+                        decode_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{la}.in_proj_b.weight"),
+                            &gdn.b_proj,
+                            &bufs.d_norm,
+                            &bufs.d_act_q8_1,
+                            None,
+                        )?,
+                    )
+                };
+                Ok((qkv_t, z_t, a_t, b_t))
+            },
+        )?;
 
         let mut gdn_dst = s.alloc([1, m, hv, dv], DType::F32)?;
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.fattn_vec_us), || {
@@ -4167,11 +5183,19 @@ fn decode_moe_graph_layer(
     let mut acc = ctx.alloc([m, d], DType::F32)?;
     let mut have_acc = false;
 
-    time_decode_stage(
+    // Phase 1: Execute ALL projections that consume `bufs.d_act_q8_1` / `bufs.d_norm` FIRST
+    // (router -> topk_moe, routed gate+up SwiGLU, shared gate+up SwiGLU, shared expert gate)
+    // so Phase 2 can quantize routed & shared down_proj inputs in-place into fixed-VA
+    // `bufs.d_act_q8_1` with ZERO scratch allocations and ZERO redundant `copy_into`!
+    let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
+    let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
+    let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
+
+    let (ids_topk_opt, routed_act_and_down, shared_act_and_gate) = time_decode_stage(
         ctx,
         prof.as_deref_mut().map(|p| &mut p.ffn_gate_up_swiglu_us),
         || {
-            // Router logits `d_norm @ router_weight^T` -> `ggml_topk_moe` -> `ggml_moe_mmvq_into` (`mul_mat_id`).
+            // 1a. Router logits -> `ggml_topk_moe` (no redundant `copy_into` when router is F32!).
             let router_key = format!("{layer_prefix}.mlp.gate.weight");
             if use_cuda_ggml
                 && let Some((rw_u8, rw_type, _)) = bank.get_ggml_matrix(&router_key, n_experts, d)?
@@ -4187,20 +5211,25 @@ fn decode_moe_graph_layer(
                     m,
                     None,
                 )?;
-            } else {
-                let w_router = to_dtype(ctx, moe.router_weight.as_tensor(), DType::F32)?;
-                let logits_t = strassen::nn::bmm_nt_f32(ctx, &bufs.d_norm, &w_router)?;
-                copy_into(ctx, &logits_t, moe_logits)?;
-            }
-            if use_cuda_ggml {
                 let tcfg = GgmlTopkMoeConfig::softmax_topk(m, n_experts, top_k);
                 ggml_topk_moe(ctx, moe_logits, None, moe_weights, moe_ids, &tcfg)?;
+            } else {
+                let w_router = if moe.router_weight.dtype == DType::F32 {
+                    moe.router_weight.as_tensor().clone()
+                } else {
+                    to_dtype(ctx, moe.router_weight.as_tensor(), DType::F32)?
+                };
+                let logits_t = strassen::nn::bmm_nt_f32(ctx, &bufs.d_norm, &w_router)?;
+                if use_cuda_ggml {
+                    let tcfg = GgmlTopkMoeConfig::softmax_topk(m, n_experts, top_k);
+                    ggml_topk_moe(ctx, &logits_t, None, moe_weights, moe_ids, &tcfg)?;
+                } else {
+                    copy_into(ctx, &logits_t, moe_logits)?;
+                }
             }
 
-            let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
-            let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
-            let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
-            if use_cuda_ggml
+            // 1b. Routed experts `gate+up` fused SwiGLU (zero-copy `ids_topk` when `m == 1`!).
+            let (ids_topk_opt, routed_act_and_down) = if use_cuda_ggml
                 && let (
                     Some((g_u8, g_type, _)),
                     Some((u_u8, u_type, _)),
@@ -4211,7 +5240,11 @@ fn decode_moe_graph_layer(
                     bank.get_ggml_moe_stack(&down_stack, n_experts, d, inter)?,
                 )
             {
-                let ids_topk = contiguous(ctx, &moe_ids.narrow(1, 0, top_k)?)?;
+                let ids_topk = if m == 1 {
+                    moe_ids.narrow(1, 0, top_k)?
+                } else {
+                    contiguous(ctx, &moe_ids.narrow(1, 0, top_k)?)?
+                };
                 let act = if m == 1 && g_type == u_type {
                     let mut fused_act = ctx.alloc([m, top_k, inter], DType::F32)?;
                     let fusion = GgmlMmvqFusion {
@@ -4276,36 +5309,16 @@ fn decode_moe_graph_layer(
                         &up_out.view([m * top_k, inter])?,
                     )?
                 };
-                let act_q8 = strassen::nn::ggml_quantize_q8_1(ctx, &act)?;
-                let mut down_out = ctx.alloc([m, top_k, d], DType::F32)?;
-                ggml_moe_mmvq_into(
-                    ctx,
-                    dn_u8,
-                    dn_type,
-                    &act_q8,
-                    &ids_topk,
-                    &mut down_out,
-                    n_experts,
-                    d,
-                    inter,
-                    m,
-                    top_k,
-                    top_k,
-                    None,
-                )?;
-                moe_weighted_sum_f32(ctx, &down_out, moe_weights, &mut acc, false)?;
-                have_acc = true;
-            } else if !use_cuda_ggml {
-                let down_zero = ctx.alloc([m, top_k, d], DType::F32)?;
-                moe_weighted_sum_f32(ctx, &down_zero, moe_weights, &mut acc, false)?;
-                have_acc = true;
-            }
+                (Some(ids_topk), Some((act, dn_u8, dn_type)))
+            } else {
+                (None, None)
+            };
 
-            if let Some(ref shared) = moe.shared_expert {
+            // 1c. Shared expert `gate+up` + optional `shared_expert_gate` (all read `d_act_q8_1`/`d_norm`).
+            let shared_act_and_gate = if let Some(ref shared) = moe.shared_expert {
                 let sp = format!("{layer_prefix}.mlp.shared_expert");
                 let s_inter = shared.gate_proj.out_features;
-                let mut s_act = ctx.alloc([m, s_inter], DType::F32)?;
-                if use_cuda_ggml
+                let s_act = if use_cuda_ggml
                     && m == 1
                     && shared.gate_proj.bias.is_none()
                     && shared.up_proj.bias.is_none()
@@ -4326,77 +5339,123 @@ fn decode_moe_graph_layer(
                         },
                         glu_limit: 0.0,
                     };
-                    decode_linear_proj_into(
+                    decode_linear_proj(
                         ctx,
                         Some(bank),
                         &format!("{sp}.up_proj.weight"),
                         &shared.up_proj,
                         &bufs.d_norm,
                         &bufs.d_act_q8_1,
-                        &mut s_act,
                         Some(fusion),
-                    )?;
+                    )?
                 } else {
-                    let mut sg = ctx.alloc([m, s_inter], DType::F32)?;
-                    let mut su = ctx.alloc([m, s_inter], DType::F32)?;
-                    decode_linear_proj_into(
+                    let sg = decode_linear_proj(
                         ctx,
                         Some(bank),
                         &format!("{sp}.gate_proj.weight"),
                         &shared.gate_proj,
                         &bufs.d_norm,
                         &bufs.d_act_q8_1,
-                        &mut sg,
                         None,
                     )?;
-                    decode_linear_proj_into(
+                    let su = decode_linear_proj(
                         ctx,
                         Some(bank),
                         &format!("{sp}.up_proj.weight"),
                         &shared.up_proj,
                         &bufs.d_norm,
                         &bufs.d_act_q8_1,
-                        &mut su,
                         None,
                     )?;
-                    let glu = if shared.use_geglu {
+                    if shared.use_geglu {
                         let g = gelu_tanh(ctx, &sg)?;
                         mul(ctx, &g, &su)?
                     } else {
                         swiglu_split(ctx, &sg, &su)?
-                    };
-                    copy_into(ctx, &glu, &mut s_act)?;
-                }
-                let s_act_q8 = if use_cuda_ggml {
-                    Some(strassen::nn::ggml_quantize_q8_1(ctx, &s_act)?)
-                } else {
-                    None
+                    }
                 };
-                let mut s_out = ctx.alloc([m, d], DType::F32)?;
-                decode_linear_proj_into(
-                    ctx,
-                    Some(bank),
-                    &format!("{sp}.down_proj.weight"),
-                    &shared.down_proj,
-                    &s_act,
-                    s_act_q8.as_ref().unwrap_or(&bufs.d_act_q8_1),
-                    &mut s_out,
-                    None,
-                )?;
-                if let Some(ref sgate) = moe.shared_expert_gate {
-                    let mut sg_raw = ctx.alloc([m, 1], DType::F32)?;
-                    decode_linear_proj_into(
+                let sgate_w = if let Some(ref sgate) = moe.shared_expert_gate {
+                    let sg_raw = decode_linear_proj(
                         ctx,
                         Some(bank),
                         &format!("{layer_prefix}.mlp.shared_expert_gate.weight"),
                         sgate,
                         &bufs.d_norm,
                         &bufs.d_act_q8_1,
-                        &mut sg_raw,
                         None,
                     )?;
-                    let sg_w = unary(ctx, &sg_raw, UnaryOp::Sigmoid)?;
-                    moe_weighted_sum_f32(ctx, &s_out.view([m, 1, d])?, &sg_w, &mut acc, have_acc)?;
+                    Some(unary(ctx, &sg_raw, UnaryOp::Sigmoid)?)
+                } else {
+                    None
+                };
+                Some((s_act, sgate_w))
+            } else {
+                None
+            };
+
+            Ok((ids_topk_opt, routed_act_and_down, shared_act_and_gate))
+        },
+    )?;
+
+    // Phase 2: Reuse fixed-VA `bufs.d_act_q8_1` in-place for routed & shared `down_proj` + combine!
+    time_decode_stage(
+        ctx,
+        prof.as_deref_mut().map(|p| &mut p.ffn_down_resid_us),
+        || {
+            if let (Some(ids_topk), Some((act, dn_u8, dn_type))) =
+                (ids_topk_opt.as_ref(), routed_act_and_down.as_ref())
+            {
+                ggml_quantize_q8_1_into(ctx, act, &mut bufs.d_act_q8_1)?;
+                let mut down_out = ctx.alloc([m, top_k, d], DType::F32)?;
+                ggml_moe_mmvq_into(
+                    ctx,
+                    dn_u8,
+                    *dn_type,
+                    &bufs.d_act_q8_1,
+                    ids_topk,
+                    &mut down_out,
+                    n_experts,
+                    d,
+                    inter,
+                    m,
+                    top_k,
+                    top_k,
+                    None,
+                )?;
+                moe_weighted_sum_f32(ctx, &down_out, moe_weights, &mut acc, false)?;
+                have_acc = true;
+            } else if !use_cuda_ggml {
+                let down_zero = ctx.alloc([m, top_k, d], DType::F32)?;
+                moe_weighted_sum_f32(ctx, &down_zero, moe_weights, &mut acc, false)?;
+                have_acc = true;
+            }
+
+            if let (Some(shared), Some((s_act, sgate_w))) =
+                (moe.shared_expert.as_ref(), shared_act_and_gate.as_ref())
+            {
+                let sp = format!("{layer_prefix}.mlp.shared_expert");
+                if use_cuda_ggml
+                    && bank
+                        .get_ggml_matrix(
+                            &format!("{sp}.down_proj.weight"),
+                            shared.down_proj.out_features,
+                            shared.down_proj.in_features,
+                        )?
+                        .is_some()
+                {
+                    ggml_quantize_q8_1_into(ctx, s_act, &mut bufs.d_act_q8_1)?;
+                }
+                let s_out = decode_linear_proj(
+                    ctx,
+                    Some(bank),
+                    &format!("{sp}.down_proj.weight"),
+                    &shared.down_proj,
+                    s_act,
+                    &bufs.d_act_q8_1,
+                    None,
+                )?;
+                if let Some(sg_w) = sgate_w {
+                    moe_weighted_sum_f32(ctx, &s_out.view([m, 1, d])?, sg_w, &mut acc, have_acc)?;
                     have_acc = true;
                 } else if have_acc {
                     add_in_place(ctx, &mut acc, &s_out)?;
@@ -4438,6 +5497,178 @@ fn decode_moe_graph_layer(
             }
         })?;
     }
+    Ok(false)
+}
+
+/// Explicit split-at-routing CUDA MoE layer (`MemoryRegime::StreamedExperts`, `cr-417`):
+/// 1. Segment A: router logits -> explicit host readback of active top-k expert IDs.
+/// 2. Materialization: bounded `varena` LRU lookup/streaming via [`StreamedExpertRuntime`].
+/// 3. Segment B: execute materialized expert slots + weighted combine + resident shared expert +
+///    residual add (never falsely claiming 1-segment graph capture!).
+#[allow(clippy::too_many_arguments)]
+fn decode_moe_streamed_cuda_layer(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    layer_prefix: &str,
+    layer_idx: usize,
+    moe: &MoeMlpLayer,
+    post_ffn_out_norm: Option<&RMSNorm>,
+    fused_post_ffn: Option<FusedNextNorm<'_>>,
+    bufs: &mut DecodeGraphBuffers,
+    rt: &mut StreamedExpertRuntime,
+    mut prof: Option<&mut DecodeStageProfile>,
+) -> Result<bool> {
+    let m = bufs.batch_m;
+    let d = moe.router_weight.shape[1];
+    let n_experts = moe.experts.len();
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+
+    // Segment A: router logits + explicit host readback of top-k IDs & weights!
+    let router_key = format!("{layer_prefix}.mlp.gate.weight");
+    let logits_t = if use_cuda_ggml
+        && let Some((rw_u8, rw_type, _)) = bank.get_ggml_matrix(&router_key, n_experts, d)?
+    {
+        let mut out = ctx.alloc([m, n_experts], DType::F32)?;
+        ggml_mmvq_into(
+            ctx,
+            rw_u8,
+            rw_type,
+            &bufs.d_act_q8_1,
+            &mut out,
+            n_experts,
+            d,
+            m,
+            None,
+        )?;
+        out
+    } else {
+        let w_router = if moe.router_weight.dtype == DType::F32 {
+            moe.router_weight.as_tensor().clone()
+        } else {
+            to_dtype(ctx, moe.router_weight.as_tensor(), DType::F32)?
+        };
+        strassen::nn::bmm_nt_f32(ctx, &bufs.d_norm, &w_router)?
+    };
+    let logits_host = ctx.to_host_f32(&logits_t)?;
+    let routing = moe_routing_from_fp32_logits(&logits_host, m, n_experts, moe.top_k)?;
+    let active_experts = routing.active_experts();
+    rt.record_segment_boundary();
+
+    // Materialization: bounded `varena` LRU cache lookup & miss streaming!
+    let chunk_cap = rt.stats().max_slots_capacity.max(1);
+    let total_assignments = routing.sorted_token_indices.len();
+    let gathered = moe_gather_rows(ctx, &bufs.d_norm, &routing.sorted_token_indices)?;
+    let expert_outputs = ctx.alloc([total_assignments, d], DType::F32)?;
+
+    // Segment B: run materialized experts + weighted combine + resident shared expert.
+    for chunk in active_experts.chunks(chunk_cap) {
+        let slot_map = rt.materialize_layer_experts(ctx, layer_idx, chunk)?;
+        for &e in chunk {
+            let count = routing.counts[e];
+            let offset = routing.offsets[e];
+            let slice_in = contiguous(ctx, &gathered.narrow(0, offset, count)?)?;
+            let exp_out = rt.execute_materialized_slot(ctx, slot_map[&e], &slice_in)?;
+            let mut dst_slice = expert_outputs.narrow(0, offset, count)?;
+            copy_into(ctx, &exp_out, &mut dst_slice)?;
+        }
+    }
+
+    let mut acc = moe_combine_scatter_add(ctx, &expert_outputs, &routing)?;
+    if let Some(ref shared) = moe.shared_expert {
+        let sp = format!("{layer_prefix}.mlp.shared_expert");
+        let sg = decode_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{sp}.gate_proj.weight"),
+            &shared.gate_proj,
+            &bufs.d_norm,
+            &bufs.d_act_q8_1,
+            None,
+        )?;
+        let su = decode_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{sp}.up_proj.weight"),
+            &shared.up_proj,
+            &bufs.d_norm,
+            &bufs.d_act_q8_1,
+            None,
+        )?;
+        let s_act = if shared.use_geglu {
+            let g = gelu_tanh(ctx, &sg)?;
+            mul(ctx, &g, &su)?
+        } else {
+            swiglu_split(ctx, &sg, &su)?
+        };
+        let sgate_w = if let Some(ref sgate) = moe.shared_expert_gate {
+            let sg_raw = decode_linear_proj(
+                ctx,
+                Some(bank),
+                &format!("{layer_prefix}.mlp.shared_expert_gate.weight"),
+                sgate,
+                &bufs.d_norm,
+                &bufs.d_act_q8_1,
+                None,
+            )?;
+            Some(unary(ctx, &sg_raw, UnaryOp::Sigmoid)?)
+        } else {
+            None
+        };
+        if use_cuda_ggml
+            && bank
+                .get_ggml_matrix(
+                    &format!("{sp}.down_proj.weight"),
+                    shared.down_proj.out_features,
+                    shared.down_proj.in_features,
+                )?
+                .is_some()
+        {
+            ggml_quantize_q8_1_into(ctx, &s_act, &mut bufs.d_act_q8_1)?;
+        }
+        let s_out = decode_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{sp}.down_proj.weight"),
+            &shared.down_proj,
+            &s_act,
+            &bufs.d_act_q8_1,
+            None,
+        )?;
+        if let Some(sg_w) = sgate_w {
+            moe_weighted_sum_f32(ctx, &s_out.view([m, 1, d])?, &sg_w, &mut acc, true)?;
+        } else {
+            add_in_place(ctx, &mut acc, &s_out)?;
+        }
+    }
+    rt.record_segment_boundary();
+
+    if let Some(fnext) = fused_post_ffn {
+        time_decode_stage(ctx, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
+            ggml_add_rms_norm_q8_1_into(
+                ctx,
+                &mut bufs.d_hidden,
+                &acc,
+                fnext.norm.weight.as_ref().map(|w| w.as_tensor()),
+                fnext.norm.eps,
+                fnext.norm.zero_center,
+                &mut bufs.d_act_q8_1,
+                if fnext.need_fp32_norm {
+                    Some(&mut bufs.d_norm)
+                } else {
+                    None
+                },
+            )
+        })?;
+        return Ok(true);
+    }
+    time_decode_stage(ctx, prof.map(|p| &mut p.ffn_down_resid_us), || {
+        if let Some(pn) = post_ffn_out_norm {
+            let normed = rms_norm_f32(ctx, pn, &acc)?;
+            add_in_place(ctx, &mut bufs.d_hidden, &normed)
+        } else {
+            add_in_place(ctx, &mut bufs.d_hidden, &acc)
+        }
+    })?;
     Ok(false)
 }
 
@@ -4595,7 +5826,23 @@ pub fn forward_incremental_batch(
     committed: &DecodeStateMachine,
     tokens: &[u32],
 ) -> Result<IncrementalForwardOutput> {
-    ctx.scope(|s| forward_incremental_batch_inner(s, model, committed, tokens))
+    ctx.scope(|s| forward_incremental_batch_inner(s, model, committed, tokens, None, None))
+}
+
+/// Variant of [`forward_incremental_batch`] executing under explicit [`MemoryRegime::HostPle`]
+/// (gathering only active PLE rows from `host_ple`) and/or [`MemoryRegime::StreamedExperts`]
+/// (streaming routed MoE experts through `streamed` with explicit split-at-routing segments).
+///
+/// Guarantees bit-for-bit numerical equivalence with [`forward_incremental_batch`] (`Resident`)!
+pub fn forward_incremental_batch_with_regime(
+    ctx: &StepCtx,
+    model: &QwenLmModel,
+    committed: &DecodeStateMachine,
+    tokens: &[u32],
+    host_ple: Option<&HostPleTable>,
+    streamed: Option<&mut StreamedExpertRuntime>,
+) -> Result<IncrementalForwardOutput> {
+    ctx.scope(|s| forward_incremental_batch_inner(s, model, committed, tokens, host_ple, streamed))
 }
 
 fn forward_incremental_batch_inner(
@@ -4603,6 +5850,8 @@ fn forward_incremental_batch_inner(
     model: &QwenLmModel,
     committed: &DecodeStateMachine,
     tokens: &[u32],
+    host_ple: Option<&HostPleTable>,
+    mut streamed: Option<&mut StreamedExpertRuntime>,
 ) -> Result<IncrementalForwardOutput> {
     if tokens.is_empty() {
         return Err(Error::Config(
@@ -4769,18 +6018,18 @@ fn forward_incremental_batch_inner(
         };
         add_in_place(ctx, &mut h, &attn_resid)?;
 
-        // Optional Qwen4Exp PLE injection (reads local clone of `ple_conv` + precomputed hash rows!).
-        if let (Some(ple_cfg), Some(ple_table), Some(ple_proj), Some(hash_rows)) = (
-            &model.config.ple,
-            &model.ple_table,
-            &layer.ple_proj,
-            &ple_hash_rows,
-        ) {
+        // Optional Qwen4Exp PLE injection (supports both resident `model.ple_table` AND
+        // `MemoryRegime::HostPle` active-row gathering from `HostPleTable` with bit-exact parity!).
+        if let (Some(ple_cfg), Some(ple_proj), Some(hash_rows)) =
+            (&model.config.ple, &layer.ple_proj, &ple_hash_rows)
+            && (host_ple.is_some() || model.ple_table.is_some())
+        {
             let ple_delta = incremental_ple_step(
                 ctx,
                 &h,
                 ple_cfg,
-                ple_table.as_tensor(),
+                model.ple_table.as_ref().map(|t| t.as_tensor()),
+                host_ple,
                 ple_proj,
                 committed,
                 hash_rows,
@@ -4794,11 +6043,17 @@ fn forward_incremental_batch_inner(
             add_in_place(ctx, &mut h, &ple_delta)?;
         }
 
-        // Post-attention / pre-FFN RMSNorm + Dense or MoE FFN.
+        // Post-attention / pre-FFN RMSNorm + Dense or MoE FFN (resident or streamed-expert!).
         let x_ffn = rms_norm_match_weight_dtype(ctx, &layer.post_attention_layernorm, &h)?;
         let ffn_out = match &layer.ffn {
             DecoderFfn::Dense(dense) => incremental_dense_mlp(ctx, dense, &x_ffn, m, d)?,
-            DecoderFfn::Moe(moe) => incremental_moe_mlp(ctx, moe, &x_ffn, m, d)?,
+            DecoderFfn::Moe(moe) => {
+                if let Some(rt) = streamed.as_deref_mut() {
+                    rt.execute_moe_layer_streamed(ctx, layer_idx, moe, &x_ffn, m, d)?
+                } else {
+                    incremental_moe_mlp(ctx, moe, &x_ffn, m, d)?
+                }
+            }
         };
         let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
             rms_norm_match_weight_dtype(ctx, pn, &ffn_out)?
@@ -4865,6 +6120,10 @@ fn forward_incremental_batch_inner(
             mtp_indexer_k,
             mtp_next_pending_h,
         });
+    }
+
+    if let Some(rt) = streamed {
+        rt.record_tail_segment();
     }
 
     Ok(IncrementalForwardOutput {
@@ -5174,7 +6433,8 @@ fn incremental_ple_step(
     ctx: &StepCtx,
     h: &Tensor,
     ple_cfg: &crate::config::PleConfig,
-    ple_table: &Tensor,
+    ple_table: Option<&Tensor>,
+    host_ple: Option<&HostPleTable>,
     ple_proj: &crate::model::PleLayerProjection,
     committed: &DecodeStateMachine,
     hash_rows: &[Vec<usize>],
@@ -5186,7 +6446,19 @@ fn incremental_ple_step(
     let k = ple_cfg.conv_kernel_size;
     let dilation = ple_cfg.ngram_size.max(1);
 
-    let table_f32 = ctx.to_host_f32(ple_table)?;
+    let staged_host_rows = if let Some(hp) = host_ple {
+        Some(hp.gather_staged_rows_f32(hash_rows)?)
+    } else {
+        None
+    };
+    let table_f32 = if staged_host_rows.is_none() {
+        let tbl = ple_table.ok_or_else(|| {
+            Error::Config("incremental_ple_step requires either host_ple or model.ple_table".into())
+        })?;
+        Some(ctx.to_host_f32(tbl)?)
+    } else {
+        None
+    };
     let conv_w = ctx.to_host_f32(ple_proj.conv_weight.as_tensor())?;
 
     let mut local_conv = committed.ple_conv.clone();
@@ -5196,13 +6468,24 @@ fn incremental_ple_step(
     let mut conved = vec![0.0_f32; m * d_ple];
     let inv_heads = 1.0_f32 / (ple_cfg.num_heads.max(1) as f32);
     let mut rec_cols = record_cols;
+    let mut staged_cursor = 0usize;
 
     for (t, rows_t) in hash_rows.iter().enumerate() {
         let mut col = vec![0.0_f32; d_ple];
-        for &row in rows_t {
-            let src = &table_f32[row * d_ple..(row + 1) * d_ple];
-            for c in 0..d_ple {
-                col[c] += src[c] * inv_heads;
+        if let Some(ref staged) = staged_host_rows {
+            for _ in rows_t {
+                let src = &staged[staged_cursor * d_ple..(staged_cursor + 1) * d_ple];
+                for c in 0..d_ple {
+                    col[c] += src[c] * inv_heads;
+                }
+                staged_cursor += 1;
+            }
+        } else if let Some(ref tbl) = table_f32 {
+            for &row in rows_t {
+                let src = &tbl[row * d_ple..(row + 1) * d_ple];
+                for c in 0..d_ple {
+                    col[c] += src[c] * inv_heads;
+                }
             }
         }
         if let Some(ref mut out_cols) = rec_cols {
@@ -5438,6 +6721,26 @@ pub struct DecodeStepSummary {
     pub hit_stop_overrun: bool,
 }
 
+/// Summary of one explicit split-at-routing streamed-expert decode step (`MemoryRegime::StreamedExperts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedStepSummary {
+    pub committed_token: u32,
+    pub graph_segments: usize,
+    pub hit_eos: bool,
+}
+
+/// Result of one single-pass `M = k + 1` MTP speculative verification step (`mtp.rs`).
+#[derive(Debug, Clone)]
+pub struct MtpSinglePassStep {
+    pub committed_tokens: Vec<u32>,
+    pub drafts_proposed: usize,
+    pub drafts_accepted: usize,
+    pub drafts_rejected: usize,
+    pub rolled_back: bool,
+    pub graph_outcome: DecodeGraphRunOutcome,
+    pub hit_eos: bool,
+}
+
 /// Complete result of [`QwenDecodeSession::generate`].
 #[derive(Debug, Clone)]
 pub struct DecodeGenerateOutput {
@@ -5594,9 +6897,16 @@ impl QwenDecodeSession {
         }
     }
 
+    /// Most recently committed token ID (or `None` before prefill).
+    #[inline]
+    pub fn last_committed_token(&self) -> Option<u32> {
+        self.last_committed_token
+    }
+
     /// Prefill `prompt_tokens` into both the `cr-417` [`DecodeStateMachine`] and fixed-VA
     /// [`DeviceKvCache`], returning the vocabulary logits for the final prompt token.
     ///
+    /// Automatically honors `weights.host_ple()` (`MemoryRegime::HostPle`) when present!
     /// Note: any attached output grammar is held aside during prompt prefill so only generated
     /// completion tokens are constrained by the grammar!
     pub fn prefill_prompt(
@@ -5605,6 +6915,22 @@ impl QwenDecodeSession {
         model: &QwenLmModel,
         weights: Option<&GgmlWeightBank>,
         prompt_tokens: &[u32],
+    ) -> Result<Vec<f32>> {
+        let hp = weights.and_then(GgmlWeightBank::host_ple);
+        self.prefill_prompt_with_regime(ctx, model, weights, prompt_tokens, hp, None)
+    }
+
+    /// Variant of [`Self::prefill_prompt`] accepting explicit [`HostPleTable`] and/or
+    /// [`StreamedExpertRuntime`] for [`MemoryRegime::HostPle`] & [`MemoryRegime::StreamedExperts`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_prompt_with_regime(
+        &mut self,
+        ctx: &StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        prompt_tokens: &[u32],
+        host_ple: Option<&HostPleTable>,
+        streamed: Option<&mut StreamedExpertRuntime>,
     ) -> Result<Vec<f32>> {
         if prompt_tokens.is_empty() {
             return Err(Error::Config("prefill_prompt requires at least 1 token".into()));
@@ -5632,6 +6958,8 @@ impl QwenDecodeSession {
                     &mut b1.d_qsa_pooled_keys,
                     b1.d_ple_conv_history.as_mut(),
                     Some(&ple_win),
+                    host_ple.or_else(|| bank.host_ple()),
+                    streamed,
                 )?;
                 let last_idx = prompt_tokens.len() - 1;
                 for (i, &tok) in prompt_tokens.iter().enumerate() {
@@ -5651,7 +6979,14 @@ impl QwenDecodeSession {
                 return Ok(last_logits);
             }
 
-            let fwd = forward_incremental_batch(ctx, model, &self.session.decode, prompt_tokens)?;
+            let fwd = forward_incremental_batch_with_regime(
+                ctx,
+                model,
+                &self.session.decode,
+                prompt_tokens,
+                host_ple,
+                streamed,
+            )?;
             for (i, (&tok, out)) in prompt_tokens
                 .iter()
                 .zip(fwd.verify_outputs)
@@ -6074,7 +7409,11 @@ impl QwenDecodeSession {
         if model.config.ple.is_some() {
             let win = self.session.decode.ple_window.clone();
             let hash_rows = win.hash_candidates(tokens);
-            bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+            if let Some(hp) = weights.and_then(GgmlWeightBank::host_ple) {
+                bufs.upload_ple_staged_rows(ctx, hp, &hash_rows)?;
+            } else {
+                bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+            }
         }
 
         if pure_cuda && let Some(bank) = weights {
@@ -6115,18 +7454,28 @@ impl QwenDecodeSession {
         let mut fwd_out: Option<IncrementalForwardOutput> = None;
         let kv = &mut self.kv_cache;
         let sm_ref = &self.session.decode;
+        let hp = weights.and_then(GgmlWeightBank::host_ple);
         let outcome = self.graph_cache.run_whole_token_graph(ctx, &key, |c| {
             c.scope(|s| {
                 kv.refresh_kv_max_on_device(s, m)?;
                 if !s.is_capturing() {
-                    fwd_out = Some(forward_incremental_batch(s, model, sm_ref, tokens)?);
+                    fwd_out = Some(forward_incremental_batch_with_regime(
+                        s, model, sm_ref, tokens, hp, None,
+                    )?);
                 }
                 Ok(())
             })
         })?;
         let fwd = match fwd_out {
             Some(f) => f,
-            None => forward_incremental_batch(ctx, model, &self.session.decode, tokens)?,
+            None => forward_incremental_batch_with_regime(
+                ctx,
+                model,
+                &self.session.decode,
+                tokens,
+                hp,
+                None,
+            )?,
         };
         Ok((outcome, fwd, false))
     }
@@ -6188,7 +7537,11 @@ impl QwenDecodeSession {
             if model.config.ple.is_some() {
                 let win = self.session.decode.ple_window.clone();
                 let hash_rows = win.hash_candidates(&[token]);
-                bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+                if let Some(hp) = bank.host_ple() {
+                    bufs.upload_ple_staged_rows(ctx, hp, &hash_rows)?;
+                } else {
+                    bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+                }
             }
             let kv = &mut self.kv_cache;
             let graph_outcome = self.graph_cache.run_whole_token_graph(ctx, &key, |c| {
@@ -6302,7 +7655,11 @@ impl QwenDecodeSession {
         if model.config.ple.is_some() {
             let win = self.session.decode.ple_window.clone();
             let hash_rows = win.hash_candidates(&[token]);
-            bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+            if let Some(hp) = bank.host_ple() {
+                bufs.upload_ple_staged_rows(ctx, hp, &hash_rows)?;
+            } else {
+                bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+            }
         }
 
         let mut prof = DecodeStageProfile {
@@ -6312,7 +7669,7 @@ impl QwenDecodeSession {
             ..DecodeStageProfile::default()
         };
         let kv = &mut self.kv_cache;
-        record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv, bufs, Some(&mut prof))?;
+        record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv, bufs, None, Some(&mut prof))?;
         prof.total_us = prof.embed_kv_max_us
             + prof.rms_norm_q8_us
             + prof.qkv_mmvq_us
@@ -6460,6 +7817,434 @@ impl QwenDecodeSession {
             stopped_on_overrun,
             graph_stats: self.graph_cache.stats(),
         })
+    }
+
+    /// Execute one explicit split-at-routing decode step under [`MemoryRegime::StreamedExperts`].
+    ///
+    /// Never claims monolithic 1-segment graph capture: executes Segment A (router + explicit host
+    /// top-k ID readback) -> bounded `varena` LRU materialization -> Segment B (routed experts +
+    /// shared expert) across every MoE layer, plus the final tail segment (`graph_segments > 1`).
+    pub fn step_streamed_token(
+        &mut self,
+        ctx: &mut StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        streamed: &mut StreamedExpertRuntime,
+        token: u32,
+        eos_token_id: Option<u32>,
+    ) -> Result<(StreamedStepSummary, Vec<f32>)> {
+        if self.session.decode.step_mode.draft_len() != 0 {
+            return Err(Error::Config(
+                "step_streamed_token requires undrafted mode (MTP is disabled under StreamedExperts per cr-421)"
+                    .into(),
+            ));
+        }
+        let base_pos = self.session.decode.pos_c;
+        let segs_before = streamed.stats().graph_segments;
+        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+
+        if pure_cuda && let Some(bank) = weights {
+            ctx.begin_step();
+            let new_seq_len = base_pos + 1;
+            self.kv_cache.set_seq_len_host_only(new_seq_len)?;
+            let bufs = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
+                Error::Config("QwenDecodeSession: missing DecodeGraphBuffers for m=1".into())
+            })?;
+            bufs.upload_step_inputs_with_seq_len(
+                ctx,
+                &[token],
+                &[base_pos as i32],
+                new_seq_len as i32,
+            )?;
+            if model.config.ple.is_some() {
+                let win = self.session.decode.ple_window.clone();
+                let hash_rows = win.hash_candidates(&[token]);
+                if let Some(hp) = bank.host_ple() {
+                    bufs.upload_ple_staged_rows(ctx, hp, &hash_rows)?;
+                } else {
+                    bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+                }
+            }
+            let kv = &mut self.kv_cache;
+            record_cuda_whole_token_decode_graph_inner(
+                ctx,
+                model,
+                bank,
+                kv,
+                bufs,
+                Some(streamed),
+                None,
+            )?;
+            let next_logits = ctx.to_host_f32(&bufs.d_logits)?;
+            self.session
+                .decode
+                .step_undrafted_device_token(token, None)
+                .map_err(|e| Error::Runtime(format!("step_undrafted_device_token failed: {e}")))?;
+            self.last_committed_token = Some(token);
+            let segs_step = streamed.stats().graph_segments.saturating_sub(segs_before);
+            let hit_eos = eos_token_id == Some(token)
+                || self
+                    .session
+                    .decode
+                    .grammar
+                    .as_ref()
+                    .is_some_and(GrammarState::is_stopped);
+            return Ok((
+                StreamedStepSummary {
+                    committed_token: token,
+                    graph_segments: segs_step,
+                    hit_eos,
+                },
+                next_logits,
+            ));
+        }
+
+        let hp = weights.and_then(GgmlWeightBank::host_ple);
+        let fwd = forward_incremental_batch_with_regime(
+            ctx,
+            model,
+            &self.session.decode,
+            &[token],
+            hp,
+            Some(streamed),
+        )?;
+        let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
+        let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
+        let n_slots = self.kv_cache.plan().slots.len();
+        for slot_idx in 0..n_slots {
+            let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
+            self.kv_cache.scatter_kv_token(
+                ctx,
+                owner_layer,
+                base_pos,
+                &out0.kv_k[slot_idx],
+                &out0.kv_v[slot_idx],
+            )?;
+        }
+        self.session
+            .decode
+            .step_undrafted_token(token, out0)
+            .map_err(|e| Error::Runtime(format!("step_undrafted_token failed: {e}")))?;
+        self.kv_cache
+            .update_seq_len(ctx, self.session.decode.pos_c)?;
+        self.last_committed_token = Some(token);
+        let segs_step = streamed.stats().graph_segments.saturating_sub(segs_before);
+        let hit_eos = eos_token_id == Some(token)
+            || self
+                .session
+                .decode
+                .grammar
+                .as_ref()
+                .is_some_and(GrammarState::is_stopped);
+        Ok((
+            StreamedStepSummary {
+                committed_token: token,
+                graph_segments: segs_step,
+                hit_eos,
+            },
+            next_logits,
+        ))
+    }
+
+    /// Execute ONE canonical single-pass `M = k + 1` MTP speculative verification step (`mtp.rs`):
+    ///
+    /// 1. Sample canonical target token `tok0` at `base_pos` from `prev_logits`.
+    /// 2. Call `propose_drafts(ctx, pending_h, tok0, max_k)` to draft `[d_1..d_k]` (`k = 1..=3`).
+    /// 3. Execute **ONE** batched target verification pass over `candidates = [tok0, d_1..d_k]`
+    ///    (`M = eff_k + 1` tokens, reusing the cached `M = k + 1` CUDA graph!).
+    /// 4. Verify `candidates[1..=eff_k]` against `verify_fwd.logits[0..eff_k]` respecting grammar
+    ///    masks, penalty histograms, and EOS boundaries; commit `[tok0, d_1..d_a]` atomically via
+    ///    `DecodeStateMachine` (with GPU KV/GDN/PLE rollback on partial rejection) and return
+    ///    `next_logits = verify_fwd.logits[a]` with **ZERO second forward pass**!
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_mtp_single_pass_verify<F>(
+        &mut self,
+        ctx: &mut StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        prev_logits: &[f32],
+        params: SamplingParams,
+        eos_token_id: Option<u32>,
+        mut propose_drafts: F,
+    ) -> Result<(MtpSinglePassStep, Vec<f32>)>
+    where
+        F: FnMut(&StepCtx, &[f32], u32, usize) -> Result<Vec<u32>>,
+    {
+        let base_pos = self.session.decode.pos_c;
+        let max_k = self.session.decode.step_mode.draft_len();
+        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+
+        let mask0: Option<TokenMask> = self
+            .session
+            .decode
+            .grammar
+            .as_ref()
+            .map(|g| {
+                let mut gc = g.clone();
+                gc.compute_tentative_draft_masks(&[])
+                    .map(|(ms, _)| ms[0].clone())
+            })
+            .transpose()
+            .map_err(|e| Error::Runtime(format!("grammar mask0 failed: {e}")))?;
+
+        let tok0 = sample_canonical(
+            prev_logits,
+            mask0.as_ref(),
+            &self.session.decode.penalty_histogram,
+            &[],
+            params,
+            base_pos,
+        );
+
+        let tok0_stops = eos_token_id == Some(tok0)
+            || self
+                .session
+                .decode
+                .grammar
+                .as_ref()
+                .is_some_and(|g| g.eos_token() == tok0);
+        let headroom_ok =
+            base_pos + self.session.decode.step_mode.required_headroom() <= self.session.decode.capacity;
+
+        let raw_k_drafts = if max_k == 0 || tok0_stops || !headroom_ok {
+            Vec::new()
+        } else {
+            let mut d = propose_drafts(ctx, &self.session.decode.mtp.pending_h, tok0, max_k)?;
+            d.truncate(max_k);
+            d
+        };
+
+        // Undrafted fallback (M = 1) when k = 0, EOS on tok0, near capacity limit, or empty drafts.
+        if raw_k_drafts.is_empty() {
+            let (graph_outcome, fwd, kv_on_dev) =
+                self.run_graph_forward_batch(ctx, model, weights, &[tok0], base_pos)?;
+            let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
+            let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
+            if kv_on_dev {
+                self.session
+                    .decode
+                    .step_undrafted_device_token(tok0, Some(out0.mtp_next_pending_h))
+                    .map_err(|e| {
+                        Error::Runtime(format!("step_undrafted_device_token failed: {e}"))
+                    })?;
+            } else {
+                let n_slots = self.kv_cache.plan().slots.len();
+                for slot_idx in 0..n_slots {
+                    let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
+                    self.kv_cache.scatter_kv_token(
+                        ctx,
+                        owner_layer,
+                        base_pos,
+                        &out0.kv_k[slot_idx],
+                        &out0.kv_v[slot_idx],
+                    )?;
+                }
+                self.session
+                    .decode
+                    .step_undrafted_token(tok0, out0)
+                    .map_err(|e| Error::Runtime(format!("step_undrafted_token failed: {e}")))?;
+                self.kv_cache
+                    .update_seq_len(ctx, self.session.decode.pos_c)?;
+            }
+            self.last_committed_token = Some(tok0);
+            let hit_eos = eos_token_id == Some(tok0)
+                || self
+                    .session
+                    .decode
+                    .grammar
+                    .as_ref()
+                    .is_some_and(GrammarState::is_stopped);
+            return Ok((
+                MtpSinglePassStep {
+                    committed_tokens: vec![tok0],
+                    drafts_proposed: 0,
+                    drafts_accepted: 0,
+                    drafts_rejected: 0,
+                    rolled_back: false,
+                    graph_outcome,
+                    hit_eos,
+                },
+                next_logits,
+            ));
+        }
+
+        // Pack `[tok0, d_1, ..., d_{k-1}]` (`len = k <= max_k`) into `begin_draft` and keep `d_k`
+        // as the `(k + 1)`-th candidate so `candidates = [tok0, d_1, ..., d_k]` has exact width
+        // `M = eff_k + 1 == expected_w`!
+        let k = raw_k_drafts.len();
+        let mut tx_drafts = Vec::with_capacity(k);
+        tx_drafts.push(tok0);
+        tx_drafts.extend_from_slice(&raw_k_drafts[..k - 1]);
+
+        let plan = self
+            .session
+            .decode
+            .begin_draft(&tx_drafts)
+            .map_err(|e| Error::Runtime(format!("MTP begin_draft failed: {e}")))?;
+        let eff_k = plan.effective_drafts.len();
+        let tail_tok = if eff_k == k {
+            raw_k_drafts[k - 1]
+        } else {
+            raw_k_drafts
+                .get(eff_k.saturating_sub(1))
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut candidates = Vec::with_capacity(eff_k + 1);
+        candidates.extend_from_slice(&plan.effective_drafts);
+        candidates.push(tail_tok);
+
+        if pure_cuda
+            && let Some(b1) = self.buffers_by_m.get_mut(&1)
+            && (!b1.d_gdn_states.is_empty() || b1.d_ple_conv_history.is_some())
+        {
+            b1.backup_gdn_states(ctx)?;
+        }
+
+        // ONE batched verification pass over all `M = eff_k + 1` candidates!
+        let (graph_outcome, verify_fwd, kv_on_dev) =
+            self.run_graph_forward_batch(ctx, model, weights, &candidates, base_pos)?;
+
+        let mut accepted_spec = 0usize;
+        for j in 1..=eff_k {
+            let sampled_j = sample_canonical(
+                &verify_fwd.logits[j - 1],
+                plan.masks.get(j),
+                &self.session.decode.penalty_histogram,
+                &candidates[..j],
+                params,
+                base_pos + j,
+            );
+            let grammar_ok = if j < eff_k {
+                j < plan.valid_grammar_draft_prefix
+                    || (j == plan.valid_grammar_draft_prefix
+                        && plan
+                            .masks
+                            .get(j)
+                            .is_some_and(|m| m.is_allowed(candidates[j])))
+            } else {
+                plan.valid_grammar_draft_prefix == eff_k
+                    && plan
+                        .masks
+                        .get(eff_k)
+                        .is_none_or(|m| m.is_allowed(candidates[eff_k]))
+            };
+            if grammar_ok && sampled_j == candidates[j] {
+                accepted_spec += 1;
+                if eos_token_id == Some(sampled_j)
+                    || self
+                        .session
+                        .decode
+                        .grammar
+                        .as_ref()
+                        .is_some_and(|g| g.eos_token() == sampled_j)
+                {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let commit_count = accepted_spec + 1;
+        let rolled_back = accepted_spec < eff_k;
+        let next_logits = verify_fwd.logits[accepted_spec].clone();
+
+        // Atomic GPU state rollback when any speculative draft was rejected on device.
+        if kv_on_dev && rolled_back {
+            let has_recurrent_dev = self.buffers_by_m.get(&1).is_some_and(|b1| {
+                !b1.d_gdn_states.is_empty() || b1.d_ple_conv_history.is_some()
+            });
+            if has_recurrent_dev {
+                if let Some(b1) = self.buffers_by_m.get_mut(&1) {
+                    b1.restore_gdn_states(ctx)?;
+                }
+                self.kv_cache.truncate(ctx, base_pos)?;
+                let _ = self.run_graph_forward_batch(
+                    ctx,
+                    model,
+                    weights,
+                    &candidates[..commit_count],
+                    base_pos,
+                )?;
+            } else {
+                self.kv_cache.truncate(ctx, base_pos + commit_count)?;
+            }
+        }
+
+        type AcceptedKvRow = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+        let accepted_kv_rows: Vec<AcceptedKvRow> = if kv_on_dev {
+            Vec::new()
+        } else {
+            verify_fwd
+                .verify_outputs
+                .iter()
+                .take(commit_count)
+                .map(|o| (o.kv_k.clone(), o.kv_v.clone()))
+                .collect()
+        };
+
+        self.session
+            .decode
+            .stage_verify_outputs(verify_fwd.verify_outputs)
+            .map_err(|e| Error::Runtime(format!("MTP stage_verify_outputs failed: {e}")))?;
+        if accepted_spec < eff_k {
+            self.session
+                .decode
+                .verify_draft(accepted_spec + 1, None)
+                .map_err(|e| Error::Runtime(format!("MTP verify_draft failed: {e}")))?;
+        } else {
+            self.session
+                .decode
+                .verify_draft(eff_k, Some(candidates[eff_k]))
+                .map_err(|e| Error::Runtime(format!("MTP verify_draft(full) failed: {e}")))?;
+        }
+        let committed_tokens = self
+            .session
+            .decode
+            .commit_accepted()
+            .map_err(|e| Error::Runtime(format!("MTP commit_accepted failed: {e}")))?;
+
+        if !kv_on_dev {
+            let n_slots = self.kv_cache.plan().slots.len();
+            for (i, (ks, vs)) in accepted_kv_rows.iter().enumerate() {
+                let abs_pos = base_pos + i;
+                for slot_idx in 0..n_slots {
+                    let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
+                    self.kv_cache.scatter_kv_token(
+                        ctx,
+                        owner_layer,
+                        abs_pos,
+                        &ks[slot_idx],
+                        &vs[slot_idx],
+                    )?;
+                }
+            }
+        }
+        self.kv_cache
+            .update_seq_len(ctx, self.session.decode.pos_c)?;
+        self.last_committed_token = committed_tokens.last().copied();
+
+        let hit_eos = committed_tokens.iter().any(|&t| eos_token_id == Some(t))
+            || self
+                .session
+                .decode
+                .grammar
+                .as_ref()
+                .is_some_and(GrammarState::is_stopped);
+
+        Ok((
+            MtpSinglePassStep {
+                committed_tokens,
+                drafts_proposed: eff_k,
+                drafts_accepted: accepted_spec,
+                drafts_rejected: eff_k - accepted_spec,
+                rolled_back,
+                graph_outcome,
+                hit_eos,
+            },
+            next_logits,
+        ))
     }
 
     /// Capture an immutable atomic [`PrefixSnapshot`] (flushing GDN/conv/PLE/QSA first and

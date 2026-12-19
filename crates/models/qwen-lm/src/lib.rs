@@ -32,8 +32,11 @@ pub mod cuda_decode;
 pub mod gdn;
 pub mod kv_cache;
 pub mod model;
+pub mod moe_stream;
+pub mod mtp;
 pub mod prefill;
 pub mod rope;
+pub mod selector;
 pub mod state_machine;
 pub mod te_service;
 pub mod tokenizer;
@@ -49,10 +52,11 @@ pub use config::{
 pub use cuda_decode::{
     DecodeGenerateOutput, DecodeGenerateRequest, DecodeGraphBuffers, DecodeGraphCache,
     DecodeGraphKey, DecodeGraphRunOutcome, DecodeGraphStats, DecodeStageProfile, DecodeStepSummary,
-    GgmlWeightBank, IncrementalForwardOutput, LoadedWeight, LoadedWeightFormat, QwenDecodeSession,
-    SharedDecodeStateBuffers, decode_state_config_from_model, forward_incremental_batch,
-    ggml_quant_to_type, predict_mtp_draft_tokens, prefill_hidden_states_cuda,
-    record_cuda_whole_token_decode_graph,
+    GgmlWeightBank, IncrementalForwardOutput, LoadedWeight, LoadedWeightFormat, MtpSinglePassStep,
+    QwenDecodeSession, SharedDecodeStateBuffers, StreamedStepSummary, canonicalize_qwen_tensor_key,
+    decode_state_config_from_model, forward_incremental_batch,
+    forward_incremental_batch_with_regime, ggml_quant_to_type, predict_mtp_draft_tokens,
+    prefill_hidden_states_cuda, record_cuda_whole_token_decode_graph,
 };
 pub use gdn::{GatedDeltaNetLayer, GdnSpec, PendingGdnToken, causal_conv1d_silu_step, gdn_chunk_forward, gdn_step_single_token};
 pub use kv_cache::{
@@ -63,10 +67,24 @@ pub use model::{
     DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeExpertWeights, MoeMlpLayer,
     PleLayerProjection, QsaAttentionLayer, QwenDecoderLayer, QwenLmModel,
 };
+pub use moe_stream::{
+    ExpertSlabFormat, HostExpertSlab, HostExpertStore, HostPleDType, HostPleStats, HostPleTable,
+    MemoryRegime, PLE_AUTO_HOST_MIN_BYTES, StreamedExpertPlan, StreamedExpertRuntime,
+    StreamedExpertStats, WeightResidencyClass, classify_weight_key,
+};
+pub use mtp::{
+    MAX_MTP_DRAFT_STEPS, MtpDisableReason, MtpGenerateRequest, MtpGenerationReport,
+    MtpParityComparison, MtpRefinementBlock, MtpSpeculativeDecoder, MtpStats, MtpWeights,
+    mtp_ggml_type_supported,
+};
 pub use prefill::{
     HiddenStatePacking, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
 };
 pub use rope::{build_layer_rope_table, build_mrope_positions};
+pub use selector::{
+    D3QualificationProof, GpuVramClass, LlmBackendChoice, LlmModelFamily, NativeLlmSelector,
+    QualificationCell, QualificationKey, SelectionDecision, TargetPlatform,
+};
 pub use state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
     DraftPlan, GdnRecurrentSnapshot, GrammarMatcher, GrammarState, KvCacheState, MtpBlockState,
