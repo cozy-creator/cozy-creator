@@ -382,6 +382,13 @@ pub fn verify_mp4(path: &Path, opts: VideoVerifyOptions) -> Result<VideoMetrics,
                         path.display()
                     ));
                 }
+                let audio_duration_s = n as f64 / 16_000.0;
+                if duration_s >= 0.5 && audio_duration_s < duration_s * 0.5 {
+                    return Err(format!(
+                        "mp4 {} audio track truncated ({audio_duration_s:.3}s < 50% of video duration {duration_s:.3}s)",
+                        path.display()
+                    ));
+                }
                 if peak < 1e-3 || rms < 1e-4 {
                     return Err(format!(
                         "mp4 {} audio track appears silent (rms={rms:.6}, peak={peak:.6})",
@@ -414,7 +421,8 @@ pub fn verify_mp4(path: &Path, opts: VideoVerifyOptions) -> Result<VideoMetrics,
 }
 
 /// Uniformly pick up to `max_samples` frame indices spanning `[0 .. total - 1]`,
-/// always including the first (`0`), middle (`total / 2`), and last (`total - 1`) frames.
+/// always including the first (`0`), middle (`total / 2`), and the final 4 frames
+/// (`total.saturating_sub(4) .. total`) so black/flat/corrupt tail frames are always caught.
 fn uniform_sample_indices(total: usize, max_samples: usize) -> Vec<usize> {
     if total == 0 {
         return Vec::new();
@@ -424,12 +432,14 @@ fn uniform_sample_indices(total: usize, max_samples: usize) -> Vec<usize> {
     }
     let last = total - 1;
     let steps = max_samples.saturating_sub(1).max(1);
-    let mut out = Vec::with_capacity(max_samples + 1);
+    let mut out = Vec::with_capacity(max_samples + 5);
     for i in 0..=steps {
         out.push((i * last) / steps);
     }
     out.push(total / 2);
-    out.push(last);
+    for tail in total.saturating_sub(4)..total {
+        out.push(tail);
+    }
     out.sort_unstable();
     out.dedup();
     out

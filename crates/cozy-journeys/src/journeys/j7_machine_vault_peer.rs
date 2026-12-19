@@ -17,19 +17,314 @@
 //!   - Requires `--swap-engine` and/or `--swap-strassen` (NEVER passes with `swapped=false`),
 //!     records worker versions/digests before & after `cozy machine update`, verifies `ready`,
 //!     and executes an immediate post-swap real GPU render verified via `strassen-media`.
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
     harness::{
-        CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, random_hex,
-        scan_dir_for_plaintext,
+        CozyRunner, ExpectedCandidateIdentity, HarnessConfig, IsolatedHome, JourneyError,
+        ObservedPodIdentity, PodCandidateVerification, ScratchProject, git_sha_matches,
+        parse_last_json, parse_pod_identity, probe_local_candidate_identity, random_hex,
+        scan_dir_for_plaintext, verify_pod_candidate_identity,
     },
     journeys::{require_gpu_machine, resolve_take_details},
     media::verify_image,
 };
+
+/// Inputs to J7b hot-swap transition validation (`M13`).
+#[derive(Clone, Debug)]
+pub struct HotSwapVerificationInput {
+    pub before: ObservedPodIdentity,
+    pub after: ObservedPodIdentity,
+    pub expected: ExpectedCandidateIdentity,
+    /// Must be `true`: proves the hot-swap operation actually executed rather than being omitted.
+    pub swap_executed: bool,
+    /// Fail closed if `expected` provides a binary/sidecar SHA-256 digest and `after` omits it.
+    pub require_digest_match: bool,
+}
+
+/// Validate that a J7b hot-swap actually executed and transitioned the pod onto the exact
+/// candidate binary digest, `engine_version`, git SHA, and `SIDECAR_SCHEMA_HASH` (`M13`).
+pub fn validate_hotswap_transition(
+    input: &HotSwapVerificationInput,
+) -> Result<PodCandidateVerification, JourneyError> {
+    if !input.swap_executed {
+        return Err(JourneyError::Assertion(format!(
+            "J7b hot-swap omitted (M13) on pod `{}`: swap_executed=false",
+            input.after.pod_name
+        )));
+    }
+    let has_any_expected = input.expected.engine_version.is_some()
+        || input.expected.git_sha.is_some()
+        || input.expected.engine_binary_sha256.is_some()
+        || input.expected.sidecar_sha256.is_some()
+        || input.expected.sidecar_schema_hash.is_some();
+    if !has_any_expected {
+        return Err(JourneyError::Assertion(format!(
+            "J7b hot-swap on pod `{}` has no expected candidate identity anchors to verify transition",
+            input.after.pod_name
+        )));
+    }
+
+    let verified = verify_pod_candidate_identity(&input.expected, &input.after)?;
+
+    if input.require_digest_match {
+        if let Some(exp_bin) = input.expected.engine_binary_sha256.as_deref() {
+            match input.after.engine_sha256.as_deref() {
+                Some(got) if got.eq_ignore_ascii_case(exp_bin) => {}
+                Some(got) => {
+                    return Err(JourneyError::Assertion(format!(
+                        "J7b hot-swap digest mismatch (M13) on pod `{}`: engine_sha256={got} != candidate {exp_bin}",
+                        input.after.pod_name
+                    )));
+                }
+                None => {
+                    return Err(JourneyError::Assertion(format!(
+                        "J7b hot-swap failed (M13) on pod `{}`: pod omitted engine_sha256 after swap (expected candidate {exp_bin})",
+                        input.after.pod_name
+                    )));
+                }
+            }
+        }
+        if let Some(exp_sc) = input.expected.sidecar_sha256.as_deref() {
+            match input.after.strassen_sha256.as_deref() {
+                Some(got) if got.eq_ignore_ascii_case(exp_sc) => {}
+                Some(got) => {
+                    return Err(JourneyError::Assertion(format!(
+                        "J7b hot-swap sidecar digest mismatch (M13) on pod `{}`: strassen_sha256={got} != candidate {exp_sc}",
+                        input.after.pod_name
+                    )));
+                }
+                None => {
+                    return Err(JourneyError::Assertion(format!(
+                        "J7b hot-swap failed (M13) on pod `{}`: pod omitted strassen_sha256 after swap (expected candidate {exp_sc})",
+                        input.after.pod_name
+                    )));
+                }
+            }
+        }
+    }
+
+    // Explicit transition checks: whenever `before` differed from `expected`, `after` MUST NOT
+    // retain the stale `before` identity.
+    if let (Some(before_ver), Some(exp_ver)) = (
+        input.before.engine_version.as_deref(),
+        input.expected.engine_version.as_deref(),
+    ) && before_ver != exp_ver
+        && input.after.engine_version.as_deref() == Some(before_ver)
+    {
+        return Err(JourneyError::Assertion(format!(
+            "J7b hot-swap did not transition engine_version (M13) on pod `{}`: remained at stale {before_ver:?} instead of {exp_ver:?}",
+            input.after.pod_name
+        )));
+    }
+    if let (Some(before_sha), Some(exp_sha)) = (
+        input.before.git_sha.as_deref(),
+        input.expected.git_sha.as_deref(),
+    ) && !git_sha_matches(exp_sha, before_sha)
+        && input
+            .after
+            .git_sha
+            .as_deref()
+            .is_some_and(|after_sha| git_sha_matches(before_sha, after_sha))
+    {
+        return Err(JourneyError::Assertion(format!(
+            "J7b hot-swap did not transition git_sha (M13) on pod `{}`: remained at stale {before_sha:?} instead of {exp_sha:?}",
+            input.after.pod_name
+        )));
+    }
+    if let (Some(before_bin), Some(exp_bin)) = (
+        input.before.engine_sha256.as_deref(),
+        input.expected.engine_binary_sha256.as_deref(),
+    ) && !before_bin.eq_ignore_ascii_case(exp_bin)
+        && input
+            .after
+            .engine_sha256
+            .as_deref()
+            .is_none_or(|a| a.eq_ignore_ascii_case(before_bin))
+    {
+        return Err(JourneyError::Assertion(format!(
+            "J7b hot-swap did not transition engine_sha256 (M13) on pod `{}`: remained at stale {before_bin} instead of {exp_bin}",
+            input.after.pod_name
+        )));
+    }
+    if let (Some(before_schema), Some(exp_schema)) = (
+        input.before.sidecar_schema_hash.as_deref(),
+        input.expected.sidecar_schema_hash.as_deref(),
+    ) && !before_schema.eq_ignore_ascii_case(exp_schema)
+        && input
+            .after
+            .sidecar_schema_hash
+            .as_deref()
+            .is_none_or(|a| a.eq_ignore_ascii_case(before_schema))
+    {
+        return Err(JourneyError::Assertion(format!(
+            "J7b hot-swap did not transition SIDECAR_SCHEMA_HASH (M13) on pod `{}`: remained at stale {before_schema:?} instead of {exp_schema:?}",
+            input.after.pod_name
+        )));
+    }
+
+    Ok(verified)
+}
+
+/// Observation of an atomic multi-kernel co-install rollback when the 2nd kernel fails download
+/// or checksum verification (`M16`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AtomicCoInstallRollbackObservation {
+    pub machine: String,
+    pub previous_version: String,
+    pub previous_schema_hash: String,
+    /// Relative kernel filename -> SHA-256 hex digest of the known-good previous installation.
+    pub previous_kernels: BTreeMap<String, String>,
+    pub candidate_version: String,
+    /// 1-based index of the kernel lost/corrupted during co-install (must be >= 2).
+    pub failed_kernel_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_kernel_error: Option<String>,
+    /// Whether the co-install command erroneously reported success (MUST be `false`).
+    pub update_reported_success: bool,
+    /// Whether atomic rollback restored the previous install (MUST be `true`).
+    pub rolled_back: bool,
+    pub active_state: String,
+    pub active_version: String,
+    pub active_schema_hash: String,
+    /// Active kernel filename -> SHA-256 hex digest observed after the failed co-install.
+    pub active_kernels: BTreeMap<String, String>,
+    /// Optional real on-disk active install directory; when provided, every kernel file in
+    /// `previous_kernels` is hashed from disk and checked against its exact original SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_install_dir: Option<PathBuf>,
+    /// Whether post-rollback inference/health smoke check succeeded on the previous installation.
+    pub post_rollback_smoke_passed: bool,
+}
+
+/// Validate atomic co-install & rollback when the 2nd kernel fails during installation (`M16`).
+///
+/// Asserts that the failed update is rejected, rollback preserves the exact previous installation
+/// (version, schema hash, all kernel digests, and on-disk files when `active_install_dir` is set),
+/// zero half-installed kernels remain active, and the previous installation stays operational!
+pub fn validate_atomic_coinstall_rollback(
+    obs: &AtomicCoInstallRollbackObservation,
+) -> Result<(), JourneyError> {
+    if obs.previous_kernels.len() < 2 {
+        return Err(JourneyError::Assertion(format!(
+            "M16 co-install rollback check on `{}` requires >= 2 co-installed kernels, got {}",
+            obs.machine,
+            obs.previous_kernels.len()
+        )));
+    }
+    if obs.failed_kernel_index < 2 {
+        return Err(JourneyError::Assertion(format!(
+            "M16 co-install rollback check expects failure on 2nd+ kernel (got failed_kernel_index={})",
+            obs.failed_kernel_index
+        )));
+    }
+    if obs
+        .failed_kernel_error
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(JourneyError::Assertion(format!(
+            "M16 co-install on `{}` missing diagnostic error for failed kernel #{}",
+            obs.machine, obs.failed_kernel_index
+        )));
+    }
+    if obs.update_reported_success {
+        return Err(JourneyError::Assertion(format!(
+            "M16 atomic co-install violation on `{}`: update reported success despite losing kernel #{} ({:?})",
+            obs.machine, obs.failed_kernel_index, obs.failed_kernel_error
+        )));
+    }
+    if !obs.rolled_back {
+        return Err(JourneyError::Assertion(format!(
+            "M16 atomic co-install violation on `{}`: failed 2nd kernel did not trigger rollback to previous version {:?}",
+            obs.machine, obs.previous_version
+        )));
+    }
+    if obs.active_state != "ready" {
+        return Err(JourneyError::Assertion(format!(
+            "M16 rollback left machine `{}` non-operational (state={:?} != \"ready\")",
+            obs.machine, obs.active_state
+        )));
+    }
+    if obs.active_version != obs.previous_version {
+        return Err(JourneyError::Assertion(format!(
+            "M16 rollback version mismatch on `{}`: active_version={:?} != previous_version={:?}",
+            obs.machine, obs.active_version, obs.previous_version
+        )));
+    }
+    if !obs
+        .active_schema_hash
+        .eq_ignore_ascii_case(&obs.previous_schema_hash)
+    {
+        return Err(JourneyError::Assertion(format!(
+            "M16 rollback schema hash mismatch on `{}`: active={:?} != previous={:?}",
+            obs.machine, obs.active_schema_hash, obs.previous_schema_hash
+        )));
+    }
+
+    for (name, prev_sha) in &obs.previous_kernels {
+        match obs.active_kernels.get(name) {
+            Some(act_sha) if act_sha.eq_ignore_ascii_case(prev_sha) => {}
+            Some(act_sha) => {
+                return Err(JourneyError::Assertion(format!(
+                    "M16 non-atomic co-install corrupted previous kernel `{name}` on `{}`: active sha256={act_sha} != previous sha256={prev_sha}",
+                    obs.machine
+                )));
+            }
+            None => {
+                return Err(JourneyError::Assertion(format!(
+                    "M16 non-atomic co-install lost kernel `{name}` from active install on `{}` after 2nd kernel failure",
+                    obs.machine
+                )));
+            }
+        }
+    }
+    if obs.active_kernels.len() != obs.previous_kernels.len() {
+        return Err(JourneyError::Assertion(format!(
+            "M16 rollback left unexpected extra/partial kernel artifacts active on `{}` (expected {}, found {})",
+            obs.machine,
+            obs.previous_kernels.len(),
+            obs.active_kernels.len()
+        )));
+    }
+
+    if let Some(dir) = obs.active_install_dir.as_deref() {
+        for (name, prev_sha) in &obs.previous_kernels {
+            let file_path = dir.join(name);
+            if !file_path.is_file() {
+                return Err(JourneyError::Assertion(format!(
+                    "M16 on-disk rollback verification failed on `{}`: previous kernel file {} is missing",
+                    obs.machine,
+                    file_path.display()
+                )));
+            }
+            let bytes = std::fs::read(&file_path)?;
+            let actual_sha = hex::encode(Sha256::digest(&bytes));
+            if !actual_sha.eq_ignore_ascii_case(prev_sha) {
+                return Err(JourneyError::Assertion(format!(
+                    "M16 on-disk rollback verification failed on `{}`: kernel file {} sha256={actual_sha} != previous {prev_sha} (partial overwrite detected)",
+                    obs.machine,
+                    file_path.display()
+                )));
+            }
+        }
+    }
+
+    if !obs.post_rollback_smoke_passed {
+        return Err(JourneyError::Assertion(format!(
+            "M16 rollback verification failed on `{}`: previous installation failed post-rollback operational smoke check",
+            obs.machine
+        )));
+    }
+    Ok(())
+}
 
 pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     let cwd = std::env::temp_dir();
@@ -314,11 +609,13 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &["machine", "show", &machine, "--json"],
         &scratch.path,
     )?;
-    let _ = runner.run_raw(
+    let before_logs_rec = runner.run_raw(
         "machine logs before swap",
         &["machine", "logs", &machine, "--lines", "30"],
         &scratch.path,
     )?;
+    let before_logs = format!("{}\n{}", before_logs_rec.stdout, before_logs_rec.stderr);
+    let before_identity = parse_pod_identity(&machine, &before, None, Some(&before_logs), None);
 
     let candidate_engine_sha256 = config
         .swap_engine
@@ -329,6 +626,14 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         .as_deref()
         .and_then(|p| hash_if_local_file(Path::new(p)));
 
+    let expected_candidate = probe_local_candidate_identity(
+        &config.cozy_bin,
+        config.swap_engine.as_deref(),
+        config.swap_strassen.as_deref(),
+        config.git_sha.as_deref(),
+        config.expected_schema_hash.as_deref(),
+    );
+
     let mut args: Vec<String> = vec!["machine".into(), "update".into(), machine.clone()];
     if let Some(eng) = &config.swap_engine {
         args.push("--engine".into());
@@ -338,19 +643,38 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         args.push("--strassen".into());
         args.push(strassen.clone());
     }
+    args.push("--json".into());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    runner.run_ok("hot-swap machine update", &arg_refs, &scratch.path)?;
+    let update_rec = runner.run_ok("hot-swap machine update", &arg_refs, &scratch.path)?;
+    let update_doc = parse_last_json(&update_rec.stdout).ok();
 
     let after = runner.run_json(
         "machine show after swap",
         &["machine", "show", &machine, "--json"],
         &scratch.path,
     )?;
-    if after.get("state").and_then(Value::as_str) != Some("ready") {
-        return Err(JourneyError::Assertion(format!(
-            "machine {machine} is not ready after swap: {after}"
-        )));
-    }
+    let after_logs = runner
+        .run_raw(
+            "machine logs after swap",
+            &["machine", "logs", &machine, "--lines", "120"],
+            &scratch.path,
+        )
+        .map(|r| format!("{}\n{}", r.stdout, r.stderr))
+        .ok();
+    let after_identity = parse_pod_identity(
+        &machine,
+        &after,
+        update_doc.as_ref(),
+        after_logs.as_deref(),
+        None,
+    );
+    let verified_swap = validate_hotswap_transition(&HotSwapVerificationInput {
+        before: before_identity,
+        after: after_identity,
+        expected: expected_candidate,
+        swap_executed: true,
+        require_digest_match: false,
+    })?;
 
     // Immediate post-swap real GPU render smoke check.
     let smoke_yaml = format!(
@@ -375,6 +699,7 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     Ok(json!({
         "machine": machine,
         "swapped": true,
+        "verified_swap": verified_swap,
         "swap_engine": config.swap_engine,
         "swap_strassen": config.swap_strassen,
         "candidate_engine_sha256": candidate_engine_sha256,

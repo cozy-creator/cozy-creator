@@ -2,6 +2,7 @@
 //! RAII scratch project cleanup, RAII isolated Calcifer homes, RAII GPU limit guard, and
 //! real CUDA graph parity telemetry verification.
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
@@ -734,45 +735,238 @@ impl Drop for GpuLimitGuard {
     }
 }
 
-/// Inspect real runtime telemetry and machine logs for proof of CUDA graph parity verification.
-///
-/// Never claims `verified: true` merely because `--verify-graph` was passed: if `--verify-graph`
-/// is requested against a build or machine that does not emit real CUDA graph parity audit
-/// telemetry (or emits a `replay_mismatch`), fails closed with an explicit actionable error.
-pub fn verify_graph_parity_evidence(
-    runner: &CozyRunner,
-    project_dir: &Path,
-    machine: &str,
-    run_numbers: &[u64],
-    requested: bool,
-) -> Result<Value, JourneyError> {
-    if !requested {
-        return Ok(json!({
-            "requested": false,
-            "verified": false,
-        }));
+/// Policy governing CUDA graph replay, eager-vs-replay parity, and shape-change recapture checks
+/// (`M01`, `M02`, `M03`).
+#[derive(Clone, Copy, Debug)]
+pub struct GraphParityPolicy {
+    /// Minimum total `graph_replays` required across the inspected runs (default `1` — fails on 0).
+    pub min_replays: u64,
+    /// Absolute tolerance for element-wise eager-vs-replay parity checks (`M02`).
+    pub atol: f32,
+    /// Relative tolerance for element-wise eager-vs-replay parity checks (`M02`).
+    pub rtol: f32,
+    /// Require explicit CUDA graph parity audit telemetry in run measurements or machine logs.
+    pub require_audit_evidence: bool,
+    /// Require a new graph capture (`graph_captures` increment + distinct `GraphKey`) whenever
+    /// geometry/shape changes across runs (`M03`).
+    pub require_recapture_on_shape_change: bool,
+}
+
+impl GraphParityPolicy {
+    /// Strict production policy enforced by `--verify-graph` in J3 and J5.
+    pub const fn strict() -> Self {
+        Self {
+            min_replays: 1,
+            atol: 1e-3,
+            rtol: 1e-3,
+            require_audit_evidence: true,
+            require_recapture_on_shape_change: true,
+        }
     }
-    if run_numbers.is_empty() {
+}
+
+impl Default for GraphParityPolicy {
+    fn default() -> Self {
+        Self::strict()
+    }
+}
+
+/// Summary produced by [`validate_eager_vs_replay_parity`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReplayParitySummary {
+    pub checked_elements: usize,
+    pub max_abs_diff: f32,
+    pub max_rel_diff: f32,
+}
+
+/// Per-run CUDA graph shape / capture observation used by [`validate_graph_recapture_on_shape_change`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphShapeRun {
+    pub run_id: String,
+    pub component: String,
+    pub geometry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_geometry: Option<String>,
+    pub captures: u64,
+    pub replays: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_captures: Option<u64>,
+}
+
+/// Element-wise eager-vs-replay parity validator (`M02`).
+///
+/// Fails if slice lengths differ, either slice is empty, any element is non-finite, or ANY
+/// single element exceeds `atol + rtol * |eager[i]|`.
+pub fn validate_eager_vs_replay_parity(
+    eager: &[f32],
+    replay: &[f32],
+    atol: f32,
+    rtol: f32,
+) -> Result<ReplayParitySummary, JourneyError> {
+    if eager.is_empty() || replay.is_empty() {
         return Err(JourneyError::Assertion(
-            "--verify-graph requested, but no GPU run IDs were recorded to verify graph parity telemetry".into(),
+            "eager-vs-replay parity check refused empty output tensor".into(),
+        ));
+    }
+    if eager.len() != replay.len() {
+        return Err(JourneyError::Assertion(format!(
+            "eager-vs-replay output length mismatch: eager={} elements vs replay={} elements",
+            eager.len(),
+            replay.len()
+        )));
+    }
+    if !atol.is_finite() || atol < 0.0 || !rtol.is_finite() || rtol < 0.0 {
+        return Err(JourneyError::Assertion(format!(
+            "invalid parity tolerance: atol={atol}, rtol={rtol}"
+        )));
+    }
+
+    let mut max_abs = 0.0_f32;
+    let mut max_rel = 0.0_f32;
+    for (idx, (&e, &r)) in eager.iter().zip(replay.iter()).enumerate() {
+        if !e.is_finite() || !r.is_finite() {
+            return Err(JourneyError::Assertion(format!(
+                "replay_mismatch at element {idx}: non-finite value (eager={e}, replay={r})"
+            )));
+        }
+        let abs_diff = (e - r).abs();
+        let bound = atol + rtol * e.abs();
+        let rel_diff = if e.abs() > 1e-12 {
+            abs_diff / e.abs()
+        } else {
+            abs_diff
+        };
+        max_abs = max_abs.max(abs_diff);
+        max_rel = max_rel.max(rel_diff);
+        if abs_diff > bound {
+            return Err(JourneyError::Assertion(format!(
+                "replay_mismatch at element {idx}: eager={e:.6}, replay={r:.6}, abs_diff={abs_diff:.6} > tolerance={bound:.6} (atol={atol}, rtol={rtol})"
+            )));
+        }
+    }
+
+    Ok(ReplayParitySummary {
+        checked_elements: eager.len(),
+        max_abs_diff: max_abs,
+        max_rel_diff: max_rel,
+    })
+}
+
+/// Validate that every geometry/shape change triggers a new CUDA graph capture (`graph_captures`
+/// increments) and never replays a previous geometry or collides `GraphKey` across shapes (`M03`).
+pub fn validate_graph_recapture_on_shape_change(
+    runs: &[GraphShapeRun],
+) -> Result<(), JourneyError> {
+    #[derive(Default)]
+    struct ComponentState {
+        seen_geometries: HashSet<String>,
+        key_to_geometry: HashMap<String, String>,
+        last_geometry: Option<String>,
+        last_cumulative_captures: Option<u64>,
+    }
+
+    let mut per_component: BTreeMap<String, ComponentState> = BTreeMap::new();
+    for run in runs {
+        let state = per_component.entry(run.component.clone()).or_default();
+
+        if let Some(replayed_geom) = run.replayed_geometry.as_deref()
+            && replayed_geom != run.geometry
+        {
+            return Err(JourneyError::Assertion(format!(
+                "CUDA graph geometry mismatch on run {} ({}): requested shape {:?} replayed stale geometry {:?}",
+                run.run_id, run.component, run.geometry, replayed_geom
+            )));
+        }
+
+        if let Some(gk) = run.graph_key.as_deref()
+            && !gk.is_empty()
+        {
+            if let Some(prev_geom) = state.key_to_geometry.get(gk)
+                && prev_geom != &run.geometry
+            {
+                return Err(JourneyError::Assertion(format!(
+                    "CUDA graph GraphKey collision on run {} ({}): GraphKey {:?} reused after shape change {:?} -> {:?}",
+                    run.run_id, run.component, gk, prev_geom, run.geometry
+                )));
+            }
+            state
+                .key_to_geometry
+                .insert(gk.to_owned(), run.geometry.clone());
+        }
+
+        let is_new_geometry = !state.seen_geometries.contains(&run.geometry);
+        if is_new_geometry && !state.seen_geometries.is_empty() {
+            let prev = state.last_geometry.as_deref().unwrap_or("<previous>");
+            let cum_incremented = match (state.last_cumulative_captures, run.cumulative_captures) {
+                (Some(prev_c), Some(cur_c)) => cur_c > prev_c,
+                _ => true,
+            };
+            if run.captures == 0 || !cum_incremented {
+                return Err(JourneyError::Assertion(format!(
+                    "CUDA graph recapture missing on run {} ({}): shape changed {:?} -> {:?} without incrementing graph_captures (run.captures={}, prev_cumulative={:?}, cur_cumulative={:?})",
+                    run.run_id,
+                    run.component,
+                    prev,
+                    run.geometry,
+                    run.captures,
+                    state.last_cumulative_captures,
+                    run.cumulative_captures
+                )));
+            }
+        }
+
+        state.seen_geometries.insert(run.geometry.clone());
+        state.last_geometry = Some(run.geometry.clone());
+        if let Some(cum) = run.cumulative_captures {
+            state.last_cumulative_captures = Some(cum);
+        }
+    }
+    Ok(())
+}
+
+/// Pure validator for CUDA graph replay count (`M01`), eager-vs-replay parity (`M02`), and
+/// shape-change recapture (`M03`) across real `cozy run show --full --json` payloads and machine logs.
+pub fn validate_graph_parity_evidence(
+    machine: &str,
+    runs: &[(u64, Value)],
+    logs_text: &str,
+    policy: GraphParityPolicy,
+) -> Result<Value, JourneyError> {
+    if runs.is_empty() {
+        return Err(JourneyError::Assertion(
+            "--verify-graph requested, but no GPU run records were supplied to validate graph parity telemetry".into(),
         ));
     }
 
     let mut telemetry_hits: Vec<Value> = Vec::new();
     let mut mismatches: Vec<String> = Vec::new();
+    let mut shape_runs: Vec<GraphShapeRun> = Vec::new();
+    let mut total_captures = 0u64;
+    let mut total_replays = 0u64;
+    let mut saw_structured_graph_counters = false;
 
-    for &run_num in run_numbers {
-        let run_str = run_num.to_string();
-        let full = runner.run_json(
-            &format!("inspect run {run_num} for CUDA graph parity telemetry"),
-            &["run", "show", &run_str, "--full", "--json"],
-            project_dir,
-        )?;
-        // Check for any explicit replay_mismatch in warnings/reason/measurements.
+    for (run_num, full) in runs {
         let full_text = full.to_string();
         if full_text.contains("replay_mismatch") {
             mismatches.push(format!("run {run_num} reported replay_mismatch"));
         }
+
+        let (run_captures, run_replays, saw_counters, obs_component, obs_graph_key) =
+            extract_run_graph_counters(full);
+        if saw_counters {
+            saw_structured_graph_counters = true;
+            total_captures = total_captures.saturating_add(run_captures);
+            total_replays = total_replays.saturating_add(run_replays);
+        }
+
+        let mut audit_geometry: Option<String> = None;
+        let mut audit_replayed_geometry: Option<String> = None;
+        let mut audit_graph_key: Option<String> = obs_graph_key;
+        let mut audit_component: Option<String> = obs_component;
+        let mut audit_cum_captures: Option<u64> = None;
+
         if let Some(meas) = full.get("measurements") {
             if let Some(audit) = meas
                 .get("cuda_graph_audit")
@@ -787,12 +981,90 @@ pub fn verify_graph_parity_evidence(
                     .get("replays_audited")
                     .or_else(|| audit.get("checked"))
                     .or_else(|| audit.get("verified_replays"))
+                    .or_else(|| audit.get("graph_replays"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 let bad = audit
                     .get("mismatches")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let audit_atol = audit
+                    .get("atol")
+                    .or_else(|| audit.get("tolerance"))
+                    .and_then(Value::as_f64)
+                    .map_or(policy.atol, |v| v as f32);
+                let audit_rtol = audit
+                    .get("rtol")
+                    .and_then(Value::as_f64)
+                    .map_or(policy.rtol, |v| v as f32);
+
+                if !saw_counters && checked > 0 {
+                    total_replays = total_replays.saturating_add(checked);
+                    saw_structured_graph_counters = true;
+                }
+                if let Some(c) = audit
+                    .get("graph_captures")
+                    .or_else(|| audit.get("captures"))
+                    .and_then(Value::as_u64)
+                    && !saw_counters
+                {
+                    total_captures = total_captures.saturating_add(c);
+                }
+                audit_cum_captures = audit
+                    .get("cumulative_captures")
+                    .or_else(|| audit.get("total_captures"))
+                    .and_then(Value::as_u64);
+                audit_geometry = audit
+                    .get("geometry")
+                    .or_else(|| audit.get("shape"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                audit_replayed_geometry = audit
+                    .get("replayed_geometry")
+                    .or_else(|| audit.get("captured_geometry"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if audit_graph_key.is_none() {
+                    audit_graph_key = audit
+                        .get("graph_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                if audit_component.is_none() {
+                    audit_component = audit
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+
+                // Element-wise eager vs replay parity check (M02).
+                if let (Some(eager_arr), Some(replay_arr)) = (
+                    audit.get("eager_output").and_then(Value::as_array),
+                    audit.get("replay_output").and_then(Value::as_array),
+                ) {
+                    let eager: Vec<f32> = eager_arr
+                        .iter()
+                        .map(|v| v.as_f64().map_or(f32::NAN, |x| x as f32))
+                        .collect();
+                    let replay: Vec<f32> = replay_arr
+                        .iter()
+                        .map(|v| v.as_f64().map_or(f32::NAN, |x| x as f32))
+                        .collect();
+                    if let Err(err) =
+                        validate_eager_vs_replay_parity(&eager, &replay, audit_atol, audit_rtol)
+                    {
+                        mismatches.push(format!("run {run_num}: {err}"));
+                    }
+                }
+
+                if let Some(max_abs) = audit.get("max_abs_diff").and_then(Value::as_f64)
+                    && (!max_abs.is_finite() || max_abs > f64::from(audit_atol))
+                {
+                    mismatches.push(format!(
+                        "run {run_num} CUDA graph parity max_abs_diff={max_abs} exceeds tolerance {audit_atol}"
+                    ));
+                }
+
                 if bad > 0 || passed == Some(false) {
                     mismatches.push(format!("run {run_num} failed CUDA graph audit: {audit}"));
                 } else if passed == Some(true) || checked > 0 {
@@ -819,16 +1091,54 @@ pub fn verify_graph_parity_evidence(
                 }
             }
         }
+
+        let geometry = audit_geometry.or_else(|| extract_run_geometry(full));
+        if let Some(geom) = geometry {
+            let component = audit_component
+                .or_else(|| {
+                    full.pointer("/request/tool")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "default".to_owned());
+            let captures_for_shape = if saw_counters {
+                run_captures
+            } else {
+                full.pointer("/measurements/cuda_graph_audit/graph_captures")
+                    .or_else(|| full.pointer("/measurements/cuda_graph_audit/captures"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let replays_for_shape = if saw_counters {
+                run_replays
+            } else {
+                full.pointer("/measurements/cuda_graph_audit/replays_audited")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            shape_runs.push(GraphShapeRun {
+                run_id: run_num.to_string(),
+                component,
+                geometry: geom,
+                graph_key: audit_graph_key,
+                replayed_geometry: audit_replayed_geometry,
+                captures: captures_for_shape,
+                replays: replays_for_shape,
+                cumulative_captures: audit_cum_captures,
+            });
+        }
     }
 
-    let logs = runner.run_raw(
-        "inspect machine logs for CUDA graph parity audit",
-        &["machine", "logs", machine, "--lines", "250"],
-        project_dir,
-    )?;
-    let combined_logs = format!("{}\n{}", logs.stdout, logs.stderr);
-    for line in combined_logs.lines() {
+    let mut log_captures = 0u64;
+    let mut log_replays = 0u64;
+    for line in logs_text.lines() {
         let lower = line.to_ascii_lowercase();
+        if let Some(v) = extract_u64_kv(&lower, "graph_captures=") {
+            log_captures = log_captures.saturating_add(v);
+        }
+        if let Some(v) = extract_u64_kv(&lower, "graph_replays=") {
+            log_replays = log_replays.saturating_add(v);
+        }
         if lower.contains("replay_mismatch") {
             mismatches.push(format!("machine log mismatch: {}", truncate(line.trim(), 200)));
         } else if (lower.contains("cuda_graph_replay_audit")
@@ -847,6 +1157,10 @@ pub fn verify_graph_parity_evidence(
             }));
         }
     }
+    if !saw_structured_graph_counters {
+        total_captures = log_captures;
+        total_replays = log_replays;
+    }
 
     if !mismatches.is_empty() {
         return Err(JourneyError::Assertion(format!(
@@ -854,18 +1168,496 @@ pub fn verify_graph_parity_evidence(
             mismatches.join("; ")
         )));
     }
-    if telemetry_hits.is_empty() {
+    if policy.require_audit_evidence && telemetry_hits.is_empty() {
+        let run_ids: Vec<u64> = runs.iter().map(|(id, _)| *id).collect();
         return Err(JourneyError::Assertion(format!(
-            "--verify-graph was requested, but neither run telemetry (runs {run_numbers:?}) nor machine logs on `{machine}` emitted CUDA graph parity audit verification evidence. Enable `dev = true` and `machine.cuda_graph_replay_audit = true` on `{machine}` with a runtime build that emits graph-parity verification telemetry, or omit `--verify-graph`."
+            "--verify-graph was requested, but neither run telemetry (runs {run_ids:?}) nor machine logs on `{machine}` emitted CUDA graph parity audit verification evidence. Enable `dev = true` and `machine.cuda_graph_replay_audit = true` on `{machine}` with a runtime build that emits graph-parity verification telemetry, or omit `--verify-graph`."
         )));
+    }
+    if total_replays < policy.min_replays {
+        let run_ids: Vec<u64> = runs.iter().map(|(id, _)| *id).collect();
+        return Err(JourneyError::Assertion(format!(
+            "CUDA graph replay verification failed on `{machine}` (runs {run_ids:?}): observed graph_replays={total_replays} < required minimum {} (graph replay disabled or bypassed)",
+            policy.min_replays
+        )));
+    }
+    if policy.require_recapture_on_shape_change && !shape_runs.is_empty() {
+        validate_graph_recapture_on_shape_change(&shape_runs)?;
     }
 
     Ok(json!({
         "requested": true,
         "verified": true,
+        "graph_captures": total_captures,
+        "graph_replays": total_replays,
+        "shape_runs_checked": shape_runs.len(),
         "evidence_count": telemetry_hits.len(),
         "evidence": telemetry_hits,
     }))
+}
+
+fn extract_run_graph_counters(full: &Value) -> (u64, u64, bool, Option<String>, Option<String>) {
+    // 1. Prefer `measurements.residency.graphs` or `report.measured[].residency.graphs`.
+    let mut captures = 0u64;
+    let mut replays = 0u64;
+    let mut saw = false;
+    let mut component: Option<String> = None;
+    let mut graph_key: Option<String> = None;
+
+    if let Some(graphs) = full
+        .pointer("/measurements/residency/graphs")
+        .and_then(Value::as_object)
+    {
+        for (fam, entry) in graphs {
+            if component.is_none() {
+                component = Some(fam.clone());
+            }
+            if let Some(c) = entry.get("captures").and_then(Value::as_u64) {
+                captures = captures.saturating_add(c);
+                saw = true;
+            }
+            if let Some(r) = entry.get("replays").and_then(Value::as_u64) {
+                replays = replays.saturating_add(r);
+                saw = true;
+            }
+            if graph_key.is_none() {
+                graph_key = entry
+                    .get("graph_key")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+    }
+    if !saw
+        && let Some(measured) = full.pointer("/report/measured").and_then(Value::as_array)
+    {
+        for item in measured {
+            if let Some(graphs) = item.pointer("/residency/graphs").and_then(Value::as_object) {
+                for (fam, entry) in graphs {
+                    if component.is_none() {
+                        component = Some(fam.clone());
+                    }
+                    if let Some(c) = entry.get("captures").and_then(Value::as_u64) {
+                        captures = captures.saturating_add(c);
+                        saw = true;
+                    }
+                    if let Some(r) = entry.get("replays").and_then(Value::as_u64) {
+                        replays = replays.saturating_add(r);
+                        saw = true;
+                    }
+                }
+            }
+        }
+    }
+    // 2. Fall back to `measurements.observations` `kernel.step_graph`.
+    if !saw
+        && let Some(obs) = full
+            .pointer("/measurements/observations")
+            .and_then(Value::as_array)
+    {
+        for row in obs {
+            if row.get("name").and_then(Value::as_str) == Some("kernel.step_graph")
+                && let Some(fields) = row.get("fields").and_then(Value::as_object)
+            {
+                if component.is_none() {
+                    component = fields
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                if graph_key.is_none() {
+                    graph_key = fields
+                        .get("graph_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                if let Some(c) = fields.get("captures").and_then(Value::as_u64) {
+                    captures = captures.saturating_add(c);
+                    saw = true;
+                }
+                if let Some(r) = fields.get("replays").and_then(Value::as_u64) {
+                    replays = replays.saturating_add(r);
+                    saw = true;
+                }
+            }
+        }
+    }
+    (captures, replays, saw, component, graph_key)
+}
+
+fn extract_run_geometry(full: &Value) -> Option<String> {
+    if let (Some(w), Some(h)) = (
+        full.pointer("/request/input/width").and_then(Value::as_u64),
+        full.pointer("/request/input/height").and_then(Value::as_u64),
+    ) {
+        return Some(format!("{w}x{h}"));
+    }
+    let ar = full
+        .pointer("/request/input/aspect_ratio")
+        .and_then(Value::as_str);
+    let res = full
+        .pointer("/request/input/resolution")
+        .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_u64().map(|n| n.to_string())));
+    let mp = full
+        .pointer("/request/input/megapixels")
+        .and_then(|v| v.as_f64().map(|n| format!("{n}mp")));
+    match (ar, res.as_deref(), mp.as_deref()) {
+        (Some(a), Some(r), _) => Some(format!("{a}@{r}")),
+        (Some(a), None, Some(m)) => Some(format!("{a}@{m}")),
+        (None, Some(r), _) => Some(r.to_owned()),
+        _ => None,
+    }
+}
+
+fn extract_u64_kv(line: &str, prefix: &str) -> Option<u64> {
+    let idx = line.find(prefix)?;
+    let digits: String = line[idx + prefix.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().ok()
+}
+
+/// Inspect real runtime telemetry and machine logs for proof of CUDA graph parity verification.
+///
+/// Never claims `verified: true` merely because `--verify-graph` was passed: if `--verify-graph`
+/// is requested against a build or machine that does not emit real CUDA graph parity audit
+/// telemetry, emits `graph_replays == 0`, fails a shape-change recapture, or emits a
+/// `replay_mismatch`, fails closed with an explicit actionable error.
+pub fn verify_graph_parity_evidence(
+    runner: &CozyRunner,
+    project_dir: &Path,
+    machine: &str,
+    run_numbers: &[u64],
+    requested: bool,
+) -> Result<Value, JourneyError> {
+    if !requested {
+        return Ok(json!({
+            "requested": false,
+            "verified": false,
+        }));
+    }
+    if run_numbers.is_empty() {
+        return Err(JourneyError::Assertion(
+            "--verify-graph requested, but no GPU run IDs were recorded to verify graph parity telemetry".into(),
+        ));
+    }
+
+    let mut runs = Vec::with_capacity(run_numbers.len());
+    for &run_num in run_numbers {
+        let run_str = run_num.to_string();
+        let full = runner.run_json(
+            &format!("inspect run {run_num} for CUDA graph parity telemetry"),
+            &["run", "show", &run_str, "--full", "--json"],
+            project_dir,
+        )?;
+        runs.push((run_num, full));
+    }
+
+    let logs = runner.run_raw(
+        "inspect machine logs for CUDA graph parity audit",
+        &["machine", "logs", machine, "--lines", "250"],
+        project_dir,
+    )?;
+    let combined_logs = format!("{}\n{}", logs.stdout, logs.stderr);
+
+    validate_graph_parity_evidence(machine, &runs, &combined_logs, GraphParityPolicy::strict())
+}
+
+/// Observation of an asynchronous deduplicated weight fill (`RetainedAsyncFill` / `HostChunkPool`)
+/// validated before downstream generation consumes the chunk (`M10`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AsyncDedupFillObservation {
+    pub chunk_id: String,
+    /// Expected immutable TensorFS content SHA-256 of the deduplicated chunk.
+    pub expected_content_sha256: String,
+    /// Observed SHA-256 of the filled buffer after fence completion (optional if `filled_bytes` supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_content_sha256: Option<String>,
+    /// Optional raw filled payload bytes hashed directly via SHA-256 by the validator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_bytes: Option<Vec<u8>>,
+    /// Whether the async fill fence completed BEFORE downstream generation launched.
+    pub fence_completed_before_launch: bool,
+    /// Optional async copy / abort error surfaced by the fill session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_error: Option<String>,
+    /// Number of deduplicated consumers sharing this chunk (`>= 1`).
+    pub dedup_consumers: u64,
+    /// Whether downstream generation was allowed to start before fill verification settled.
+    pub downstream_launched_before_fence: bool,
+}
+
+/// Validate async deduplicated fill fence & tensor/chunk SHA-256 parity BEFORE downstream
+/// generation executes (`M10`).
+pub fn validate_async_dedup_fill(obs: &AsyncDedupFillObservation) -> Result<(), JourneyError> {
+    if obs.expected_content_sha256.trim().is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "async dedup fill `{}` missing expected_content_sha256",
+            obs.chunk_id
+        )));
+    }
+    if let Some(err) = obs.fill_error.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Err(JourneyError::Assertion(format!(
+            "async dedup fill `{}` aborted with fill error before downstream generation: {err}",
+            obs.chunk_id
+        )));
+    }
+    if !obs.fence_completed_before_launch || obs.downstream_launched_before_fence {
+        return Err(JourneyError::Assertion(format!(
+            "async dedup fill `{}` fence violation before downstream generation (fence_completed_before_launch={}, downstream_launched_before_fence={})",
+            obs.chunk_id, obs.fence_completed_before_launch, obs.downstream_launched_before_fence
+        )));
+    }
+    if obs.dedup_consumers == 0 {
+        return Err(JourneyError::Assertion(format!(
+            "async dedup fill `{}` reported 0 consumers",
+            obs.chunk_id
+        )));
+    }
+    let computed_sha = obs
+        .filled_bytes
+        .as_deref()
+        .map(|bytes| hex::encode(Sha256::digest(bytes)));
+    let actual_sha = match (computed_sha.as_deref(), obs.observed_content_sha256.as_deref()) {
+        (Some(c), Some(o)) => {
+            if !c.eq_ignore_ascii_case(o) {
+                return Err(JourneyError::Assertion(format!(
+                    "async dedup fill `{}` payload digest mismatch: computed sha256={c} != reported observed_content_sha256={o}",
+                    obs.chunk_id
+                )));
+            }
+            c
+        }
+        (Some(c), None) => c,
+        (None, Some(o)) => o,
+        (None, None) => {
+            return Err(JourneyError::Assertion(format!(
+                "async dedup fill `{}` supplied neither filled_bytes nor observed_content_sha256",
+                obs.chunk_id
+            )));
+        }
+    };
+    if !actual_sha.eq_ignore_ascii_case(obs.expected_content_sha256.trim()) {
+        return Err(JourneyError::Assertion(format!(
+            "corrupted async deduplicated fill `{}` detected before downstream generation: actual sha256={actual_sha} != expected sha256={}",
+            obs.chunk_id, obs.expected_content_sha256
+        )));
+    }
+    Ok(())
+}
+
+/// Inspect a real `cozy run show --full --json` record for any `async_fill` / `kernel.varena`
+/// fill-integrity observations and validate them via [`validate_async_dedup_fill`] (`M10`).
+pub fn validate_run_varena_fills(run_full: &Value, run_ref: &str) -> Result<(), JourneyError> {
+    if let Some(fills) = run_full
+        .pointer("/measurements/async_fills")
+        .and_then(Value::as_array)
+    {
+        for raw in fills {
+            let obs: AsyncDedupFillObservation =
+                serde_json::from_value(raw.clone()).map_err(|e| {
+                    JourneyError::Assertion(format!(
+                        "run {run_ref} malformed measurements.async_fills entry: {e}"
+                    ))
+                })?;
+            validate_async_dedup_fill(&obs)?;
+        }
+    }
+    if let Some(obs_list) = run_full
+        .pointer("/measurements/observations")
+        .and_then(Value::as_array)
+    {
+        for row in obs_list {
+            if row.get("name").and_then(Value::as_str) == Some("kernel.varena")
+                && let Some(fields) = row.get("fields").and_then(Value::as_object)
+            {
+                let corrupt = fields
+                    .get("corrupt_fills")
+                    .or_else(|| fields.get("fill_errors"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if corrupt > 0 {
+                    return Err(JourneyError::Assertion(format!(
+                        "run {run_ref} kernel.varena reported {corrupt} corrupted/failed async fill(s): {row}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Observation of a durable `--action-id` render surviving restart/retry idempotency (`M14`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DurableRenderObservation {
+    pub action_id: String,
+    pub node_name: String,
+    /// Distinct run IDs observed across initial submit and post-restart retry/reconcile for `action_id`.
+    pub resolved_run_ids: Vec<String>,
+    /// Final settled status of the durable render run.
+    pub final_run_status: String,
+    /// Real `cozy get <node> --full --json` (or `cozy get --all --full --json`) document inspected
+    /// after settlement.
+    pub board_nodes_doc: Value,
+    /// Take numbers that existed on `node_name` BEFORE this render action was accepted.
+    #[serde(default)]
+    pub baseline_take_numbers: Vec<u64>,
+}
+
+/// Extract the `takes` array for `node_name` from a real `cozy get ... --full --json` document.
+pub fn extract_node_takes_from_get_doc(doc: &Value, node_name: &str) -> Result<Vec<Value>, JourneyError> {
+    let node = doc
+        .get("nodes")
+        .and_then(|n| n.get(node_name))
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!(
+                "missing node `{node_name}` in cozy get --full --json output"
+            ))
+        })?;
+    Ok(node
+        .get("takes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Assert durable render-action idempotency across restart/retry (`M14`):
+/// exactly 1 logical run ID, terminal `completed` status, and **exactly 1 new take** produced
+/// with zero duplicates.
+pub fn validate_durable_render_idempotency(
+    obs: &DurableRenderObservation,
+) -> Result<(), JourneyError> {
+    if obs.action_id.trim().is_empty() {
+        return Err(JourneyError::Assertion(
+            "durable render idempotency check requires a non-empty action_id".into(),
+        ));
+    }
+    let unique_runs: HashSet<&str> = obs
+        .resolved_run_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if unique_runs.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "durable render action `{}` resolved to 0 run IDs after restart",
+            obs.action_id
+        )));
+    }
+    if unique_runs.len() != 1 {
+        return Err(JourneyError::Assertion(format!(
+            "durable render action `{}` violated idempotency after restart: produced {} distinct run IDs ({:?}, expected exactly 1)",
+            obs.action_id,
+            unique_runs.len(),
+            obs.resolved_run_ids
+        )));
+    }
+    if obs.final_run_status != "completed" && obs.final_run_status != "succeeded" {
+        return Err(JourneyError::Assertion(format!(
+            "durable render action `{}` did not settle cleanly after restart (status={:?})",
+            obs.action_id, obs.final_run_status
+        )));
+    }
+
+    let baseline: HashSet<u64> = obs.baseline_take_numbers.iter().copied().collect();
+    let takes = extract_node_takes_from_get_doc(&obs.board_nodes_doc, &obs.node_name)?;
+    let new_takes: Vec<&Value> = takes
+        .iter()
+        .filter(|t| {
+            let num = t.get("number").and_then(Value::as_u64);
+            !num.is_some_and(|n| baseline.contains(&n))
+        })
+        .collect();
+
+    if new_takes.len() != 1 {
+        return Err(JourneyError::Assertion(format!(
+            "durable render action `{}` on node `{}` violated take idempotency after restart: expected exactly 1 take, found {} take(s) (baseline={:?})",
+            obs.action_id,
+            obs.node_name,
+            new_takes.len(),
+            obs.baseline_take_numbers
+        )));
+    }
+    let sha = new_takes[0]
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if sha.trim().is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "durable render action `{}` produced a take without a content sha256: {}",
+            obs.action_id, new_takes[0]
+        )));
+    }
+    Ok(())
+}
+
+/// Observation of a cancellation racing with output publication (`M15`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CancelPublicationObservation {
+    pub node_name: String,
+    pub canceled_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canceled_run_number: Option<u64>,
+    pub final_run_status: String,
+    /// Real `cozy get <node> --full --json` (or `cozy get --all --full --json`) document inspected
+    /// after cancellation settled.
+    pub board_nodes_doc: Value,
+    /// Take numbers that existed on `node_name` BEFORE the cancelled render was submitted.
+    #[serde(default)]
+    pub baseline_take_numbers: Vec<u64>,
+}
+
+/// Assert zero cancelled takes appear in the project/board after cancelling during output
+/// publication (`M15`).
+pub fn validate_cancel_publication_race(
+    obs: &CancelPublicationObservation,
+) -> Result<(), JourneyError> {
+    if obs.final_run_status != "canceled" && obs.final_run_status != "cancelled" {
+        return Err(JourneyError::Assertion(format!(
+            "cancel-during-publication race failed on run `{}`: expected terminal status \"canceled\", observed {:?}",
+            obs.canceled_run_id, obs.final_run_status
+        )));
+    }
+
+    let baseline: HashSet<u64> = obs.baseline_take_numbers.iter().copied().collect();
+    let takes = extract_node_takes_from_get_doc(&obs.board_nodes_doc, &obs.node_name)?;
+    for take in &takes {
+        let take_num = take.get("number").and_then(Value::as_u64);
+        let take_run_num = take.get("run").and_then(Value::as_u64);
+        let take_run_id = take.get("run_id").and_then(Value::as_str);
+        let take_state = take.get("state").and_then(Value::as_str).unwrap_or_default();
+
+        if take_state == "canceled" || take_state == "cancelled" {
+            return Err(JourneyError::Assertion(format!(
+                "cancel-during-publication leaked cancelled take {:?} onto board node `{}`: {take}",
+                take_num, obs.node_name
+            )));
+        }
+        if take_run_id == Some(obs.canceled_run_id.as_str()) {
+            return Err(JourneyError::Assertion(format!(
+                "cancel-during-publication leaked take {:?} for cancelled run_id `{}` onto board node `{}`",
+                take_num, obs.canceled_run_id, obs.node_name
+            )));
+        }
+        if let (Some(c_num), Some(t_num)) = (obs.canceled_run_number, take_run_num)
+            && c_num == t_num
+        {
+            return Err(JourneyError::Assertion(format!(
+                "cancel-during-publication leaked take {:?} for cancelled run #{c_num} onto board node `{}`",
+                take_num, obs.node_name
+            )));
+        }
+        if let Some(n) = take_num
+            && !baseline.contains(&n)
+        {
+            return Err(JourneyError::Assertion(format!(
+                "cancel-during-publication published unexpected new take #{n} onto board node `{}` after cancellation (baseline={:?})",
+                obs.node_name, obs.baseline_take_numbers
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Recursively scan all files under `root` and return any file paths containing `needle` in raw bytes.
