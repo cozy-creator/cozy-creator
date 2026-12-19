@@ -39,8 +39,8 @@ pub use ggml::{
     ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmid_plan,
     ggml_mmq, ggml_mmq_workspace_bytes, ggml_mmvq, ggml_mmvq_into, ggml_moe_mmvq,
     ggml_moe_mmvq_into, ggml_qsa_sparse_mask, ggml_quantize_mmq_q8_1, ggml_quantize_q8_1,
-    ggml_quantize_q8_1_into, ggml_rope_mrope, ggml_set_kv_max, ggml_ssm_conv, ggml_ssm_conv_state,
-    ggml_topk_moe, has_ggml_ops,
+    ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into, ggml_rope_mrope, ggml_set_kv_max,
+    ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
 };
 pub use linear::{
     Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input, PreparedW4a8Weight,
@@ -55,7 +55,7 @@ pub use moe::{
 pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm, RMSNorm2d};
 pub use ops::{
     GateMode, UnaryOp, adaptive_avg_pool2d_1x1, add_in_place, affine_modulate, aim_gate_fuse_f32,
-    batch_norm_eval_nchw, bmm_nt_f32, broadcast_channel_add_in_place, cat, causal_pad3d, cfg_blend,
+    argmax_f32_into, batch_norm_eval_nchw, bmm_nt_f32, broadcast_channel_add_in_place, cat, causal_pad3d, cfg_blend,
     clamp_in_place, contiguous, copy_into, deform_conv2d_cuda_if_supported, euler_step_in_place,
     fused_blocks_enabled, gate_residual_in_place, gate_residual_in_place_with_mode,
     gdn_decay_gate, geglu, gelu, gelu_tanh, has_cuda_compact_bicubic, interpolate_2d_bicubic,

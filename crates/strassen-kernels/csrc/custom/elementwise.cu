@@ -355,6 +355,101 @@ __global__ void __launch_bounds__(256) ple_update_hist_f32_kernel(
     }
 }
 
+__device__ __forceinline__ bool argmax_is_better(
+    float val,
+    int32_t idx,
+    float best_val,
+    int32_t best_idx) {
+    return (val > best_val) || (val == best_val && idx < best_idx);
+}
+
+__global__ void __launch_bounds__(1024) argmax_f32_kernel(
+    const float* __restrict__ logits,
+    int32_t vocab_size,
+    int32_t* __restrict__ dst_token_id) {
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
+
+    float best_val = -INFINITY;
+    int32_t best_idx = INT_MAX;
+
+    const int32_t vec_end = vocab_size & ~3;
+    int32_t start_scalar = 0;
+    if ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u && vec_end > 0) {
+        const float4* __restrict__ logits4 = reinterpret_cast<const float4*>(logits);
+        const int32_t n4 = vec_end >> 2;
+        for (int32_t i4 = static_cast<int32_t>(threadIdx.x);
+             i4 < n4;
+             i4 += static_cast<int32_t>(blockDim.x)) {
+            const float4 v4 = logits4[i4];
+            const int32_t base = i4 << 2;
+            if (argmax_is_better(v4.x, base + 0, best_val, best_idx)) {
+                best_val = v4.x;
+                best_idx = base + 0;
+            }
+            if (argmax_is_better(v4.y, base + 1, best_val, best_idx)) {
+                best_val = v4.y;
+                best_idx = base + 1;
+            }
+            if (argmax_is_better(v4.z, base + 2, best_val, best_idx)) {
+                best_val = v4.z;
+                best_idx = base + 2;
+            }
+            if (argmax_is_better(v4.w, base + 3, best_val, best_idx)) {
+                best_val = v4.w;
+                best_idx = base + 3;
+            }
+        }
+        start_scalar = vec_end;
+    }
+
+    for (int32_t i = start_scalar + static_cast<int32_t>(threadIdx.x);
+         i < vocab_size;
+         i += static_cast<int32_t>(blockDim.x)) {
+        const float v = logits[i];
+        if (argmax_is_better(v, i, best_val, best_idx)) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o_val = __shfl_xor_sync(0xffffffffu, best_val, off);
+        const int32_t o_idx = __shfl_xor_sync(0xffffffffu, best_idx, off);
+        if (argmax_is_better(o_val, o_idx, best_val, best_idx)) {
+            best_val = o_val;
+            best_idx = o_idx;
+        }
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    if (lane == 0) {
+        s_val[warp] = best_val;
+        s_idx[warp] = best_idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int num_warps = static_cast<int>(blockDim.x >> 5);
+        float w_val = (lane < num_warps) ? s_val[lane] : -INFINITY;
+        int32_t w_idx = (lane < num_warps) ? s_idx[lane] : INT_MAX;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o_val = __shfl_xor_sync(0xffffffffu, w_val, off);
+            const int32_t o_idx = __shfl_xor_sync(0xffffffffu, w_idx, off);
+            if (argmax_is_better(o_val, o_idx, w_val, w_idx)) {
+                w_val = o_val;
+                w_idx = o_idx;
+            }
+        }
+        if (lane == 0) {
+            dst_token_id[0] = (w_idx == INT_MAX) ? 0 : w_idx;
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -922,6 +1017,19 @@ STRASSEN_EXPORT int strassen_ple_gather_conv_f32(
         return static_cast<int>(cudaGetLastError());
     }
     return static_cast<int>(cudaSuccess);
+}
+
+STRASSEN_EXPORT int strassen_argmax_f32(
+    const float* logits,
+    int32_t vocab_size,
+    int32_t* dst_token_id,
+    cudaStream_t stream) {
+    if (vocab_size <= 0 || logits == nullptr || dst_token_id == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 1024;
+    argmax_f32_kernel<<<1, kThreads, 0, stream>>>(logits, vocab_size, dst_token_id);
+    return static_cast<int>(cudaGetLastError());
 }
 
 }  // extern "C"

@@ -33,13 +33,13 @@ use strassen::nn::{
     AttnSpec, GGML_MATRIX_ROW_PADDING, GGML_MMVQ_MAX_BATCH_SIZE, GgmlFattnVecConfig, GgmlGdnConfig,
     GgmlGluOp, GgmlMmvqFusion, GgmlRopeMode, GgmlRopeParams, GgmlSsmConvConfig,
     GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, Linear, RMSNorm, UlyssesMode, UnaryOp,
-    add_in_place, cat, contiguous, copy_into, gdn_decay_gate, gelu_tanh, ggml_fattn_vec_graph,
-    ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmq,
-    ggml_mmvq_into, ggml_moe_mmvq_into, ggml_qsa_sparse_mask, ggml_quantize_q8_1_into,
-    ggml_rope_mrope, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
-    l2_normalize_rows_f32, moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
-    moe_weighted_sum_f32, mul, ple_gather_conv_f32, scale_in_place, sigmoid_mul, silu,
-    swiglu_split, to_dtype, unary,
+    add_in_place, argmax_f32_into, cat, contiguous, copy_into, gdn_decay_gate, gelu_tanh,
+    ggml_fattn_vec_graph, ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows,
+    ggml_kv_scatter, ggml_mmq, ggml_mmvq_into, ggml_moe_mmvq_into, ggml_qsa_sparse_mask,
+    ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into, ggml_rope_mrope, ggml_ssm_conv,
+    ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops, l2_normalize_rows_f32,
+    moe_combine_scatter_add, moe_gather_rows, moe_route_topk, moe_weighted_sum_f32, mul,
+    ple_gather_conv_f32, scale_in_place, sigmoid_mul, silu, swiglu_split, to_dtype, unary,
 };
 use strassen::tensor::{DType, StorageRef, Tensor};
 use strassen::toolkit::graph_cache::{
@@ -942,6 +942,9 @@ pub struct DecodeGraphBuffers {
     pub d_norm: Tensor,
     pub d_act_q8_1: Tensor,
     pub d_logits: Tensor,
+    /// Persistent 4-byte device greedy argmax token ID (`I32 [1]`) written inside the monolithic
+    /// CUDA graph tail (`M = 1`) so greedy decode copies 4 B D2H instead of ~1 MB of FP32 logits!
+    pub d_argmax_id: Tensor,
     pub d_fattn_workspace: Option<Tensor>,
     pub fattn_parallel_blocks: i32,
     pub fattn_parallel_blocks_by_hd: BTreeMap<usize, i32>,
@@ -1066,6 +1069,7 @@ impl DecodeGraphBuffers {
         let q8_bytes = batch_m * GgmlType::q8_1_row_bytes(max_k);
         let d_act_q8_1 = ctx.alloc_persistent([q8_bytes], DType::U8)?;
         let d_logits = ctx.alloc_persistent([batch_m, cfg.vocab_size], DType::F32)?;
+        let d_argmax_id = ctx.alloc_persistent([1], DType::I32)?;
 
         let mut fattn_parallel_blocks_by_hd = BTreeMap::new();
         let mut max_ws_bytes = 0usize;
@@ -1236,6 +1240,7 @@ impl DecodeGraphBuffers {
             &d_norm,
             &d_act_q8_1,
             &d_logits,
+            &d_argmax_id,
         ] {
             fp = fnv_mix_u64(fp, persistent_id(t)?);
         }
@@ -1272,6 +1277,7 @@ impl DecodeGraphBuffers {
             d_norm,
             d_act_q8_1,
             d_logits,
+            d_argmax_id,
             d_fattn_workspace,
             fattn_parallel_blocks,
             fattn_parallel_blocks_by_hd,
@@ -1558,6 +1564,12 @@ fn prefill_into_device_kv_cuda(
         let normed = model.final_norm.forward(s, &last_row)?;
         let logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj(s, Some(bank), "lm_head.weight", lm_head, &normed)?
+        } else if s.engine().is_cuda()
+            && has_ggml_ops(s)
+            && let Some((emb_u8, emb_type, _)) =
+                bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
+        {
+            ggml_mmq(s, emb_u8, emb_type, &normed, model.config.vocab_size, d, None)?
         } else {
             let n_f32 = to_dtype(s, &normed, DType::F32)?;
             let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
@@ -2171,6 +2183,34 @@ fn rms_norm_f32(ctx: &StepCtx, norm: &RMSNorm, x_f32: &Tensor) -> Result<Tensor>
     Ok(out)
 }
 
+/// Fused `RMSNorm(x, w)` -> `block_q8_1` quantization (and optional FP32 `dst_norm` store when
+/// `need_fp32_norm` is true). Replaces separate `rms_norm` + `ggml_quantize_q8_1` kernel launches
+/// and global-memory round-trips on every quantized `mmvq` pre-norm (`cr-401` M2D).
+#[allow(clippy::too_many_arguments)]
+fn rms_norm_to_q8_1_fused_or_plain(
+    ctx: &StepCtx,
+    norm: &RMSNorm,
+    x_f32: &Tensor,
+    dst_q8_1: &mut Tensor,
+    dst_norm: &mut Tensor,
+    need_fp32_norm: bool,
+    use_cuda_ggml: bool,
+) -> Result<()> {
+    if use_cuda_ggml {
+        ggml_rms_norm_q8_1_into(
+            ctx,
+            x_f32,
+            norm.weight.as_ref().map(|w| w.as_tensor()),
+            norm.eps,
+            norm.zero_center,
+            dst_q8_1,
+            if need_fp32_norm { Some(dst_norm) } else { None },
+        )
+    } else {
+        rms_norm_f32_into(ctx, norm, x_f32, dst_norm)
+    }
+}
+
 /// Monolithic single-graph whole-token decode body (`M = 1..=8`, `cr-401` M2C):
 /// executes the ENTIRE decode token (`ggml_set_kv_max` -> `ggml_get_rows` -> all `L` layers
 /// [RMSNorm -> QKV/GDN/QSA -> dynamic `d_pos` RoPE -> `ggml_kv_scatter` -> `ggml_fattn_vec_graph` /
@@ -2221,12 +2261,107 @@ pub fn record_cuda_whole_token_decode_graph(
     // 3. Full transformer layer stack — 100% monolithic, ZERO `ctx.no_graph` escapes!
     for (layer_idx, layer) in model.layers.iter().enumerate() {
         let lp = format!("model.layers.{layer_idx}");
-        ctx.scope(|s| {
-            rms_norm_f32_into(s, &layer.input_layernorm, &bufs.d_hidden, &mut bufs.d_norm)?;
-            if use_cuda_ggml {
-                ggml_quantize_q8_1_into(s, &bufs.d_norm, &mut bufs.d_act_q8_1)?;
+        let attn_need_fp32_norm = if !use_cuda_ggml {
+            true
+        } else {
+            match &layer.attention {
+                DecoderAttention::Full(full) => {
+                    let sa = format!("{lp}.self_attn");
+                    let has_owned_kv = full.shared_kv_source_layer.is_none()
+                        && full.k_proj.is_some()
+                        && full.v_proj.is_some();
+                    let q_ok = bank
+                        .get_ggml_matrix(&format!("{sa}.q_proj.weight"), full.q_proj.out_features, d)?
+                        .is_some();
+                    let kv_ok = if has_owned_kv
+                        && let (Some(kp), Some(vp)) = (&full.k_proj, &full.v_proj)
+                    {
+                        bank.get_ggml_matrix(&format!("{sa}.k_proj.weight"), kp.out_features, d)?
+                            .is_some()
+                            && bank
+                                .get_ggml_matrix(&format!("{sa}.v_proj.weight"), vp.out_features, d)?
+                                .is_some()
+                    } else {
+                        true
+                    };
+                    !(q_ok && kv_ok)
+                }
+                DecoderAttention::Qsa(qsa) => {
+                    let sa = format!("{lp}.self_attn");
+                    let full = &qsa.full;
+                    let has_owned_kv = full.shared_kv_source_layer.is_none()
+                        && full.k_proj.is_some()
+                        && full.v_proj.is_some();
+                    let q_ok = bank
+                        .get_ggml_matrix(&format!("{sa}.q_proj.weight"), full.q_proj.out_features, d)?
+                        .is_some();
+                    let idx_ok = bank
+                        .get_ggml_matrix(&format!("{sa}.indexer_q_proj.weight"), qsa.indexer_dim, d)?
+                        .is_some()
+                        && bank
+                            .get_ggml_matrix(
+                                &format!("{sa}.indexer_k_proj.weight"),
+                                qsa.indexer_dim,
+                                d,
+                            )?
+                            .is_some();
+                    let kv_ok = if has_owned_kv
+                        && let (Some(kp), Some(vp)) = (&full.k_proj, &full.v_proj)
+                    {
+                        bank.get_ggml_matrix(&format!("{sa}.k_proj.weight"), kp.out_features, d)?
+                            .is_some()
+                            && bank
+                                .get_ggml_matrix(&format!("{sa}.v_proj.weight"), vp.out_features, d)?
+                                .is_some()
+                    } else {
+                        true
+                    };
+                    !(q_ok && idx_ok && kv_ok)
+                }
+                DecoderAttention::GatedDeltaNet(gdn) => {
+                    let la = format!("{lp}.linear_attn");
+                    let all_ggml = bank
+                        .get_ggml_matrix(
+                            &format!("{la}.in_proj_qkv.weight"),
+                            gdn.qkv_proj.out_features,
+                            d,
+                        )?
+                        .is_some()
+                        && bank
+                            .get_ggml_matrix(
+                                &format!("{la}.in_proj_z.weight"),
+                                gdn.z_proj.out_features,
+                                d,
+                            )?
+                            .is_some()
+                        && bank
+                            .get_ggml_matrix(
+                                &format!("{la}.in_proj_a.weight"),
+                                gdn.a_proj.out_features,
+                                d,
+                            )?
+                            .is_some()
+                        && bank
+                            .get_ggml_matrix(
+                                &format!("{la}.in_proj_b.weight"),
+                                gdn.b_proj.out_features,
+                                d,
+                            )?
+                            .is_some();
+                    !all_ggml
+                }
             }
-            Ok(())
+        };
+        ctx.scope(|s| {
+            rms_norm_to_q8_1_fused_or_plain(
+                s,
+                &layer.input_layernorm,
+                &bufs.d_hidden,
+                &mut bufs.d_act_q8_1,
+                &mut bufs.d_norm,
+                attn_need_fp32_norm,
+                use_cuda_ggml,
+            )
         })?;
 
         match &layer.attention {
@@ -2343,17 +2478,34 @@ pub fn record_cuda_whole_token_decode_graph(
             })?;
         }
 
-        // Post-attention / pre-FFN RMSNorm -> Q8_1 quantization -> Dense or MoE FFN!
+        // Post-attention / pre-FFN fused RMSNorm + Q8_1 quantization -> Dense or MoE FFN!
+        let ffn_need_fp32_norm = if !use_cuda_ggml {
+            true
+        } else {
+            match &layer.ffn {
+                DecoderFfn::Dense(dense) => {
+                    let inter = dense.gate_proj.out_features;
+                    let g_ok = bank
+                        .get_ggml_matrix(&format!("{lp}.mlp.gate_proj.weight"), inter, d)?
+                        .is_some();
+                    let u_ok = bank
+                        .get_ggml_matrix(&format!("{lp}.mlp.up_proj.weight"), inter, d)?
+                        .is_some();
+                    !(g_ok && u_ok)
+                }
+                DecoderFfn::Moe(_) => true,
+            }
+        };
         ctx.scope(|s| {
-            rms_norm_f32_into(
+            rms_norm_to_q8_1_fused_or_plain(
                 s,
                 &layer.post_attention_layernorm,
                 &bufs.d_hidden,
+                &mut bufs.d_act_q8_1,
                 &mut bufs.d_norm,
+                ffn_need_fp32_norm,
+                use_cuda_ggml,
             )?;
-            if use_cuda_ggml {
-                ggml_quantize_q8_1_into(s, &bufs.d_norm, &mut bufs.d_act_q8_1)?;
-            }
 
             match &layer.ffn {
                 DecoderFfn::Dense(dense) => {
@@ -2458,12 +2610,28 @@ pub fn record_cuda_whole_token_decode_graph(
         })?;
     }
 
-    // 4. Final RMSNorm + `lm_head` `mmvq` -> `d_logits`.
+    // 4. Final fused RMSNorm + Q8_1 + `lm_head` (or tied quantized `embed_tokens`) `mmvq` ->
+    //    `d_logits`, followed by device-side greedy `argmax_f32_into` (`d_argmax_id`, 4 B D2H!)
+    //    inside the monolithic CUDA graph tail for `M = 1`.
+    let lm_is_ggml = if !use_cuda_ggml {
+        false
+    } else if let Some(ref lm_head) = model.lm_head {
+        bank.get_ggml_matrix("lm_head.weight", lm_head.out_features, lm_head.in_features)?
+            .is_some()
+    } else {
+        bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
+            .is_some()
+    };
     ctx.scope(|s| {
-        rms_norm_f32_into(s, &model.final_norm, &bufs.d_hidden, &mut bufs.d_norm)?;
-        if use_cuda_ggml {
-            ggml_quantize_q8_1_into(s, &bufs.d_norm, &mut bufs.d_act_q8_1)?;
-        }
+        rms_norm_to_q8_1_fused_or_plain(
+            s,
+            &model.final_norm,
+            &bufs.d_hidden,
+            &mut bufs.d_act_q8_1,
+            &mut bufs.d_norm,
+            !lm_is_ggml,
+            use_cuda_ggml,
+        )?;
         if let Some(ref lm_head) = model.lm_head {
             decode_linear_proj_into(
                 s,
@@ -2475,10 +2643,28 @@ pub fn record_cuda_whole_token_decode_graph(
                 &mut bufs.d_logits,
                 None,
             )?;
+        } else if use_cuda_ggml
+            && let Some((emb_u8, emb_type, _)) =
+                bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
+        {
+            ggml_mmvq_into(
+                s,
+                emb_u8,
+                emb_type,
+                &bufs.d_act_q8_1,
+                &mut bufs.d_logits,
+                model.config.vocab_size,
+                d,
+                m,
+                None,
+            )?;
         } else {
             let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
             let logits = strassen::nn::bmm_nt_f32(s, &bufs.d_norm, &emb_f32)?;
             copy_into(s, &logits, &mut bufs.d_logits)?;
+        }
+        if m == 1 {
+            argmax_f32_into(s, &bufs.d_logits, &mut bufs.d_argmax_id)?;
         }
         Ok(())
     })
@@ -4369,15 +4555,14 @@ impl QwenDecodeSession {
                 )?;
                 let last_idx = prompt_tokens.len() - 1;
                 for (i, &tok) in prompt_tokens.iter().enumerate() {
-                    let h_row = if i == last_idx {
-                        last_hidden.clone()
+                    let pending_h = if i == last_idx {
+                        Some(last_hidden.clone())
                     } else {
-                        Vec::new()
+                        None
                     };
-                    let out = self.device_synced_verify_output(h_row);
                     self.session
                         .decode
-                        .step_undrafted_token(tok, out)
+                        .step_undrafted_device_token(tok, pending_h)
                         .map_err(|e| Error::Runtime(format!("CUDA prefill commit failed: {e}")))?;
                 }
                 self.kv_cache
@@ -4465,7 +4650,14 @@ impl QwenDecodeSession {
             let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
             let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
 
-            if !kv_on_device {
+            if kv_on_device {
+                self.session
+                    .decode
+                    .step_undrafted_device_token(tok, None)
+                    .map_err(|e| {
+                        Error::Runtime(format!("step_undrafted_device_token failed: {e}"))
+                    })?;
+            } else {
                 let n_slots = self.kv_cache.plan().slots.len();
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
@@ -4477,13 +4669,13 @@ impl QwenDecodeSession {
                         &out0.kv_v[slot_idx],
                     )?;
                 }
+                self.session
+                    .decode
+                    .step_undrafted_token(tok, out0)
+                    .map_err(|e| Error::Runtime(format!("step_undrafted_token failed: {e}")))?;
+                self.kv_cache
+                    .update_seq_len(ctx, self.session.decode.pos_c)?;
             }
-            self.session
-                .decode
-                .step_undrafted_token(tok, out0)
-                .map_err(|e| Error::Runtime(format!("step_undrafted_token failed: {e}")))?;
-            self.kv_cache
-                .update_seq_len(ctx, self.session.decode.pos_c)?;
             self.last_committed_token = Some(tok);
 
             let hit_eos = eos_token_id == Some(tok)
@@ -4854,6 +5046,144 @@ impl QwenDecodeSession {
         Ok((outcome, fwd, false))
     }
 
+    /// True when the session can run device-side greedy `argmax_f32` inside the monolithic
+    /// CUDA graph tail (`d_argmax_id`, 4-byte D2H copy instead of ~1 MB of FP32 logits per token):
+    /// requires undrafted `M = 1` decode, `temperature <= 0.0`, no active grammar constraint, and
+    /// zero presence/frequency repetition penalties.
+    pub fn can_use_device_greedy_argmax(&self, params: SamplingParams) -> bool {
+        self.session.decode.step_mode.draft_len() == 0
+            && self.session.decode.grammar.is_none()
+            && params.temperature <= 0.0
+            && params.presence_penalty == 0.0
+            && params.frequency_penalty == 0.0
+    }
+
+    /// Execute one undrafted greedy decode step (`M = 1`) feeding `token` at `pos_c` and returning
+    /// `(summary, next_argmax_token)` with **ONLY a 4-byte `d_argmax_id` D2H copy** on CUDA (zero
+    /// ~1 MB FP32 logits PCIe transfer and zero host GDN/KV replay!).
+    ///
+    /// Falls back seamlessly to CPU incremental forward + host greedy argmax when not running on
+    /// CUDA with a `GgmlWeightBank`.
+    pub fn step_greedy_token(
+        &mut self,
+        ctx: &mut StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        token: u32,
+        eos_token_id: Option<u32>,
+    ) -> Result<(DecodeStepSummary, u32)> {
+        if self.session.decode.step_mode.draft_len() != 0 {
+            return Err(Error::Config(
+                "step_greedy_token requires undrafted M=1 mode (draft_len == 0)".into(),
+            ));
+        }
+        if self.session.decode.grammar.is_some() {
+            return Err(Error::Config(
+                "step_greedy_token cannot run while a grammar constraint is attached".into(),
+            ));
+        }
+        let base_pos = self.session.decode.pos_c;
+        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+
+        if pure_cuda && let Some(bank) = weights {
+            ctx.begin_step();
+            self.kv_cache.update_seq_len(ctx, base_pos + 1)?;
+            let key = self.graph_key_for(ctx, 1)?;
+            let bufs = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
+                Error::Config("QwenDecodeSession: missing DecodeGraphBuffers for m=1".into())
+            })?;
+            bufs.upload_step_inputs(ctx, &[token], &[base_pos as i32])?;
+            if model.config.ple.is_some() {
+                let win = self.session.decode.ple_window.clone();
+                let hash_rows = win.hash_candidates(&[token]);
+                bufs.upload_ple_hash_rows(ctx, &hash_rows)?;
+            }
+            let kv = &mut self.kv_cache;
+            let graph_outcome = self.graph_cache.run_whole_token_graph(ctx, &key, |c| {
+                record_cuda_whole_token_decode_graph(c, model, bank, kv, bufs)
+            })?;
+            // Copy ONLY the 4-byte winning token ID from device (`d_argmax_id`) instead of
+            // `vocab_size * 4` bytes of FP32 logits!
+            let id_bytes = ctx.to_host_bytes(&bufs.d_argmax_id)?;
+            if id_bytes.len() < 4 {
+                return Err(Error::Runtime(format!(
+                    "d_argmax_id download returned {} bytes, expected 4",
+                    id_bytes.len()
+                )));
+            }
+            let next_tok = i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]])
+                as u32;
+            self.session
+                .decode
+                .step_undrafted_device_token(token, None)
+                .map_err(|e| Error::Runtime(format!("step_undrafted_device_token failed: {e}")))?;
+            self.last_committed_token = Some(token);
+            let hit_eos = eos_token_id == Some(token);
+            return Ok((
+                DecodeStepSummary {
+                    committed_tokens: vec![token],
+                    accepted_drafts: 0,
+                    rejected_drafts: 0,
+                    graph_outcome,
+                    hit_eos,
+                    hit_stop_overrun: false,
+                },
+                next_tok,
+            ));
+        }
+
+        // CPU / host-backed fallback: run normal M=1 incremental forward + canonical greedy argmax.
+        let (graph_outcome, fwd, kv_on_device) =
+            self.run_graph_forward_batch(ctx, model, weights, &[token], base_pos)?;
+        let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
+        let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
+        if kv_on_device {
+            self.session
+                .decode
+                .step_undrafted_device_token(token, None)
+                .map_err(|e| Error::Runtime(format!("step_undrafted_device_token failed: {e}")))?;
+        } else {
+            let n_slots = self.kv_cache.plan().slots.len();
+            for slot_idx in 0..n_slots {
+                let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
+                self.kv_cache.scatter_kv_token(
+                    ctx,
+                    owner_layer,
+                    base_pos,
+                    &out0.kv_k[slot_idx],
+                    &out0.kv_v[slot_idx],
+                )?;
+            }
+            self.session
+                .decode
+                .step_undrafted_token(token, out0)
+                .map_err(|e| Error::Runtime(format!("step_undrafted_token failed: {e}")))?;
+            self.kv_cache
+                .update_seq_len(ctx, self.session.decode.pos_c)?;
+        }
+        self.last_committed_token = Some(token);
+        let next_tok = sample_canonical(
+            &next_logits,
+            None,
+            &self.session.decode.penalty_histogram,
+            &[],
+            SamplingParams::greedy(),
+            self.session.decode.pos_c,
+        );
+        let hit_eos = eos_token_id == Some(token);
+        Ok((
+            DecodeStepSummary {
+                committed_tokens: vec![token],
+                accepted_drafts: 0,
+                rejected_drafts: 0,
+                graph_outcome,
+                hit_eos,
+                hit_stop_overrun: false,
+            },
+            next_tok,
+        ))
+    }
+
     /// Complete end-to-end prompt prefill + decode loop driven by [`DecodeStateMachine`].
     pub fn generate(
         &mut self,
@@ -4870,6 +5200,50 @@ impl QwenDecodeSession {
         let mut total_rejected_drafts = 0usize;
         let mut stopped_on_eos = false;
         let mut stopped_on_overrun = false;
+
+        if self.can_use_device_greedy_argmax(req.sampling) && req.draft_override.is_none() {
+            let mut next_tok = sample_canonical(
+                &cur_logits,
+                None,
+                &self.session.decode.penalty_histogram,
+                &[],
+                req.sampling,
+                self.session.decode.pos_c,
+            );
+            while generated.len() < req.max_new_tokens {
+                let (summary, argmax_next) =
+                    self.step_greedy_token(ctx, model, weights, next_tok, req.eos_token_id)?;
+                total_steps += 1;
+                let tok = summary.committed_tokens[0];
+                next_tok = argmax_next;
+                generated.push(tok);
+                if let Some(ref stop_seq) = req.stop_sequence
+                    && !stop_seq.is_empty()
+                    && generated.ends_with(stop_seq)
+                {
+                    break;
+                }
+                if req.eos_token_id == Some(tok) || summary.hit_eos {
+                    stopped_on_eos = true;
+                    break;
+                }
+            }
+            if !self.session.decode.is_overrun() {
+                self.session
+                    .decode
+                    .flush_recurrent()
+                    .map_err(|e| Error::Runtime(format!("final flush_recurrent failed: {e}")))?;
+            }
+            return Ok(DecodeGenerateOutput {
+                generated_tokens: generated,
+                total_steps,
+                total_accepted_drafts,
+                total_rejected_drafts,
+                stopped_on_eos,
+                stopped_on_overrun,
+                graph_stats: self.graph_cache.stats(),
+            });
+        }
 
         let mut step_idx = 0usize;
         while generated.len() < req.max_new_tokens {

@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,10 +20,11 @@ use std::time::Instant;
 use cozytensors::format::{Body, Dtype as WireDtype};
 use cozytensors::{Checkpoint, DirectReaderConfig, ExecLayout};
 use qwen_lm::{
-    ChatTemplateMode, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank, KvDType,
-    LayerAttentionKind, LayerFfnKind, NativeTextEncoderConfig, NativeTextEncoderService,
-    PromptTokenizer, QwenArch, QwenDecodeSession, QwenLmConfig, QwenLmModel, SamplingParams,
-    StrassenTokenizerAdapter, ggml_quant_to_type,
+    ChatTemplateMode, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank, GgufTensorMeta,
+    GgufValue, KvDType, LayerAttentionKind, LayerFfnKind, MropeLayout, NativeTextEncoderConfig,
+    NativeTextEncoderService, PleConfig, PromptTokenizer, QwenArch, QwenDecodeSession,
+    QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams, ggml_quant_to_type,
+    map_gguf_tensor_name_with_options, parse_gguf_header, sample_canonical,
 };
 use serde::Serialize;
 use strassen::ctx::StepCtx;
@@ -345,210 +346,8 @@ fn write_f32_bin(path: &Path, vals: &[f32]) -> Result<()> {
 }
 
 // ============================================================================
-// 3. Pure-Rust GGUF v2/v3 Reader (Zero Python, Zero Transcoding -> GgmlWeightBank)
+// 3. Pure-Rust GGUF v2/v3 Config & Weight Loader (Zero Python, Zero Transcoding)
 // ============================================================================
-
-#[derive(Debug, Clone)]
-enum GgufValue {
-    U32(u32),
-    I32(i32),
-    U64(u64),
-    I64(i64),
-    F32(f32),
-    Str(String),
-    StrArray(Vec<String>),
-    Other,
-}
-
-impl GgufValue {
-    fn as_usize(&self) -> Option<usize> {
-        match *self {
-            Self::U32(v) => Some(v as usize),
-            Self::I32(v) if v >= 0 => Some(v as usize),
-            Self::U64(v) => usize::try_from(v).ok(),
-            Self::I64(v) if v >= 0 => usize::try_from(v as u64).ok(),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match *self {
-            Self::F32(v) => Some(f64::from(v)),
-            Self::U32(v) => Some(f64::from(v)),
-            Self::I32(v) => Some(f64::from(v)),
-            Self::U64(v) => Some(v as f64),
-            Self::I64(v) => Some(v as f64),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-}
-
-struct GgufTensorMeta {
-    name: String,
-    dims_ggml: Vec<usize>,
-    ggml_type: i32,
-    offset: u64,
-}
-
-fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
-    let mut b = [0u8; 1];
-    r.read_exact(&mut b)?;
-    Ok(b[0])
-}
-fn read_u16<R: Read>(r: &mut R) -> io::Result<u16> {
-    let mut b = [0u8; 2];
-    r.read_exact(&mut b)?;
-    Ok(u16::from_le_bytes(b))
-}
-fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
-fn read_gguf_str<R: Read>(r: &mut R) -> io::Result<String> {
-    let len = usize::try_from(read_u64(r)?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "GGUF string length overflow"))?;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn skip_gguf_scalar<R: Read>(r: &mut R, vtype: u32) -> io::Result<()> {
-    match vtype {
-        0 | 1 | 7 => {
-            let _ = read_u8(r)?;
-        }
-        2 | 3 => {
-            let _ = read_u16(r)?;
-        }
-        4..=6 => {
-            let _ = read_u32(r)?;
-        }
-        10..=12 => {
-            let _ = read_u64(r)?;
-        }
-        8 => {
-            let _ = read_gguf_str(r)?;
-        }
-        9 => {
-            let elem_type = read_u32(r)?;
-            let count = read_u64(r)?;
-            for _ in 0..count {
-                skip_gguf_scalar(r, elem_type)?;
-            }
-        }
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown GGUF value type {other}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_str_array: bool) -> io::Result<GgufValue> {
-    match vtype {
-        0 => Ok(GgufValue::U32(u32::from(read_u8(r)?))),
-        1 => Ok(GgufValue::I32(i32::from(read_u8(r)? as i8))),
-        2 => Ok(GgufValue::U32(u32::from(read_u16(r)?))),
-        3 => Ok(GgufValue::I32(i32::from(read_u16(r)? as i16))),
-        4 => Ok(GgufValue::U32(read_u32(r)?)),
-        5 => Ok(GgufValue::I32(read_u32(r)? as i32)),
-        6 => Ok(GgufValue::F32(f32::from_bits(read_u32(r)?))),
-        7 => {
-            let _ = read_u8(r)?;
-            Ok(GgufValue::Other)
-        }
-        8 => Ok(GgufValue::Str(read_gguf_str(r)?)),
-        10 => Ok(GgufValue::U64(read_u64(r)?)),
-        11 => Ok(GgufValue::I64(read_u64(r)? as i64)),
-        12 => Ok(GgufValue::F32(f64::from_bits(read_u64(r)?) as f32)),
-        9 => {
-            let elem_type = read_u32(r)?;
-            let count = read_u64(r)?;
-            if keep_str_array && elem_type == 8 {
-                let mut arr = Vec::with_capacity(count as usize);
-                for _ in 0..count {
-                    arr.push(read_gguf_str(r)?);
-                }
-                Ok(GgufValue::StrArray(arr))
-            } else {
-                for _ in 0..count {
-                    skip_gguf_scalar(r, elem_type)?;
-                }
-                Ok(GgufValue::Other)
-            }
-        }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unknown GGUF value type {other}"),
-        )),
-    }
-}
-
-fn map_gguf_tensor_name(name: &str) -> String {
-    match name {
-        "token_embd.weight" => return "model.embed_tokens.weight".to_owned(),
-        "output_norm.weight" => return "model.norm.weight".to_owned(),
-        "output.weight" => return "lm_head.weight".to_owned(),
-        _ => {}
-    }
-    if let Some(rest) = name.strip_prefix("blk.")
-        && let Some((idx, tail)) = rest.split_once('.')
-    {
-        let mapped = match tail {
-            "attn_norm.weight" => "input_layernorm.weight",
-            "ffn_norm.weight" => "post_attention_layernorm.weight",
-            "post_attention_norm.weight" => "post_attention_layernorm.weight",
-            "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
-            "attn_q.weight" => "self_attn.q_proj.weight",
-            "attn_q.bias" => "self_attn.q_proj.bias",
-            "attn_k.weight" => "self_attn.k_proj.weight",
-            "attn_k.bias" => "self_attn.k_proj.bias",
-            "attn_v.weight" => "self_attn.v_proj.weight",
-            "attn_v.bias" => "self_attn.v_proj.bias",
-            "attn_output.weight" => "self_attn.o_proj.weight",
-            "attn_q_norm.weight" => "self_attn.q_norm.weight",
-            "attn_k_norm.weight" => "self_attn.k_norm.weight",
-            "ffn_gate.weight" => "mlp.gate_proj.weight",
-            "ffn_up.weight" => "mlp.up_proj.weight",
-            "ffn_down.weight" => "mlp.down_proj.weight",
-            "ffn_gate_inp.weight" => "mlp.gate.weight",
-            "ffn_gate_exps.weight" => "mlp.experts.gate_proj.weight",
-            "ffn_up_exps.weight" => "mlp.experts.up_proj.weight",
-            "ffn_down_exps.weight" => "mlp.experts.down_proj.weight",
-            "ffn_gate_shexp.weight" => "mlp.shared_expert.gate_proj.weight",
-            "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
-            "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight",
-            "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
-            "attn_qkv.weight" => "linear_attn.in_proj_qkv.weight",
-            "attn_gate.weight" => "linear_attn.in_proj_z.weight",
-            "ssm_alpha.weight" => "linear_attn.in_proj_a.weight",
-            "ssm_beta.weight" => "linear_attn.in_proj_b.weight",
-            "ssm_a" => "linear_attn.A_log",
-            "ssm_dt.bias" => "linear_attn.dt_bias",
-            "ssm_conv1d.weight" => "linear_attn.conv1d.weight",
-            "ssm_norm.weight" => "linear_attn.norm.weight",
-            "ssm_out.weight" => "linear_attn.out_proj.weight",
-            other => other,
-        };
-        return format!("model.layers.{idx}.{mapped}");
-    }
-    name.to_owned()
-}
 
 fn qwen_config_from_gguf_kv(
     kv: &BTreeMap<String, GgufValue>,
@@ -579,10 +378,8 @@ fn qwen_config_from_gguf_kv(
     let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
     let vocab_size = kv
         .get("tokenizer.ggml.tokens")
-        .and_then(|v| match v {
-            GgufValue::StrArray(a) => Some(a.len()),
-            _ => None,
-        })
+        .and_then(GgufValue::as_str_slice)
+        .map(<[String]>::len)
         .or_else(|| {
             tensors
                 .iter()
@@ -595,12 +392,38 @@ fn qwen_config_from_gguf_kv(
     let has_q_norm = tensors.iter().any(|t| t.name.ends_with(".attn_q_norm.weight"));
     let has_q_bias = tensors.iter().any(|t| t.name.ends_with(".attn_q.bias"));
     let has_gdn = tensors.iter().any(|t| t.name.ends_with(".ssm_conv1d.weight"));
+    let has_qsa = tensors.iter().any(|t| {
+        t.name.ends_with(".attn_indexer_q.weight") || t.name.ends_with(".qsa_indexer_q.weight")
+    });
+    let has_ple = tensors
+        .iter()
+        .any(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight");
     let num_experts = get_u("expert_count").unwrap_or(0);
     let top_k = get_u("expert_used_count").unwrap_or(0);
-    let expert_inter = get_u("expert_feed_forward_length").unwrap_or(intermediate_size);
-    let shared_inter = get_u("expert_shared_feed_forward_length");
+    let expert_inter = get_u("expert_feed_forward_length")
+        .or_else(|| {
+            tensors
+                .iter()
+                .find(|t| t.name.ends_with(".ffn_gate_exps.weight"))
+                .and_then(|t| t.dims_ggml.get(1).copied())
+        })
+        .or_else(|| {
+            tensors
+                .iter()
+                .find(|t| t.name.ends_with(".ffn_gate_up_exps.weight"))
+                .and_then(|t| t.dims_ggml.get(1).copied().map(|n| n / 2))
+        })
+        .unwrap_or(intermediate_size);
+    let shared_inter = get_u("expert_shared_feed_forward_length").or_else(|| {
+        tensors
+            .iter()
+            .find(|t| t.name.ends_with(".ffn_gate_shexp.weight"))
+            .and_then(|t| t.dims_ggml.get(1).copied())
+    });
 
-    let arch = if has_gdn && num_experts > 0 {
+    let arch = if arch_str.starts_with("qwen4") || has_qsa || has_ple {
+        QwenArch::Qwen4Exp
+    } else if has_gdn && num_experts > 0 {
         QwenArch::Qwen35Moe
     } else if has_gdn {
         QwenArch::Qwen35
@@ -623,6 +446,13 @@ fn qwen_config_from_gguf_kv(
     let ssm_time_step_rank = get_u("ssm.time_step_rank").unwrap_or(32);
     let ssm_inner_size = get_u("ssm.inner_size").unwrap_or(ssm_time_step_rank * ssm_state_size);
     let v_head_dim = ssm_inner_size / ssm_time_step_rank.max(1);
+    let rotary_dim = get_u("rope.dimension_count").unwrap_or(head_dim);
+    let qsa_pool_size = get_u("qsa.pool_size")
+        .or_else(|| get_u("attention.qsa_pool_size"))
+        .unwrap_or(16);
+    let qsa_top_k_blocks = get_u("qsa.top_k_blocks")
+        .or_else(|| get_u("attention.qsa_top_k_blocks"))
+        .unwrap_or(4);
 
     let mut layer_attention = Vec::with_capacity(num_hidden_layers);
     let mut layer_ffn = Vec::with_capacity(num_hidden_layers);
@@ -630,6 +460,10 @@ fn qwen_config_from_gguf_kv(
         let is_gdn = tensors
             .iter()
             .any(|t| t.name == format!("blk.{i}.ssm_conv1d.weight"));
+        let qsa_tensor = tensors.iter().find(|t| {
+            t.name == format!("blk.{i}.attn_indexer_q.weight")
+                || t.name == format!("blk.{i}.qsa_indexer_q.weight")
+        });
         if is_gdn {
             layer_attention.push(LayerAttentionKind::GatedDeltaNet {
                 num_k_heads: ssm_group_count,
@@ -638,21 +472,33 @@ fn qwen_config_from_gguf_kv(
                 value_head_dim: v_head_dim,
                 conv_kernel_size: ssm_conv_k,
             });
+        } else if let Some(qt) = qsa_tensor {
+            let indexer_dim = qt.dims_ggml.get(1).copied().unwrap_or(head_dim);
+            layer_attention.push(LayerAttentionKind::QsaSparseAttention {
+                head_dim,
+                num_kv_heads: num_key_value_heads,
+                rope_theta,
+                rotary_dim,
+                indexer_dim,
+                pool_size: qsa_pool_size,
+                top_k_blocks: qsa_top_k_blocks,
+            });
         } else {
             layer_attention.push(LayerAttentionKind::FullAttention {
                 head_dim,
                 num_kv_heads: num_key_value_heads,
                 sliding_window: None,
                 rope_theta,
-                rotary_dim: get_u("rope.dimension_count").unwrap_or(head_dim),
+                rotary_dim,
                 proportional_rope: false,
                 shared_kv_source_layer: None,
             });
         }
         let is_moe = num_experts > 0
-            && tensors
-                .iter()
-                .any(|t| t.name == format!("blk.{i}.ffn_gate_exps.weight"));
+            && tensors.iter().any(|t| {
+                t.name == format!("blk.{i}.ffn_gate_exps.weight")
+                    || t.name == format!("blk.{i}.ffn_gate_up_exps.weight")
+            });
         if is_moe {
             layer_ffn.push(LayerFfnKind::MoeSwiGlu {
                 num_experts,
@@ -664,6 +510,33 @@ fn qwen_config_from_gguf_kv(
             layer_ffn.push(LayerFfnKind::DenseSwiGlu { intermediate_size });
         }
     }
+
+    let ple = tensors
+        .iter()
+        .find(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight")
+        .and_then(|t| {
+            let embd_dim = t.dims_ggml.first().copied()?;
+            let table_rows = t.dims_ggml.get(1).copied()?;
+            let conv_kernel_size = tensors
+                .iter()
+                .find(|c| {
+                    c.name.ends_with(".ple_conv.weight") || c.name.ends_with(".engram_conv.weight")
+                })
+                .and_then(|c| c.dims_ggml.first().copied())
+                .unwrap_or(4);
+            Some(PleConfig {
+                embd_dim,
+                table_rows,
+                ngram_size: get_u("ple.ngram_size").unwrap_or(3),
+                num_heads: get_u("ple.head_count").unwrap_or(4),
+                conv_kernel_size,
+                eos_token_id: kv
+                    .get("tokenizer.ggml.eos_token_id")
+                    .and_then(GgufValue::as_u32)
+                    .unwrap_or(151_645),
+                image_token_id: None,
+            })
+        });
 
     let mut cfg = QwenLmConfig::tiny_for_arch(arch);
     cfg.arch = arch;
@@ -681,74 +554,54 @@ fn qwen_config_from_gguf_kv(
     cfg.use_qkv_bias = has_q_bias;
     cfg.use_qk_norm = has_q_norm;
     cfg.output_gated_attention = output_gated;
-    cfg.zero_centered_rmsnorm = matches!(arch, QwenArch::Qwen35 | QwenArch::Qwen35Moe);
+    // Standard `llama.cpp` GGUF conversion bakes `+ 1.0` into zero-centered RMSNorm weights.
+    cfg.zero_centered_rmsnorm = false;
+    cfg.post_block_norms = matches!(arch, QwenArch::Gemma4)
+        && tensors.iter().any(|t| t.name.ends_with(".post_ffw_norm.weight"));
+    if let Some(sections) = kv
+        .get(&format!("{arch_str}.rope.dimension_sections"))
+        .and_then(GgufValue::as_i32_slice)
+        && sections.len() >= 3
+        && sections[..3].iter().any(|&v| v > 0)
+    {
+        cfg.mrope_section = [
+            sections[0].max(0) as usize,
+            sections[1].max(0) as usize,
+            sections[2].max(0) as usize,
+        ];
+        cfg.mrope_layout = if matches!(
+            arch,
+            QwenArch::Qwen35 | QwenArch::Qwen35Moe | QwenArch::Qwen4Exp
+        ) {
+            MropeLayout::Interleaved
+        } else {
+            MropeLayout::Contiguous
+        };
+    }
     cfg.layer_attention = layer_attention;
     cfg.layer_ffn = layer_ffn;
-    cfg.ple = None;
+    cfg.ple = ple;
     cfg.mtp = None;
     cfg.vision = None;
     cfg.validate()?;
     Ok(cfg)
 }
 
-fn load_from_gguf(
-    ctx: &StepCtx,
-    gguf_path: &Path,
-) -> Result<(QwenLmModel, GgmlWeightBank, Option<Vec<String>>)> {
+struct LoadedGguf {
+    model: QwenLmModel,
+    bank: GgmlWeightBank,
+    embedded_tok: Option<QwenTokenizer>,
+    gguf_vocab: Option<Vec<String>>,
+}
+
+fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
     let file = File::open(gguf_path).map_err(Error::Io)?;
     let mut r = BufReader::new(file);
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).map_err(Error::Io)?;
-    if &magic != b"GGUF" {
-        return Err(Error::Weights(format!(
-            "'{}' is not a GGUF file (bad magic)",
-            gguf_path.display()
-        )));
-    }
-    let version = read_u32(&mut r).map_err(Error::Io)?;
-    if version != 2 && version != 3 {
-        return Err(Error::Weights(format!("unsupported GGUF version {version}")));
-    }
-    let tensor_count = read_u64(&mut r).map_err(Error::Io)? as usize;
-    let kv_count = read_u64(&mut r).map_err(Error::Io)? as usize;
-
-    let mut kv = BTreeMap::new();
-    for _ in 0..kv_count {
-        let key = read_gguf_str(&mut r).map_err(Error::Io)?;
-        let vtype = read_u32(&mut r).map_err(Error::Io)?;
-        let keep_arr = key == "tokenizer.ggml.tokens";
-        let val = read_gguf_value(&mut r, vtype, keep_arr).map_err(Error::Io)?;
-        kv.insert(key, val);
-    }
-
-    let alignment = kv
-        .get("general.alignment")
-        .and_then(GgufValue::as_usize)
-        .unwrap_or(32) as u64;
-
-    let mut metas = Vec::with_capacity(tensor_count);
-    for _ in 0..tensor_count {
-        let name = read_gguf_str(&mut r).map_err(Error::Io)?;
-        let n_dims = read_u32(&mut r).map_err(Error::Io)? as usize;
-        let mut dims = Vec::with_capacity(n_dims);
-        for _ in 0..n_dims {
-            dims.push(read_u64(&mut r).map_err(Error::Io)? as usize);
-        }
-        let ggml_type = read_u32(&mut r).map_err(Error::Io)? as i32;
-        let offset = read_u64(&mut r).map_err(Error::Io)?;
-        metas.push(GgufTensorMeta {
-            name,
-            dims_ggml: dims,
-            ggml_type,
-            offset,
-        });
-    }
-
-    let pos = r.stream_position().map_err(Error::Io)?;
-    let data_base = pos.div_ceil(alignment) * alignment;
+    let header = parse_gguf_header(&mut r)?;
 
     // Prefer sibling `config.json` if present; otherwise derive `QwenLmConfig` from GGUF KV.
-    let cfg = if let Some(parent) = gguf_path.parent()
+    // Always set `zero_centered_rmsnorm = false` because `llama.cpp` GGUFs bake `+ 1.0` into weights.
+    let mut cfg = if let Some(parent) = gguf_path.parent()
         && parent.join("config.json").is_file()
     {
         let raw = fs::read_to_string(parent.join("config.json")).map_err(Error::Io)?;
@@ -756,16 +609,27 @@ fn load_from_gguf(
             .map_err(|e| Error::Config(format!("invalid config.json: {e}")))?;
         QwenLmConfig::from_hf_json(&val)?
     } else {
-        qwen_config_from_gguf_kv(&kv, &metas)?
+        qwen_config_from_gguf_kv(&header.kv, &header.tensors)?
     };
+    cfg.zero_centered_rmsnorm = false;
 
-    let gguf_vocab = kv.get("tokenizer.ggml.tokens").and_then(|v| match v {
-        GgufValue::StrArray(arr) => Some(arr.clone()),
-        _ => None,
-    });
+    let embedded_tok = QwenTokenizer::from_gguf_kv(&header.kv).ok();
+    let gguf_vocab = header
+        .kv
+        .get("tokenizer.ggml.tokens")
+        .and_then(GgufValue::as_str_slice)
+        .map(<[String]>::to_vec);
 
     let mut bank = GgmlWeightBank::new();
-    for meta in &metas {
+    for meta in &header.tensors {
+        // Skip vision / multimodal projector / MTP auxiliary tensors when loading the text decoder.
+        if meta.name.starts_with("v.")
+            || meta.name.starts_with("mm.")
+            || meta.name.starts_with("mtp.")
+            || meta.name.starts_with("visual.")
+        {
+            continue;
+        }
         let gtype = GgmlType::from_raw(meta.ggml_type).ok_or_else(|| {
             Error::Unsupported(format!(
                 "GGUF tensor {:?} uses unsupported ggml_type {}",
@@ -784,11 +648,74 @@ fn load_from_gguf(
         let row_bytes = gtype.row_bytes(ncols)?;
         let data_bytes = nrows * row_bytes;
         let mut raw = vec![0u8; data_bytes];
-        r.seek(SeekFrom::Start(data_base + meta.offset))
+        r.seek(SeekFrom::Start(header.data_base + meta.offset))
             .map_err(Error::Io)?;
         r.read_exact(&mut raw).map_err(Error::Io)?;
 
-        let canonical_key = map_gguf_tensor_name(&meta.name);
+        let canonical_key = map_gguf_tensor_name_with_options(&meta.name, cfg.post_block_norms);
+
+        // Zero-transcoding split of fused MoE `[E, 2 * inter, d]` `ffn_gate_up_exps.weight` into
+        // separate `[E, inter, d]` `gate_proj` and `up_proj` GGML stacks for fused SwiGLU `mmvq`!
+        if let Some(prefix) = canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
+            && shape.len() == 3
+            && shape[1].is_multiple_of(2)
+        {
+            let n_exp = shape[0];
+            let inter = shape[1] / 2;
+            let cols = shape[2];
+            let half_exp_bytes = inter * row_bytes;
+            let full_exp_bytes = shape[1] * row_bytes;
+            let mut gate_raw = vec![0u8; n_exp * half_exp_bytes];
+            let mut up_raw = vec![0u8; n_exp * half_exp_bytes];
+            for e in 0..n_exp {
+                let src_base = e * full_exp_bytes;
+                let dst_base = e * half_exp_bytes;
+                gate_raw[dst_base..dst_base + half_exp_bytes]
+                    .copy_from_slice(&raw[src_base..src_base + half_exp_bytes]);
+                up_raw[dst_base..dst_base + half_exp_bytes]
+                    .copy_from_slice(&raw[src_base + half_exp_bytes..src_base + full_exp_bytes]);
+            }
+            let half_shape = vec![n_exp, inter, cols];
+            let gate_key = format!("{prefix}.mlp.experts.gate_proj.weight");
+            let up_key = format!("{prefix}.mlp.experts.up_proj.weight");
+            if gtype.is_mmvq_mmq_weight() {
+                bank.register_ggml_raw(ctx, gate_key, half_shape.clone(), gtype, &gate_raw)?;
+                bank.register_ggml_raw(ctx, up_key, half_shape, gtype, &up_raw)?;
+            } else {
+                let dt = match gtype {
+                    GgmlType::F32 => DType::F32,
+                    GgmlType::F16 => DType::Fp16,
+                    GgmlType::Bf16 => DType::Bf16,
+                    GgmlType::F8E4m3 => DType::Fp8E4m3,
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "GGUF tensor {:?} has unsupported dtype {other:?}",
+                            meta.name
+                        )));
+                    }
+                };
+                for (k, bytes) in [(gate_key, gate_raw), (up_key, up_raw)] {
+                    let mut dev = ctx.alloc_persistent(half_shape.as_slice(), dt)?;
+                    let host = Tensor::from_host_bytes(bytes, half_shape.as_slice(), dt)?;
+                    copy_into(ctx, &host, &mut dev)?;
+                    bank.register_plain_tensor(k, half_shape.clone(), dev)?;
+                }
+            }
+            continue;
+        }
+
+        // Normalize GGUF squeezed / 3D shapes to match `QwenLmModel`:
+        // - `ffn_gate_inp_shexp.weight` is stored 1D `[d]` in GGUF -> `[1, d]`
+        // - `ssm_conv1d.weight` may be `[qkv_dim, 1, k]` -> `[qkv_dim, k]`
+        if canonical_key.ends_with(".mlp.shared_expert_gate.weight") && shape.len() == 1 {
+            shape = vec![1, shape[0]];
+        } else if canonical_key.ends_with(".linear_attn.conv1d.weight")
+            && shape.len() == 3
+            && shape[1] == 1
+        {
+            shape = vec![shape[0], shape[2]];
+        }
+
         if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
             bank.register_ggml_raw(ctx, canonical_key, shape, gtype, &raw)?;
         } else {
@@ -805,6 +732,24 @@ fn load_from_gguf(
                     )));
                 }
             };
+            // `llama.cpp` GGUFs store `blk.{i}.ssm_a = -exp(A_log)` (strictly negative F32),
+            // whereas `qwen-lm`'s `gdn_decay_gate` computes `-exp(A_log)`. Invert back to `A_log`!
+            if meta.name.ends_with(".ssm_a") && dt == DType::F32 && raw.len().is_multiple_of(4) {
+                let vals: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                if !vals.is_empty() && vals.iter().all(|&v| v < 0.0) {
+                    let mut converted = Vec::with_capacity(raw.len());
+                    for v in vals {
+                        let a_log = (-v).max(1e-30_f32).ln();
+                        converted.extend_from_slice(&a_log.to_le_bytes());
+                    }
+                    raw = converted;
+                }
+            }
             let mut dev = ctx.alloc_persistent(shape.as_slice(), dt)?;
             let host = Tensor::from_host_bytes(raw, shape.as_slice(), dt)?;
             copy_into(ctx, &host, &mut dev)?;
@@ -814,7 +759,12 @@ fn load_from_gguf(
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
-    Ok((model, bank, gguf_vocab))
+    Ok(LoadedGguf {
+        model,
+        bank,
+        embedded_tok,
+        gguf_vocab,
+    })
 }
 
 // ============================================================================
@@ -827,8 +777,21 @@ struct LoadedBundle {
     model: QwenLmModel,
     ggml_bank: Option<GgmlWeightBank>,
     tokenizer: Arc<dyn PromptTokenizer>,
-    hf_tokenizer: Option<Tokenizer>,
+    qwen_tokenizer: Option<QwenTokenizer>,
     gguf_vocab: Option<Vec<String>>,
+}
+
+fn resolve_tokenizer(
+    preferred: Option<QwenTokenizer>,
+    vocab_size: usize,
+) -> (Arc<dyn PromptTokenizer>, Option<QwenTokenizer>) {
+    match preferred {
+        Some(tok) => {
+            let arc: Arc<dyn PromptTokenizer> = Arc::new(tok.clone());
+            (arc, Some(tok))
+        }
+        None => (Arc::new(DeterministicHashTokenizer::new(vocab_size)), None),
+    }
 }
 
 fn wire_dtype_to_strassen(dt: &WireDtype) -> Result<DType> {
@@ -990,7 +953,7 @@ fn load_model_bundle(
             model,
             ggml_bank: None,
             tokenizer: tok,
-            hf_tokenizer: None,
+            qwen_tokenizer: None,
             gguf_vocab: None,
         });
     }
@@ -1003,18 +966,22 @@ fn load_model_bundle(
         )));
     }
 
-    // 1. Direct `.gguf` file or directory containing a `.gguf` file.
+    // 1. Direct `.gguf` file — works standalone using embedded GGUF BPE tokenizer with ZERO
+    //    external `tokenizer.json` required (prefers sibling `tokenizer.json` if present)!
     if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("gguf") {
-        let (model, bank, gguf_vocab) = load_from_gguf(ctx, path)?;
-        let hf_tok = path
+        let LoadedGguf {
+            model,
+            bank,
+            embedded_tok,
+            gguf_vocab,
+        } = load_from_gguf(ctx, path)?;
+        let sibling_tok = path
             .parent()
             .map(|p| p.join("tokenizer.json"))
             .filter(|p| p.is_file())
-            .and_then(|p| Tokenizer::from_file(&p).ok());
-        let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
-            Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
-            None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
-        };
+            .and_then(|p| QwenTokenizer::from_hf_file(&p).ok());
+        let (tokenizer, qwen_tokenizer) =
+            resolve_tokenizer(sibling_tok.or(embedded_tok), model.config.vocab_size);
         let quant = bank.quant_summary();
         return Ok(LoadedBundle {
             display_name: path
@@ -1024,7 +991,7 @@ fn load_model_bundle(
             model,
             ggml_bank: Some(bank),
             tokenizer,
-            hf_tokenizer: hf_tok,
+            qwen_tokenizer,
             gguf_vocab,
         });
     }
@@ -1034,10 +1001,10 @@ fn load_model_bundle(
         let ckpt = Checkpoint::open_file(path)
             .map_err(|e| Error::Weights(format!("open portable cozytensors failed: {e}")))?;
         let (model, bank, hf_tok) = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
-        let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
-            Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
-            None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
-        };
+        let (tokenizer, qwen_tokenizer) = resolve_tokenizer(
+            hf_tok.map(|t| QwenTokenizer::from_hf_tokenizer(t, EncodeOptions::default())),
+            model.config.vocab_size,
+        );
         let quant = bank.quant_summary();
         return Ok(LoadedBundle {
             display_name: path
@@ -1047,7 +1014,7 @@ fn load_model_bundle(
             model,
             ggml_bank: Some(bank),
             tokenizer,
-            hf_tokenizer: hf_tok,
+            qwen_tokenizer,
             gguf_vocab: None,
         });
     }
@@ -1056,10 +1023,10 @@ fn load_model_bundle(
     if path.is_dir() {
         if let Ok(ckpt) = Checkpoint::open_folder(path, None) {
             let (model, bank, hf_tok) = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
-            let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
-                Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
-                None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
-            };
+            let (tokenizer, qwen_tokenizer) = resolve_tokenizer(
+                hf_tok.map(|t| QwenTokenizer::from_hf_tokenizer(t, EncodeOptions::default())),
+                model.config.vocab_size,
+            );
             let quant = bank.quant_summary();
             return Ok(LoadedBundle {
                 display_name: path
@@ -1069,7 +1036,7 @@ fn load_model_bundle(
                 model,
                 ggml_bank: Some(bank),
                 tokenizer,
-                hf_tokenizer: hf_tok,
+                qwen_tokenizer,
                 gguf_vocab: None,
             });
         }
@@ -1090,16 +1057,19 @@ fn load_model_bundle(
         safetensors.sort();
 
         if let Some(gguf_file) = ggufs.first() {
-            let (model, bank, gguf_vocab) = load_from_gguf(ctx, gguf_file)?;
-            let hf_tok = path
+            let LoadedGguf {
+                model,
+                bank,
+                embedded_tok,
+                gguf_vocab,
+            } = load_from_gguf(ctx, gguf_file)?;
+            let sibling_tok = path
                 .join("tokenizer.json")
                 .is_file()
-                .then(|| Tokenizer::from_file(&path.join("tokenizer.json")).ok())
+                .then(|| QwenTokenizer::from_hf_file(&path.join("tokenizer.json")).ok())
                 .flatten();
-            let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
-                Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
-                None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
-            };
+            let (tokenizer, qwen_tokenizer) =
+                resolve_tokenizer(sibling_tok.or(embedded_tok), model.config.vocab_size);
             let quant = bank.quant_summary();
             return Ok(LoadedBundle {
                 display_name: path
@@ -1109,7 +1079,7 @@ fn load_model_bundle(
                 model,
                 ggml_bank: Some(bank),
                 tokenizer,
-                hf_tokenizer: hf_tok,
+                qwen_tokenizer,
                 gguf_vocab,
             });
         }
@@ -1123,15 +1093,13 @@ fn load_model_bundle(
             let model = loader
                 .pinned_group("qwen_lm", |g| QwenLmModel::load(cfg, g))?
                 .into_inner();
-            let hf_tok = path
+            let sibling_tok = path
                 .join("tokenizer.json")
                 .is_file()
-                .then(|| Tokenizer::from_file(&path.join("tokenizer.json")).ok())
+                .then(|| QwenTokenizer::from_hf_file(&path.join("tokenizer.json")).ok())
                 .flatten();
-            let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
-                Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
-                None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
-            };
+            let (tokenizer, qwen_tokenizer) =
+                resolve_tokenizer(sibling_tok, model.config.vocab_size);
             return Ok(LoadedBundle {
                 display_name: path
                     .file_name()
@@ -1140,7 +1108,7 @@ fn load_model_bundle(
                 model,
                 ggml_bank: None,
                 tokenizer,
-                hf_tokenizer: hf_tok,
+                qwen_tokenizer,
                 gguf_vocab: None,
             });
         }
@@ -1188,10 +1156,10 @@ fn sample_used_vram_mib(engine: &Engine, fallback_bytes: usize) -> f64 {
 
 fn decode_token_ids(
     ids: &[u32],
-    hf_tok: Option<&Tokenizer>,
+    qwen_tok: Option<&QwenTokenizer>,
     gguf_vocab: Option<&[String]>,
 ) -> String {
-    if let Some(tok) = hf_tok {
+    if let Some(tok) = qwen_tok {
         return tok.decode(ids, true);
     }
     if let Some(vocab) = gguf_vocab {
@@ -1321,40 +1289,69 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     peak_vram_mib = peak_vram_mib.max(sample_used_vram_mib(&engine, fallback_mem));
 
     let params = SamplingParams::default();
-    let mut warmup_done = 0usize;
-    while warmup_done < args.warmup {
-        let (summary, next_logits) = session.step_from_logits(
-            &mut ctx,
-            &bundle.model,
-            bank_ref,
-            &cur_logits,
-            params,
-            None,
-            None,
-        )?;
-        warmup_done += summary.committed_tokens.len().max(1);
-        cur_logits = next_logits;
-    }
-
-    // Measure steady-state decode!
-    engine.sync_compute()?;
-    let t_decode = Instant::now();
+    let use_device_greedy = session.can_use_device_greedy_argmax(params);
     let mut generated = Vec::with_capacity(args.max_tokens);
-    while generated.len() < args.max_tokens {
-        let (summary, next_logits) = session.step_from_logits(
-            &mut ctx,
-            &bundle.model,
-            bank_ref,
+    let decode_s = if use_device_greedy {
+        let mut next_tok = sample_canonical(
             &cur_logits,
+            None,
+            &session.session.decode.penalty_histogram,
+            &[],
             params,
-            None,
-            None,
-        )?;
-        generated.extend_from_slice(&summary.committed_tokens);
-        cur_logits = next_logits;
-    }
-    engine.sync_compute()?;
-    let decode_s = t_decode.elapsed().as_secs_f64().max(1e-9);
+            session.session.decode.pos_c,
+        );
+        for _ in 0..args.warmup {
+            let (_, argmax_next) =
+                session.step_greedy_token(&mut ctx, &bundle.model, bank_ref, next_tok, None)?;
+            next_tok = argmax_next;
+        }
+
+        // Measure steady-state decode using 4-byte `d_argmax_id` D2H inside the monolithic graph!
+        engine.sync_compute()?;
+        let t_decode = Instant::now();
+        for _ in 0..args.max_tokens {
+            let (summary, argmax_next) =
+                session.step_greedy_token(&mut ctx, &bundle.model, bank_ref, next_tok, None)?;
+            generated.extend_from_slice(&summary.committed_tokens);
+            next_tok = argmax_next;
+        }
+        engine.sync_compute()?;
+        t_decode.elapsed().as_secs_f64().max(1e-9)
+    } else {
+        let mut warmup_done = 0usize;
+        while warmup_done < args.warmup {
+            let (summary, next_logits) = session.step_from_logits(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &cur_logits,
+                params,
+                None,
+                None,
+            )?;
+            warmup_done += summary.committed_tokens.len().max(1);
+            cur_logits = next_logits;
+        }
+
+        // Measure steady-state decode!
+        engine.sync_compute()?;
+        let t_decode = Instant::now();
+        while generated.len() < args.max_tokens {
+            let (summary, next_logits) = session.step_from_logits(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &cur_logits,
+                params,
+                None,
+                None,
+            )?;
+            generated.extend_from_slice(&summary.committed_tokens);
+            cur_logits = next_logits;
+        }
+        engine.sync_compute()?;
+        t_decode.elapsed().as_secs_f64().max(1e-9)
+    };
     peak_vram_mib = peak_vram_mib.max(sample_used_vram_mib(&engine, fallback_mem));
 
     let measured_toks = generated.len().max(1) as f64;
@@ -1363,7 +1360,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let stats = session.graph_cache.stats();
     let output_text = decode_token_ids(
         &generated,
-        bundle.hf_tokenizer.as_ref(),
+        bundle.qwen_tokenizer.as_ref(),
         bundle.gguf_vocab.as_deref(),
     );
 

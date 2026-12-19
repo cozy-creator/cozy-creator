@@ -6239,3 +6239,67 @@ pub fn ple_gather_conv_f32(
     }
     Ok(())
 }
+
+/// Graph-capturable device-side greedy argmax (`strassen_argmax_f32`, `cr-401` M2D):
+/// scans contiguous FP32 `logits` (`vocab_size = logits.numel()`) and writes the winning
+/// lowest-index `i32` token ID into `dst_token_id` (a contiguous `I32` tensor of length `>= 1`).
+///
+/// Deterministic tie-breaking: strictly greater wins (`v > best_val`), exact ties pick the
+/// lowest index (`v == best_val && idx < best_idx`), NaNs are ignored (falling back to `0` if
+/// all entries are NaN).
+pub fn argmax_f32_into(
+    ctx: &StepCtx,
+    logits: &Tensor,
+    dst_token_id: &mut Tensor,
+) -> Result<()> {
+    logits.validate_live()?;
+    dst_token_id.validate_live()?;
+    if logits.dtype() != DType::F32 {
+        return Err(Error::Config(format!(
+            "nn::argmax_f32_into expects F32 logits, got {}",
+            logits.dtype()
+        )));
+    }
+    if dst_token_id.dtype() != DType::I32 || !dst_token_id.is_contiguous() || dst_token_id.numel() < 1 {
+        return Err(Error::Config(format!(
+            "nn::argmax_f32_into expects contiguous I32 dst_token_id with numel >= 1, got {:?} ({})",
+            dst_token_id.shape(),
+            dst_token_id.dtype()
+        )));
+    }
+    let vocab_size = logits.numel();
+    if vocab_size == 0 {
+        return Err(Error::Config(
+            "nn::argmax_f32_into requires non-empty logits".into(),
+        ));
+    }
+    let logits_c = contiguous(ctx, logits)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let vocab_i32 = i32::try_from(vocab_size)
+            .map_err(|_| Error::Config(format!("argmax vocab_size={vocab_size} overflows i32")))?;
+        return cuda.ops().argmax_f32(
+            cuda.resolve_va(&logits_c)?,
+            vocab_i32,
+            cuda.resolve_va(dst_token_id)?,
+            cuda.compute_stream(),
+        );
+    }
+
+    let vals = ctx.engine().read_tensor_f32_cpu(&logits_c)?;
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = i32::MAX;
+    for (idx, &v) in vals.iter().enumerate() {
+        let i = idx as i32;
+        if v > best_val || (v == best_val && i < best_idx) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    let winner = if best_idx == i32::MAX { 0i32 } else { best_idx };
+    let mut raw = ctx.engine().download_tensor_bytes(dst_token_id)?;
+    raw[0..4].copy_from_slice(&winner.to_le_bytes());
+    ctx.engine().upload_into_tensor_bytes(dst_token_id, &raw)
+}
