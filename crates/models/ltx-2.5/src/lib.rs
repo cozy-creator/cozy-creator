@@ -18,6 +18,7 @@ pub mod conditioning;
 pub mod connectors;
 pub mod edits;
 pub mod mel;
+pub mod plugin;
 pub mod runner;
 pub mod upsampler;
 pub mod video_vae;
@@ -117,6 +118,16 @@ pub use vocoder::{
     LTX25_VOCODER_WITH_BWE_TENSOR_COUNT, LTX2VocoderWithBWE, Ltx25VocoderConfig,
     Ltx25VocoderWithBweConfig, VocoderActFn, VocoderFinalActFn, hann_upsample_sinc_filter1d,
     looks_like_ltx25_vocoder_component,
+};
+pub use plugin::{
+    LTX25_DETAILING_IC_META_RESOURCE_KEY, LTX25_DETAILING_LORA_SET_RESOURCE_KEY,
+    LTX25_GEMMA_MAX_TOKENS, LTX25_GEMMA_NUM_LAYERS, LTX25_IC_LORA_META_RESOURCE_KEY,
+    LTX25_MULTI_RANK_RESOURCE_KEY, LTX25_NON_IC_LORAS_RESOURCE_KEY, Ltx25GenerateInputs,
+    Ltx25GenerateInputsFields, Ltx25MultiRankHandle, Ltx25Plugin, Ltx25RedoMode,
+    Ltx25RetakeInputs, Ltx25RetakeInputsFields, Ltx25Session, build_ltx25_dry_run_tape,
+    build_ltx25_graph_key, compose_lora_sets, decode_ltx25_audio_input, is_ic_lora_adapter,
+    is_ltx25_detailing_slot, left_pad_ltx25_hidden_states, ltx25_text_encode_request,
+    resolve_ltx25_padded_seq_len,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1183,7 +1194,6 @@ impl Ltx25Model {
                 QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
                     elems / 2 + elems / 16 + w.shape.as_slice().first().copied().unwrap_or(1) as u64 * 4
                 }
-                _ => elems * 2,
             };
             (raw + 255) & !255
         };

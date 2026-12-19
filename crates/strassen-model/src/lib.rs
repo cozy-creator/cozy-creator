@@ -22,8 +22,8 @@ pub mod text_encoder;
 pub mod weights;
 
 pub use crate::ctx::{
-    BoundReferenceRecord, EmittedImage, LocalRunHarness, NoopProgressSink, RecordingProgressSink,
-    RunArtifactMeta, RunCtx, RunProgressSink,
+    BoundReferenceRecord, EmittedImage, EmittedVideo, LocalRunHarness, NoopProgressSink,
+    RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink,
 };
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};

@@ -67,7 +67,8 @@ pub struct TextEncodeRequest {
     /// Optional expected concatenated hidden dimension verified loudly after encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hidden_dim: Option<usize>,
-    /// Leading prefix tokens dropped after encoding (e.g., Qwen-Image `drop_idx = 34` / `64`).
+    /// Leading prefix tokens dropped after encoding (e.g., Qwen-Image `drop_idx = 34` / `64`,
+    /// Kandinsky 6 Qwen2.5-VL `drop_idx = 129`).
     #[serde(default)]
     pub drop_idx: usize,
     /// Extract hidden states before the final RMSNorm instead of after it (`FinalNorm`).
@@ -79,6 +80,12 @@ pub struct TextEncodeRequest {
     /// Optional RGB8 visual conditioning images for multimodal VLM text encoders (e.g. Qwen3.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<TextEncodeRgbImage>,
+    /// Optional all-layers stacked extraction count (e.g. `48` -> 49 Gemma layers for LTX-2.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_layers_count: Option<usize>,
+    /// Optional hidden-state packing strategy (e.g. `"gemma_interleaved"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing: Option<String>,
 }
 
 impl TextEncodeRequest {
@@ -100,6 +107,8 @@ impl TextEncodeRequest {
             pre_final_norm: false,
             qwen3vl_mode: None,
             images: Vec::new(),
+            all_layers_count: None,
+            packing: None,
         }
     }
 
@@ -141,6 +150,16 @@ impl TextEncodeRequest {
 
     pub fn with_expected_hidden_dim(mut self, dim: usize) -> Self {
         self.expected_hidden_dim = Some(dim);
+        self
+    }
+
+    pub fn with_all_layers_count(mut self, count: usize) -> Self {
+        self.all_layers_count = Some(count);
+        self
+    }
+
+    pub fn with_packing(mut self, packing: impl Into<String>) -> Self {
+        self.packing = Some(packing.into());
         self
     }
 
@@ -187,11 +206,21 @@ pub struct TextEncodeOutput {
 impl TextEncodeOutput {
     /// Construct a BF16-native encoded hidden-state output (zero host FP32 expansion).
     pub fn from_bf16(hidden_states_bf16: Vec<u8>, seq_len: usize, hidden_dim: usize) -> Self {
+        Self::from_bf16_with_mask(hidden_states_bf16, seq_len, hidden_dim, None)
+    }
+
+    /// Construct a BF16-native encoded hidden-state output with an optional attention mask.
+    pub fn from_bf16_with_mask(
+        hidden_states_bf16: Vec<u8>,
+        seq_len: usize,
+        hidden_dim: usize,
+        attention_mask: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             hidden_states: Vec::new(),
             hidden_states_bf16: Some(hidden_states_bf16),
             shape: vec![seq_len, hidden_dim],
-            attention_mask: None,
+            attention_mask,
             pooled: None,
             token_count: seq_len,
         }

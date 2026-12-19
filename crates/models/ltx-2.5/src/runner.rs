@@ -58,6 +58,7 @@ struct MaskedEulerStateDev {
 }
 
 impl MaskedEulerStateDev {
+    #[cfg(test)]
     fn from_host(
         ctx: &StepCtx,
         initial: &[f32],
@@ -514,7 +515,7 @@ fn rms_adaln_runs(
     if runs.is_empty() {
         return norm.forward_adaln(ctx, x, shift, scale);
     }
-    let mut out = ctx.alloc(x.dim_vec(), x.dtype())?;
+    let out = ctx.alloc(x.dim_vec(), x.dtype())?;
     for (range, mod_idx) in runs {
         let x_sub = x.narrow(0, range.start, range.len())?;
         let sh = shift.narrow(0, *mod_idx, 1)?;
@@ -536,7 +537,7 @@ fn ln_adaln_runs(
     if runs.is_empty() {
         return norm.forward_adaln(ctx, x, shift, scale);
     }
-    let mut out = ctx.alloc(x.dim_vec(), x.dtype())?;
+    let out = ctx.alloc(x.dim_vec(), x.dtype())?;
     for (range, mod_idx) in runs {
         let x_sub = x.narrow(0, range.start, range.len())?;
         let sh = shift.narrow(0, *mod_idx, 1)?;

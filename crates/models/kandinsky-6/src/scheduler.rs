@@ -5,6 +5,7 @@
 //!   exact port of `kandinsky/core/algo/piflow_math.py` and `piflow_sampler.py`.
 
 use serde::{Deserialize, Serialize};
+use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
 
 use crate::{Kandinsky6Error, Result};
 
@@ -59,20 +60,31 @@ impl FlowMatchEulerScheduler {
         (sigma * self.num_train_timesteps) as f32
     }
 
-    /// Classifier-free guidance blend: `v_uncond + guidance * (v_cond - v_uncond)`.
-    pub fn cfg_blend(v_cond: &[f32], v_uncond: &[f32], guidance_scale: f32) -> Result<Vec<f32>> {
-        if v_cond.len() != v_uncond.len() {
+    /// Compile-time-safe named-field Classifier-Free Guidance blend:
+    /// `uncond + scale * (cond - uncond)` via [`strassen::diffusion::cfg_blend_slice_f32`].
+    pub fn cfg_blend_named(args: CfgArgs<'_, [f32]>) -> Result<Vec<f32>> {
+        if args.cond.len() != args.uncond.len() {
             return Err(Kandinsky6Error::Scheduler(format!(
                 "CFG velocity length mismatch: cond={}, uncond={}",
-                v_cond.len(),
-                v_uncond.len()
+                args.cond.len(),
+                args.uncond.len()
             )));
         }
-        Ok(v_cond
-            .iter()
-            .zip(v_uncond.iter())
-            .map(|(&vc, &vu)| vu + guidance_scale * (vc - vu))
-            .collect())
+        let mut out = vec![0.0_f32; args.cond.len()];
+        cfg_blend_slice_f32(args, &mut out)?;
+        Ok(out)
+    }
+
+    /// Classifier-free guidance blend: `v_uncond + guidance * (v_cond - v_uncond)`.
+    ///
+    /// Delegates directly to [`Self::cfg_blend_named`] with explicit named [`CfgArgs`] so
+    /// conditional and unconditional predictions can never be silently swapped.
+    pub fn cfg_blend(v_cond: &[f32], v_uncond: &[f32], guidance_scale: f32) -> Result<Vec<f32>> {
+        Self::cfg_blend_named(CfgArgs {
+            cond: v_cond,
+            uncond: v_uncond,
+            scale: guidance_scale,
+        })
     }
 
     /// One Flow-Matching Euler step in-place: `x <- x + (sigma_next - sigma_cur) * v`.

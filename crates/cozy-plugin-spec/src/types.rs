@@ -205,6 +205,11 @@ impl StagedMedia {
                         }
                     })?),
                 };
+                // Accept optional Calcifer Media envelope metadata keys without silently ignoring
+                // arbitrary unknown keys.
+                obj.remove("description");
+                obj.remove("latents");
+                obj.remove("own");
                 if let Some((unknown, _)) = obj.into_iter().next() {
                     return Err(SchemaError::InvalidType {
                         field: field.to_owned(),

@@ -1231,26 +1231,25 @@ fn accumulate_tile_ncthw(
         for ci in 0..c {
             let d_bc = (bi * c + ci) * t_out * h_out * w_out;
             let s_bc = (bi * c + ci) * lt * lh * lw;
-            for dt in 0..lt {
+            for (dt, &w_t) in wt.iter().enumerate().take(lt) {
                 let ot = ts + dt;
                 if ot >= t_out {
                     continue;
                 }
-                let w_t = wt[dt];
-                for dh in 0..lh {
+                for (dh, &w_h) in wh.iter().enumerate().take(lh) {
                     let oh = hs + dh;
                     if oh >= h_out {
                         continue;
                     }
-                    let w_th = w_t * wh[dh];
+                    let w_th = w_t * w_h;
                     let d_row = d_bc + (ot * h_out + oh) * w_out + ws;
                     let s_row = s_bc + (dt * lh + dh) * lw;
-                    for dw in 0..lw {
+                    for (dw, &w_w) in ww.iter().enumerate().take(lw) {
                         let ow = ws + dw;
                         if ow >= w_out {
                             continue;
                         }
-                        let weight = w_th * ww[dw];
+                        let weight = w_th * w_w;
                         accum[d_row + dw] += tile[s_row + dw] * weight;
                         weight_sum[d_row + dw] += weight;
                     }
