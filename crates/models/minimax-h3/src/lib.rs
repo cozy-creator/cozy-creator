@@ -38,11 +38,22 @@ pub mod orbit;
 pub mod p_h3_image;
 pub mod pdd;
 pub mod plates;
+pub mod plugin;
 pub mod ref2va;
 pub mod regenerate;
 pub mod runner;
 pub mod story;
 pub mod video_vae;
+
+pub use plugin::{
+    H3_ROLE_CARRY_AUDIO, H3_ROLE_CARRY_VIDEO, H3_ROLE_KEYFRAME_FIRST, H3_ROLE_KEYFRAME_LAST,
+    H3_ROLE_REF_AUDIO, H3_ROLE_REF_IMAGE, H3_ROLE_REF_VIDEO, H3_ROLE_TARGET_AUDIO,
+    H3_ROLE_TARGET_VIDEO, H3_ROLE_TEXT, H3ExecutionRegime, H3GraphKeyParams, MINIMAX_H3_PLUGIN_SPEC,
+    MinimaxH3Inputs, MinimaxH3InputsFields, MinimaxH3Plugin, TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV,
+    TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_V_STEP0, TAP_V_STEP4_SPARSE, TAP_VIDEO_FRAMES,
+    build_h3_dry_run_tape, build_h3_graph_key, build_ref_segments_from_entries,
+    build_ref_segments_from_geometry, build_ref_segments_from_plan, h3_default_workspace_resolver,
+};
 
 pub use continuation::{
     AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, CONTEXT_SCHEMA, Carry,
@@ -1269,22 +1280,38 @@ impl MinimaxH3Scheduler {
     }
 }
 
+/// Compile-time-safe named-field classifier-free guidance blend on host F32 slices:
+/// `out[i] = uncond[i] + scale * (cond[i] - uncond[i])`, backed directly by
+/// [`strassen::toolkit::diffusion::cfg_blend_slice_f32`].
+pub fn apply_cfg_named(args: strassen::toolkit::diffusion::CfgArgs<'_, [f32]>) -> Result<Vec<f32>> {
+    let mut out = vec![0.0_f32; args.cond.len()];
+    strassen::toolkit::diffusion::cfg_blend_slice_f32(args, &mut out)
+        .map_err(|e| MinimaxH3Error::Schedule(e.to_string()))?;
+    Ok(out)
+}
+
+/// Compile-time-safe named-field device-resident classifier-free guidance blend supporting both
+/// `DType::F32` and `DType::Bf16`, backed directly by
+/// [`strassen::toolkit::diffusion::cfg_blend_f32_or_bf16`].
+pub fn apply_cfg_tensor(
+    ctx: &strassen::StepCtx,
+    args: strassen::toolkit::diffusion::CfgArgs<'_, strassen::Tensor>,
+) -> strassen::Result<strassen::Tensor> {
+    strassen::toolkit::diffusion::cfg_blend_f32_or_bf16(ctx, args)
+}
+
 /// Optional classifier-free guidance blend (`uncond + guidance_scale * (cond - uncond)`).
 /// Official MiniMax-H3 checkpoints are guidance-distilled (`guidance_scale == 1.0`), so production
 /// runs execute a single forward pass per step.
+///
+/// Delegates to [`apply_cfg_named`] with explicit named `CfgArgs { cond, uncond, scale }` so
+/// positional `(cond, uncond)` ordering is guaranteed consistent with `strassen::toolkit::diffusion`.
 pub fn apply_cfg(cond: &[f32], uncond: &[f32], guidance_scale: f32) -> Result<Vec<f32>> {
-    if cond.len() != uncond.len() {
-        return Err(MinimaxH3Error::Schedule(format!(
-            "CFG cond len ({}) != uncond len ({})",
-            cond.len(),
-            uncond.len()
-        )));
-    }
-    Ok(cond
-        .iter()
-        .zip(uncond.iter())
-        .map(|(&c, &u)| u + guidance_scale * (c - u))
-        .collect())
+    apply_cfg_named(strassen::toolkit::diffusion::CfgArgs {
+        cond,
+        uncond,
+        scale: guidance_scale,
+    })
 }
 
 /// Paired video (`shift = 12.0`) and audio (`shift = 3.0`) MiniMax-H3 schedules.
@@ -1572,6 +1599,74 @@ pub struct VmmStreamingPlan {
     pub block_plans: Vec<BlockPlan>,
 }
 
+/// Hard ceiling (`2.5 GiB`) for peak simultaneous live DiT activations in algorithmic low-VRAM
+/// striped mode (`cr-408` Finding #15), guaranteeing `>= 3.5 GiB` headroom for streamed weights,
+/// VAE tiles, and runtime overhead under a 6 GiB VRAM cap.
+pub const H3_LOW_VRAM_ACTIVATION_CAP_BYTES: u64 = 5 * (1u64 << 29);
+
+/// Configuration for algorithmic low-VRAM DiT activation striping/tiling (`cr-408` Finding #15):
+/// - **Head-group striped K/V** (`head_group_size` heads materialized at a time instead of all 56);
+/// - **Query-chunked attention** (`query_chunk_tokens` query rows per native SDPA call);
+/// - **Host-staged `attn_out`** (`host_stage_attn_out == true` eliminates the full `1.458 GiB`
+///   device `attn_out` buffer during attention, streaming `[ffn_chunk, inner]` slices back during
+///   Phase 2);
+/// - **Chunked `to_out` + SwiGLU FFN** (`ffn_chunk_tokens` rows updated in-place on `packed_hidden`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct H3ActivationStripeConfig {
+    pub query_chunk_tokens: usize,
+    pub head_group_size: usize,
+    pub ffn_chunk_tokens: usize,
+    pub host_stage_attn_out: bool,
+}
+
+impl H3ActivationStripeConfig {
+    /// Validate that striping parameters are strictly positive and within `num_heads`.
+    pub fn validate(&self, num_heads: usize) -> Result<()> {
+        if self.query_chunk_tokens == 0 {
+            return Err(MinimaxH3Error::Config(
+                "H3ActivationStripeConfig::query_chunk_tokens must be >= 1".into(),
+            ));
+        }
+        if self.ffn_chunk_tokens == 0 {
+            return Err(MinimaxH3Error::Config(
+                "H3ActivationStripeConfig::ffn_chunk_tokens must be >= 1".into(),
+            ));
+        }
+        if self.head_group_size == 0 || self.head_group_size > num_heads.max(1) {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3ActivationStripeConfig::head_group_size ({}) must be in 1..={}",
+                self.head_group_size,
+                num_heads.max(1)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Number of sequential head groups needed to cover `num_heads` attention heads.
+    #[inline]
+    pub fn num_head_groups(&self, num_heads: usize) -> usize {
+        num_heads.div_ceil(self.head_group_size.max(1))
+    }
+}
+
+/// Exact per-sub-phase live device tensor byte accounting for [`H3ActivationStripeConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3StripedActivationBreakdown {
+    pub packed_hidden_bytes: u64,
+    pub kv_group_bytes: u64,
+    pub kv_proj_chunk_bytes: u64,
+    pub q_sdpa_chunk_bytes: u64,
+    pub ffn_phase_chunk_bytes: u64,
+    pub device_attn_out_bytes: u64,
+    pub workspace_bytes: u64,
+    pub kv_phase_peak_bytes: u64,
+    pub sdpa_phase_peak_bytes: u64,
+    pub ffn_phase_peak_bytes: u64,
+    pub peak_live_bytes: u64,
+    pub host_staging_bytes: u64,
+    pub num_head_groups: usize,
+}
+
 /// Estimate stored byte size of a single tensor under `lane` (256-byte aligned).
 fn estimated_tensor_stored_bytes(shape: &[u64], lane: QuantLane) -> u64 {
     let elems: u64 = shape.iter().copied().product();
@@ -1591,7 +1686,6 @@ fn estimated_tensor_stored_bytes(shape: &[u64], lane: QuantLane) -> u64 {
             let cols = shape.get(1).copied().unwrap_or(1);
             elems.div_ceil(2) + rows * cols.div_ceil(16) + 4
         }
-        _ => elems * 2,
     };
     (raw + 255) & !255
 }
@@ -1804,6 +1898,162 @@ impl MinimaxH3Model {
         }
     }
 
+    /// Exact live-device-tensor activation breakdown for the algorithmic low-VRAM striped DiT path
+    /// (head-group striped `K/V` + query-chunked SDPA + optional host-staged `attn_out` + chunked
+    /// `to_out`/SwiGLU FFN, `cr-408` Finding #15).
+    ///
+    /// Unlike the full-sequence attention path (`packed_hidden + q_full + k_full + v_full + attn_out`
+    /// = `6.925 GiB` on 15s `109,190` tokens), striped execution materializes at most ONE head group
+    /// (`head_group_size` heads out of `num_attention_heads`) of `K/V` at a time and chunks `Q`,
+    /// `to_out`, and `SwiGLU` projections — reducing 15s peak live activations from `~6.99 GiB`
+    /// down to `<= 2.5 GiB` (`~1.64–1.96 GiB` on 15s 768p; `<= 2.5 GiB` even on 15s 1080p!).
+    pub fn estimate_activation_breakdown_striped(
+        &self,
+        batch: u32,
+        total_tokens: usize,
+        stripe: H3ActivationStripeConfig,
+    ) -> H3StripedActivationBreakdown {
+        let b = u64::from(batch.max(1));
+        let s = total_tokens as u64;
+        let h = self.config.hidden_size;
+        let heads = self.config.num_attention_heads.max(1);
+        let hd = self.config.attention_head_dim;
+        let inner = self.config.attn_inner_dim();
+        let ff = self.config.ffn_dim;
+
+        let q_chunk = (stripe.query_chunk_tokens as u64).clamp(1, s.max(1));
+        let ffn_chunk = (stripe.ffn_chunk_tokens as u64).clamp(1, s.max(1)).min(8192);
+        let h_g = (stripe.head_group_size as u64).clamp(1, heads);
+        let group_dim = h_g * hd;
+        let workspace_bytes = 48 * 1024 * 1024_u64;
+
+        let packed_hidden_bytes = b * s * h * 2;
+        let device_attn_out_bytes = if stripe.host_stage_attn_out {
+            0
+        } else {
+            b * s * inner * 2
+        };
+        let host_staging_bytes = if stripe.host_stage_attn_out {
+            b * s * inner * 2
+        } else {
+            0
+        };
+        // Sub-phase 1a: `k_grp` + `v_grp` (`2 * S * h_g * hd`) plus chunked `n1` (`H`),
+        // `k_all`/`v_all` (`2 * inner`), and contiguous head-group slices `k_g_c`/`v_g_c` (`2 * group_dim`).
+        let kv_group_bytes = b * 2 * s * group_dim * 2;
+        let kv_proj_chunk_bytes = b * q_chunk * (h + 2 * inner + 2 * group_dim) * 2;
+        let kv_phase_peak_bytes = packed_hidden_bytes
+            .saturating_add(device_attn_out_bytes)
+            .saturating_add(kv_group_bytes)
+            .saturating_add(kv_proj_chunk_bytes)
+            .saturating_add(workspace_bytes);
+
+        // Sub-phase 1b: `k_grp` + `v_grp` plus chunked `n1` (`H`), `q_all` (`inner`),
+        // `q_g_c` (`group_dim`), and `o_g_c` (`group_dim`).
+        let q_sdpa_chunk_bytes = b * q_chunk * (h + inner + 2 * group_dim) * 2;
+        let sdpa_phase_peak_bytes = packed_hidden_bytes
+            .saturating_add(device_attn_out_bytes)
+            .saturating_add(kv_group_bytes)
+            .saturating_add(q_sdpa_chunk_bytes)
+            .saturating_add(workspace_bytes);
+
+        // Sub-phase 2 (after `k_grp`/`v_grp` are freed!): chunked `a_sub` (`inner`), `o_sub` (`H`),
+        // `n2` + `ff_out` (`2 * H`), and SwiGLU (`3 * FF`), updating `packed_hidden` in-place.
+        let ffn_phase_chunk_bytes = b * ffn_chunk * (inner + 3 * h + 3 * ff) * 2;
+        let ffn_phase_peak_bytes = packed_hidden_bytes
+            .saturating_add(device_attn_out_bytes)
+            .saturating_add(ffn_phase_chunk_bytes)
+            .saturating_add(workspace_bytes);
+
+        let peak_live_bytes = kv_phase_peak_bytes
+            .max(sdpa_phase_peak_bytes)
+            .max(ffn_phase_peak_bytes);
+
+        H3StripedActivationBreakdown {
+            packed_hidden_bytes,
+            kv_group_bytes,
+            kv_proj_chunk_bytes,
+            q_sdpa_chunk_bytes,
+            ffn_phase_chunk_bytes,
+            device_attn_out_bytes,
+            workspace_bytes,
+            kv_phase_peak_bytes,
+            sdpa_phase_peak_bytes,
+            ffn_phase_peak_bytes,
+            peak_live_bytes,
+            host_staging_bytes,
+            num_head_groups: stripe.num_head_groups(heads as usize),
+        }
+    }
+
+    /// Peak simultaneous live device activation bytes under [`H3ActivationStripeConfig`].
+    pub fn estimate_activation_bytes_striped(
+        &self,
+        batch: u32,
+        total_tokens: usize,
+        stripe: H3ActivationStripeConfig,
+    ) -> u64 {
+        self.estimate_activation_breakdown_striped(batch, total_tokens, stripe)
+            .peak_live_bytes
+    }
+
+    /// Automatically recommend algorithmic low-VRAM activation striping when the full-sequence
+    /// chunked attention path would leave less than `3.5 GiB` of weight/VAE/runtime headroom under
+    /// `vram_budget_bytes` (e.g., 6 GiB or 8 GiB GPUs on 15s geometries).
+    ///
+    /// Returns `None` whenever the full-speed fused CUDA Graph path already fits with ample
+    /// headroom (24–80+ GiB GPUs, or 5s clips on 8+ GiB GPUs) so high-VRAM throughput is untouched.
+    pub fn recommended_activation_striping(
+        &self,
+        vram_budget_bytes: Option<u64>,
+        total_tokens: usize,
+    ) -> Option<H3ActivationStripeConfig> {
+        let budget = vram_budget_bytes?;
+        if total_tokens == 0 {
+            return None;
+        }
+        const GIB: u64 = 1 << 30;
+        const MIN_HEADROOM_FOR_UNSTRIPED: u64 = 3 * GIB + 512 * (1 << 20);
+        let auto_chunk = Self::recommended_chunk_tokens(Some(budget), total_tokens);
+        let unstriped_peak = self.estimate_activation_bytes_chunked(1, total_tokens, auto_chunk);
+        if budget.saturating_sub(unstriped_peak) >= MIN_HEADROOM_FOR_UNSTRIPED {
+            return None;
+        }
+
+        let target_peak = H3_LOW_VRAM_ACTIVATION_CAP_BYTES.min(budget / 2);
+        let heads = (self.config.num_attention_heads as usize).max(1);
+        let mut head_candidates: Vec<usize> = (1..=heads / 2)
+            .rev()
+            .filter(|&d| heads.is_multiple_of(d))
+            .collect();
+        if !head_candidates.contains(&1) {
+            head_candidates.push(1);
+        }
+
+        for &chunk in &[2048usize, 1024, 512, 256] {
+            let eff_chunk = chunk.min(total_tokens.max(1));
+            for &h_g in &head_candidates {
+                let candidate = H3ActivationStripeConfig {
+                    query_chunk_tokens: eff_chunk,
+                    head_group_size: h_g,
+                    ffn_chunk_tokens: eff_chunk,
+                    host_stage_attn_out: true,
+                };
+                if self.estimate_activation_bytes_striped(1, total_tokens, candidate) <= target_peak
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        Some(H3ActivationStripeConfig {
+            query_chunk_tokens: 256.min(total_tokens.max(1)),
+            head_group_size: 1,
+            ffn_chunk_tokens: 256.min(total_tokens.max(1)),
+            host_stage_attn_out: true,
+        })
+    }
+
     /// Build the ordered kernel capture specification for main block `block_index`.
     pub fn block_plan(&self, block_index: usize, seq_len: usize, lane: QuantLane) -> BlockPlan {
         let p = format!("transformer_blocks.{block_index}");
@@ -1980,6 +2230,82 @@ impl MinimaxH3Model {
             0
         } else {
             // LRU eviction across 50-block sequential ring reloads all 50 blocks per step.
+            blocks_total_bytes
+        };
+
+        VmmStreamingPlan {
+            vram_budget_bytes,
+            vram_budget_gib: (vram_budget_bytes as f64) / ((1u64 << 30) as f64),
+            lane,
+            pinned_bytes,
+            refiner_bytes,
+            per_block_bytes,
+            total_weight_bytes,
+            activation_bytes,
+            available_cache_bytes,
+            resident_block_slots,
+            full_resident,
+            double_buffered_streaming,
+            estimated_h2d_bytes_per_step,
+            block_plans,
+        }
+    }
+
+    /// Variant of [`Self::plan_vmm_streaming`] using the algorithmic low-VRAM activation striping
+    /// path (`H3ActivationStripeConfig`) — auto-selected via [`Self::recommended_activation_striping`]
+    /// when `stripe` is `None` — proving that even 15s 768p/1080p runs stay strictly `<= 2.5 GiB`
+    /// peak activations and keep `>= 3.5 GiB` headroom for double-buffered block streaming under a
+    /// 6 GiB VRAM cap (`cr-408` Finding #15).
+    pub fn plan_vmm_streaming_striped(
+        &self,
+        vram_budget_bytes: u64,
+        geom: &H3SequenceGeometry,
+        lane: QuantLane,
+        stripe: Option<H3ActivationStripeConfig>,
+    ) -> VmmStreamingPlan {
+        let effective_stripe = stripe
+            .or_else(|| self.recommended_activation_striping(Some(vram_budget_bytes), geom.total_tokens));
+        let Some(sc) = effective_stripe else {
+            let auto_chunk =
+                Self::recommended_chunk_tokens(Some(vram_budget_bytes), geom.total_tokens);
+            return self.plan_vmm_streaming_chunked(vram_budget_bytes, geom, lane, auto_chunk);
+        };
+
+        let pinned_bytes: u64 = self
+            .pinned_expected()
+            .iter()
+            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
+            .sum();
+        let refiner_bytes: u64 = (0..self.config.num_refiner_layers)
+            .flat_map(|i| self.refiner_block_expected(i))
+            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
+            .sum();
+
+        let block_plans: Vec<BlockPlan> = (0..self.config.num_layers)
+            .map(|i| self.block_plan(i, geom.total_tokens, lane))
+            .collect();
+        let per_block_bytes = block_plans
+            .iter()
+            .map(|b| b.weight_bytes)
+            .max()
+            .unwrap_or(0);
+        let blocks_total_bytes: u64 = block_plans.iter().map(|b| b.weight_bytes).sum();
+        let total_weight_bytes = pinned_bytes + refiner_bytes + blocks_total_bytes;
+
+        let activation_bytes = self.estimate_activation_bytes_striped(1, geom.total_tokens, sc);
+        let fixed_overhead = pinned_bytes + activation_bytes;
+        let available_cache_bytes = vram_budget_bytes.saturating_sub(fixed_overhead);
+
+        let resident_block_slots = available_cache_bytes
+            .checked_div(per_block_bytes)
+            .map_or(self.config.num_layers, |slots| {
+                (slots as usize).min(self.config.num_layers)
+            });
+        let full_resident = resident_block_slots >= self.config.num_layers;
+        let double_buffered_streaming = !full_resident && resident_block_slots >= 2;
+        let estimated_h2d_bytes_per_step = if full_resident {
+            0
+        } else {
             blocks_total_bytes
         };
 

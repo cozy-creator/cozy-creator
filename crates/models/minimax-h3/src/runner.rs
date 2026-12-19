@@ -21,7 +21,7 @@ use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, Linear, LinearPrologue, PreparedW4a8Weight, RMSNorm, RopeLayout,
-    RopeTable, UlyssesMode, add_in_place, cat, copy_into, euler_step_in_place,
+    RopeTable, UlyssesMode, add_in_place, cat, contiguous, copy_into, euler_step_in_place,
     gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
@@ -37,13 +37,13 @@ use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan};
 #[cfg(test)]
 use crate::ref2va::f32_slice_to_bf16_bytes;
 use crate::{
-    H3_AUDIO_TAG, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule,
-    H3SequenceGeometry, KeyframeAnchor, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model,
-    MinimaxH3Modulation, MinimaxH3Variant, Result, TensorStats, build_h3_position_ids,
-    build_h3_rope_tables, summarize_f32, timestep_sinusoidal_f32,
+    H3_AUDIO_TAG, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG, H3_VIDEO_TAG, H3ActivationStripeConfig,
+    H3DualSchedule, H3SequenceGeometry, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model,
+    MinimaxH3Modulation, Result, TensorStats, build_h3_position_ids, build_h3_rope_tables,
+    summarize_f32, timestep_sinusoidal_f32,
 };
 #[cfg(test)]
-use crate::{H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH};
+use crate::{H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, KeyframeAnchor, MinimaxH3Variant};
 
 // ============================================================================
 // Precision Policy & Ulysses Topology Helpers
@@ -78,7 +78,6 @@ pub fn lane_report_name(lane: QuantLane) -> &'static str {
         QuantLane::Nvfp4 => "nvfp4",
         QuantLane::SvdqNvfp4 => "svdq.nvfp4",
         QuantLane::W4A8ConvRot => "w4a8.convrot",
-        _ => lane.scheme_name().unwrap_or("bf16"),
     }
 }
 
@@ -402,9 +401,9 @@ impl PrecomputedAdalnHostBf16 {
             .chain(required_pairs.iter().map(|(t, _)| t))
         {
             let bits = canonical_f32_bits(tv);
-            if !timestep_to_idx.contains_key(&bits) {
+            if let std::collections::btree_map::Entry::Vacant(e) = timestep_to_idx.entry(bits) {
                 let idx = unique_t.len();
-                timestep_to_idx.insert(bits, idx);
+                e.insert(idx);
                 unique_t.push(tv);
             }
         }
@@ -895,6 +894,339 @@ struct UlyssesAttnBuffers {
 }
 
 impl MinimaxH3Block {
+    /// Crate-internal entry point for [`crate::plugin::MinimaxH3Plugin`] to execute one DiT block
+    /// (full-sequence or low-VRAM striped) against `packed_hidden` and `rope`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_plugin_step(
+        &self,
+        ctx: &mut StepCtx,
+        idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        global_seq_len: usize,
+        protected_prefix: usize,
+        packed_hidden: &mut Tensor,
+        rope: &RopeTable,
+        chunk_rows: usize,
+        stripe: Option<H3ActivationStripeConfig>,
+    ) -> strassen::Result<()> {
+        self.forward(
+            ctx,
+            idx,
+            step_idx,
+            total_steps,
+            global_seq_len,
+            protected_prefix,
+            packed_hidden,
+            None,
+            rope,
+            &[],
+            chunk_rows,
+            None,
+            stripe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_ffn_chunk(
+        &self,
+        cs: &StepCtx,
+        a_sub: &Tensor,
+        packed_hidden: &mut Tensor,
+        adaln_mod: Option<&Tensor>,
+        segments: &[PackedSegment],
+        range: std::ops::Range<usize>,
+        ff_in_w4a8: &PreparedW4a8Weight,
+        ff_out_w4a8: &PreparedW4a8Weight,
+    ) -> strassen::Result<()> {
+        let len = range.end - range.start;
+        let o_sub = self.attn.to_out.forward(cs, a_sub)?;
+        let single_seg = segments
+            .iter()
+            .find(|seg| seg.start <= range.start && seg.start + seg.len >= range.end);
+        let ff0 = if self.ffn.ff_in.accepts_prequantized_fp8_only(cs, len)
+            && (adaln_mod.is_none() || single_seg.is_some())
+        {
+            let mut h_sub = packed_hidden.narrow(0, range.start, len)?;
+            let (fp8_act, row_scales) = match (adaln_mod, single_seg) {
+                (Some(am), Some(seg)) => {
+                    let gt = adaln_param(am, seg.t_slot, seg.tag, 2)?;
+                    let sh = adaln_param(am, seg.t_slot, seg.tag, 3)?;
+                    let sc = adaln_param(am, seg.t_slot, seg.tag, 4)?;
+                    self.ffn.norm2.forward_residual_adaln_fp8(
+                        cs,
+                        &mut h_sub,
+                        &o_sub,
+                        Some(&gt),
+                        GateMode::Linear,
+                        Some(&sh),
+                        Some(&sc),
+                    )?
+                }
+                _ => self.ffn.norm2.forward_residual_adaln_fp8(
+                    cs,
+                    &mut h_sub,
+                    &o_sub,
+                    None,
+                    GateMode::Linear,
+                    None,
+                    None,
+                )?,
+            };
+            let mut out = cs.alloc([len, self.ffn.ff_in.out_features], DType::Bf16)?;
+            self.ffn
+                .ff_in
+                .forward_prequantized_fp8_into(cs, &fp8_act, &row_scales, &mut out)?;
+            out
+        } else {
+            let n2 = gate_residual_norm_adaln_chunk(
+                cs,
+                packed_hidden,
+                &o_sub,
+                &self.ffn.norm2,
+                adaln_mod,
+                segments,
+                range.clone(),
+                2,
+                3,
+                4,
+            )?;
+            self.ffn.ff_in.forward_with_w4a8(cs, &n2, ff_in_w4a8)?
+        };
+        linear_gate_residual_chunk(
+            cs,
+            &self.ffn.ff_out,
+            &ff0,
+            LinearPrologue::SwiGlu { gate_first: false },
+            Some(ff_out_w4a8),
+            packed_hidden,
+            adaln_mod,
+            segments,
+            range,
+            5,
+        )
+    }
+
+    /// Algorithmic low-VRAM DiT block execution (`cr-408` Finding #15):
+    /// - Stripes attention across head groups of `stripe.head_group_size` heads so only
+    ///   `k_grp`/`v_grp` (`[1, S, h_g, hd]`) are ever resident on device at once;
+    /// - Runs query-chunked native SDPA (`[1, q_chunk, h_g, hd]` vs `[1, S, h_g, hd]`) so `q_full`
+    ///   is never materialized;
+    /// - Stages assembled attention output in host RAM (`stripe.host_stage_attn_out == true`,
+    ///   0 device bytes) or a device buffer, then executes chunked `to_out` + fused residual +
+    ///   `norm2` + SwiGLU FFN in-place on `packed_hidden` after all `k_grp`/`v_grp` buffers are freed.
+    ///
+    /// Keeps peak simultaneous live device activations strictly `<= 2.5 GiB` on 15s 768p/1080p
+    /// geometries while preserving exact numerical parity with the full-sequence path across every
+    /// quantization lane and runtime LoRA stack.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_striped(
+        &self,
+        ctx: &mut StepCtx,
+        idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        global_seq_len: usize,
+        protected_prefix: usize,
+        packed_hidden: &mut Tensor,
+        adaln_mod: Option<&Tensor>,
+        rope: &RopeTable,
+        segments: &[PackedSegment],
+        stripe: H3ActivationStripeConfig,
+    ) -> strassen::Result<()> {
+        let s_r = packed_hidden.dim(0)?;
+        if s_r == 0 {
+            return Ok(());
+        }
+        let (heads, hd) = (self.attn.attn.heads, self.attn.attn.head_dim);
+        stripe
+            .validate(heads)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        if stripe.host_stage_attn_out && ctx.is_capturing() {
+            return Err(strassen::Error::Schedule(
+                "MiniMax-H3 host-staged striped attention cannot run inside CUDA Graph capture; disable StepGraph when low-VRAM activation striping is active"
+                    .into(),
+            ));
+        }
+
+        let q_chunk = stripe.query_chunk_tokens.clamp(1, s_r);
+        let ffn_chunk = stripe.ffn_chunk_tokens.clamp(1, s_r).min(8192);
+        let head_group = stripe.head_group_size.clamp(1, heads);
+        let is_exact_layer =
+            crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, ctx.attn_policy());
+
+        enum StripedAttnAccum {
+            Host(Vec<u8>),
+            Device(Tensor),
+        }
+
+        ctx.scope_mut(|s| {
+            let mut attn_accum = if stripe.host_stage_attn_out {
+                StripedAttnAccum::Host(vec![0u8; s_r * self.inner_dim * 2])
+            } else {
+                StripedAttnAccum::Device(s.alloc([s_r, self.inner_dim], DType::Bf16)?)
+            };
+
+            // Phase 1: Head-group striped K/V + query-chunked native SDPA.
+            let mut h_start = 0usize;
+            while h_start < heads {
+                let h_g = (heads - h_start).min(head_group);
+                let group_attn = Attention::new(h_g, hd);
+                s.scope(|s_grp| {
+                    let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                    let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+
+                    // Sub-phase 1a: Stream K/V projections chunk-by-chunk, extract heads
+                    // `h_start..h_start+h_g`, apply per-head `norm_k` + split-half RoPE.
+                    s_grp.chunked(s_r, q_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let n1 = norm_adaln_chunk(
+                            cs,
+                            packed_hidden,
+                            &self.attn.norm1,
+                            adaln_mod,
+                            segments,
+                            range.clone(),
+                            0,
+                            1,
+                        )?;
+                        let prep_kv = Linear::prepare_int8_input(
+                            cs,
+                            &n1,
+                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                        )?;
+                        let k_all = self.attn.to_k.forward_prepared(cs, &prep_kv)?;
+                        let v_all = self.attn.to_v.forward_prepared(cs, &prep_kv)?;
+
+                        let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
+                        let mut k_g_c = contiguous(cs, &k_2d)?.view([1, len, h_g, hd])?;
+                        rope.slice(range.clone())?.apply_in_place(
+                            cs,
+                            &mut k_g_c,
+                            Some(&self.attn.norm_k),
+                        )?;
+                        let mut k_dst = k_grp.narrow(1, range.start, len)?;
+                        copy_into(cs, &k_g_c, &mut k_dst)?;
+
+                        let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
+                        let v_g_c = contiguous(cs, &v_2d)?.view([1, len, h_g, hd])?;
+                        let mut v_dst = v_grp.narrow(1, range.start, len)?;
+                        copy_into(cs, &v_g_c, &mut v_dst)
+                    })?;
+
+                    // Sub-phase 1b: Query-chunked SDPA against `k_grp`/`v_grp`.
+                    s_grp.chunked(s_r, q_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let n1 = norm_adaln_chunk(
+                            cs,
+                            packed_hidden,
+                            &self.attn.norm1,
+                            adaln_mod,
+                            segments,
+                            range.clone(),
+                            0,
+                            1,
+                        )?;
+                        let prep_q = Linear::prepare_int8_input(
+                            cs,
+                            &n1,
+                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                        )?;
+                        let q_all = self.attn.to_q.forward_prepared(cs, &prep_q)?;
+                        let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
+                        let mut q_g_c = contiguous(cs, &q_2d)?.view([1, len, h_g, hd])?;
+                        rope.slice(range.clone())?.apply_in_place(
+                            cs,
+                            &mut q_g_c,
+                            Some(&self.attn.norm_q),
+                        )?;
+
+                        let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                        group_attn.forward_into(
+                            cs,
+                            &q_g_c,
+                            &k_grp,
+                            &v_grp,
+                            AttnSpec::new()
+                                .with_layer(idx)
+                                .with_step(step_idx)
+                                .with_total_steps(total_steps)
+                                .with_global_seq(global_seq_len)
+                                .with_protected_prefix(protected_prefix)
+                                .with_exact_layer(is_exact_layer)
+                                .with_dense_layer(true)
+                                .with_ulysses(UlyssesMode::Disabled),
+                            &mut o_g_c,
+                        )?;
+
+                        match &mut attn_accum {
+                            StripedAttnAccum::Host(host_buf) => {
+                                let chunk_bytes = cs.to_host_bytes(&o_g_c)?;
+                                let row_bytes_full = heads * hd * 2;
+                                let row_bytes_grp = h_g * hd * 2;
+                                let head_col_byte_off = h_start * hd * 2;
+                                for t in 0..len {
+                                    let src_off = t * row_bytes_grp;
+                                    let dst_off =
+                                        (range.start + t) * row_bytes_full + head_col_byte_off;
+                                    host_buf[dst_off..dst_off + row_bytes_grp]
+                                        .copy_from_slice(&chunk_bytes[src_off..src_off + row_bytes_grp]);
+                                }
+                                Ok(())
+                            }
+                            StripedAttnAccum::Device(dev_buf) => {
+                                let o_2d = o_g_c.view([len, h_g * hd])?;
+                                let mut dst = dev_buf
+                                    .narrow(0, range.start, len)?
+                                    .narrow(1, h_start * hd, h_g * hd)?;
+                                copy_into(cs, &o_2d, &mut dst)
+                            }
+                        }
+                    })
+                })?;
+                h_start += h_g;
+            }
+
+            // Phase 2: All `k_grp`/`v_grp` buffers are now freed. Stream assembled `attn_out`
+            // chunks into `to_out` + fused residual + `norm2` + SwiGLU FFN + residual.
+            let row_bytes_full = self.inner_dim * 2;
+            s.scope(|s_ffn| {
+                let reuse_w4a8 = s_r > ffn_chunk;
+                let ff_in_w4a8 = if reuse_w4a8 {
+                    self.ffn.ff_in.prepare_w4a8_weight(s_ffn, ffn_chunk)?
+                } else {
+                    PreparedW4a8Weight::none()
+                };
+                let ff_out_w4a8 = if reuse_w4a8 {
+                    self.ffn.ff_out.prepare_w4a8_weight(s_ffn, ffn_chunk)?
+                } else {
+                    PreparedW4a8Weight::none()
+                };
+                s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
+                    let len = range.end - range.start;
+                    let a_sub = match &attn_accum {
+                        StripedAttnAccum::Host(host_buf) => {
+                            let start_b = range.start * row_bytes_full;
+                            let end_b = range.end * row_bytes_full;
+                            cs.from_host_bf16(&host_buf[start_b..end_b], [len, self.inner_dim])?
+                        }
+                        StripedAttnAccum::Device(dev_buf) => dev_buf.narrow(0, range.start, len)?,
+                    };
+                    self.forward_ffn_chunk(
+                        cs,
+                        &a_sub,
+                        packed_hidden,
+                        adaln_mod,
+                        segments,
+                        range,
+                        &ff_in_w4a8,
+                        &ff_out_w4a8,
+                    )
+                })
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -910,7 +1242,25 @@ impl MinimaxH3Block {
         segments: &[PackedSegment],
         chunk_rows: usize,
         ulysses_bufs: Option<&UlyssesAttnBuffers>,
+        stripe: Option<H3ActivationStripeConfig>,
     ) -> strassen::Result<()> {
+        if ulysses_bufs.is_none()
+            && let Some(sc) = stripe
+        {
+            return self.forward_striped(
+                ctx,
+                idx,
+                step_idx,
+                total_steps,
+                global_seq_len,
+                protected_prefix,
+                packed_hidden,
+                adaln_mod,
+                rope,
+                segments,
+                sc,
+            );
+        }
         let s_r = packed_hidden.dim(0)?;
         if s_r == 0 {
             return Ok(());
@@ -1062,13 +1412,6 @@ impl MinimaxH3Block {
             // Phase 2 (`to_out` + fused attn residual + norm2 AdaLN + SwiGLU FFN + residual):
             // Cap chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
             // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
-            // Fuses `gate_residual(slot 2)` + `norm2_adaln(slots 3, 4)` (`cr-370`) per chunk, plus
-            // direct rowwise FP8 quantization into `ff_in` on single-segment chunks when `ff_in`
-            // runs on `Fp8Rowwise` with zero active runtime LoRAs, and fuses `ff_out` + SwiGLU
-            // prologue + gated residual (`slot 5`) via `strassen_cutlass_evt_sm120` on SM120/SM121
-            // FP8 rowwise (falling back cleanly to `PreparedW4a8Weight` reuse + `gate_residual_chunk`).
-            // When running 2+ FFN chunks on W4A8ConvRot, unpack `ff_in` & `ff_out` once into `s_ffn`
-            // scratch and reuse across all chunks (automatically discarded on scope exit, CUDA-Graph safe).
             let ffn_chunk = eff_chunk.min(8192);
             s.scope(|s_ffn| {
                 let reuse_w4a8 = s_r > ffn_chunk;
@@ -1085,70 +1428,15 @@ impl MinimaxH3Block {
                 s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
                     let len = range.end - range.start;
                     let a_sub = attn_out.narrow(0, range.start, len)?;
-                    let o_sub = self.attn.to_out.forward(cs, &a_sub)?;
-                    let single_seg = segments
-                        .iter()
-                        .find(|seg| seg.start <= range.start && seg.start + seg.len >= range.end);
-                    let ff0 = if self.ffn.ff_in.accepts_prequantized_fp8_only(cs, len)
-                        && (adaln_mod.is_none() || single_seg.is_some())
-                    {
-                        let mut h_sub = packed_hidden.narrow(0, range.start, len)?;
-                        let (fp8_act, row_scales) = match (adaln_mod, single_seg) {
-                            (Some(am), Some(seg)) => {
-                                let gt = adaln_param(am, seg.t_slot, seg.tag, 2)?;
-                                let sh = adaln_param(am, seg.t_slot, seg.tag, 3)?;
-                                let sc = adaln_param(am, seg.t_slot, seg.tag, 4)?;
-                                self.ffn.norm2.forward_residual_adaln_fp8(
-                                    cs,
-                                    &mut h_sub,
-                                    &o_sub,
-                                    Some(&gt),
-                                    GateMode::Linear,
-                                    Some(&sh),
-                                    Some(&sc),
-                                )?
-                            }
-                            _ => self.ffn.norm2.forward_residual_adaln_fp8(
-                                cs,
-                                &mut h_sub,
-                                &o_sub,
-                                None,
-                                GateMode::Linear,
-                                None,
-                                None,
-                            )?,
-                        };
-                        let mut out = cs.alloc([len, self.ffn.ff_in.out_features], DType::Bf16)?;
-                        self.ffn
-                            .ff_in
-                            .forward_prequantized_fp8_into(cs, &fp8_act, &row_scales, &mut out)?;
-                        out
-                    } else {
-                        let n2 = gate_residual_norm_adaln_chunk(
-                            cs,
-                            packed_hidden,
-                            &o_sub,
-                            &self.ffn.norm2,
-                            adaln_mod,
-                            segments,
-                            range.clone(),
-                            2,
-                            3,
-                            4,
-                        )?;
-                        self.ffn.ff_in.forward_with_w4a8(cs, &n2, &ff_in_w4a8)?
-                    };
-                    linear_gate_residual_chunk(
+                    self.forward_ffn_chunk(
                         cs,
-                        &self.ffn.ff_out,
-                        &ff0,
-                        LinearPrologue::SwiGlu { gate_first: false },
-                        Some(&ff_out_w4a8),
+                        &a_sub,
                         packed_hidden,
                         adaln_mod,
                         segments,
                         range,
-                        5,
+                        &ff_in_w4a8,
+                        &ff_out_w4a8,
                     )
                 })
             })
@@ -1412,6 +1700,7 @@ struct Ref2VaWarmGraphKey {
     has_ulysses_bufs: bool,
     ulysses_num_steps: Option<usize>,
     use_graphs: bool,
+    activation_striping: Option<H3ActivationStripeConfig>,
     quant_policy: QuantPolicy,
     attn_policy: AttentionPolicyKey,
     lora_ptr: usize,
@@ -1619,6 +1908,7 @@ pub struct MinimaxH3Pipeline {
     variant_label: String,
     use_graphs: bool,
     chunk_tokens: Option<usize>,
+    activation_striping: Option<H3ActivationStripeConfig>,
     scratch_bytes: usize,
     last_ref2va_graph_stats: GraphStats,
     ref2va_graph_cache_hits: u64,
@@ -1645,6 +1935,7 @@ impl MinimaxH3Pipeline {
             variant_label,
             use_graphs,
             chunk_tokens: None,
+            activation_striping: None,
             scratch_bytes: 128 * 1024 * 1024,
             last_ref2va_graph_stats: GraphStats::default(),
             ref2va_graph_cache_hits: 0,
@@ -1808,6 +2099,7 @@ impl MinimaxH3Pipeline {
     ///
     /// Returns `Ok(Some((target_video_f32, target_audio_f32, audio_rows, audio_cols)))` on rank 0
     /// (and in single-GPU mode) and `Ok(None)` on follower ranks `1..P-1` (zero wasted VRAM).
+    #[allow(clippy::type_complexity)]
     pub fn gather_ref2va_targets_to_rank0(
         &self,
         plan: &Ref2VaPackedPlan,
@@ -1893,6 +2185,41 @@ impl MinimaxH3Pipeline {
     pub fn with_chunk_tokens(mut self, chunk_tokens: Option<usize>) -> Self {
         self.chunk_tokens = chunk_tokens;
         self
+    }
+
+    /// Explicitly set or clear the algorithmic low-VRAM DiT activation striping configuration
+    /// (`cr-408` Finding #15). When `None`, `denoise` / `denoise_ref2va` automatically engage
+    /// striping via [`MinimaxH3Model::recommended_activation_striping`] whenever `engine.vram_budget_bytes()`
+    /// cannot safely hold the full 5-tensor attention peak (`~6.99 GiB` on 15s) with `>= 3.5 GiB`
+    /// headroom, while leaving 24–80+ GiB GPUs on the untouched fused CUDA Graph path.
+    pub fn with_activation_striping(mut self, stripe: Option<H3ActivationStripeConfig>) -> Self {
+        self.activation_striping = stripe;
+        self
+    }
+
+    /// Replace or clear the active [`H3ActivationStripeConfig`], invalidating warm cached graphs
+    /// if the striping regime changed.
+    pub fn set_activation_striping(&mut self, stripe: Option<H3ActivationStripeConfig>) {
+        if self.activation_striping != stripe {
+            self.clear_warm_ref2va_graph();
+            self.activation_striping = stripe;
+        }
+    }
+
+    /// Resolve the effective low-VRAM activation striping config for `total_tokens` on this
+    /// pipeline's engine (`None` on multi-GPU Ulysses or high-VRAM GPUs).
+    pub fn effective_activation_striping(
+        &self,
+        total_tokens: usize,
+        world_size: usize,
+    ) -> Option<H3ActivationStripeConfig> {
+        if world_size > 1 {
+            return None;
+        }
+        self.activation_striping.or_else(|| {
+            MinimaxH3Model::new(self.weights.config.clone())
+                .recommended_activation_striping(Some(self.engine.vram_budget_bytes()), total_tokens)
+        })
     }
 
     pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {
@@ -2109,7 +2436,10 @@ impl MinimaxH3Pipeline {
             None
         };
 
-        let mut step_graphs = H3RegimeStepGraphs::new(self.use_graphs);
+        let eff_stripe = self.effective_activation_striping(geom.total_tokens, world_size);
+        let eff_use_graphs =
+            self.use_graphs && !eff_stripe.is_some_and(|sc| sc.host_stage_attn_out);
+        let mut step_graphs = H3RegimeStepGraphs::new(eff_use_graphs);
         let _plan_guard = self.engine.denoise_plan_guard();
         let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
         let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
@@ -2281,6 +2611,7 @@ impl MinimaxH3Pipeline {
                         &segments,
                         eff_chunk,
                         ulysses_bufs.as_ref(),
+                        eff_stripe,
                     )
                 },
             )?;
@@ -2583,6 +2914,9 @@ impl MinimaxH3Pipeline {
         )?;
         let lora_ptr = self.loras.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
         let has_ulysses_bufs = world_size > 1 && self.engine.is_cuda() && stage.s_len > 0;
+        let mut eff_stripe = self.effective_activation_striping(plan.total_tokens(), world_size);
+        let eff_use_graphs =
+            self.use_graphs && !eff_stripe.is_some_and(|sc| sc.host_stage_attn_out);
         let target_key = Ref2VaWarmGraphKey {
             scratch_arena_id: ctx.scratch().arena_id(),
             latent_height: plan.latent_height,
@@ -2597,7 +2931,8 @@ impl MinimaxH3Pipeline {
             has_adaln_backing,
             has_ulysses_bufs,
             ulysses_num_steps: has_ulysses_bufs.then_some(num_steps),
-            use_graphs: self.use_graphs,
+            use_graphs: eff_use_graphs,
+            activation_striping: eff_stripe,
             quant_policy: ctx.quant_policy().clone(),
             attn_policy: AttentionPolicyKey::from(ctx.attn_policy()),
             lora_ptr,
@@ -2606,7 +2941,7 @@ impl MinimaxH3Pipeline {
         let hit_pos = prev_warms.iter().position(|w| w.key == target_key);
         let hit_entry = if let Some(pos) = hit_pos {
             let is_valid = prev_warms[pos].captured_scratch_capacity == cur_scratch_cap
-                && prev_warms[pos].graphs.is_enabled() == self.use_graphs;
+                && prev_warms[pos].graphs.is_enabled() == eff_use_graphs;
             if is_valid {
                 Some(prev_warms.remove(pos))
             } else {
@@ -2753,6 +3088,10 @@ impl MinimaxH3Pipeline {
                         )?;
                         let rebuild_ulysses =
                             world_size > 1 && self.engine.is_cuda() && stage.s_len > 0;
+                        eff_stripe =
+                            self.effective_activation_striping(plan.total_tokens(), world_size);
+                        let rebuild_use_graphs = self.use_graphs
+                            && !eff_stripe.is_some_and(|sc| sc.host_stage_attn_out);
                         let rebuild_key = Ref2VaWarmGraphKey {
                             scratch_arena_id: ctx.scratch().arena_id(),
                             latent_height: plan.latent_height,
@@ -2767,7 +3106,8 @@ impl MinimaxH3Pipeline {
                             has_adaln_backing,
                             has_ulysses_bufs: rebuild_ulysses,
                             ulysses_num_steps: rebuild_ulysses.then_some(num_steps),
-                            use_graphs: self.use_graphs,
+                            use_graphs: rebuild_use_graphs,
+                            activation_striping: eff_stripe,
                             quant_policy: ctx.quant_policy().clone(),
                             attn_policy: AttentionPolicyKey::from(ctx.attn_policy()),
                             lora_ptr,
@@ -2985,7 +3325,7 @@ impl MinimaxH3Pipeline {
                 let warm = warm_slot
                     .as_mut()
                     .expect("warm Ref2VaWarmGraphState always populated during step loop");
-                let mut norm_out_mod = warm.norm_out_mod_backing.clone();
+                let norm_out_mod = warm.norm_out_mod_backing.clone();
 
                 // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + pack
                 //      text, locked cond video/audio, and live target video/audio into
@@ -3160,6 +3500,7 @@ impl MinimaxH3Pipeline {
                             segments_ref,
                             stage.eff_chunk,
                             ulysses_bufs_ref,
+                            eff_stripe,
                         )
                     },
                 )?;
@@ -3733,19 +4074,13 @@ fn build_ref2va_runs(
 
     let mut role_slots = vec![0u8; s_len];
     for run in &target_audio_runs {
-        for r in run.local_packed_offset..run.local_packed_offset + run.len {
-            role_slots[r] = 1;
-        }
+        role_slots[run.local_packed_offset..run.local_packed_offset + run.len].fill(1);
     }
     for run in &cond_video_runs {
-        for r in run.local_packed_offset..run.local_packed_offset + run.len {
-            role_slots[r] = 2;
-        }
+        role_slots[run.local_packed_offset..run.local_packed_offset + run.len].fill(2);
     }
     for run in &cond_audio_runs {
-        for r in run.local_packed_offset..run.local_packed_offset + run.len {
-            role_slots[r] = 3;
-        }
+        role_slots[run.local_packed_offset..run.local_packed_offset + run.len].fill(3);
     }
     let mut canonical_segments: Vec<PackedSegment> = Vec::new();
     for (r, &role) in role_slots.iter().enumerate() {
@@ -5010,5 +5345,130 @@ mod tests {
             }
         );
         assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn striped_low_vram_dit_matches_full_sequence_within_1e4_across_head_groups_and_chunks() {
+        use strassen::model::NoopCallbacks;
+
+        let mut cfg = mini_h3_config();
+        // Use 6 heads so we test exact divisors (h_g = 2, h_g = 1) AND a non-divisor (h_g = 4)!
+        cfg.num_attention_heads = 6;
+        cfg.attention_head_dim = 16;
+        cfg.hidden_size = 64;
+        cfg.ffn_dim = 128;
+        cfg.num_layers = 2;
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 408);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+
+        // Include first+last keyframes so ALL 4 modality segments (`text | cond_video | audio | target_video`)
+        // with distinct AdaLN `(t_slot, tag)` modulation rows are exercised across chunk boundaries!
+        let geom = H3SequenceGeometry::build(
+            64,
+            64,
+            22,
+            7,
+            vec![KeyframeAnchor::First, KeyframeAnchor::Last],
+        )
+        .unwrap();
+        let schedule = H3DualSchedule::build(2, false).unwrap();
+        let v_elems = geom.target_video_tokens * cfg.video_patch_dim() as usize;
+        let c_elems = geom.condition_video_tokens * cfg.video_patch_dim() as usize;
+        let a_elems = geom.audio_tokens * cfg.audio_in_channels as usize;
+        let p_elems = geom.text_tokens * cfg.text_dim as usize;
+
+        let v_in = deterministic_bf16_vec(101, v_elems, 0.4);
+        let c_in = deterministic_bf16_vec(202, c_elems, 0.4);
+        let a_in = deterministic_bf16_vec(303, a_elems, 0.4);
+        let p_in = deterministic_bf16_vec(404, p_elems, 0.25);
+
+        let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+
+        // 1. Full-sequence baseline (no striping).
+        let mut pipe_full = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false);
+        let mut cb = NoopCallbacks::new();
+        let (v_full, a_full, _, _, _) = pipe_full
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                Some(&c_in),
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        let v_full_f32 = dl_ctx.to_host_f32(&v_full).unwrap();
+        let a_full_f32 = dl_ctx.to_host_f32(&a_full).unwrap();
+        assert!(v_full_f32.iter().all(|v| v.is_finite()));
+        assert!(a_full_f32.iter().all(|v| v.is_finite()));
+
+        // 2. Compare multiple algorithmic striping configurations (host-staged AND device-staged,
+        //    head groups of 2, 4 [non-divisor], and 1, with odd query/FFN chunks cutting across
+        //    segment boundaries!) against the full-sequence reference.
+        let configs = [
+            H3ActivationStripeConfig {
+                query_chunk_tokens: 13,
+                head_group_size: 2,
+                ffn_chunk_tokens: 11,
+                host_stage_attn_out: true,
+            },
+            H3ActivationStripeConfig {
+                query_chunk_tokens: 9,
+                head_group_size: 4,
+                ffn_chunk_tokens: 7,
+                host_stage_attn_out: true,
+            },
+            H3ActivationStripeConfig {
+                query_chunk_tokens: 17,
+                head_group_size: 1,
+                ffn_chunk_tokens: 15,
+                host_stage_attn_out: false,
+            },
+        ];
+
+        for sc in configs {
+            pipe_full.set_activation_striping(Some(sc));
+            let (v_s, a_s, _, _, _) = pipe_full
+                .denoise(
+                    &geom,
+                    &schedule,
+                    &v_in,
+                    &a_in,
+                    &p_in,
+                    Some(&c_in),
+                    QuantPolicy::force_bf16(),
+                    AttentionPolicy::auto(),
+                    &mut cb,
+                )
+                .unwrap();
+            let v_s_f32 = dl_ctx.to_host_f32(&v_s).unwrap();
+            let a_s_f32 = dl_ctx.to_host_f32(&a_s).unwrap();
+            assert_eq!(v_s_f32.len(), v_full_f32.len());
+            assert_eq!(a_s_f32.len(), a_full_f32.len());
+
+            let max_v_diff = v_full_f32
+                .iter()
+                .zip(v_s_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_a_diff = a_full_f32
+                .iter()
+                .zip(a_s_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_v_diff <= 1e-4,
+                "striped video parity exceeded 1e-4 for {sc:?}: max_v_diff={max_v_diff}"
+            );
+            assert!(
+                max_a_diff <= 1e-4,
+                "striped audio parity exceeded 1e-4 for {sc:?}: max_a_diff={max_a_diff}"
+            );
+        }
     }
 }

@@ -29,10 +29,8 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
-use strassen::adapter::LoraDelta;
-use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, f16_bits_to_f32,
-};
+use strassen::adapter::{LoraDelta, LoraFormat, LoraLayerDelta};
+use strassen::adapter::{LoraAdapter, LoraSet, f16_bits_to_f32};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{AdalnTable, Linear, contiguous, to_dtype};
