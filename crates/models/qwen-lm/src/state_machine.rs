@@ -1839,3 +1839,20 @@ impl ChatSessionState {
         self.prefix_cache.len()
     }
 }
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_and_post_eos_suffixes_atomically() {
+        let mut grammar = GrammarState::new(Box::new(StrictJsonGrammar::new(64, 2)));
+        let json = [10, 11, 12, 13, 15, 16, 12, 17, 19];
+        assert!(grammar.commit_tokens(&[10, 2]).is_err());
+        assert_eq!(grammar.committed_len(), 0);
+        grammar.commit_tokens(&json).unwrap();
+        assert!(grammar.commit_tokens(&[2, 10]).is_err());
+        assert_eq!(grammar.committed_len(), json.len());
+        assert!(!grammar.is_stopped());
+    }
+}
