@@ -2420,7 +2420,21 @@ fn measure_context_decode_gate(
     if capacity > model.config.max_position_embeddings || args.max_tokens < 2 {
         return Err(Error::Config("qualification needs two or more tokens and sufficient context".into()));
     }
-    let prompt = make_repeated_prompt_tokens(seed_tokens, requested_ctx, model.config.vocab_size);
+    let prompt = if let Some(tok) = tokenizer {
+        // Encode a single text. Concatenating independently tokenized sentences
+        // can change BPE boundaries when stock llama.cpp re-encodes the text.
+        let corpus = "The quick brown fox jumps over the lazy dog in Rust. ".repeat(requested_ctx / 8 + 1);
+        let mut ids = tok.encode(&corpus);
+        ids.truncate(requested_ctx);
+        if ids.len() != requested_ctx || ids.iter().any(|&id| id as usize >= model.config.vocab_size)
+            || tok.encode(&tok.decode(&ids, false)) != ids
+        {
+            return Err(Error::Config("qualification prompt did not round-trip through the tokenizer".into()));
+        }
+        ids
+    } else {
+        make_repeated_prompt_tokens(seed_tokens, requested_ctx, model.config.vocab_size)
+    };
     let verify = verify_graph(ctx, model, bank, decoder, &prompt, args.kv_dtype, capacity, None, args.warmup)?;
     let ids = serde_json::to_vec(&prompt).map_err(|e| Error::Config(e.to_string()))?;
     let prompt_ids_sha256 = cozytensors::sha256::hex(&cozytensors::sha256::digest(&ids));
