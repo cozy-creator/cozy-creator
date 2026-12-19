@@ -2169,6 +2169,7 @@ pub struct ExecutorSession {
     prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
     app_registry: AppRegistry,
+    plugin_host: crate::plugin_host::PluginHost,
     wasm_plugin: Option<Arc<CompiledPlugin>>,
     wasm_constructions: BTreeSet<String>,
     request_seq: Arc<AtomicU64>,
@@ -2395,6 +2396,7 @@ impl ExecutorSession {
             prepared,
             requested_attention_pins: BTreeMap::new(),
             app_registry: AppRegistry::default_builtin(),
+            plugin_host: crate::plugin_host::PluginHost::default_builtin(),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
@@ -2427,6 +2429,17 @@ impl ExecutorSession {
     /// Access this session's single-authority per-GPU memory coordinator.
     pub fn vram_authority(&self) -> Arc<GpuMemoryAuthority> {
         Arc::clone(&self.vram_authority)
+    }
+
+    /// Access this session's unified [`crate::plugin_host::PluginHost`] (`cr-402` S6).
+    pub fn plugin_host(&self) -> &crate::plugin_host::PluginHost {
+        &self.plugin_host
+    }
+
+    /// Mutably access this session's unified [`crate::plugin_host::PluginHost`] (for registering
+    /// or overriding plugins during tests and wave cutovers).
+    pub fn plugin_host_mut(&mut self) -> &mut crate::plugin_host::PluginHost {
+        &mut self.plugin_host
     }
 
     /// Access this session's shared multi-lane [`NodeDaemonState`].
@@ -3513,14 +3526,22 @@ impl ExecutorSession {
             self.package_interface.as_ref(),
         );
 
-        // Load-time manifest field validation (`cr-362`): refuse a Load whose package manifest
-        // declares any field the app's typed `Request` does not accept, in one line *before* any
-        // checkpoint open or weight download.
+        // Load-time manifest field validation (`cr-362` / `cr-402` S6): check `PluginRegistry`
+        // first for migrated plugins, falling back to legacy `AppRegistry` until `cr-410`.
         if let Some(ref doc) = construction_interface
             && let Some(fam) = doc.get("family").and_then(Value::as_str)
-            && let Err(detail) = self.app_registry.validate_load_manifest(fam, doc)
         {
-            return refusal("load", "manifest_field_unsupported", &detail);
+            if self.plugin_host.registry().contains(fam) {
+                if let Err(detail) = self
+                    .plugin_host
+                    .registry()
+                    .validate_package_interface(fam, doc)
+                {
+                    return refusal("load", "manifest_field_unsupported", &detail);
+                }
+            } else if let Err(detail) = self.app_registry.validate_load_manifest(fam, doc) {
+                return refusal("load", "manifest_field_unsupported", &detail);
+            }
         }
 
         let bindings: Vec<&executor_api::Binding> = load
@@ -3925,9 +3946,19 @@ impl ExecutorSession {
                 .get("family")
                 .and_then(Value::as_str)
                 .is_none_or(|f| f == family.as_str())
-            && let Err(detail) = self.app_registry.validate_load_manifest(family.as_str(), doc)
         {
-            return refusal("load", "manifest_field_unsupported", &detail);
+            if self.plugin_host.registry().contains(family.as_str()) {
+                if let Err(detail) = self
+                    .plugin_host
+                    .registry()
+                    .validate_package_interface(family.as_str(), doc)
+                {
+                    return refusal("load", "manifest_field_unsupported", &detail);
+                }
+            } else if let Err(detail) = self.app_registry.validate_load_manifest(family.as_str(), doc)
+            {
+                return refusal("load", "manifest_field_unsupported", &detail);
+            }
         }
         let slot_count = slots.len();
         let has_vae = vae_checkpoint.is_some();

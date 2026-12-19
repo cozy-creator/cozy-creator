@@ -28,6 +28,7 @@ cuda = [
     "varena/cuda",
     "strassen/cuda",
     "strassen-components/cuda",
+    "strassen-model/cuda",
     "anima/cuda",
     "birefnet/cuda",
     "face-detailer/cuda",
@@ -55,6 +56,7 @@ metal = [
     "varena/metal",
     "strassen/metal",
     "strassen-components/metal",
+    "strassen-model/metal",
     "sdxl/metal",
     "flux-2/metal",
 ]
@@ -64,11 +66,13 @@ api = { workspace = true, default-features = false }
 anima = { path = "../models/anima" }
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true
+cozy-plugin-spec.workspace = true
 cozy-wasm-host = { workspace = true }
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
+strassen-model.workspace = true
 executor-api.workspace = true
 face-detailer = { path = "../models/face-detailer" }
 face-swap = { path = "../models/face-swap" }

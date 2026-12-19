@@ -41,6 +41,7 @@ pub mod moss_image_app;
 pub mod node_daemon;
 pub mod orbit_app;
 pub mod p_h3_image_app;
+pub mod plugin_host;
 pub mod pre_encode;
 pub mod quantize;
 pub mod qwen_image_2_app;
@@ -59,6 +60,7 @@ pub use cli::{
     run_wasm_gpu_worker_from_args,
 };
 pub use dispatch::ModelFamily;
+pub use plugin_host::{DispatchRoute, PluginHost, PluginHostError, PluginRegistry};
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and
 /// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload, falling back
