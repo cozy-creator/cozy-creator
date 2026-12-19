@@ -1,1 +1,0 @@
-Use `cozy plan shot_1 --on local --json` to inspect a named render before submitting it. The preview shows upstream takes, digests, blockers and available estimates. Add `--offline` to skip Hub lookups or `--full` to include the request. Planning never queues a render or rents a machine.

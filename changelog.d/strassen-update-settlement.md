@@ -1,1 +1,0 @@
-`cozy machine update --strassen` now checks the installed bundle’s digest in the worker’s completion receipt and reports it separately from the embedded executor. This unblocks queued renders after a successful sidecar swap. Remote source builds still verify the running engine and executor against the build receipt.

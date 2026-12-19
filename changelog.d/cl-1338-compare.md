@@ -1,1 +1,0 @@
-Use Compare in Focus to review a still or video beside other local takes. `cozy compare shot_1.1 shot_1.3 --at 1,2 --json` prints a link to the same view, with source times in seconds. Switching the visible or audible take leaves the playhead in place. Review never approves a take or starts a render.

@@ -1,1 +1,0 @@
-Calcifer starts again however often it was killed: when systemd refuses a start for its start limit, which a few kills reach and which it reports as the kill (`a fatal signal was delivered`), the CLI clears it (`reset-failed`) and starts Calcifer once more (cl-835).

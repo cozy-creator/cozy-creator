@@ -67,14 +67,20 @@ jobs:
             echo "::error::missing check-no-raw-cuda-alloc.sh guard script"
             exit 1
           fi
-          if [ -x scripts/errexit-lint.sh ]; then
-            scripts/errexit-lint.sh
-          elif [ -x release-gate/errexit-lint.sh ]; then
-            release-gate/errexit-lint.sh
+          if [ -x scripts/ci/errexit-lint.sh ]; then
+            scripts/ci/errexit-lint.sh
+          else
+            echo "::error::missing scripts/ci/errexit-lint.sh guard script"
+            exit 1
           fi
           if [ -x scripts/check-ptx-isolation.sh ]; then
             scripts/check-ptx-isolation.sh
           fi
+          # cl-1063: Linux sends a parent-death signal when the thread that forked the child ends, not the process.
+          # Only platform::process::die_with_parent (linux.rs, called in a single-threaded fork) may arm one.
+          found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
+          [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
+            || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
@@ -103,3 +109,16 @@ jobs:
         run: cargo check --locked --workspace --features cuda
       - name: Clippy correctness across workspace
         run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
+
+  unit-tests:
+    name: Deterministic Rust invariant unit tests (D5)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: unit-tests
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+      - name: Run deterministic Rust invariant unit tests (api, platform, engine, varena, strassen-kernels, cozy-model-catalog)
+        run: cargo test --locked -p api -p platform -p engine -p varena -p strassen-kernels -p cozy-model-catalog --lib
