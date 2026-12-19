@@ -1187,3 +1187,45 @@ fn fp8_e4m3fn_to_f32(b: u8) -> f32 {
     let scale = 2.0_f32.powi(i32::from(exp) - 7);
     sign * (1.0_f32 + f32::from(mant) / 8.0_f32) * scale
 }
+
+#[cfg(test)]
+mod e4m3_tests {
+    use super::*;
+
+    // An independent codebook, constructed from the E4M3FN definition. No f32 bit
+    // manipulation and no round trip through the encoder under test.
+    fn magnitude(code: u8) -> f32 {
+        let exponent = code >> 3;
+        let fraction = f32::from(code & 7) / 8.0;
+        match (exponent, code & 7) {
+            (0, _) => fraction / 64.0,
+            (15, 7) => f32::NAN,
+            _ => (1.0 + fraction) * 2.0_f32.powi(i32::from(exponent) - 7),
+        }
+    }
+
+    #[test]
+    fn e4m3_all_codes_and_rounding_boundaries() {
+        let check = |x: f32, expected: u8| {
+            assert_eq!(f32_to_fp8_e4m3fn(x), expected, "input {x:?}");
+        };
+        check(250.0, 0x78);
+        check(0.015, 0x08);
+        for sign in [0, 0x80] {
+            let signed = |v: f32| if sign == 0 { v } else { -v };
+            for code in 0..=127 {
+                let value = magnitude(code);
+                check(signed(value), if code == 127 { 0x7f } else { code | sign });
+                if code < 126 {
+                    let halfway = (value + magnitude(code + 1)) / 2.0;
+                    check(signed(halfway.next_down()), code | sign);
+                    check(signed(halfway), (code + (code & 1)) | sign);
+                    check(signed(halfway.next_up()), (code + 1) | sign);
+                }
+            }
+            for x in [448.0, 449.0, 480.0, f32::MAX, f32::INFINITY] {
+                check(signed(x), sign | 0x7e);
+            }
+        }
+    }
+}
