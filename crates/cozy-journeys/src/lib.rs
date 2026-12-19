@@ -10,6 +10,7 @@ pub mod bench;
 pub mod harness;
 pub mod journeys;
 pub mod media;
+pub mod mutations;
 pub mod report;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -20,6 +21,7 @@ use crate::{
     bench::{BenchJudgeArgs, BenchRecordArgs, run_bench_judge, run_bench_record},
     harness::{HarnessConfig, guard_environment},
     journeys::{JourneyId, parse_journey_list, run_suite},
+    mutations::{VerifyMutationsArgs, run_verify_mutations},
     report::{ReceiptContext, write_suite_summary},
 };
 
@@ -44,13 +46,15 @@ impl Scope {
     }
 }
 
-/// Optional utility subcommands (`bench-record`, `bench-judge`).
+/// Optional utility subcommands (`bench-record`, `bench-judge`, `verify-mutations`).
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Record canonical benchmark ledger JSONL rows from journey artifacts (`xs-279`).
     BenchRecord(BenchRecordArgs),
     /// Judge candidate warm latencies against a historical benchmark ledger (default 10% ceiling, `xs-279`).
     BenchJudge(BenchJudgeArgs),
+    /// Run the deterministic 17-row regression mutation gate (`M01`–`M17`, `xs-278`).
+    VerifyMutations(VerifyMutationsArgs),
 }
 
 /// Real end-to-end Cozy user journey runner (`xs-275`).
@@ -61,7 +65,7 @@ pub enum Command {
     about = "Run real end-to-end Cozy CLI & AI-agent user journeys (zero mocks)"
 )]
 pub struct Cli {
-    /// Optional subcommand (`bench-record` or `bench-judge`); omit to execute journeys.
+    /// Optional subcommand (`bench-record`, `bench-judge`, or `verify-mutations`); omit to execute journeys.
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -156,6 +160,7 @@ pub async fn cli_main() -> ExitCode {
         return match sub {
             Command::BenchRecord(args) => run_bench_record(&args),
             Command::BenchJudge(args) => run_bench_judge(&args),
+            Command::VerifyMutations(args) => run_verify_mutations(&args),
         };
     }
     if let Err(err) = guard_environment(cli.isolated_home) {

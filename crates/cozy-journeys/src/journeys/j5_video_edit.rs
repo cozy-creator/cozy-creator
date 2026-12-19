@@ -20,10 +20,103 @@ use crate::{
         verify_graph_parity_evidence,
     },
     journeys::{require_gpu_machine, resolve_take_details},
-    media::{VideoVerifyOptions, verify_image, verify_mp4},
+    media::{VideoMetrics, VideoVerifyOptions, verify_image, verify_mp4},
 };
 
 const EDIT_FPS: f64 = 24.0;
+
+/// Verified companion `.otio` OpenTimelineIO timeline artifact (`M12`).
+#[derive(Clone, Debug)]
+pub struct ValidatedOtio {
+    pub path: PathBuf,
+    pub schema: String,
+    pub track_count: usize,
+    pub doc: Value,
+}
+
+/// Validate that a `cozy/edit` output's duration matches the requested frame count and FPS (`M11`).
+pub fn validate_cut_duration_parity(
+    metrics: &VideoMetrics,
+    requested_frames: usize,
+    fps: f64,
+    max_duration_delta_s: f64,
+) -> Result<(), JourneyError> {
+    if requested_frames == 0 || !fps.is_finite() || fps <= 0.0 {
+        return Err(JourneyError::Assertion(format!(
+            "invalid cut parity target: requested_frames={requested_frames}, fps={fps}"
+        )));
+    }
+    let expected_cut_s = requested_frames as f64 / fps;
+    if (metrics.duration_s - expected_cut_s).abs() > max_duration_delta_s {
+        return Err(JourneyError::Assertion(format!(
+            "cozy/edit cut duration {:.3}s mismatches requested {requested_frames} frames @ {fps} fps ({expected_cut_s:.3}s, max delta {max_duration_delta_s:.3}s)",
+            metrics.duration_s
+        )));
+    }
+    Ok(())
+}
+
+/// Validate companion `.otio` OpenTimelineIO artifact presence, JSON parseability, `OTIO_SCHEMA`
+/// (`Timeline.*`), and non-empty tracks stack (`M12`).
+pub fn validate_otio_companion(candidates: &[PathBuf]) -> Result<ValidatedOtio, JourneyError> {
+    let otio_path = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!(
+                "missing required companion .otio timeline artifact for cozy/edit cut (checked {:?})",
+                candidates
+            ))
+        })?;
+    let otio_raw = std::fs::read_to_string(&otio_path)?;
+    if otio_raw.trim().is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "companion .otio file {} is empty",
+            otio_path.display()
+        )));
+    }
+    let otio_doc: Value = serde_json::from_str(&otio_raw).map_err(|e| {
+        JourneyError::Assertion(format!(
+            "companion .otio file {} is not valid JSON: {e}",
+            otio_path.display()
+        ))
+    })?;
+    let schema = otio_doc
+        .get("OTIO_SCHEMA")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            JourneyError::Assertion(format!(
+                "companion .otio file {} missing OTIO_SCHEMA field",
+                otio_path.display()
+            ))
+        })?
+        .to_owned();
+    if !schema.starts_with("Timeline.") {
+        return Err(JourneyError::Assertion(format!(
+            "companion .otio file {} has unexpected OTIO_SCHEMA {schema:?} (expected Timeline.*)",
+            otio_path.display()
+        )));
+    }
+    let track_count = otio_doc
+        .pointer("/tracks/children")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if track_count == 0 {
+        return Err(JourneyError::Assertion(format!(
+            "companion .otio file {} missing non-empty tracks.children timeline stack",
+            otio_path.display()
+        )));
+    }
+    Ok(ValidatedOtio {
+        path: otio_path,
+        schema,
+        track_count,
+        doc: otio_doc,
+    })
+}
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     let machine = require_gpu_machine(config);
@@ -144,13 +237,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         },
     )
     .map_err(JourneyError::Assertion)?;
-    let expected_cut_s = cut_frames as f64 / EDIT_FPS;
-    if (cut_metrics.duration_s - expected_cut_s).abs() > 0.15 {
-        return Err(JourneyError::Assertion(format!(
-            "cozy/edit cut duration {:.3}s mismatches requested {cut_frames} frames @ {EDIT_FPS} fps ({expected_cut_s:.3}s)",
-            cut_metrics.duration_s
-        )));
-    }
+    validate_cut_duration_parity(&cut_metrics, cut_frames, EDIT_FPS, 0.15)?;
 
     // Require companion `.otio` timeline artifact (written at project/view root as `cut.otio` or beside `cut.mp4`).
     let otio_candidates = [
@@ -158,33 +245,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         cut1.view_root.join("cut.otio"),
         scratch.path.join("cut.otio"),
     ];
-    let otio_path = otio_candidates
-        .iter()
-        .find(|p| p.is_file())
-        .cloned()
-        .ok_or_else(|| {
-            JourneyError::Assertion(format!(
-                "missing required companion .otio timeline artifact for cozy/edit cut (checked {:?})",
-                otio_candidates
-            ))
-        })?;
-    let otio_raw = std::fs::read_to_string(&otio_path)?;
-    let otio_doc: Value = serde_json::from_str(&otio_raw).map_err(|e| {
-        JourneyError::Assertion(format!(
-            "companion .otio file {} is not valid JSON: {e}",
-            otio_path.display()
-        ))
-    })?;
-    if otio_doc
-        .get("OTIO_SCHEMA")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Err(JourneyError::Assertion(format!(
-            "companion .otio file {} missing OTIO_SCHEMA field",
-            otio_path.display()
-        )));
-    }
+    let otio = validate_otio_companion(&otio_candidates)?;
 
     // 4. Real CUDA graph parity verification (fails closed when requested without real telemetry).
     let run_numbers: Vec<u64> = shot1.run_number.into_iter().collect();
@@ -209,7 +270,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "cut_requested_frames": cut_frames,
         "cut_sha256": cut1.sha256,
         "cut_metrics": cut_metrics,
-        "otio_path": otio_path.display().to_string(),
-        "otio_schema": otio_doc.get("OTIO_SCHEMA"),
+        "otio_path": otio.path.display().to_string(),
+        "otio_schema": otio.schema,
+        "otio_track_count": otio.track_count,
     }))
 }
