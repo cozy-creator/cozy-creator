@@ -1,3 +1,5 @@
+// LEGACY(cr-401): Cross-process shared-memory GPU ledger retained only while `crates/llm`
+// and `crates/engine` reference `varena::ledger::Table`; delete once `cr-401` retires sidecars.
 //! One page of atomics per GPU, shared by every process on it: what each holds, who asked for
 //! memory, who answered. Advisory: only the driver decides whether an allocation succeeds, and
 //! nothing here promises bytes, so nothing can be counted twice. The worst an ask can do is

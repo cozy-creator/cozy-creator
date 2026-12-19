@@ -1565,33 +1565,46 @@ impl DeviceMemView for DeviceBuf {
     }
 }
 
-/// Stable-VA CUDA VMM scratch slab backed exclusively by [`varena::StableScratch`].
+/// Stable-VA CUDA VMM scratch slab backed exclusively by [`varena::ScratchArena`].
 ///
 /// Reserves a contiguous GPU virtual address range once (0 bytes of physical VRAM) and maps
-/// physical pages on demand through `varena`. Calling [`Self::unmap_physical`] returns 100% of
-/// physical VRAM while preserving the exact virtual address reservation so captured `CUgraphExec`
-/// graphs survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
+/// 2 MiB physical slabs on demand through `varena::GpuMemoryManager`. Calling [`Self::unmap_physical`]
+/// returns 100% of physical VRAM while preserving the exact virtual address reservation so captured
+/// `CUgraphExec` graphs survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
 pub struct VmmScratchSlab {
     driver: Arc<CudaDriver>,
-    inner: varena::StableScratch,
+    inner: varena::ScratchArena,
 }
 
 impl VmmScratchSlab {
-    /// Reserve a stable virtual address range of `reserve_bytes` (rounded up to VMM granularity)
+    /// Reserve a stable virtual address range of `reserve_bytes` (rounded up to 2 MiB VMM granularity)
     /// with 0 bytes of physical VRAM mapped initially.
     pub fn reserve(
         driver: Arc<CudaDriver>,
         device: CuDevice,
+        context: ContextHandle,
+        reserve_bytes: usize,
+    ) -> Result<Self> {
+        Self::reserve_on_stream(driver, device, context, reserve_bytes, 0)
+    }
+
+    /// Reserve a stable virtual address range bound to `stream` so per-stream capture isolation
+    /// (`var-048`) scopes capture checks strictly to this lane's stream.
+    pub fn reserve_on_stream(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
         _context: ContextHandle,
         reserve_bytes: usize,
+        stream: u64,
     ) -> Result<Self> {
         if !driver.supports_vmm(device) {
             return Err(Error::Unsupported(format!(
                 "CUDA device {device} does not support Virtual Memory Management"
             )));
         }
-        let vdev = varena::Device::open(device).map_err(varena_bridge::map_varena_err)?;
-        let inner = varena::StableScratch::reserve(vdev, reserve_bytes)
+        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
+        let inner = mgr
+            .scratch_arena_on_stream(reserve_bytes, stream)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self { driver, inner })
     }
@@ -1600,24 +1613,36 @@ impl VmmScratchSlab {
     /// the exact base VA.
     ///
     /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`].
-    pub fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
+    pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
         self.inner
             .ensure_mapped(min_bytes)
             .map_err(varena_bridge::map_varena_err)
+    }
+
+    /// Acquire an active-use lease preventing Rung 1 `reclaim()` or `unmap_physical()` from
+    /// releasing physical VRAM backing while GPU kernels on this slab are in flight (`var-044`).
+    pub fn acquire_use(&self) -> varena::ScratchUseGuard {
+        self.inner.acquire_use()
+    }
+
+    /// Returns `true` if one or more active-use leases are currently held on this slab.
+    #[inline]
+    pub fn is_in_use(&self) -> bool {
+        self.inner.is_in_use()
     }
 
     /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
     /// [`Self::high_water_mapped_bytes`]. Returns the physical bytes freed.
     ///
     /// Callers must synchronize all GPU streams that may touch this slab before calling.
-    pub fn unmap_physical(&mut self) -> Result<usize> {
+    pub fn unmap_physical(&self) -> Result<usize> {
         self.inner
             .unmap_physical()
             .map_err(varena_bridge::map_varena_err)
     }
 
     /// Remap physical pages back up to [`Self::high_water_mapped_bytes`] at the identical VA.
-    pub fn remap_high_water(&mut self) -> Result<bool> {
+    pub fn remap_high_water(&self) -> Result<bool> {
         self.inner
             .remap_high_water()
             .map_err(varena_bridge::map_varena_err)
@@ -1769,6 +1794,24 @@ impl CudaScratchSlab {
         matches!(self, Self::Vmm(_))
     }
 
+    /// Acquire an active-use lease on the underlying VMM scratch arena (`None` for raw fallback).
+    #[inline]
+    pub fn acquire_use(&self) -> Option<varena::ScratchUseGuard> {
+        match self {
+            Self::Vmm(v) => Some(v.acquire_use()),
+            Self::Raw(_) => None,
+        }
+    }
+
+    /// Returns `true` if the underlying VMM scratch arena currently holds an active-use lease.
+    #[inline]
+    pub fn is_in_use(&self) -> bool {
+        match self {
+            Self::Vmm(v) => v.is_in_use(),
+            Self::Raw(_) => false,
+        }
+    }
+
     pub fn upload_at_sync(
         &self,
         byte_offset: usize,
@@ -1835,8 +1878,10 @@ impl DeviceBuf {
                 bytes: 0,
             });
         }
-        let ptr =
-            varena::working::alloc(device, bytes, stream, None).map_err(varena_bridge::map_varena_err)?;
+        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
+        let ptr = mgr
+            .alloc_persistent(bytes, stream)
+            .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             driver,
             device,
@@ -2000,7 +2045,9 @@ impl DeviceBuf {
         if self.ptr == 0 {
             return Ok(());
         }
-        varena::working::record_stream(self.device, self.ptr, stream.raw() as u64)
+        let mgr =
+            varena::GpuMemoryManager::open(self.device).map_err(varena_bridge::map_varena_err)?;
+        mgr.record_stream_persistent(self.ptr, stream.raw() as u64)
             .map_err(varena_bridge::map_varena_err)
     }
 
@@ -2013,7 +2060,9 @@ impl DeviceBuf {
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            let _ = varena::working::free(self.device, self.ptr, self.stream);
+            if let Ok(mgr) = varena::GpuMemoryManager::open(self.device) {
+                let _ = mgr.free_persistent(self.ptr, self.stream);
+            }
             self.ptr = 0;
         }
     }
@@ -2711,8 +2760,9 @@ impl Drop for OwnedStream {
             // table (`cr-394`).
             // SAFETY: `self.stream` is a live `CUstream` owned exclusively by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.stream) };
-            let _ = varena::working::seal_stream(self.device, self.stream as u64);
-            let _ = varena::working::retire_stream(self.device, self.stream as u64);
+            if let Some(mgr) = varena::GpuMemoryManager::get(self.device) {
+                let _ = mgr.trim_fast();
+            }
             // SAFETY: `self.stream` is quiescent and owned exclusively by `self` on `self.context`.
             let _ = unsafe { self.driver.stream_destroy(self.stream) };
             self.stream = std::ptr::null_mut();
@@ -3253,31 +3303,28 @@ impl CapturedBlockGraph {
                 let mut non_oom_err: Option<(Error, bool)> = None;
                 let mut last_oom: (Error, bool) =
                     (Error::OutOfMemory(first_oom_msg), first_recoverable);
-                let reclaim_res = varena::acquire_with_reclaim(
-                    self.device,
-                    GRAPH_INSTANTIATE_RECLAIM_HINT,
-                    |_evict_scratch| {
-                        let _ = self.driver.device_graph_mem_trim(self.device);
-                    },
-                    || {
-                        // SAFETY: `self.graph` stays live until `self` drops after this call.
-                        match unsafe { self.driver.graph_instantiate_classified(self.graph) } {
-                            Ok(exec) => Ok(exec),
-                            Err((Error::OutOfMemory(msg), rec)) => {
-                                last_oom = (Error::OutOfMemory(msg), rec);
-                                Err(varena::Error::OutOfMemory {
-                                    requested_bytes: GRAPH_INSTANTIATE_RECLAIM_HINT,
-                                })
-                            }
-                            Err((other, rec)) => {
-                                non_oom_err = Some((other, rec));
-                                Err(varena::Error::Invalid(
-                                    "non-oom graph instantiation failure",
-                                ))
-                            }
+                let mgr = match varena::GpuMemoryManager::open(self.device) {
+                    Ok(m) => m,
+                    Err(_) => return Err(last_oom),
+                };
+                let reclaim_res = mgr.acquire_with_reclaim(GRAPH_INSTANTIATE_RECLAIM_HINT, || {
+                    // SAFETY: `self.graph` stays live until `self` drops after this call.
+                    match unsafe { self.driver.graph_instantiate_classified(self.graph) } {
+                        Ok(exec) => Ok(exec),
+                        Err((Error::OutOfMemory(msg), rec)) => {
+                            last_oom = (Error::OutOfMemory(msg), rec);
+                            Err(varena::Error::OutOfMemory {
+                                requested_bytes: GRAPH_INSTANTIATE_RECLAIM_HINT,
+                            })
                         }
-                    },
-                );
+                        Err((other, rec)) => {
+                            non_oom_err = Some((other, rec));
+                            Err(varena::Error::Invalid(
+                                "non-oom graph instantiation failure",
+                            ))
+                        }
+                    }
+                });
                 match reclaim_res {
                     Ok(exec) => Ok(exec),
                     Err(_) => Err(non_oom_err.unwrap_or(last_oom)),
@@ -3479,14 +3526,13 @@ impl Drop for CudaBlockGraphRuntime {
             if !self.compute_stream.is_null() {
                 // SAFETY: `self.compute_stream` is a live stream owned by `self`.
                 let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
-                let _ = varena::working::seal_stream(self.device, self.compute_stream as u64);
-                let _ = varena::working::retire_stream(self.device, self.compute_stream as u64);
             }
             if !self.copy_stream.is_null() {
                 // SAFETY: `self.copy_stream` is a live stream owned by `self`.
                 let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
-                let _ = varena::working::seal_stream(self.device, self.copy_stream as u64);
-                let _ = varena::working::retire_stream(self.device, self.copy_stream as u64);
+            }
+            if let Some(mgr) = varena::GpuMemoryManager::get(self.device) {
+                let _ = mgr.trim_fast();
             }
             let mut destroyed_any = false;
             for slot in &mut self.block_graphs {
@@ -5649,13 +5695,24 @@ struct CudnnVarenaScratch {
     workspace_cap: usize,
     conv_scratch_ptr: u64,
     conv_scratch_cap: usize,
+    /// Distinct CUDA streams that have bound/used these buffers so release can fence strictly
+    /// per-stream via `free_persistent` + `CUevent` with ZERO `cuCtxSynchronize()` stall (`var-048`).
+    bound_streams: Vec<u64>,
+}
+
+impl CudnnVarenaScratch {
+    fn record_stream(&mut self, stream: u64) {
+        if !self.bound_streams.contains(&stream) {
+            self.bound_streams.push(stream);
+        }
+    }
 }
 
 static CUDNN_VARENA_SCRATCH: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<i32, CudnnVarenaScratch>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Stream-fenced transient `varena::working` buffer for large eager cuDNN NHWC Conv2d transposes.
+/// Stream-fenced transient 2 MiB `PersistentPool` buffer for large eager cuDNN NHWC Conv2d transposes.
 struct TransientCudnnScratch {
     device: i32,
     stream: u64,
@@ -5665,7 +5722,9 @@ struct TransientCudnnScratch {
 
 impl TransientCudnnScratch {
     fn alloc(device: i32, bytes: usize, stream: u64) -> Result<Self> {
-        let ptr = varena::working::alloc(device, bytes, stream, None)
+        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
+        let ptr = mgr
+            .alloc_persistent(bytes, stream)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             device,
@@ -5679,7 +5738,9 @@ impl TransientCudnnScratch {
 impl Drop for TransientCudnnScratch {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            let _ = varena::working::free(self.device, self.ptr, self.stream);
+            if let Ok(mgr) = varena::GpuMemoryManager::open(self.device) {
+                let _ = mgr.free_persistent(self.ptr, self.stream);
+            }
             self.ptr = 0;
         }
     }
@@ -5705,40 +5766,25 @@ fn cudnn_stream_device(stream: u64) -> i32 {
         .unwrap_or(0)
 }
 
-/// Synchronize the target device's CUDA context outside `CUDNN_VARENA_SCRATCH` before freeing
-/// replaced or released cuDNN scratch pointers that may still be read by in-flight kernels on
-/// any stream (preserving the legacy `DeferredDeviceFrees` `cudaDeviceSynchronize()` guarantee).
-fn synchronize_cudnn_device_context(device: i32) {
-    let Some(driver) = cudnn_driver() else {
-        return;
-    };
-    if let Ok(retained) = driver.device_primary_ctx_retain(device) {
-        // SAFETY: `retained` is a freshly retained primary context for `device`.
-        if let Ok(_push_guard) = unsafe { driver.ctx_push_current(retained) } {
-            // SAFETY: Target device primary context is current on this thread; synchronizes all
-            // streams on `device` before returning replaced/released cuDNN scratch to `varena`.
-            let _ = unsafe { driver.ctx_synchronize() };
-        }
-        // SAFETY: Balances `device_primary_ctx_retain(device)` above after `_push_guard` popped.
-        let _ = unsafe { driver.device_primary_ctx_release(device) };
-    } else if driver.current_context().is_some() {
-        // SAFETY: Fallback when a valid CUDA context is already active on this thread.
-        let _ = unsafe { driver.ctx_synchronize() };
-    }
-}
-
-fn sync_and_free_cudnn_varena_ptrs(device: i32, ptrs: &[u64], trim: bool) {
+/// Return replaced or released cuDNN scratch pointers to `varena::PersistentPool` fenced strictly
+/// on the exact streams that used them (`bound_streams`), with ZERO whole-device
+/// `cuCtxSynchronize()` stall (`var-048`).
+fn free_cudnn_varena_ptrs_fenced(device: i32, ptrs: &[u64], streams: &[u64]) {
     if !ptrs.iter().any(|&p| p != 0) {
         return;
     }
-    synchronize_cudnn_device_context(device);
-    for &ptr in ptrs {
-        if ptr != 0 {
-            let _ = varena::working::free(device, ptr, 0);
+    if let Ok(mgr) = varena::GpuMemoryManager::open(device) {
+        let primary = streams.first().copied().unwrap_or(0);
+        for &ptr in ptrs {
+            if ptr != 0 {
+                for &extra in streams.iter().skip(1) {
+                    if extra != primary {
+                        let _ = mgr.record_stream_persistent(ptr, extra);
+                    }
+                }
+                let _ = mgr.free_persistent(ptr, primary);
+            }
         }
-    }
-    if trim {
-        let _ = varena::trim_working(device);
     }
 }
 
@@ -5786,6 +5832,7 @@ fn ensure_cudnn_varena_buffers(
             let need_ws = needed_ws > entry.workspace_cap;
             let need_conv = persistent_conv > entry.conv_scratch_cap;
             if !need_ws && !need_conv {
+                entry.record_stream(stream);
                 // SAFETY: `sidecar` keeps the loaded library alive; pointers remain live while locked.
                 let rc = unsafe {
                     set_ext(
@@ -5803,22 +5850,23 @@ fn ensure_cudnn_varena_buffers(
             (need_ws, need_conv)
         };
 
-        // Allocate OUTSIDE `CUDNN_VARENA_SCRATCH` so `varena::working::alloc` can invoke
-        // `CacheOwner` reclaim callbacks (`release_loaded_cudnn_scratch`) without deadlocking.
+        // Allocate OUTSIDE `CUDNN_VARENA_SCRATCH` so `GpuMemoryManager::reclaim` can invoke
+        // the registered `WarmCache` cuDNN scratch `ReclaimHook` without deadlocking.
+        let mgr = varena::GpuMemoryManager::open(dev).map_err(varena_bridge::map_varena_err)?;
         let new_ws = if need_ws_alloc {
             Some(
-                varena::working::alloc(dev, needed_ws, stream, None)
+                mgr.alloc_persistent(needed_ws, stream)
                     .map_err(varena_bridge::map_varena_err)?,
             )
         } else {
             None
         };
         let new_conv = if need_conv_alloc {
-            match varena::working::alloc(dev, persistent_conv, stream, None) {
+            match mgr.alloc_persistent(persistent_conv, stream) {
                 Ok(ptr) => Some(ptr),
                 Err(err) => {
                     if let Some(ws_ptr) = new_ws {
-                        let _ = varena::working::free(dev, ws_ptr, stream);
+                        let _ = mgr.free_persistent(ws_ptr, stream);
                     }
                     return Err(varena_bridge::map_varena_err(err));
                 }
@@ -5830,16 +5878,22 @@ fn ensure_cudnn_varena_buffers(
         // Install and bind under `CUDNN_VARENA_SCRATCH` so release paths cannot race with `set_ext`.
         let mut old_bound_ptrs = [0u64; 2];
         let mut unused_ptrs = [0u64; 2];
-        let (satisfied, rc) = {
+        let (satisfied, rc, prev_streams) = {
             let mut map = CUDNN_VARENA_SCRATCH
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let entry = map.entry(dev).or_default();
+            let mut prev_streams = entry.bound_streams.clone();
+            if !prev_streams.contains(&stream) {
+                prev_streams.push(stream);
+            }
+            let mut replaced_any = false;
             if let Some(ws_ptr) = new_ws {
                 if needed_ws > entry.workspace_cap {
                     old_bound_ptrs[0] = entry.workspace_ptr;
                     entry.workspace_ptr = ws_ptr;
                     entry.workspace_cap = needed_ws;
+                    replaced_any = true;
                 } else {
                     unused_ptrs[0] = ws_ptr;
                 }
@@ -5849,10 +5903,15 @@ fn ensure_cudnn_varena_buffers(
                     old_bound_ptrs[1] = entry.conv_scratch_ptr;
                     entry.conv_scratch_ptr = conv_ptr;
                     entry.conv_scratch_cap = persistent_conv;
+                    replaced_any = true;
                 } else {
                     unused_ptrs[1] = conv_ptr;
                 }
             }
+            if replaced_any {
+                entry.bound_streams.clear();
+            }
+            entry.record_stream(stream);
             // SAFETY: `sidecar` keeps the loaded library alive; `workspace_ptr` / `conv_scratch_ptr`
             // are owned `varena::working` device allocations (or 0/null) valid for recorded capacities.
             let rc = unsafe {
@@ -5865,17 +5924,18 @@ fn ensure_cudnn_varena_buffers(
                 )
             };
             let ok = entry.workspace_cap >= needed_ws && entry.conv_scratch_cap >= persistent_conv;
-            (ok, rc)
+            (ok, rc, prev_streams)
         };
 
         // Unused allocations were never exposed to the GPU and can be returned immediately.
         for ptr in unused_ptrs {
             if ptr != 0 {
-                let _ = varena::working::free(dev, ptr, stream);
+                let _ = mgr.free_persistent(ptr, stream);
             }
         }
-        // Previously bound buffers require a device context sync outside the mutex before free.
-        sync_and_free_cudnn_varena_ptrs(dev, &old_bound_ptrs, false);
+        // Previously bound buffers are freed stream-fenced on `prev_streams` with ZERO
+        // whole-device `ctx_synchronize()` stall (`var-048`).
+        free_cudnn_varena_ptrs_fenced(dev, &old_bound_ptrs, &prev_streams);
 
         check_cu("cudnn_set_external_workspace", rc)?;
         if satisfied {
@@ -6188,9 +6248,25 @@ fn prepare_cudnn_conv3d_with_varena(
     )
 }
 
+/// Advisory live cuDNN workspace + persistent NHWC scratch bytes held on `device`.
+pub fn cudnn_scratch_bytes(device: i32) -> usize {
+    let target_dev = if device >= 0 {
+        device
+    } else {
+        cudnn_current_device()
+    };
+    CUDNN_VARENA_SCRATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target_dev)
+        .map_or(0, |e| e.workspace_cap.saturating_add(e.conv_scratch_cap))
+}
+
 /// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
-/// `device` and return their `varena::working` backing buffers after synchronizing the device.
-pub fn release_loaded_cudnn_scratch(device: i32) {
+/// `device` and return their `PersistentPool` backing buffers strictly stream-fenced on the
+/// exact streams that used them (ZERO `cuCtxSynchronize()` stall, ZERO recursive `trim_fast()`,
+/// `var-048`), returning bytes released.
+pub fn release_loaded_cudnn_scratch_reporting(device: i32) -> usize {
     let target_dev = if device >= 0 {
         device
     } else {
@@ -6216,12 +6292,41 @@ pub fn release_loaded_cudnn_scratch(device: i32) {
     };
     drop(live);
     if let Some(entry) = prev {
-        sync_and_free_cudnn_varena_ptrs(
+        let freed = entry.workspace_cap.saturating_add(entry.conv_scratch_cap);
+        free_cudnn_varena_ptrs_fenced(
             target_dev,
             &[entry.workspace_ptr, entry.conv_scratch_ptr],
-            true,
+            &entry.bound_streams,
         );
+        freed
+    } else {
+        0
     }
+}
+
+/// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
+/// `device` and return their `PersistentPool` backing buffers stream-fenced (`var-048`).
+pub fn release_loaded_cudnn_scratch(device: i32) {
+    let _ = release_loaded_cudnn_scratch_reporting(device);
+}
+
+/// Register the process-wide cuDNN scratch `HookPriority::WarmCache` reclaim hook on `mgr` once
+/// per GPU ordinal so `GpuMemoryManager::reclaim()` releases cuDNN scratch ONLY in Rung 3
+/// (`IdleScratchAndEphemera`, AFTER cold weight eviction and with ZERO `ctx_synchronize()`,
+/// `var-048`).
+pub fn ensure_cudnn_reclaim_hook_registered(mgr: &Arc<varena::GpuMemoryManager>) {
+    static HOOKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::BTreeMap<i32, varena::HookGuard>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let dev = mgr.device_ordinal();
+    let mut map = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(dev).or_insert_with(|| {
+        mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+            format!("gpu{dev}:cudnn_scratch"),
+            varena::HookPriority::WarmCache,
+            move |_| release_loaded_cudnn_scratch_reporting(dev),
+        )))
+    });
 }
 
 /// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
@@ -6466,10 +6571,10 @@ impl StrassenKernelOps {
         };
         drop(live);
         if let Some(entry) = prev {
-            sync_and_free_cudnn_varena_ptrs(
+            free_cudnn_varena_ptrs_fenced(
                 target_dev,
                 &[entry.workspace_ptr, entry.conv_scratch_ptr],
-                true,
+                &entry.bound_streams,
             );
         }
         ok
@@ -13268,6 +13373,7 @@ pub mod varena_bridge {
                 // SAFETY: Primary context is live for `self.ctx`'s lifetime; push/pop balances cleanly.
                 let _ctx = unsafe { self.ctx.driver.ctx_push_current(self.ctx.context) };
                 if self.needs_stream_sync {
+                    // SAFETY: `self.ctx.copy_stream` is a live CUDA stream owned by `self.ctx` on the active context.
                     let _ = unsafe { self.ctx.driver.stream_synchronize(self.ctx.copy_stream) };
                     for slot in self.slots.iter_mut() {
                         slot.in_flight = false;
@@ -13277,9 +13383,11 @@ pub mod varena_bridge {
                     for slot in self.slots.iter_mut() {
                         if slot.in_flight {
                             if !synced_stream
+                                // SAFETY: `slot.done_event` is a valid CUDA event owned by `self.ctx` on the active context.
                                 && unsafe { self.ctx.driver.event_synchronize(slot.done_event) }
                                     .is_err()
                             {
+                                // SAFETY: `self.ctx.copy_stream` is a live CUDA stream owned by `self.ctx`.
                                 let _ = unsafe {
                                     self.ctx.driver.stream_synchronize(self.ctx.copy_stream)
                                 };
@@ -14317,6 +14425,20 @@ pub mod varena_bridge {
                 crate::cuda_errors::format_bytes_human(requested_bytes as u64),
                 crate::cuda_errors::format_bytes_human(available_bytes as u64)
             )),
+            varena::Error::ForeignMemoryPressure {
+                requested_bytes,
+                available_driver_bytes,
+                cap_remaining_bytes,
+                foreign_used_bytes,
+            } => Error::ForeignMemoryPressure {
+                requested_bytes,
+                available_driver_bytes,
+                cap_remaining_bytes,
+                foreign_used_bytes,
+            },
+            varena::Error::NcclPinned { va, bytes } => Error::Schedule(format!(
+                "refusing to unmap NCCL-registered range 0x{va:x} ({bytes} B) until deregistered"
+            )),
             varena::Error::InsufficientPhysicalVram {
                 required_bytes,
                 available_bytes,
@@ -14378,10 +14500,18 @@ pub mod varena_bridge {
 
     /// Release `pin` with a stream fence on `consumer_stream` so `varena` only waits on that
     /// stream if it later reclaims this region (zero context-join stall).
+    ///
+    /// If recording the CUDA fence fails, `varena` quarantines the region and poisons the device.
     pub fn release_pin_fenced(pin: varena::Pin, consumer_stream: StreamHandle) {
         let streams = [consumer_stream.as_u64()];
         // SAFETY: All GPU kernels referencing `pin` were submitted to `consumer_stream`.
-        let _region = unsafe { pin.into_fenced_region(&streams) };
+        if let Err(err) = unsafe { pin.try_into_fenced_region(&streams) } {
+            tracing::error!(
+                error = %err,
+                stream = consumer_stream.as_u64(),
+                "varena release_pin_fenced failed to record consumer CUDA event; region quarantined"
+            );
+        }
     }
 
     /// Commit a `varena::Fill` whose synchronous copies have already completed on the GPU.

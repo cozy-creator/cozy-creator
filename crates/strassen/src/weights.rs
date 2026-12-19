@@ -61,163 +61,16 @@ const FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024
 /// Environment variable overriding the process-wide pinned host-RAM cap in MiB (e.g. `4096` or `0`).
 pub const PINNED_HOST_BUDGET_ENV: &str = "COZY_PINNED_HOST_BUDGET_MIB";
 
-/// Process-wide atomic cap on page-locked (`cuMemHostAlloc`) host memory held by packed weight
-/// regions across ALL `WeightLoader`s and background prewarm tasks inside one `cozy-runtime`.
-///
-/// Prevents cycling across 8–10 cached models over multi-day operation from pinning 100+ GiB of
-/// non-swappable kernel RAM; once the cap is reached, callers gracefully fall back to pageable
-/// `Vec<u8>` / shared host bytes, and dropping any [`PinnedHostBuf`] atomically credits its exact
-/// byte count back via [`PinnedHostReservation`].
-#[derive(Debug)]
-pub struct GlobalPinnedHostBudget {
-    limit_bytes: usize,
-    used_bytes: AtomicUsize,
-}
+/// Process-wide atomic cap on page-locked (`cuMemHostAlloc`) host memory backed by
+/// [`varena::PinnedHostBudget`].
+pub use varena::host_cache::{
+    PinnedHostBudget as GlobalPinnedHostBudget, PinnedHostReservation,
+    compute_host_cache_limit_bytes as compute_default_pinned_host_budget_bytes,
+    global_pinned_host_budget, host_admission_allows as host_admission_allows_pin,
+    live_host_admission_allows as live_host_admission_allows_pin,
+};
 
-/// RAII reservation against a [`GlobalPinnedHostBudget`]. Dropping this guard atomically credits
-/// `bytes` back to the owning budget.
-#[derive(Debug)]
-pub struct PinnedHostReservation {
-    budget: Arc<GlobalPinnedHostBudget>,
-    bytes: usize,
-}
-
-impl PinnedHostReservation {
-    #[inline]
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-impl Drop for PinnedHostReservation {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.budget
-                .used_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
-}
-
-impl GlobalPinnedHostBudget {
-    /// Construct a budget with an explicit byte ceiling (useful for tests and scoped pools).
-    pub fn with_limit(limit_bytes: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit_bytes,
-            used_bytes: AtomicUsize::new(0),
-        })
-    }
-
-    #[inline]
-    pub fn limit_bytes(&self) -> usize {
-        self.limit_bytes
-    }
-
-    #[inline]
-    pub fn used_bytes(&self) -> usize {
-        self.used_bytes.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn remaining_bytes(&self) -> usize {
-        self.limit_bytes.saturating_sub(self.used_bytes())
-    }
-
-    /// Atomically reserve `bytes` from this budget if `used + bytes <= limit`.
-    ///
-    /// Returns `Some(PinnedHostReservation)` on success (which credits `bytes` back on `Drop`),
-    /// or `None` without modifying `used_bytes` when the cap would be exceeded.
-    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
-        if bytes == 0 {
-            return Some(PinnedHostReservation {
-                budget: Arc::clone(self),
-                bytes: 0,
-            });
-        }
-        let updated = self
-            .used_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let next = current.checked_add(bytes)?;
-                (next <= self.limit_bytes).then_some(next)
-            });
-        updated.ok().map(|_| PinnedHostReservation {
-            budget: Arc::clone(self),
-            bytes,
-        })
-    }
-
-    /// Atomically reserve `bytes` from this budget ONLY if BOTH `used + bytes <= limit` AND
-    /// `admission_bytes` (from `varena::ledger::host::admission`, which already excludes the
-    /// OS/cgroup reserve) leaves at least [`PINNED_HOST_SAFETY_FLOOR_BYTES`] free after pinning `bytes`.
-    pub fn try_reserve_admitted(
-        self: &Arc<Self>,
-        bytes: usize,
-        admission_bytes: i64,
-    ) -> Option<PinnedHostReservation> {
-        if !host_admission_allows_pin(admission_bytes, bytes) {
-            return None;
-        }
-        self.try_reserve(bytes)
-    }
-
-    /// Atomically reserve `bytes` from this budget ONLY if BOTH `used + bytes <= limit` AND live
-    /// `varena::ledger::host::admission(&varena::ledger::host::budget()) >= bytes + PINNED_HOST_SAFETY_FLOOR_BYTES`.
-    pub fn try_reserve_live(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
-        let now = varena::ledger::host::budget();
-        let admission = varena::ledger::host::admission(&now);
-        self.try_reserve_admitted(bytes, admission)
-    }
-
-    /// Atomically reserve `bytes` from BOTH this process budget AND the shared cross-process host
-    /// ledger (`varena::ledger::host::try_reserve_pin`; `RS-10`) so concurrent threads and sibling
-    /// processes (`cozy-runtime` + `cozy-llama`) cannot race past host RAM while calling
-    /// `cuMemHostAlloc`.
-    ///
-    /// Hold the returned `HostPinReservation` across `cuMemHostAlloc` and drop it once the kernel
-    /// accounts the pinned pages (or on allocation failure).
-    pub fn try_reserve_live_for_alloc(
-        self: &Arc<Self>,
-        bytes: usize,
-    ) -> Option<(PinnedHostReservation, varena::ledger::host::HostPinReservation)> {
-        let host_guard =
-            varena::ledger::host::try_reserve_pin(bytes as u64, PINNED_HOST_SAFETY_FLOOR_BYTES)?;
-        let Some(budget_guard) = self.try_reserve(bytes) else {
-            drop(host_guard);
-            return None;
-        };
-        Some((budget_guard, host_guard))
-    }
-}
-
-/// Pure check whether `admission_bytes` (from `varena::ledger::host::admission`, which already
-/// excludes the live OS/cgroup reserve) safely permits pinning `bytes` while preserving
-/// [`PINNED_HOST_SAFETY_FLOOR_BYTES`] of additional headroom.
-#[inline]
-pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
-    if bytes == 0 {
-        return true;
-    }
-    if admission_bytes == i64::MAX {
-        return true;
-    }
-    if admission_bytes <= 0 {
-        return false;
-    }
-    let needed = (bytes as u64).saturating_add(PINNED_HOST_SAFETY_FLOOR_BYTES);
-    (admission_bytes as u64) >= needed
-}
-
-/// Query live `varena::ledger::host::admission(&varena::ledger::host::budget())` and return `true`
-/// iff pinning `bytes` fits within live host admission headroom.
-#[inline]
-pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
-    let now = varena::ledger::host::budget();
-    let admission = varena::ledger::host::admission(&now);
-    host_admission_allows_pin(admission, bytes)
-}
-
-/// Parse `MemTotal:` in KiB from `/proc/meminfo`-formatted text and return total host RAM in bytes.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn parse_proc_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -226,72 +79,6 @@ fn parse_proc_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
         }
     }
     None
-}
-
-fn detect_host_ram_bytes() -> Option<u64> {
-    let host_budget = varena::ledger::host::budget();
-    if host_budget.total > 0
-        && let Ok(total) = u64::try_from(host_budget.total)
-    {
-        return Some(total);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_proc_meminfo_total_bytes(&raw)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-/// Compute the process-wide pinned host-RAM cap:
-/// 1. If `env_override_mib` parses as a non-negative integer MiB, use `mib * 1 MiB` (including `0`
-///    to disable pinned weight caching; production callers pass `None` — measured host RAM only).
-/// 2. Otherwise, if `host_ram_bytes` (`varena::ledger::host::budget().total`, fallback `/proc/meminfo`)
-///    is known, size safely to `min(70% of total, total.saturating_sub(os_floor))`, where
-///    `os_floor` is `8 GiB` on `>= 32 GiB` hosts and `4 GiB` on smaller hosts (`< 32 GiB`), so
-///    streamed transformer weights stay DMA-pinned in host RAM instead of falling back to
-///    single-threaded `pread` through 32 MiB staging buffers. Live `cuMemHostAlloc` calls remain
-///    independently guarded by `varena::ledger::host::admission`'s live OS/cgroup reserve
-///    (plus [`PINNED_HOST_SAFETY_FLOOR_BYTES`]).
-/// 3. Otherwise, fall back conservatively to `12 GiB`.
-pub fn compute_default_pinned_host_budget_bytes(
-    host_ram_bytes: Option<u64>,
-    env_override_mib: Option<&str>,
-) -> usize {
-    if let Some(raw) = env_override_mib
-        && let Ok(mib) = raw.trim().parse::<u64>()
-    {
-        let bytes = mib.saturating_mul(1024 * 1024);
-        return usize::try_from(bytes).unwrap_or(usize::MAX);
-    }
-    match host_ram_bytes {
-        Some(total) => {
-            let os_floor = if total >= PINNED_HOST_OS_FLOOR_THRESHOLD_BYTES {
-                PINNED_HOST_OS_FLOOR_STANDARD_BYTES
-            } else {
-                PINNED_HOST_OS_FLOOR_SMALL_BYTES
-            };
-            let pct70 = (u128::from(total) * u128::from(DEFAULT_PINNED_HOST_BUDGET_PCT)) / 100;
-            let headroom = u128::from(total.saturating_sub(os_floor));
-            let budgeted = pct70.min(headroom);
-            usize::try_from(budgeted).unwrap_or(usize::MAX)
-        }
-        None => FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES,
-    }
-}
-
-static GLOBAL_PINNED_HOST_BUDGET: OnceLock<Arc<GlobalPinnedHostBudget>> = OnceLock::new();
-
-/// Process-wide singleton pinned host-RAM budget shared across every `WeightLoader` and
-/// background prewarm task. Computed from measured host RAM only (no env override, `cr-365`).
-pub fn global_pinned_host_budget() -> &'static Arc<GlobalPinnedHostBudget> {
-    GLOBAL_PINNED_HOST_BUDGET.get_or_init(|| {
-        let limit = compute_default_pinned_host_budget_bytes(detect_host_ram_bytes(), None);
-        GlobalPinnedHostBudget::with_limit(limit)
-    })
 }
 
 /// Promotion policy for `DirectChunkSource`:
@@ -3284,7 +3071,7 @@ pub mod varena_bind {
     /// Model A enters CUDA graph capture.
     pub fn preupload_checkpoint_regions_async(
         runtime: &CudaBlockGraphRuntime,
-        device: &'static varena::Device,
+        device: &Arc<varena::GpuMemoryManager>,
         checkpoint: &Checkpoint,
         resolved: &ResolvedModelWeights,
         set_name: &str,
@@ -3594,7 +3381,7 @@ pub mod varena_bind {
         #[allow(clippy::too_many_arguments)]
         pub fn from_checkpoint_varena(
             runtime: &CudaBlockGraphRuntime,
-            device: &'static varena::Device,
+            device: &Arc<varena::GpuMemoryManager>,
             upload: Arc<VarenaUploadContext>,
             checkpoint: &Checkpoint,
             component: &str,
@@ -3675,7 +3462,7 @@ pub mod varena_bind {
                 stop_ahead: AtomicBool::new(false),
             });
             let region = device
-                .region_with_content_sha(alloc_len, source, Some(set_name), content_sha)
+                .weight_region(alloc_len, source, Some(set_name), content_sha)
                 .map_err(map_varena_err)?;
             let stable_va = region.ptr();
             Ok((
@@ -3696,7 +3483,7 @@ pub mod varena_bind {
         /// weights (matching `from_synthetic_standalone` bit-for-bit, with zero CPU work on refills).
         pub fn from_synthetic_varena(
             runtime: &CudaBlockGraphRuntime,
-            device: &'static varena::Device,
+            device: &Arc<varena::GpuMemoryManager>,
             upload: Arc<VarenaUploadContext>,
             layout: BlockRegionLayout,
             seed: u64,
@@ -3719,7 +3506,7 @@ pub mod varena_bind {
                 overrides,
             });
             let region = device
-                .region_in(alloc_len, source, Some(set_name))
+                .weight_region(alloc_len, source, Some(set_name), None)
                 .map_err(map_varena_err)?;
             let stable_va = region.ptr();
             Ok(Self {
@@ -3738,7 +3525,7 @@ pub mod varena_bind {
         #[allow(clippy::too_many_arguments)]
         pub fn from_host_bytes_varena(
             runtime: &CudaBlockGraphRuntime,
-            device: &'static varena::Device,
+            device: &Arc<varena::GpuMemoryManager>,
             upload: Arc<VarenaUploadContext>,
             layout: BlockRegionLayout,
             host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
@@ -3768,7 +3555,7 @@ pub mod varena_bind {
                 stop_ahead: AtomicBool::new(false),
             });
             let region = device
-                .region_in(alloc_len, source, Some(set_name))
+                .weight_region(alloc_len, source, Some(set_name), None)
                 .map_err(map_varena_err)?;
             let stable_va = region.ptr();
             Ok(Self {
@@ -3858,13 +3645,13 @@ pub mod varena_bind {
         /// (`pins > 0 && contents == Contents::Ready`).
         pub fn is_pinned_ready(&self) -> bool {
             let RegionBacking::Varena(region) = &self.backing;
-            region.is_pinned_ready()
+            region.state() == varena::RegionState::Pinned
         }
 
         /// Mark this region as high priority (kept resident ahead of streamed blocks).
         pub fn set_high(&self, high: bool) -> Result<()> {
             let RegionBacking::Varena(region) = &self.backing;
-            region.set_high(high).map_err(map_varena_err)?;
+            region.set_high(high);
             Ok(())
         }
 
@@ -3916,7 +3703,7 @@ pub mod varena_bind {
         pub fn begin_d2h_capture_pin(&self, copy_stream: StreamHandle) -> Option<ActiveRegionPin> {
             let handle = self.direct_pinned_capture.as_ref()?;
             let region = self.varena_region()?;
-            if !region.is_resident().unwrap_or(false) {
+            if !region.holds_contents() {
                 return None;
             }
             handle.suppress_fill.store(true, Ordering::Release);

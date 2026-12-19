@@ -4222,7 +4222,7 @@ impl SharedLlmClientCache {
             0
         };
 
-        let cuda_reclaimer = crate::vram_authority::CudaDeviceVramReclaimer::new(dev);
+        let cuda_reclaimer = crate::gpu_residency::CudaDeviceVramReclaimer::new(dev);
         let query_free = || cuda_reclaimer.query_free_bytes();
 
         let incoming_engines: Vec<Arc<strassen::engine::Engine>> = {
@@ -4252,7 +4252,7 @@ impl SharedLlmClientCache {
             acc.saturating_add(eng.unpinned_vmm_weight_vram_bytes())
         });
         let pinned_backing_available =
-            crate::vram_authority::pinned_host_backing_available_for_vmm(
+            crate::gpu_residency::pinned_host_backing_available_for_vmm(
                 total_incoming_vmm_bytes,
                 unpinned_incoming_vmm_bytes,
             );
@@ -7413,7 +7413,7 @@ fn connect_or_spawn_shared_llama(
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
-            crate::vram_authority::ensure_cuda_peer_headroom_for_llm_spawn(dev, |total_vram| {
+            crate::gpu_residency::ensure_cuda_peer_headroom_for_llm_spawn(dev, |total_vram| {
                 companion_llama_spawn_headroom_bytes(config, total_vram)
             });
         }
@@ -7559,7 +7559,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
-            crate::vram_authority::ensure_cuda_peer_headroom_for_llm_spawn(dev, |total_vram| {
+            crate::gpu_residency::ensure_cuda_peer_headroom_for_llm_spawn(dev, |total_vram| {
                 companion_llama_spawn_headroom_bytes(config, total_vram)
             });
         }

@@ -149,7 +149,7 @@ pub(crate) struct ActiveCaptureState {
     pub(crate) segment_cursors: Vec<usize>,
     pub(crate) recoverable_capture_err: Option<Error>,
     #[cfg(feature = "cuda")]
-    pub(crate) varena_guard: Option<varena::GlobalCaptureGuard>,
+    pub(crate) varena_guard: Option<varena::CaptureGuard>,
     #[cfg(test)]
     pub(crate) fail_finish_for_test: Option<(String, bool)>,
     #[cfg(test)]

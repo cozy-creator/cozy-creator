@@ -1,42 +1,88 @@
-//! Process-local CUDA memory. TensorFS supplies weight bytes; [`working`] supplies ordinary
-//! allocations and prepared graph pools alongside stable-address weight residency.
-//!
-//! Every foreign storage must retain its [`Pin`] until the final alias is destroyed. Raw addresses
-//! are not ownership. Kernels may finish after the final storage disappears, so reclamation joins
-//! the primary CUDA context before unmapping unless every pin was released by a native integration
-//! after checked completion, or with last-consumer events on its declared streams, which reclaim
-//! waits on instead. Capture/replay roots retain pins for their lifetime by default.
-//! Allocation paths import no GPU memory and invoke no Python callbacks. The optional Linux
-//! `ledger` module coordinates host metadata only; it performs no CUDA or allocator work.
+//! Single-authority GPU memory manager (`varena::GpuMemoryManager`) with 2 MiB VMM physical
+//! slabs, fixed-VA `ScratchArena`, `PersistentPool`, `ReclaimHook`s, ONE 4-rung `reclaim()`
+//! ladder, deterministic 4-regime `select_regime()`, and unified SHA-256 LRU `PinnedHostCache`.
 #![deny(unsafe_code)]
 
-/// Pure-CPU cross-process GPU and host memory ledger (available without `cuda`).
+/// Typed `varena` errors and result alias.
+pub mod error;
+pub use error::{Error, Result};
+
+/// Pure-CPU host-RAM budget & legacy cross-process ledger (available without `cuda`).
 pub mod ledger;
 
-/// Content-addressed physical VRAM & host-RAM slab deduplication keyed by immutable TensorFS
-/// chunk SHA-256 (`#4301`, Part 2 of `#4300`).
+/// Content-addressed SHA-256 physical VRAM & host-RAM slab deduplication.
 pub mod chunk_slab;
 
-/// Apple Silicon Metal unified-memory buffer pool (`MTLResourceStorageModeShared`) with
-/// working-set budgeting and content-addressed SHA-256 deduplication.
+/// Unified SHA-256 LRU pinned host-RAM cache bounded by `min(70% RAM, RAM - os_floor)` and
+/// live `MemAvailable`/cgroup admission.
+pub mod host_cache;
+pub use host_cache::{
+    HostCachePayload, PinnedHostBudget, PinnedHostCache, PinnedHostCacheStats,
+    PinnedHostReservation, compute_host_cache_limit_bytes, detect_total_host_ram_bytes,
+    global_pinned_host_budget, global_pinned_host_cache, host_admission_allows,
+    live_host_admission_allows,
+};
+
+/// Deterministic 4-regime execution selector (`FullResident` / `DoubleBuffered` / `SingleBlock` /
+/// `TiledFallback`) and physical-fit check.
+pub mod regime;
+pub use regime::{
+    ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
+    PhysicalFloor, RegimeDecision, RegimeInput, check_physical_fit_against,
+    measured_usable_vram_bytes, select_regime,
+};
+
+/// External VRAM reclaim hook registry (`HookPriority::{ZeroCost, WarmCache, LastResort}`).
+pub mod hooks;
+pub use hooks::{FnReclaimHook, HookGuard, HookPriority, ReclaimHook};
+
+/// Apple Silicon Metal unified-memory buffer pool (`MTLResourceStorageModeShared`).
 #[cfg(feature = "metal")]
 pub mod metal;
 
-/// CUDA virtual-memory residency and declarative memory-authority facade.
+/// CUDA VMM hardware backend + CPU mock backend.
 #[cfg(feature = "cuda")]
-mod cuda_vmm;
-
+pub mod backend;
 #[cfg(feature = "cuda")]
-pub use cuda_vmm::*;
-
-#[cfg(feature = "cuda")]
-#[allow(unused_imports)]
-pub(crate) use cuda_vmm::{
-    AllocationFailure, AllocationResult, Completion, Contents, DEVICES, Entry, Gate, MAX_DEVICES,
-    PROCESS, Packs, PlanPhase, Preparation, ReclaimReason, async_fill, check_process,
-    check_process_pid, consumer_streams, cuda, enter_retirement, fence, gate, gpu, host_admit,
-    next_identity, poison, reclaim, reclaim_completed, retirement, taking_room, tensor_consumers,
+pub use backend::{
+    SLAB_GRANULARITY, VmmBackend, format_cuda_uuid, query_nvml_free_bytes, query_nvml_total_bytes,
 };
 
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub(crate) use cuda_vmm::cooperative;
+/// Fixed-VA 2 MiB VMM scratch arena per lane.
+#[cfg(feature = "cuda")]
+pub mod scratch;
+#[cfg(feature = "cuda")]
+pub use scratch::{
+    DEFAULT_SCRATCH_WINDOW_BYTES, ScratchArena, ScratchFreezeGuard, ScratchUseGuard,
+};
+
+/// 2 MiB VMM size-classed & dedicated persistent pool with stream-fenced `drop_on_stream`.
+#[cfg(feature = "cuda")]
+pub mod persistent;
+#[cfg(feature = "cuda")]
+pub use persistent::{PersistentPoolStats, SIZE_CLASSES};
+
+/// 2 MiB VMM weight regions, 3-state machine (`Unmapped | Mapped | Pinned`), `Source`, `Pin`,
+/// `Fill`, async `FillSession`, and Belady `LoopPlan`.
+#[cfg(feature = "cuda")]
+pub mod weights;
+#[cfg(feature = "cuda")]
+pub use weights::{
+    Fill, FillDestination, FillOwners, FillResource, FillRetirement, FillSession, FillTicket,
+    LoopPlan, Pin, Region, RegionClass, RegionState, Source, WeightRegion,
+};
+
+/// Single-authority per-GPU `GpuMemoryManager`, 4-rung `reclaim()`, capture/replay guards,
+/// `OwnerHandle`, and `AdaptiveOp`.
+#[cfg(feature = "cuda")]
+pub mod manager;
+#[cfg(feature = "cuda")]
+pub use manager::{
+    AdaptiveOp, CaptureGuard, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
+    OwnerHandle, ReclaimProtect, ReclaimProtectGuard, ReclaimReport, ReclaimRung, RegionId,
+    ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats, nvml_process_used_bytes,
+    run_adaptive,
+};
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests;

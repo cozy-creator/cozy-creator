@@ -943,7 +943,7 @@ pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
 pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
     engine.release_ephemeral_buffers();
     let _ = engine.trim_device_graph_mempool();
-    let _ = crate::vram_authority::trim_working_slabs(engine.device_ordinal());
+    let _ = crate::gpu_residency::trim_gpu_fast(engine.device_ordinal());
 }
 
 /// Staged pre-VAE-decode / OOM-retry VRAM reclaim that avoids evicting warm `cozy-llama` TEs
@@ -970,9 +970,9 @@ pub(crate) fn reclaim_vram_for_vae_decode(
         let dev = engine.device_ordinal();
         if dev >= 0 {
             if force_llm {
-                let _ = crate::vram_authority::reclaim_device_vram(dev);
+                let _ = crate::gpu_residency::reclaim_device_vram(dev);
             } else {
-                let _ = crate::vram_authority::ensure_free_vram(dev, min_free_bytes);
+                let _ = crate::gpu_residency::ensure_free_vram(dev, min_free_bytes);
             }
             if !force_llm
                 && let Some(free) = query_engine_free_vram(engine)

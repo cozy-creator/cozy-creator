@@ -258,21 +258,38 @@ impl CachedClique {
 /// multi-GPU jobs on 4–8 GPU boxes never accumulate unbounded NCCL peer buffers & proxy threads.
 const MAX_CACHED_CLIQUES: usize = 4;
 
+/// Hard upper bound on simultaneously live NCCL communicators per GPU (`var-047`).
+const DEFAULT_MAX_LIVE_CLIQUES_PER_GPU: usize = 2;
+
 /// Process-wide LRU-bounded cache of live NCCL cliques keyed by sorted logical device ordinals.
 ///
-/// Enforces at most one idle cached clique per GPU ordinal (evicting any idle overlapping clique
-/// when a GPU joins a different width) and a global cap of [`MAX_CACHED_CLIQUES`] (`cr-396` UL-6).
-#[derive(Default)]
+/// Enforces:
+/// - Evicting idle overlapping cliques (`active_runs == 0`) when a GPU joins a different width,
+/// - A per-GPU hard bound on simultaneously live cliques (`max_live_per_gpu`, rejecting cleanly
+///   when all live communicators on a GPU are actively in use, `var-047`), and
+/// - A global LRU cap of [`MAX_CACHED_CLIQUES`] (`cr-396` UL-6).
 pub struct NcclCliqueCache {
     cliques: Mutex<BTreeMap<Vec<i32>, Arc<CachedClique>>>,
     lru_clock: AtomicU64,
+    max_live_per_gpu: usize,
+}
+
+impl Default for NcclCliqueCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NcclCliqueCache {
     pub fn new() -> Self {
+        Self::with_max_live_per_gpu(DEFAULT_MAX_LIVE_CLIQUES_PER_GPU)
+    }
+
+    pub fn with_max_live_per_gpu(max_live_per_gpu: usize) -> Self {
         Self {
             cliques: Mutex::new(BTreeMap::new()),
             lru_clock: AtomicU64::new(1),
+            max_live_per_gpu: max_live_per_gpu.max(1),
         }
     }
 
@@ -337,6 +354,23 @@ impl NcclCliqueCache {
             for k in overlapping_keys {
                 if let Some(old) = map.remove(&k) {
                     evicted.push(old);
+                }
+            }
+            // Enforce per-GPU live communicator bound (`var-047`): if all overlapping cliques on
+            // any target GPU are actively in use and already at `max_live_per_gpu`, reject loudly
+            // before spawning another communicator!
+            for &dev in &sorted {
+                let live_on_dev = map
+                    .iter()
+                    .filter(|(k, c)| !c.is_poisoned() && k.contains(&dev))
+                    .count();
+                if live_on_dev >= self.max_live_per_gpu {
+                    // Put back nothing — any idle overlapping cliques were already removed above,
+                    // so `live_on_dev >= max_live_per_gpu` means all are actively in use.
+                    return Err(Error::Config(format!(
+                        "GPU {dev} already has {live_on_dev} active NCCL cliques (max {} per GPU); wait for an active gang to complete before creating another communicator",
+                        self.max_live_per_gpu
+                    )));
                 }
             }
             // Enforce global LRU cap across idle cliques.
@@ -1501,7 +1535,7 @@ impl MultiRankWarmCache {
             }
         }
         if evicted_any {
-            let _ = crate::vram_authority::reclaim_after_eviction(device);
+            let _ = crate::gpu_residency::reclaim_after_eviction(device);
         }
         target
     }
@@ -1542,8 +1576,7 @@ impl MultiRankWarmCache {
             }
         }
         if demoted_any {
-            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
-            let _ = crate::vram_authority::trim_working_slabs(device);
+            let _ = crate::gpu_residency::trim_gpu_fast(device);
         }
         demoted_any
     }
@@ -1562,9 +1595,9 @@ impl MultiRankWarmCache {
             return false;
         }
         if required_free_bytes > 0
-            && let Some(raw_free) = crate::vram_authority::query_cuda_free_vram_bytes(device)
+            && let Some(raw_free) = crate::gpu_residency::query_cuda_free_vram_bytes(device)
         {
-            let eff_free = crate::vram_authority::effective_free_vram_bytes(
+            let eff_free = crate::gpu_residency::effective_free_vram_bytes(
                 raw_free,
                 physical_total_bytes,
                 software_cap_bytes,
@@ -1928,5 +1961,37 @@ mod tests {
         drop(guard);
         assert!(saw_cancel.load(Ordering::Acquire));
         assert_eq!(finished.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn nccl_clique_cache_rejects_when_all_per_gpu_live_cliques_are_active() {
+        let cache = NcclCliqueCache::with_max_live_per_gpu(1);
+        let active_clique = Arc::new(CachedClique {
+            devices: vec![0, 1],
+            groups: vec![
+                ProcessGroup::simulated_cpu(2, 0).unwrap(),
+                ProcessGroup::simulated_cpu(2, 1).unwrap(),
+            ],
+            poisoned: AtomicBool::new(false),
+            active_runs: AtomicUsize::new(1),
+            last_used: AtomicU64::new(1),
+        });
+        cache
+            .cliques
+            .lock()
+            .unwrap()
+            .insert(vec![0, 1], Arc::clone(&active_clique));
+
+        // Acquiring a different gang [0, 2] while [0, 1] is actively running on GPU 0 (limit=1)
+        // MUST reject cleanly without evicting the active clique!
+        let err = cache
+            .acquire(&[0, 2])
+            .err()
+            .expect("busy GPU at max_live_per_gpu must reject");
+        assert!(
+            err.to_string().contains("active NCCL cliques (max 1 per GPU)"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(cache.cliques.lock().unwrap().len(), 1);
     }
 }

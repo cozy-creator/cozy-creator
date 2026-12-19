@@ -35,7 +35,7 @@ use crate::te_placement::{
     TeGpuTopologyPolicy, TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
 };
 use crate::ulysses_runtime::UlyssesRuntime;
-use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier};
+use crate::gpu_residency::{ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::SharedFlux2VaeCache;
@@ -531,12 +531,10 @@ struct DaemonDefaultPreLlmVramHost {
 
 impl PreLlmVramHost for DaemonDefaultPreLlmVramHost {
     fn trim_ephemeral_pools(&self, device: i32) -> u64 {
-        let Some(node) = self.node_state.upgrade() else {
+        let Some(_node) = self.node_state.upgrade() else {
             return 0;
         };
-        node.vram_authority()
-            .device(device)
-            .map_or(0, |ctx| ctx.trim_all_idle_ephemeral_pools())
+        crate::gpu_residency::trim_gpu_fast(device)
     }
 
     fn demote_idle_siblings_until(&self, device: i32, should_stop: &dyn Fn() -> bool) -> usize {
@@ -1147,14 +1145,12 @@ impl NodeDaemonState {
             report.demoted_vram_bytes = report.demoted_vram_bytes.saturating_add(freed);
         }
 
-        // 2. Trim idle registered ephemeral pools (cuDNN scratch, CUDA graph mempool, VMM scratch,
-        //    shared Flux2 VAE cache) on every target GPU.
+        // 2. Trim Rung-1 idle slabs & registered ZeroCost hooks (cuDNN, graph mempool, scratch)
+        //    directly through `varena::GpuMemoryManager` on every target GPU.
         for &gpu_id in &gpus {
-            if let Some(ctx) = self.vram_authority.device(gpu_id) {
-                report.trimmed_ephemeral_bytes = report
-                    .trimmed_ephemeral_bytes
-                    .saturating_add(ctx.trim_all_idle_ephemeral_pools());
-            }
+            report.trimmed_ephemeral_bytes = report
+                .trimmed_ephemeral_bytes
+                .saturating_add(crate::gpu_residency::trim_gpu_fast(gpu_id));
         }
 
         // 3. Reclaim idle parent-owned `cozy-llama` sidecars on target GPUs via RPC.
@@ -1379,9 +1375,7 @@ impl NodeDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vram_authority::{
-        EphemeralPoolKind, EphemeralVramPool, ModelVramRecord, TrackedEphemeralPool,
-    };
+    use crate::gpu_residency::ModelVramRecord;
     use std::sync::Barrier;
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -1482,21 +1476,6 @@ mod tests {
             last_used_seq: 1,
             active_leases: 0,
         });
-        let scratch0 = Arc::new(TrackedEphemeralPool::new(
-            "gpu0:vmm_scratch",
-            EphemeralPoolKind::VmmScratchPool,
-            0,
-            2 * GIB,
-        ));
-        let scratch1 = Arc::new(TrackedEphemeralPool::new(
-            "gpu1:vmm_scratch",
-            EphemeralPoolKind::VmmScratchPool,
-            1,
-            2 * GIB,
-        ));
-        gpu0.register_ephemeral_pool(scratch0.clone());
-        gpu1.register_ephemeral_pool(scratch1.clone());
-
         let node = NodeDaemonState::with_authority(Arc::clone(&authority), &[0, 1]);
         let lane0 = node.allocate_lane_id();
         let lane1 = node.allocate_lane_id();
@@ -1656,10 +1635,6 @@ mod tests {
         // Zero leaked VRAM reservations across both GPUs!
         assert_eq!(gpu0.snapshot().reserved_vram_bytes, 0);
         assert_eq!(gpu1.snapshot().reserved_vram_bytes, 0);
-        assert_eq!(scratch0.trim_count(), 3);
-        assert_eq!(scratch1.trim_count(), 3);
-        assert_eq!(scratch0.live_vram_bytes(), 0);
-        assert_eq!(scratch1.live_vram_bytes(), 0);
     }
 
     #[test]

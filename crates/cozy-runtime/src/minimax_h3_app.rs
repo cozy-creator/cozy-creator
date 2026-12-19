@@ -2779,7 +2779,7 @@ fn load_or_take_h3_follower_runner(
     .with_flag("trunk", trunk_name);
     let (cached, evicted_dev) = slot.take_matching_or_evict(&follower_key);
     if let Some(ev) = evicted_dev {
-        let _ = crate::vram_authority::reclaim_after_eviction(ev);
+        let _ = crate::gpu_residency::reclaim_after_eviction(ev);
     }
     let (f_engine, f_pipeline, f_adapters, f_turbo) = match cached {
         Some(FollowerDitRunner::MinimaxH3 {
@@ -9605,7 +9605,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
         // First trim ONLY non-graph-invalidating mempool & working slabs so warm DiT CUDA graphs
         // (`warm_ref2va_graph` + `lora_cache`) survive intact across consecutive invokes!
         let _ = engine.trim_device_graph_mempool();
-        let _ = crate::vram_authority::trim_working_slabs(engine.device_ordinal());
+        let _ = crate::gpu_residency::trim_gpu_fast(engine.device_ordinal());
         free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(free_vram);
         effective_free = free_vram.saturating_add(pipeline_scratch_avail);
         if effective_free < min_tiled_bytes {

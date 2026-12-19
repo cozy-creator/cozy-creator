@@ -3085,9 +3085,12 @@ impl ExecutorServer {
         let (device_free_bytes, device_total_bytes) = self
             .varena
             .as_ref()
-            .and_then(|v| v.room(self.engine_config.main_gpu).ok())
-            .map_or((None, None), |r| {
-                (Some(r.free as i64), Some(r.capacity as i64))
+            .and_then(|v| v.stats(self.engine_config.main_gpu).ok())
+            .map_or((None, None), |st| {
+                (
+                    Some(st.free_bytes as i64),
+                    Some(st.usable_capacity_bytes as i64),
+                )
             });
         #[cfg(not(feature = "cuda"))]
         let (device_free_bytes, device_total_bytes) = (None, None);
