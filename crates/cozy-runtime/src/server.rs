@@ -8,14 +8,16 @@
 //! executing real `flux-2` and `sdxl` inference pipelines with live progress frames, PNG spool
 //! artifacts, and canonical `result.canonical` + SHA-256 `ResultRef` output.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+#[cfg(feature = "cuda")]
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 pub use executor_api::{
@@ -25,7 +27,7 @@ pub use executor_api::{
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
     Output, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef, StagePhase,
-    SEALED_ENV_NAMES,
+    SubstepProgress, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -58,7 +60,7 @@ use crate::worker_state::WorkerState;
 use crate::orbit_plugin::OrbitRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
     LlmMemorySource, ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority,
@@ -664,15 +666,7 @@ impl crate::llm_client::PreLlmVramHost for WorkerPreLlmVramHost {
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSidecarVramDonor> {
-    Arc::new(LlmSidecarVramDonor {
-        device,
-        slot: Arc::clone(&cache.slot),
-        warm_resident_tes: Arc::clone(&cache.warm_resident_tes),
-        in_flight: Arc::clone(&cache.in_flight),
-        child_pid: Arc::clone(&cache.child_pid),
-        shared_daemon: Arc::clone(&cache.shared_daemon),
-        last_memory_snapshot: Arc::clone(&cache.last_memory_snapshot),
-    })
+    Arc::new(LlmSidecarVramDonor::new(cache, device, None))
 }
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
@@ -684,13 +678,61 @@ struct LlmSidecarVramDonor {
     warm_resident_tes: Arc<Mutex<Vec<WarmLoadedTeEntry>>>,
     in_flight: Arc<AtomicU32>,
     child_pid: Arc<AtomicU32>,
+    loaded_vram_bytes: Arc<AtomicU64>,
     shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
     last_memory_snapshot: Arc<Mutex<Option<LlmMemorySnapshot>>>,
+    device_residency: Option<Arc<crate::gpu_residency::GpuDeviceResidency>>,
+    #[cfg(feature = "cuda")]
+    varena_mgr: Option<Weak<varena::GpuMemoryManager>>,
 }
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 impl LlmSidecarVramDonor {
+    fn new(
+        cache: &SharedLlmClientCache,
+        device: i32,
+        device_residency: Option<Arc<crate::gpu_residency::GpuDeviceResidency>>,
+    ) -> Self {
+        Self {
+            device,
+            slot: Arc::clone(&cache.slot),
+            warm_resident_tes: Arc::clone(&cache.warm_resident_tes),
+            in_flight: Arc::clone(&cache.in_flight),
+            child_pid: Arc::clone(&cache.child_pid),
+            loaded_vram_bytes: Arc::clone(&cache.loaded_vram_bytes),
+            shared_daemon: Arc::clone(&cache.shared_daemon),
+            last_memory_snapshot: Arc::clone(&cache.last_memory_snapshot),
+            device_residency,
+            #[cfg(feature = "cuda")]
+            varena_mgr: None,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn with_varena_mgr(mut self, mgr: Weak<varena::GpuMemoryManager>) -> Self {
+        self.varena_mgr = Some(mgr);
+        self
+    }
+
+    #[cfg(feature = "cuda")]
+    fn reconcile_external_vram(&self, residual_vram: u64) -> u64 {
+        let mgr = self
+            .varena_mgr
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .or_else(|| varena::GpuMemoryManager::get(self.device));
+        if let Some(mgr) = mgr {
+            crate::gpu_residency::reconcile_varena_external_llm_charge(&mgr, residual_vram)
+        } else {
+            0
+        }
+    }
+
     fn record_rpc_snapshot(&self, snap: Option<LlmMemorySnapshot>) {
+        let residual_vram = snap
+            .as_ref()
+            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+            .unwrap_or(0);
         if snap
             .as_ref()
             .is_none_or(|s| s.loaded_constructions == 0)
@@ -700,10 +742,25 @@ impl LlmSidecarVramDonor {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
         }
+        self.loaded_vram_bytes
+            .store(residual_vram, Ordering::Release);
         *self
             .last_memory_snapshot
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = snap;
+            .unwrap_or_else(|e| e.into_inner()) = snap.clone();
+        // Immediately reconcile `GpuDeviceResidency` and `varena`'s single-authority
+        // `ExternalVramKind::InProcessLlmGrant` charge so `varena::reserve_vram_with_reclaim_on_stream`'s
+        // immediate post-reclaim retry observes the freed headroom rather than stale accounting.
+        if let Some(ref ctx) = self.device_residency {
+            let in_flight = self.in_flight.load(Ordering::Acquire) > 0;
+            if let Some(ref s) = snap {
+                ctx.update_llm_from_rpc_snapshot(s, in_flight);
+            } else {
+                ctx.update_llm_residency(LlmSidecarResidency::default());
+            }
+        }
+        #[cfg(feature = "cuda")]
+        let _ = self.reconcile_external_vram(residual_vram);
     }
 
     fn rpc_vram_bytes(&self) -> Option<u64> {
@@ -823,6 +880,15 @@ impl varena::ReclaimHook for LlmSidecarVramDonor {
         if self.should_short_circuit_reclaim_with_probe(wanted_bytes, |pid| {
             varena::nvml_process_used_bytes(self.device, pid)
         }) {
+            if wanted_bytes > 0
+                && self.in_flight.load(Ordering::Acquire) == 0
+                && self.rpc_vram_bytes() == Some(0)
+            {
+                let released = self.reconcile_external_vram(0);
+                if released > 0 {
+                    return usize::try_from(released).unwrap_or(usize::MAX);
+                }
+            }
             return 0;
         }
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -895,6 +961,11 @@ impl varena::ReclaimHook for LlmSidecarVramDonor {
                 {
                     terminated = terminate_shared_daemon_pid(pid, Some(&ep));
                     after_nvml = varena::nvml_process_used_bytes(self.device, pid);
+                }
+                if terminated {
+                    self.record_rpc_snapshot(None);
+                } else if unload_ok {
+                    self.record_rpc_snapshot(after_rpc.clone());
                 }
                 let free_final = varena::device_free_bytes(self.device);
                 let freed = match (
@@ -1013,7 +1084,9 @@ impl varena::ReclaimHook for LlmSidecarVramDonor {
                     self.child_pid.store(pid, Ordering::Release);
                     *restore = Some(client);
                 }
-                return 0;
+                drop(restore);
+                let released = self.reconcile_external_vram(0);
+                return usize::try_from(released).unwrap_or(usize::MAX);
             }
             // A sibling process reloaded > 1.5 GiB into the shared daemon since our cached snapshot;
             // discard the stale 0 B RPC baseline so `freed` accounts from NVML / free-VRAM delta.
@@ -2118,6 +2191,10 @@ impl ExecutorSession {
                 ModelNeedRelay(Some(Arc::clone(&active_fetcher) as Arc<dyn ObjectFetcher>));
         }
         let mut prewarm_llm_client = config.llm_client.clone();
+        prewarm_llm_client.gpu_memory_limit = effective_llm_gpu_memory_limit(
+            prewarm_llm_client.gpu_memory_limit,
+            config.explicit_vram_cap_bytes,
+        );
         prewarm_llm_client.model_need_relay = ModelNeedRelay(None);
         prewarm_llm_client.stage_memo = crate::stage_memo::StageMemoHandle(None);
         let prewarm_ctx = PrewarmRuntimeContext {
@@ -2372,7 +2449,10 @@ impl ExecutorSession {
                         &mgr,
                         self.shared_flux2_vae.clone(),
                     );
-                    let llm_guard = mgr.register_hook(make_llm_vram_donor(&dev_llm, device));
+                    let llm_guard = mgr.register_hook(Arc::new(
+                        LlmSidecarVramDonor::new(&dev_llm, device, Some(Arc::clone(&ctx)))
+                            .with_varena_mgr(Arc::downgrade(&mgr)),
+                    ));
                     self.reclaim_hooks
                         .insert(device, vec![vae_guard, llm_guard]);
                 }
@@ -2514,8 +2594,18 @@ impl ExecutorSession {
         })
     }
 
+    /// Build the effective `LlmClientConfig` for this session with the active VRAM cap
+    /// (`Start.gpu_memory_limit` / `Start.display_limit` / `Invoke.display_limit` / `--vram-gib`)
+    /// propagated into `gpu_memory_limit` (`GV-82`).
+    fn effective_llm_client_config(&self) -> LlmClientConfig {
+        let mut cfg = self.config.llm_client.clone();
+        cfg.gpu_memory_limit =
+            effective_llm_gpu_memory_limit(cfg.gpu_memory_limit, self.vram_cap_bytes);
+        cfg
+    }
+
     fn sync_prewarm_context(&self) {
-        let mut prewarm_llm_client = self.config.llm_client.clone();
+        let mut prewarm_llm_client = self.effective_llm_client_config();
         // Background prewarm runs outside `engine`'s `DeviceExecutor::exchange`, so it must stay
         // strictly offline and never issue `Request::ModelNeed` frames while engine is idle.
         prewarm_llm_client.model_need_relay = ModelNeedRelay(None);
@@ -5195,6 +5285,8 @@ impl ExecutorSession {
             let _ = dev_llm.reclaim_idle_if_above(dev, SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, false);
             if let Some(snap) = dev_llm.last_memory_snapshot() {
                 gpu_ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+            } else {
+                gpu_ctx.update_llm_residency(LlmSidecarResidency::default());
             }
         };
 
@@ -6186,6 +6278,7 @@ impl ExecutorSession {
             prewarm: Arc::clone(&self.prewarm),
             construction: invoke.construction.clone(),
         };
+        let _stage_step_clock_guard = StageStepClockGuard(invoke.request_id.clone());
         // Uniformly relieve GPU VRAM pressure across ALL GPU sizes (24 GB, 32 GB, 80 GB, 141 GB,
         // 192 GB) using `GpuMemoryAuthority` and the incoming construction's actual
         // `verified_peak_vram()` + safety headroom vs. live `cuMemGetInfo_v2` free VRAM — with
@@ -6248,7 +6341,7 @@ impl ExecutorSession {
         let sidecar_override = self.config.sidecar_path.clone();
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
-        let llm_client_cfg = self.config.llm_client.clone();
+        let llm_client_cfg = self.effective_llm_client_config();
         let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
@@ -6742,6 +6835,16 @@ fn llm_construction_name(
         crate::llm_client::llm_construction_key_for_weights(fp, component)
     } else {
         crate::llm_client::llm_construction_key(snapshot, component)
+    }
+}
+
+fn effective_llm_gpu_memory_limit(
+    base: Option<u64>,
+    vram_cap_bytes: Option<u64>,
+) -> Option<u64> {
+    match (base.filter(|&n| n > 0), vram_cap_bytes.filter(|&n| n > 0)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -8184,6 +8287,97 @@ fn require_orbit_orb360_lora_path(
     })
 }
 
+#[derive(Debug, Clone)]
+struct StageStepClock {
+    stage: String,
+    step_started_at: Instant,
+    heartbeat_emitted: bool,
+    substep_done: u64,
+}
+
+const MAX_STAGE_STEP_CLOCK_ENTRIES: usize = 64;
+
+fn stage_step_clocks() -> &'static Mutex<HashMap<String, StageStepClock>> {
+    static CLOCKS: OnceLock<Mutex<HashMap<String, StageStepClock>>> = OnceLock::new();
+    CLOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StageStepClockGuard(String);
+
+impl Drop for StageStepClockGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            stage_step_clocks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+}
+
+fn record_stage_transition(request_id: &str, stage: &str, allow_same_stage_heartbeat: bool) -> Option<u64> {
+    if request_id.is_empty() {
+        return None;
+    }
+    let mut map = stage_step_clocks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if allow_same_stage_heartbeat
+        && let Some(entry) = map.get_mut(request_id)
+        && entry.stage == stage
+    {
+        entry.heartbeat_emitted = true;
+        entry.substep_done = entry.substep_done.saturating_add(1);
+        return Some(entry.substep_done);
+    }
+    if map.len() >= MAX_STAGE_STEP_CLOCK_ENTRIES && !map.contains_key(request_id) {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.step_started_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        request_id.to_owned(),
+        StageStepClock {
+            stage: stage.to_owned(),
+            step_started_at: Instant::now(),
+            heartbeat_emitted: false,
+            substep_done: 0,
+        },
+    );
+    None
+}
+
+fn resolve_step_ms_for_progress(request_id: &str, stage: &str, reported_step_ms: f64) -> f64 {
+    if request_id.is_empty() {
+        return reported_step_ms;
+    }
+    let mut map = stage_step_clocks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(request_id) else {
+        return reported_step_ms;
+    };
+    if entry.stage != stage {
+        return reported_step_ms;
+    }
+    let now = Instant::now();
+    let effective = if entry.heartbeat_emitted {
+        now.saturating_duration_since(entry.step_started_at)
+            .as_secs_f64()
+            * 1000.0
+    } else {
+        reported_step_ms
+    };
+    entry.step_started_at = now;
+    entry.heartbeat_emitted = false;
+    entry.substep_done = 0;
+    effective
+}
+
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with an explicit typed
 /// [`StagePhase`] (`cl-1443` — zero substring matching).
 pub fn send_stage_frame_with_phase<W: Write + ?Sized>(
@@ -8192,6 +8386,7 @@ pub fn send_stage_frame_with_phase<W: Write + ?Sized>(
     stage: &str,
     phase: StagePhase,
 ) -> io::Result<()> {
+    let _ = record_stage_transition(request_id, stage, false);
     let frame = Frame {
         event: Some(Event::Progress),
         kind: Kind::Progress,
@@ -8209,11 +8404,40 @@ pub fn send_stage_frame_with_phase<W: Write + ?Sized>(
 /// used to surface GPU weight loading, prompt encoding, and reference encoding sub-stages cleanly.
 /// Callers in peak-VRAM decode phases MUST call [`send_stage_frame_with_phase`] with
 /// [`StagePhase::PeakDecode`] (zero `"vae"`/`"decod"` substring guessing, `cl-1443`).
+///
+/// Repeated calls with the identical `(request_id, stage)` during slow streaming steps (e.g.
+/// 6 GiB 50-block MiniMax-H3 `forward_striped`, `GV-82`) emit a pure empty-stage `SubstepProgress`
+/// liveness heartbeat so `busy_without_progress` resets without altering `completed/total` steps
+/// or truncating per-step `step_ms` / `step_steady_ms` ETA math.
 pub fn send_stage_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
 ) -> io::Result<()> {
+    if let Some(substep_done) = record_stage_transition(request_id, stage, true) {
+        let frame = Frame {
+            event: Some(Event::Progress),
+            kind: Kind::Progress,
+            request_id: request_id.to_owned(),
+            stage: String::new(),
+            phase: (stage == "denoising").then_some(StagePhase::Denoise),
+            substep: Some(SubstepProgress {
+                kind: if stage == "denoising" {
+                    "block"
+                } else {
+                    "heartbeat"
+                }
+                .to_owned(),
+                done: substep_done,
+                total: 0,
+                pages_streamed: 0,
+            }),
+            step_ms: Some(0.0),
+            advance: 0,
+            ..Frame::default()
+        };
+        return write_frame(writer, &frame);
+    }
     let frame = Frame {
         event: Some(Event::Progress),
         kind: Kind::Progress,
@@ -8237,6 +8461,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
     step_ms: f64,
     advance: u64,
 ) -> io::Result<()> {
+    let effective_step_ms = resolve_step_ms_for_progress(request_id, stage, step_ms);
     let stage_fraction = if total > 0 {
         (position as f64 / total as f64).clamp(0.0, 1.0)
     } else {
@@ -8251,7 +8476,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         position: Some(position),
         total: Some(total),
         stage_fraction: Some(stage_fraction),
-        step_ms: Some(step_ms),
+        step_ms: Some(effective_step_ms),
         advance,
         ..Frame::default()
     };
@@ -17149,5 +17374,401 @@ mod tests {
             ResidencyPolicy::StrictOffline
         ));
         assert!(opened_offline[0].1.read("transformer", "lora.weight").is_err());
+    }
+
+    #[test]
+    fn start_gpu_memory_limit_propagates_to_effective_llm_client_config() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let six_gib = 6 * gib;
+        let four_gib = 4 * gib;
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(16 * gib));
+
+        assert_eq!(session.effective_llm_client_config().gpu_memory_limit, None);
+
+        let reply = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax-h3".into(),
+                package_interface: PathBuf::new(),
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(six_gib),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            }))
+            .unwrap();
+        assert!(reply.ok, "Start refused: {}", reply.detail);
+        assert_eq!(
+            session.effective_llm_client_config().gpu_memory_limit,
+            Some(six_gib)
+        );
+        let resolved = resolve_llm_client_config(
+            &session.effective_llm_client_config(),
+            "cuda:0",
+            "minimax-h3",
+            None,
+            None,
+        );
+        assert_eq!(resolved.gpu_memory_limit, Some(six_gib));
+
+        // Tighter per-invoke `display_limit` clamps the effective LLM VRAM limit further.
+        session.apply_invoke_display_limit(&[four_gib], &[0]);
+        assert_eq!(
+            session.effective_llm_client_config().gpu_memory_limit,
+            Some(four_gib)
+        );
+        // Clearing per-invoke `display_limit` restores `Start.gpu_memory_limit`.
+        session.apply_invoke_display_limit(&[], &[0]);
+        assert_eq!(
+            session.effective_llm_client_config().gpu_memory_limit,
+            Some(six_gib)
+        );
+    }
+
+    #[test]
+    fn repeated_denoising_stage_emits_substep_heartbeat_without_truncating_step_ms() {
+        let req_id = "req-h3-striped-heartbeat-test";
+        let _guard = StageStepClockGuard(req_id.to_owned());
+        let mut wire = Vec::<u8>::new();
+
+        // 1. Initial transition into `"denoising"` emits a normal stage frame.
+        send_stage_frame(&mut wire, req_id, "denoising").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // 2. Repeated `"denoising"` calls (emitted per striped DiT block) emit pure
+        //    empty-stage `SubstepProgress` heartbeats with `advance == 0` and no `position`.
+        send_stage_frame(&mut wire, req_id, "denoising").unwrap();
+        send_stage_frame(&mut wire, req_id, "denoising").unwrap();
+
+        // 3. Final step completion reports a tiny post-heartbeat delta (`0.1 ms`), which
+        //    `send_progress_frame` restores to the full step wall-clock (`>= 20 ms`).
+        send_progress_frame(&mut wire, req_id, "denoising", 1, 4, 0.1, 1).unwrap();
+
+        let mut cursor = std::io::Cursor::new(wire);
+        let f_stage: Frame =
+            serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
+        let f_hb1: Frame =
+            serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
+        let f_hb2: Frame =
+            serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
+        let f_step: Frame =
+            serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
+        assert!(read_frame(&mut cursor).unwrap().is_none());
+
+        assert_eq!(f_stage.event, Some(Event::Progress));
+        assert_eq!(f_stage.stage, "denoising");
+        assert!(f_stage.substep.is_none());
+
+        for (idx, hb) in [(1u64, f_hb1), (2u64, f_hb2)] {
+            assert_eq!(hb.event, Some(Event::Progress));
+            assert_eq!(hb.kind, Kind::Progress);
+            assert!(hb.stage.is_empty(), "heartbeat must keep stage empty so calls.rs preserves step UI");
+            assert_eq!(hb.advance, 0);
+            assert_eq!(hb.position, None);
+            assert_eq!(hb.total, None);
+            assert_eq!(hb.phase, Some(StagePhase::Denoise));
+            let sub = hb.substep.expect("heartbeat must include SubstepProgress");
+            assert_eq!(sub.kind, "block");
+            assert_eq!(sub.done, idx);
+        }
+
+        assert_eq!(f_step.event, Some(Event::Progress));
+        assert_eq!(f_step.stage, "denoising");
+        assert_eq!(f_step.position, Some(1));
+        assert_eq!(f_step.total, Some(4));
+        assert_eq!(f_step.advance, 1);
+        assert!(
+            f_step.step_ms.unwrap_or(0.0) >= 20.0,
+            "step_ms must reflect full step duration across heartbeats, got {:?}",
+            f_step.step_ms
+        );
+    }
+
+    #[test]
+    fn llm_donor_reclaim_reconciles_residency_and_live_vram_immediately() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let authority = GpuMemoryAuthority::new();
+        let ctx = authority.get_or_create_device(0, 16 * GIB);
+        ctx.set_software_vram_cap(Some(6 * GIB));
+
+        let cache = SharedLlmClientCache::new();
+        let te = WarmLoadedTeEntry {
+            snapshot: PathBuf::from("sha256:te-reclaim"),
+            component: Some("text_encoder".into()),
+            weights_fingerprint: Some("fp-reclaim".into()),
+        };
+        let loaded_snap = LlmMemorySnapshot {
+            device: Some(0),
+            vram_live_bytes: Some(4 * GIB),
+            loaded_constructions: 1,
+            resident_weight_bytes: 4 * GIB,
+            ..Default::default()
+        };
+        cache.record_warm_resident_te(Some(te.clone()), 4, Some(&loaded_snap));
+        cache.record_memory_snapshot(Some(loaded_snap.clone()));
+        ctx.update_llm_from_rpc_snapshot(&loaded_snap, false);
+        assert_eq!(cache.live_vram_bytes(), 4 * GIB);
+        assert_eq!(ctx.llm_residency().vram_bytes, 4 * GIB);
+        assert_eq!(ctx.snapshot().llm_sidecar_vram_bytes, 4 * GIB);
+
+        let donor = Arc::new(LlmSidecarVramDonor::new(&cache, 0, Some(Arc::clone(&ctx))));
+
+        // 1. Soft TE unload to host RAM (`Map(Level::Ram)`): immediately zeroes live VRAM,
+        //    `GpuDeviceResidency`, and `warm_resident_tes`.
+        donor.record_rpc_snapshot(Some(LlmMemorySnapshot {
+            device: Some(0),
+            vram_live_bytes: Some(0),
+            loaded_constructions: 0,
+            resident_weight_bytes: 0,
+            ..Default::default()
+        }));
+        assert_eq!(cache.live_vram_bytes(), 0);
+        assert_eq!(ctx.llm_residency().vram_bytes, 0);
+        assert_eq!(ctx.snapshot().llm_sidecar_vram_bytes, 0);
+        assert!(!cache.has_loaded_text_encoder(
+            Path::new("sha256:te-reclaim"),
+            "text_encoder",
+            Some("fp-reclaim")
+        ));
+
+        // 2. Hard teardown/kill (`None`): also clears live VRAM and `GpuDeviceResidency`.
+        cache.record_warm_resident_te(Some(te), 4, Some(&loaded_snap));
+        cache.record_memory_snapshot(Some(loaded_snap.clone()));
+        ctx.update_llm_from_rpc_snapshot(&loaded_snap, false);
+        assert_eq!(ctx.llm_residency().vram_bytes, 4 * GIB);
+
+        donor.record_rpc_snapshot(None);
+        assert_eq!(cache.live_vram_bytes(), 0);
+        assert_eq!(ctx.llm_residency().vram_bytes, 0);
+        assert_eq!(ctx.snapshot().llm_sidecar_vram_bytes, 0);
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn llm_donor_reclaim_clears_varena_external_charge_for_retry_allocation() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CpuTestVmmBackend {
+            total: usize,
+            used: AtomicUsize,
+            next_va: AtomicU64,
+            next_handle: AtomicU64,
+            handles: Mutex<HashMap<u64, usize>>,
+        }
+
+        impl CpuTestVmmBackend {
+            fn new(total: usize) -> Self {
+                Self {
+                    total,
+                    used: AtomicUsize::new(0),
+                    next_va: AtomicU64::new(0x1000_0000_0000),
+                    next_handle: AtomicU64::new(1),
+                    handles: Mutex::new(HashMap::new()),
+                }
+            }
+        }
+
+        impl varena::VmmBackend for CpuTestVmmBackend {
+            fn device_ordinal(&self) -> i32 {
+                0
+            }
+            fn granularity(&self) -> usize {
+                varena::SLAB_GRANULARITY
+            }
+            fn nvml_free_at_open(&self) -> usize {
+                self.total
+            }
+            fn measured_ctx_overhead(&self) -> usize {
+                0
+            }
+            fn reserve_va(&self, bytes: usize) -> varena::Result<u64> {
+                Ok(self.next_va.fetch_add(bytes as u64, Ordering::AcqRel))
+            }
+            fn free_va(&self, _va: u64, _bytes: usize) -> varena::Result<()> {
+                Ok(())
+            }
+            fn create_physical(&self, bytes: usize) -> varena::Result<u64> {
+                let prev = self.used.fetch_add(bytes, Ordering::AcqRel);
+                if prev + bytes > self.total {
+                    self.used.fetch_sub(bytes, Ordering::AcqRel);
+                    return Err(varena::Error::Exhausted {
+                        requested_bytes: bytes,
+                        available_bytes: self.total.saturating_sub(prev),
+                    });
+                }
+                let h = self.next_handle.fetch_add(1, Ordering::AcqRel);
+                self.handles.lock().unwrap().insert(h, bytes);
+                Ok(h)
+            }
+            fn map(&self, _va: u64, _bytes: usize, _handle: u64) -> varena::Result<()> {
+                Ok(())
+            }
+            fn unmap(&self, _va: u64, _bytes: usize) -> varena::Result<()> {
+                Ok(())
+            }
+            fn release_physical(&self, handle: u64) -> varena::Result<()> {
+                if let Some(bytes) = self.handles.lock().unwrap().remove(&handle) {
+                    self.used.fetch_sub(bytes, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            fn record_event(&self, _stream: u64) -> varena::Result<u64> {
+                Ok(1)
+            }
+            fn query_event(&self, _event: u64) -> varena::Result<bool> {
+                Ok(true)
+            }
+            fn sync_event(&self, _event: u64) -> varena::Result<()> {
+                Ok(())
+            }
+            fn destroy_event(&self, _event: u64) -> varena::Result<()> {
+                Ok(())
+            }
+            fn stream_wait_event(&self, _stream: u64, _event: u64) -> varena::Result<()> {
+                Ok(())
+            }
+            fn stream_is_capturing(&self, _stream: u64) -> varena::Result<bool> {
+                Ok(false)
+            }
+            fn ctx_synchronize(&self) -> varena::Result<()> {
+                Ok(())
+            }
+            fn copy_dtoh_sync(
+                &self,
+                _dst: &mut [u8],
+                _src_va: u64,
+                _stream: u64,
+            ) -> varena::Result<()> {
+                Ok(())
+            }
+            fn copy_htod_sync(
+                &self,
+                _dst_va: u64,
+                _src: &[u8],
+                _stream: u64,
+            ) -> varena::Result<()> {
+                Ok(())
+            }
+            fn memset_async(
+                &self,
+                _dst_va: u64,
+                _value: u8,
+                _bytes: usize,
+                _stream: u64,
+            ) -> varena::Result<()> {
+                Ok(())
+            }
+            fn mem_info(&self) -> varena::Result<(usize, usize)> {
+                let used = self.used.load(Ordering::Acquire);
+                Ok((self.total.saturating_sub(used), self.total))
+            }
+            fn nvml_free_bytes(&self) -> Option<u64> {
+                let used = self.used.load(Ordering::Acquire);
+                Some(self.total.saturating_sub(used) as u64)
+            }
+            fn nvml_process_used_bytes(&self, _pid: u32) -> Option<u64> {
+                None
+            }
+            fn device_graph_mem_trim(&self) -> varena::Result<()> {
+                Ok(())
+            }
+        }
+
+        const GIB: usize = 1024 * 1024 * 1024;
+        const GIB_U64: u64 = GIB as u64;
+
+        // 1. Simulate a 6 GiB VRAM cap with 4 GiB charged to `InProcessLlmGrant` (`cozy-llama` TE).
+        //    Allocating 3 GiB triggers `reserve_vram_with_reclaim_on_stream` -> Rung-4 reclaim hook ->
+        //    `donor.record_rpc_snapshot(Some(zero_snap))` MUST immediately clear `InProcessLlmGrant`
+        //    so `try_reserve_vram_no_reclaim_on_stream` succeeds on the immediate retry!
+        let backend = Arc::new(CpuTestVmmBackend::new(16 * GIB));
+        let mgr = varena::GpuMemoryManager::with_backend_and_reserve(backend, 0);
+        mgr.set_vram_cap(Some(6 * GIB));
+
+        let authority = GpuMemoryAuthority::new();
+        let ctx = authority.get_or_create_device(0, 16 * GIB_U64);
+        ctx.set_software_vram_cap(Some(6 * GIB_U64));
+        let cache = SharedLlmClientCache::new();
+        let loaded_snap = LlmMemorySnapshot {
+            device: Some(0),
+            vram_live_bytes: Some(4 * GIB_U64),
+            loaded_constructions: 1,
+            resident_weight_bytes: 4 * GIB_U64,
+            ..Default::default()
+        };
+        cache.record_memory_snapshot(Some(loaded_snap.clone()));
+        ctx.update_llm_from_rpc_snapshot(&loaded_snap, false);
+        mgr.debit_external_vram(varena::ExternalVramKind::InProcessLlmGrant, 0, 4 * GIB_U64);
+        assert_eq!(
+            mgr.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant),
+            4 * GIB_U64
+        );
+        assert_eq!(mgr.free_bytes(), 2 * GIB);
+
+        let donor = Arc::new(
+            LlmSidecarVramDonor::new(&cache, 0, Some(Arc::clone(&ctx)))
+                .with_varena_mgr(Arc::downgrade(&mgr)),
+        );
+        let donor_for_hook = Arc::clone(&donor);
+        let _hook_guard = mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+            "test-cozy-llama-te-reclaim",
+            varena::HookPriority::LastResort,
+            move |_target| {
+                donor_for_hook.record_rpc_snapshot(Some(LlmMemorySnapshot {
+                    device: Some(0),
+                    vram_live_bytes: Some(0),
+                    loaded_constructions: 0,
+                    resident_weight_bytes: 0,
+                    ..Default::default()
+                }));
+                4 * GIB
+            },
+        )));
+
+        let ptr = mgr
+            .alloc_persistent(3 * GIB, 0)
+            .expect("post-reclaim retry must succeed once external LLM grant charge is cleared");
+        assert_ne!(ptr, 0);
+        assert_eq!(
+            mgr.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant),
+            0,
+            "external InProcessLlmGrant charge must drop to 0 immediately after TE reclaim"
+        );
+        assert_eq!(ctx.llm_residency().vram_bytes, 0);
+        assert_eq!(cache.live_vram_bytes(), 0);
+
+        // 2. Also verify hard-teardown `record_rpc_snapshot(None)` clears `InProcessLlmGrant`,
+        //    and verify the real `LlmSidecarVramDonor` `ReclaimHook::reclaim` clears any stale
+        //    external grant charge when `rpc_vram_bytes == Some(0)`.
+        let mgr2 =
+            varena::GpuMemoryManager::with_backend_and_reserve(Arc::new(CpuTestVmmBackend::new(16 * GIB)), 0);
+        mgr2.set_vram_cap(Some(6 * GIB));
+        mgr2.debit_external_vram(varena::ExternalVramKind::InProcessLlmGrant, 0, 4 * GIB_U64);
+        let donor2 = Arc::new(
+            LlmSidecarVramDonor::new(&cache, 0, Some(Arc::clone(&ctx)))
+                .with_varena_mgr(Arc::downgrade(&mgr2)),
+        );
+        let _donor2_guard = mgr2.register_hook(Arc::clone(&donor2) as Arc<dyn varena::ReclaimHook>);
+        let ptr2 = mgr2
+            .alloc_persistent(3 * GIB, 0)
+            .expect("real LlmSidecarVramDonor must clear stale external grant when rpc_vram_bytes == Some(0)");
+        assert_ne!(ptr2, 0);
+        assert_eq!(
+            mgr2.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant),
+            0
+        );
+
+        mgr2.debit_external_vram(varena::ExternalVramKind::InProcessLlmGrant, 0, 2 * GIB_U64);
+        donor2.record_rpc_snapshot(None);
+        assert_eq!(
+            mgr2.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant),
+            0
+        );
     }
 }

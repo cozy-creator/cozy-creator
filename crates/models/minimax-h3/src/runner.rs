@@ -7,8 +7,8 @@
 //! Ulysses SP inside `nn::Attention`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{
@@ -48,6 +48,55 @@ use crate::{H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, KeyframeAnchor, MinimaxH3Varian
 // ============================================================================
 // Precision Policy & Ulysses Topology Helpers
 // ============================================================================
+
+/// Maximum elapsed wall time inside a single slow low-VRAM striped DiT block before emitting an
+/// early mid-block liveness heartbeat (`GV-82`). Fast blocks emit once on block completion.
+const H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Sub-step DiT block progress metadata emitted during low-VRAM activation striping
+/// (`forward_striped`) so hosts can emit liveness heartbeats well inside the 30 s
+/// `busy_without_progress` window without altering completed-step counts or `step_ms` ETA math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3BlockProgress {
+    /// Zero-based diffusion step index (`0..total_steps`).
+    pub step_idx: usize,
+    /// Total diffusion steps in this denoising pass.
+    pub total_steps: usize,
+    /// Zero-based DiT block index (`0..total_blocks`).
+    pub block_idx: usize,
+    /// Total DiT blocks in the model (typically 50).
+    pub total_blocks: usize,
+}
+
+/// Extended MiniMax-H3 progress callback adding per-block liveness heartbeats during slow
+/// low-VRAM striped execution (`forward_striped`, `GV-82`).
+pub trait H3ProgressCallback: RunCallbacks {
+    /// Called during `forward_striped` (never during CUDA Graph capture) after each DiT block
+    /// completes (and mid-block if a single block runs longer than 10 s).
+    fn on_block_progress(&mut self, _progress: H3BlockProgress) {}
+}
+
+struct RunCallbacksAdapter<'a>(&'a mut dyn RunCallbacks);
+
+impl RunCallbacks for RunCallbacksAdapter<'_> {
+    fn on_progress(&mut self, step: usize, total_steps: usize, sigma: f64) {
+        self.0.on_progress(step, total_steps, sigma);
+    }
+
+    fn on_preview(&mut self, step: usize, preview: &Tensor) {
+        self.0.on_preview(step, preview);
+    }
+
+    fn cancel_token(&self) -> Arc<AtomicBool> {
+        self.0.cancel_token()
+    }
+
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        self.0.yield_gate()
+    }
+}
+
+impl H3ProgressCallback for RunCallbacksAdapter<'_> {}
 
 /// Parse `--lane auto|bf16|int8|fp8|nvfp4` into a standard `strassen::adapter::QuantPolicy`.
 pub fn parse_quant_policy(raw: &str) -> Result<QuantPolicy> {
@@ -913,6 +962,7 @@ impl MinimaxH3Block {
         self.forward(
             ctx,
             idx,
+            idx + 1,
             step_idx,
             total_steps,
             global_seq_len,
@@ -924,6 +974,7 @@ impl MinimaxH3Block {
             chunk_rows,
             None,
             stripe,
+            None,
         )
     }
 
@@ -1024,6 +1075,7 @@ impl MinimaxH3Block {
         &self,
         ctx: &mut StepCtx,
         idx: usize,
+        total_blocks: usize,
         step_idx: usize,
         total_steps: usize,
         global_seq_len: usize,
@@ -1033,6 +1085,7 @@ impl MinimaxH3Block {
         rope: &RopeTable,
         segments: &[PackedSegment],
         stripe: H3ActivationStripeConfig,
+        mut on_block_progress: Option<&mut dyn FnMut(H3BlockProgress)>,
     ) -> strassen::Result<()> {
         let s_r = packed_hidden.dim(0)?;
         if s_r == 0 {
@@ -1042,7 +1095,8 @@ impl MinimaxH3Block {
         stripe
             .validate(heads)
             .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        if stripe.host_stage_attn_out && ctx.is_capturing() {
+        let capturing = ctx.is_capturing();
+        if stripe.host_stage_attn_out && capturing {
             return Err(strassen::Error::Schedule(
                 "MiniMax-H3 host-staged striped attention cannot run inside CUDA Graph capture; disable StepGraph when low-VRAM activation striping is active"
                     .into(),
@@ -1054,6 +1108,13 @@ impl MinimaxH3Block {
         let head_group = stripe.head_group_size.clamp(1, heads);
         let is_exact_layer =
             crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, ctx.attn_policy());
+        let block_progress = H3BlockProgress {
+            step_idx,
+            total_steps,
+            block_idx: idx,
+            total_blocks,
+        };
+        let mut last_heartbeat = Instant::now();
 
         enum StripedAttnAccum {
             Host(Vec<u8>),
@@ -1070,6 +1131,7 @@ impl MinimaxH3Block {
             // Phase 1: Head-group striped K/V + query-chunked native SDPA.
             let mut h_start = 0usize;
             while h_start < heads {
+                s.check_cancelled()?;
                 let h_g = (heads - h_start).min(head_group);
                 let group_attn = Attention::new(h_g, hd);
                 s.scope(|s_grp| {
@@ -1194,6 +1256,13 @@ impl MinimaxH3Block {
                     })
                 })?;
                 h_start += h_g;
+                if !capturing
+                    && last_heartbeat.elapsed() >= H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL
+                    && let Some(cb) = on_block_progress.as_deref_mut()
+                {
+                    cb(block_progress);
+                    last_heartbeat = Instant::now();
+                }
             }
 
             // Phase 2: All `k_grp`/`v_grp` buffers are now freed. Stream assembled `attn_out`
@@ -1237,7 +1306,13 @@ impl MinimaxH3Block {
                     )
                 })
             })
-        })
+        })?;
+        if !capturing
+            && let Some(cb) = on_block_progress
+        {
+            cb(block_progress);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1245,6 +1320,7 @@ impl MinimaxH3Block {
         &self,
         ctx: &mut StepCtx,
         idx: usize,
+        total_blocks: usize,
         step_idx: usize,
         total_steps: usize,
         global_seq_len: usize,
@@ -1256,6 +1332,7 @@ impl MinimaxH3Block {
         chunk_rows: usize,
         ulysses_bufs: Option<&UlyssesAttnBuffers>,
         stripe: Option<H3ActivationStripeConfig>,
+        on_block_progress: Option<&mut dyn FnMut(H3BlockProgress)>,
     ) -> strassen::Result<()> {
         if ulysses_bufs.is_none()
             && let Some(sc) = stripe
@@ -1263,6 +1340,7 @@ impl MinimaxH3Block {
             return self.forward_striped(
                 ctx,
                 idx,
+                total_blocks,
                 step_idx,
                 total_steps,
                 global_seq_len,
@@ -1272,6 +1350,7 @@ impl MinimaxH3Block {
                 rope,
                 segments,
                 sc,
+                on_block_progress,
             );
         }
         let s_r = packed_hidden.dim(0)?;
@@ -2281,6 +2360,35 @@ impl MinimaxH3Pipeline {
         attn_policy: AttentionPolicy,
         cb: &mut dyn RunCallbacks,
     ) -> strassen::Result<(Tensor, Tensor, Vec<f64>, strassen::ctx::StepTelemetry, usize)> {
+        let mut adapter = RunCallbacksAdapter(cb);
+        self.denoise_with_progress(
+            geom,
+            schedule,
+            video_latent_bf16,
+            audio_latent_bf16,
+            prompt_embeds_bf16,
+            cond_video_bf16,
+            quant_policy,
+            attn_policy,
+            &mut adapter,
+        )
+    }
+
+    /// Execute a full multi-step joint Audio+Video denoising pass with optional per-block
+    /// progress/heartbeat callbacks during low-VRAM activation striping (`GV-82`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_with_progress(
+        &mut self,
+        geom: &H3SequenceGeometry,
+        schedule: &H3DualSchedule,
+        video_latent_bf16: &[u8],
+        audio_latent_bf16: &[u8],
+        prompt_embeds_bf16: &[u8],
+        cond_video_bf16: Option<&[u8]>,
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn H3ProgressCallback,
+    ) -> strassen::Result<(Tensor, Tensor, Vec<f64>, strassen::ctx::StepTelemetry, usize)> {
         let cfg = self.weights.config.clone();
         let h = cfg.hidden_size as usize;
         let v_dim = cfg.video_patch_dim() as usize;
@@ -2602,6 +2710,7 @@ impl MinimaxH3Pipeline {
             if let Some(ref ub) = ulysses_bufs {
                 ub.live_step.store(step_idx, Ordering::Release);
             }
+            let total_blocks = cfg.num_layers as usize;
             self.weights.blocks.for_each_with_geometry(
                 &mut ctx,
                 gh,
@@ -2611,9 +2720,13 @@ impl MinimaxH3Pipeline {
                         Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
                         None => None,
                     };
+                    let mut on_block = |progress: H3BlockProgress| {
+                        cb.on_block_progress(progress);
+                    };
                     blk.forward(
                         c,
                         idx,
+                        total_blocks,
                         step_idx,
                         num_steps,
                         geom.total_tokens,
@@ -2625,6 +2738,7 @@ impl MinimaxH3Pipeline {
                         eff_chunk,
                         ulysses_bufs.as_ref(),
                         eff_stripe,
+                        Some(&mut on_block),
                     )
                 },
             )?;
@@ -2755,12 +2869,37 @@ impl MinimaxH3Pipeline {
     pub fn denoise_ref2va(
         &mut self,
         plan: &mut Ref2VaPackedPlan,
-        mut clips: Option<&mut ClipRows>,
+        clips: Option<&mut ClipRows>,
         schedule: &H3DualSchedule,
         prompt_embeds_bf16: &[u8],
         quant_policy: QuantPolicy,
         attn_policy: AttentionPolicy,
         cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<Ref2VaDenoiseOutput> {
+        let mut adapter = RunCallbacksAdapter(cb);
+        self.denoise_ref2va_with_progress(
+            plan,
+            clips,
+            schedule,
+            prompt_embeds_bf16,
+            quant_policy,
+            attn_policy,
+            &mut adapter,
+        )
+    }
+
+    /// Execute `denoise_ref2va` with optional per-block progress/heartbeat callbacks during
+    /// low-VRAM activation striping (`GV-82`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_ref2va_with_progress(
+        &mut self,
+        plan: &mut Ref2VaPackedPlan,
+        mut clips: Option<&mut ClipRows>,
+        schedule: &H3DualSchedule,
+        prompt_embeds_bf16: &[u8],
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn H3ProgressCallback,
     ) -> strassen::Result<Ref2VaDenoiseOutput> {
         let cfg = self.weights.config.clone();
         let h = cfg.hidden_size as usize;
@@ -3491,6 +3630,7 @@ impl MinimaxH3Pipeline {
                     ub.live_step.store(step_idx, Ordering::Release);
                 }
                 let active_graph = warm.graphs.active_mut(regime);
+                let total_blocks = cfg.num_layers as usize;
                 self.weights.blocks.for_each_with_geometry(
                     &mut ctx,
                     gh,
@@ -3500,9 +3640,13 @@ impl MinimaxH3Pipeline {
                             Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
                             None => None,
                         };
+                        let mut on_block = |progress: H3BlockProgress| {
+                            cb.on_block_progress(progress);
+                        };
                         blk.forward(
                             c,
                             idx,
+                            total_blocks,
                             step_idx,
                             num_steps,
                             global_seq,
@@ -3514,6 +3658,7 @@ impl MinimaxH3Pipeline {
                             stage.eff_chunk,
                             ulysses_bufs_ref,
                             eff_stripe,
+                            Some(&mut on_block),
                         )
                     },
                 )?;
@@ -5483,5 +5628,103 @@ mod tests {
                 "striped audio parity exceeded 1e-4 for {sc:?}: max_a_diff={max_a_diff}"
             );
         }
+    }
+
+    #[test]
+    fn forward_striped_invokes_per_block_progress_heartbeat_across_all_blocks() {
+        use std::sync::atomic::AtomicBool;
+
+        struct RecordingH3Callbacks {
+            cancel: Arc<AtomicBool>,
+            step_events: Vec<(usize, usize)>,
+            block_events: Vec<H3BlockProgress>,
+        }
+
+        impl RunCallbacks for RecordingH3Callbacks {
+            fn on_progress(&mut self, step: usize, total_steps: usize, _sigma: f64) {
+                self.step_events.push((step, total_steps));
+            }
+
+            fn cancel_token(&self) -> Arc<AtomicBool> {
+                Arc::clone(&self.cancel)
+            }
+        }
+
+        impl H3ProgressCallback for RecordingH3Callbacks {
+            fn on_block_progress(&mut self, progress: H3BlockProgress) {
+                self.block_events.push(progress);
+            }
+        }
+
+        let mut cfg = mini_h3_config();
+        cfg.num_layers = 3;
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 404);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        let geom = H3SequenceGeometry::build(64, 64, 22, 4, Vec::new()).unwrap();
+        let schedule = H3DualSchedule::build(2, false).unwrap();
+        let v_in =
+            deterministic_bf16_vec(11, geom.target_video_tokens * cfg.video_patch_dim() as usize, 0.3);
+        let a_in =
+            deterministic_bf16_vec(22, geom.audio_tokens * cfg.audio_in_channels as usize, 0.3);
+        let p_in = deterministic_bf16_vec(33, geom.text_tokens * cfg.text_dim as usize, 0.25);
+
+        let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false)
+            .with_activation_striping(Some(H3ActivationStripeConfig {
+                query_chunk_tokens: 13,
+                head_group_size: 2,
+                ffn_chunk_tokens: 11,
+                host_stage_attn_out: true,
+            }));
+        let mut cb = RecordingH3Callbacks {
+            cancel: Arc::new(AtomicBool::new(false)),
+            step_events: Vec::new(),
+            block_events: Vec::new(),
+        };
+        pipe.denoise_with_progress(
+            &geom,
+            &schedule,
+            &v_in,
+            &a_in,
+            &p_in,
+            None,
+            QuantPolicy::force_bf16(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        )
+        .unwrap();
+
+        assert_eq!(cb.step_events, vec![(1, 2), (2, 2)]);
+        let expected_blocks = vec![
+            H3BlockProgress { step_idx: 0, total_steps: 2, block_idx: 0, total_blocks: 3 },
+            H3BlockProgress { step_idx: 0, total_steps: 2, block_idx: 1, total_blocks: 3 },
+            H3BlockProgress { step_idx: 0, total_steps: 2, block_idx: 2, total_blocks: 3 },
+            H3BlockProgress { step_idx: 1, total_steps: 2, block_idx: 0, total_blocks: 3 },
+            H3BlockProgress { step_idx: 1, total_steps: 2, block_idx: 1, total_blocks: 3 },
+            H3BlockProgress { step_idx: 1, total_steps: 2, block_idx: 2, total_blocks: 3 },
+        ];
+        assert_eq!(cb.block_events, expected_blocks);
+
+        // Non-striped execution must not emit striped per-block heartbeats.
+        pipe.set_activation_striping(None);
+        let mut cb_full = RecordingH3Callbacks {
+            cancel: Arc::new(AtomicBool::new(false)),
+            step_events: Vec::new(),
+            block_events: Vec::new(),
+        };
+        pipe.denoise_with_progress(
+            &geom,
+            &schedule,
+            &v_in,
+            &a_in,
+            &p_in,
+            None,
+            QuantPolicy::force_bf16(),
+            AttentionPolicy::auto(),
+            &mut cb_full,
+        )
+        .unwrap();
+        assert_eq!(cb_full.step_events, vec![(1, 2), (2, 2)]);
+        assert!(cb_full.block_events.is_empty());
     }
 }

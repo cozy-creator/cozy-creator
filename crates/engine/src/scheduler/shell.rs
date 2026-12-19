@@ -511,6 +511,73 @@ impl NodeScheduler {
         self.core.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Total node-wide host-RAM budget ceiling governed by `Core::host_budget` (D2).
+    pub fn host_ram_total_budget_bytes(&self) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .total_budget_bytes
+    }
+
+    /// Total host RAM currently reserved by active jobs in `Core::host_budget`.
+    pub fn host_ram_reserved_bytes(&self) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .reserved_bytes()
+    }
+
+    /// Unreserved host RAM currently available in `Core::host_budget`.
+    pub fn host_ram_available_bytes(&self) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .available_bytes()
+    }
+
+    /// Atomically reserve `bytes` for `job_id` in `Core::host_budget` when within ceiling.
+    pub fn reserve_host_ram(&self, job_id: JobId, bytes: u64) -> bool {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .reserve(job_id, bytes)
+    }
+
+    /// Unconditionally record a host-RAM reservation for `job_id` (used only when zero other
+    /// heavy LLM instances exist on the node so a single run on a tight-RAM host never deadlocks
+    /// while still debiting `available_bytes()` against concurrent siblings).
+    pub fn force_reserve_host_ram(&self, job_id: JobId, bytes: u64) {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .reserved_by_job
+            .insert(job_id, bytes);
+    }
+
+    /// Release `job_id`'s host-RAM reservation in `Core::host_budget`.
+    pub fn release_host_ram(&self, job_id: JobId) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .release(job_id)
+    }
+
+    /// Override the node-wide host-RAM budget ceiling in deterministic unit tests.
+    #[cfg(test)]
+    pub fn set_host_ram_budget_bytes(&self, total_bytes: u64) {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_budget
+            .total_budget_bytes = total_bytes;
+    }
+
     /// Helper: current host-memory budget ceiling derived from node + cgroup limits (Owner
     /// decision D2 — NEVER per-worker `(50% RAM)/N` static splits!).
     pub fn default_node_host_budget_bytes() -> u64 {

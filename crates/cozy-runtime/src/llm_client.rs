@@ -240,6 +240,12 @@ pub struct LlmClientConfig {
     /// auto-spawning a shared `cozy-llama --multi-client` daemon (`None` disables multi-TE LRU
     /// and preserves single-model `--max-loaded 1` behavior).
     pub shared_daemon_max_vram_bytes: Option<u64>,
+    /// Optional hard GPU VRAM ceiling (bytes) propagated from `Start.gpu_memory_limit`,
+    /// `Start.display_limit`, `Invoke.display_limit`, or CLI `--vram-gib` (`GV-82`).
+    /// Passed into `cozy-llama` via both `Command::Start.gpu_memory_limit` and spawn-time
+    /// `--budget-mb` / `--max-vram-bytes` so `cozy-llama` offloads excess layers to host RAM
+    /// instead of exceeding the configured VRAM cap.
+    pub gpu_memory_limit: Option<u64>,
     /// Maximum allowed hidden-state spool artifact bytes.
     pub max_output_bytes: u64,
     /// Optional explicit directory under which temporary IPC spool subdirectories are created.
@@ -287,6 +293,7 @@ impl Default for LlmClientConfig {
             shared_daemon_dir: None,
             shared_daemon_max_loaded: None,
             shared_daemon_max_vram_bytes: None,
+            gpu_memory_limit: None,
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
             model_need_relay: ModelNeedRelay::default(),
@@ -337,6 +344,7 @@ impl LlmClientConfig {
             shared_daemon_dir: self.shared_daemon_dir.clone().or(env_cfg.shared_daemon_dir),
             shared_daemon_max_loaded: self.shared_daemon_max_loaded,
             shared_daemon_max_vram_bytes: self.shared_daemon_max_vram_bytes,
+            gpu_memory_limit: self.gpu_memory_limit,
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
             model_need_relay: self.model_need_relay.clone(),
@@ -749,14 +757,19 @@ pub(crate) fn companion_llama_spawn_headroom_bytes(
     config: &LlmClientConfig,
     total_vram_bytes: u64,
 ) -> u64 {
+    let effective_total = match config.gpu_memory_limit.filter(|&b| b > 0) {
+        Some(limit) if total_vram_bytes > 0 => total_vram_bytes.min(limit),
+        Some(limit) => limit,
+        None => total_vram_bytes,
+    };
     if let Some(stored_bytes) = estimate_config_llm_weight_bytes(config)
         && stored_bytes > 0
     {
-        return required_llm_vram_bytes(stored_bytes, total_vram_bytes);
+        return required_llm_vram_bytes(stored_bytes, effective_total);
     }
-    if total_vram_bytes > 0 {
-        (total_vram_bytes / 2)
-            .min(total_vram_bytes.saturating_sub(crate::server::MIN_DRIVER_OVERHEAD_BYTES))
+    if effective_total > 0 {
+        (effective_total / 2)
+            .min(effective_total.saturating_sub(crate::server::MIN_DRIVER_OVERHEAD_BYTES))
     } else {
         8 * 1024 * 1024 * 1024
     }
@@ -2058,6 +2071,8 @@ pub struct CozyLlamaClient<S: LlmIpcStream = LocalStream> {
     /// that single isolated physical GPU; for external explicit endpoints it mirrors `devices`.
     wire_devices: String,
     construction: String,
+    /// Hard GPU VRAM cap (bytes) propagated in `Command::Start.gpu_memory_limit` (`GV-82`).
+    gpu_memory_limit: Option<u64>,
     max_output_bytes: u64,
     spool_root: Option<PathBuf>,
     started: bool,
@@ -2157,6 +2172,9 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             return false;
         }
         if self.construction != config.construction {
+            return false;
+        }
+        if self.gpu_memory_limit != config.gpu_memory_limit.filter(|&b| b > 0) {
             return false;
         }
         let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
@@ -2285,7 +2303,8 @@ impl CozyLlamaClient<LocalStream> {
                 config.construction.clone(),
                 config.max_output_bytes,
                 config.spool_root.clone(),
-            );
+            )
+            .with_gpu_memory_limit(config.gpu_memory_limit);
             // Auto-spawned shared daemons and companion children are isolated to a single physical
             // GPU via `CUDA_VISIBLE_DEVICES=<phys_token>`, so inside the child the target GPU is
             // always logical `"cuda:0"` (preventing `libmtmd` GPU-0 leaks and non-zero
@@ -2351,7 +2370,8 @@ impl CozyLlamaClient<LocalStream> {
             config.construction.clone(),
             config.max_output_bytes,
             config.spool_root.clone(),
-        );
+        )
+        .with_gpu_memory_limit(config.gpu_memory_limit);
         if config.endpoint.is_none()
             && config.shared_daemon
             && resolve_child_cuda_visible_for_devices(&config.devices).is_some()
@@ -2469,11 +2489,26 @@ impl CozyLlamaClient<LocalStream> {
         if config.cancel_flag.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        let desired_gpu_limit = config.gpu_memory_limit.filter(|&b| b > 0);
         let device_changed = cache
             .as_ref()
             .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
         if device_changed {
             *cache = None;
+        }
+        if let Some(client) = cache.as_mut()
+            && client.gpu_memory_limit != desired_gpu_limit
+        {
+            client.model_need_fetcher = config.model_need_relay.0.clone();
+            client.cancel_flag = config.cancel_flag.0.clone();
+            match client.apply_gpu_memory_limit(desired_gpu_limit) {
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(Error::Io(_)) => {
+                    *cache = None;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let was_cached = cache.is_some();
@@ -3547,12 +3582,12 @@ impl SharedLlmClientCache {
         total
     }
 
-    /// Record an authoritative [`LlmMemorySnapshot`] received over RPC from `cozy-llama`.
+    /// Record an authoritative [`LlmMemorySnapshot`] received over RPC from `cozy-llama`
+    /// and immediately reconcile `varena`'s `ExternalVramKind::InProcessLlmGrant` charge.
     pub fn record_memory_snapshot(&self, snapshot: Option<LlmMemorySnapshot>) {
-        if let Some(ref snap) = snapshot {
-            if let Some(vram) = snap.authoritative_vram_bytes() {
-                self.loaded_vram_bytes.store(vram, Ordering::Release);
-            }
+        let residual_vram = if let Some(ref snap) = snapshot {
+            let vram = snap.authoritative_vram_bytes().unwrap_or(0);
+            self.loaded_vram_bytes.store(vram, Ordering::Release);
             let rss = snap.authoritative_host_ram_bytes();
             if rss > 0 {
                 self.live_host_ram_bytes.store(rss, Ordering::Release);
@@ -3567,16 +3602,35 @@ impl SharedLlmClientCache {
                 let overflow = tes.len() - snap.loaded_constructions as usize;
                 tes.drain(0..overflow);
             }
+            vram
         } else {
+            self.loaded_vram_bytes.store(0, Ordering::Release);
             self.warm_resident_tes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
-        }
+            0
+        };
+        #[cfg(feature = "cuda")]
+        let snap_dev = snapshot.as_ref().and_then(|s| s.device).filter(|&d| d >= 0);
         *self
             .last_memory_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = snapshot;
+        #[cfg(feature = "cuda")]
+        {
+            let dev = snap_dev.unwrap_or_else(|| self.reclaim_device.load(Ordering::Acquire));
+            if dev >= 0
+                && let Some(mgr) = varena::GpuMemoryManager::get(dev)
+            {
+                let _ = crate::gpu_residency::reconcile_varena_external_llm_charge(
+                    &mgr,
+                    residual_vram,
+                );
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = residual_vram;
     }
 
     /// Most recent authoritative [`LlmMemorySnapshot`] received from `cozy-llama`.
@@ -3653,6 +3707,9 @@ impl SharedLlmClientCache {
         if device < 0 || self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
         }
+        let _ = self
+            .reclaim_device
+            .compare_exchange(-1, device, Ordering::AcqRel, Ordering::Acquire);
         let active_pid = self.child_pid.load(Ordering::Acquire);
         let mut shared_target = self
             .shared_daemon
@@ -4067,7 +4124,12 @@ impl SharedLlmClientCache {
             return;
         };
         let total_vram = self.vram_budget_bytes.load(Ordering::Acquire);
-        let needed_llm_bytes = required_llm_vram_bytes(stored_bytes, total_vram);
+        let effective_vram = match config.gpu_memory_limit.filter(|&b| b > 0) {
+            Some(limit) if total_vram > 0 => total_vram.min(limit),
+            Some(limit) => limit,
+            None => total_vram,
+        };
+        let needed_llm_bytes = required_llm_vram_bytes(stored_bytes, effective_vram);
         if needed_llm_bytes == 0 {
             return;
         }
@@ -4473,6 +4535,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             devices,
             wire_devices,
             construction: construction.into(),
+            gpu_memory_limit: None,
             max_output_bytes,
             spool_root,
             started: false,
@@ -4490,6 +4553,58 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             cancel_flag: None,
             unsettled: false,
         }
+    }
+
+    /// Attach an explicit GPU VRAM limit (bytes) forwarded on `Command::Start.gpu_memory_limit`.
+    pub fn with_gpu_memory_limit(mut self, gpu_memory_limit: Option<u64>) -> Self {
+        self.gpu_memory_limit = gpu_memory_limit.filter(|&b| b > 0);
+        self
+    }
+
+    /// Update the active `gpu_memory_limit` on an already-started `cozy-llama` connection by
+    /// sending a fresh `Command::Start` in place (avoiding sticky process-wide CLI `--budget-mb`
+    /// caps and multi-client disconnect races on `6 -> 24 GiB` / `24 -> 6 GiB` transitions).
+    pub fn apply_gpu_memory_limit(&mut self, gpu_memory_limit: Option<u64>) -> Result<()> {
+        let desired = gpu_memory_limit.filter(|&b| b > 0);
+        if self.gpu_memory_limit == desired {
+            return Ok(());
+        }
+        if !self.started {
+            self.gpu_memory_limit = desired;
+            return Ok(());
+        }
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let start = self.send_and_recv(&Command::Start(Start {
+            devices: self.wire_devices.clone(),
+            application: "cozy-llm".into(),
+            package_interface: PathBuf::new(),
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: desired,
+            shared: false,
+            display_limit: vec![],
+            display_pace: None,
+            dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
+        }))?;
+        if !start.ok {
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "Start",
+                &start.code,
+                &start.detail,
+                None,
+                None,
+            )));
+        }
+        self.gpu_memory_limit = desired;
+        // Re-verify residency on next `Load` (`reused: true` if still resident and within cap,
+        // or fresh partial/full reload if `Start` evicted oversized weights).
+        self.loaded = false;
+        Ok(())
     }
 
     fn is_cancelled(&self) -> bool {
@@ -4579,7 +4694,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 call_interfaces: vec![],
                 constructions: vec![],
                 memo: None,
-                gpu_memory_limit: None,
+                gpu_memory_limit: self.gpu_memory_limit,
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
@@ -7292,6 +7407,11 @@ impl Drop for SharedDaemonSpawnLock {
 /// Passes `--max-loaded 1` by default (Phase 1 single-model residency), or `--max-loaded <N>
 /// --max-vram-bytes <BYTES>` when multi-TE VRAM-budgeted LRU is configured on a dedicated or
 /// large-VRAM (`>= 40 GiB`) TE GPU.
+///
+/// Intentionally does NOT bake a transient per-session `config.gpu_memory_limit` into CLI
+/// `--budget-mb` or `--max-vram-bytes`: the daemon enforces per-session `Command::Start.gpu_memory_limit`
+/// dynamically so consecutive runs can raise (`6 -> 24 GiB` / uncapped) or lower (`24 -> 6 GiB`)
+/// their cap without locking the shared daemon permanently at the first session's limit.
 pub(crate) fn shared_daemon_spawn_args(
     socket_path: &Path,
     root_dir: &Path,
@@ -7304,12 +7424,12 @@ pub(crate) fn shared_daemon_spawn_args(
         root_dir.as_os_str().to_os_string(),
         "--multi-client".into(),
     ];
-    let max_vram = config.shared_daemon_max_vram_bytes.filter(|&b| b > 0);
+    let configured_max_vram = config.shared_daemon_max_vram_bytes.filter(|&b| b > 0);
     let max_loaded = config
         .shared_daemon_max_loaded
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
-            if max_vram.is_some() {
+            if configured_max_vram.is_some() {
                 MULTI_TE_DEFAULT_MAX_LOADED
             } else {
                 1
@@ -7317,13 +7437,29 @@ pub(crate) fn shared_daemon_spawn_args(
         });
     args.push("--max-loaded".into());
     args.push(max_loaded.to_string().into());
-    if let Some(vram_bytes) = max_vram {
+    if let Some(vram_bytes) = configured_max_vram {
         args.push("--max-vram-bytes".into());
         args.push(vram_bytes.to_string().into());
     }
     args.push("--idle-timeout-secs".into());
     args.push(DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS.to_string().into());
     args
+}
+
+/// Build CLI arguments for spawning a private managed companion `cozy-llama` child process.
+/// Per-request `gpu_memory_limit` rides `Command::Start.gpu_memory_limit` (before `varena` init
+/// or `Command::Load`) rather than a sticky CLI `--budget-mb` flag so consecutive `Start` calls
+/// on the same child can raise (`6 -> 24 GiB`) or lower (`24 -> 6 GiB`) their cap cleanly.
+pub(crate) fn companion_llama_spawn_args(
+    socket_path: &Path,
+    root_dir: &Path,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "--listen".into(),
+        socket_path.as_os_str().to_os_string(),
+        "--root".into(),
+        root_dir.as_os_str().to_os_string(),
+    ]
 }
 
 /// Connect to an already-running shared per-GPU `cozy-llama --multi-client` daemon, or atomically
@@ -7534,6 +7670,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
         config.spool_root.as_deref(),
         None,
         child_cuda_visible.as_deref(),
+        config.gpu_memory_limit,
     )
 }
 
@@ -7605,6 +7742,7 @@ fn spawn_companion_llama_with(
     spool_root: Option<&Path>,
     startup_timeout: Option<Duration>,
     cuda_visible_device: Option<&str>,
+    gpu_memory_limit: Option<u64>,
 ) -> Result<(LocalStream, ManagedLlamaProcess)> {
     let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
     let cleanup_guard = ScopedSpoolDir {
@@ -7625,14 +7763,13 @@ fn spawn_companion_llama_with(
         bin = %bin.display(),
         socket = %socket_path.display(),
         root = %root_dir.display(),
+        gpu_memory_limit_mib = gpu_memory_limit.map_or(0, |b| b >> 20),
         "lazily spawning companion cozy-llama process"
     );
 
+    let spawn_args = companion_llama_spawn_args(&socket_path, &root_dir);
     let mut cmd = ProcessCommand::new(bin);
-    cmd.arg("--listen")
-        .arg(&socket_path)
-        .arg("--root")
-        .arg(&root_dir)
+    cmd.args(&spawn_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
@@ -9749,5 +9886,139 @@ mod tests {
             ..LlmClientConfig::default()
         };
         assert_eq!(loading_text_encoder_stage(&hash_only), "loading text encoder");
+    }
+
+    #[test]
+    fn gpu_memory_limit_propagates_to_cozy_llama_spawn_args_and_start_command() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let six_gib = 6 * gib;
+        let twenty_four_gib = 24 * gib;
+        let sock = PathBuf::from("/tmp/cozy-llama-gpu0.sock");
+        let root = PathBuf::from("/tmp/cozy-root");
+
+        // 1. Shared daemon & companion spawn args MUST NOT bake transient `gpu_memory_limit`
+        //    into a sticky process-wide `--budget-mb` or `--max-vram-bytes` flag; per-session
+        //    caps ride `Command::Start.gpu_memory_limit` so `6 -> 24 GiB` and `24 -> 6 GiB`
+        //    both work cleanly on the same daemon.
+        let capped_cfg = LlmClientConfig {
+            gpu_memory_limit: Some(six_gib),
+            ..LlmClientConfig::default()
+        };
+        let shared_args: Vec<String> = shared_daemon_spawn_args(&sock, &root, &capped_cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(shared_args.windows(2).any(|w| w == ["--max-loaded", "1"]));
+        assert!(!shared_args.iter().any(|a| a == "--budget-mb"));
+        assert!(!shared_args.iter().any(|a| a == "--max-vram-bytes"));
+
+        let multi_te_cfg = LlmClientConfig {
+            shared_daemon_max_vram_bytes: Some(twenty_four_gib),
+            gpu_memory_limit: Some(six_gib),
+            ..LlmClientConfig::default()
+        };
+        let multi_te_args: Vec<String> = shared_daemon_spawn_args(&sock, &root, &multi_te_cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            multi_te_args
+                .windows(2)
+                .any(|w| w == ["--max-vram-bytes", &twenty_four_gib.to_string()]),
+            "explicit multi-TE --max-vram-bytes must not be permanently clamped by a transient 6 GiB session"
+        );
+        assert!(!multi_te_args.iter().any(|a| a == "--budget-mb"));
+
+        let comp_args: Vec<String> = companion_llama_spawn_args(&sock, &root)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(!comp_args.iter().any(|a| a == "--budget-mb"));
+        assert!(!comp_args.iter().any(|a| a == "--max-vram-bytes"));
+
+        // 2. `CozyLlamaClient::handshake` sends `Start.gpu_memory_limit == Some(6 GiB)`, and
+        //    consecutive `apply_gpu_memory_limit` calls send `Start` in BOTH directions
+        //    (`6 -> 24 GiB`, `24 -> 6 GiB`, `6 -> None`) over the live stream.
+        struct MockStartStream {
+            sent: Vec<u8>,
+            responses: std::collections::VecDeque<Vec<u8>>,
+            cur_resp: std::io::Cursor<Vec<u8>>,
+        }
+        impl MockStartStream {
+            fn new(start_replies: usize) -> Self {
+                let hello = executor_api::Frame {
+                    reply: "hello".into(),
+                    ok: true,
+                    ..Default::default()
+                };
+                let mut responses = std::collections::VecDeque::new();
+                let mut buf = Vec::new();
+                executor_api::write_frame(&mut buf, &hello).unwrap();
+                responses.push_back(buf);
+                for _ in 0..start_replies {
+                    let start = executor_api::Frame {
+                        reply: "start".into(),
+                        ok: true,
+                        ..Default::default()
+                    };
+                    let mut buf = Vec::new();
+                    executor_api::write_frame(&mut buf, &start).unwrap();
+                    responses.push_back(buf);
+                }
+                Self {
+                    sent: Vec::new(),
+                    responses,
+                    cur_resp: std::io::Cursor::new(Vec::new()),
+                }
+            }
+        }
+        impl io::Read for MockStartStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.cur_resp.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                if let Some(next) = self.responses.pop_front() {
+                    self.cur_resp = std::io::Cursor::new(next);
+                    return self.cur_resp.read(buf);
+                }
+                Ok(0)
+            }
+        }
+        impl io::Write for MockStartStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.sent.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl LlmIpcStream for MockStartStream {}
+
+        let mock = MockStartStream::new(4);
+        let mut client = CozyLlamaClient::from_stream_with_devices(
+            mock,
+            "cuda:0",
+            "test-qwen3vl",
+            DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            None,
+        )
+        .with_gpu_memory_limit(Some(six_gib));
+        client.handshake(None, None, None).unwrap();
+        client.apply_gpu_memory_limit(Some(twenty_four_gib)).unwrap();
+        client.apply_gpu_memory_limit(Some(six_gib)).unwrap();
+        client.apply_gpu_memory_limit(None).unwrap();
+
+        let mut reader = std::io::Cursor::new(client.stream.sent);
+        let raw_hello = executor_api::read_frame(&mut reader).unwrap().unwrap();
+        assert!(matches!(Command::decode(&raw_hello).unwrap(), Command::Hello));
+        for expected in [Some(six_gib), Some(twenty_four_gib), Some(six_gib), None] {
+            let raw_start = executor_api::read_frame(&mut reader).unwrap().unwrap();
+            match Command::decode(&raw_start).unwrap() {
+                Command::Start(start) => assert_eq!(start.gpu_memory_limit, expected),
+                other => panic!("expected Command::Start, got {other:?}"),
+            }
+        }
     }
 }

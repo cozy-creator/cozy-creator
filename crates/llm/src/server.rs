@@ -1246,6 +1246,19 @@ impl ExecutorServer {
         &self.allocator
     }
 
+    /// Configure the process-wide base VRAM budget (from CLI `--budget-mb`) so multi-client
+    /// `Start` sessions inherit it as their ceiling and never wipe it with an uncapped `Start`.
+    pub fn set_base_budget(&mut self, budget_bytes: Option<u64>) {
+        let norm = budget_bytes.filter(|&b| b > 0);
+        self.base_budget = norm;
+        let effective = self.effective_budget_with_session(None);
+        self.allocator.set_budget(effective);
+        if self.engine_config.main_gpu >= 0 {
+            self.allocator
+                .set_vram_cap(self.engine_config.main_gpu, effective);
+        }
+    }
+
     /// Cap the number of simultaneously loaded constructions in this server. When a new `Load`
     /// arrives at capacity, the least-recently-used construction is unloaded in-process first
     /// (preserving the warm CUDA context while preventing duplicate multi-GiB LLM residency).
@@ -1563,6 +1576,10 @@ impl ExecutorServer {
     #[cfg(all(feature = "cuda", feature = "llama"))]
     fn ensure_varena_installed(&mut self, device: i32, budget: Option<u64>) -> Result<(), String> {
         if !self.use_live_varena {
+            self.allocator.set_budget(budget);
+            if device >= 0 {
+                self.allocator.set_vram_cap(device, budget);
+            }
             return Ok(());
         }
         if let Some(existing) = self.installed_cuda_device {
@@ -1572,6 +1589,7 @@ impl ExecutorServer {
                 ));
             }
             self.allocator.set_budget(budget);
+            self.allocator.set_vram_cap(device, budget);
             return Ok(());
         }
         let varena = Arc::new(
@@ -1579,6 +1597,7 @@ impl ExecutorServer {
                 .map_err(|e| format!("open varena on device {device}: {e}"))?,
         );
         let bridge = AllocatorBridge::new(varena.clone(), budget);
+        bridge.set_vram_cap(device, budget);
         // MUST install external allocator BEFORE `llama_backend_init()` / first ggml-cuda buffer.
         bridge.install_on_ggml_cuda(device);
         crate::engine::live::init_backend();
@@ -2286,6 +2305,10 @@ impl ExecutorServer {
         if self.session_budgets.remove(&session_id).is_some() {
             let next_budget = self.effective_budget_with_session(None);
             self.allocator.set_budget(next_budget);
+            if self.engine_config.main_gpu >= 0 {
+                self.allocator
+                    .set_vram_cap(self.engine_config.main_gpu, next_budget);
+            }
         }
     }
 
@@ -2303,16 +2326,22 @@ impl ExecutorServer {
         };
 
         let display_min = start.display_limit.iter().copied().filter(|&n| n > 0).min();
-        let start_budget = match (start.gpu_memory_limit, display_min) {
+        let start_budget = match (start.gpu_memory_limit.filter(|&n| n > 0), display_min) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         // In multi-client daemon mode (`session_id.is_some()`), keep the strictest cap across
         // all active sessions so an uncapped or looser client never clobbers another client's
-        // memory cap (LE-7). Single-client sessions preserve direct `Start` override behavior.
+        // memory cap (LE-7), while allowing consecutive sessions (or a re-Start on the same
+        // session) to raise or lower the cap cleanly (`6 GiB <-> 24 GiB <-> uncapped`).
+        // Single-client sessions similarly follow `min(base_budget, start_budget)` instead of
+        // sticking to an earlier tighter `Start`.
         let budget = match session_id {
             Some(sid) => self.effective_budget_with_session(Some((sid, start_budget))),
-            None => start_budget.or_else(|| self.allocator.snapshot().budget_bytes),
+            None => match (self.base_budget, start_budget) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
         };
 
         // Validate and install `varena` BEFORE mutating `self.devices` / `self.engine_config` so
@@ -2330,10 +2359,29 @@ impl ExecutorServer {
         #[cfg(not(all(feature = "cuda", feature = "llama")))]
         {
             self.allocator.set_budget(budget);
+            if !next_devices.is_empty() && next_main_gpu >= 0 {
+                self.allocator.set_vram_cap(next_main_gpu, budget);
+            }
         }
 
         if let Some(sid) = session_id {
             self.session_budgets.insert(sid, start_budget);
+        }
+
+        // If a tighter `Start.gpu_memory_limit` arrived on an already-warm daemon whose resident
+        // weights exceed the new cap, evict excess LRU weights immediately so subsequent loads
+        // reload with partial CPU offload strictly within `budget` (`GV-82`).
+        if let Some(cap) = budget.filter(|&b| b > 0) {
+            let mut evicted = false;
+            while !self.resident_weights.is_empty() && self.resident_vram_bytes() > cap {
+                if self.evict_one_lru_weight("gpu_memory_limit").is_none() {
+                    break;
+                }
+                evicted = true;
+            }
+            if evicted {
+                self.reclaim_varena_idle();
+            }
         }
 
         self.devices = next_devices;
@@ -9416,5 +9464,151 @@ mod tests {
         assert_eq!(gen_bad_reply["ok"], false);
         assert_eq!(gen_bad_reply["outcome"]["terminal"], "failed");
         assert_eq!(gen_bad_reply["outcome"]["code"], "schema_validation_failed");
+    }
+
+    #[test]
+    fn consecutive_start_caps_raise_and_lower_cleanly_in_both_directions() {
+        use std::sync::Mutex as StdMutex;
+        use crate::allocator::DeviceBackend;
+
+        struct RecordingCapBackend {
+            device_capacity: u64,
+            cap_history: StdMutex<Vec<(i32, Option<u64>)>>,
+        }
+        impl DeviceBackend for RecordingCapBackend {
+            fn alloc_raw(&self, _device: i32, _size: usize) -> Result<(usize, u64), AllocError> {
+                Ok((0x1000, 1))
+            }
+            fn free_raw(&self, _device: i32, _addr: usize, _token: u64, _size: usize) {}
+            fn device_vram_room(&self, _device: i32) -> Option<(u64, u64)> {
+                Some((self.device_capacity, self.device_capacity))
+            }
+            fn set_vram_cap(&self, device: i32, cap_bytes: Option<u64>) {
+                self.cap_history.lock().unwrap().push((device, cap_bytes));
+            }
+        }
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let six_gib = 6 * gib;
+        let twenty_four_gib = 24 * gib;
+        let make_start = |limit: Option<u64>| Start {
+            devices: "cuda:0".into(),
+            application: "cozy-llm".into(),
+            package_interface: PathBuf::new(),
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: limit,
+            shared: false,
+            display_limit: vec![],
+            display_pace: None,
+            dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
+        };
+
+        // 1. Multi-client daemon with NO sticky CLI `--budget-mb`:
+        //    6 GiB -> 24 GiB -> uncapped -> 6 GiB (with 14 GiB resident eviction) on SAME server.
+        let backend = Arc::new(RecordingCapBackend {
+            device_capacity: 32 * gib,
+            cap_history: StdMutex::new(Vec::new()),
+        });
+        let bridge = AllocatorBridge::new(backend.clone(), None);
+        let mut server = ExecutorServer::new_with_config(
+            PathBuf::from("/tmp/cozy-llama-bidirectional-cap-test"),
+            bridge,
+            EngineConfig::default(),
+        );
+
+        // Session 1: 6 GiB
+        assert_eq!(server.on_start_for_session(Some(1), make_start(Some(six_gib)))["ok"], true);
+        assert_eq!(server.allocator().snapshot().budget_bytes, Some(six_gib));
+        assert_eq!(server.allocator().device_vram_room(0), Some((six_gib, six_gib)));
+
+        // Same session raises 6 GiB -> 24 GiB immediately (no sticky 6 GiB lock!)
+        assert_eq!(
+            server.on_start_for_session(Some(1), make_start(Some(twenty_four_gib)))["ok"],
+            true
+        );
+        assert_eq!(server.allocator().snapshot().budget_bytes, Some(twenty_four_gib));
+        assert_eq!(
+            server.allocator().device_vram_room(0),
+            Some((twenty_four_gib, twenty_four_gib))
+        );
+
+        // Disconnect session 1, connect session 2 with 6 GiB, disconnect, connect session 3 with 24 GiB.
+        server.end_session(1, &HashSet::new());
+        assert_eq!(server.allocator().snapshot().budget_bytes, None);
+        assert_eq!(server.on_start_for_session(Some(2), make_start(Some(six_gib)))["ok"], true);
+        assert_eq!(server.allocator().snapshot().budget_bytes, Some(six_gib));
+        server.end_session(2, &HashSet::new());
+        assert_eq!(
+            server.on_start_for_session(Some(3), make_start(Some(twenty_four_gib)))["ok"],
+            true
+        );
+        assert_eq!(server.allocator().snapshot().budget_bytes, Some(twenty_four_gib));
+
+        // Seed a 14 GiB resident weight slot under 24 GiB, then lower 24 GiB -> 6 GiB:
+        // must evict the oversized 14 GiB weight slot and clamp allocator/varena cap to 6 GiB!
+        #[cfg(not(feature = "llama"))]
+        {
+            server.resident_weights.insert(
+                "fp-14gib".into(),
+                ResidentWeightSlot {
+                    weight_bytes: 14 * gib,
+                    vram_bytes: 14 * gib,
+                    last_used_seq: 1,
+                    last_used_at: Instant::now(),
+                    mmproj_path: None,
+                    mmproj_attached: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            server.weight_lru_order.push_back("fp-14gib".into());
+            assert_eq!(server.resident_vram_bytes(), 14 * gib);
+        }
+
+        assert_eq!(server.on_start_for_session(Some(3), make_start(Some(six_gib)))["ok"], true);
+        assert_eq!(server.allocator().snapshot().budget_bytes, Some(six_gib));
+        assert_eq!(
+            server.resident_vram_bytes(),
+            0,
+            "lowering 24 GiB -> 6 GiB must evict oversized 14 GiB resident weights"
+        );
+        assert!(server.resident_weights.is_empty());
+
+        // Raise back 6 GiB -> None (uncapped) -> full 32 GiB device room restored!
+        assert_eq!(server.on_start_for_session(Some(3), make_start(None))["ok"], true);
+        assert_eq!(server.allocator().snapshot().budget_bytes, None);
+        assert_eq!(server.allocator().device_vram_room(0), Some((32 * gib, 32 * gib)));
+        assert_eq!(backend.cap_history.lock().unwrap().last().copied(), Some((0, None)));
+
+        // 2. Single-client mode (`session_id == None`): 6 GiB -> 24 GiB -> None -> 6 GiB.
+        let mut single = ExecutorServer::new_with_config(
+            PathBuf::from("/tmp/cozy-llama-single-cap-test"),
+            AllocatorBridge::new(backend.clone(), None),
+            EngineConfig::default(),
+        );
+        assert_eq!(single.on_start_for_session(None, make_start(Some(six_gib)))["ok"], true);
+        assert_eq!(single.allocator().snapshot().budget_bytes, Some(six_gib));
+        assert_eq!(single.on_start_for_session(None, make_start(Some(twenty_four_gib)))["ok"], true);
+        assert_eq!(single.allocator().snapshot().budget_bytes, Some(twenty_four_gib));
+        assert_eq!(single.on_start_for_session(None, make_start(None))["ok"], true);
+        assert_eq!(single.allocator().snapshot().budget_bytes, None);
+        assert_eq!(single.on_start_for_session(None, make_start(Some(six_gib)))["ok"], true);
+        assert_eq!(single.allocator().snapshot().budget_bytes, Some(six_gib));
+
+        // 3. Explicit CLI `--budget-mb` (`set_base_budget`) still enforces a hard process ceiling.
+        let mut cli_capped = ExecutorServer::with_live_runtime(
+            PathBuf::from("/tmp/cozy-llama-cli-cap-test"),
+            EngineConfig::default(),
+        );
+        cli_capped.set_base_budget(Some(six_gib));
+        assert_eq!(cli_capped.on_start_for_session(Some(1), make_start(None))["ok"], true);
+        assert_eq!(cli_capped.allocator().snapshot().budget_bytes, Some(six_gib));
+        assert_eq!(
+            cli_capped.on_start_for_session(Some(1), make_start(Some(twenty_four_gib)))["ok"],
+            true
+        );
+        assert_eq!(cli_capped.allocator().snapshot().budget_bytes, Some(six_gib));
     }
 }
