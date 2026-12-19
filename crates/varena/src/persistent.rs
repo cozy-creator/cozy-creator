@@ -14,7 +14,7 @@
 //!   and Rung 2 synchronizes pending events strictly **off-lock** before unmapping!
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::backend::{SLAB_GRANULARITY, VmmBackend, align_up};
@@ -90,6 +90,7 @@ struct PendingFree {
     id: u64,
     kind: PendingKind,
     events: Vec<u64>,
+    streams: Vec<u64>,
 }
 
 /// Allocation whose GPU stream fence failed `record_event`/`query_event`/`sync_event`.
@@ -348,8 +349,9 @@ impl PersistentPool {
     }
 
     /// Stream-fenced free: records a `CUevent` on `stream` (and any extra recorded streams)
-    /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 2).
+    /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 4).
     ///
+    /// Refuses with [`Error::NcclPinned`] if the allocation overlaps an NCCL-registered range.
     /// If `record_event` fails on any stream, the allocation is **quarantined** (NEVER recycled
     /// or unmapped) and the original CUDA error is propagated!
     pub(crate) fn drop_on_stream(
@@ -357,12 +359,41 @@ impl PersistentPool {
         backend: &Arc<dyn VmmBackend>,
         ptr: u64,
         stream: u64,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> Result<()> {
         if ptr == 0 {
             return Ok(());
         }
+        if let Some(alloc) = self.live_small.get(&ptr) {
+            let slot_size = self
+                .slabs
+                .get(&alloc.slab_id)
+                .map_or(alloc.requested_bytes, |s| s.slot_size);
+            if is_nccl_pinned(ptr, slot_size) {
+                return Err(Error::NcclPinned {
+                    va: ptr,
+                    bytes: slot_size,
+                });
+            }
+        }
+        if let Some(alloc) = self.live_large.get(&ptr)
+            && is_nccl_pinned(alloc.va, alloc.physical_bytes)
+        {
+            return Err(Error::NcclPinned {
+                va: alloc.va,
+                bytes: alloc.physical_bytes,
+            });
+        }
+
         if let Some(alloc) = self.live_small.remove(&ptr) {
             self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
+            let mut streams = Vec::with_capacity(1 + alloc.extra_streams.len());
+            streams.push(stream);
+            for &s in &alloc.extra_streams {
+                if s != stream {
+                    streams.push(s);
+                }
+            }
             let kind = PendingKind::Small {
                 slab_id: alloc.slab_id,
                 slot_idx: alloc.slot_idx,
@@ -371,7 +402,12 @@ impl PersistentPool {
                 Ok(events) => {
                     let id = self.next_pending_id;
                     self.next_pending_id += 1;
-                    self.pending.push(PendingFree { id, kind, events });
+                    self.pending.push(PendingFree {
+                        id,
+                        kind,
+                        events,
+                        streams,
+                    });
                     return Ok(());
                 }
                 Err(err) => {
@@ -382,6 +418,13 @@ impl PersistentPool {
         }
         if let Some(alloc) = self.live_large.remove(&ptr) {
             self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
+            let mut streams = Vec::with_capacity(1 + alloc.extra_streams.len());
+            streams.push(stream);
+            for &s in &alloc.extra_streams {
+                if s != stream {
+                    streams.push(s);
+                }
+            }
             let kind = PendingKind::Large {
                 va: alloc.va,
                 physical_bytes: alloc.physical_bytes,
@@ -391,7 +434,12 @@ impl PersistentPool {
                 Ok(events) => {
                     let id = self.next_pending_id;
                     self.next_pending_id += 1;
-                    self.pending.push(PendingFree { id, kind, events });
+                    self.pending.push(PendingFree {
+                        id,
+                        kind,
+                        events,
+                        streams,
+                    });
                     return Ok(());
                 }
                 Err(err) => {
@@ -429,15 +477,34 @@ impl PersistentPool {
         Ok(events)
     }
 
+    fn is_pending_nccl_pinned(
+        &self,
+        kind: &PendingKind,
+        is_nccl_pinned: &impl Fn(u64, usize) -> bool,
+    ) -> bool {
+        match kind {
+            PendingKind::Small { slab_id, slot_idx } => self.slabs.get(slab_id).is_some_and(|s| {
+                let ptr = s.va + (*slot_idx * s.slot_size) as u64;
+                is_nccl_pinned(ptr, s.slot_size)
+            }),
+            PendingKind::Large {
+                va, physical_bytes, ..
+            } => is_nccl_pinned(*va, *physical_bytes),
+        }
+    }
+
     /// **Rung 1 (zero-sync)**: poll every pending event non-blockingly; recycle completed slots
     /// and immediately unmap + release any completely empty 2 MiB slabs or completed large
-    /// ranges. Returns `(physical_bytes_released, first_fence_error)`.
+    /// ranges (skipping any NCCL-registered VA ranges or capturing streams).
+    /// Returns `(physical_bytes_released, first_fence_error)`.
     ///
     /// On any `query_event` error, the affected allocation is **quarantined** (never recycled or
     /// unmapped) and the original error is returned!
     pub(crate) fn poll_and_unmap_free(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
+        excluded_streams: &HashSet<u64>,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> (usize, Option<Error>) {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
@@ -445,6 +512,12 @@ impl PersistentPool {
         let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
+            if !excluded_streams.is_empty()
+                && entry.streams.iter().any(|s| excluded_streams.contains(s))
+            {
+                remaining.push(entry);
+                continue;
+            }
             let mut still_pending = Vec::new();
             let mut fence_failed = false;
             for ev in entry.events.drain(..) {
@@ -474,37 +547,65 @@ impl PersistentPool {
             if fence_failed {
                 self.quarantine(entry.kind);
             } else if still_pending.is_empty() {
-                freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
+                if self.is_pending_nccl_pinned(&entry.kind, &is_nccl_pinned) {
+                    entry.events = Vec::new();
+                    remaining.push(entry);
+                } else {
+                    freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
+                }
             } else {
                 entry.events = still_pending;
                 remaining.push(entry);
             }
         }
         self.pending = remaining;
-        freed = freed.saturating_add(self.unmap_empty_small_slabs(backend));
+        freed = freed.saturating_add(self.unmap_empty_small_slabs(backend, &is_nccl_pinned));
         (freed, first_err)
     }
 
-    /// **Rung 2 (step A, under lock)**: collect all pending `(pending_id, event_handle)` pairs so
-    /// the caller can call `backend.sync_event(ev)` strictly **outside** the `state` Mutex!
-    pub(crate) fn collect_pending_events(&self) -> Vec<(u64, u64)> {
+    /// **Rung 4 (step A, under lock)**: collect pending `(pending_id, event_handle, approx_bytes)`
+    /// tuples excluding capturing streams and NCCL-pinned ranges so the caller can call
+    /// `backend.sync_event(ev)` strictly **outside** the `state` Mutex!
+    pub(crate) fn collect_pending_events_excluding(
+        &self,
+        excluded_streams: &HashSet<u64>,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
+    ) -> Vec<(u64, u64, usize)> {
         let mut out = Vec::new();
         for entry in &self.pending {
+            if !excluded_streams.is_empty()
+                && entry.streams.iter().any(|s| excluded_streams.contains(s))
+            {
+                continue;
+            }
+            if self.is_pending_nccl_pinned(&entry.kind, &is_nccl_pinned) {
+                continue;
+            }
+            let approx_bytes = match &entry.kind {
+                PendingKind::Small { slab_id, .. } => self
+                    .slabs
+                    .get(slab_id)
+                    .map_or(self.granularity, |s| s.physical_bytes),
+                PendingKind::Large { physical_bytes, .. } => *physical_bytes,
+            };
             for &ev in &entry.events {
-                out.push((entry.id, ev));
+                out.push((entry.id, ev, approx_bytes));
             }
         }
         out
     }
 
-    /// **Rung 2 (step C, re-locked after off-lock sync)**: mark synced `(pending_id, event)` pairs
+    /// **Rung 4 (step C, re-locked after off-lock sync)**: mark synced `(pending_id, event)` pairs
     /// complete, destroy them, quarantine any entry whose fence failed `sync_event` or
-    /// `query_event`, and unmap every verified-completed 2 MiB slab / large allocation.
+    /// `query_event`, and unmap every verified-completed 2 MiB slab / large allocation (skipping
+    /// any NCCL-registered VA ranges or capturing streams).
     pub(crate) fn finish_synced_and_unmap(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         synced_events: &[(u64, u64)],
         failed_events: &[(u64, u64)],
+        excluded_streams: &HashSet<u64>,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> (usize, Option<Error>) {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
@@ -512,6 +613,12 @@ impl PersistentPool {
         let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
+            if !excluded_streams.is_empty()
+                && entry.streams.iter().any(|s| excluded_streams.contains(s))
+            {
+                remaining.push(entry);
+                continue;
+            }
             let entry_id = entry.id;
             let mut still_pending = Vec::new();
             let mut fence_failed = false;
@@ -552,14 +659,19 @@ impl PersistentPool {
             if fence_failed {
                 self.quarantine(entry.kind);
             } else if still_pending.is_empty() {
-                freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
+                if self.is_pending_nccl_pinned(&entry.kind, &is_nccl_pinned) {
+                    entry.events = Vec::new();
+                    remaining.push(entry);
+                } else {
+                    freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
+                }
             } else {
                 entry.events = still_pending;
                 remaining.push(entry);
             }
         }
         self.pending = remaining;
-        freed = freed.saturating_add(self.unmap_empty_small_slabs(backend));
+        freed = freed.saturating_add(self.unmap_empty_small_slabs(backend, &is_nccl_pinned));
         (freed, first_err)
     }
 
@@ -589,11 +701,17 @@ impl PersistentPool {
         }
     }
 
-    fn unmap_empty_small_slabs(&mut self, backend: &Arc<dyn VmmBackend>) -> usize {
+    fn unmap_empty_small_slabs(
+        &mut self,
+        backend: &Arc<dyn VmmBackend>,
+        is_nccl_pinned: &impl Fn(u64, usize) -> bool,
+    ) -> usize {
         let empty_ids: Vec<(u64, usize)> = self
             .slabs
             .iter()
-            .filter(|(_, s)| s.is_completely_free())
+            .filter(|(_, s)| {
+                s.is_completely_free() && !is_nccl_pinned(s.va, s.physical_bytes)
+            })
             .map(|(&id, s)| (id, s.class_idx))
             .collect();
         let mut freed = 0usize;

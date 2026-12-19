@@ -27,8 +27,9 @@ pub use host_cache::{
 /// `TiledFallback`) and physical-fit check.
 pub mod regime;
 pub use regime::{
-    DEFAULT_PHYSICAL_RESERVE_BYTES, ExecutionRegime, PhysicalFloor, RegimeDecision, RegimeInput,
-    check_physical_fit_against, measured_usable_vram_bytes, select_regime,
+    ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
+    PhysicalFloor, RegimeDecision, RegimeInput, check_physical_fit_against,
+    measured_usable_vram_bytes, select_regime,
 };
 
 /// External VRAM reclaim hook registry (`HookPriority::{ZeroCost, WarmCache, LastResort}`).
@@ -68,7 +69,7 @@ pub mod weights;
 #[cfg(feature = "cuda")]
 pub use weights::{
     Fill, FillDestination, FillOwners, FillResource, FillRetirement, FillSession, FillTicket,
-    LoopPlan, Pin, Region, RegionState, Source, WeightRegion,
+    LoopPlan, Pin, Region, RegionClass, RegionState, Source, WeightRegion,
 };
 
 /// Single-authority per-GPU `GpuMemoryManager`, 4-rung `reclaim()`, capture/replay guards,
@@ -77,9 +78,10 @@ pub use weights::{
 pub mod manager;
 #[cfg(feature = "cuda")]
 pub use manager::{
-    AdaptiveOp, CaptureGuard, GpuMemoryManager, OwnerHandle, ReclaimProtect, ReclaimProtectGuard,
-    ReclaimReport, ReclaimRung, ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats,
-    nvml_process_used_bytes, run_adaptive,
+    AdaptiveOp, CaptureGuard, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
+    OwnerHandle, ReclaimProtect, ReclaimProtectGuard, ReclaimReport, ReclaimRung, RegionId,
+    ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats, nvml_process_used_bytes,
+    run_adaptive,
 };
 
 #[cfg(all(test, feature = "cuda"))]

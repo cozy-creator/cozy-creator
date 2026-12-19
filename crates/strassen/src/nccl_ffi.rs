@@ -7,17 +7,232 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(not(target_os = "windows"))]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
 
 use crate::cuda_ffi::{CuDevicePtr, CuStream, StreamHandle};
 use crate::{Error, Result};
+
+/// Minimum NCCL version (`2.32.3` -> `23203`) required before NCCL graph/local buffer registration
+/// (`NCCL_GRAPH_REGISTER=1` / `NCCL_LOCAL_REGISTER=1`) may ever be opted into, preventing
+/// NVIDIA/nccl#2362 multi-segment VMM allocation aliasing (`var-047`).
+pub const MIN_NCCL_REGISTRATION_VERSION: i32 = 23203;
+
+/// Explicit environment opt-in enabling NCCL buffer registration (defaults to OFF / `0`, forcing
+/// `NCCL_GRAPH_REGISTER=0` and `NCCL_LOCAL_REGISTER=0` before communicator init, `var-047`).
+pub const NCCL_REGISTRATION_OPT_IN_ENV: &str = "COZY_NCCL_ALLOW_REGISTRATION";
+
+/// Default upper bound on simultaneously live NCCL communicators per physical GPU (`var-047`).
+pub const DEFAULT_MAX_LIVE_COMMS_PER_GPU: usize = 2;
+
+/// NVIDIA `ncclCommMemStat_t` numeric codes (NCCL 2.x C ABI).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcclCommMemStat {
+    /// Allocated GPU memory that can be suspended (bytes).
+    GpuMemSuspend = 0,
+    /// Whether GPU memory is currently suspended (`0 = active`, `1 = suspended`).
+    GpuMemSuspended = 1,
+    /// Allocated GPU memory that cannot be suspended (bytes).
+    GpuMemPersist = 2,
+    /// Total allocated GPU memory tracked by NCCL for this communicator (bytes).
+    GpuMemTotal = 3,
+}
+
+/// Active NCCL buffer-registration mode chosen before communicator init (`var-047`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcclRegistrationPolicy {
+    /// Default safe mode: `NCCL_GRAPH_REGISTER=0` and `NCCL_LOCAL_REGISTER=0` enforced before
+    /// communicator init so VMM page remaps can never silently alias peer IPC imports.
+    Disabled,
+    /// Explicit opt-in mode (only allowed when `ncclGetVersion >= 23203` / NCCL >= 2.32.3;
+    /// caller MUST also pin registered VA ranges in `varena::GpuMemoryManager`).
+    Enabled,
+}
+
+/// Configuration for initializing an [`NcclWorld`] clique (`var-047`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NcclWorldConfig {
+    /// Explicit opt-in to NCCL graph/local buffer registration. Defaults to `false` (or `true`
+    /// only if `COZY_NCCL_ALLOW_REGISTRATION` is explicitly `"1"` / `"true"`). When `true`,
+    /// requires `ncclGetVersion >= 23203` (NCCL >= 2.32.3) and fails loudly if older.
+    pub allow_buffer_registration: bool,
+    /// Run a 1-byte warm-up `ncclAllReduce` immediately after `ncclCommInitAll` so NCCL connects
+    /// peer channels and allocates its GPU buffers before we debit `ExternalVramKind::NcclComm`.
+    pub warmup_exchange: bool,
+    /// Maximum simultaneously live communicators allowed on any participating GPU (`None` uses
+    /// [`DEFAULT_MAX_LIVE_COMMS_PER_GPU`]).
+    pub max_live_comms_per_gpu: Option<usize>,
+}
+
+impl Default for NcclWorldConfig {
+    fn default() -> Self {
+        Self {
+            allow_buffer_registration: env_truthy(NCCL_REGISTRATION_OPT_IN_ENV),
+            warmup_exchange: true,
+            max_live_comms_per_gpu: None,
+        }
+    }
+}
+
+fn env_truthy(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Pure validator enforcing the `var-047` NCCL registration policy:
+/// - Default (`allow_opt_in == false`): returns [`NcclRegistrationPolicy::Disabled`] (enforcing
+///   `NCCL_GRAPH_REGISTER=0` and `NCCL_LOCAL_REGISTER=0`).
+/// - Explicit opt-in (`allow_opt_in == true`): requires `nccl_version >= 23203` (NCCL >= 2.32.3)
+///   and fails loudly with [`Error::Unsupported`] on older NCCL versions vulnerable to
+///   NVIDIA/nccl#2362 multi-segment VMM aliasing.
+pub fn validate_nccl_registration_policy(
+    allow_opt_in: bool,
+    nccl_version: i32,
+) -> Result<NcclRegistrationPolicy> {
+    if !allow_opt_in {
+        return Ok(NcclRegistrationPolicy::Disabled);
+    }
+    if nccl_version < MIN_NCCL_REGISTRATION_VERSION {
+        return Err(Error::Unsupported(format!(
+            "NCCL buffer registration opt-in rejected: linked NCCL version {nccl_version} < {MIN_NCCL_REGISTRATION_VERSION} (requires NCCL >= 2.32.3 to prevent NVIDIA/nccl#2362 multi-segment VMM aliasing; unset {NCCL_REGISTRATION_OPT_IN_ENV} or upgrade libnccl)"
+        )));
+    }
+    Ok(NcclRegistrationPolicy::Enabled)
+}
+
+fn nccl_env_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Validate and apply the `var-047` NCCL registration environment policy (`NCCL_GRAPH_REGISTER=0`
+/// and `NCCL_LOCAL_REGISTER=0` by default; opt-in gated on `nccl_version >= 23203`).
+pub fn apply_nccl_registration_env(
+    allow_opt_in: bool,
+    nccl_version: i32,
+) -> Result<NcclRegistrationPolicy> {
+    let policy = validate_nccl_registration_policy(allow_opt_in, nccl_version)?;
+    let _guard = nccl_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if policy == NcclRegistrationPolicy::Disabled {
+        // SAFETY: Serialized via `nccl_env_lock()` before `ncclCommInitAll`; prevents NCCL from
+        // auto-registering VMM VA ranges with peers (`NCCL_GRAPH_REGISTER` defaults to `1`).
+        unsafe {
+            std::env::set_var("NCCL_GRAPH_REGISTER", "0");
+            std::env::set_var("NCCL_LOCAL_REGISTER", "0");
+        }
+    }
+    Ok(policy)
+}
+
+fn enforce_default_nccl_registration_env() {
+    if !env_truthy(NCCL_REGISTRATION_OPT_IN_ENV) {
+        let _guard = nccl_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: Serialized via `nccl_env_lock()` prior to `Library::new("libnccl.so.2")`.
+        unsafe {
+            std::env::set_var("NCCL_GRAPH_REGISTER", "0");
+            std::env::set_var("NCCL_LOCAL_REGISTER", "0");
+        }
+    }
+}
+
+/// Bounded per-GPU tracker of simultaneously live NCCL communicators (`var-047`).
+#[derive(Debug)]
+pub struct LiveCommLimiter {
+    default_max_per_gpu: usize,
+    counts: Mutex<BTreeMap<c_int, usize>>,
+}
+
+/// RAII slot lease decrementing per-GPU live communicator counts on drop.
+#[derive(Debug)]
+pub struct LiveCommSlotGuard {
+    limiter: Arc<LiveCommLimiter>,
+    devices: Vec<c_int>,
+}
+
+impl Drop for LiveCommSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for &dev in &self.devices {
+            if let Some(c) = counts.get_mut(&dev) {
+                if *c <= 1 {
+                    counts.remove(&dev);
+                } else {
+                    *c -= 1;
+                }
+            }
+        }
+    }
+}
+
+impl LiveCommLimiter {
+    /// Construct a per-GPU live communicator limiter with `default_max_per_gpu` (`>= 1`).
+    pub fn new(default_max_per_gpu: usize) -> Arc<Self> {
+        Arc::new(Self {
+            default_max_per_gpu: default_max_per_gpu.max(1),
+            counts: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Current live communicator count on `device`.
+    pub fn live_count(&self, device: c_int) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&device)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Atomically reserve one communicator slot on every GPU in `devices`, rejecting cleanly if
+    /// any GPU is already at its per-GPU live communicator limit (`var-047`).
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        devices: &[c_int],
+        max_override: Option<usize>,
+    ) -> Result<LiveCommSlotGuard> {
+        let limit = max_override.unwrap_or(self.default_max_per_gpu).max(1);
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        for &dev in devices {
+            let cur = counts.get(&dev).copied().unwrap_or(0);
+            if cur >= limit {
+                return Err(Error::Config(format!(
+                    "GPU {dev} already has {cur} live NCCL communicators (max {limit} per GPU); evict idle cliques before creating another communicator"
+                )));
+            }
+        }
+        for &dev in devices {
+            *counts.entry(dev).or_insert(0) += 1;
+        }
+        Ok(LiveCommSlotGuard {
+            limiter: Arc::clone(self),
+            devices: devices.to_vec(),
+        })
+    }
+}
+
+/// Process-wide per-GPU live NCCL communicator limiter (`var-047`).
+pub fn global_live_comm_limiter() -> &'static Arc<LiveCommLimiter> {
+    static LIMITER: OnceLock<Arc<LiveCommLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| LiveCommLimiter::new(DEFAULT_MAX_LIVE_COMMS_PER_GPU))
+}
+
+fn next_nccl_world_tag() -> u64 {
+    static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
+    NEXT_TAG.fetch_add(1, Ordering::Relaxed)
+}
 
 /// NCCL result code (`0 == ncclSuccess`).
 pub type NcclResult = c_int;
@@ -80,6 +295,7 @@ type FnNcclCommDestroy = unsafe extern "C" fn(NcclComm) -> NcclResult;
 type FnNcclCommAbort = unsafe extern "C" fn(NcclComm) -> NcclResult;
 type FnNcclCommGetAsyncError = unsafe extern "C" fn(NcclComm, *mut NcclResult) -> NcclResult;
 type FnNcclCommRevoke = unsafe extern "C" fn(NcclComm, c_int) -> NcclResult;
+type FnNcclCommMemStats = unsafe extern "C" fn(NcclComm, c_int, *mut u64) -> NcclResult;
 type FnNcclGroupStart = unsafe extern "C" fn() -> NcclResult;
 type FnNcclGroupEnd = unsafe extern "C" fn() -> NcclResult;
 type FnNcclSend =
@@ -124,6 +340,7 @@ pub struct NcclLib {
     nccl_comm_abort: Option<FnNcclCommAbort>,
     nccl_comm_get_async_error: Option<FnNcclCommGetAsyncError>,
     nccl_comm_revoke: Option<FnNcclCommRevoke>,
+    nccl_comm_mem_stats: Option<FnNcclCommMemStats>,
     nccl_group_start: FnNcclGroupStart,
     nccl_group_end: FnNcclGroupEnd,
     nccl_send: FnNcclSend,
@@ -153,6 +370,9 @@ impl NcclLib {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            // Default to `NCCL_GRAPH_REGISTER=0` and `NCCL_LOCAL_REGISTER=0` BEFORE loading
+            // `libnccl.so.2` unless explicitly opted in (`var-047`).
+            enforce_default_nccl_registration_env();
             let candidates = discover_nccl_candidates();
             let mut errors = Vec::new();
             let mut loaded: Option<(Library, String)> = None;
@@ -211,6 +431,7 @@ impl NcclLib {
                     FnNcclCommGetAsyncError
                 ),
                 nccl_comm_revoke: opt_sym!(b"ncclCommRevoke\0", FnNcclCommRevoke),
+                nccl_comm_mem_stats: opt_sym!(b"ncclCommMemStats\0", FnNcclCommMemStats),
                 nccl_group_start: sym!(b"ncclGroupStart\0", FnNcclGroupStart),
                 nccl_group_end: sym!(b"ncclGroupEnd\0", FnNcclGroupEnd),
                 nccl_send: sym!(b"ncclSend\0", FnNcclSend),
@@ -239,6 +460,33 @@ impl NcclLib {
     #[inline]
     pub fn has_comm_abort(&self) -> bool {
         self.nccl_comm_abort.is_some()
+    }
+
+    /// True if the loaded `libnccl.so.2` exports `ncclCommMemStats` (`var-047`).
+    #[inline]
+    pub fn has_comm_mem_stats(&self) -> bool {
+        self.nccl_comm_mem_stats.is_some()
+    }
+
+    /// Query `ncclCommMemStats(comm, stat, &value)` when exported by `libnccl.so.2`.
+    /// Returns `Ok(None)` cleanly on older NCCL versions that do not export `ncclCommMemStats`.
+    pub fn comm_mem_stat(&self, comm: NcclComm, stat: NcclCommMemStat) -> Result<Option<u64>> {
+        let Some(f) = self.nccl_comm_mem_stats else {
+            return Ok(None);
+        };
+        if comm.is_null() {
+            return Ok(None);
+        }
+        let mut value: u64 = 0;
+        // SAFETY: `comm` is a live communicator handle and `value` is a valid out-pointer.
+        let rc = unsafe { f(comm, stat as c_int, &mut value) };
+        if rc != NCCL_SUCCESS {
+            return Err(Error::Kernel(format!(
+                "ncclCommMemStats({stat:?}) failed with ncclResult {rc}: {}",
+                self.error_string(rc)
+            )));
+        }
+        Ok(Some(value))
     }
 
     /// Query the linked NCCL version integer (e.g. `22105` for NCCL 2.21.5).
@@ -297,6 +545,8 @@ pub struct NcclProbe {
     pub version: Option<i32>,
     /// True if the loaded `libnccl.so.2` exports `ncclCommRevoke` (NCCL >= 2.28).
     pub has_comm_revoke: bool,
+    /// True if the loaded `libnccl.so.2` exports `ncclCommMemStats` (`var-047`).
+    pub has_comm_mem_stats: bool,
     /// Library name or path from which `libnccl.so.2` was loaded, if available.
     pub loaded_from: Option<String>,
     /// Human-readable reason why NCCL multi-GPU is unavailable or lacks `ncclCommRevoke`.
@@ -308,6 +558,16 @@ impl NcclProbe {
     #[inline]
     pub fn supports_multi_gpu(&self) -> bool {
         self.available && self.has_comm_revoke
+    }
+
+    /// True iff NCCL version is `>= 2.32.3` (`23203`), required before buffer registration opt-in
+    /// (`var-047`, preventing NVIDIA/nccl#2362 multi-segment VMM aliasing).
+    #[inline]
+    pub fn supports_safe_registration(&self) -> bool {
+        self.available
+            && self
+                .version
+                .is_some_and(|v| v >= MIN_NCCL_REGISTRATION_VERSION)
     }
 }
 
@@ -323,6 +583,7 @@ pub fn probe_nccl() -> &'static NcclProbe {
                 available: false,
                 version: None,
                 has_comm_revoke: false,
+                has_comm_mem_stats: false,
                 loaded_from: None,
                 unavailable_reason: Some("NCCL multi-GPU Ulysses is Linux-only".to_owned()),
             }
@@ -334,6 +595,7 @@ pub fn probe_nccl() -> &'static NcclProbe {
                     let loaded_from = Some(lib.loaded_from().to_owned());
                     let version = lib.version().ok();
                     let has_comm_revoke = lib.has_comm_revoke();
+                    let has_comm_mem_stats = lib.has_comm_mem_stats();
                     let unavailable_reason = if has_comm_revoke {
                         None
                     } else {
@@ -352,6 +614,7 @@ pub fn probe_nccl() -> &'static NcclProbe {
                         available: true,
                         version,
                         has_comm_revoke,
+                        has_comm_mem_stats,
                         loaded_from,
                         unavailable_reason,
                     }
@@ -360,6 +623,7 @@ pub fn probe_nccl() -> &'static NcclProbe {
                     available: false,
                     version: None,
                     has_comm_revoke: false,
+                    has_comm_mem_stats: false,
                     loaded_from: None,
                     unavailable_reason: Some(err.to_string()),
                 },
@@ -396,6 +660,10 @@ pub struct NcclWorld {
     needs_abort: Vec<AtomicBool>,
     revoke_lock: Mutex<()>,
     version: i32,
+    world_tag: u64,
+    registration_policy: NcclRegistrationPolicy,
+    comm_mem_bytes: Vec<u64>,
+    _live_slot_guard: LiveCommSlotGuard,
 }
 
 // SAFETY: `NcclWorld` owns disjoint per-rank `ncclComm_t` handles initialized by `ncclCommInitAll`,
@@ -425,13 +693,40 @@ impl NcclWorld {
         Self::new(&devices)
     }
 
-    /// Initialize a multi-GPU NCCL communicator world over the explicit CUDA device ordinals.
+    /// Initialize a multi-GPU NCCL communicator world over the explicit CUDA device ordinals
+    /// using default [`NcclWorldConfig`] (`NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`,
+    /// warm-up exchange + `ExternalVramKind::NcclComm` debit, bounded live comms per GPU).
     pub fn new(devices: &[c_int]) -> Result<Self> {
+        Self::new_with_config(devices, NcclWorldConfig::default())
+    }
+
+    /// Initialize a multi-GPU NCCL communicator world with explicit [`NcclWorldConfig`] (`var-047`).
+    pub fn new_with_config(devices: &[c_int], config: NcclWorldConfig) -> Result<Self> {
         validate_device_list(devices)?;
+        let live_slot_guard = global_live_comm_limiter()
+            .try_acquire(devices, config.max_live_comms_per_gpu)?;
         let lib = NcclLib::load()?;
         let version = lib.version()?;
+        let registration_policy =
+            apply_nccl_registration_env(config.allow_buffer_registration, version)?;
         let ndev = c_int::try_from(devices.len())
             .map_err(|_| Error::Config("device list length overflows c_int".to_owned()))?;
+
+        // Snapshot pre-init free VRAM per GPU so older NCCL builds lacking `ncclCommMemStats`
+        // can fall back cleanly to the `cuMemGetInfo` delta across comm init + warm-up exchange.
+        let managers: Vec<Option<Arc<varena::GpuMemoryManager>>> = devices
+            .iter()
+            .map(|&dev| varena::GpuMemoryManager::open(dev).ok())
+            .collect();
+        let free_before: Vec<Option<u64>> = managers
+            .iter()
+            .map(|m| {
+                m.as_ref()
+                    .and_then(|mgr| mgr.raw_mem_info().ok())
+                    .map(|(free, _)| free as u64)
+            })
+            .collect();
+
         let mut comms = vec![std::ptr::null_mut(); devices.len()];
         // SAFETY: `comms` and `devices` both have length `ndev` and valid alignment.
         let rc = unsafe { (lib.nccl_comm_init_all)(comms.as_mut_ptr(), ndev, devices.as_ptr()) };
@@ -448,6 +743,54 @@ impl NcclWorld {
                 lib.error_string(rc)
             )));
         }
+
+        // Perform a tiny 1-byte warm-up collective so NCCL establishes peer connections and
+        // allocates its lazy per-peer/per-channel buffers up front before plan admission (`var-047`).
+        if config.warmup_exchange && devices.len() > 1 {
+            if let Err(err) = run_warmup_exchange(&lib, devices, &comms, &managers) {
+                for comm in &mut comms {
+                    if !comm.is_null() {
+                        // SAFETY: Clean up communicators if warm-up exchange fails.
+                        let _ = unsafe { (lib.nccl_comm_destroy)(*comm) };
+                        *comm = std::ptr::null_mut();
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        // Measure communicator GPU memory via `ncclCommMemStats(ncclStatGpuMemTotal)` when
+        // available, falling back to the `cuMemGetInfo` delta across init + warm-up exchange, and
+        // debit `ExternalVramKind::NcclComm` in each GPU's `varena::GpuMemoryManager` (`var-047`).
+        let world_tag = next_nccl_world_tag();
+        let mut comm_mem_bytes = Vec::with_capacity(devices.len());
+        for (idx, &comm) in comms.iter().enumerate() {
+            let from_stats = lib
+                .comm_mem_stat(comm, NcclCommMemStat::GpuMemTotal)
+                .ok()
+                .flatten()
+                .filter(|&b| b > 0);
+            let measured = match from_stats {
+                Some(b) => b,
+                None => {
+                    let free_after = managers[idx]
+                        .as_ref()
+                        .and_then(|mgr| mgr.raw_mem_info().ok())
+                        .map(|(free, _)| free as u64);
+                    match (free_before[idx], free_after) {
+                        (Some(before), Some(after)) => before.saturating_sub(after),
+                        _ => 0,
+                    }
+                }
+            };
+            comm_mem_bytes.push(measured);
+            if let Some(ref mgr) = managers[idx]
+                && measured > 0
+            {
+                mgr.debit_external_vram(varena::ExternalVramKind::NcclComm, world_tag, measured);
+            }
+        }
+
         let world_size = comms.len();
         let comms = comms.into_iter().map(RwLock::new).collect();
         let aborted = (0..world_size).map(|_| AtomicBool::new(false)).collect();
@@ -462,7 +805,29 @@ impl NcclWorld {
             needs_abort,
             revoke_lock: Mutex::new(()),
             version,
+            world_tag,
+            registration_policy,
+            comm_mem_bytes,
+            _live_slot_guard: live_slot_guard,
         })
+    }
+
+    /// Recorded communicator GPU memory (bytes) debited to `GpuMemoryManager` for `rank`.
+    #[inline]
+    pub fn comm_mem_bytes(&self, rank: usize) -> Option<u64> {
+        self.comm_mem_bytes.get(rank).copied()
+    }
+
+    /// Active NCCL buffer-registration policy enforced for this clique (`var-047`).
+    #[inline]
+    pub fn registration_policy(&self) -> NcclRegistrationPolicy {
+        self.registration_policy
+    }
+
+    /// Query live `ncclCommMemStats(comm, ncclStatGpuMemTotal)` for `rank` if exported.
+    pub fn query_live_comm_mem_bytes(&self, rank: usize) -> Result<Option<u64>> {
+        let guard = self.read_live_comm(rank)?;
+        self.lib.comm_mem_stat(*guard, NcclCommMemStat::GpuMemTotal)
     }
 
     /// Number of GPUs / ranks in this NCCL world.
@@ -742,6 +1107,13 @@ impl Drop for NcclWorld {
                     }
                 }
                 *comm = std::ptr::null_mut();
+            }
+        }
+        // Credit NCCL communicator GPU memory back to each GPU's `varena::GpuMemoryManager`
+        // once all communicators have been destroyed (`var-047`).
+        for &dev in &self.devices {
+            if let Some(mgr) = varena::GpuMemoryManager::get(dev) {
+                mgr.credit_external_vram(varena::ExternalVramKind::NcclComm, self.world_tag);
             }
         }
     }
@@ -1070,6 +1442,110 @@ impl<'a> NcclRankComm<'a> {
     }
 }
 
+/// Execute a tiny 1-byte `ncclAllReduce` warm-up exchange across all newly initialized ranks so
+/// NCCL connects peer channels and allocates its lazy per-peer/per-channel buffers up front before
+/// `ncclCommMemStats` / `cuMemGetInfo` delta accounting (`var-047`).
+fn run_warmup_exchange(
+    lib: &NcclLib,
+    devices: &[c_int],
+    comms: &[NcclComm],
+    managers: &[Option<Arc<varena::GpuMemoryManager>>],
+) -> Result<()> {
+    let Ok(driver) = crate::cuda_ffi::CudaDriver::load() else {
+        return Ok(());
+    };
+    let mut temp_bufs: Vec<(usize, u64)> = Vec::with_capacity(devices.len());
+    for (idx, mgr_opt) in managers.iter().enumerate() {
+        let Some(mgr) = mgr_opt else {
+            // Free any already-allocated temp buffers cleanly.
+            for (prev_idx, ptr) in temp_bufs {
+                if let Some(ref prev_mgr) = managers[prev_idx] {
+                    let _ = prev_mgr.free_persistent(ptr, 0);
+                    let _ = prev_mgr.trim_fast();
+                }
+            }
+            return Ok(());
+        };
+        let ptr = match mgr.alloc_persistent(256, 0) {
+            Ok(p) => p,
+            Err(err) => {
+                for (prev_idx, prev_ptr) in temp_bufs {
+                    if let Some(ref prev_mgr) = managers[prev_idx] {
+                        let _ = prev_mgr.free_persistent(prev_ptr, 0);
+                        let _ = prev_mgr.trim_fast();
+                    }
+                }
+                return Err(crate::cuda_ffi::varena_bridge::map_varena_err(err));
+            }
+        };
+        temp_bufs.push((idx, ptr));
+    }
+
+    let mut group_err: Option<Error> = None;
+    if let Err(err) = lib.group_start() {
+        group_err = Some(err);
+    } else {
+        for &(idx, ptr) in &temp_bufs {
+            let dev = devices[idx];
+            if let Ok(ctx) = driver.device_primary_ctx_retain(dev) {
+                // SAFETY: `ctx` is a freshly retained primary context for `dev`.
+                let push_res = unsafe { driver.ctx_push_current(ctx) };
+                if let Ok(_guard) = push_res {
+                    // SAFETY: `ptr` is a live 256-byte device buffer on `dev`, `comms[idx]` is a
+                    // live communicator for `dev`, and `null_mut()` is the default CUDA stream.
+                    let rc = unsafe {
+                        (lib.nccl_all_reduce)(
+                            ptr as *const c_void,
+                            ptr as *mut c_void,
+                            1,
+                            NcclDataType::Uint8 as c_int,
+                            NcclRedOp::Sum as c_int,
+                            comms[idx],
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if let Err(err) = lib.check("ncclAllReduce(warmup)", rc)
+                        && group_err.is_none()
+                    {
+                        group_err = Some(err);
+                    }
+                }
+                // SAFETY: Balances `device_primary_ctx_retain(dev)`.
+                let _ = unsafe { driver.device_primary_ctx_release(dev) };
+            }
+        }
+        if let Err(err) = lib.group_end()
+            && group_err.is_none()
+        {
+            group_err = Some(err);
+        }
+    }
+
+    // Drain warm-up exchange on every device and immediately free + trim the temporary 256 B
+    // buffers so `cuMemGetInfo` fallback delta reflects ONLY NCCL's own retained comm memory.
+    for &(idx, ptr) in &temp_bufs {
+        let dev = devices[idx];
+        if let Ok(ctx) = driver.device_primary_ctx_retain(dev) {
+            // SAFETY: Primary context retained for `dev`.
+            if let Ok(_guard) = unsafe { driver.ctx_push_current(ctx) } {
+                // SAFETY: Context is current on this init thread; synchronizes warm-up exchange.
+                let _ = unsafe { driver.ctx_synchronize() };
+            }
+            // SAFETY: Balances `device_primary_ctx_retain(dev)`.
+            let _ = unsafe { driver.device_primary_ctx_release(dev) };
+        }
+        if let Some(ref mgr) = managers[idx] {
+            let _ = mgr.free_persistent(ptr, 0);
+            let _ = mgr.trim_fast();
+        }
+    }
+
+    match group_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn validate_device_list(devices: &[c_int]) -> Result<()> {
     if devices.is_empty() {
         return Err(Error::Config(
@@ -1151,6 +1627,86 @@ mod tests {
 
         assert_eq!(NCCL_IN_PROGRESS, 7);
         assert_eq!(NCCL_REVOKE_DEFAULT, 0);
+        assert_eq!(NcclCommMemStat::GpuMemSuspend as i32, 0);
+        assert_eq!(NcclCommMemStat::GpuMemSuspended as i32, 1);
+        assert_eq!(NcclCommMemStat::GpuMemPersist as i32, 2);
+        assert_eq!(NcclCommMemStat::GpuMemTotal as i32, 3);
+        assert_eq!(MIN_NCCL_REGISTRATION_VERSION, 23203);
+    }
+
+    #[test]
+    fn var047_registration_policy_defaults_disabled_and_rejects_old_nccl_on_opt_in() {
+        // Default (opt-in = false): ALWAYS Disabled regardless of NCCL version, setting
+        // NCCL_GRAPH_REGISTER=0 and NCCL_LOCAL_REGISTER=0!
+        let p = apply_nccl_registration_env(false, 22803).unwrap();
+        assert_eq!(p, NcclRegistrationPolicy::Disabled);
+        assert_eq!(std::env::var("NCCL_GRAPH_REGISTER").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("NCCL_LOCAL_REGISTER").as_deref(), Ok("0"));
+
+        // Even on NCCL >= 2.32.3, default without explicit opt-in remains Disabled!
+        assert_eq!(
+            validate_nccl_registration_policy(false, 23207).unwrap(),
+            NcclRegistrationPolicy::Disabled
+        );
+
+        // Explicit opt-in on NCCL < 2.32.3 (e.g. 2.28.3 or 2.32.2) MUST fail loudly!
+        let err_228 = validate_nccl_registration_policy(true, 22803)
+            .expect_err("NCCL 2.28.3 must be rejected on registration opt-in");
+        assert!(
+            matches!(err_228, Error::Unsupported(ref msg) if msg.contains("23203") && msg.contains("2362")),
+            "unexpected error: {err_228:?}"
+        );
+        let err_2322 = validate_nccl_registration_policy(true, 23202)
+            .expect_err("NCCL 2.32.2 must be rejected on registration opt-in");
+        assert!(matches!(err_2322, Error::Unsupported(_)));
+
+        // Explicit opt-in on NCCL >= 2.32.3 succeeds!
+        assert_eq!(
+            validate_nccl_registration_policy(true, 23203).unwrap(),
+            NcclRegistrationPolicy::Enabled
+        );
+        assert_eq!(
+            validate_nccl_registration_policy(true, 23207).unwrap(),
+            NcclRegistrationPolicy::Enabled
+        );
+    }
+
+    #[test]
+    fn var047_live_comm_limiter_enforces_per_gpu_bound_atomically() {
+        let limiter = LiveCommLimiter::new(2);
+        assert_eq!(limiter.live_count(0), 0);
+        assert_eq!(limiter.live_count(1), 0);
+
+        let g1 = limiter.try_acquire(&[0, 1], None).unwrap();
+        assert_eq!(limiter.live_count(0), 1);
+        assert_eq!(limiter.live_count(1), 1);
+
+        let g2 = limiter.try_acquire(&[0, 2], None).unwrap();
+        assert_eq!(limiter.live_count(0), 2);
+        assert_eq!(limiter.live_count(1), 1);
+        assert_eq!(limiter.live_count(2), 1);
+
+        // GPU 0 is at max=2 -> acquiring [0, 3] MUST reject cleanly AND NOT leak count on GPU 3!
+        let err = limiter
+            .try_acquire(&[0, 3], None)
+            .expect_err("GPU 0 at live comm cap must reject");
+        assert!(matches!(err, Error::Config(ref msg) if msg.contains("max 2 per GPU")));
+        assert_eq!(limiter.live_count(0), 2);
+        assert_eq!(limiter.live_count(3), 0);
+
+        // Dropping g1 frees slots on GPUs 0 & 1 -> now [0, 3] succeeds!
+        drop(g1);
+        assert_eq!(limiter.live_count(0), 1);
+        assert_eq!(limiter.live_count(1), 0);
+        let g3 = limiter.try_acquire(&[0, 3], None).unwrap();
+        assert_eq!(limiter.live_count(0), 2);
+        assert_eq!(limiter.live_count(3), 1);
+
+        drop(g2);
+        drop(g3);
+        assert_eq!(limiter.live_count(0), 0);
+        assert_eq!(limiter.live_count(2), 0);
+        assert_eq!(limiter.live_count(3), 0);
     }
 
     #[test]

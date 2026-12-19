@@ -15,8 +15,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::llm_client::LlmMemorySnapshot;
 
-/// Default physical driver/runtime reserve (`384 MiB`, matching `varena::DEFAULT_PHYSICAL_RESERVE_BYTES`).
-pub const DEFAULT_DRIVER_OVERHEAD_BYTES: u64 = varena::DEFAULT_PHYSICAL_RESERVE_BYTES as u64;
+/// Fallback physical driver/runtime reserve (`384 MiB`, matching
+/// `varena::FALLBACK_PHYSICAL_RESERVE_BYTES`) used only before `varena::GpuMemoryManager` has
+/// measured the live CUDA/cuBLAS/cuDNN baseline overhead (`var-048`).
+pub const DEFAULT_DRIVER_OVERHEAD_BYTES: u64 = varena::FALLBACK_PHYSICAL_RESERVE_BYTES as u64;
 
 /// Residency tier of a tracked model construction on one physical GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,15 +132,18 @@ impl DeviceResidencyState {
 
     fn snapshot(&self, gpu_id: i32) -> GpuResidencySnapshot {
         let mut effective_capacity_bytes = self.effective_capacity_bytes();
+        let mut driver_overhead_bytes = self.driver_overhead_bytes;
         let mut usable_capacity_bytes =
-            effective_capacity_bytes.saturating_sub(self.driver_overhead_bytes);
+            effective_capacity_bytes.saturating_sub(driver_overhead_bytes);
 
-        // Single VRAM authority (`var-043` / #11): reconcile capacity directly against the live
-        // `varena::GpuMemoryManager` (or physical NVML total via UUID if not yet opened) so
-        // `GpuDeviceResidency` never diverges from `varena` or silently treats an unseeded GPU
-        // as "unknown / unbounded".
+        // Single VRAM authority (`var-043` / `var-048`): reconcile capacity directly against the
+        // live `varena::GpuMemoryManager` (including measured library baseline + external VRAM
+        // debits + `--vram-cap`) so `GpuDeviceResidency` never diverges from `varena`.
         #[cfg(feature = "cuda")]
         if let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) {
+            let st = mgr.stats();
+            driver_overhead_bytes =
+                (st.baseline_overhead_bytes.saturating_add(st.physical_reserve_bytes)) as u64;
             let v_usable = mgr.usable_capacity_bytes() as u64;
             usable_capacity_bytes = if usable_capacity_bytes > 0 {
                 usable_capacity_bytes.min(v_usable)
@@ -146,7 +151,6 @@ impl DeviceResidencyState {
                 v_usable
             };
             if effective_capacity_bytes == 0 {
-                let st = mgr.stats();
                 effective_capacity_bytes = match st.vram_cap_bytes {
                     Some(cap) => (st.nvml_free_at_open_bytes.min(cap)) as u64,
                     None => st.nvml_free_at_open_bytes as u64,
@@ -163,7 +167,7 @@ impl DeviceResidencyState {
             usable_capacity_bytes = varena::measured_usable_vram_bytes(
                 usize::try_from(nvml_total).unwrap_or(usize::MAX),
                 0,
-                usize::try_from(self.driver_overhead_bytes).unwrap_or(usize::MAX),
+                usize::try_from(driver_overhead_bytes).unwrap_or(usize::MAX),
                 cap.and_then(|c| usize::try_from(c).ok()),
             ) as u64;
         }
@@ -203,7 +207,7 @@ impl DeviceResidencyState {
             total_vram_bytes: self.total_vram_bytes,
             software_cap_bytes: self.software_cap_bytes,
             effective_capacity_bytes,
-            driver_overhead_bytes: self.driver_overhead_bytes,
+            driver_overhead_bytes,
             usable_capacity_bytes,
             model_weight_vram_bytes,
             llm_sidecar_vram_bytes,
@@ -389,7 +393,22 @@ impl GpuDeviceResidency {
     }
 
     pub fn update_llm_residency(&self, residency: LlmSidecarResidency) {
+        let vram_bytes = residency.vram_bytes;
         self.state.lock().unwrap_or_else(|e| e.into_inner()).llm = residency;
+        // Account the LLM sidecar / in-process LLM grant inside `varena::GpuMemoryManager`'s
+        // single device-level table so `--vram-cap` covers the whole device (`var-048`).
+        #[cfg(feature = "cuda")]
+        if let Some(mgr) = varena::GpuMemoryManager::get(self.gpu_id) {
+            if vram_bytes > 0 {
+                mgr.debit_external_vram(
+                    varena::ExternalVramKind::InProcessLlmGrant,
+                    0,
+                    vram_bytes,
+                );
+            } else {
+                let _ = mgr.credit_external_vram(varena::ExternalVramKind::InProcessLlmGrant, 0);
+            }
+        }
     }
 
     pub fn update_llm_from_rpc_snapshot(&self, snap: &LlmMemorySnapshot, in_flight: bool) {
@@ -657,30 +676,29 @@ pub(crate) fn effective_free_vram_bytes(
     physical_free.min(cap.saturating_sub(used_on_device))
 }
 
-/// Query live free GPU VRAM bytes on `gpu_id` directly from `varena::GpuMemoryManager` / NVML.
+/// Query cap-aware free GPU VRAM bytes on `gpu_id` (`min(driver_free, cap_remaining)`):
+/// ALWAYS consults an open `varena::GpuMemoryManager::free_bytes()` first so `--vram-cap` and
+/// external VRAM debits are never bypassed by reading raw NVML free memory alone (`var-048`).
 #[cfg(feature = "cuda")]
 pub(crate) fn query_cuda_free_vram_bytes(gpu_id: i32) -> Option<u64> {
     if gpu_id < 0 {
         return None;
     }
-    if let Some(free) = varena::device_free_bytes(gpu_id) {
-        return Some(free);
+    if let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) {
+        return Some(mgr.free_bytes() as u64);
     }
-    varena::GpuMemoryManager::get(gpu_id)
-        .and_then(|m| m.raw_mem_info().ok())
-        .map(|(free, _)| free as u64)
+    varena::device_free_bytes(gpu_id)
 }
 
-/// Rung-1 zero-sync fast trim on `gpu_id`: polls completed 2 MiB `PersistentPool` slabs,
-/// tail-trims idle `ScratchArena`s, and invokes `ZeroCost` hooks (`cuDeviceGraphMemTrim` +
-/// cuDNN scratch) — NEVER evicting resident weights!
+/// Rung-1 zero-sync fast trim on `gpu_id`: polls already-completed 2 MiB `PersistentPool` slabs
+/// and invokes `ZeroCost` hooks (`cuDeviceGraphMemTrim`) — ZERO `ctx_synchronize()`, NEVER
+/// evicting resident weights or warm cuDNN/LoRA caches (`var-048`).
 pub(crate) fn trim_gpu_fast(gpu_id: i32) -> u64 {
     #[cfg(feature = "cuda")]
     {
         if gpu_id < 0 {
             return 0;
         }
-        strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(gpu_id);
         varena::GpuMemoryManager::get(gpu_id)
             .and_then(|m| m.trim_fast().ok())
             .unwrap_or(0) as u64
@@ -692,9 +710,9 @@ pub(crate) fn trim_gpu_fast(gpu_id: i32) -> u64 {
     }
 }
 
-/// Ensure at least `min_free_bytes` are free on `gpu_id` via `varena::GpuMemoryManager`:
-/// always runs Rung-1 `trim_fast()`, and ONLY invokes full `reclaim(shortfall)` when live free
-/// VRAM remains strictly below `min_free_bytes`.
+/// Ensure at least `min_free_bytes` are free on `gpu_id` via `varena::GpuMemoryManager`, strictly
+/// obeying `vram_cap_bytes` (`min(driver_free, cap_remaining)`) and reclaiming ONLY the exact
+/// aligned shortfall needed (`var-048`).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> u64 {
     #[cfg(feature = "cuda")]
@@ -702,23 +720,11 @@ pub(crate) fn ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> u64 {
         if gpu_id < 0 {
             return 0;
         }
-        let freed = trim_gpu_fast(gpu_id);
-        if min_free_bytes > 0
-            && let Some(free) = query_cuda_free_vram_bytes(gpu_id)
-            && free >= min_free_bytes
-        {
-            return freed;
-        }
-        let target = if min_free_bytes == 0 {
-            usize::MAX
-        } else {
-            let free = query_cuda_free_vram_bytes(gpu_id).unwrap_or(0);
-            usize::try_from(min_free_bytes.saturating_sub(free)).unwrap_or(usize::MAX)
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return 0;
         };
-        let extra = varena::GpuMemoryManager::get(gpu_id)
-            .and_then(|m| m.reclaim(target).ok())
-            .map_or(0, |r| r.reclaimed_bytes as u64);
-        freed.saturating_add(extra)
+        let target = usize::try_from(min_free_bytes).unwrap_or(usize::MAX);
+        mgr.ensure_free_vram(target).unwrap_or(0) as u64
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -727,16 +733,13 @@ pub(crate) fn ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> u64 {
     }
 }
 
-#[cfg(feature = "cuda")]
-const EVICTION_RECLAIM_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// Reclaim fast Rung-1 slabs after runner eviction, escalating to `GpuMemoryManager::reclaim()`
-/// ONLY when live free VRAM remains below `4 GiB`.
+/// Reclaim zero-cost Rung-1 completed slabs after runner eviction (no hardcoded headroom cliff;
+/// demand allocations trigger exact shortfall-sized `reclaim()` when needed, `var-048`).
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn reclaim_after_eviction(gpu_id: i32) -> u64 {
     #[cfg(feature = "cuda")]
     {
-        ensure_free_vram(gpu_id, EVICTION_RECLAIM_HEADROOM_BYTES)
+        trim_gpu_fast(gpu_id)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -753,7 +756,6 @@ pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
         if gpu_id < 0 {
             return 0;
         }
-        strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(gpu_id);
         varena::GpuMemoryManager::get(gpu_id)
             .and_then(|m| m.reclaim(usize::MAX).ok())
             .map_or(0, |r| r.reclaimed_bytes as u64)

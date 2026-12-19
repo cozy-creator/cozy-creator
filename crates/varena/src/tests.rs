@@ -12,14 +12,14 @@ use crate::chunk_slab::ChunkSha256;
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookPriority, ReclaimHook};
 use crate::host_cache::{PinnedHostCache, compute_host_cache_limit_bytes};
-use crate::manager::GpuMemoryManager;
+use crate::manager::{AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, WorkingScope};
 use crate::regime::{
-    DEFAULT_PHYSICAL_RESERVE_BYTES, ExecutionRegime, RegimeInput, measured_usable_vram_bytes,
-    select_regime,
+    ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
+    measured_usable_vram_bytes, select_regime,
 };
 use crate::scratch::ScratchArena;
 use crate::weights::{
-    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionState, Source,
+    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionClass, RegionState, Source,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -181,16 +181,17 @@ fn four_rung_reclaim_ordering_and_off_lock_invariants() {
     let _g2 = mgr.register_hook(h2.clone());
     let _g4 = mgr.register_hook(h4.clone());
 
-    // 1. Seed a pending-fence 2 MiB PersistentPool allocation so Rung 2 must sync its event off-lock.
+    // 1. Seed a pending-fence 2 MiB PersistentPool allocation so Rung 4 must sync its event off-lock.
     backend.set_events_start_pending(true);
     let p_large = mgr.alloc_persistent(2 * MIB, 1).unwrap();
     mgr.free_persistent(p_large, 1).unwrap();
 
-    // 2. Seed an idle 2 MiB ScratchArena (reclaimed in Rung 1).
+    // 2. Seed an idle 2 MiB ScratchArena (reclaimed in Rung 3: IdleScratchAndEphemera).
     let arena = mgr.scratch_arena(16 * MIB).unwrap();
     assert!(arena.ensure_mapped(2 * MIB).unwrap());
 
-    // 3. Seed an unpinned 4 MiB WeightRegion with `capture_before_evict` into PinnedHostCache (Rung 3).
+    // 3. Seed an unpinned 4 MiB WeightRegion with `capture_before_evict` into PinnedHostCache
+    //    (reclaimed in Rung 2: ColdWeights, BEFORE idle scratch or WarmCache hooks!).
     let host_cache = Arc::new(PinnedHostCache::with_limit(32 * MIB));
     let src = Arc::new(MockWeightSource::with_capture(
         0xAB,
@@ -206,27 +207,29 @@ fn four_rung_reclaim_ordering_and_off_lock_invariants() {
     drop(pin);
     assert_eq!(region.state(), RegionState::Mapped);
 
-    // Ask for more than Rungs 1+2+3 combined so ALL 4 rungs execute in strict order!
-    // Rung 1: 2 MiB arena + 2 MiB ZeroCost hook = 4 MiB
-    // Rung 2: 2 MiB synced PersistentPool + 2 MiB WarmCache hook = 4 MiB
-    // Rung 3: 4 MiB WeightRegion (with off-lock D2H capture into PinnedHostCache) = 4 MiB
-    // Rung 4: 4 MiB LastResort hook = 4 MiB
+    // Ask for more than Rungs 1+2+3+4 combined so ALL 4 rungs execute in strict cost order!
+    // Rung 1 (ZeroCost):               2 MiB ZeroCost hook = 2 MiB (zero sync, zero scratch trim)
+    // Rung 2 (ColdWeights):            4 MiB WeightRegion (off-lock D2H capture) = 4 MiB
+    // Rung 3 (IdleScratchAndEphemera): 2 MiB idle arena + 2 MiB WarmCache hook = 4 MiB
+    // Rung 4 (FenceWaitAndRetry):      2 MiB synced PersistentPool + 4 MiB LastResort hook = 6 MiB
     let report = mgr.reclaim(20 * MIB).unwrap();
     assert_eq!(report.rung_reached, 4);
-    assert_eq!(report.rung1_bytes, 4 * MIB);
+    assert_eq!(report.max_rung(), ReclaimRung::Rung4FenceWaitAndRetry);
+    assert_eq!(report.rung1_bytes, 2 * MIB);
     assert_eq!(report.rung2_bytes, 4 * MIB);
     assert_eq!(report.rung3_bytes, 4 * MIB);
-    assert_eq!(report.rung4_bytes, 4 * MIB);
+    assert_eq!(report.rung4_bytes, 6 * MIB);
     assert_eq!(report.reclaimed_bytes, 16 * MIB);
     assert_eq!(report.evicted_regions, 1);
 
-    // Strict ordering verified: ZeroCost -> WarmCache -> LastResort.
+    // Strict ordering verified: ZeroCost -> (ColdWeights) -> WarmCache -> (FenceWait) -> LastResort.
     assert_eq!(
         *log.lock().unwrap(),
         vec!["rung1_zero_cost", "rung2_warm_cache", "rung4_last_resort"]
     );
-    // Built-in cuDeviceGraphMemTrim ZeroCost hook also ran in Rung 1!
+    // Built-in cuDeviceGraphMemTrim ZeroCost hook also ran in Rung 1, with ZERO ctx_synchronize!
     assert!(backend.graph_mem_trim_calls() >= 1);
+    assert_eq!(backend.ctx_synchronize_calls(), 0);
     // Off-lock event sync and off-lock D2H capture both verified!
     assert!(sync_saw_unlocked.load(Ordering::Acquire));
     assert!(src.capture_saw_unlocked.load(Ordering::Acquire));
@@ -280,35 +283,37 @@ fn reclaim_stops_early_at_rung1_when_satisfied() {
 fn capture_depth_fails_closed_with_capture_map() {
     let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    const STREAM_A: u64 = 1;
 
-    let arena = mgr.scratch_arena(32 * MIB).unwrap();
+    let arena = mgr.scratch_arena_on_stream(32 * MIB, STREAM_A).unwrap();
     assert!(arena.ensure_mapped(2 * MIB).unwrap());
 
     let src_mapped = Arc::new(MockWeightSource::new(1));
     let mapped_region = mgr.weight_region(2 * MIB, src_mapped, None, None).unwrap();
     #[allow(unsafe_code)]
-    let pin = unsafe { mapped_region.use_on(1) }.unwrap();
+    let pin = unsafe { mapped_region.use_on(STREAM_A) }.unwrap();
     drop(pin);
 
     let src_cold = Arc::new(MockWeightSource::new(2));
     let cold_region = mgr.weight_region(2 * MIB, src_cold, None, None).unwrap();
 
     // Seed one small slab with a free slot before capture.
-    let small1 = mgr.alloc_persistent(4096, 1).unwrap();
+    let small1 = mgr.alloc_persistent(4096, STREAM_A).unwrap();
     assert_ne!(small1, 0);
 
-    // Enter CUDA Graph capture (`capture_depth == 1`).
-    let cap_guard = mgr.enter_capture().unwrap();
-    assert!(mgr.is_capturing());
+    // Enter CUDA Graph capture on STREAM_A.
+    let cap_guard = mgr.enter_capture(STREAM_A).unwrap();
+    assert!(mgr.is_stream_capturing(STREAM_A));
+    assert!(mgr.is_any_stream_capturing());
 
-    // 1. reclaim() MUST fail closed with CaptureMap.
+    // 1. Global reclaim() / trim_fast() MUST fail closed with CaptureMap.
     assert!(matches!(
         mgr.reclaim(2 * MIB),
         Err(Error::CaptureMap { .. })
     ));
     assert!(matches!(mgr.trim_fast(), Err(Error::CaptureMap { .. })));
 
-    // 2. ScratchArena growth & trim MUST fail closed with CaptureMap.
+    // 2. ScratchArena growth & trim on STREAM_A MUST fail closed with CaptureMap.
     assert!(matches!(
         arena.ensure_mapped(4 * MIB),
         Err(Error::CaptureMap { .. })
@@ -317,28 +322,29 @@ fn capture_depth_fails_closed_with_capture_map() {
     // Already-mapped request succeeds cleanly.
     assert!(arena.ensure_mapped(2 * MIB).unwrap());
 
-    // 3. Unmapped WeightRegion::use_on MUST fail closed with CaptureMap; mapped succeeds!
+    // 3. Unmapped WeightRegion::use_on(STREAM_A) MUST fail closed with CaptureMap; mapped succeeds!
     #[allow(unsafe_code)]
     {
         assert!(matches!(
-            unsafe { cold_region.use_on(1) },
+            unsafe { cold_region.use_on(STREAM_A) },
             Err(Error::CaptureMap { .. })
         ));
-        let hit_pin = unsafe { mapped_region.use_on(1) }.unwrap();
+        let hit_pin = unsafe { mapped_region.use_on(STREAM_A) }.unwrap();
         drop(hit_pin);
     }
 
-    // 4. PersistentPool: existing small slab free slot succeeds; new 2 MiB slab fails closed!
-    let small2 = mgr.alloc_persistent(4096, 1).unwrap();
+    // 4. PersistentPool on STREAM_A: existing small slab free slot succeeds; new 2 MiB slab fails closed!
+    let small2 = mgr.alloc_persistent(4096, STREAM_A).unwrap();
     assert_ne!(small2, 0);
     assert!(matches!(
-        mgr.alloc_persistent(4 * MIB, 1),
+        mgr.alloc_persistent(4 * MIB, STREAM_A),
         Err(Error::CaptureMap { .. })
     ));
 
     // Drop capture guard -> normal mapping/reclaim resumes immediately!
     drop(cap_guard);
-    assert!(!mgr.is_capturing());
+    assert!(!mgr.is_stream_capturing(STREAM_A));
+    assert!(!mgr.is_any_stream_capturing());
     assert!(arena.ensure_mapped(4 * MIB).unwrap());
 }
 
@@ -537,16 +543,16 @@ fn sha256_weight_dedup_shares_physical_2mib_slabs_zero_extra_vram() {
 
 #[test]
 fn select_regime_thresholds_and_6gib_vram_cap() {
-    // 1. Measured usable VRAM formula: NVML_free_at_open - ctx_overhead - 384 MiB, respecting 6 GiB cap.
+    // 1. Measured usable VRAM formula: NVML_free_at_open - baseline - slack, respecting 6 GiB cap.
     let usable_6g = measured_usable_vram_bytes(
         24 * GIB,
         300 * MIB,
-        DEFAULT_PHYSICAL_RESERVE_BYTES,
+        MEASURED_BASELINE_SLACK_BYTES,
         Some(6 * GIB),
     );
     assert_eq!(
         usable_6g,
-        6 * GIB - 300 * MIB - DEFAULT_PHYSICAL_RESERVE_BYTES
+        6 * GIB - 300 * MIB - MEASURED_BASELINE_SLACK_BYTES
     );
 
     // 2. Test all 4 regimes on a 12 GiB model (400 MiB/block, 1 GiB pinned, 1.5 GiB peak act, 256 MiB tiled act):
@@ -1287,4 +1293,697 @@ fn bug11_cuda_uuid_formatting_and_visible_devices_remapping() {
         resolve_visible_device_selector(-1, None),
         NvmlDeviceSelector::Invalid
     );
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for var-047 (NCCL pinned ranges & external VRAM accounting)
+// and var-048 (reclaim cost order, per-stream capture scope, device-wide cap,
+// measured baseline, foreign-process typed wait).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let owner = mgr.register_owner("ulysses-comm");
+
+    // 1. WeightRegion marked `RegionClass::NcclRegistered` MUST NEVER be evicted by reclaim or demote!
+    let reg_nccl = owner
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), None)
+        .unwrap();
+    let reg_std = owner
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(2)), None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    {
+        drop(unsafe { reg_nccl.use_on(1) }.unwrap());
+        drop(unsafe { reg_std.use_on(1) }.unwrap());
+    }
+    reg_nccl.set_region_class(RegionClass::NcclRegistered);
+    assert_eq!(reg_nccl.region_class(), RegionClass::NcclRegistered);
+    assert!(reg_nccl.is_nccl_registered());
+
+    // 2. ScratchArena with first 2 MiB registered with NCCL, second 2 MiB unpinned:
+    //    - Explicit `unmap_physical()` / `trim_tail(0)` (Tier-2 suspend / Pause) MUST fail loudly
+    //      with `Error::NcclPinned` without unmapping the pinned range!
+    //    - `reclaim(usize::MAX)` may trim ONLY the unpinned tail slab (4 MiB -> 2 MiB) and MUST
+    //      preserve the pinned 2 MiB!
+    let arena = mgr.scratch_arena(16 * MIB).unwrap();
+    assert!(arena.ensure_mapped(4 * MIB).unwrap());
+    let arena_va = arena.base_va();
+    let arena_pin_guard = mgr
+        .register_nccl_pinned_range_guard(arena_va, 2 * MIB)
+        .unwrap();
+
+    // 3. PersistentPool buffer registered with NCCL: `free_persistent` MUST refuse with `Error::NcclPinned`!
+    let comm_buf = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    let comm_pin_id = mgr.register_nccl_pinned_range(comm_buf, 2 * MIB).unwrap();
+    assert!(matches!(
+        mgr.free_persistent(comm_buf, 1),
+        Err(Error::NcclPinned { .. })
+    ));
+
+    // Explicit Tier-2 suspend / Pause on arena MUST fail closed with `Error::NcclPinned`!
+    assert!(matches!(
+        arena.unmap_physical(),
+        Err(Error::NcclPinned { .. })
+    ));
+    assert_eq!(arena.mapped_bytes(), 4 * MIB);
+    assert_eq!(backend.unmap_count(arena_va), 0);
+
+    // Full reclaim(usize::MAX), trim_fast(), and OwnerHandle::demote_to_host():
+    // - evicts `reg_std` (4 MiB)
+    // - trims ONLY the unpinned 2 MiB tail of `arena` (preserving pinned `arena_va .. +2 MiB`)
+    // - leaves `reg_nccl` (4 MiB) and `comm_buf` (2 MiB) 100% mapped!
+    let report = mgr.reclaim(usize::MAX).unwrap();
+    assert_eq!(report.evicted_regions, 1);
+    assert_eq!(reg_std.state(), RegionState::Unmapped);
+    assert_eq!(reg_nccl.state(), RegionState::Mapped);
+    assert!(backend.is_mapped(reg_nccl.ptr()));
+    assert_eq!(arena.mapped_bytes(), 2 * MIB);
+    assert!(backend.is_mapped(arena_va));
+    assert_eq!(backend.unmap_count(arena_va), 0);
+    assert!(backend.is_mapped(comm_buf));
+
+    assert_eq!(mgr.trim_fast().unwrap(), 0);
+    assert_eq!(owner.demote_to_host().unwrap(), 0);
+    assert_eq!(reg_nccl.state(), RegionState::Mapped);
+
+    // Deregister everything -> now reclaim / unmap / free succeed cleanly!
+    reg_nccl.set_region_class(RegionClass::Standard);
+    drop(arena_pin_guard);
+    assert!(mgr.unregister_nccl_pinned_range(comm_pin_id));
+
+    mgr.free_persistent(comm_buf, 1).unwrap();
+    assert_eq!(arena.unmap_physical().unwrap(), 2 * MIB);
+    let report2 = mgr.reclaim(usize::MAX).unwrap();
+    assert_eq!(report2.reclaimed_bytes, 6 * MIB); // 2 MiB comm_buf + 4 MiB reg_nccl
+    assert_eq!(reg_nccl.state(), RegionState::Unmapped);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn var047_external_vram_nccl_comm_debit_reduces_admission_and_credit_restores() {
+    let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    mgr.set_vram_cap(Some(16 * MIB));
+    assert_eq!(mgr.usable_capacity_bytes(), 16 * MIB);
+    assert_eq!(mgr.free_bytes(), 16 * MIB);
+
+    // Debit 6 MiB for an NCCL communicator + 2 MiB for ModuleCode + 2 MiB for InProcessLlmGrant.
+    mgr.debit_external_vram(ExternalVramKind::NcclComm, 100, (6 * MIB) as u64);
+    mgr.debit_external_vram(ExternalVramKind::ModuleCode, 1, (2 * MIB) as u64);
+    mgr.debit_external_vram(ExternalVramKind::InProcessLlmGrant, 0, (2 * MIB) as u64);
+
+    assert_eq!(mgr.external_vram_bytes(), 10 * MIB);
+    assert_eq!(mgr.usable_capacity_bytes(), 6 * MIB);
+    assert_eq!(mgr.free_bytes(), 6 * MIB);
+    assert_eq!(mgr.stats().external_vram_bytes, 10 * MIB);
+
+    // 8 MiB VMM allocation MUST be rejected because only 6 MiB remains under the 16 MiB cap!
+    let err = mgr
+        .alloc_persistent(8 * MIB, 1)
+        .expect_err("NcclComm + external debits must reduce VMM admission capacity");
+    assert!(matches!(
+        err,
+        Error::Exhausted {
+            requested_bytes,
+            available_bytes,
+        } if requested_bytes == 8 * MIB && available_bytes == 6 * MIB
+    ));
+
+    // 6 MiB allocation succeeds.
+    let p = mgr.alloc_persistent(6 * MIB, 1).unwrap();
+    assert_eq!(mgr.free_bytes(), 0);
+
+    // Credit NCCL comm back on destroy -> exact 6 MiB restored immediately!
+    let credited = mgr.credit_external_vram(ExternalVramKind::NcclComm, 100);
+    assert_eq!(credited, (6 * MIB) as u64);
+    assert_eq!(mgr.usable_capacity_bytes(), 12 * MIB);
+    assert_eq!(mgr.free_bytes(), 6 * MIB);
+
+    // Now another 6 MiB VMM allocation succeeds!
+    let p2 = mgr.alloc_persistent(6 * MIB, 1).unwrap();
+    mgr.free_persistent(p, 1).unwrap();
+    mgr.free_persistent(p2, 1).unwrap();
+    assert_eq!(mgr.trim_fast().unwrap(), 12 * MIB);
+}
+
+#[test]
+fn var048_reclaim_cost_order_cold_weights_furthest_ahead_before_warm_ephemera() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    // Register a WarmCache hook (LoRA cache / cuDNN plans) that MUST NOT run while cold weights satisfy!
+    let warm_calls = Arc::new(AtomicUsize::new(0));
+    let warm_calls_c = Arc::clone(&warm_calls);
+    let _g_warm = mgr.register_hook(Arc::new(RecordingHook {
+        name: "warm_lora_and_cudnn",
+        priority: HookPriority::WarmCache,
+        freed_per_call: 4 * MIB,
+        log: Arc::clone(&log),
+        manager: Arc::clone(&mgr),
+        calls: AtomicUsize::new(0),
+    }));
+    let _g_warm_count = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "warm_counter",
+        HookPriority::WarmCache,
+        move |_| {
+            warm_calls_c.fetch_add(1, Ordering::Relaxed);
+            0
+        },
+    )));
+
+    // Idle ScratchArena (2 MiB): MUST stay intact while cold weights satisfy Rung 2!
+    let idle_arena = mgr.scratch_arena(16 * MIB).unwrap();
+    assert!(idle_arena.ensure_mapped(2 * MIB).unwrap());
+
+    // 4 cold WeightRegions:
+    //   r_soon, r_mid, r_far declared in upcoming queue order [r_soon, r_mid, r_far],
+    //   plus r_unsched (not in upcoming queue at all).
+    let mk = |tag: u8| {
+        let r = mgr
+            .weight_region(2 * MIB, Arc::new(MockWeightSource::new(tag)), None, None)
+            .unwrap();
+        #[allow(unsafe_code)]
+        drop(unsafe { r.use_on(1) }.unwrap());
+        r
+    };
+    let r_soon = mk(1);
+    let r_mid = mk(2);
+    let r_far = mk(3);
+    let r_unsched = mk(4);
+
+    // Declare upcoming queue order: soonest first -> furthest ahead last!
+    mgr.set_upcoming_region_order(&[r_soon.id(), r_mid.id(), r_far.id()]);
+
+    // Reclaim 4 MiB: MUST stop at Rung 2 (`Rung2ColdWeights`), evicting `r_unsched` (unscheduled)
+    // then `r_far` (furthest ahead in queue), keeping `r_soon`, `r_mid`, `idle_arena`, and
+    // `WarmCache` (LoRA/cuDNN) 100% intact with ZERO sync_event / ctx_synchronize calls!
+    let rep1 = mgr.reclaim(4 * MIB).unwrap();
+    assert_eq!(rep1.max_rung(), ReclaimRung::Rung2ColdWeights);
+    assert_eq!(rep1.rung2_bytes, 4 * MIB);
+    assert_eq!(rep1.rung3_bytes, 0);
+    assert_eq!(rep1.rung4_bytes, 0);
+    assert_eq!(r_unsched.state(), RegionState::Unmapped);
+    assert_eq!(r_far.state(), RegionState::Unmapped);
+    assert_eq!(r_mid.state(), RegionState::Mapped);
+    assert_eq!(r_soon.state(), RegionState::Mapped);
+    assert_eq!(idle_arena.mapped_bytes(), 2 * MIB);
+    assert_eq!(warm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.sync_event_calls(), 0);
+    assert_eq!(backend.ctx_synchronize_calls(), 0);
+
+    // Reclaim 2 MiB more -> MUST evict `r_mid` (further ahead than `r_soon`), STILL at Rung 2!
+    let rep2 = mgr.reclaim(2 * MIB).unwrap();
+    assert_eq!(rep2.max_rung(), ReclaimRung::Rung2ColdWeights);
+    assert_eq!(r_mid.state(), RegionState::Unmapped);
+    assert_eq!(r_soon.state(), RegionState::Mapped);
+    assert_eq!(idle_arena.mapped_bytes(), 2 * MIB);
+    assert_eq!(warm_calls.load(Ordering::Relaxed), 0);
+
+    // Pin `r_soon` so no cold weights remain -> reclaiming 4 MiB now escalates to Rung 3
+    // (`Rung3IdleScratchAndEphemera`): trims idle_arena (2 MiB) + WarmCache hook (2 MiB),
+    // STILL with zero `ctx_synchronize` and zero `sync_event`!
+    #[allow(unsafe_code)]
+    let _keep_soon = unsafe { r_soon.use_on(1) }.unwrap();
+    let rep3 = mgr.reclaim(4 * MIB).unwrap();
+    assert_eq!(rep3.max_rung(), ReclaimRung::Rung3IdleScratchAndEphemera);
+    assert_eq!(rep3.rung2_bytes, 0);
+    assert_eq!(rep3.rung3_bytes, 4 * MIB);
+    assert_eq!(idle_arena.mapped_bytes(), 0);
+    assert_eq!(backend.sync_event_calls(), 0);
+    assert_eq!(backend.ctx_synchronize_calls(), 0);
+}
+
+#[test]
+fn var048_run_adaptive_shortfall_reclaim_preserves_other_resident_models() {
+    let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    mgr.set_vram_cap(Some(16 * MIB));
+
+    let owner_models = mgr.register_owner("resident-models");
+    let owner_vae = mgr.register_owner("vae-decode");
+
+    // Load 3 independent 4 MiB resident models (12 MiB total, leaving 4 MiB free).
+    let mk_model = |tag: u8| {
+        let r = owner_models
+            .weight_region(4 * MIB, Arc::new(MockWeightSource::new(tag)), None)
+            .unwrap();
+        #[allow(unsafe_code)]
+        drop(unsafe { r.use_on(1) }.unwrap());
+        r
+    };
+    let model_a = mk_model(1);
+    let model_b = mk_model(2);
+    let model_c = mk_model(3);
+    assert_eq!(mgr.free_bytes(), 4 * MIB);
+
+    // VAE adaptive op:
+    // - Level 2 (Full): needs 10 MiB -> OOMs (`Exhausted { requested: 10 MiB, available: 4 MiB }`)
+    // - Level 1 (Tiled): needs 6 MiB (estimated_bytes(1) == 6 MiB -> shortfall is ONLY 2 MiB,
+    //   rounded to 2 MiB -> evicts ONLY ONE 4 MiB model `model_a` leaving `model_b` & `model_c`
+    //   100% resident!)
+    struct VaeTileOp {
+        attempts: Vec<u32>,
+    }
+    impl AdaptiveOp for VaeTileOp {
+        type Level = u32;
+        type Output = u32;
+
+        fn site_key(&self) -> String {
+            "vae.decode.tile".into()
+        }
+        fn max_level(&self) -> u32 {
+            2
+        }
+        fn step_down(&self, cur: u32) -> Option<u32> {
+            (cur > 1).then_some(cur - 1)
+        }
+        fn estimated_bytes(&self, level: u32) -> usize {
+            match level {
+                2 => 10 * MIB,
+                _ => 6 * MIB,
+            }
+        }
+        fn execute(&mut self, level: u32, scope: &mut WorkingScope<'_>) -> Result<u32> {
+            self.attempts.push(level);
+            let need = self.estimated_bytes(level);
+            if scope.manager().free_bytes() < need {
+                return Err(Error::Exhausted {
+                    requested_bytes: need,
+                    available_bytes: scope.manager().free_bytes(),
+                });
+            }
+            let ptr = scope.manager().alloc_persistent(need, scope.stream())?;
+            scope.manager().free_persistent(ptr, scope.stream())?;
+            Ok(level)
+        }
+    }
+
+    let mut op = VaeTileOp {
+        attempts: Vec::new(),
+    };
+    let chosen = mgr.run_adaptive(&owner_vae, 1, &mut op).unwrap();
+    assert_eq!(chosen, 1);
+    assert_eq!(op.attempts, vec![2, 1]);
+
+    // CRITICAL `var-048` INVARIANT: run_adaptive reclaimed ONLY the shortfall (NOT `usize::MAX`)!
+    // Oldest model_a was evicted (freeing 4 MiB -> 8 MiB free >= 6 MiB), while BOTH model_b and
+    // model_c SURVIVED untouched!
+    assert_eq!(model_a.state(), RegionState::Unmapped);
+    assert_eq!(model_b.state(), RegionState::Mapped);
+    assert_eq!(model_c.state(), RegionState::Mapped);
+}
+
+#[test]
+fn var048_per_stream_capture_isolation_lookahead_join_and_toctou_close() {
+    use std::sync::Barrier;
+
+    const STREAM_A: u64 = 101; // DiT lane capturing
+    const STREAM_B: u64 = 202; // TE lane running concurrently
+
+    // Part 1: Per-stream capture isolation — while STREAM_A captures, STREAM_B runs `use_on`,
+    // `ScratchArena::ensure_mapped`, and `alloc_persistent` (even triggering reclaim!) without
+    // `CaptureMap`, while STREAM_A fails closed with `CaptureMap`.
+    {
+        let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+        mgr.set_vram_cap(Some(16 * MIB));
+
+        let arena_a = mgr.scratch_arena_on_stream(16 * MIB, STREAM_A).unwrap();
+        assert!(arena_a.ensure_mapped(2 * MIB).unwrap());
+        let arena_b = mgr.scratch_arena_on_stream(16 * MIB, STREAM_B).unwrap();
+        assert!(arena_b.ensure_mapped(2 * MIB).unwrap());
+
+        let cold_donor = mgr
+            .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
+            .unwrap();
+        #[allow(unsafe_code)]
+        drop(unsafe { cold_donor.use_on(STREAM_B) }.unwrap());
+
+        let reg_a_cold = mgr
+            .weight_region(2 * MIB, Arc::new(MockWeightSource::new(2)), None, None)
+            .unwrap();
+        let reg_b_cold = mgr
+            .weight_region(4 * MIB, Arc::new(MockWeightSource::new(3)), None, None)
+            .unwrap();
+
+        // Enter capture ONLY on STREAM_A.
+        let cap_a = mgr.enter_capture(STREAM_A).unwrap();
+        assert!(mgr.is_stream_capturing(STREAM_A));
+        assert!(!mgr.is_stream_capturing(STREAM_B));
+
+        // STREAM_A fails closed with CaptureMap on every physical map/reclaim path:
+        assert!(matches!(
+            arena_a.ensure_mapped(4 * MIB),
+            Err(Error::CaptureMap { .. })
+        ));
+        #[allow(unsafe_code)]
+        {
+            assert!(matches!(
+                unsafe { reg_a_cold.use_on(STREAM_A) },
+                Err(Error::CaptureMap { .. })
+            ));
+        }
+        assert!(matches!(
+            mgr.alloc_persistent(2 * MIB, STREAM_A),
+            Err(Error::CaptureMap { .. })
+        ));
+
+        // STREAM_B succeeds on `use_on`, scratch growth, AND persistent allocation (even forcing
+        // cold weight reclaim of `cold_donor` while STREAM_A's `arena_a` stays untouched!):
+        #[allow(unsafe_code)]
+        let pin_b = unsafe { reg_b_cold.use_on(STREAM_B) }.unwrap();
+        assert!(arena_b.ensure_mapped(6 * MIB).unwrap());
+        let p_b = mgr.alloc_persistent(4 * MIB, STREAM_B).unwrap();
+        // Total needed on B + A: arena_a(2) + arena_b(6) + reg_b_cold(4) + p_b(4) = 16 MiB!
+        // `cold_donor` was reclaimed cleanly while `arena_a` stayed 100% mapped!
+        assert_eq!(cold_donor.state(), RegionState::Unmapped);
+        assert_eq!(arena_a.mapped_bytes(), 2 * MIB);
+        assert_eq!(arena_b.mapped_bytes(), 6 * MIB);
+
+        drop(pin_b);
+        mgr.free_persistent(p_b, STREAM_B).unwrap();
+        drop(cap_a);
+        assert!(!mgr.is_stream_capturing(STREAM_A));
+    }
+
+    // Part 2: `enter_capture(STREAM_A)` joins any active `AheadWorker` lookahead before returning!
+    {
+        struct BlockingAheadSource {
+            started: Arc<Barrier>,
+            stopped: Arc<AtomicBool>,
+            allow_finish: Arc<Barrier>,
+        }
+        #[allow(unsafe_code)]
+        impl Source for BlockingAheadSource {
+            fn fill(&self, fill: Fill, consumer: Option<u64>) -> Result<Option<Pin>> {
+                if consumer.is_none() {
+                    // Signal test thread that background lookahead fill is actively in-flight.
+                    self.started.wait();
+                    // Wait until test lets us finish after verifying `enter_capture` blocked!
+                    self.allow_finish.wait();
+                    if self.stopped.load(Ordering::Acquire) {
+                        return Err(Error::Busy);
+                    }
+                }
+                let pin = unsafe { fill.commit_completed() }?;
+                Ok(if consumer.is_some() { Some(pin) } else { None })
+            }
+            fn ahead(&self) -> bool {
+                true
+            }
+            fn stop(&self) {
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+
+        let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+        let started = Arc::new(Barrier::new(2));
+        let allow_finish = Arc::new(Barrier::new(2));
+        let stopped = Arc::new(AtomicBool::new(false));
+
+        let r0 = mgr
+            .weight_region(2 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
+            .unwrap();
+        let r1 = mgr
+            .weight_region(
+                2 * MIB,
+                Arc::new(BlockingAheadSource {
+                    started: Arc::clone(&started),
+                    stopped: Arc::clone(&stopped),
+                    allow_finish: Arc::clone(&allow_finish),
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        let plan = LoopPlan::new_on_manager(
+            Arc::clone(&mgr),
+            vec![("loop".into(), vec![r0.clone(), r1.clone()])],
+        )
+        .unwrap();
+        plan.activate("loop").unwrap();
+
+        // Using r0 triggers background `AheadWorker` fill of r1.
+        #[allow(unsafe_code)]
+        let p0 = unsafe { r0.use_on(STREAM_A) }.unwrap();
+        drop(p0);
+        // Wait until AheadWorker is inside `r1.source.fill`.
+        started.wait();
+
+        // Spawn `enter_capture(STREAM_A)`: it MUST call `stop()` and block until AheadWorker settles!
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_c = Arc::clone(&entered);
+        let mgr_c = Arc::clone(&mgr);
+        let cap_thread = std::thread::spawn(move || {
+            let g = mgr_c.enter_capture(STREAM_A).unwrap();
+            entered_c.store(true, Ordering::Release);
+            g
+        });
+
+        // Spin briefly until `stop()` was delivered to the lookahead source, asserting
+        // `enter_capture` has NOT returned yet while lookahead is still running!
+        for _ in 0..200 {
+            if stopped.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(
+            !entered.load(Ordering::Acquire),
+            "enter_capture MUST wait for active lookahead worker to settle before returning"
+        );
+
+        // Let lookahead unwind -> now `enter_capture` completes with ZERO running lookahead!
+        allow_finish.wait();
+        let cap_guard = cap_thread.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
+        assert!(!mgr.ahead_worker().has_running_or_wanted());
+        drop(cap_guard);
+    }
+
+    // Part 3: TOCTOU closure — an in-flight VMM `create_physical`/`map` on STREAM_A delays
+    // `enter_capture(STREAM_A)` until the map finishes, then rejects subsequent maps on STREAM_A!
+    {
+        let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+        let in_create = Arc::new(Barrier::new(2));
+        let release_create = Arc::new(Barrier::new(2));
+        let fired = Arc::new(AtomicBool::new(false));
+        let in_c = Arc::clone(&in_create);
+        let rel_c = Arc::clone(&release_create);
+        let fired_c = Arc::clone(&fired);
+        backend.set_on_create_physical(Some(Arc::new(move || {
+            if !fired_c.swap(true, Ordering::AcqRel) {
+                in_c.wait();
+                rel_c.wait();
+            }
+        })));
+
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+        let mgr_alloc = Arc::clone(&mgr);
+        let alloc_thread = std::thread::spawn(move || mgr_alloc.alloc_persistent(2 * MIB, STREAM_A));
+
+        // Wait until `alloc_persistent` on STREAM_A is mid-`create_physical`!
+        in_create.wait();
+
+        let cap_entered = Arc::new(AtomicBool::new(false));
+        let cap_entered_c = Arc::clone(&cap_entered);
+        let mgr_cap = Arc::clone(&mgr);
+        let cap_thread = std::thread::spawn(move || {
+            let g = mgr_cap.enter_capture(STREAM_A).unwrap();
+            cap_entered_c.store(true, Ordering::Release);
+            g
+        });
+
+        // Wait until `STREAM_A` becomes capture-pending (blocking any NEW map on STREAM_A), while
+        // confirming `enter_capture` has NOT returned before the in-flight map completes!
+        for _ in 0..200 {
+            if mgr.is_stream_capturing(STREAM_A) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(mgr.is_stream_capturing(STREAM_A));
+        assert!(
+            !cap_entered.load(Ordering::Acquire),
+            "enter_capture MUST wait for in-flight VMM map on STREAM_A to finish"
+        );
+        // Any NEW map on STREAM_A while capture is pending fails closed immediately!
+        assert!(matches!(
+            mgr.alloc_persistent(2 * MIB, STREAM_A),
+            Err(Error::CaptureMap { .. })
+        ));
+
+        // Release the in-flight `create_physical` -> both finish cleanly with zero race!
+        release_create.wait();
+        let ptr = alloc_thread.join().unwrap().unwrap();
+        let cap_guard = cap_thread.join().unwrap();
+        assert!(cap_entered.load(Ordering::Acquire));
+        assert_ne!(ptr, 0);
+        drop(cap_guard);
+        mgr.free_persistent(ptr, STREAM_A).unwrap();
+    }
+}
+
+#[test]
+fn var048_ensure_free_vram_obeys_vram_cap_and_measured_baseline_replaces_fallback() {
+    // 1. Measured baseline overhead replaces hardcoded 384 MiB fallback with measured + 192 MiB slack!
+    {
+        let backend = Arc::new(MockBackend::new(0, 24 * GIB, 250 * MIB));
+        let mgr = GpuMemoryManager::with_backend(backend.clone());
+        assert!(!mgr.is_baseline_measured());
+        assert_eq!(mgr.stats().physical_reserve_bytes, FALLBACK_PHYSICAL_RESERVE_BYTES);
+
+        // Simulate eager cuBLAS/cuDNN init consuming an extra 150 MiB (total baseline = 400 MiB).
+        backend.set_extra_driver_used_bytes(150 * MIB);
+        let measured = mgr.measure_baseline_overhead();
+        assert_eq!(measured, 400 * MIB);
+        assert!(mgr.is_baseline_measured());
+        assert_eq!(mgr.baseline_overhead_bytes(), 400 * MIB);
+        assert_eq!(mgr.stats().physical_reserve_bytes, MEASURED_BASELINE_SLACK_BYTES);
+        mgr.set_vram_cap(Some(6 * GIB));
+        assert_eq!(
+            mgr.usable_capacity_bytes(),
+            6 * GIB - MEASURED_BASELINE_SLACK_BYTES - 400 * MIB
+        );
+    }
+
+    // 2. `ensure_free_vram` MUST obey `vram_cap_bytes` (`min(driver_free, cap_remaining)`) even on
+    //    a large 24 GiB GPU where raw NVML/driver free memory is huge!
+    {
+        let backend = Arc::new(MockBackend::new(0, 24 * GIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+        mgr.set_vram_cap(Some(16 * MIB)); // tight cap on a 24 GiB card
+
+        let mk = |tag: u8| {
+            let r = mgr
+                .weight_region(4 * MIB, Arc::new(MockWeightSource::new(tag)), None, None)
+                .unwrap();
+            #[allow(unsafe_code)]
+            drop(unsafe { r.use_on(1) }.unwrap());
+            r
+        };
+        let r1 = mk(1);
+        let r2 = mk(2);
+        let r3 = mk(3);
+        // 12 MiB resident under 16 MiB cap -> cap_remaining = 4 MiB, while raw driver free > 23 GiB!
+        assert_eq!(mgr.free_bytes(), 4 * MIB);
+        let (raw_free, _) = mgr.raw_mem_info().unwrap();
+        assert!(raw_free > 20 * GIB);
+
+        // `ensure_free_vram(8 MiB)` MUST NOT bypass the cap using raw_free > 20 GiB:
+        // it must reclaim the 4 MiB shortfall so `free_bytes()` reaches 8 MiB!
+        let freed = mgr.ensure_free_vram(8 * MIB).unwrap();
+        assert_eq!(freed, 4 * MIB);
+        assert_eq!(mgr.free_bytes(), 8 * MIB);
+        assert_eq!(r1.state(), RegionState::Unmapped);
+        assert_eq!(r2.state(), RegionState::Mapped);
+        assert_eq!(r3.state(), RegionState::Mapped);
+    }
+}
+
+#[test]
+fn var048_shared_gpu_foreign_pressure_surfaces_typed_wait_not_oom() {
+    let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    mgr.set_shared(true);
+    mgr.set_vram_cap(Some(12 * MIB));
+    assert!(mgr.is_shared());
+
+    // Local process holds 6 MiB (`cap_remaining = 6 MiB`).
+    let resident_model = mgr
+        .weight_region(6 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    drop(unsafe { resident_model.use_on(1) }.unwrap());
+    assert_eq!(mgr.free_bytes(), 6 * MIB);
+
+    // Foreign process suddenly takes 8 MiB on the shared 16 MiB GPU -> driver free drops to 2 MiB!
+    backend.set_foreign_used_bytes(8 * MIB);
+    assert_eq!(mgr.free_bytes(), 2 * MIB);
+
+    // 1. `alloc_persistent(4 MiB)` MUST return `Error::ForeignMemoryPressure`, NOT `OutOfMemory`!
+    let err_p = mgr
+        .alloc_persistent(4 * MIB, 1)
+        .expect_err("foreign pressure must fail with typed wait");
+    assert!(!err_p.is_oom(), "ForeignMemoryPressure MUST NOT be is_oom()");
+    assert!(err_p.is_foreign_pressure());
+    assert!(matches!(
+        err_p,
+        Error::ForeignMemoryPressure {
+            requested_bytes,
+            available_driver_bytes,
+            cap_remaining_bytes,
+            foreign_used_bytes,
+        } if requested_bytes == 4 * MIB
+            && available_driver_bytes == 2 * MIB
+            && cap_remaining_bytes == 6 * MIB
+            && foreign_used_bytes == 8 * MIB
+    ));
+
+    // 2. `ScratchArena::ensure_mapped(4 MiB)` MUST return `Error::ForeignMemoryPressure`!
+    let arena = mgr.scratch_arena(16 * MIB).unwrap();
+    let err_s = arena
+        .ensure_mapped(4 * MIB)
+        .expect_err("scratch growth under foreign pressure must return ForeignMemoryPressure");
+    assert!(err_s.is_foreign_pressure());
+    assert!(!err_s.is_oom());
+
+    // 3. `WeightRegion::use_on` MUST return `Error::ForeignMemoryPressure` without evicting local model!
+    let incoming = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(2)), None, None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let err_w = match unsafe { incoming.use_on(1) } {
+        Ok(_) => panic!("expected ForeignMemoryPressure"),
+        Err(e) => e,
+    };
+    assert!(err_w.is_foreign_pressure());
+    assert_eq!(
+        resident_model.state(),
+        RegionState::Mapped,
+        "foreign pressure must NOT thrash our own resident model"
+    );
+
+    // 4. `run_adaptive` MUST propagate `ForeignMemoryPressure` immediately without stepping down!
+    struct ForeignCheckOp {
+        calls: usize,
+    }
+    impl AdaptiveOp for ForeignCheckOp {
+        type Level = u32;
+        type Output = ();
+        fn site_key(&self) -> String {
+            "foreign.check".into()
+        }
+        fn max_level(&self) -> u32 {
+            2
+        }
+        fn step_down(&self, cur: u32) -> Option<u32> {
+            (cur > 1).then_some(cur - 1)
+        }
+        fn execute(&mut self, _level: u32, scope: &mut WorkingScope<'_>) -> Result<()> {
+            self.calls += 1;
+            let _ = scope.manager().alloc_persistent(4 * MIB, scope.stream())?;
+            Ok(())
+        }
+    }
+    let owner = mgr.register_owner("adaptive-foreign");
+    let mut op = ForeignCheckOp { calls: 0 };
+    let err_a = mgr
+        .run_adaptive(&owner, 1, &mut op)
+        .expect_err("run_adaptive must surface ForeignMemoryPressure");
+    assert!(err_a.is_foreign_pressure());
+    assert_eq!(op.calls, 1, "run_adaptive must NOT step down on ForeignMemoryPressure");
+    assert_eq!(resident_model.state(), RegionState::Mapped);
+
+    // Once foreign process releases its 8 MiB, the exact same allocation succeeds!
+    backend.set_foreign_used_bytes(0);
+    let ptr = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+    mgr.free_persistent(ptr, 1).unwrap();
+    assert_eq!(mgr.trim_fast().unwrap(), 4 * MIB);
 }

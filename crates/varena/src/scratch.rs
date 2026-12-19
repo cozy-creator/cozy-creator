@@ -6,8 +6,11 @@
 //!   `remap_high_water` with zero recapture!
 //! - Grows and tail-trims strictly in **2 MiB VMM physical increments** (zero 16 MiB stranding).
 //! - O(1) `AtomicU64` generation counter incremented on every map/unmap mutation.
-//! - Capture `freeze()` guard: refuses any physical map/unmap with [`Error::CaptureMap`] while
-//!   frozen or while `manager.capture_depth > 0`.
+//! - Capture `freeze()` guard & per-stream capture gate: refuses any physical map/unmap with
+//!   [`Error::CaptureMap`] while frozen or while this arena's stream is capturing, without
+//!   blocking sibling streams (`var-048`).
+//! - NCCL-pinned range protection: refuses to unmap any slab overlapping an NCCL-registered
+//!   range (`var-047`).
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -34,7 +37,7 @@ struct ArenaInner {
 }
 
 /// Shared backing state so [`GpuMemoryManager`] can hold a `Weak<ScratchArenaCore>` and
-/// automatically tail-trim idle arenas in Rung 1 of `reclaim()`.
+/// automatically tail-trim idle arenas in Rung 3 (`IdleScratchAndEphemera`) of `reclaim()`.
 pub(crate) struct ScratchArenaCore {
     pub(crate) id: u64,
     manager: Arc<GpuMemoryManager>,
@@ -42,6 +45,7 @@ pub(crate) struct ScratchArenaCore {
     base_va: u64,
     reserved_bytes: usize,
     granularity: usize,
+    stream: AtomicU64,
     frozen: AtomicBool,
     in_use: AtomicUsize,
     generation: AtomicU64,
@@ -53,12 +57,19 @@ pub(crate) struct ScratchArenaCore {
 }
 
 impl ScratchArenaCore {
+    #[inline]
+    pub(crate) fn stream(&self) -> u64 {
+        self.stream.load(Ordering::Acquire)
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_idle_and_unfrozen(&self) -> bool {
-        !self.frozen.load(Ordering::Acquire) && self.in_use.load(Ordering::Acquire) == 0
+        !self.frozen.load(Ordering::Acquire)
+            && self.in_use.load(Ordering::Acquire) == 0
+            && !self.manager.is_stream_capturing(self.stream())
     }
 
     pub(crate) fn mapped_bytes(&self) -> usize {
@@ -66,20 +77,22 @@ impl ScratchArenaCore {
     }
 
     /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB) ONLY if currently idle
-    /// (`in_use == 0`) AND `generation` still matches `expected_generation`, checked atomically
-    /// under `self.inner` lock. Returns `Ok(0)` if busy or generation advanced.
+    /// (`in_use == 0`), unfrozen, not on a capturing stream, AND `generation` still matches
+    /// `expected_generation`, checked atomically under `self.inner` lock. Never unmaps any
+    /// NCCL-pinned VA range (`var-047`). Returns `Ok(0)` if busy or generation advanced.
     pub(crate) fn trim_tail_if_idle(
         &self,
         keep_bytes: usize,
         expected_generation: u64,
     ) -> Result<usize> {
-        self.trim_tail_inner(keep_bytes, false, Some(expected_generation))
+        self.trim_tail_inner(keep_bytes, false, Some(expected_generation), self.stream())
     }
 
-    /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB). Refuses with `Error::Busy`
-    /// if an active [`ScratchUseGuard`] is held (e.g. an in-flight step or `ensure_mapped`).
-    pub(crate) fn trim_tail(&self, keep_bytes: usize) -> Result<usize> {
-        self.trim_tail_inner(keep_bytes, true, None)
+    /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB) on `stream`. Refuses with
+    /// `Error::Busy` if an active [`ScratchUseGuard`] is held, `Error::CaptureMap` if frozen or
+    /// `stream` is capturing, or `Error::NcclPinned` if any slab to unmap overlaps an NCCL-pinned range.
+    pub(crate) fn trim_tail_on(&self, keep_bytes: usize, stream: u64) -> Result<usize> {
+        self.trim_tail_inner(keep_bytes, true, None, stream)
     }
 
     fn trim_tail_inner(
@@ -87,13 +100,15 @@ impl ScratchArenaCore {
         keep_bytes: usize,
         error_if_in_use: bool,
         expected_generation: Option<u64>,
+        stream: u64,
     ) -> Result<usize> {
-        if self.frozen.load(Ordering::Acquire) || self.manager.is_capturing() {
+        if self.frozen.load(Ordering::Acquire) || self.manager.is_stream_capturing(stream) {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
-        let target = align_up(keep_bytes, self.granularity)?;
+        let _vmm_guard = self.manager.begin_stream_vmm_op(stream, 0)?;
+        let mut target = align_up(keep_bytes, self.granularity)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.frozen.load(Ordering::Acquire) || self.manager.is_capturing() {
+        if self.frozen.load(Ordering::Acquire) || self.manager.is_stream_capturing(stream) {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
         if let Some(exp_gen) = expected_generation
@@ -108,6 +123,21 @@ impl ScratchArenaCore {
                 Ok(0)
             };
         }
+        // Protect NCCL-registered pages (`var-047`): NEVER unmap pages overlapping an active
+        // NCCL registration (explicit trim/Pause fails loudly; reclaim stops above the pinned end).
+        let max_pinned_end = self
+            .manager
+            .highest_nccl_pinned_end_offset(self.base_va, inner.mapped_bytes);
+        if max_pinned_end > target {
+            if error_if_in_use {
+                return Err(Error::NcclPinned {
+                    va: self.base_va.saturating_add(target as u64),
+                    bytes: max_pinned_end - target,
+                });
+            }
+            target = align_up(max_pinned_end, self.granularity)?;
+        }
+
         let mut freed = 0usize;
         while inner.mapped_bytes > target {
             let Some(slab) = inner.slabs.pop() else {
@@ -124,9 +154,16 @@ impl ScratchArenaCore {
                 }
                 return Err(err);
             }
-            self.backend.release_physical(slab.handle)?;
             inner.mapped_bytes = inner.mapped_bytes.saturating_sub(slab.bytes);
             freed = freed.saturating_add(slab.bytes);
+            if let Err(err) = self.backend.release_physical(slab.handle) {
+                self.mapped_bytes_atomic
+                    .store(inner.mapped_bytes, Ordering::Release);
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                self.manager.account_scratch_sub(freed);
+                self.manager.mark_poisoned(&err);
+                return Err(err);
+            }
         }
         if freed > 0 {
             self.mapped_bytes_atomic
@@ -188,8 +225,18 @@ pub struct ScratchArena {
 
 impl ScratchArena {
     /// Reserve a fixed-VA scratch window of `reserve_bytes` (defaults to 64 GiB if `0`),
-    /// registered with `manager` for automatic Rung-1 tail-trimming when idle.
+    /// registered with `manager` for automatic Rung-3 tail-trimming when idle.
     pub fn reserve(manager: &Arc<GpuMemoryManager>, reserve_bytes: usize) -> Result<Self> {
+        Self::reserve_on_stream(manager, reserve_bytes, 0)
+    }
+
+    /// Reserve a fixed-VA scratch window bound to `stream` so per-stream capture checks on
+    /// `stream` isolate this lane from sibling streams (`var-048`).
+    pub fn reserve_on_stream(
+        manager: &Arc<GpuMemoryManager>,
+        reserve_bytes: usize,
+        stream: u64,
+    ) -> Result<Self> {
         let backend = manager.backend();
         let gran = backend.granularity();
         let raw_reserve = if reserve_bytes == 0 {
@@ -207,6 +254,7 @@ impl ScratchArena {
             base_va,
             reserved_bytes: aligned,
             granularity: gran,
+            stream: AtomicU64::new(stream),
             frozen: AtomicBool::new(false),
             in_use: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
@@ -220,6 +268,18 @@ impl ScratchArena {
         });
         manager.register_scratch_arena(&core);
         Ok(Self { core })
+    }
+
+    /// Bound CUDA stream handle associated with this arena (`0` if unbound).
+    #[inline]
+    pub fn stream(&self) -> u64 {
+        self.core.stream()
+    }
+
+    /// Bind this scratch arena to a specific CUDA stream handle (`var-048`).
+    #[inline]
+    pub fn bind_stream(&self, stream: u64) {
+        self.core.stream.store(stream, Ordering::Release);
     }
 
     /// Unique identifier of this scratch arena.
@@ -323,6 +383,13 @@ impl ScratchArena {
     /// Returns `Ok(true)` if mapped, `Ok(false)` if `min_bytes > reserved_bytes`, or
     /// `Err(Error::CaptureMap)` if frozen or CUDA capture is active when growth is needed.
     pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
+        self.ensure_mapped_on(min_bytes, self.stream())
+    }
+
+    /// Stream-scoped variant of [`Self::ensure_mapped`]: checks capture state ONLY on `stream`
+    /// and coordinates with `enter_capture(stream)` via `begin_stream_vmm_op(stream)` so a sibling
+    /// capturing stream never blocks this lane (`var-048`).
+    pub fn ensure_mapped_on(&self, min_bytes: usize, stream: u64) -> Result<bool> {
         if min_bytes == 0 {
             return Ok(true);
         }
@@ -335,7 +402,7 @@ impl ScratchArena {
         }
         self.core.manager.check_not_poisoned()?;
 
-        // Unconditionally protect this arena from Rung 1 reclaim (both via active-use lease AND
+        // Unconditionally protect this arena from reclaim (both via active-use lease AND
         // explicit `ReclaimProtect::scratch_arena(id)`).
         let _use_guard = self.acquire_use();
         let _grow_guard = self.core.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -381,18 +448,24 @@ impl ScratchArena {
                 break;
             }
             let needed = target - initial_mapped;
-            if self.core.frozen.load(Ordering::Acquire) || self.core.manager.is_capturing() {
+            if self.core.frozen.load(Ordering::Acquire)
+                || self.core.manager.is_stream_capturing(stream)
+            {
                 return Err(Error::CaptureMap {
                     requested_bytes: needed,
                 });
             }
+
+            // Coordinate with `enter_capture(stream)` BEFORE reserving/creating/mapping slabs to
+            // eliminate any TOCTOU window between capture check and `cuMemCreate`/`cuMemMap`.
+            let _vmm_guard = self.core.manager.begin_stream_vmm_op(stream, needed)?;
 
             // Reserve the ENTIRE physical growth delta upfront so multi-slab growth can never
             // exceed `--vram-cap` or leave partial accounting on failure.
             let mut reservation = self
                 .core
                 .manager
-                .reserve_vram_with_reclaim(needed, protect)?;
+                .reserve_vram_with_reclaim_on_stream(needed, protect, Some(stream))?;
             let slabs_needed = needed / gran;
             let mut newly_mapped = 0usize;
 
@@ -405,7 +478,7 @@ impl ScratchArena {
                     }
                 };
                 let mut inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if self.core.frozen.load(Ordering::Acquire) || self.core.manager.is_capturing() {
+                if self.core.frozen.load(Ordering::Acquire) {
                     drop(inner);
                     let _ = self.core.backend.release_physical(handle);
                     rollback_added(initial_slab_count, initial_high_water);
@@ -463,20 +536,35 @@ impl ScratchArena {
     /// Tail-trim trailing 2 MiB physical slabs down to `keep_bytes` (aligned up to 2 MiB)
     /// while preserving `base_va` and `high_water_mapped_bytes`.
     pub fn trim_tail(&self, keep_bytes: usize) -> Result<usize> {
-        self.core.trim_tail(keep_bytes)
+        self.trim_tail_on(keep_bytes, self.stream())
+    }
+
+    /// Stream-scoped variant of [`Self::trim_tail`].
+    pub fn trim_tail_on(&self, keep_bytes: usize, stream: u64) -> Result<usize> {
+        self.core.trim_tail_on(keep_bytes, stream)
     }
 
     /// Unmap 100% of physical 2 MiB slabs while preserving `base_va` and `high_water_mapped_bytes`.
     pub fn unmap_physical(&self) -> Result<usize> {
-        self.core.trim_tail(0)
+        self.trim_tail(0)
+    }
+
+    /// Stream-scoped variant of [`Self::unmap_physical`].
+    pub fn unmap_physical_on(&self, stream: u64) -> Result<usize> {
+        self.trim_tail_on(0, stream)
     }
 
     /// Remap 2 MiB physical slabs back up to `high_water_mapped_bytes` at the identical `base_va`.
     pub fn remap_high_water(&self) -> Result<bool> {
+        self.remap_high_water_on(self.stream())
+    }
+
+    /// Stream-scoped variant of [`Self::remap_high_water`].
+    pub fn remap_high_water_on(&self, stream: u64) -> Result<bool> {
         let hw = self.high_water_mapped_bytes();
         if hw == 0 {
             return Ok(true);
         }
-        self.ensure_mapped(hw)
+        self.ensure_mapped_on(hw, stream)
     }
 }

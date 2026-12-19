@@ -2,34 +2,41 @@
 //!
 //! Replaces scattered GPU-size magic cliffs (`<= 40 GiB`, `<= 12 GiB`, etc.) with ONE pure,
 //! deterministic calculation derived from:
-//! - Measured usable VRAM at `GpuMemoryManager::open()`:
-//!   `min(vram_cap, nvml_free_at_open - measured_ctx_overhead - DEFAULT_PHYSICAL_RESERVE_BYTES)`
-//!   where `DEFAULT_PHYSICAL_RESERVE_BYTES = 384 MiB`.
+//! - Measured usable VRAM on `GpuMemoryManager`:
+//!   `min(vram_cap, nvml_free_at_open) - measured_library_baseline - safety_slack - external_vram`
+//!   where `measured_library_baseline` is measured after eager CUDA/cuBLAS/cuDNN init (`var-048`),
+//!   with `MEASURED_BASELINE_SLACK_BYTES = 192 MiB` once measured (and `FALLBACK_PHYSICAL_RESERVE_BYTES`
+//!   only on mock/non-CUDA builds or before eager init measurement).
 //! - Model weight footprint (`total_weight_bytes`, `pinned_weight_bytes`, `max_block_bytes`).
 //! - Activation / scratch working-set footprint (`peak_activation_bytes`, `tiled_activation_bytes`).
 #![forbid(unsafe_code)]
 
 use crate::error::{Error, Result};
 
-/// Fixed physical driver/runtime reserve subtracted at `GpuMemoryManager::open()` (`384 MiB`).
-pub const DEFAULT_PHYSICAL_RESERVE_BYTES: usize = 384 * 1024 * 1024;
+/// Fixed safety slack (`192 MiB`) applied on top of measured CUDA/cuBLAS/cuDNN baseline overhead
+/// once `GpuMemoryManager::measure_baseline_overhead()` / `record_baseline_overhead()` has run.
+pub const MEASURED_BASELINE_SLACK_BYTES: usize = 192 * 1024 * 1024;
 
-/// Compute measured usable VRAM at `open()`:
-/// `nvml_free_at_open - measured_ctx_overhead - reserve_bytes`, clamped by optional `--vram-cap`.
+/// Conservative fallback physical reserve (`384 MiB`) used ONLY on non-CUDA / unmeasured builds
+/// before eager library init baseline overhead has been recorded.
+pub const FALLBACK_PHYSICAL_RESERVE_BYTES: usize = 384 * 1024 * 1024;
+
+/// Compute measured usable VRAM:
+/// `min(vram_cap, nvml_free_at_open) - measured_baseline_overhead - reserve_bytes`.
 #[inline]
 pub fn measured_usable_vram_bytes(
     nvml_free_at_open: usize,
-    measured_ctx_overhead: usize,
+    measured_baseline_overhead: usize,
     reserve_bytes: usize,
     vram_cap: Option<usize>,
 ) -> usize {
     let physical_usable = nvml_free_at_open
-        .saturating_sub(measured_ctx_overhead)
+        .saturating_sub(measured_baseline_overhead)
         .saturating_sub(reserve_bytes);
     match vram_cap.filter(|&cap| cap > 0) {
         Some(cap) => {
             let cap_usable = cap
-                .saturating_sub(measured_ctx_overhead)
+                .saturating_sub(measured_baseline_overhead)
                 .saturating_sub(reserve_bytes);
             physical_usable.min(cap_usable)
         }

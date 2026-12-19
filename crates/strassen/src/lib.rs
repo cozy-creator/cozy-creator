@@ -142,6 +142,15 @@ pub enum Error {
     CudaUnavailable(String),
     #[error("GPU out of memory: {0}")]
     OutOfMemory(String),
+    #[error(
+        "foreign GPU memory pressure on shared GPU: requested {requested_bytes} B, driver free {available_driver_bytes} B, local cap remaining {cap_remaining_bytes} B, foreign used {foreign_used_bytes} B"
+    )]
+    ForeignMemoryPressure {
+        requested_bytes: usize,
+        available_driver_bytes: usize,
+        cap_remaining_bytes: usize,
+        foreign_used_bytes: usize,
+    },
     #[error("sticky GPU/NCCL device fault: {0}")]
     DeviceFault(String),
     #[error("text encoder error: {0}")]

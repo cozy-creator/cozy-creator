@@ -858,8 +858,11 @@ pub(crate) mod mock {
         mapped_ranges: BTreeMap<u64, (usize, u64)>,
         events: HashMap<u64, bool>,
         allocated_bytes: usize,
+        extra_driver_used_bytes: usize,
+        foreign_used_bytes: usize,
         graph_mem_trim_calls: usize,
         sync_event_calls: usize,
+        ctx_synchronize_calls: usize,
         dtoh_calls: usize,
         unmap_counts: HashMap<u64, usize>,
         stream_wait_events: Vec<(u64, u64)>,
@@ -898,8 +901,11 @@ pub(crate) mod mock {
                     mapped_ranges: BTreeMap::new(),
                     events: HashMap::new(),
                     allocated_bytes: 0,
+                    extra_driver_used_bytes: 0,
+                    foreign_used_bytes: 0,
                     graph_mem_trim_calls: 0,
                     sync_event_calls: 0,
+                    ctx_synchronize_calls: 0,
                     dtoh_calls: 0,
                     unmap_counts: HashMap::new(),
                     stream_wait_events: Vec::new(),
@@ -984,6 +990,18 @@ pub(crate) mod mock {
         pub(crate) fn set_on_create_physical(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
             self.state.lock().unwrap().on_create_physical = cb;
         }
+
+        pub(crate) fn set_extra_driver_used_bytes(&self, bytes: usize) {
+            self.state.lock().unwrap().extra_driver_used_bytes = bytes;
+        }
+
+        pub(crate) fn set_foreign_used_bytes(&self, bytes: usize) {
+            self.state.lock().unwrap().foreign_used_bytes = bytes;
+        }
+
+        pub(crate) fn ctx_synchronize_calls(&self) -> usize {
+            self.state.lock().unwrap().ctx_synchronize_calls
+        }
     }
 
     impl VmmBackend for MockBackend {
@@ -1025,8 +1043,12 @@ pub(crate) mod mock {
                 cb();
             }
             let mut st = self.state.lock().unwrap();
-            let usable = self.total_capacity.saturating_sub(self.ctx_overhead);
-            if st.allocated_bytes.saturating_add(bytes) > usable {
+            let used = st
+                .allocated_bytes
+                .saturating_add(self.ctx_overhead)
+                .saturating_add(st.extra_driver_used_bytes)
+                .saturating_add(st.foreign_used_bytes);
+            if used.saturating_add(bytes) > self.total_capacity {
                 return Err(Error::OutOfMemory {
                     requested_bytes: bytes,
                 });
@@ -1124,6 +1146,7 @@ pub(crate) mod mock {
 
         fn ctx_synchronize(&self) -> Result<()> {
             let mut st = self.state.lock().unwrap();
+            st.ctx_synchronize_calls += 1;
             for done in st.events.values_mut() {
                 *done = true;
             }
@@ -1155,7 +1178,11 @@ pub(crate) mod mock {
 
         fn mem_info(&self) -> Result<(usize, usize)> {
             let st = self.state.lock().unwrap();
-            let used = st.allocated_bytes.saturating_add(self.ctx_overhead);
+            let used = st
+                .allocated_bytes
+                .saturating_add(self.ctx_overhead)
+                .saturating_add(st.extra_driver_used_bytes)
+                .saturating_add(st.foreign_used_bytes);
             let free = self.total_capacity.saturating_sub(used);
             Ok((free, self.total_capacity))
         }
@@ -1165,7 +1192,12 @@ pub(crate) mod mock {
         }
 
         fn nvml_process_used_bytes(&self, _pid: u32) -> Option<u64> {
-            Some(self.state.lock().unwrap().allocated_bytes as u64)
+            let st = self.state.lock().unwrap();
+            Some(
+                st.allocated_bytes
+                    .saturating_add(self.ctx_overhead)
+                    .saturating_add(st.extra_driver_used_bytes) as u64,
+            )
         }
 
         fn device_graph_mem_trim(&self) -> Result<()> {

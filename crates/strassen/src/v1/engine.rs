@@ -1740,6 +1740,13 @@ impl Engine {
             None => StrassenConvVaeOps::discover_and_load(arch).ok(),
         };
 
+        // Measure and record actual CUDA/cuBLAS/cuDNN/sidecar baseline overhead once after eager
+        // library init (replaces the fallback 384 MiB reserve with measured baseline + 192 MiB
+        // slack in `varena::GpuMemoryManager`, `var-048`).
+        if !varena_device.is_baseline_measured() {
+            let _ = varena_device.measure_baseline_overhead();
+        }
+
         // CUTLASS 2.x LeanStreamK 128x256 INT8 GEMM (`gemm_sm80.cu` config 5) needs
         // `~2 * sm_count * 128 KiB` of partial-reduction + barrier scratch (~44 MiB on
         // 170-SM RTX 5090, ~49 MiB on 188-SM RTX PRO 6000). Size the shared GEMM workspace
@@ -2257,6 +2264,22 @@ impl Engine {
                             }
                             self.last_oom_err = Some(err);
                             Err(varena::Error::OutOfMemory { requested_bytes: 0 })
+                        }
+                        Err(
+                            err @ Error::ForeignMemoryPressure {
+                                requested_bytes,
+                                available_driver_bytes,
+                                cap_remaining_bytes,
+                                foreign_used_bytes,
+                            },
+                        ) => {
+                            self.last_non_oom_err = Some(err);
+                            Err(varena::Error::ForeignMemoryPressure {
+                                requested_bytes,
+                                available_driver_bytes,
+                                cap_remaining_bytes,
+                                foreign_used_bytes,
+                            })
                         }
                         Err(err) => {
                             self.last_non_oom_err = Some(err);
@@ -3707,11 +3730,12 @@ impl Engine {
                 let alloc_len = next_cuda_scratch_capacity(0, capacity_bytes);
                 if cuda.vmm_scratch_supported
                     && alloc_len <= cuda.vmm_scratch_reserve_bytes
-                    && let Ok(vmm) = VmmScratchSlab::reserve(
+                    && let Ok(vmm) = VmmScratchSlab::reserve_on_stream(
                         Arc::clone(&cuda.driver),
                         cuda.device,
                         cuda.context,
                         cuda.vmm_scratch_reserve_bytes,
+                        cuda.compute_stream.as_u64(),
                     )
                     && vmm.ensure_mapped(alloc_len)?
                 {
@@ -4956,11 +4980,12 @@ impl CudaEngineInner {
             None => {
                 if self.vmm_scratch_supported
                     && cap <= self.vmm_scratch_reserve_bytes
-                    && let Ok(vmm) = VmmScratchSlab::reserve(
+                    && let Ok(vmm) = VmmScratchSlab::reserve_on_stream(
                         Arc::clone(&self.driver),
                         self.device,
                         self.context,
                         self.vmm_scratch_reserve_bytes,
+                        self.compute_stream.as_u64(),
                     )
                     && vmm.ensure_mapped(cap)?
                 {
@@ -6115,7 +6140,7 @@ impl CudaEngineInner {
         }
         let cap_guard = Some(
             self.varena_device
-                .enter_capture()
+                .enter_capture(self.compute_stream.as_u64())
                 .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?,
         );
         let res = {
@@ -6179,7 +6204,7 @@ impl CudaEngineInner {
         }
         let _replay_guard = self
             .varena_device
-            .enter_replay()
+            .enter_replay(self.compute_stream.as_u64())
             .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
@@ -6203,7 +6228,7 @@ impl CudaEngineInner {
         self.ensure_auto_pinned_for_replay()?;
         let _replay_guard = self
             .varena_device
-            .enter_replay()
+            .enter_replay(self.compute_stream.as_u64())
             .map_err(map_varena_err)?;
         let rt = self.runtime.try_lock().map_err(|_| {
             Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())

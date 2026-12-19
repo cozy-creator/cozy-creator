@@ -11,13 +11,24 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// Physical VRAM exhausted even after running all 4 reclaim rungs.
     OutOfMemory { requested_bytes: usize },
-    /// Attempted to physically map or reclaim while CUDA stream capture is active (`capture_depth > 0`).
+    /// Attempted to physically map or reclaim on a capturing stream (`var-048`).
     CaptureMap { requested_bytes: usize },
     /// Local VRAM budget / cap exhausted.
     Exhausted {
         requested_bytes: usize,
         available_bytes: usize,
     },
+    /// Another process on a shared GPU is occupying VRAM so live driver free memory cannot
+    /// satisfy this request even though this manager still has local cap headroom.
+    /// This is a typed wait / yield signal — NOT an `OutOfMemory` (`var-048`).
+    ForeignMemoryPressure {
+        requested_bytes: usize,
+        available_driver_bytes: usize,
+        cap_remaining_bytes: usize,
+        foreign_used_bytes: usize,
+    },
+    /// Attempted to unmap or free pages currently registered with NCCL (`var-047`).
+    NcclPinned { va: u64, bytes: usize },
     /// Minimum atomic requirement exceeds physical GPU capacity.
     InsufficientPhysicalVram {
         required_bytes: usize,
@@ -46,7 +57,9 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns `true` for capacity / OOM failures that may be recovered via reclaim or step-down.
+    /// Returns `true` for local capacity / OOM failures that may be recovered via reclaim or
+    /// step-down. Intentionally returns `false` for [`Self::ForeignMemoryPressure`] (typed wait)
+    /// and [`Self::NcclPinned`].
     #[inline]
     pub fn is_oom(&self) -> bool {
         matches!(
@@ -56,6 +69,13 @@ impl Error {
                 | Self::InsufficientPhysicalVram { .. }
                 | Self::Cuda { code: 2, .. }
         )
+    }
+
+    /// Returns `true` if this error is a typed foreign-process VRAM pressure wait signal on a
+    /// shared GPU (`var-048`).
+    #[inline]
+    pub fn is_foreign_pressure(&self) -> bool {
+        matches!(self, Self::ForeignMemoryPressure { .. })
     }
 }
 
@@ -77,6 +97,19 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "VRAM budget exhausted: requested {requested_bytes} bytes, available {available_bytes} bytes"
+            ),
+            Self::ForeignMemoryPressure {
+                requested_bytes,
+                available_driver_bytes,
+                cap_remaining_bytes,
+                foreign_used_bytes,
+            } => write!(
+                f,
+                "foreign GPU memory pressure on shared GPU: requested {requested_bytes} bytes, driver free {available_driver_bytes} bytes, local cap remaining {cap_remaining_bytes} bytes, foreign used {foreign_used_bytes} bytes"
+            ),
+            Self::NcclPinned { va, bytes } => write!(
+                f,
+                "cannot unmap or free NCCL-registered range 0x{va:x} ({bytes} bytes) until deregistered"
             ),
             Self::InsufficientPhysicalVram {
                 required_bytes,

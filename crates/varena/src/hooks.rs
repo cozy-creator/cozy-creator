@@ -17,11 +17,14 @@ use std::sync::{Arc, Mutex, Weak};
 /// Priority tier governing which rung of `GpuMemoryManager::reclaim()` invokes a [`ReclaimHook`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HookPriority {
-    /// Rung 1 (`< 1 ms`, zero-sync): e.g. cuDNN scratch, cuBLAS workspace, `cuDeviceGraphMemTrim`.
+    /// Rung 1 (`< 1 ms`, zero-sync, zero device stall): e.g. `cuDeviceGraphMemTrim` and
+    /// already-unreferenced zero-cost pools. MUST NEVER call `cuCtxSynchronize()` or drop live
+    /// scratch / warm caches.
     ZeroCost = 0,
-    /// Rung 2 (after stream fences): e.g. `GraphCache`, shared VAE caches, idle warm caches.
+    /// Rung 3 (only after cold weight eviction): e.g. cuDNN scratch, LoRA cache, engine ephemera,
+    /// `GraphCache`, shared VAE caches.
     WarmCache = 1,
-    /// Rung 4 (after all unpinned weight regions): e.g. idle LLM sidecar offload to host RAM.
+    /// Rung 4 (last resort, after individual pending-fence waits): e.g. idle LLM sidecar offload.
     LastResort = 2,
 }
 

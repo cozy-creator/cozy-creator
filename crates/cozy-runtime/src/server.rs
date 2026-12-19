@@ -3370,6 +3370,12 @@ impl ExecutorSession {
         self.node_state.stage_memo_cache().configure(start.memo);
         self.shared_gpu = start.shared;
         strassen::engine::set_default_shared_gpu(self.shared_gpu);
+        #[cfg(feature = "cuda")]
+        for dev in parse_all_cuda_devices(&self.devices) {
+            if let Some(mgr) = varena::GpuMemoryManager::get(dev) {
+                mgr.set_shared(self.shared_gpu);
+            }
+        }
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
         self.sync_prewarm_context();
@@ -5365,8 +5371,9 @@ impl ExecutorSession {
         let mut demoted_any = false;
         let active_required = initial_required_headroom;
 
-        // 1. Rung-1 zero-sync trim on `varena::GpuMemoryManager` (cuDNN scratch,
-        //    `cuDeviceGraphMemTrim`, idle `ScratchArena`s, free 2 MiB `PersistentPool` slabs).
+        // 1. Rung-1 zero-sync trim on `varena::GpuMemoryManager` (completed `PersistentPool`
+        //    slabs, completed weight fences, `cuDeviceGraphMemTrim`; zero `ctx_synchronize()`,
+        //    leaving idle scratch and warm cuDNN/LoRA caches intact).
         for &d in devs {
             let _ = crate::gpu_residency::trim_gpu_fast(d);
         }

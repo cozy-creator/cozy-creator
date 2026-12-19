@@ -781,6 +781,11 @@ impl DeviceBackend for VarenaBackend {
                 requested: size,
                 available: 0,
             },
+            // Foreign-process pressure on a shared GPU is a typed wait signal, NEVER an OOM (`var-048`).
+            fp @ varena::Error::ForeignMemoryPressure { .. } => AllocError::Backend {
+                device,
+                message: fp.to_string(),
+            },
             other => AllocError::Backend {
                 device,
                 message: other.to_string(),

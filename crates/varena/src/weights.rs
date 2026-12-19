@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::ThreadId;
 
@@ -13,12 +13,25 @@ use crate::chunk_slab::{ChunkSha256, PhysicalVmmSlab, SlabFillClaim};
 use crate::error::{Error, Result};
 use crate::manager::{GpuMemoryManager, ReclaimProtect};
 
+/// Eviction-protection classification for a [`WeightRegion`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RegionClass {
+    /// Standard evictable/reclaimable weight region.
+    #[default]
+    Standard = 0,
+    /// Region whose physical pages are registered with NCCL (`ncclCommRegister` or captured
+    /// collective): NEVER unmapped by `reclaim()`, `trim_fast()`, `reclaim_regions()`, Pause,
+    /// or Tier-2 suspend until returned to [`Self::Standard`] / deregistered (`var-047`).
+    NcclRegistered = 1,
+}
+
 /// 3-state residency machine for every [`WeightRegion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionState {
     /// Stable VA reserved (`cuMemAddressReserve`), 0 B physical VRAM mapped.
     Unmapped,
-    /// Physical 2 MiB VMM slabs mapped and populated, `pin_count == 0` (evictable in Rung 3).
+    /// Physical 2 MiB VMM slabs mapped and populated, `pin_count == 0` (evictable in Rung 2).
     Mapped,
     /// Physical 2 MiB VMM slabs mapped and actively pinned (`pin_count > 0`, never evicted).
     Pinned,
@@ -364,6 +377,7 @@ pub struct WeightRegion {
     pub(crate) granularity: usize,
     pub(crate) evict_capture_needed: AtomicBool,
     pub(crate) high_priority: AtomicBool,
+    pub(crate) region_class: AtomicU8,
     pub(crate) inner: Mutex<RegionInner>,
     pub(crate) fill_done: Condvar,
 }
@@ -400,6 +414,7 @@ impl WeightRegion {
             granularity: gran,
             evict_capture_needed: AtomicBool::new(false),
             high_priority: AtomicBool::new(false),
+            region_class: AtomicU8::new(RegionClass::Standard as u8),
             inner: Mutex::new(RegionInner {
                 state: RegionState::Unmapped,
                 pin_count: 0,
@@ -496,6 +511,31 @@ impl WeightRegion {
         self.high_priority.load(Ordering::Acquire)
     }
 
+    /// Current eviction-protection [`RegionClass`] of this region.
+    #[inline]
+    pub fn region_class(&self) -> RegionClass {
+        match self.region_class.load(Ordering::Acquire) {
+            1 => RegionClass::NcclRegistered,
+            _ => RegionClass::Standard,
+        }
+    }
+
+    /// Set the eviction-protection [`RegionClass`] of this region (`var-047`).
+    #[inline]
+    pub fn set_region_class(&self, class: RegionClass) {
+        self.region_class.store(class as u8, Ordering::Release);
+    }
+
+    /// Returns `true` if this region is protected from eviction/unmapping because it is marked
+    /// [`RegionClass::NcclRegistered`] or overlaps an active NCCL-pinned VA range (`var-047`).
+    #[inline]
+    pub fn is_nccl_registered(&self) -> bool {
+        self.region_class() == RegionClass::NcclRegistered
+            || self
+                .manager
+                .is_va_range_nccl_pinned(self.base_va, self.rounded_bytes)
+    }
+
     /// Demand-use this region on `consumer_stream`:
     /// - If already `Mapped` or `Pinned`, bumps LRU, orders `consumer_stream` behind any pending
     ///   async producer event, transitions to `Pinned`, triggers lookahead prefetch, and returns
@@ -555,8 +595,9 @@ impl WeightRegion {
                 });
             }
 
-            // Unmapped: must NOT map during CUDA graph capture!
-            if self.manager.is_capturing() {
+            // Unmapped: must NOT map while THIS consumer stream is capturing!
+            // Sibling streams on the same GPU remain free to map without CaptureMap (`var-048`).
+            if self.manager.is_stream_capturing(consumer_stream) {
                 return Err(Error::CaptureMap {
                     requested_bytes: self.rounded_bytes,
                 });
@@ -596,7 +637,7 @@ impl WeightRegion {
     /// `consumer_stream` must be a live CUDA stream on this device's primary context (or `0`).
     pub unsafe fn use_ahead(self: &Arc<Self>, consumer_stream: u64) -> Result<Option<Pin>> {
         self.manager.check_not_poisoned()?;
-        if self.manager.is_capturing() {
+        if self.manager.is_stream_capturing(consumer_stream) {
             return Ok(None);
         }
         let fast_fences: Option<Vec<Arc<SlabAsyncFence>>> = {
@@ -658,7 +699,7 @@ impl WeightRegion {
     /// Background non-evicting pre-upload: maps and fills ONLY if free VRAM exceeds
     /// `self.rounded_bytes + margin_bytes` and capture is inactive.
     pub fn preupload_if_free(self: &Arc<Self>, margin_bytes: usize) -> Result<bool> {
-        if self.manager.is_capturing() {
+        if self.manager.is_any_stream_capturing_or_pending() {
             return Ok(false);
         }
         {
@@ -693,7 +734,7 @@ impl WeightRegion {
 
     /// Fill ahead from the background worker thread (`consumer == None`).
     pub(crate) fn fill_from_ahead_worker(self: &Arc<Self>, free_only: bool) -> Result<bool> {
-        if self.manager.is_capturing() {
+        if self.manager.is_any_stream_capturing_or_pending() {
             return Ok(false);
         }
         {
@@ -784,6 +825,16 @@ impl WeightRegion {
         free_only: bool,
         margin_bytes: usize,
     ) -> Result<Option<Pin>> {
+        // Close the TOCTOU window between `is_stream_capturing(stream)` and `create_physical` +
+        // `map` (`var-048`): while `_vmm_guard` is held, `enter_capture(stream)` waits until all
+        // physical slabs for this region finish mapping before starting capture.
+        let _vmm_guard = match consumer_stream {
+            Some(stream) => Some(
+                self.manager
+                    .begin_stream_vmm_op(stream, self.rounded_bytes)?,
+            ),
+            None => None,
+        };
         let gran = self.granularity;
         let num_slabs = self.rounded_bytes / gran;
         let mut slabs: Vec<PhysicalSlab> = Vec::with_capacity(num_slabs);
@@ -809,10 +860,14 @@ impl WeightRegion {
                                     requested_bytes: gran,
                                 });
                             }
-                            self.manager.try_reserve_vram_no_reclaim(gran)?
-                        } else {
                             self.manager
-                                .reserve_vram_with_reclaim(gran, ReclaimProtect::NONE)?
+                                .try_reserve_vram_no_reclaim_on_stream(gran, consumer_stream)?
+                        } else {
+                            self.manager.reserve_vram_with_reclaim_on_stream(
+                                gran,
+                                ReclaimProtect::NONE,
+                                consumer_stream,
+                            )?
                         };
                         let handle = if free_only {
                             reservation.allocate_physical_slab_no_reclaim(gran)?
@@ -881,10 +936,13 @@ impl WeightRegion {
                     });
                 }
                 self.manager
-                    .try_reserve_vram_no_reclaim(self.rounded_bytes)?
+                    .try_reserve_vram_no_reclaim_on_stream(self.rounded_bytes, consumer_stream)?
             } else {
-                self.manager
-                    .reserve_vram_with_reclaim(self.rounded_bytes, ReclaimProtect::NONE)?
+                self.manager.reserve_vram_with_reclaim_on_stream(
+                    self.rounded_bytes,
+                    ReclaimProtect::NONE,
+                    consumer_stream,
+                )?
             };
             for idx in 0..num_slabs {
                 let va = self.base_va + (idx * gran) as u64;
@@ -970,7 +1028,10 @@ impl WeightRegion {
                         requested_bytes: gran,
                     });
                 }
-                match self.manager.try_reserve_vram_no_reclaim(gran) {
+                match self
+                    .manager
+                    .try_reserve_vram_no_reclaim_on_stream(gran, consumer_stream)
+                {
                     Ok(r) => r,
                     Err(err) => {
                         self.rollback_partial_map(&slabs, &claimed_shared);
@@ -978,10 +1039,11 @@ impl WeightRegion {
                     }
                 }
             } else {
-                match self
-                    .manager
-                    .reserve_vram_with_reclaim(gran, ReclaimProtect::NONE)
-                {
+                match self.manager.reserve_vram_with_reclaim_on_stream(
+                    gran,
+                    ReclaimProtect::NONE,
+                    consumer_stream,
+                ) {
                     Ok(r) => r,
                     Err(err) => {
                         self.rollback_partial_map(&slabs, &claimed_shared);
@@ -1026,11 +1088,13 @@ impl WeightRegion {
             };
         }
 
-        // Install slabs before running Source::fill off-lock.
+        // Install slabs before running Source::fill off-lock, and release `_vmm_guard` once
+        // physical slab mapping is complete (any driver VMM `cuMemCreate`/`cuMemMap` is done).
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.slabs = slabs;
         }
+        drop(_vmm_guard);
 
         let fill = Fill {
             region: Arc::clone(self),
@@ -1165,6 +1229,44 @@ impl WeightRegion {
         Ok(())
     }
 
+    /// Non-blocking poll of pending consumer events (Rung 1 safe): clears already-completed
+    /// consumer events without calling `cuEventSynchronize` so Rung 2 `ColdWeights` can evict
+    /// already-idle regions with zero stall (`var-048`). On any `query_event` error, quarantines
+    /// this region and propagates the CUDA error (`var-045`).
+    pub(crate) fn poll_consumer_events(&self) -> Result<()> {
+        let events: Vec<u64> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined || inner.consumer_events.is_empty() {
+                return Ok(());
+            }
+            inner.consumer_events.clone()
+        };
+        let mut completed = Vec::new();
+        for ev in events {
+            match self.backend.query_event(ev) {
+                Ok(true) => completed.push(ev),
+                Ok(false) => {}
+                Err(err) => {
+                    self.mark_region_quarantined(&err);
+                    return Err(err);
+                }
+            }
+        }
+        if !completed.is_empty() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut keep = Vec::new();
+            for ev in inner.consumer_events.drain(..) {
+                if completed.contains(&ev) {
+                    let _ = self.backend.destroy_event(ev);
+                } else {
+                    keep.push(ev);
+                }
+            }
+            inner.consumer_events = keep;
+        }
+        Ok(())
+    }
+
     /// Returns `true` if this region still has pending consumer events or incomplete producer fences.
     pub(crate) fn has_pending_fences(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1260,9 +1362,12 @@ impl WeightRegion {
         }
     }
 
-    /// Unmap physical 2 MiB slabs if currently unpinned `Mapped` with zero pending events and
-    /// not quarantined. Returns physical VRAM bytes freed.
+    /// Unmap physical 2 MiB slabs if currently unpinned `Mapped` with zero pending events,
+    /// not quarantined, and not NCCL-registered (`var-047`). Returns physical VRAM bytes freed.
     pub(crate) fn unmap_if_unpinned_and_clear(&self) -> usize {
+        if self.is_nccl_registered() {
+            return 0;
+        }
         let slabs: Vec<PhysicalSlab> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prod_pending = inner
@@ -1924,7 +2029,7 @@ pub(crate) struct AheadWorker {
 
 impl AheadWorker {
     pub(crate) fn schedule(&self, device_ordinal: i32, region: Arc<WeightRegion>, free_only: bool) {
-        if !region.source.ahead() {
+        if !region.source.ahead() || region.manager.is_any_stream_capturing_or_pending() {
             return;
         }
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1967,15 +2072,40 @@ impl AheadWorker {
         drop(wanted);
     }
 
-    pub(crate) fn stop_all(&self) {
-        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let wanted = slot.wanted.take();
-        let running = slot.running.clone();
-        drop(slot);
-        if let Some(r) = running {
+    /// Stop any queued or active lookahead fill and WAIT until the background worker settles
+    /// (`slot.running.is_none()`) so zero VMM maps remain in flight before CUDA graph capture
+    /// begins (`var-048`).
+    pub(crate) fn stop_and_wait_all(&self) {
+        loop {
+            let (wanted, running, on_worker) = {
+                let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                let wanted = slot.wanted.take();
+                let on_worker = slot.worker == Some(std::thread::current().id());
+                let running = slot.running.clone();
+                (wanted, running, on_worker)
+            };
+            drop(wanted);
+            let Some(r) = running else {
+                return;
+            };
             r.source.stop();
+            if on_worker {
+                return;
+            }
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            while slot.running.is_some() {
+                slot = self.settled.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+            if slot.wanted.is_none() && slot.running.is_none() {
+                return;
+            }
         }
-        drop(wanted);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_running_or_wanted(&self) -> bool {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.running.is_some() || slot.wanted.is_some()
     }
 
     pub(crate) fn stop_and_wait_for_ids(&self, ids: &BTreeSet<u64>) {
@@ -2031,9 +2161,11 @@ fn ahead_loop(manager: Arc<GpuMemoryManager>) {
                     .unwrap_or_else(|e| e.into_inner());
             }
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = region.fill_from_ahead_worker(free_only);
-        }));
+        if !manager.is_any_stream_capturing_or_pending() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = region.fill_from_ahead_worker(free_only);
+            }));
+        }
         {
             let mut slot = manager
                 .ahead_worker()
