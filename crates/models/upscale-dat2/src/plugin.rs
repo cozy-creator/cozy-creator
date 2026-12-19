@@ -44,7 +44,11 @@ use crate::config::{
     Dat2Config, infer_dat2_config_from_component, looks_like_upscale_dat2_component,
 };
 use crate::model::Dat2Model;
-use crate::tiling::{Resolution, RgbaImage, TILE};
+use crate::tiling::{
+    ALIGN, MIN_SIDE, OVERLAP, Resolution, RgbImage, RgbaImage, TILE, linear_ramp_with_overlap,
+    nchw_f32_to_rgb8, passes, picture_size, plan_tiles_with, replicate_pad_min16, rgb8_to_nchw_f32,
+    upscale_rgba_with_fn,
+};
 
 /// Typed wire input contract for `upscale-models/upscale_image` (flattens catalog [`UpscaleImageInput`]).
 #[derive(Debug, ModelInputs)]
@@ -213,6 +217,134 @@ impl ModelSession for UpscaleDat2Session {
     }
 }
 
+/// Count total tiled forward passes across all multi-pass DAT2 escalations for progress streaming.
+fn count_dat2_total_tiles(
+    width: usize,
+    height: usize,
+    resolution: Resolution,
+    net_scale: usize,
+    tile: usize,
+    overlap: usize,
+    align: usize,
+) -> Result<(usize, usize)> {
+    let target = picture_size(width, height, resolution)?;
+    let num_passes = passes(width, height, target, net_scale)?;
+    if num_passes == 0 {
+        return Ok((0, 1));
+    }
+    let (mut total, mut cw, mut ch) = (0usize, width, height);
+    for _ in 0..num_passes {
+        let (ph, pw) = (ch.max(MIN_SIDE), cw.max(MIN_SIDE));
+        total += if ph <= tile && pw <= tile {
+            1
+        } else {
+            plan_tiles_with(ph, tile, overlap, align).origins.len()
+                * plan_tiles_with(pw, tile, overlap, align).origins.len()
+        };
+        cw = cw.saturating_mul(net_scale);
+        ch = ch.saturating_mul(net_scale);
+    }
+    Ok((num_passes, total.max(1)))
+}
+
+/// Overlap-tiled FP32 DAT2 RGB8 upscale that checks `step_ctx` cancellation and invokes `on_tile`
+/// after every tile completes so long multi-tile upscales stream live progress.
+fn upscale_rgb8_tiled_with_progress(
+    model: &Dat2Model,
+    step_ctx: &StepCtx,
+    input: &RgbImage,
+    tile: usize,
+    overlap: usize,
+    align: usize,
+    mut on_tile: impl FnMut(),
+) -> strassen::Result<RgbImage> {
+    let cfg = model.config();
+    if cfg.in_chans != 3 {
+        return Err(strassen::Error::Config(format!(
+            "upscale_rgb8_tiled requires 3-channel DAT2 model, got in_chans={}",
+            cfg.in_chans
+        )));
+    }
+    let (c, orig_h, orig_w, scale) = (3usize, input.height, input.width, cfg.scale);
+    let raw = rgb8_to_nchw_f32(&input.data, orig_w, orig_h)?;
+    let (padded, h, w) = replicate_pad_min16(&raw, c, orig_h, orig_w)?;
+    let (full_oh, full_ow) = (h * scale, w * scale);
+
+    let run_tile = |buf: &[f32], th: usize, tw: usize| -> strassen::Result<Vec<f32>> {
+        if step_ctx.is_cancelled() {
+            return Err(strassen::Error::Cancelled);
+        }
+        step_ctx.scope(|s| {
+            let x = s.from_host_f32(buf, [1, c, th, tw])?;
+            let y = model.forward(s, &x)?;
+            s.to_host_f32(&y)
+        })
+    };
+
+    let blended = if h <= tile && w <= tile {
+        let out = run_tile(&padded, h, w)?;
+        on_tile();
+        out
+    } else {
+        let rows = plan_tiles_with(h, tile, overlap, align);
+        let cols = plan_tiles_with(w, tile, overlap, align);
+        let (th, tw) = (rows.tile_size, cols.tile_size);
+        let (toh, tow) = (th * scale, tw * scale);
+        let mut acc = vec![0.0f64; c * full_oh * full_ow];
+        let mut weight_sum = vec![0.0f64; full_oh * full_ow];
+        let mut tile_buf = vec![0.0f32; c * th * tw];
+
+        for &top in &rows.origins {
+            for &left in &cols.origins {
+                for ci in 0..c {
+                    let src = &padded[ci * h * w..(ci + 1) * h * w];
+                    let dst = &mut tile_buf[ci * th * tw..(ci + 1) * th * tw];
+                    for r in 0..th {
+                        dst[r * tw..(r + 1) * tw]
+                            .copy_from_slice(&src[(top + r) * w + left..(top + r) * w + left + tw]);
+                    }
+                }
+                let tile_out = run_tile(&tile_buf, th, tw)?;
+                let ramp = linear_ramp_with_overlap(
+                    toh, tow, top > 0, left > 0, top + th < h, left + tw < w, scale, overlap,
+                );
+                for r in 0..toh {
+                    for col in 0..tow {
+                        let rw = f64::from(ramp[r * tow + col]);
+                        let g = (top * scale + r) * full_ow + (left * scale + col);
+                        weight_sum[g] += rw;
+                        for ci in 0..c {
+                            acc[ci * full_oh * full_ow + g] +=
+                                f64::from(tile_out[(ci * toh + r) * tow + col]) * rw;
+                        }
+                    }
+                }
+                on_tile();
+            }
+        }
+        (0..c * full_oh * full_ow)
+            .map(|i| (acc[i] / weight_sum[i % (full_oh * full_ow)]) as f32)
+            .collect()
+    };
+
+    let (crop_oh, crop_ow) = (orig_h * scale, orig_w * scale);
+    let out_nchw = if crop_oh == full_oh && crop_ow == full_ow {
+        blended
+    } else {
+        let mut cropped = vec![0.0f32; c * crop_oh * crop_ow];
+        for ci in 0..c {
+            let src = &blended[ci * full_oh * full_ow..(ci + 1) * full_oh * full_ow];
+            let dst = &mut cropped[ci * crop_oh * crop_ow..(ci + 1) * crop_oh * crop_ow];
+            for r in 0..crop_oh {
+                dst[r * crop_ow..(r + 1) * crop_ow]
+                    .copy_from_slice(&src[r * full_ow..r * full_ow + crop_ow]);
+            }
+        }
+        cropped
+    };
+    RgbImage::new(crop_ow, crop_oh, nchw_f32_to_rgb8(&out_nchw, crop_ow, crop_oh)?)
+}
+
 /// Strassen v1 [`ModelPlugin`] for **Upscale Models (DAT2)** (`_/upscale-models`).
 #[derive(Debug, Default)]
 pub struct UpscaleDat2Plugin;
@@ -226,6 +358,17 @@ impl UpscaleDat2Plugin {
         &self,
         ctx: &mut RunCtx<'_>,
         req: NormalizedUpscaleDat2Request,
+    ) -> Result<ModelOutput> {
+        self.execute_normalized_with_tiling(ctx, req, TILE, OVERLAP, ALIGN)
+    }
+
+    fn execute_normalized_with_tiling(
+        &self,
+        ctx: &mut RunCtx<'_>,
+        req: NormalizedUpscaleDat2Request,
+        tile: usize,
+        overlap: usize,
+        align: usize,
     ) -> Result<ModelOutput> {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
@@ -248,37 +391,74 @@ impl UpscaleDat2Plugin {
         })?;
         let rgba_img = RgbaImage::new(iw as usize, ih as usize, irgba)?;
 
-        let mut local_session: Option<Box<dyn ModelSession>> = None;
         if ctx.session_mut().is_none() {
             let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            local_session = Some(sess);
+            ctx.set_local_session(sess);
         }
-        let session_ref: &mut UpscaleDat2Session = match local_session.as_deref_mut() {
-            Some(s) => s.as_any_mut().downcast_mut::<UpscaleDat2Session>(),
-            None => ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<UpscaleDat2Session>()),
-        }
-        .ok_or_else(|| {
-            ModelError::Execution("upscale-dat2 session missing or type mismatch".into())
-        })?;
 
-        session_ref.model.verify_rpe_biases(&session_ref.step_ctx)?;
-        let up = session_ref
-            .model
-            .upscale_rgba(&session_ref.step_ctx, &rgba_img, req.resolution)?;
-        let peak_vram_bytes = session_ref
-            .step_ctx
-            .engine()
-            .mem_info()
-            .map_or(0, |(used, _)| used);
+        let cancel_flag = Arc::clone(ctx.cancellation());
+        let (up, peak_vram_bytes) = {
+            let (_ctx_step, sess_opt, sink) = ctx.run_parts_mut();
+            let session_ref: &mut UpscaleDat2Session = sess_opt
+                .and_then(|s| s.as_any_mut().downcast_mut::<UpscaleDat2Session>())
+                .ok_or_else(|| {
+                    ModelError::Execution("upscale-dat2 session missing or type mismatch".into())
+                })?;
+
+            // Wire the live invocation cancellation flag onto the warm session's `StepCtx`
+            // so cooperative cancellation triggers inside `Dat2Model::forward` / tile loops.
+            session_ref.step_ctx.set_cancel(Arc::clone(&cancel_flag));
+            session_ref.step_ctx.begin_step();
+            session_ref.model.verify_rpe_biases(&session_ref.step_ctx)?;
+
+            let net_scale = session_ref.model.config().scale;
+            let (num_passes, total_tiles) = count_dat2_total_tiles(
+                rgba_img.width,
+                rgba_img.height,
+                req.resolution,
+                net_scale,
+                tile,
+                overlap,
+                align,
+            )?;
+
+            sink.on_stage("upscaling");
+            let mut completed_tiles = 0usize;
+            let up = match upscale_rgba_with_fn(&rgba_img, req.resolution, net_scale, |rgb| {
+                upscale_rgb8_tiled_with_progress(
+                    &session_ref.model,
+                    &session_ref.step_ctx,
+                    rgb,
+                    tile,
+                    overlap,
+                    align,
+                    || {
+                        completed_tiles += 1;
+                        sink.on_progress(completed_tiles, total_tiles, None);
+                    },
+                )
+            }) {
+                Ok(up) => up,
+                Err(_) if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
+                    return Err(ModelError::Cancelled);
+                }
+                Err(e) => return Err(ModelError::from(e)),
+            };
+            if num_passes == 0 {
+                sink.on_progress(1, 1, None);
+            }
+
+            let peak_vram_bytes = session_ref
+                .step_ctx
+                .engine()
+                .mem_info()
+                .map_or(0, |(used, _)| used);
+            (up, peak_vram_bytes)
+        };
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-
-        ctx.set_stage("upscaling");
-        ctx.progress(1, 1);
 
         let out_w = up.width as u32;
         let out_h = up.height as u32;
@@ -641,5 +821,78 @@ mod tests {
         assert_eq!(report.taps[0].name, "image");
         let cmp = compare_against_oracle(&report, &report, 0.999, 40.0).unwrap();
         assert!(cmp.passed);
+    }
+
+    #[test]
+    fn upscale_dat2_streams_per_tile_progress_and_honors_step_ctx_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use strassen_model::{NullTextEncoder, RunProgressSink, TapRecorder};
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let wl = Arc::new(WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 43));
+        let model = Dat2Model::from_loader(&wl, Dat2Config::tiny_test()).unwrap();
+
+        // 1. Multi-tile progress streaming (20x20, tile=16 -> 2x2 = 4 tiles) + exact parity.
+        let tiny_rgb = RgbImage::new(20, 20, vec![128u8; 20 * 20 * 3]).unwrap();
+        let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+        let mut tiles_seen = 0usize;
+        let streamed =
+            upscale_rgb8_tiled_with_progress(&model, &step_ctx, &tiny_rgb, 16, 4, 4, || tiles_seen += 1)
+                .unwrap();
+        assert_eq!((tiles_seen, streamed.width, streamed.height), (4, 40, 40));
+        let nchw = rgb8_to_nchw_f32(&tiny_rgb.data, 20, 20).unwrap();
+        let ref_nchw = step_ctx
+            .scope(|s| {
+                let x = s.from_host_f32(&nchw, [1, 3, 20, 20])?;
+                s.to_host_f32(&model.forward_tiled_with(s, &x, 16, 4, 4)?)
+            })
+            .unwrap();
+        assert_eq!(streamed.data, nchw_f32_to_rgb8(&ref_nchw, 40, 40).unwrap());
+
+        // 2. Cooperative cancellation via warm session StepCtx wired from RunCtx::cancellation().
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("tiles.png");
+        let rgba = [100u8, 150, 200, 255].repeat(20 * 20);
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgba(&rgba, 20, 20).unwrap()).unwrap();
+        let mut staged = StagedInputs::new();
+        staged.insert(ResolvedStagedMedia::from_path("image", MediaKind::Image, img_path));
+        let mut media = StagedMedia::new("image").unwrap();
+        media.resolve("image", MediaKind::Image, &staged).unwrap();
+
+        struct CancelOnFirstTileSink {
+            cancel: Arc<AtomicBool>,
+            events: Vec<(usize, usize)>,
+            stages: Vec<String>,
+        }
+        impl RunProgressSink for CancelOnFirstTileSink {
+            fn on_stage(&mut self, stage: &str) {
+                self.stages.push(stage.to_owned());
+            }
+            fn on_progress(&mut self, step: usize, total: usize, _: Option<f64>) {
+                self.events.push((step, total));
+                if step == 1 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = CancelOnFirstTileSink { cancel: Arc::clone(&cancel), events: vec![], stages: vec![] };
+        let mut session = UpscaleDat2Session::from_model(Arc::clone(&engine), model).unwrap();
+        let (weights, text_enc) = (WeightSlots::new(), NullTextEncoder);
+        let mut run_ctx = RunCtx::new(
+            Arc::clone(&engine),
+            StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap(),
+            &weights, &text_enc, &staged, &mut sink, TapRecorder::disabled(), None, Arc::clone(&cancel),
+        )
+        .with_session(&mut session);
+        let req = NormalizedUpscaleDat2Request { image: media, resolution: Resolution::R1080p, output_format: ImageFormat::Png };
+        let err = UpscaleDat2Plugin::new().execute_normalized_with_tiling(&mut run_ctx, req, 16, 4, 4).unwrap_err();
+        assert!(matches!(err, ModelError::Cancelled), "expected Cancelled, got {err:?}");
+        drop(run_ctx);
+        assert_eq!(sink.stages, vec!["upscaling"]);
+        assert_eq!(sink.events.len(), 1);
+        assert_eq!(sink.events[0].0, 1);
+        assert!(sink.events[0].1 > 1);
     }
 }

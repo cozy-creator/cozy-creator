@@ -223,7 +223,7 @@ pub struct Kandinsky6GenerateInputs {
 pub struct Kandinsky6UpscaleInputs {
     #[cozy(flatten)]
     pub catalog: UpscaleInput,
-    #[cozy(default = 0.25, ge = 0.0, le = 1.0)]
+    #[cozy(default = 0.2, ge = 0.0, le = 1.0)]
     pub min_overlap: f64,
     #[cozy(gt = 0.0, le = 120.0)]
     pub fps: Option<f64>,
@@ -351,10 +351,7 @@ fn normalize_wire_payload(mut payload: Value) -> Result<Value> {
     Ok(payload)
 }
 
-fn consume_generate_inputs(
-    inputs: Kandinsky6GenerateInputs,
-    explicit_duration_provided: bool,
-) -> Result<NormalizedKandinsky6Request> {
+fn consume_generate_inputs(inputs: Kandinsky6GenerateInputs) -> Result<NormalizedKandinsky6Request> {
     let Kandinsky6GenerateInputsFields {
         catalog,
         num_frames,
@@ -450,11 +447,9 @@ fn consume_generate_inputs(
 
     let resolved_frames = if let Some(nf) = num_frames {
         snap_video_frames(nf as u32)
-    } else if explicit_duration_provided {
+    } else {
         let raw_frames = (duration_s * fps).round().max(5.0) as u32;
         snap_video_frames(raw_frames)
-    } else {
-        KANDINSKY6_DEFAULT_FRAMES
     };
 
     Ok(NormalizedKandinsky6Request {
@@ -2521,12 +2516,8 @@ impl ModelPlugin for Kandinsky6Plugin {
             let inputs = Kandinsky6UpscaleInputs::from_wire_value(normalized)?;
             consume_upscale_inputs(inputs)?
         } else {
-            let explicit_duration = normalized.as_object().is_some_and(|o| {
-                o.get("duration_s").is_some_and(|v| !v.is_null())
-                    || o.get("duration").is_some_and(|v| !v.is_null())
-            });
             let inputs = Kandinsky6GenerateInputs::from_wire_value(normalized)?;
-            consume_generate_inputs(inputs, explicit_duration)?
+            consume_generate_inputs(inputs)?
         };
         Ok(build_prepared_invocation(ep, req, meta))
     }
@@ -2595,7 +2586,7 @@ impl ModelPlugin for Kandinsky6Plugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let req = consume_generate_inputs(inputs, true)?;
+        let req = consume_generate_inputs(inputs)?;
         self.execute_normalized(ctx, req)
     }
 }
@@ -2918,5 +2909,20 @@ mod tests {
         assert_eq!(report.taps[0].name, "qwen_prompt_embeds");
         assert_eq!(report.taps[1].name, "clip_pooled");
         assert_eq!(report.taps[2].name, "decoded_audio");
+    }
+
+    #[test]
+    fn defaults_min_overlap_and_fps_derived_frame_count() {
+        let plugin = Kandinsky6Plugin::new();
+        let meta = PrepareMeta::default();
+
+        let prep_sr = plugin.prepare("upscale", json!({ "video": "vid0" }), &meta).unwrap();
+        let sr_req = prep_sr.request.downcast_ref::<NormalizedKandinsky6Request>().unwrap();
+        assert!((sr_req.min_overlap - KANDINSKY6_SR_DEFAULT_MIN_OVERLAP).abs() < 1e-9);
+
+        assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds" }), &meta).unwrap().features["num_frames"], json!(121));
+        assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds", "fps": 30.0 }), &meta).unwrap().features["num_frames"], json!(153));
+        assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds", "fps": 12.0 }), &meta).unwrap().features["num_frames"], json!(61));
+        assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds", "duration": 2.0, "fps": 30.0 }), &meta).unwrap().features["num_frames"], json!(61));
     }
 }

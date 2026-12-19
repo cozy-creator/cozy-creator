@@ -40,6 +40,7 @@ use minimax_h3::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use strassen::adapter::InferenceProfile;
 use strassen::engine::Engine;
 use strassen::plan::{DryRunTape, DynamicBound, TapeOp};
 use strassen::tensor::DType;
@@ -1060,6 +1061,10 @@ impl ModelPlugin for OrbitPlugin {
         }
     }
 
+    fn default_profile_for_prepared(&self, _prepared: &PreparedInvocation) -> InferenceProfile {
+        InferenceProfile::Fast
+    }
+
     fn load_session(
         &self,
         engine: Arc<Engine>,
@@ -1496,5 +1501,29 @@ mod tests {
             BTreeMap::new(),
         );
         assert!(dup_hdr.is_err());
+    }
+
+    #[test]
+    fn orbit_prepare_request_defaults_to_fast_profile() {
+        let host = crate::plugin_host::PluginHost::default_builtin();
+        let meta = crate::host_binding::PrepareMeta {
+            application: "orbit:app",
+            variant_name: "minimax-h3-ref2va",
+            block_count: 32,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let mut payload = json!({
+            "instructions": {
+                "text": "Smooth studio turn around <hero>",
+                "references": [{"key": "hero", "type": "image", "file": "instructions.references.0.file"}]
+            },
+            "seed": 42
+        });
+        let call = host.prepare_request("orbit", "orbit", &payload, &meta).unwrap();
+        assert_eq!((call.plugin_id, call.profile, &call.features["profile"]), ("_/orbit", InferenceProfile::Fast, &json!("fast")));
+        payload.as_object_mut().unwrap().insert("profile".into(), json!("quality"));
+        let explicit = host.prepare_request("orbit", "orbit", &payload, &meta).unwrap();
+        assert_eq!((explicit.profile, &explicit.features["profile"]), (InferenceProfile::Quality, &json!("quality")));
     }
 }
