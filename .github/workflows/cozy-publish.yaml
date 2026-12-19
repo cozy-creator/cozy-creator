@@ -176,6 +176,23 @@ jobs:
       platform_set: all
       sha: ${{ github.sha }}
 
+  # HAND-EDITED (dist-workspace.toml, D3): build and publish 3-OS `cozy-llama` runtime archives
+  # (`strassen-runtime-*.{tar.gz,zip}` + attested `STRASSEN-SHA256SUMS`) to immutable `strassen-<tag>`
+  # while D3 retains `cozy-llama` in service.
+  llama:
+    needs:
+      - plan
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    uses: ./.github/workflows/_build-llama.yaml
+    with:
+      mode: release
+      sha: ${{ github.sha }}
+      tag: ${{ needs.plan.outputs.publishing == 'true' && format('strassen-{0}', needs.plan.outputs.tag) || '' }}
+
   # Build and packages all the platform-specific things
   build-local-artifacts:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
@@ -279,6 +296,34 @@ jobs:
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      # HAND-EDITED (dist-workspace.toml, cl-1446): assert every shipped binary carries strict
+      # compiled-in PlatformSet::All KERNEL_PINS before attestation and upload.
+      - name: Verify strict compiled-in kernel pins
+        shell: bash
+        env:
+          TARGET: ${{ matrix.targets[0] }}
+          EXPECTED_INPUT_HASH: ${{ needs.kernels.outputs.kernel_input_hash }}
+          VERIFY_PYTHON: ${{ matrix.container && '/opt/python/cp312-cp312/bin/python' || 'python' }}
+        run: |
+          set -euo pipefail
+          bin=""
+          for cand in "target/${TARGET}/dist/cozy" "target/${TARGET}/dist/cozy.exe" "target/dist/cozy" "target/dist/cozy.exe"; do
+            if [ -f "$cand" ]; then bin="$cand"; break; fi
+          done
+          [ -n "$bin" ] || { echo "::error::built cozy binary not found for target $TARGET"; exit 1; }
+          "$bin" __cozy_runtime --print-kernel-pins | "$VERIFY_PYTHON" -c '
+          import json, os, sys
+          rep = json.load(sys.stdin)
+          strict_val = rep.get("strict")
+          assert strict_val is True, f"expected strict=true, got {strict_val!r}"
+          exp = os.environ["EXPECTED_INPUT_HASH"]
+          got = rep.get("kernel_input_hash")
+          assert got == exp, f"input hash {got} != {exp}"
+          pins = rep.get("pins") or []
+          assert len(pins) >= 20, f"expected >=20 PlatformSet::All pins, got {len(pins)}"
+          bad = [p for p in pins if len(p.get("sha256", "")) != 64]
+          assert not bad, f"invalid sha256 in pins: {bad}"
+          print(f"Verified strict KERNEL_PINS: strict=true, {len(pins)} pins, input_hash={exp[:12]}")'
       - name: Attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
@@ -367,15 +412,16 @@ jobs:
   host:
     needs:
       - plan
-      # HAND-EDITED (dist-workspace.toml): a failed page or kernels job skips the builds, and below a skipped build still releases.
+      # HAND-EDITED (dist-workspace.toml): a failed page, kernels, or llama job skips the builds, and below a skipped build still releases.
       - page
       - kernels
+      - llama
       - build-local-artifacts
       - build-global-artifacts
       # The attestation bundles `cozy update` verifies; host releases them.
       - custom-cozy-attestations
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.page.result == 'success' && needs.kernels.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-cozy-attestations.result == 'skipped' || needs.custom-cozy-attestations.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.page.result == 'success' && needs.kernels.result == 'success' && needs.llama.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-cozy-attestations.result == 'skipped' || needs.custom-cozy-attestations.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-24.04"

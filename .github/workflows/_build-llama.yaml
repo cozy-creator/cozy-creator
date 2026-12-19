@@ -1,0 +1,889 @@
+name: _build-llama
+# Reusable hash-cached `cozy-llama` native runtime build & publish workflow (retained while D3
+# keeps `cozy-llama` in service; supersedes deleted `strassen-{rc-dev,publish}.yaml` from #4977).
+#
+# Modes:
+#   - `rc-dev` (called by `rc-dev.yaml`): Linux x86_64 fast path publishing `cozy-llama-<sha8>-linux-x86_64`
+#     and Sigstore-attested `strassen-rc-dev-manifest.json` onto moving prerelease `strassen-rc-dev`.
+#     Skips compilation in ~10s whenever `cozy-llm`'s crate closure hasn't changed; Rust-only edits hit
+#     the `llama.pin` + `patches/**` prebuilt `llama.cpp` cache and skip NVCC compilation.
+#   - `release` (called by `cozy-publish.yaml`): 3-OS 4-target (`linux-x86_64`, `linux-aarch64`,
+#     `windows-x86_64`, `macos-aarch64`) `strassen-runtime-*.{tar.gz,zip}` archives + Sigstore-attested
+#     `STRASSEN-SHA256SUMS` published atomically (draft -> publish) to immutable `strassen-v*` (or
+#     dry-run workflow artifacts when `tag` is empty).
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "'rc-dev' (Linux x86_64 strassen-rc-dev) or 'release' (3-OS strassen-v*)"
+        type: string
+        required: true
+      sha:
+        description: "Exact commit SHA to checkout"
+        type: string
+        required: true
+      tag:
+        description: "Immutable strassen-v* release tag (release mode only; empty = dry-run)"
+        type: string
+        required: false
+        default: ''
+      force_rebuild:
+        description: "Rebuild cozy-llama even if unchanged (rc-dev mode)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: llama plan (${{ inputs.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      needs_build: ${{ steps.plan.outputs.needs_build }}
+      publishing: ${{ steps.plan.outputs.publishing }}
+      tag: ${{ steps.plan.outputs.tag }}
+      linux_matrix: ${{ steps.plan.outputs.linux_matrix }}
+      linux_cuda_image: ${{ steps.plan.outputs.linux_cuda_image }}
+      msvc_toolset: ${{ steps.plan.outputs.msvc_toolset }}
+      llama_cuda_arches: ${{ steps.plan.outputs.llama_cuda_arches }}
+      llama_cuda_arches_slug: ${{ steps.plan.outputs.llama_cuda_arches_slug }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ inputs.mode }}
+      INPUT_TAG: ${{ inputs.tag }}
+      FORCE_REBUILD: ${{ inputs.force_rebuild }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        name: Resolve cozy-llama build plan and hash cache keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          toml_get() {
+            awk -v sec="[$2]" -v k="$3" '
+              /^[[:space:]]*\[/ {
+                line = $0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]*(#.*)?$/, "", line)
+                in_sec = (line == sec); next
+              }
+              in_sec && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+                val = $0; sub(/^[^=]*=[[:space:]]*"/, "", val); sub(/".*$/, "", val)
+                print val; exit
+              }
+            ' "$1"
+          }
+
+          linux_cuda_image="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cuda_container_image)"
+          msvc_toolset="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml windows msvc_toolset)"
+
+          # Normalize CMAKE_CUDA_ARCHITECTURES (103 -> 100, dedup, -real suffix) to match existing
+          # prebuilt llama.cpp and ccache keys (`xs-259`, `cr-384`).
+          arches="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-sms linux-x86_64)"
+          IFS=',' read -r -a raw_sm <<< "$arches"
+          norm_sm=()
+          for sm in "${raw_sm[@]}"; do
+            [ "$sm" = "103" ] && sm="100"
+            seen=0
+            for e in "${norm_sm[@]}"; do [ "$e" = "$sm" ] && seen=1 && break; done
+            [ "$seen" -eq 0 ] && norm_sm+=("$sm")
+          done
+          cuda_arches=()
+          for sm in "${norm_sm[@]}"; do cuda_arches+=("${sm}-real"); done
+          llama_cuda_arches="$(IFS=';'; echo "${cuda_arches[*]}")"
+          llama_cuda_arches_slug="${llama_cuda_arches//;/_}"
+
+          needs_build="true"
+          publishing="false"
+          tag=""
+          linux_matrix='{"include":[]}'
+
+          case "$MODE" in
+            rc-dev)
+              case "$GITHUB_REF_NAME" in
+                rc/*) ;;
+                *) echo "::error::rc-dev mode requires an rc/* branch (got $GITHUB_REF_NAME)"; exit 1 ;;
+              esac
+              linux_matrix='{"include":[{"name":"linux-x86_64","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","gnu_triplet":"x86_64-linux-gnu","cuda_arch":"linux-x86_64"}]}'
+              if [ "$FORCE_REBUILD" != "true" ] && gh release view strassen-rc-dev -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                held="$(gh release view strassen-rc-dev -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' || true)"
+                prev_m="$(gh release download strassen-rc-dev -R "$GITHUB_REPOSITORY" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
+                  || gh release download strassen-rc-dev -R "$GITHUB_REPOSITORY" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null || true)"
+                prev_url="$(jq -r '.binaries["cozy-llama"].url // ""' <<< "${prev_m:-{}}" 2>/dev/null || true)"
+                prev_commit="$(jq -r '.binaries["cozy-llama"].commit // ""' <<< "${prev_m:-{}}" 2>/dev/null || true)"
+                prev_asset="${prev_url##*/}"
+                if [ -n "$prev_asset" ] && [ -n "$prev_commit" ] \
+                  && grep -qxF "$prev_asset" <<< "$held" \
+                  && git rev-parse -q --verify "${prev_commit}^{commit}" >/dev/null 2>&1; then
+                  paths="$(cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, os, sys
+          pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+          seen, todo = set(), ["cozy-llm"]
+          while todo:
+              n = todo.pop()
+              if n not in seen and n in pkgs:
+                  seen.add(n)
+                  todo += [d["name"] for d in pkgs[n]["dependencies"] if d.get("path") and d["name"] in pkgs]
+          print(" ".join(sorted(os.path.relpath(os.path.dirname(pkgs[n]["manifest_path"])) for n in seen)))')"
+                  # shellcheck disable=SC2086
+                  if git diff --quiet "$prev_commit" HEAD -- $paths vendor Cargo.lock Cargo.toml rust-toolchain.toml; then
+                    needs_build="false"
+                  fi
+                fi
+              fi
+              ;;
+            release)
+              linux_matrix='{"include":[{"name":"linux-x86_64","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","gnu_triplet":"x86_64-linux-gnu","cuda_arch":"linux-x86_64"},{"name":"linux-aarch64","runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","gnu_triplet":"aarch64-linux-gnu","cuda_arch":"linux-sbsa"}]}'
+              if [ -n "$INPUT_TAG" ]; then
+                tag="$INPUT_TAG"
+                case "$tag" in
+                  strassen-v*)
+                    paired_tag="v${tag#strassen-v}"
+                    if [ "$GITHUB_REF" != "refs/tags/$paired_tag" ] && [ "$GITHUB_REF" != "refs/tags/$tag" ]; then
+                      echo "::error::release '$tag' must run from refs/tags/$paired_tag or refs/tags/$tag (got $GITHUB_REF)"
+                      exit 1
+                    fi
+                    if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                      echo "::error::release '$tag' already exists; immutable strassen-v* releases cannot be overwritten"
+                      exit 1
+                    fi
+                    publishing="true"
+                    ;;
+                  *)
+                    echo "::error::release mode tag must match strassen-v* (got '$tag')"
+                    exit 1
+                    ;;
+                esac
+              fi
+              ;;
+            *)
+              echo "::error::unsupported mode '$MODE' (expected 'rc-dev' or 'release')"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "needs_build=$needs_build"
+            echo "publishing=$publishing"
+            echo "tag=$tag"
+            echo "linux_matrix=$linux_matrix"
+            echo "linux_cuda_image=$linux_cuda_image"
+            echo "msvc_toolset=$msvc_toolset"
+            echo "llama_cuda_arches=$llama_cuda_arches"
+            echo "llama_cuda_arches_slug=$llama_cuda_arches_slug"
+          } >> "$GITHUB_OUTPUT"
+          echo "cozy-llama plan: mode=$MODE needs_build=$needs_build publishing=$publishing tag=${tag:-<none>} arches=$llama_cuda_arches" >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux:
+    name: cozy-llama (${{ matrix.name }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.needs_build == 'true' }}
+    concurrency:
+      group: build-llama-${{ inputs.mode }}-${{ matrix.name }}
+      cancel-in-progress: false
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ needs.plan.outputs.linux_cuda_image }}
+    timeout-minutes: 180
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.linux_matrix) }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Install build prerequisites and Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache git curl ca-certificates pkg-config patchelf xz-utils
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$PWD"
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-llama-${{ inputs.mode }}-${{ matrix.name }}
+
+      - name: Restore/save prebuilt patched llama.cpp CUDA libraries
+        id: llama-prebuilt-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama/build/bin
+            build-llama/llama.cpp/include
+            build-llama/llama.cpp/src
+            build-llama/llama.cpp/ggml/include
+            build-llama/llama.cpp/tools/mtmd
+          key: llama-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+
+      - name: Restore ccache for llama.cpp CUDA compilation
+        if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-
+
+      - name: Build and verify cozy-llama (Linux CUDA)
+        id: build-llama
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          TARGET: ${{ matrix.target }}
+          GNU_TRIPLET: ${{ matrix.gnu_triplet }}
+          CUDA_ARCH: ${{ matrix.cuda_arch }}
+          CUDA_ARCHES: ${{ needs.plan.outputs.llama_cuda_arches }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
+          CCACHE_DIR: ${{ github.workspace }}/build-llama-ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: '1'
+          CCACHE_SLOPPINESS: time_macros
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          set -euo pipefail
+          skip_if_built="0"
+          [ "${LLAMA_PREBUILT_HIT:-}" = "true" ] && skip_if_built="1" || { mkdir -p "$CCACHE_DIR"; ccache --zero-stats; }
+
+          SOURCE_DATE_EPOCH=0 BUILD_TOOLS=0 GGML_CUDA_FA_ALL_QUANTS=OFF USE_CCACHE=1 \
+            SKIP_IF_BUILT="$skip_if_built" CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHES" \
+            LLAMA_BUILD_ROOT="$PWD/build-llama" JOBS="$(nproc)" \
+            bash ./crates/llm/scripts/build_llama_cuda.sh
+
+          LIB_DIR="$PWD/build-llama/build/bin"
+          if [ ! -e "$LIB_DIR/libllama.so" ]; then
+            found_lib="$(find "$PWD/build-llama/build" -maxdepth 3 -name 'libllama.so' -print -quit || true)"
+            [ -n "$found_lib" ] || { echo "::error::libllama.so not found"; exit 1; }
+            LIB_DIR="$(dirname "$found_lib")"
+          fi
+          if [ ! -e "$LIB_DIR/libmtmd.so" ] && [ ! -e "$LIB_DIR/libmtmd.a" ]; then
+            found_mtmd="$(find "$PWD/build-llama/build" -maxdepth 4 \( -name 'libmtmd.so*' -o -name 'libmtmd.a' \) -print -quit || true)"
+            [ -n "$found_mtmd" ] && cp -P "$(dirname "$found_mtmd")"/libmtmd* "$LIB_DIR/"
+          fi
+
+          cuda_stub_dir="$(mktemp -d)"
+          redist_tmp="$(mktemp -d)"
+          trap 'rm -rf "$cuda_stub_dir" "$redist_tmp"' EXIT
+          if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e "/usr/lib/${GNU_TRIPLET}/libcuda.so.1" ]; then
+            ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$cuda_stub_dir/libcuda.so.1"
+          fi
+
+          profile_flag="--release"
+          profile_dir="release"
+          if [ "$MODE" = "rc-dev" ]; then
+            profile_flag="--profile rc-dev"
+            profile_dir="rc-dev"
+          fi
+
+          # shellcheck disable=SC2086
+          CARGO_BUILD_JOBS="$(nproc)" LLAMA_SRC_DIR="$PWD/build-llama/llama.cpp" LLAMA_LIB_DIR="$LIB_DIR" \
+            cargo rustc $profile_flag --locked --target "$TARGET" \
+              -p cozy-llm --bin cozy-llama --features cuda,llama -- \
+              -C 'link-arg=-Wl,--disable-new-dtags' \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN' \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib' \
+              -C "link-arg=-Wl,-rpath-link,$LIB_DIR" \
+              -C "link-arg=-Wl,-rpath-link,$cuda_stub_dir"
+
+          rm -rf dist
+          if [ "$MODE" = "rc-dev" ]; then
+            mkdir -p dist/llama
+            cp "target/$TARGET/$profile_dir/cozy-llama" dist/llama/cozy-llama
+            chmod 0755 dist/llama/cozy-llama
+            verify_ld="$LIB_DIR:/usr/local/cuda/lib64:$cuda_stub_dir"
+            ldd_out="$(LD_LIBRARY_PATH="$verify_ld" ldd dist/llama/cozy-llama)"
+            printf '%s\n' "$ldd_out"
+            ! printf '%s\n' "$ldd_out" | grep -F 'not found'
+            LD_LIBRARY_PATH="$verify_ld" dist/llama/cozy-llama --self-check
+            exit 0
+          fi
+
+          stage="dist/strassen-runtime-$TARGET"
+          mkdir -p "$stage"
+          cp "target/$TARGET/$profile_dir/cozy-llama" "$stage/cozy-llama"
+          chmod 0755 "$stage/cozy-llama"
+          shopt -s nullglob
+          for lib in "$LIB_DIR"/libllama*.so* "$LIB_DIR"/libmtmd*.so* "$LIB_DIR"/libggml*.so*; do
+            cp -P "$lib" "$stage/"
+            base="$(basename "$lib")"
+            if [ ! -L "$stage/$base" ]; then
+              chmod 0755 "$stage/$base"
+              patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$base"
+            fi
+          done
+
+          fetch_redist() {
+            local url="$1" sha="$2"; shift 2
+            local pkg="$redist_tmp/pkg.tar.xz" out="$redist_tmp/out"
+            rm -rf "$pkg" "$out"; mkdir -p "$out"
+            curl -fsSL --retry 5 --retry-all-errors -o "$pkg" "$url"
+            printf '%s  %s\n' "$sha" "$pkg" | sha256sum --check --strict
+            local pats=()
+            for s in "$@"; do pats+=("*/lib*/${s}*"); done
+            tar -xJf "$pkg" -C "$out" --wildcards "${pats[@]}"
+            for s in "$@"; do
+              src="$(find "$out" -maxdepth 3 -name "$s" ! -path '*/stubs/*' -print -quit)"
+              [ -n "$src" ] || { echo "::error::missing $s in $url"; exit 1; }
+              cp -L "$src" "$stage/$s"
+              chmod 0755 "$stage/$s"
+              patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$s"
+            done
+          }
+
+          cuda_base="https://developer.download.nvidia.com/compute/cuda/redist"
+          cudnn_base="https://developer.download.nvidia.com/compute/cudnn/redist"
+          case "$CUDA_ARCH" in
+            linux-x86_64)
+              fetch_redist "$cuda_base/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.2.51-archive.tar.xz" "539edc1056e44d319f2112e9971c6415d78d4dde04b3f6ffbd20ec808e718526" libcudart.so.13
+              fetch_redist "$cuda_base/libcublas/linux-x86_64/libcublas-linux-x86_64-13.3.0.5-archive.tar.xz" "9f3c23d55b098d9159c435db59f228df79493152a778d4d367e7d60470d8c64b" libcublas.so.13 libcublasLt.so.13
+              fetch_redist "$cudnn_base/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz" "2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6" \
+                libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9 libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9
+              ;;
+            linux-sbsa)
+              fetch_redist "$cuda_base/cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.2.51-archive.tar.xz" "379363621c59c8d6faeea2f7a527eae91fc7db8cb2121cb42fe7972a48462f67" libcudart.so.13
+              fetch_redist "$cuda_base/libcublas/linux-sbsa/libcublas-linux-sbsa-13.3.0.5-archive.tar.xz" "edadce2ec8d997ffb08f5a1c4ee6b1d14a2c883f2aa11e1d3208b4f077d9225f" libcublas.so.13 libcublasLt.so.13
+              fetch_redist "$cudnn_base/cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz" "1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518" \
+                libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9 libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9
+              ;;
+            *) echo "::error::unsupported CUDA_ARCH '$CUDA_ARCH'"; exit 1 ;;
+          esac
+
+          for elf in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+            [ -L "$elf" ] && continue
+            if readelf -d "$elf" | grep -E 'RPATH|RUNPATH' | grep -F -e "$PWD/build-llama" -e "$cuda_stub_dir" -e '/stubs'; then
+              echo "::error::$elf leaked ephemeral build or stub path in RPATH/RUNPATH"; exit 1
+            fi
+            bin_ldd="$(LD_LIBRARY_PATH="$cuda_stub_dir" ldd "$elf")"
+            if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch|not found'; then
+              echo "::error::$elf has forbidden or unresolved dynamic deps:"; printf '%s\n' "$bin_ldd"; exit 1
+            fi
+          done
+          LD_LIBRARY_PATH="$cuda_stub_dir" "$stage/cozy-llama" --self-check
+
+          tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
+          (cd dist && sha256sum "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
+          rm -rf "$stage"
+
+      - name: Save ccache for llama.cpp CUDA compilation
+        if: ${{ always() && !cancelled() && steps.llama-prebuilt-cache.outputs.cache-hit != 'true' && steps.build-llama.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Attest Linux runtime archive (release mode)
+        if: ${{ inputs.mode == 'release' }}
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen-runtime-${{ matrix.target }}.tar.gz
+
+      - name: Upload Linux RC-dev cozy-llama artifact
+        if: ${{ inputs.mode == 'rc-dev' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-rc-dev-llama-${{ inputs.sha }}
+          path: dist/llama/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload Linux release runtime artifact
+        if: ${{ inputs.mode == 'release' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-native-${{ matrix.name }}
+          path: |
+            dist/strassen-runtime-${{ matrix.target }}.tar.gz
+            dist/strassen-runtime-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-desktop:
+    name: cozy-llama (${{ matrix.name }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.needs_build == 'true' && inputs.mode == 'release' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - name: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Enable Windows longpaths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-native-${{ matrix.target }}
+
+      - name: Restore/save prebuilt patched llama.cpp CUDA libraries (Windows)
+        id: llama-win-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama-win/install/bin
+            build-llama-win/install/lib
+            build-llama-win/install/include
+          key: llama-win-cu132-msvc1444-sm86-89-120-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.ps1') }}
+
+      - name: Build and verify cozy-llama (Windows x86_64 CUDA)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          MSVC_TOOLSET: ${{ needs.plan.outputs.msvc_toolset }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-win-cache.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-13.2"
+          New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
+          $Base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $Archives = @(
+            @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
+            @{ Path = "libcublas/windows-x86_64/libcublas-windows-x86_64-13.3.0.5-archive.zip"; Sha256 = "438a88f07af3721eda15ed1f4d2b957ea810e29061b2a6292837f35520dbd212" }
+          )
+          if ($env:LLAMA_PREBUILT_HIT -ne "true") {
+            $Archives += @(
+              @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
+              @{ Path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"; Sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7" },
+              @{ Path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip"; Sha256 = "fb61bbca384ea9e5722f3b77cfdd635c916f33593d187562510ce14831aa629a" },
+              @{ Path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip"; Sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372" },
+              @{ Path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"; Sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a" },
+              @{ Path = "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.2.51-archive.zip"; Sha256 = "9330874f32cf8238deb1f71835642d95c57477bd040a0aef4e1d16efa4f0a977" }
+            )
+          }
+          foreach ($Item in $Archives) {
+            $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))
+            $Stage = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($Item.Path))
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $ZipPath "$Base/$($Item.Path)"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $($Item.Path)" }
+            if ((Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Item.Sha256) { throw "SHA-256 mismatch for $($Item.Path)" }
+            if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $Stage)
+            $Inner = Get-ChildItem -Path $Stage -Directory | Select-Object -First 1
+            Copy-Item -Path (Join-Path $Inner.FullName "*") -Destination $CudaRoot -Recurse -Force
+            Remove-Item -Recurse -Force $Stage, $ZipPath -ErrorAction SilentlyContinue
+          }
+
+          $CudaBinX64 = Join-Path $CudaRoot "bin\x64"
+          $CudnnZip = Join-Path $env:RUNNER_TEMP "cudnn-win.zip"
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $CudnnZip "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download cuDNN" }
+          if ((Get-FileHash -Path $CudnnZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne "45ef0ef560be027d3d3febacf6c1025a055766ff029f585bdd80481ec6078e3a") { throw "SHA-256 mismatch for cuDNN" }
+          $CudnnDlls = @("cudnn64_9.dll","cudnn_ops64_9.dll","cudnn_graph64_9.dll","cudnn_cnn64_9.dll","cudnn_engines_precompiled64_9.dll","cudnn_engines_runtime_compiled64_9.dll","cudnn_heuristic64_9.dll")
+          $CudnnArc = [System.IO.Compression.ZipFile]::OpenRead($CudnnZip)
+          try {
+            foreach ($Dll in $CudnnDlls) {
+              $Entry = $CudnnArc.Entries | Where-Object { $_.FullName -like "*/bin/x64/$Dll" } | Select-Object -First 1
+              if (-not $Entry) { throw "Missing $Dll in cuDNN archive" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $CudaBinX64 $Dll), $true)
+            }
+          } finally { $CudnnArc.Dispose(); Remove-Item -Force $CudnnZip -ErrorAction SilentlyContinue }
+
+          $env:CUDA_PATH = $CudaRoot
+          $env:PATH = "$(Join-Path $CudaRoot 'bin');$CudaBinX64;$(Join-Path $CudaRoot 'nvvm\bin');$($env:PATH)"
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $EnvDump = cmd /c "`"$(Join-Path $VsPath 'Common7\Tools\VsDevCmd.bat')`" -arch=amd64 -host_arch=amd64 -vcvars_ver=$($env:MSVC_TOOLSET) >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed" }
+          foreach ($Line in $EnvDump) { if ($Line -match '^([^=]+)=(.*)$') { [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") } }
+
+          $StageDir = Join-Path $PWD "dist\strassen-runtime-$($env:TARGET)"
+          if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force $StageDir }
+          New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+          foreach ($Dll in (@("cublasLt64_13.dll","cublas64_13.dll","cudart64_13.dll") + $CudnnDlls)) {
+            Copy-Item -LiteralPath (Join-Path $CudaBinX64 $Dll) -Destination (Join-Path $StageDir $Dll) -Force
+          }
+
+          $LlamaRoot = Join-Path $PWD "build-llama-win"
+          $LlamaInstallDir = Join-Path $LlamaRoot "install"
+          & .\crates\llm\scripts\build_llama_cuda.ps1 -BuildRoot $LlamaRoot -InstallDir $LlamaInstallDir -CudaArch "86-real;89-real;120-real" -BuildTools:$false -SkipIfBuilt:($env:LLAMA_PREBUILT_HIT -eq "true") -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:LLAMA_SRC_DIR = $LlamaInstallDir
+          $env:LLAMA_LIB_DIR = Join-Path $LlamaInstallDir "lib"
+          cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llama --features cuda,llama
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "target\$($env:TARGET)\release\cozy-llama.exe" $StageDir
+          $LlamaDlls = @("llama.dll","mtmd.dll","ggml.dll","ggml-base.dll","ggml-cpu.dll","ggml-cuda.dll")
+          foreach ($Dll in $LlamaDlls) { Copy-Item -LiteralPath (Join-Path $LlamaInstallDir "bin\$Dll") -Destination (Join-Path $StageDir $Dll) -Force }
+
+          foreach ($Name in (@("cozy-llama.exe") + $LlamaDlls)) {
+            $DumpOut = (& dumpbin /DEPENDENTS (Join-Path $StageDir $Name) | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $Name" }
+            $Deps = @([regex]::Matches($DumpOut, '(?im)^\s+([A-Za-z0-9._+-]+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+            foreach ($Dep in $Deps) {
+              if ($Dep -match 'python|torch' -or $Dep -eq 'nvcuda.dll') { throw "$Name has forbidden dep '$Dep'" }
+              if ($Dep -match '^(llama|mtmd|ggml|cublas|cudart).*\.dll$' -and -not (Test-Path -LiteralPath (Join-Path $StageDir $Dep))) { throw "$Name missing bundled '$Dep'" }
+            }
+          }
+
+          $SavedPath = $env:PATH
+          try {
+            Remove-Item Env:CUDA_PATH -ErrorAction SilentlyContinue
+            $env:PATH = (($SavedPath -split ';') | Where-Object { $_ -and -not $_.StartsWith($CudaRoot, [StringComparison]::OrdinalIgnoreCase) -and -not $_.StartsWith($LlamaInstallDir, [StringComparison]::OrdinalIgnoreCase) }) -join ';'
+            & (Join-Path $StageDir "cozy-llama.exe") --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $StageDir "cozy-llama.exe") --self-check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { $env:PATH = $SavedPath }
+
+          $TopDir = "strassen-runtime-$($env:TARGET)"
+          $ZipPath = Join-Path $PWD "dist\$TopDir.zip"
+          $ZipArc = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            foreach ($File in (Get-ChildItem -LiteralPath $StageDir -File | Sort-Object Name)) {
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($ZipArc, $File.FullName, "$TopDir/$($File.Name)", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+          } finally { $ZipArc.Dispose() }
+          $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$ZipPath.sha256", "$Hash  $TopDir.zip`n", [System.Text.UTF8Encoding]::new($false))
+          Remove-Item -Recurse -Force $StageDir
+
+      - name: Restore/save prebuilt patched llama.cpp Metal libraries (macOS)
+        id: llama-macos-cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama-metal/lib
+            build-llama-metal/llama.cpp/include
+            build-llama-metal/llama.cpp/src
+            build-llama-metal/llama.cpp/ggml/include
+            build-llama-metal/llama.cpp/tools/mtmd
+          key: llama-macos-arm64-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/0002-llama-user-loader-optional-tensors.patch', 'crates/llm/scripts/build_llama_metal.sh') }}
+
+      - name: Build and verify cozy-llama (macOS aarch64 Metal)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-macos-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          stage="dist/strassen-runtime-$TARGET"
+          rm -rf "$stage"; mkdir -p "$stage"
+          skip_if_built="0"
+          [ "${LLAMA_PREBUILT_HIT:-}" = "true" ] && skip_if_built="1"
+          SOURCE_DATE_EPOCH=0 BUILD_TOOLS=0 SKIP_IF_BUILT="$skip_if_built" \
+            LLAMA_BUILD_ROOT="$PWD/build-llama-metal" JOBS=4 \
+            bash ./crates/llm/scripts/build_llama_metal.sh
+
+          LLAMA_SRC_DIR="$PWD/build-llama-metal/llama.cpp" LLAMA_LIB_DIR="$PWD/build-llama-metal/lib" \
+            cargo rustc --release --locked --target "$TARGET" \
+              -p cozy-llm --bin cozy-llama --features metal,llama -- \
+              -C 'link-arg=-Wl,-rpath,@executable_path' \
+              -C 'link-arg=-Wl,-rpath,@executable_path/../lib' \
+              -C 'link-arg=-Wl,-rpath,@executable_path/../lib/cozy/strassen'
+
+          cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+          chmod 0755 "$stage/cozy-llama"
+          shopt -s nullglob
+          for lib in "$PWD/build-llama-metal/lib"/libllama*.dylib "$PWD/build-llama-metal/lib"/libmtmd*.dylib "$PWD/build-llama-metal/lib"/libggml*.dylib; do
+            cp -P "$lib" "$stage/"
+            base="$(basename "$lib")"
+            [ ! -L "$stage/$base" ] && chmod 0755 "$stage/$base"
+          done
+
+          for bin in "$stage/cozy-llama" "$stage"/libllama*.dylib "$stage"/libmtmd*.dylib "$stage"/libggml*.dylib; do
+            [ -L "$bin" ] && continue
+            bin_otool="$(otool -L "$bin")"
+            if printf '%s\n' "$bin_otool" | grep -iE 'libpython|libtorch' || printf '%s\n' "$bin_otool" | grep -F "$PWD/build-llama-metal"; then
+              echo "::error::$bin has forbidden or leaked Mach-O dependency"; exit 1
+            fi
+          done
+          DYLD_LIBRARY_PATH="" "$stage/cozy-llama" --version
+          DYLD_LIBRARY_PATH="" "$stage/cozy-llama" --self-check
+
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
+          ! tar -tzf "dist/strassen-runtime-$TARGET.tar.gz" | grep -E '(^|/)\._'
+          (cd dist && shasum -a 256 "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
+          rm -rf "$stage"
+
+      - name: Attest desktop runtime archive
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}
+
+      - name: Upload desktop runtime artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-native-${{ matrix.name }}
+          path: |
+            dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}
+            dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-rc-dev:
+    name: publish cozy-llama (strassen-rc-dev)
+    needs: [plan, build-linux]
+    if: ${{ inputs.mode == 'rc-dev' && needs.plan.outputs.needs_build == 'true' }}
+    concurrency:
+      group: strassen-rc-dev-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ inputs.sha }}
+      BRANCH: ${{ github.ref_name }}
+      RELEASE_TAG: strassen-rc-dev
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: strassen-rc-dev-llama-${{ inputs.sha }}
+          path: built
+
+      - id: prepare
+        name: Upload cozy-llama and assemble strassen-rc-dev-manifest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p up
+          sha8="${SHA:0:8}"
+          base_url="https://github.com/$REPO/releases/download/$RELEASE_TAG"
+          if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
+              --title "Strassen RC-dev builds" --notes "Moving Strassen RC-dev cozy-llama builds for rented pods."
+          fi
+          gh api -X PATCH "repos/$REPO/git/refs/tags/$RELEASE_TAG" -f sha="$SHA" -F force=true >/dev/null
+          prev_manifest="$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
+            || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null || echo '{}')"
+          llama_asset="cozy-llama-${sha8}-linux-x86_64"
+          cp built/cozy-llama "up/$llama_asset"
+          chmod 0755 "up/$llama_asset"
+          gh release upload "$RELEASE_TAG" -R "$REPO" --clobber "up/$llama_asset"
+
+          PREV_MANIFEST="$prev_manifest" LLAMA_ASSET="$llama_asset" BASE_URL="$base_url" python3 - <<'PY' > strassen-rc-dev-manifest.json
+          import datetime, hashlib, json, os, pathlib
+          prev = json.loads(os.environ.get("PREV_MANIFEST") or "{}")
+          prev_bins = prev.get("binaries", {}) if isinstance(prev, dict) else {}
+          binaries = {k: v for k, v in prev_bins.items() if k != "cozy-llama" and isinstance(v, dict) and v.get("sha256") and v.get("url")}
+          asset = os.environ["LLAMA_ASSET"]
+          data = (pathlib.Path("up") / asset).read_bytes()
+          binaries["cozy-llama"] = {
+              "sha256": hashlib.sha256(data).hexdigest(),
+              "url": f"{os.environ['BASE_URL']}/{asset}",
+              "size": len(data),
+              "commit": os.environ["SHA"],
+              "kind": "executable",
+          }
+          manifest = {
+              "schema_version": 1,
+              "channel": os.environ["RELEASE_TAG"],
+              "rc_branch": os.environ["BRANCH"],
+              "commit": os.environ["SHA"],
+              "target": os.environ["TARGET"],
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "binaries": binaries,
+          }
+          prev_abi = prev.get("sidecar_abi_version") if isinstance(prev, dict) else None
+          if isinstance(prev_abi, int) and not isinstance(prev_abi, bool):
+              manifest["sidecar_abi_version"] = prev_abi
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+
+      - id: attest-manifest
+        name: Attest strassen-rc-dev-manifest.json
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: strassen-rc-dev-manifest.json
+
+      - name: Atomically swap manifest attestation and JSON
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest-manifest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing attestation bundle"; exit 1; }
+          prev_bundles="$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl -O - 2>/dev/null \
+            || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl.old -O - 2>/dev/null || true)"
+          { jq -c . "$BUNDLE"; [ -n "$prev_bundles" ] && printf '%s\n' "$prev_bundles"; } | awk 'NF && ++c <= 5' > strassen-rc-dev-manifest.json.sigstore.jsonl
+
+          asset_id() { gh api "repos/$REPO/releases/tags/$RELEASE_TAG" --jq ".assets[] | select(.name == \"$1\") | .id"; }
+          rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" >/dev/null; }
+          atomic_swap() {
+            local file="$1" gone last
+            gone="$(asset_id "$file.new")"; [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            cp "$file" "$file.new" && gh release upload "$RELEASE_TAG" -R "$REPO" "$file.new"
+            gone="$(asset_id "$file.old")"; [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            last="$(asset_id "$file")"; [ -z "$last" ] || rename_asset "$last" "$file.old"
+            rename_asset "$(asset_id "$file.new")" "$file" || { [ -z "$last" ] || rename_asset "$last" "$file"; exit 1; }
+          }
+          atomic_swap strassen-rc-dev-manifest.json.sigstore.jsonl
+          atomic_swap strassen-rc-dev-manifest.json
+
+          cur_m="$(cat strassen-rc-dev-manifest.json)"
+          old_m="$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null || echo '{}')"
+          all_assets="$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets)"
+          CUR_M="$cur_m" OLD_M="$old_m" ALL_ASSETS="$all_assets" python3 - <<'PY' | while read -r stale; do
+          import json, os
+          pinned = {
+              "strassen-rc-dev-manifest.json", "strassen-rc-dev-manifest.json.old", "strassen-rc-dev-manifest.json.new",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl", "strassen-rc-dev-manifest.json.sigstore.jsonl.old", "strassen-rc-dev-manifest.json.sigstore.jsonl.new",
+          }
+          for raw in (os.environ["CUR_M"], os.environ["OLD_M"]):
+              try:
+                  m = json.loads(raw)
+              except Exception:
+                  continue
+              for entry in (m.get("binaries") or {}).values():
+                  if isinstance(entry, dict) and entry.get("url"):
+                      pinned.add(entry["url"].rsplit("/", 1)[-1])
+          assets = sorted(json.loads(os.environ["ALL_ASSETS"]).get("assets", []), key=lambda a: a.get("createdAt", ""), reverse=True)
+          counts = {}
+          for a in assets:
+              name = a["name"]
+              if name in pinned:
+                  continue
+              prefix = "cozy-llama" if name.startswith("cozy-llama-") else name.split("-", 2)[0]
+              counts[prefix] = counts.get(prefix, 0) + 1
+              if counts[prefix] > 10:
+                  print(name)
+          PY
+            [ -n "$stale" ] || continue
+            gh release delete-asset "$RELEASE_TAG" "$stale" -R "$REPO" -y || true
+          done
+          gh release edit "$RELEASE_TAG" -R "$REPO" \
+            --notes "Moving Strassen RC-dev cozy-llama builds for $BRANCH at $SHA."
+
+  publish-release:
+    name: publish cozy-llama (${{ needs.plan.outputs.tag || 'dry-run' }})
+    needs: [plan, build-linux, build-desktop]
+    if: ${{ inputs.mode == 'release' && needs.plan.outputs.needs_build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      PUBLISHING: ${{ needs.plan.outputs.publishing }}
+      SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: strassen-native-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify STRASSEN-SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for sumfile in *.sha256; do sha256sum --check --strict "$sumfile"; done
+          shopt -s nullglob
+          assets=(strassen-runtime-*.tar.gz strassen-runtime-*.zip)
+          [ "${#assets[@]}" -eq 4 ] || { echo "::error::expected 4 Strassen runtime archives, got ${#assets[@]}"; exit 1; }
+          LC_ALL=C sha256sum "${assets[@]}" | sort -k2 > STRASSEN-SHA256SUMS
+          cat STRASSEN-SHA256SUMS
+
+      - id: attest_sums
+        name: Attest STRASSEN-SHA256SUMS
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: release-assets/STRASSEN-SHA256SUMS
+
+      - name: Publish immutable strassen-v* prerelease (draft -> publish)
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest_sums.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing STRASSEN-SHA256SUMS bundle"; exit 1; }
+          jq -c . "$BUNDLE" > STRASSEN-SHA256SUMS.sigstore.jsonl
+          cp STRASSEN-SHA256SUMS SHA256SUMS
+          cp STRASSEN-SHA256SUMS.sigstore.jsonl SHA256SUMS.sigstore.jsonl
+          [ "$PUBLISHING" = "true" ] || exit 0
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release '$TAG' already exists; refusing to overwrite immutable strassen-v* release"
+            exit 1
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            --target "$SHA" --draft --prerelease --latest=false \
+            --title "Strassen Native Runtime $TAG (candidate)" \
+            --notes "Native zero-Python Rust cozy-llama + NVIDIA CUDA/cuDNN runtime archives built from $SHA."
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" -- \
+            strassen-runtime-*.tar.gz strassen-runtime-*.tar.gz.sha256 \
+            strassen-runtime-*.zip strassen-runtime-*.zip.sha256 \
+            STRASSEN-SHA256SUMS.sigstore.jsonl STRASSEN-SHA256SUMS \
+            SHA256SUMS.sigstore.jsonl SHA256SUMS
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+
+      - name: Upload checksum manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-checksums-${{ inputs.sha }}
+          path: |
+            release-assets/STRASSEN-SHA256SUMS
+            release-assets/STRASSEN-SHA256SUMS.sigstore.jsonl
+          if-no-files-found: error
+          retention-days: 14

@@ -8,7 +8,30 @@
 //! (`.so` / `.dll`) and Apple Silicon Metal shader library (`.metallib`), eliminating
 //! rolling-channel ABI skew.
 
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+/// Canonical Rust target triple for this compiled binary, matching `KERNEL_PINS[*].target`.
+pub const CURRENT_TARGET: &str = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "x86_64-unknown-linux-gnu"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "aarch64-unknown-linux-gnu"
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "aarch64-apple-darwin"
+} else if cfg!(all(windows, target_arch = "x86_64")) {
+    "x86_64-pc-windows-msvc"
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    "aarch64-pc-windows-msvc"
+} else {
+    "unreleased"
+};
+
+static ALLOW_UNPINNED_KERNELS: AtomicBool = AtomicBool::new(false);
 
 /// One compiled-in immutable kernel sidecar pin for a shipped `(target, sm)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +116,79 @@ pub fn kernel_pins_for_target(target: &str) -> impl Iterator<Item = &'static Ker
 #[inline]
 pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Return `true` iff this binary was compiled with strict kernel pin enforcement enabled.
+#[inline]
+pub const fn strict_kernel_pins_enabled() -> bool {
+    KERNEL_PINS_STRICT
+}
+
+/// Enable or disable the explicit dev-only unpinned kernel override in-process (`cl-1446`).
+///
+/// Only explicit CLI/dev opt-ins (`--allow-unpinned-kernels` or a dev-gated `--strassen` hot-swap)
+/// may enable this; ABI version, `struct_size`, `SIDECAR_SCHEMA_HASH`, embedded `(built_sm, built_os)`,
+/// and required slots remain enforced even when active.
+#[inline]
+pub fn set_allow_unpinned_kernels(allow: bool) {
+    ALLOW_UNPINNED_KERNELS.store(allow, Ordering::Release);
+}
+
+/// Return `true` iff an explicit dev-only unpinned kernel override is active (either via
+/// [`set_allow_unpinned_kernels`] or `--allow-unpinned-kernels` passed on process argv).
+/// Never reads any environment variable (`cl-1446`).
+pub fn allow_unpinned_kernels_active() -> bool {
+    if ALLOW_UNPINNED_KERNELS.load(Ordering::Acquire) {
+        return true;
+    }
+    std::env::args_os().any(|arg| arg == "--allow-unpinned-kernels")
+}
+
+/// Look up the compiled-in expected lowercase 64-hex SHA-256 digest for `(target, sm)` when the
+/// pin carries both a valid SHA-256 and a matching [`crate::SIDECAR_SCHEMA_HASH`].
+pub fn expected_sha256(target: &str, sm: &str) -> Option<&'static str> {
+    let pin = kernel_pin(target, sm)?;
+    if is_valid_sha256_hex(pin.sha256) && pin.schema_hash == crate::SIDECAR_SCHEMA_HASH {
+        Some(pin.sha256)
+    } else {
+        None
+    }
+}
+
+/// Look up the compiled-in expected SHA-256 digest for `arch` on [`CURRENT_TARGET`].
+#[inline]
+pub fn expected_sha256_for_arch(arch: crate::SmArch) -> Option<&'static str> {
+    expected_sha256(CURRENT_TARGET, arch.as_str())
+}
+
+/// Stream all bytes from `reader` and compute its lowercase 64-hex SHA-256 digest.
+pub fn sha256_reader(reader: &mut impl io::Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(encode_hex_lower(&hasher.finalize()))
+}
+
+/// Compute the lowercase 64-hex SHA-256 digest of the file at `path`.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    sha256_reader(&mut file)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Build a JSON-serializable [`KernelPinsReport`] describing the pins compiled into this binary.
@@ -309,7 +405,12 @@ mod tests {
 
         // 3d. Code-driven strictness policy is profile/feature driven (zero env-var gate).
         assert_eq!(
-            resolve_kernel_pins_build_policy("dist", KernelPinsBuildFeatures::default()).unwrap(),
+            resolve_kernel_pins_build_policy(
+                "release",
+                Some("dist"),
+                KernelPinsBuildFeatures::default()
+            )
+            .unwrap(),
             KernelPinsBuildPolicy {
                 strict: true,
                 platform_set: PlatformSet::All,
@@ -318,6 +419,7 @@ mod tests {
         assert_eq!(
             resolve_kernel_pins_build_policy(
                 "release",
+                Some("release"),
                 KernelPinsBuildFeatures {
                     strict_release: true,
                     ..Default::default()
