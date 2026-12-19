@@ -1565,19 +1565,19 @@ impl DeviceMemView for DeviceBuf {
     }
 }
 
-/// Stable-VA CUDA VMM scratch slab backed exclusively by [`varena::StableScratch`].
+/// Stable-VA CUDA VMM scratch slab backed exclusively by [`varena::ScratchArena`].
 ///
 /// Reserves a contiguous GPU virtual address range once (0 bytes of physical VRAM) and maps
-/// physical pages on demand through `varena`. Calling [`Self::unmap_physical`] returns 100% of
-/// physical VRAM while preserving the exact virtual address reservation so captured `CUgraphExec`
-/// graphs survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
+/// 2 MiB physical slabs on demand through `varena::GpuMemoryManager`. Calling [`Self::unmap_physical`]
+/// returns 100% of physical VRAM while preserving the exact virtual address reservation so captured
+/// `CUgraphExec` graphs survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
 pub struct VmmScratchSlab {
     driver: Arc<CudaDriver>,
-    inner: varena::StableScratch,
+    inner: varena::ScratchArena,
 }
 
 impl VmmScratchSlab {
-    /// Reserve a stable virtual address range of `reserve_bytes` (rounded up to VMM granularity)
+    /// Reserve a stable virtual address range of `reserve_bytes` (rounded up to 2 MiB VMM granularity)
     /// with 0 bytes of physical VRAM mapped initially.
     pub fn reserve(
         driver: Arc<CudaDriver>,
@@ -1590,8 +1590,9 @@ impl VmmScratchSlab {
                 "CUDA device {device} does not support Virtual Memory Management"
             )));
         }
-        let vdev = varena::Device::open(device).map_err(varena_bridge::map_varena_err)?;
-        let inner = varena::StableScratch::reserve(vdev, reserve_bytes)
+        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
+        let inner = mgr
+            .scratch_arena(reserve_bytes)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self { driver, inner })
     }
@@ -1835,8 +1836,10 @@ impl DeviceBuf {
                 bytes: 0,
             });
         }
-        let ptr =
-            varena::working::alloc(device, bytes, stream, None).map_err(varena_bridge::map_varena_err)?;
+        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
+        let ptr = mgr
+            .alloc_persistent(bytes, stream)
+            .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             driver,
             device,
@@ -2000,7 +2003,9 @@ impl DeviceBuf {
         if self.ptr == 0 {
             return Ok(());
         }
-        varena::working::record_stream(self.device, self.ptr, stream.raw() as u64)
+        let mgr =
+            varena::GpuMemoryManager::open(self.device).map_err(varena_bridge::map_varena_err)?;
+        mgr.record_stream_persistent(self.ptr, stream.raw() as u64)
             .map_err(varena_bridge::map_varena_err)
     }
 
@@ -2013,7 +2018,9 @@ impl DeviceBuf {
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            let _ = varena::working::free(self.device, self.ptr, self.stream);
+            if let Ok(mgr) = varena::GpuMemoryManager::open(self.device) {
+                let _ = mgr.free_persistent(self.ptr, self.stream);
+            }
             self.ptr = 0;
         }
     }
@@ -2711,8 +2718,9 @@ impl Drop for OwnedStream {
             // table (`cr-394`).
             // SAFETY: `self.stream` is a live `CUstream` owned exclusively by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.stream) };
-            let _ = varena::working::seal_stream(self.device, self.stream as u64);
-            let _ = varena::working::retire_stream(self.device, self.stream as u64);
+            if let Some(mgr) = varena::GpuMemoryManager::get(self.device) {
+                let _ = mgr.trim_fast();
+            }
             // SAFETY: `self.stream` is quiescent and owned exclusively by `self` on `self.context`.
             let _ = unsafe { self.driver.stream_destroy(self.stream) };
             self.stream = std::ptr::null_mut();
@@ -3253,31 +3261,28 @@ impl CapturedBlockGraph {
                 let mut non_oom_err: Option<(Error, bool)> = None;
                 let mut last_oom: (Error, bool) =
                     (Error::OutOfMemory(first_oom_msg), first_recoverable);
-                let reclaim_res = varena::acquire_with_reclaim(
-                    self.device,
-                    GRAPH_INSTANTIATE_RECLAIM_HINT,
-                    |_evict_scratch| {
-                        let _ = self.driver.device_graph_mem_trim(self.device);
-                    },
-                    || {
-                        // SAFETY: `self.graph` stays live until `self` drops after this call.
-                        match unsafe { self.driver.graph_instantiate_classified(self.graph) } {
-                            Ok(exec) => Ok(exec),
-                            Err((Error::OutOfMemory(msg), rec)) => {
-                                last_oom = (Error::OutOfMemory(msg), rec);
-                                Err(varena::Error::OutOfMemory {
-                                    requested_bytes: GRAPH_INSTANTIATE_RECLAIM_HINT,
-                                })
-                            }
-                            Err((other, rec)) => {
-                                non_oom_err = Some((other, rec));
-                                Err(varena::Error::Invalid(
-                                    "non-oom graph instantiation failure",
-                                ))
-                            }
+                let mgr = match varena::GpuMemoryManager::open(self.device) {
+                    Ok(m) => m,
+                    Err(_) => return Err(last_oom),
+                };
+                let reclaim_res = mgr.acquire_with_reclaim(GRAPH_INSTANTIATE_RECLAIM_HINT, || {
+                    // SAFETY: `self.graph` stays live until `self` drops after this call.
+                    match unsafe { self.driver.graph_instantiate_classified(self.graph) } {
+                        Ok(exec) => Ok(exec),
+                        Err((Error::OutOfMemory(msg), rec)) => {
+                            last_oom = (Error::OutOfMemory(msg), rec);
+                            Err(varena::Error::OutOfMemory {
+                                requested_bytes: GRAPH_INSTANTIATE_RECLAIM_HINT,
+                            })
                         }
-                    },
-                );
+                        Err((other, rec)) => {
+                            non_oom_err = Some((other, rec));
+                            Err(varena::Error::Invalid(
+                                "non-oom graph instantiation failure",
+                            ))
+                        }
+                    }
+                });
                 match reclaim_res {
                     Ok(exec) => Ok(exec),
                     Err(_) => Err(non_oom_err.unwrap_or(last_oom)),
@@ -3479,14 +3484,13 @@ impl Drop for CudaBlockGraphRuntime {
             if !self.compute_stream.is_null() {
                 // SAFETY: `self.compute_stream` is a live stream owned by `self`.
                 let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
-                let _ = varena::working::seal_stream(self.device, self.compute_stream as u64);
-                let _ = varena::working::retire_stream(self.device, self.compute_stream as u64);
             }
             if !self.copy_stream.is_null() {
                 // SAFETY: `self.copy_stream` is a live stream owned by `self`.
                 let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
-                let _ = varena::working::seal_stream(self.device, self.copy_stream as u64);
-                let _ = varena::working::retire_stream(self.device, self.copy_stream as u64);
+            }
+            if let Some(mgr) = varena::GpuMemoryManager::get(self.device) {
+                let _ = mgr.trim_fast();
             }
             let mut destroyed_any = false;
             for slot in &mut self.block_graphs {
@@ -5655,7 +5659,7 @@ static CUDNN_VARENA_SCRATCH: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<i32, CudnnVarenaScratch>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Stream-fenced transient `varena::working` buffer for large eager cuDNN NHWC Conv2d transposes.
+/// Stream-fenced transient 2 MiB `PersistentPool` buffer for large eager cuDNN NHWC Conv2d transposes.
 struct TransientCudnnScratch {
     device: i32,
     stream: u64,
@@ -5665,7 +5669,9 @@ struct TransientCudnnScratch {
 
 impl TransientCudnnScratch {
     fn alloc(device: i32, bytes: usize, stream: u64) -> Result<Self> {
-        let ptr = varena::working::alloc(device, bytes, stream, None)
+        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
+        let ptr = mgr
+            .alloc_persistent(bytes, stream)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             device,
@@ -5679,7 +5685,9 @@ impl TransientCudnnScratch {
 impl Drop for TransientCudnnScratch {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            let _ = varena::working::free(self.device, self.ptr, self.stream);
+            if let Ok(mgr) = varena::GpuMemoryManager::open(self.device) {
+                let _ = mgr.free_persistent(self.ptr, self.stream);
+            }
             self.ptr = 0;
         }
     }
@@ -5732,13 +5740,15 @@ fn sync_and_free_cudnn_varena_ptrs(device: i32, ptrs: &[u64], trim: bool) {
         return;
     }
     synchronize_cudnn_device_context(device);
-    for &ptr in ptrs {
-        if ptr != 0 {
-            let _ = varena::working::free(device, ptr, 0);
+    if let Ok(mgr) = varena::GpuMemoryManager::open(device) {
+        for &ptr in ptrs {
+            if ptr != 0 {
+                let _ = mgr.free_persistent(ptr, 0);
+            }
         }
-    }
-    if trim {
-        let _ = varena::trim_working(device);
+        if trim {
+            let _ = mgr.trim_fast();
+        }
     }
 }
 
@@ -5803,22 +5813,23 @@ fn ensure_cudnn_varena_buffers(
             (need_ws, need_conv)
         };
 
-        // Allocate OUTSIDE `CUDNN_VARENA_SCRATCH` so `varena::working::alloc` can invoke
-        // `CacheOwner` reclaim callbacks (`release_loaded_cudnn_scratch`) without deadlocking.
+        // Allocate OUTSIDE `CUDNN_VARENA_SCRATCH` so `GpuMemoryManager::reclaim` can invoke
+        // the registered `ZeroCost` cuDNN scratch `ReclaimHook` without deadlocking.
+        let mgr = varena::GpuMemoryManager::open(dev).map_err(varena_bridge::map_varena_err)?;
         let new_ws = if need_ws_alloc {
             Some(
-                varena::working::alloc(dev, needed_ws, stream, None)
+                mgr.alloc_persistent(needed_ws, stream)
                     .map_err(varena_bridge::map_varena_err)?,
             )
         } else {
             None
         };
         let new_conv = if need_conv_alloc {
-            match varena::working::alloc(dev, persistent_conv, stream, None) {
+            match mgr.alloc_persistent(persistent_conv, stream) {
                 Ok(ptr) => Some(ptr),
                 Err(err) => {
                     if let Some(ws_ptr) = new_ws {
-                        let _ = varena::working::free(dev, ws_ptr, stream);
+                        let _ = mgr.free_persistent(ws_ptr, stream);
                     }
                     return Err(varena_bridge::map_varena_err(err));
                 }
@@ -5871,7 +5882,7 @@ fn ensure_cudnn_varena_buffers(
         // Unused allocations were never exposed to the GPU and can be returned immediately.
         for ptr in unused_ptrs {
             if ptr != 0 {
-                let _ = varena::working::free(dev, ptr, stream);
+                let _ = mgr.free_persistent(ptr, stream);
             }
         }
         // Previously bound buffers require a device context sync outside the mutex before free.
@@ -6188,9 +6199,23 @@ fn prepare_cudnn_conv3d_with_varena(
     )
 }
 
+/// Advisory live cuDNN workspace + persistent NHWC scratch bytes held on `device`.
+pub fn cudnn_scratch_bytes(device: i32) -> usize {
+    let target_dev = if device >= 0 {
+        device
+    } else {
+        cudnn_current_device()
+    };
+    CUDNN_VARENA_SCRATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target_dev)
+        .map_or(0, |e| e.workspace_cap.saturating_add(e.conv_scratch_cap))
+}
+
 /// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
-/// `device` and return their `varena::working` backing buffers after synchronizing the device.
-pub fn release_loaded_cudnn_scratch(device: i32) {
+/// `device` and return their `PersistentPool` backing buffers, returning bytes released.
+pub fn release_loaded_cudnn_scratch_reporting(device: i32) -> usize {
     let target_dev = if device >= 0 {
         device
     } else {
@@ -6216,12 +6241,39 @@ pub fn release_loaded_cudnn_scratch(device: i32) {
     };
     drop(live);
     if let Some(entry) = prev {
+        let freed = entry.workspace_cap.saturating_add(entry.conv_scratch_cap);
         sync_and_free_cudnn_varena_ptrs(
             target_dev,
             &[entry.workspace_ptr, entry.conv_scratch_ptr],
             true,
         );
+        freed
+    } else {
+        0
     }
+}
+
+/// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
+/// `device` and return their `PersistentPool` backing buffers after synchronizing the device.
+pub fn release_loaded_cudnn_scratch(device: i32) {
+    let _ = release_loaded_cudnn_scratch_reporting(device);
+}
+
+/// Register the process-wide cuDNN scratch `HookPriority::ZeroCost` reclaim hook on `mgr` once
+/// per GPU ordinal so `GpuMemoryManager::reclaim()` Rung 1 automatically frees cuDNN scratch.
+pub fn ensure_cudnn_reclaim_hook_registered(mgr: &Arc<varena::GpuMemoryManager>) {
+    static HOOKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::BTreeMap<i32, varena::HookGuard>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let dev = mgr.device_ordinal();
+    let mut map = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(dev).or_insert_with(|| {
+        mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+            format!("gpu{dev}:cudnn_scratch"),
+            varena::HookPriority::ZeroCost,
+            move |_| release_loaded_cudnn_scratch_reporting(dev),
+        )))
+    });
 }
 
 /// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.

@@ -882,7 +882,9 @@ impl<M> PinnedModule<M> {
             let mut released = cuda.evict_group_overlay(&self.manifest.name);
             if let Some(vr) = reg.varena_region() {
                 released = released.saturating_add(
-                    varena::reclaim_regions(cuda.device(), &[vr.id()], true).unwrap_or(0),
+                    cuda.varena_device()
+                        .reclaim_regions(&[vr.id()], true)
+                        .unwrap_or(0),
                 );
             }
             return released;
@@ -2684,8 +2686,8 @@ impl WeightLoader {
             // O(1) resident hits when all blocks fit, automatic prefix retention + Belady
             // furthest-next-use + async lookahead the instant live VRAM tightens.
             let plan = if should_arm_varena_plan(plan_regions.len()) {
-                let p = varena::plan::Plan::new(
-                    cuda.device(),
+                let p = varena::LoopPlan::new_on_manager(
+                    Arc::clone(cuda.varena_device()),
                     vec![("denoise".to_owned(), plan_regions)],
                 )
                 .map_err(map_varena_err)?;
@@ -3971,10 +3973,10 @@ fn should_activate_plan_before_loop(
 /// `plan` -> `regions` -> `upload` -> `engine` (primary context drops LAST!).
 #[cfg(feature = "cuda")]
 struct CudaStreamedState {
-    plan: Option<Arc<varena::plan::Plan>>,
+    plan: Option<Arc<varena::LoopPlan>>,
     baked_plan_fp: u64,
     last_plan_lora_fp: u64,
-    baked_plan: Option<Arc<varena::plan::Plan>>,
+    baked_plan: Option<Arc<varena::LoopPlan>>,
     baked_plan_activated: Arc<AtomicBool>,
     regions: Vec<Arc<BoundBlockRegion>>,
     upload: Option<Arc<VarenaUploadContext>>,
@@ -4028,8 +4030,8 @@ impl CudaStreamedState {
                     .filter_map(|(m, reg)| cuda.effective_region_for_group(&m.name, reg))
                     .collect();
                 if should_arm_varena_plan(effective_regions.len()) {
-                    let p = varena::plan::Plan::new(
-                        cuda.device(),
+                    let p = varena::LoopPlan::new_on_manager(
+                        Arc::clone(cuda.varena_device()),
                         vec![("denoise".to_owned(), effective_regions)],
                     )
                     .map_err(map_varena_err)?;

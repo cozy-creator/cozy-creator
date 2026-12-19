@@ -1038,8 +1038,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
                 },
                 || {
                     let dev = engine.device_ordinal();
-                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(dev);
-                    let _ = crate::vram_authority::ensure_free_vram(dev, vae_headroom);
+                    let _ = crate::gpu_residency::ensure_free_vram(dev, vae_headroom);
                 },
             );
         }

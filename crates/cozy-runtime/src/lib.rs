@@ -51,7 +51,7 @@ pub mod stage_memo;
 pub mod te_placement;
 pub mod ulysses_runtime;
 pub mod upscale_dat2_app;
-pub mod vram_authority;
+pub mod gpu_residency;
 pub mod warm_cache;
 
 pub use cli::{

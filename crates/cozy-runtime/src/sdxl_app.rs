@@ -3429,8 +3429,7 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
         // Release dual-CLIP weights before loading UNet so VRAM stays bounded.
         drop(prompt_encoder);
         #[cfg(feature = "cuda")]
-        crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
-        let _ = crate::vram_authority::reclaim_after_eviction(device);
+        let _ = crate::gpu_residency::reclaim_after_eviction(device);
         cond
     } else if allow_synthetic_conditioning {
         build_synthetic_sdxl_conditioning(&model_cfg, params)
@@ -3453,8 +3452,7 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
                 )?;
                 drop(ip_enc);
                 #[cfg(feature = "cuda")]
-                crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
-                let _ = crate::vram_authority::reclaim_after_eviction(device);
+                let _ = crate::gpu_residency::reclaim_after_eviction(device);
                 (Some(toks), Some(ip_cks))
             } else {
                 tracing::warn!(
@@ -3556,8 +3554,7 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
             };
             drop(vae_enc);
             #[cfg(feature = "cuda")]
-            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
-            let _ = crate::vram_authority::reclaim_after_eviction(device);
+            let _ = crate::gpu_residency::reclaim_after_eviction(device);
             (img2img_lat, inp)
         } else {
             (None, None)
@@ -3681,8 +3678,7 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
     drop(ctx);
     drop(unet);
     #[cfg(feature = "cuda")]
-    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
-    let _ = crate::vram_authority::reclaim_after_eviction(device);
+    let _ = crate::gpu_residency::reclaim_after_eviction(device);
 
     // Phase 5: Tiled VAE decode (`VaeDecoder::decode_tiled`) + `check_finite_rgb` integrity gate.
     let vae_cfg = VaeConfig::from_component(

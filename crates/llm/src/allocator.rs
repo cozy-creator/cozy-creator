@@ -622,26 +622,19 @@ struct VarenaDeviceState {
 }
 
 #[cfg(feature = "cuda")]
-fn open_varena_device(device: i32) -> Result<(), AllocError> {
+fn open_varena_device(device: i32) -> Result<Arc<varena::GpuMemoryManager>, AllocError> {
     if device < 0 {
         return Err(AllocError::Backend {
             device,
             message: "device must be nonnegative".into(),
         });
     }
-    varena::activate(device, true).map_err(|e| AllocError::Backend {
+    let mgr = varena::GpuMemoryManager::open(device).map_err(|e| AllocError::Backend {
         device,
         message: e.to_string(),
     })?;
-    varena::working::initialize(device).map_err(|e| AllocError::Backend {
-        device,
-        message: e.to_string(),
-    })?;
-    let _ = varena::Device::open(device).map_err(|e| AllocError::Backend {
-        device,
-        message: e.to_string(),
-    })?;
-    Ok(())
+    mgr.set_shared(true);
+    Ok(mgr)
 }
 
 #[cfg(feature = "cuda")]
@@ -708,50 +701,36 @@ impl VarenaBackend {
             })
     }
 
-    /// Query `varena`'s current room snapshot on `device`.
-    pub fn room(&self, device: i32) -> Result<varena::working::Room, AllocError> {
+    /// Query `varena::GpuMemoryManager` stats on `device` (`LEGACY(cr-401)`).
+    pub fn stats(&self, device: i32) -> Result<varena::Stats, AllocError> {
         let _ = self.ensure_device_open(device)?;
-        varena::working::room(device).map_err(|e| AllocError::Backend {
+        let mgr = varena::GpuMemoryManager::open(device).map_err(|e| AllocError::Backend {
             device,
             message: e.to_string(),
-        })
+        })?;
+        Ok(mgr.stats())
     }
 
-    /// Query `varena`'s current working stats on `device`.
-    pub fn stats(&self, device: i32) -> Result<varena::working::WorkingStats, AllocError> {
-        let _ = self.ensure_device_open(device)?;
-        varena::working::stats(device).map_err(|e| AllocError::Backend {
-            device,
-            message: e.to_string(),
-        })
-    }
-
-    /// Snapshot both `room` and `stats` on `device` as structured JSON for telemetry.
+    /// Snapshot `GpuMemoryManager` stats on `device` as structured JSON for telemetry.
     pub fn telemetry_json(&self, device: i32) -> Option<serde_json::Value> {
-        let room = self.room(device).ok()?;
-        let stats = self.stats(device).ok()?;
-        let weights_resident = varena::resident_bytes(device).ok()? as u64;
+        let mgr = varena::GpuMemoryManager::open(device).ok()?;
+        let stats = mgr.stats();
+        let pool = mgr.persistent_stats();
         Some(serde_json::json!({
             "device": device,
             "room": {
-                "capacity": room.capacity as u64,
-                "working_live": room.working_live as u64,
-                "pinned": room.pinned as u64,
-                "weights_resident": room.weights_resident as u64,
-                "free": room.free as u64,
+                "capacity": stats.usable_capacity_bytes as u64,
+                "working_live": pool.live_bytes as u64,
+                "pinned": stats.pinned_bytes as u64,
+                "weights_resident": stats.weight_resident_bytes as u64,
+                "free": stats.free_bytes as u64,
             },
             "stats": {
-                "weights_resident": weights_resident,
-                "working_live": stats.allocated_bytes as u64,
-                "working_capacity": stats.allocated_capacity as u64,
-                "working_mapped": stats.mapped_bytes as u64,
-                "working_pending": stats.pending_bytes as u64,
+                "weights_resident": stats.weight_resident_bytes as u64,
+                "working_live": pool.live_bytes as u64,
+                "working_mapped": pool.mapped_bytes as u64,
+                "working_pending": pool.pending_fence_bytes as u64,
                 "working_free": stats.free_bytes as u64,
-                "working_peak": stats.allocated_peak as u64,
-                "allocations": stats.allocations,
-                "frees": stats.frees,
-                "driver_calls": stats.driver_memory_calls,
-                "driver_ooms": stats.driver_physical_ooms,
             }
         }))
     }
@@ -760,46 +739,29 @@ impl VarenaBackend {
 #[cfg(feature = "cuda")]
 impl Drop for VarenaBackend {
     fn drop(&mut self) {
-        // 1. Free all live allocations first and seal their streams.
+        // 1. Free all live persistent allocations first and reclaim completed slabs.
+        let mut devices_touched = std::collections::BTreeSet::new();
         if let Ok(mut allocs) = self.allocations.lock() {
             for (_, alloc) in allocs.drain() {
-                let _ = varena::working::free(alloc.device, alloc.ptr, alloc.stream);
-                let _ = varena::working::seal_stream(alloc.device, alloc.stream);
+                if let Ok(mgr) = varena::GpuMemoryManager::open(alloc.device) {
+                    let _ = mgr.free_persistent(alloc.ptr, alloc.stream);
+                    devices_touched.insert(alloc.device);
+                }
             }
         }
-        // 2. Collect owned CUDA streams before draining deferred varena retirements.
-        let mut owned_streams = Vec::new();
+        for dev in devices_touched {
+            if let Ok(mgr) = varena::GpuMemoryManager::open(dev) {
+                let _ = mgr.reclaim(usize::MAX);
+            }
+        }
+        // 2. Close owned CUDA streams after pending fences have been synchronized.
         if let Ok(mut devs) = self.devices.lock() {
             for (_, mut st) in devs.drain() {
                 if let Some(owned) = st.owned_stream.take() {
-                    owned_streams.push(owned);
+                    owned.close();
                 }
             }
         }
-        if owned_streams.is_empty() {
-            return;
-        }
-        // 3. Drain deferred varena native retirements before destroying the owned CUDA stream.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut drained = false;
-        while std::time::Instant::now() < deadline {
-            match varena::retirement_stats() {
-                Ok(stats) if stats.quarantined == 0 && stats.queued == 0 => {
-                    drained = true;
-                    break;
-                }
-                Ok(stats) if stats.quarantined > 0 => break,
-                Err(_) => break,
-                _ => std::thread::sleep(std::time::Duration::from_millis(1)),
-            }
-        }
-        if drained {
-            for owned in owned_streams {
-                owned.close();
-            }
-        }
-        // If retirement did not drain cleanly, retain stream handles until process exit rather
-        // than destroying a stream still referenced by native retirement.
     }
 }
 
@@ -807,7 +769,11 @@ impl Drop for VarenaBackend {
 impl DeviceBackend for VarenaBackend {
     fn alloc_raw(&self, device: i32, size: usize) -> Result<(usize, u64), AllocError> {
         let raw_stream = self.ensure_device_open(device)?;
-        let ptr = varena::working::alloc(device, size, raw_stream, None).map_err(|e| match e {
+        let mgr = varena::GpuMemoryManager::open(device).map_err(|e| AllocError::Backend {
+            device,
+            message: e.to_string(),
+        })?;
+        let ptr = mgr.alloc_persistent(size, raw_stream).map_err(|e| match e {
             varena::Error::OutOfMemory { .. }
             | varena::Error::CaptureMap { .. }
             | varena::Error::Exhausted { .. } => AllocError::Exhausted {
@@ -843,23 +809,25 @@ impl DeviceBackend for VarenaBackend {
             .lock()
             .expect("allocations lock poisoned")
             .remove(&token)
+            && let Ok(mgr) = varena::GpuMemoryManager::open(alloc.device)
         {
-            let _ = varena::working::free(alloc.device, alloc.ptr, alloc.stream);
-            let _ = varena::working::seal_stream(alloc.device, alloc.stream);
+            let _ = mgr.free_persistent(alloc.ptr, alloc.stream);
         }
     }
 
     fn reclaim_idle(&self, device: i32) -> u64 {
-        if self.ensure_device_open(device).is_ok() {
-            varena::reclaim_idle(device, true).unwrap_or(0) as u64
+        if self.ensure_device_open(device).is_ok()
+            && let Ok(mgr) = varena::GpuMemoryManager::open(device)
+        {
+            mgr.reclaim(usize::MAX).map_or(0, |r| r.reclaimed_bytes as u64)
         } else {
             0
         }
     }
 
     fn device_vram_room(&self, device: i32) -> Option<(u64, u64)> {
-        let room = self.room(device).ok()?;
-        Some((room.free as u64, room.capacity as u64))
+        let st = self.stats(device).ok()?;
+        Some((st.free_bytes as u64, st.usable_capacity_bytes as u64))
     }
 }
 

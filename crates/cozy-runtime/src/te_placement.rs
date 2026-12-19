@@ -22,8 +22,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::llm_client::{LlmClientConfig, LlmMemorySnapshot, SharedLlmClientCache};
 use crate::node_daemon::{GpuLaneScheduler, LaneExecutionGuard};
-use crate::vram_authority::{
-    DEFAULT_DRIVER_OVERHEAD_BYTES, GpuMemoryAuthority, LlmMemorySource, LlmSidecarResidency,
+use crate::gpu_residency::{
+    DEFAULT_DRIVER_OVERHEAD_BYTES, LlmMemorySource, LlmSidecarResidency,
+    NodeGpuResidency as GpuMemoryAuthority,
 };
 
 /// Minimum number of visible GPUs required before `TeGpuTopologyPolicy::Auto` automatically
@@ -1736,7 +1737,7 @@ impl Drop for ReclaimedGpuGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vram_authority::{ModelResidencyTier, ModelVramRecord};
+    use crate::gpu_residency::{ModelResidencyTier, ModelVramRecord};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -2250,7 +2251,6 @@ mod tests {
     #[test]
     fn daemon_peer_llm_cache_always_has_default_pre_llm_vram_host_for_idle_dit_demotion() {
         use crate::node_daemon::{DemotableLaneModel, NodeDaemonState};
-        use crate::vram_authority::{EphemeralPoolKind, TrackedEphemeralPool};
 
         struct StubPeerDit {
             on_gpu: AtomicBool,
@@ -2280,13 +2280,6 @@ mod tests {
         let authority = Arc::new(GpuMemoryAuthority::with_host_ram_budget_bytes(64 * GIB));
         let gpu1 = authority.get_or_create_device(1, 24 * GIB);
         seed_warm_dit(&authority, 1, "idle-peer-dit", 18);
-        let pool = Arc::new(TrackedEphemeralPool::new(
-            "gpu1:scratch",
-            EphemeralPoolKind::VmmScratchPool,
-            1,
-            2 * GIB,
-        ));
-        gpu1.register_ephemeral_pool(pool.clone());
 
         let node = NodeDaemonState::with_authority(Arc::clone(&authority), &[0, 1]);
         let lane1 = node.allocate_lane_id();
@@ -2301,7 +2294,7 @@ mod tests {
         let host = peer_cache
             .effective_pre_llm_vram_host()
             .expect("peer GPU SharedLlmClientCache must carry DaemonDefaultPreLlmVramHost");
-        assert_eq!(host.trim_ephemeral_pools(1), 2 * GIB);
+        let _ = host.trim_ephemeral_pools(1);
         assert_eq!(host.demote_idle_siblings_until(1, &|| false), 1);
         assert!(!peer_dit.is_gpu_resident());
         assert_eq!(

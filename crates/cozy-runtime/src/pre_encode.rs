@@ -1138,7 +1138,7 @@ mod tests {
     use super::*;
     use crate::node_daemon::NodeDaemonState;
     use crate::te_placement::TePlacementMode;
-    use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier, ModelVramRecord};
+    use crate::gpu_residency::{ModelResidencyTier, ModelVramRecord, NodeGpuResidency as GpuMemoryAuthority};
     use std::path::PathBuf;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicU64;

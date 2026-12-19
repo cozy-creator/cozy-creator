@@ -817,12 +817,12 @@ type BicubicWeightCache = HashMap<(usize, usize, bool), Arc<DeviceBuf>>;
 #[cfg(feature = "cuda")]
 #[derive(Default)]
 pub(crate) struct VmmPlanRegistry {
-    entries: Mutex<Vec<(Weak<varena::plan::Plan>, Weak<AtomicBool>)>>,
+    entries: Mutex<Vec<(Weak<varena::LoopPlan>, Weak<AtomicBool>)>>,
 }
 
 #[cfg(feature = "cuda")]
 impl VmmPlanRegistry {
-    pub(crate) fn register(&self, plan: &Arc<varena::plan::Plan>, activated: &Arc<AtomicBool>) {
+    pub(crate) fn register(&self, plan: &Arc<varena::LoopPlan>, activated: &Arc<AtomicBool>) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(p, _)| p.strong_count() > 0);
         if !entries
@@ -836,10 +836,10 @@ impl VmmPlanRegistry {
     /// Deactivate every live registered plan (except `keep`, if provided), clear each plan's
     /// `plan_activated` flag, and prune dead `Weak` references.
     ///
-    /// Releases `self.entries` before invoking `varena::plan::Plan::deactivate` so this mutex
-    /// never nests inside `varena`'s device plan lock.
-    pub(crate) fn deactivate_all_except(&self, keep: Option<&Arc<varena::plan::Plan>>) -> usize {
-        let to_deactivate: Vec<(Arc<varena::plan::Plan>, Option<Arc<AtomicBool>>)> = {
+    /// Releases `self.entries` before invoking `varena::LoopPlan::deactivate` so this mutex
+    /// never nests inside `varena`'s manager state lock.
+    pub(crate) fn deactivate_all_except(&self, keep: Option<&Arc<varena::LoopPlan>>) -> usize {
+        let to_deactivate: Vec<(Arc<varena::LoopPlan>, Option<Arc<AtomicBool>>)> = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
             entries.retain(|(weak_plan, weak_flag)| {
@@ -1282,7 +1282,7 @@ impl BakedBlockOverlay {
 
     #[inline]
     pub(crate) fn is_pinned_ready(&self) -> bool {
-        self.region.is_pinned_ready()
+        self.region.state() == varena::RegionState::Pinned
     }
 
     pub(crate) fn needs_pinned_host_capture(&self) -> Option<usize> {
@@ -1406,7 +1406,8 @@ pub(crate) struct CudaEngineInner {
     conv_vae_ops: Option<StrassenConvVaeOps>,
     varena_upload: Arc<VarenaUploadContext>,
     varena_owner: varena::OwnerHandle,
-    varena_device: &'static varena::Device,
+    varena_device: Arc<varena::GpuMemoryManager>,
+    _reclaim_hooks: Vec<varena::HookGuard>,
     device: CuDevice,
     context: ContextHandle,
     vmm_scratch_supported: bool,
@@ -1697,18 +1698,18 @@ impl Engine {
         };
 
         let shared = config.shared_gpu || default_shared_gpu();
-        varena::activate(config.device, shared).map_err(map_varena_err)?;
         let limit = match config.vram_budget_bytes {
             Some(limit) => Some(usize::try_from(limit).map_err(|_| {
                 Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
             })?),
             None => None,
         };
-        varena::set_limit(config.device, limit).map_err(map_varena_err)?;
-        let varena_device = varena::Device::open(config.device).map_err(map_varena_err)?;
-        let varena_owner = varena_device
-            .register_owner("strassen-engine")
-            .map_err(map_varena_err)?;
+        let varena_device =
+            varena::GpuMemoryManager::open(config.device).map_err(map_varena_err)?;
+        varena_device.set_shared(shared);
+        varena_device.set_vram_cap(limit);
+        crate::cuda_ffi::ensure_cudnn_reclaim_hook_registered(&varena_device);
+        let varena_owner = varena_device.register_owner("strassen-engine");
 
         let runtime =
             CudaBlockGraphRuntime::new_on_device(config.device, config.max_graph_slots)?;
@@ -1763,54 +1764,72 @@ impl Engine {
             crate::v1::ctx::SCRATCH_VMM_GRANULARITY_BYTES,
         );
 
-        Ok(Arc::new(Self {
-            arch,
-            device_ordinal: config.device,
-            sm_count,
-            vram_budget_bytes,
-            next_weight_group_token: AtomicU64::new(1),
-            scratch_slab_epoch: AtomicU64::new(0),
-            planned_denoise_steps: AtomicUsize::new(0),
-            weight_group_tokens: Mutex::new(HashMap::new()),
-            backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
-                lora_cache: Mutex::new(HashMap::new()),
-                conv_ohwi_cache: Mutex::new(HashMap::new()),
-                bicubic_weights_cache: Mutex::new(HashMap::new()),
-                conv_im2col_buf: Mutex::new(None),
-                conv_out_buf: Mutex::new(None),
-                conv_slabs_unmapped: AtomicBool::new(false),
-                conv_scratch_generation: AtomicU64::new(0),
+        let eng = Arc::new_cyclic(|weak_eng: &Weak<Self>| {
+            let weak_for_hook = weak_eng.clone();
+            let hook_name = format!("gpu{}:strassen_engine_ephemera", config.device);
+            let ephemera_guard = varena_device.register_hook(Arc::new(varena::FnReclaimHook::new(
+                hook_name,
+                varena::HookPriority::WarmCache,
+                move |_| {
+                    if let Some(e) = weak_for_hook.upgrade()
+                        && !e.cuda_inner().is_ok_and(|c| c.capturing.load(Ordering::Acquire))
+                    {
+                        return e.release_ephemeral_buffers_reporting() as usize;
+                    }
+                    0
+                },
+            )));
+            Self {
+                arch,
+                device_ordinal: config.device,
+                sm_count,
                 vram_budget_bytes,
-                cublas_workspace,
-                scratch_slabs: Mutex::new(HashMap::new()),
-                auto_pinned_regions: Mutex::new(HashMap::new()),
-                evicted_auto_pin_groups: Mutex::new(HashSet::new()),
-                auto_pins_evicted: AtomicBool::new(false),
-                capturing: AtomicBool::new(false),
-                active_baked_fp: AtomicU64::new(0),
+                next_weight_group_token: AtomicU64::new(1),
+                scratch_slab_epoch: AtomicU64::new(0),
                 planned_denoise_steps: AtomicUsize::new(0),
-                baked_block_overlays: Mutex::new(HashMap::new()),
-                baked_block_no_targets: Mutex::new(HashSet::new()),
-                weight_regions: Mutex::new(HashMap::new()),
-                vmm_plans: VmmPlanRegistry::default(),
-                graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
-                max_graph_slots: config.max_graph_slots,
-                cublas,
-                ops,
-                conv_vae_ops,
-                varena_upload,
-                varena_owner,
-                varena_device,
-                device,
-                context,
-                vmm_scratch_supported,
-                vmm_scratch_reserve_bytes,
-                compute_stream,
-                copy_stream,
-                driver,
-                runtime: Mutex::new(runtime),
-            })),
-        }))
+                weight_group_tokens: Mutex::new(HashMap::new()),
+                backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
+                    lora_cache: Mutex::new(HashMap::new()),
+                    conv_ohwi_cache: Mutex::new(HashMap::new()),
+                    bicubic_weights_cache: Mutex::new(HashMap::new()),
+                    conv_im2col_buf: Mutex::new(None),
+                    conv_out_buf: Mutex::new(None),
+                    conv_slabs_unmapped: AtomicBool::new(false),
+                    conv_scratch_generation: AtomicU64::new(0),
+                    vram_budget_bytes,
+                    cublas_workspace,
+                    scratch_slabs: Mutex::new(HashMap::new()),
+                    auto_pinned_regions: Mutex::new(HashMap::new()),
+                    evicted_auto_pin_groups: Mutex::new(HashSet::new()),
+                    auto_pins_evicted: AtomicBool::new(false),
+                    capturing: AtomicBool::new(false),
+                    active_baked_fp: AtomicU64::new(0),
+                    planned_denoise_steps: AtomicUsize::new(0),
+                    baked_block_overlays: Mutex::new(HashMap::new()),
+                    baked_block_no_targets: Mutex::new(HashSet::new()),
+                    weight_regions: Mutex::new(HashMap::new()),
+                    vmm_plans: VmmPlanRegistry::default(),
+                    graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
+                    max_graph_slots: config.max_graph_slots,
+                    cublas,
+                    ops,
+                    conv_vae_ops,
+                    varena_upload,
+                    varena_owner,
+                    varena_device: Arc::clone(&varena_device),
+                    _reclaim_hooks: vec![ephemera_guard],
+                    device,
+                    context,
+                    vmm_scratch_supported,
+                    vmm_scratch_reserve_bytes,
+                    compute_stream,
+                    copy_stream,
+                    driver,
+                    runtime: Mutex::new(runtime),
+                })),
+            }
+        });
+        Ok(eng)
     }
 
     /// Initialize a live Apple Silicon Metal / MPS execution engine backed by unified memory
@@ -2130,9 +2149,8 @@ impl Engine {
     /// Snapshot live VMM residency & DMA telemetry (`None` on CPU/Metal).
     pub fn vmm_telemetry(&self) -> Option<VmmTelemetry> {
         #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend
-            && let Ok(st) = c.varena_device.stats()
-        {
+        if let EngineBackend::Cuda(c) = &self.backend {
+            let st = c.varena_device.stats();
             let gran = c.varena_device.granularity().max(1);
             let h2d = c.varena_upload.h2d_bytes_moved();
             return Some(VmmTelemetry {
@@ -2151,9 +2169,8 @@ impl Engine {
     /// zero leaked regions/pages).
     pub fn vmm_device_telemetry(#[allow(unused_variables)] device: i32) -> Option<VmmTelemetry> {
         #[cfg(feature = "cuda")]
-        if let Ok(vdev) = varena::Device::open(device)
-            && let Ok(st) = vdev.stats()
-        {
+        if let Ok(vdev) = varena::GpuMemoryManager::open(device) {
+            let st = vdev.stats();
             let gran = vdev.granularity().max(1);
             return Some(VmmTelemetry {
                 resident_bytes: st.resident_bytes as u64,
@@ -2383,12 +2400,9 @@ impl Engine {
                         let Some(region) = bound.varena_region() else {
                             continue;
                         };
-                        let is_resident = region.is_resident().unwrap_or(false);
                         let holds = region.holds_contents();
-                        let resident_bytes = if is_resident {
-                            region.allocated_bytes()
-                        } else if holds {
-                            region.allocated_bytes().max(bound.layout.aligned_bytes as usize)
+                        let resident_bytes = if holds {
+                            region.rounded_bytes()
                         } else {
                             0
                         };
@@ -2408,12 +2422,9 @@ impl Engine {
                         });
                     }
                     EvictableRegion::Baked(overlay) => {
-                        let is_resident = overlay.region.is_resident().unwrap_or(false);
                         let holds = overlay.region.holds_contents();
-                        let resident_bytes = if is_resident {
-                            overlay.region.allocated_bytes()
-                        } else if holds {
-                            overlay.region.allocated_bytes().max(overlay.alloc_len())
+                        let resident_bytes = if holds {
+                            overlay.region.rounded_bytes()
                         } else {
                             0
                         };
@@ -2581,7 +2592,9 @@ impl Engine {
                         }
                     }
                     evicted_regions = evicted_regions.saturating_add(batch_ids.len());
-                    varena::reclaim_regions(cuda.device, &batch_ids, true).unwrap_or(0)
+                    cuda.varena_device
+                        .reclaim_regions(&batch_ids, true)
+                        .unwrap_or(0)
                 },
             );
             if !full_reclaim && evicted_regions > 0 {
@@ -2755,8 +2768,8 @@ impl Engine {
                 map.values()
                     .map(|bound| match bound.varena_region() {
                         Some(region) => {
-                            if region.is_resident().unwrap_or(false) {
-                                region.allocated_bytes() as u64
+                            if region.holds_contents() {
+                                region.rounded_bytes() as u64
                             } else {
                                 0
                             }
@@ -2773,8 +2786,8 @@ impl Engine {
                 overlays
                     .values()
                     .map(|overlay| {
-                        if overlay.region.is_resident().unwrap_or(false) {
-                            overlay.region.allocated_bytes() as u64
+                        if overlay.region.holds_contents() {
+                            overlay.region.rounded_bytes() as u64
                         } else {
                             0
                         }
@@ -2800,7 +2813,7 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner());
                 map.values()
                     .map(|bound| match bound.varena_region() {
-                        Some(region) if region.is_resident().unwrap_or(false) => {
+                        Some(region) if region.holds_contents() => {
                             bound.needs_pinned_host_capture().unwrap_or(0) as u64
                         }
                         _ => 0,
@@ -2815,7 +2828,7 @@ impl Engine {
                 overlays
                     .values()
                     .map(|overlay| {
-                        if overlay.region.is_resident().unwrap_or(false) {
+                        if overlay.region.holds_contents() {
                             overlay.needs_pinned_host_capture().unwrap_or(0) as u64
                         } else {
                             0
@@ -3021,9 +3034,9 @@ impl Engine {
                     cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 }
                 // Trim unused physical VRAM trapped in the driver's per-device CUDA Graph mempool
-                // and completed `varena::working` slabs (zero weight evictions).
+                // and completed 2 MiB `PersistentPool` slabs (zero weight evictions).
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
-                let _ = varena::trim_working(cuda.device);
+                let _ = cuda.varena_device.trim_fast();
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -3103,7 +3116,7 @@ impl Engine {
                         ids.push(overlay.region.id());
                     }
                     if !ids.is_empty() {
-                        let _ = varena::reclaim_regions(cuda.device, &ids, true);
+                        let _ = cuda.varena_device.reclaim_regions(&ids, true);
                     }
                     drop(drained_overlays);
                 }
@@ -3133,7 +3146,7 @@ impl Engine {
                     .clear();
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
                 let _ = cuda.ops.cudnn_release_scratch(cuda.device);
-                let _ = varena::trim_working(cuda.device);
+                let _ = cuda.varena_device.trim_fast();
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -3239,7 +3252,9 @@ impl Engine {
                         .retain(|(g, _)| g != group);
                     if let Some(overlay) = removed_overlay {
                         overlay.region.set_evict_capture_needed(false);
-                        let _ = varena::reclaim_regions(cuda.device, &[overlay.region.id()], true);
+                        let _ = cuda
+                            .varena_device
+                            .reclaim_regions(&[overlay.region.id()], true);
                         drop(overlay);
                     }
                     let mut ohwi = cuda
@@ -4258,8 +4273,8 @@ impl CudaEngineInner {
     }
 
     #[inline]
-    pub(crate) fn varena_device(&self) -> &'static varena::Device {
-        self.varena_device
+    pub(crate) fn varena_device(&self) -> &Arc<varena::GpuMemoryManager> {
+        &self.varena_device
     }
 
     #[inline]
@@ -4267,19 +4282,19 @@ impl CudaEngineInner {
         Arc::clone(&self.varena_upload)
     }
 
-    /// Register a `StreamedBlocks` `varena::plan::Plan` and its `plan_activated` flag so
+    /// Register a `StreamedBlocks` `varena::LoopPlan` and its `plan_activated` flag so
     /// engine-level cleanup (`release_ephemeral_buffers`, `reclaim_own_vmm_weights`,
     /// `DenoisePlanGuard`) deactivates it cleanly.
     pub(crate) fn register_vmm_plan(
         &self,
-        plan: &Arc<varena::plan::Plan>,
+        plan: &Arc<varena::LoopPlan>,
         activated: &Arc<AtomicBool>,
     ) {
         self.vmm_plans.register(plan, activated);
         self.varena_upload.set_streaming_hint(true);
     }
 
-    /// Deactivate all active `varena::plan::Plan`s registered on this engine and stop background
+    /// Deactivate all active `varena::LoopPlan`s registered on this engine and stop background
     /// lookahead prefetching.
     pub(crate) fn deactivate_vmm_plans(&self) {
         self.vmm_plans.deactivate_all_except(None);
@@ -4287,10 +4302,10 @@ impl CudaEngineInner {
         let _ = self.varena_upload.sync_copy_stream();
     }
 
-    /// Deactivate any OTHER active `varena::plan::Plan`s registered on this same engine before
+    /// Deactivate any OTHER active `varena::LoopPlan`s registered on this same engine before
     /// activating `keep` (prevents multi-`StreamedBlocks` models like Fibo-2 / Flux-3-Klein from
-    /// colliding on `device.plan`).
-    pub(crate) fn deactivate_other_vmm_plans(&self, keep: &Arc<varena::plan::Plan>) {
+    /// colliding on the active loop plan).
+    pub(crate) fn deactivate_other_vmm_plans(&self, keep: &Arc<varena::LoopPlan>) {
         if self.vmm_plans.deactivate_all_except(Some(keep)) > 0 {
             let _ = self.varena_upload.sync_copy_stream();
         }
@@ -5051,7 +5066,7 @@ impl CudaEngineInner {
             ids.push(overlay.region.id());
         }
         if !ids.is_empty() {
-            let _ = varena::reclaim_regions(self.device, &ids, true);
+            let _ = self.varena_device.reclaim_regions(&ids, true);
         }
         drop(drained);
         let had_graphs = {
@@ -5166,7 +5181,10 @@ impl CudaEngineInner {
     /// Evict any active `BakedBlockOverlay` for `group`, returning physical VRAM bytes released.
     pub(crate) fn evict_group_overlay(&self, group: &str) -> usize {
         if let Some(overlay) = self.active_baked_overlay(group) {
-            return varena::reclaim_regions(self.device, &[overlay.region.id()], true).unwrap_or(0);
+            return self
+                .varena_device
+                .reclaim_regions(&[overlay.region.id()], true)
+                .unwrap_or(0);
         }
         0
     }
@@ -5368,7 +5386,7 @@ impl CudaEngineInner {
         };
         let baked_region = match self
             .varena_device
-            .region_in(alloc_len, source, Some(set_name))
+            .weight_region(alloc_len, source, Some(set_name), None)
         {
             Ok(r) => r,
             Err(
@@ -5379,7 +5397,7 @@ impl CudaEngineInner {
             Err(err) => return Err(map_varena_err(err)),
         };
         if is_pinned_shared {
-            let _ = baked_region.set_high(true);
+            baked_region.set_high(true);
         }
 
         let Some(pin) = self.bake_block_overlay_into_region(
@@ -5854,7 +5872,7 @@ impl CudaEngineInner {
     pub(crate) fn begin_capture_segment(
         &self,
         slot: usize,
-    ) -> std::result::Result<Option<varena::GlobalCaptureGuard>, CaptureSegmentError> {
+    ) -> std::result::Result<Option<varena::CaptureGuard>, CaptureSegmentError> {
         // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
         // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` between Warmup and Capture
         // are remapped/re-pinned at their preserved VAs BEFORE entering stream capture.
@@ -5871,7 +5889,8 @@ impl CudaEngineInner {
                 .map_err(CaptureSegmentError::Fatal)?;
         }
         let cap_guard = Some(
-            varena::enter_capture(self.device)
+            self.varena_device
+                .enter_capture()
                 .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?,
         );
         let res = {
@@ -5892,21 +5911,21 @@ impl CudaEngineInner {
 
     /// End the currently open capture segment, drop `cap_guard` so `varena` leaves capture mode,
     /// instantiate the captured `CUgraph` (routing `CUDA_ERROR_OUT_OF_MEMORY` through
-    /// `varena::acquire_with_reclaim` so idle working slabs / stable-VA weight blocks are evicted
+    /// `GpuMemoryManager::acquire_with_reclaim` so idle working slabs / stable-VA weight blocks are evicted
     /// instead of disabling CUDA graphs on tight VRAM cards), store its `CUgraphExec` in `slot`,
-    /// and immediately launch the segment under `varena::enter_replay`.
+    /// and immediately launch the segment under `enter_replay`.
     pub(crate) fn end_and_launch_capture_segment(
         &self,
         slot: usize,
-        cap_guard: Option<varena::GlobalCaptureGuard>,
+        cap_guard: Option<varena::CaptureGuard>,
     ) -> std::result::Result<(), CaptureSegmentError> {
         self.capturing.store(false, Ordering::Release);
         let graph_res = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.end_stream_capture_graph_classified(slot)
         };
-        // Stream capture is now closed: release `varena::GlobalCaptureGuard` BEFORE calling
-        // `cuGraphInstantiateWithParams` so `varena::acquire_with_reclaim` can evict idle
+        // Stream capture is now closed: release `varena::CaptureGuard` BEFORE calling
+        // `cuGraphInstantiateWithParams` so `acquire_with_reclaim` can evict idle
         // stable-VA weight blocks if graph instantiation hits transient VRAM pressure.
         drop(cap_guard);
         let graph = match graph_res {
@@ -5933,7 +5952,9 @@ impl CudaEngineInner {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.store_block_graph_exec(slot, exec);
         }
-        let _replay_guard = varena::enter_replay(self.device)
+        let _replay_guard = self
+            .varena_device
+            .enter_replay()
             .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
@@ -5942,7 +5963,7 @@ impl CudaEngineInner {
 
     /// Abort an actively open capture segment (called strictly when `segment_open == true`)
     /// and release `cap_guard`.
-    pub(crate) fn abort_capture_segment(&self, cap_guard: Option<varena::GlobalCaptureGuard>) {
+    pub(crate) fn abort_capture_segment(&self, cap_guard: Option<varena::CaptureGuard>) {
         self.capturing.store(false, Ordering::Release);
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.abort_stream_capture();
@@ -5951,11 +5972,14 @@ impl CudaEngineInner {
     }
 
     /// Replay a previously captured `CUgraphExec` slot on the compute stream under
-    /// `varena::enter_replay` so concurrent graph capture waits for replay to finish.
+    /// `enter_replay` so concurrent graph capture waits for replay to finish.
     pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
         self.ensure_conv_scratch_rematerialized()?;
         self.ensure_auto_pinned_for_replay()?;
-        let _replay_guard = varena::enter_replay(self.device).map_err(map_varena_err)?;
+        let _replay_guard = self
+            .varena_device
+            .enter_replay()
+            .map_err(map_varena_err)?;
         let rt = self.runtime.try_lock().map_err(|_| {
             Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())
         })?;
@@ -6217,8 +6241,10 @@ impl ProcessGroup {
                     None
                 }
             };
-            if let Some(dev) = trim_dev {
-                let _ = varena::trim_working(dev);
+            if let Some(dev) = trim_dev
+                && let Some(mgr) = varena::GpuMemoryManager::get(dev)
+            {
+                let _ = mgr.trim_fast();
             }
             rank.engine = None;
         }
@@ -7604,15 +7630,50 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn vmm_plan_registry_deactivates_and_allows_plan_switch_and_reactivation() {
-        let ordinal = 8;
+        struct StubVmmBackend;
+        impl varena::VmmBackend for StubVmmBackend {
+            fn device_ordinal(&self) -> i32 { 8 }
+            fn granularity(&self) -> usize { varena::SLAB_GRANULARITY }
+            fn nvml_free_at_open(&self) -> usize { 64 << 20 }
+            fn measured_ctx_overhead(&self) -> usize { 0 }
+            fn reserve_va(&self, _bytes: usize) -> varena::Result<u64> { Ok(0x1000_0000) }
+            fn free_va(&self, _va: u64, _bytes: usize) -> varena::Result<()> { Ok(()) }
+            fn create_physical(&self, _bytes: usize) -> varena::Result<u64> { Ok(1) }
+            fn map(&self, _va: u64, _bytes: usize, _handle: u64) -> varena::Result<()> { Ok(()) }
+            fn unmap(&self, _va: u64, _bytes: usize) -> varena::Result<()> { Ok(()) }
+            fn release_physical(&self, _handle: u64) -> varena::Result<()> { Ok(()) }
+            fn record_event(&self, _stream: u64) -> varena::Result<u64> { Ok(1) }
+            fn query_event(&self, _event: u64) -> varena::Result<bool> { Ok(true) }
+            fn sync_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
+            fn destroy_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
+            fn stream_wait_event(&self, _stream: u64, _event: u64) -> varena::Result<()> { Ok(()) }
+            fn stream_is_capturing(&self, _stream: u64) -> varena::Result<bool> { Ok(false) }
+            fn ctx_synchronize(&self) -> varena::Result<()> { Ok(()) }
+            fn copy_dtoh_sync(&self, _dst: &mut [u8], _src_va: u64, _stream: u64) -> varena::Result<()> { Ok(()) }
+            fn copy_htod_sync(&self, _dst_va: u64, _src: &[u8], _stream: u64) -> varena::Result<()> { Ok(()) }
+            fn memset_async(&self, _dst_va: u64, _value: u8, _bytes: usize, _stream: u64) -> varena::Result<()> { Ok(()) }
+            fn mem_info(&self) -> varena::Result<(usize, usize)> { Ok((64 << 20, 64 << 20)) }
+            fn nvml_free_bytes(&self) -> Option<u64> { Some(64 << 20) }
+            fn nvml_process_used_bytes(&self, _pid: u32) -> Option<u64> { Some(0) }
+            fn device_graph_mem_trim(&self) -> varena::Result<()> { Ok(()) }
+        }
+        let mgr = varena::GpuMemoryManager::with_backend_and_reserve(Arc::new(StubVmmBackend), 0);
         let reg_a = VmmPlanRegistry::default();
         let reg_b = VmmPlanRegistry::default();
 
-        let plan_a = varena::plan::Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+        let plan_a = varena::LoopPlan::new_on_manager(
+            Arc::clone(&mgr),
+            vec![("denoise".to_owned(), Vec::new())],
+        )
+        .unwrap();
         let flag_a = Arc::new(AtomicBool::new(false));
         reg_a.register(&plan_a, &flag_a);
 
-        let plan_b = varena::plan::Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+        let plan_b = varena::LoopPlan::new_on_manager(
+            Arc::clone(&mgr),
+            vec![("denoise".to_owned(), Vec::new())],
+        )
+        .unwrap();
         let flag_b = Arc::new(AtomicBool::new(false));
         reg_b.register(&plan_b, &flag_b);
 
@@ -7642,8 +7703,11 @@ mod tests {
 
         // Dead weak references are pruned cleanly after dropping a temporary plan.
         {
-            let ephemeral =
-                varena::plan::Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+            let ephemeral = varena::LoopPlan::new_on_manager(
+                Arc::clone(&mgr),
+                vec![("denoise".to_owned(), Vec::new())],
+            )
+            .unwrap();
             let ephemeral_flag = Arc::new(AtomicBool::new(false));
             reg_a.register(&ephemeral, &ephemeral_flag);
             assert_eq!(reg_a.entries.lock().unwrap().len(), 2);

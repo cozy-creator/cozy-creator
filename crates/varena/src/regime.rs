@@ -1,0 +1,194 @@
+//! Deterministic 4-regime execution selector (`select_regime`) and physical-fit validation.
+//!
+//! Replaces scattered GPU-size magic cliffs (`<= 40 GiB`, `<= 12 GiB`, etc.) with ONE pure,
+//! deterministic calculation derived from:
+//! - Measured usable VRAM at `GpuMemoryManager::open()`:
+//!   `min(vram_cap, nvml_free_at_open - measured_ctx_overhead - DEFAULT_PHYSICAL_RESERVE_BYTES)`
+//!   where `DEFAULT_PHYSICAL_RESERVE_BYTES = 384 MiB`.
+//! - Model weight footprint (`total_weight_bytes`, `pinned_weight_bytes`, `max_block_bytes`).
+//! - Activation / scratch working-set footprint (`peak_activation_bytes`, `tiled_activation_bytes`).
+#![forbid(unsafe_code)]
+
+use crate::error::{Error, Result};
+
+/// Fixed physical driver/runtime reserve subtracted at `GpuMemoryManager::open()` (`384 MiB`).
+pub const DEFAULT_PHYSICAL_RESERVE_BYTES: usize = 384 * 1024 * 1024;
+
+/// Compute measured usable VRAM at `open()`:
+/// `nvml_free_at_open - measured_ctx_overhead - reserve_bytes`, clamped by optional `--vram-cap`.
+#[inline]
+pub fn measured_usable_vram_bytes(
+    nvml_free_at_open: usize,
+    measured_ctx_overhead: usize,
+    reserve_bytes: usize,
+    vram_cap: Option<usize>,
+) -> usize {
+    let physical_usable = nvml_free_at_open
+        .saturating_sub(measured_ctx_overhead)
+        .saturating_sub(reserve_bytes);
+    match vram_cap.filter(|&cap| cap > 0) {
+        Some(cap) => {
+            let cap_usable = cap
+                .saturating_sub(measured_ctx_overhead)
+                .saturating_sub(reserve_bytes);
+            physical_usable.min(cap_usable)
+        }
+        None => physical_usable,
+    }
+}
+
+/// The 4 deterministic execution regimes selected by [`select_regime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionRegime {
+    /// All model weights + full untiled activations fit simultaneously in usable VRAM.
+    FullResident,
+    /// Two consecutive blocks + pinned shared weights + full activations fit (async prefetch/evict overlap).
+    DoubleBuffered,
+    /// One block + pinned shared weights + full activations fit (demand streaming, zero double-buffer).
+    SingleBlock,
+    /// One block + pinned shared weights require tiled/chunked activations (`AdaptiveOp` step-down).
+    TiledFallback,
+}
+
+/// Inputs to [`select_regime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegimeInput {
+    /// Usable GPU VRAM budget in bytes (already subtracting ctx overhead & 384 MiB reserve, and clamped by `--vram-cap`).
+    pub usable_vram_bytes: usize,
+    /// Total bytes of all streamable + pinned weight regions in the model.
+    pub total_weight_bytes: usize,
+    /// Always-resident shared weights (norms, embeddings, projections, KV floor).
+    pub pinned_weight_bytes: usize,
+    /// Largest single indivisible streamable block (`max_i |block_i|`).
+    pub max_block_bytes: usize,
+    /// Peak untiled activation + scratch working memory.
+    pub peak_activation_bytes: usize,
+    /// Minimum tiled/chunked activation + scratch working memory (smallest atomic tile).
+    pub tiled_activation_bytes: usize,
+}
+
+/// Output of [`select_regime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegimeDecision {
+    pub regime: ExecutionRegime,
+    /// Effective VRAM required for the chosen regime.
+    pub required_bytes: usize,
+    /// Usable VRAM budget evaluated against.
+    pub usable_vram_bytes: usize,
+    /// Whether the chosen regime fits within `usable_vram_bytes` (false only when even
+    /// `TiledFallback` exceeds physical capacity).
+    pub fits: bool,
+}
+
+/// Deterministically select one of the 4 execution regimes:
+///
+/// 1. [`ExecutionRegime::FullResident`]:
+///    `total_weight_bytes + peak_activation_bytes <= usable_vram_bytes`
+/// 2. [`ExecutionRegime::DoubleBuffered`]:
+///    `pinned_weight_bytes + 2 * max_block_bytes + peak_activation_bytes <= usable_vram_bytes`
+/// 3. [`ExecutionRegime::SingleBlock`]:
+///    `pinned_weight_bytes + max_block_bytes + peak_activation_bytes <= usable_vram_bytes`
+/// 4. [`ExecutionRegime::TiledFallback`]:
+///    `pinned_weight_bytes + max_block_bytes + tiled_activation_bytes` (with `fits` indicating
+///    whether the minimum atomic tiled floor fits in `usable_vram_bytes`).
+pub fn select_regime(input: RegimeInput) -> RegimeDecision {
+    let full_need = input
+        .total_weight_bytes
+        .saturating_add(input.peak_activation_bytes);
+    if full_need <= input.usable_vram_bytes {
+        return RegimeDecision {
+            regime: ExecutionRegime::FullResident,
+            required_bytes: full_need,
+            usable_vram_bytes: input.usable_vram_bytes,
+            fits: true,
+        };
+    }
+
+    let double_buf_need = input
+        .pinned_weight_bytes
+        .saturating_add(input.max_block_bytes.saturating_mul(2))
+        .saturating_add(input.peak_activation_bytes);
+    if double_buf_need <= input.usable_vram_bytes {
+        return RegimeDecision {
+            regime: ExecutionRegime::DoubleBuffered,
+            required_bytes: double_buf_need,
+            usable_vram_bytes: input.usable_vram_bytes,
+            fits: true,
+        };
+    }
+
+    let single_block_need = input
+        .pinned_weight_bytes
+        .saturating_add(input.max_block_bytes)
+        .saturating_add(input.peak_activation_bytes);
+    if single_block_need <= input.usable_vram_bytes {
+        return RegimeDecision {
+            regime: ExecutionRegime::SingleBlock,
+            required_bytes: single_block_need,
+            usable_vram_bytes: input.usable_vram_bytes,
+            fits: true,
+        };
+    }
+
+    let tiled_need = input
+        .pinned_weight_bytes
+        .saturating_add(input.max_block_bytes)
+        .saturating_add(input.tiled_activation_bytes);
+    RegimeDecision {
+        regime: ExecutionRegime::TiledFallback,
+        required_bytes: tiled_need,
+        usable_vram_bytes: input.usable_vram_bytes,
+        fits: tiled_need <= input.usable_vram_bytes,
+    }
+}
+
+/// Physical impossibility check input — the ONLY upfront refusal condition in `varena`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalFloor {
+    /// Largest single indivisible weight unit (`max_i |block_i|`) pinned concurrently.
+    pub max_atomic_weight_bytes: usize,
+    /// Peak working memory of 1 minimum atomic tile/chunk (`AdaptiveOp::step_down == None`).
+    pub min_atomic_working_bytes: usize,
+    /// Minimum fixed pinned state held concurrently during an atomic op (e.g. 1 KV slice / latent).
+    pub min_pinned_state_bytes: usize,
+}
+
+impl PhysicalFloor {
+    /// Checked sum of the three minimum concurrent atomic footprints (`None` on `usize` overflow).
+    pub const fn total_required_bytes(self) -> Option<usize> {
+        match self
+            .max_atomic_weight_bytes
+            .checked_add(self.min_atomic_working_bytes)
+        {
+            Some(sum) => sum.checked_add(self.min_pinned_state_bytes),
+            None => None,
+        }
+    }
+}
+
+/// Pure physical-fit validation against known `effective_vram_bytes` and `driver_reserve_bytes`.
+///
+/// Refuses with [`Error::InsufficientPhysicalVram`] if and only if
+/// `max_atomic_weight + min_atomic_working + min_pinned_state + driver_reserve > effective_vram`.
+pub fn check_physical_fit_against(
+    effective_vram_bytes: usize,
+    driver_reserve_bytes: usize,
+    floor: PhysicalFloor,
+) -> Result<()> {
+    let Some(required) = floor
+        .total_required_bytes()
+        .and_then(|base| base.checked_add(driver_reserve_bytes))
+    else {
+        return Err(Error::InsufficientPhysicalVram {
+            required_bytes: usize::MAX,
+            available_bytes: effective_vram_bytes,
+        });
+    };
+    if required > effective_vram_bytes {
+        return Err(Error::InsufficientPhysicalVram {
+            required_bytes: required,
+            available_bytes: effective_vram_bytes,
+        });
+    }
+    Ok(())
+}

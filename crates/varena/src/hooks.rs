@@ -1,0 +1,211 @@
+//! External reclaim hook registry for `varena::GpuMemoryManager`.
+//!
+//! Every GPU cache or workspace outside `varena`'s direct slabs (cuDNN scratch, cuBLAS workspace,
+//! `cuDeviceGraphMemTrim`, `GraphCache`, shared VAE caches, idle sidecars) registers a
+//! [`ReclaimHook`] so ZERO VRAM is invisible to the 4-rung [`crate::GpuMemoryManager::reclaim`]
+//! ladder.
+//!
+//! All hooks are invoked strictly **outside** `GpuMemoryManager`'s internal `state` Mutex so
+//! hooks may freely call back into `varena` (e.g. dropping `PersistentPool` buffers or releasing
+//! `WeightRegion`s) without risking deadlock.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Priority tier governing which rung of `GpuMemoryManager::reclaim()` invokes a [`ReclaimHook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HookPriority {
+    /// Rung 1 (`< 1 ms`, zero-sync): e.g. cuDNN scratch, cuBLAS workspace, `cuDeviceGraphMemTrim`.
+    ZeroCost = 0,
+    /// Rung 2 (after stream fences): e.g. `GraphCache`, shared VAE caches, idle warm caches.
+    WarmCache = 1,
+    /// Rung 4 (after all unpinned weight regions): e.g. idle LLM sidecar offload to host RAM.
+    LastResort = 2,
+}
+
+/// Callback implemented by any GPU subsystem holding reclaimable VRAM outside `varena`.
+pub trait ReclaimHook: Send + Sync + 'static {
+    /// Human-readable hook identifier for logging and diagnostics.
+    fn name(&self) -> &str;
+
+    /// Reclaim rung at which this hook runs.
+    fn priority(&self) -> HookPriority;
+
+    /// Advisory estimate of currently reclaimable VRAM bytes (`0` if unknown or busy).
+    fn reclaimable_bytes(&self) -> usize {
+        0
+    }
+
+    /// Reclaim up to `target_bytes` (or all idle bytes when `target_bytes == usize::MAX`).
+    ///
+    /// Returns the number of VRAM bytes freed (best-effort; `0` if busy or nothing to free).
+    /// Always invoked strictly **outside** `GpuMemoryManager`'s internal `state` lock.
+    fn reclaim(&self, target_bytes: usize) -> usize;
+}
+
+/// Closure-backed convenience [`ReclaimHook`].
+pub struct FnReclaimHook<F>
+where
+    F: Fn(usize) -> usize + Send + Sync + 'static,
+{
+    name: String,
+    priority: HookPriority,
+    reclaim_fn: F,
+}
+
+impl<F> FnReclaimHook<F>
+where
+    F: Fn(usize) -> usize + Send + Sync + 'static,
+{
+    /// Create a closure-backed hook with the given `name` and `priority`.
+    pub fn new(name: impl Into<String>, priority: HookPriority, reclaim_fn: F) -> Self {
+        Self {
+            name: name.into(),
+            priority,
+            reclaim_fn,
+        }
+    }
+}
+
+impl<F> ReclaimHook for FnReclaimHook<F>
+where
+    F: Fn(usize) -> usize + Send + Sync + 'static,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn priority(&self) -> HookPriority {
+        self.priority
+    }
+
+    fn reclaim(&self, target_bytes: usize) -> usize {
+        (self.reclaim_fn)(target_bytes)
+    }
+}
+
+enum HookRef {
+    Strong(Arc<dyn ReclaimHook>),
+    Weak(Weak<dyn ReclaimHook>),
+}
+
+impl HookRef {
+    fn upgrade(&self) -> Option<Arc<dyn ReclaimHook>> {
+        match self {
+            Self::Strong(h) => Some(Arc::clone(h)),
+            Self::Weak(w) => w.upgrade(),
+        }
+    }
+}
+
+struct RegisteredHook {
+    id: u64,
+    priority: HookPriority,
+    hook: HookRef,
+}
+
+/// Thread-safe registry of [`ReclaimHook`]s attached to one `GpuMemoryManager`.
+#[derive(Default)]
+pub(crate) struct HookRegistry {
+    next_id: AtomicU64,
+    entries: Mutex<Vec<RegisteredHook>>,
+}
+
+/// RAII guard unregistering a [`ReclaimHook`] on drop.
+#[must_use = "dropping HookGuard immediately unregisters the ReclaimHook"]
+pub struct HookGuard {
+    id: u64,
+    registry: Weak<HookRegistry>,
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if let Some(reg) = self.registry.upgrade() {
+            reg.unregister(self.id);
+        }
+    }
+}
+
+impl HookRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Register a strong [`ReclaimHook`] and return an RAII [`HookGuard`].
+    pub(crate) fn register(self: &Arc<Self>, hook: Arc<dyn ReclaimHook>) -> HookGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let priority = hook.priority();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(RegisteredHook {
+            id,
+            priority,
+            hook: HookRef::Strong(hook),
+        });
+        HookGuard {
+            id,
+            registry: Arc::downgrade(self),
+        }
+    }
+
+    /// Register a weak [`ReclaimHook`] that self-prunes once its owner drops.
+    pub(crate) fn register_weak(
+        self: &Arc<Self>,
+        hook: Weak<dyn ReclaimHook>,
+        priority: HookPriority,
+    ) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.hook.upgrade().is_some());
+        guard.push(RegisteredHook {
+            id,
+            priority,
+            hook: HookRef::Weak(hook),
+        });
+        id
+    }
+
+    /// Remove a previously registered hook by id.
+    pub(crate) fn unregister(&self, id: u64) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.id != id);
+    }
+
+    /// Snapshot live hooks at `priority` (pruning expired weak hooks) so callers invoke them
+    /// strictly **outside** every `varena` Mutex.
+    pub(crate) fn snapshot(&self, priority: HookPriority) -> Vec<Arc<dyn ReclaimHook>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        guard.retain(|entry| match entry.hook.upgrade() {
+            Some(arc) => {
+                if entry.priority == priority {
+                    out.push(arc);
+                }
+                true
+            }
+            None => false,
+        });
+        out
+    }
+
+    /// Advisory sum of reclaimable bytes across all live hooks.
+    pub(crate) fn total_reclaimable_bytes(&self) -> usize {
+        let hooks: Vec<Arc<dyn ReclaimHook>> = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(guard.len());
+            guard.retain(|entry| match entry.hook.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        hooks
+            .iter()
+            .map(|h| h.reclaimable_bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+}

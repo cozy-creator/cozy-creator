@@ -1501,7 +1501,7 @@ impl MultiRankWarmCache {
             }
         }
         if evicted_any {
-            let _ = crate::vram_authority::reclaim_after_eviction(device);
+            let _ = crate::gpu_residency::reclaim_after_eviction(device);
         }
         target
     }
@@ -1542,8 +1542,7 @@ impl MultiRankWarmCache {
             }
         }
         if demoted_any {
-            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
-            let _ = crate::vram_authority::trim_working_slabs(device);
+            let _ = crate::gpu_residency::trim_gpu_fast(device);
         }
         demoted_any
     }
@@ -1562,9 +1561,9 @@ impl MultiRankWarmCache {
             return false;
         }
         if required_free_bytes > 0
-            && let Some(raw_free) = crate::vram_authority::query_cuda_free_vram_bytes(device)
+            && let Some(raw_free) = crate::gpu_residency::query_cuda_free_vram_bytes(device)
         {
-            let eff_free = crate::vram_authority::effective_free_vram_bytes(
+            let eff_free = crate::gpu_residency::effective_free_vram_bytes(
                 raw_free,
                 physical_total_bytes,
                 software_cap_bytes,
