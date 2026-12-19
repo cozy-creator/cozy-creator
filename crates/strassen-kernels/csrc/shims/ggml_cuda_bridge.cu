@@ -25,9 +25,12 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -207,6 +210,346 @@ static __global__ void strassen_ggml_set_kv_max_kernel(
             const int32_t max_valid_k = seq_len - n_q + q_col;
             mask_f16_out[idx] = (k <= max_valid_k) ? zero_h : neg_inf_h;
         }
+    }
+}
+
+// ============================================================================
+// Monolithic-graph device KV scatter (`F16`, `BF16`, `FP8 E4M3`, `Q8_0`, `Q4_0`)
+// & QSA sparse indexer mask kernels (`cr-401` M2C)
+// ============================================================================
+
+__device__ __forceinline__ uint8_t strassen_f32_to_fp8_e4m3fn(float v) {
+    const uint32_t raw_bits = __float_as_uint(v);
+    if ((raw_bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0x7Fu;
+    }
+    const uint8_t sign = static_cast<uint8_t>((raw_bits >> 24) & 0x80u);
+    const float a = fminf(fabsf(v), 448.0f);
+    if (a == 0.0f) {
+        return sign;
+    }
+    const uint32_t bits = __float_as_uint(a);
+    const int32_t exp_f32 = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant_f32 = bits & 0x007FFFFFu;
+    const int32_t exp_fp8 = exp_f32 + 7;
+    if (exp_fp8 <= 0) {
+        int32_t m = static_cast<int32_t>(roundf(a * 512.0f));
+        if (m < 0) {
+            m = 0;
+        } else if (m > 7) {
+            m = 7;
+        }
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(m));
+    }
+    if (exp_fp8 >= 15) {
+        uint32_t m = (mant_f32 + 0x00080000u) >> 20;
+        if (m > 6u) {
+            m = 6u;
+        }
+        return static_cast<uint8_t>(sign | (15u << 3) | m);
+    }
+    uint32_t e = static_cast<uint32_t>(exp_fp8);
+    uint32_t m = (mant_f32 + 0x00080000u) >> 20;
+    if (m >= 8u) {
+        m = 0u;
+        e += 1u;
+        if (e >= 15u) {
+            return static_cast<uint8_t>(sign | (15u << 3) | 6u);
+        }
+    }
+    return static_cast<uint8_t>(sign | (e << 3) | (m & 0x07u));
+}
+
+__global__ void __launch_bounds__(128) strassen_ggml_kv_scatter_dense_kernel(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    const int32_t * __restrict__ d_pos,
+    void * __restrict__ k_cache,
+    void * __restrict__ v_cache,
+    int32_t kv_type,
+    int32_t n_q,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t kv_capacity,
+    int32_t is_ring) {
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    const int32_t h = static_cast<int32_t>(blockIdx.y);
+    const int32_t s = static_cast<int32_t>(blockIdx.z >> 1);
+    const int32_t is_v = static_cast<int32_t>(blockIdx.z & 1u);
+
+    const int32_t raw_pos = d_pos[static_cast<int64_t>(s) * n_q + t];
+    if (raw_pos < 0) {
+        return;
+    }
+    const int32_t phys_pos = (is_ring != 0) ? (raw_pos % kv_capacity) : raw_pos;
+    if (phys_pos < 0 || phys_pos >= kv_capacity) {
+        return;
+    }
+
+    const float * src_row = (is_v ? v_src : k_src)
+        + ((static_cast<int64_t>(s) * n_q + t) * n_head_kv + h) * head_dim;
+    const int64_t dst_row_idx = (static_cast<int64_t>(s) * n_head_kv + h) * kv_capacity + phys_pos;
+
+    if (kv_type == static_cast<int32_t>(GGML_TYPE_F16)) {
+        half * dst_row = static_cast<half *>(is_v ? v_cache : k_cache) + dst_row_idx * head_dim;
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < head_dim; i += static_cast<int32_t>(blockDim.x)) {
+            dst_row[i] = __float2half_rn(src_row[i]);
+        }
+    } else if (kv_type == static_cast<int32_t>(GGML_TYPE_BF16)) {
+        __nv_bfloat16 * dst_row =
+            static_cast<__nv_bfloat16 *>(is_v ? v_cache : k_cache) + dst_row_idx * head_dim;
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < head_dim; i += static_cast<int32_t>(blockDim.x)) {
+            dst_row[i] = __float2bfloat16_rn(src_row[i]);
+        }
+    } else {
+        uint8_t * dst_row = static_cast<uint8_t *>(is_v ? v_cache : k_cache) + dst_row_idx * head_dim;
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < head_dim; i += static_cast<int32_t>(blockDim.x)) {
+            dst_row[i] = strassen_f32_to_fp8_e4m3fn(src_row[i]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) strassen_ggml_kv_scatter_q8_0_kernel(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    const int32_t * __restrict__ d_pos,
+    uint8_t * __restrict__ k_cache,
+    uint8_t * __restrict__ v_cache,
+    int32_t n_q,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t kv_capacity,
+    int32_t is_ring) {
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    const int32_t h = static_cast<int32_t>(blockIdx.y);
+    const int32_t s = static_cast<int32_t>(blockIdx.z >> 1);
+    const int32_t is_v = static_cast<int32_t>(blockIdx.z & 1u);
+
+    const int32_t raw_pos = d_pos[static_cast<int64_t>(s) * n_q + t];
+    if (raw_pos < 0) {
+        return;
+    }
+    const int32_t phys_pos = (is_ring != 0) ? (raw_pos % kv_capacity) : raw_pos;
+    if (phys_pos < 0 || phys_pos >= kv_capacity) {
+        return;
+    }
+
+    const int32_t n_blocks = head_dim >> 5;
+    const int64_t row_bytes = static_cast<int64_t>(n_blocks) * 34;
+    const float * src_row = (is_v ? v_src : k_src)
+        + ((static_cast<int64_t>(s) * n_q + t) * n_head_kv + h) * head_dim;
+    const int64_t dst_row_idx = (static_cast<int64_t>(s) * n_head_kv + h) * kv_capacity + phys_pos;
+    uint8_t * dst_row = (is_v ? v_cache : k_cache) + dst_row_idx * row_bytes;
+
+    const int32_t warp_id = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u);
+    const int32_t num_warps = static_cast<int32_t>(blockDim.x >> 5);
+
+    for (int32_t b = warp_id; b < n_blocks; b += num_warps) {
+        const float v = src_row[b * 32 + lane];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        uint8_t * blk = dst_row + static_cast<int64_t>(b) * 34;
+        if (lane == 0) {
+            const uint16_t d_bits = __half_as_ushort(__float2half_rn(d));
+            blk[0] = static_cast<uint8_t>(d_bits & 0xFFu);
+            blk[1] = static_cast<uint8_t>(d_bits >> 8);
+        }
+        const float qf = fminf(fmaxf(roundf(v * inv_d), -127.0f), 127.0f);
+        blk[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int32_t>(qf)));
+    }
+}
+
+__global__ void __launch_bounds__(128) strassen_ggml_kv_scatter_q4_0_kernel(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    const int32_t * __restrict__ d_pos,
+    uint8_t * __restrict__ k_cache,
+    uint8_t * __restrict__ v_cache,
+    int32_t n_q,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t kv_capacity,
+    int32_t is_ring) {
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    const int32_t h = static_cast<int32_t>(blockIdx.y);
+    const int32_t s = static_cast<int32_t>(blockIdx.z >> 1);
+    const int32_t is_v = static_cast<int32_t>(blockIdx.z & 1u);
+
+    const int32_t raw_pos = d_pos[static_cast<int64_t>(s) * n_q + t];
+    if (raw_pos < 0) {
+        return;
+    }
+    const int32_t phys_pos = (is_ring != 0) ? (raw_pos % kv_capacity) : raw_pos;
+    if (phys_pos < 0 || phys_pos >= kv_capacity) {
+        return;
+    }
+
+    const int32_t n_blocks = head_dim >> 5;
+    const int64_t row_bytes = static_cast<int64_t>(n_blocks) * 18;
+    const float * src_row = (is_v ? v_src : k_src)
+        + ((static_cast<int64_t>(s) * n_q + t) * n_head_kv + h) * head_dim;
+    const int64_t dst_row_idx = (static_cast<int64_t>(s) * n_head_kv + h) * kv_capacity + phys_pos;
+    uint8_t * dst_row = (is_v ? v_cache : k_cache) + dst_row_idx * row_bytes;
+
+    const int32_t warp_id = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u);
+    const int32_t num_warps = static_cast<int32_t>(blockDim.x >> 5);
+
+    for (int32_t b = warp_id; b < n_blocks; b += num_warps) {
+        const float v = src_row[b * 32 + lane];
+        float best_abs = fabsf(v);
+        float best_signed = v;
+        int32_t best_lane = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o_abs = __shfl_xor_sync(0xffffffffu, best_abs, off);
+            const float o_signed = __shfl_xor_sync(0xffffffffu, best_signed, off);
+            const int32_t o_lane = __shfl_xor_sync(0xffffffffu, best_lane, off);
+            if (o_abs > best_abs || (o_abs == best_abs && o_lane < best_lane)) {
+                best_abs = o_abs;
+                best_signed = o_signed;
+                best_lane = o_lane;
+            }
+        }
+        const float d = best_signed / -8.0f;
+        const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        const int32_t q_raw = static_cast<int32_t>(floorf(v * inv_d + 8.5f));
+        const uint32_t q = static_cast<uint32_t>(q_raw < 0 ? 0 : (q_raw > 15 ? 15 : q_raw));
+        const uint32_t q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+        uint8_t * blk = dst_row + static_cast<int64_t>(b) * 18;
+        if (lane == 0) {
+            const uint16_t d_bits = __half_as_ushort(__float2half_rn(d));
+            blk[0] = static_cast<uint8_t>(d_bits & 0xFFu);
+            blk[1] = static_cast<uint8_t>(d_bits >> 8);
+        }
+        if (lane < 16) {
+            blk[2 + lane] = static_cast<uint8_t>((q & 0x0Fu) | ((q_hi & 0x0Fu) << 4));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_qsa_scatter_keys_kernel(
+    const float * __restrict__ ik,
+    const int32_t * __restrict__ d_pos,
+    float * __restrict__ key_cache,
+    int32_t m,
+    int32_t indexer_dim,
+    int32_t kv_capacity) {
+    const int64_t total = static_cast<int64_t>(m) * indexer_dim;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int32_t t = static_cast<int32_t>(idx / indexer_dim);
+        const int32_t c = static_cast<int32_t>(idx % indexer_dim);
+        const int32_t pos = d_pos[t];
+        if (pos >= 0 && pos < kv_capacity) {
+            key_cache[static_cast<int64_t>(pos) * indexer_dim + c] = ik[idx];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_qsa_update_pools_kernel(
+    const int32_t * __restrict__ d_pos,
+    const float * __restrict__ key_cache,
+    float * __restrict__ pooled_keys,
+    int32_t m,
+    int32_t indexer_dim,
+    int32_t pool_size,
+    int32_t kv_capacity) {
+    const int64_t total = static_cast<int64_t>(m) * indexer_dim;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float inv_pool = 1.0f / static_cast<float>(pool_size);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int32_t t = static_cast<int32_t>(idx / indexer_dim);
+        const int32_t c = static_cast<int32_t>(idx % indexer_dim);
+        const int32_t pos = d_pos[t];
+        if (pos >= 0 && pos < kv_capacity && ((pos + 1) % pool_size) == 0) {
+            const int32_t p = pos / pool_size;
+            const int32_t start = p * pool_size;
+            float sum = 0.0f;
+            for (int32_t j = 0; j < pool_size; ++j) {
+                sum += key_cache[static_cast<int64_t>(start + j) * indexer_dim + c];
+            }
+            pooled_keys[static_cast<int64_t>(p) * indexer_dim + c] = sum * inv_pool;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_qsa_build_mask_kernel(
+    const float * __restrict__ iq,
+    const int32_t * __restrict__ d_pos,
+    const float * __restrict__ pooled_keys,
+    half * __restrict__ mask_f16_out,
+    int32_t indexer_dim,
+    int32_t pool_size,
+    int32_t top_k_blocks,
+    int32_t kv_capacity,
+    int32_t num_pools) {
+    extern __shared__ unsigned char smem_raw[];
+    float * s_scores = reinterpret_cast<float *>(smem_raw);
+    uint8_t * s_sel = smem_raw + static_cast<size_t>(num_pools) * sizeof(float);
+
+    const int32_t t = static_cast<int32_t>(blockIdx.x);
+    half * mask_row = mask_f16_out + static_cast<int64_t>(t) * kv_capacity;
+    const half zero_h = __float2half(0.0f);
+    const half neg_inf_h = __ushort_as_half(static_cast<unsigned short>(0xFC00u));
+
+    int32_t cur_abs = d_pos[t];
+    if (cur_abs < 0) {
+        for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_capacity; k += static_cast<int32_t>(blockDim.x)) {
+            mask_row[k] = neg_inf_h;
+        }
+        return;
+    }
+    if (cur_abs >= kv_capacity) {
+        cur_abs = kv_capacity - 1;
+    }
+
+    const int32_t my_pool = cur_abs / pool_size;
+    int32_t num_complete = (cur_abs + 1) / pool_size;
+    if (num_complete > num_pools) {
+        num_complete = num_pools;
+    }
+    const int32_t eff_top_k = top_k_blocks > 0 ? top_k_blocks : 1;
+    const float * iq_row = iq + static_cast<int64_t>(t) * indexer_dim;
+
+    for (int32_t p = static_cast<int32_t>(threadIdx.x); p < num_complete; p += static_cast<int32_t>(blockDim.x)) {
+        const float * pk = pooled_keys + static_cast<int64_t>(p) * indexer_dim;
+        float dot = 0.0f;
+        for (int32_t c = 0; c < indexer_dim; ++c) {
+            dot += iq_row[c] * pk[c];
+        }
+        s_scores[p] = dot;
+    }
+    __syncthreads();
+
+    for (int32_t p = static_cast<int32_t>(threadIdx.x); p < num_complete; p += static_cast<int32_t>(blockDim.x)) {
+        const float my_score = s_scores[p];
+        int32_t rank = 0;
+        for (int32_t q = 0; q < num_complete; ++q) {
+            const float sq = s_scores[q];
+            if (sq > my_score || (sq == my_score && q < p)) {
+                ++rank;
+            }
+        }
+        s_sel[p] = (rank < eff_top_k) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_capacity; k += static_cast<int32_t>(blockDim.x)) {
+        const bool causal_ok = (k <= cur_abs);
+        const int32_t pk = k / pool_size;
+        const bool pool_ok = (pk == my_pool) || (pk < num_complete && s_sel[pk] != 0u);
+        mask_row[k] = (causal_ok && pool_ok) ? zero_h : neg_inf_h;
     }
 }
 
@@ -761,6 +1104,109 @@ STRASSEN_EXPORT int strassen_ggml_set_kv_max(
         strassen_ggml_set_kv_max_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
             d_seq_len, kv_max_out, static_cast<half *>(mask_f16_out), n_seqs, ntiles_x, n_q, kv_capacity);
         return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_kv_scatter(
+        const float * k_src, const float * v_src, const int32_t * d_pos,
+        void * k_cache, void * v_cache, int32_t kv_type,
+        int32_t n_seqs, int32_t n_q, int32_t n_head_kv, int32_t head_dim,
+        int32_t kv_capacity, int32_t is_ring, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!k_src || !v_src || !d_pos || !k_cache || !v_cache) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (n_seqs <= 0 || n_q <= 0 || n_head_kv <= 0 || head_dim <= 0 || kv_capacity <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (n_head_kv > 65535 || static_cast<int64_t>(n_seqs) * 2 > 65535) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (!is_supported_fattn_kv_type(kv_type)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const dim3 grid(
+            static_cast<unsigned int>(n_q),
+            static_cast<unsigned int>(n_head_kv),
+            static_cast<unsigned int>(n_seqs * 2));
+        constexpr int kThreads = 128;
+        if (kv_type == static_cast<int32_t>(GGML_TYPE_Q8_0)) {
+            if ((head_dim % 32) != 0) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            strassen_ggml_kv_scatter_q8_0_kernel<<<grid, kThreads, 0, stream>>>(
+                k_src, v_src, d_pos,
+                static_cast<uint8_t *>(k_cache), static_cast<uint8_t *>(v_cache),
+                n_q, n_head_kv, head_dim, kv_capacity, is_ring);
+        } else if (kv_type == static_cast<int32_t>(GGML_TYPE_Q4_0)) {
+            if ((head_dim % 32) != 0) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            strassen_ggml_kv_scatter_q4_0_kernel<<<grid, kThreads, 0, stream>>>(
+                k_src, v_src, d_pos,
+                static_cast<uint8_t *>(k_cache), static_cast<uint8_t *>(v_cache),
+                n_q, n_head_kv, head_dim, kv_capacity, is_ring);
+        } else {
+            strassen_ggml_kv_scatter_dense_kernel<<<grid, kThreads, 0, stream>>>(
+                k_src, v_src, d_pos, k_cache, v_cache, kv_type,
+                n_q, n_head_kv, head_dim, kv_capacity, is_ring);
+        }
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_qsa_sparse_mask(
+        const float * iq, const float * ik, const int32_t * d_pos,
+        float * key_cache, float * pooled_keys, void * mask_f16_out,
+        int32_t m, int32_t indexer_dim, int32_t pool_size,
+        int32_t top_k_blocks, int32_t kv_capacity, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!ik || !d_pos || !key_cache || !pooled_keys) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (mask_f16_out != nullptr && !iq) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (m <= 0 || indexer_dim <= 0 || pool_size <= 0 || top_k_blocks <= 0 || kv_capacity <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const int32_t num_pools = (kv_capacity + pool_size - 1) / pool_size;
+        const size_t smem_bytes =
+            static_cast<size_t>(num_pools) * sizeof(float) + static_cast<size_t>(num_pools);
+        if (mask_f16_out != nullptr) {
+            const int id = ggml_cuda_get_device();
+            const size_t smpb = ggml_cuda_info().devices[id].smpb;
+            if (smem_bytes > smpb) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+        }
+        const int64_t total_kv = static_cast<int64_t>(m) * indexer_dim;
+        constexpr int kThreads = 256;
+        int64_t blocks = (total_kv + kThreads - 1) / kThreads;
+        if (blocks < 1) {
+            blocks = 1;
+        } else if (blocks > 65535) {
+            blocks = 65535;
+        }
+        strassen_qsa_scatter_keys_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+            ik, d_pos, key_cache, m, indexer_dim, kv_capacity);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+        strassen_qsa_update_pools_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+            d_pos, key_cache, pooled_keys, m, indexer_dim, pool_size, kv_capacity);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+        if (mask_f16_out != nullptr) {
+            strassen_qsa_build_mask_kernel<<<static_cast<unsigned int>(m), kThreads, smem_bytes, stream>>>(
+                iq, d_pos, pooled_keys, static_cast<half *>(mask_f16_out),
+                indexer_dim, pool_size, top_k_blocks, kv_capacity, num_pools);
+            return static_cast<int>(cudaGetLastError());
+        }
+        return static_cast<int>(cudaSuccess);
     });
 }
 

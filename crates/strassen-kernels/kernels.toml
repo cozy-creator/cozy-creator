@@ -5416,6 +5416,32 @@ args = [
 ]
 
 [[kernel]]
+name = "strassen_gdn_decay_gate"
+fn_type = "FnStrassenGdnDecayGate"
+unit = "custom/activation.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "bf16", "f16"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["a", "*const f32"],
+    ["a_log", "*const c_void"],
+    ["dt_bias", "*const c_void"],
+    ["b_opt", "*const f32"],
+    ["g_out", "*mut f32"],
+    ["beta_out_opt", "*mut f32"],
+    ["rows", "i64"],
+    ["num_v_heads", "i32"],
+    ["a_log_dtype", "i32"],
+    ["dt_bias_dtype", "i32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
 name = "strassen_ggml_argsort_f32"
 fn_type = "FnStrassenGgmlArgsortF32"
 unit = "shims/ggml_cuda_bridge.cu"
@@ -5526,6 +5552,34 @@ args = [
 ]
 
 [[kernel]]
+name = "strassen_ggml_kv_scatter"
+fn_type = "FnStrassenGgmlKvScatter"
+unit = "shims/ggml_cuda_bridge.cu"
+group = "ggml"
+precision = "fast_math"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "f16", "bf16", "q8_0", "q4_0", "f8_e4m3"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["k_src", "*const f32"],
+    ["v_src", "*const f32"],
+    ["d_pos", "*const i32"],
+    ["k_cache", "*mut c_void"],
+    ["v_cache", "*mut c_void"],
+    ["kv_type", "i32"],
+    ["n_seqs", "i32"],
+    ["n_q", "i32"],
+    ["n_head_kv", "i32"],
+    ["head_dim", "i32"],
+    ["kv_capacity", "i32"],
+    ["is_ring", "i32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
 name = "strassen_ggml_mmid_plan"
 fn_type = "FnStrassenGgmlMmidPlan"
 unit = "shims/ggml_cuda_bridge.cu"
@@ -5614,6 +5668,33 @@ required_symbol = true
 ret = "CuResult"
 args = [
     ["desc", "*const StrassenGgmlMmvqDesc"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "strassen_ggml_qsa_sparse_mask"
+fn_type = "FnStrassenGgmlQsaSparseMask"
+unit = "shims/ggml_cuda_bridge.cu"
+group = "ggml"
+precision = "fast_math"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "f16", "i32"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["iq", "*const f32"],
+    ["ik", "*const f32"],
+    ["d_pos", "*const i32"],
+    ["key_cache", "*mut f32"],
+    ["pooled_keys", "*mut f32"],
+    ["mask_f16_out", "*mut c_void"],
+    ["m", "i32"],
+    ["indexer_dim", "i32"],
+    ["pool_size", "i32"],
+    ["top_k_blocks", "i32"],
+    ["kv_capacity", "i32"],
     ["stream", "CuStream"],
 ]
 
@@ -5763,6 +5844,60 @@ required_symbol = true
 ret = "CuResult"
 args = [
     ["desc", "*const StrassenGgmlTopkMoeDesc"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "strassen_moe_weighted_sum_f32"
+fn_type = "FnStrassenMoeWeightedSumF32"
+unit = "custom/elementwise.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["expert_out", "*const f32"],
+    ["weights", "*const f32"],
+    ["dst", "*mut f32"],
+    ["m", "i32"],
+    ["top_k", "i32"],
+    ["hidden", "i32"],
+    ["accumulate", "i32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "strassen_ple_gather_conv_f32"
+fn_type = "FnStrassenPleGatherConvF32"
+unit = "custom/elementwise.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "bf16", "f16"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["table", "*const c_void"],
+    ["hash_rows", "*const i32"],
+    ["conv_w", "*const c_void"],
+    ["hist_in", "*const f32"],
+    ["conved_out", "*mut f32"],
+    ["hist_out", "*mut f32"],
+    ["table_rows", "i32"],
+    ["table_dtype", "i32"],
+    ["conv_w_dtype", "i32"],
+    ["m", "i32"],
+    ["num_heads", "i32"],
+    ["d_ple", "i32"],
+    ["kernel_size", "i32"],
+    ["dilation", "i32"],
+    ["hist_w", "i32"],
     ["stream", "CuStream"],
 ]
 
@@ -6380,6 +6515,9 @@ fields = [
     ["clamp_f16_inplace", "clamp_f16", false],
     ["zero_center_rms_norm_f16", "rms_norm_zero_centered_f16", false],
     ["row_softmax_f16", "softmax_f16", false],
+    ["gdn_decay_gate", "strassen_gdn_decay_gate", false],
+    ["moe_weighted_sum_f32", "strassen_moe_weighted_sum_f32", false],
+    ["ple_gather_conv_f32", "strassen_ple_gather_conv_f32", false],
 ]
 
 [[bundle]]
@@ -6521,10 +6659,12 @@ fields = [
     ["fattn_vec_workspace_bytes", "strassen_ggml_fattn_vec_workspace_bytes", true],
     ["gdn", "strassen_ggml_gdn", true],
     ["get_rows", "strassen_ggml_get_rows", true],
+    ["kv_scatter", "strassen_ggml_kv_scatter", true],
     ["mmid_plan", "strassen_ggml_mmid_plan", true],
     ["mmq", "strassen_ggml_mmq", true],
     ["mmq_workspace_bytes", "strassen_ggml_mmq_workspace_bytes", true],
     ["mmvq", "strassen_ggml_mmvq", true],
+    ["qsa_sparse_mask", "strassen_ggml_qsa_sparse_mask", true],
     ["quantize_mmq_q8_1", "strassen_ggml_quantize_mmq_q8_1", true],
     ["quantize_q8_1", "strassen_ggml_quantize_q8_1", true],
     ["rope", "strassen_ggml_rope", true],

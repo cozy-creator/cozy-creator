@@ -1,0 +1,1665 @@
+//! Standalone real-GPU LLM decode benchmark & NativeTextEncoderService parity CLI (`cr-401` M2C).
+//!
+//! Strictly `#![forbid(unsafe_code)]`, pure Rust, zero Python. Compiles cleanly on both default
+//! CPU and `--features cuda` builds.
+//!
+//! Usage:
+//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp-draft <n>] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--cpu]`
+//! - `qwen-bench te-parity --model <dir|file|synthetic:arch> --prompt "..." [--reference-bin <f32_path>] [--dump-bin <f32_path>] [--layer-indices -2,-1] [--vram-gib <cap>] [--cpu]`
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use cozytensors::format::{Body, Dtype as WireDtype};
+use cozytensors::{Checkpoint, DirectReaderConfig, ExecLayout};
+use qwen_lm::{
+    ChatTemplateMode, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank, KvDType,
+    LayerAttentionKind, LayerFfnKind, NativeTextEncoderConfig, NativeTextEncoderService,
+    PromptTokenizer, QwenArch, QwenDecodeSession, QwenLmConfig, QwenLmModel, SamplingParams,
+    StrassenTokenizerAdapter, ggml_quant_to_type,
+};
+use serde::Serialize;
+use strassen::ctx::StepCtx;
+#[cfg(feature = "cuda")]
+use strassen::engine::EngineConfig;
+use strassen::engine::Engine;
+use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
+use strassen::nn::{GGML_MATRIX_ROW_PADDING, GgmlType, copy_into};
+use strassen::tensor::{DType, Tensor};
+use strassen::weights::WeightLoader;
+use strassen::{Error, QuantLane, Result, SmArch};
+use strassen_model::{TextEncodeRequest, TextEncoderService};
+
+// ============================================================================
+// 1. CLI Argument Parsing (zero external dependencies)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+enum Command {
+    Decode(DecodeArgs),
+    TeParity(TeParityArgs),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DecodeArgs {
+    model: String,
+    prompt: String,
+    max_tokens: usize,
+    warmup: usize,
+    graph: bool,
+    verify_graph: bool,
+    mtp_draft: usize,
+    vram_gib: Option<f64>,
+    kv_dtype: KvDType,
+    force_cpu: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TeParityArgs {
+    model: String,
+    prompt: String,
+    reference_bin: Option<PathBuf>,
+    dump_bin: Option<PathBuf>,
+    layer_indices: Vec<isize>,
+    vram_gib: Option<f64>,
+    force_cpu: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct DecodeReport {
+    model: String,
+    quant: String,
+    device: String,
+    prefill_tok_s: f64,
+    ttft_ms: f64,
+    decode_tok_s: f64,
+    decode_ms_per_tok: f64,
+    graph_captures: u64,
+    graph_replays: u64,
+    graph_segments: usize,
+    graph_has_eager_segments: bool,
+    graph_max_abs_diff: Option<f32>,
+    peak_vram_mib: f64,
+    output_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct TeParityReport {
+    model: String,
+    quant: String,
+    device: String,
+    encode_ms: f64,
+    token_count: usize,
+    shape: Vec<usize>,
+    layer_indices: Vec<isize>,
+    cosine_similarity: Option<f64>,
+    max_abs_diff: Option<f32>,
+    reference_len: Option<usize>,
+    dumped_bin: Option<String>,
+}
+
+fn parse_kv_dtype(s: &str) -> std::result::Result<KvDType, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "f16" | "fp16" => Ok(KvDType::F16),
+        "bf16" => Ok(KvDType::Bf16),
+        "q8_0" | "q8" => Ok(KvDType::Q8_0),
+        "q4_0" | "q4" => Ok(KvDType::Q4_0),
+        "fp8" | "fp8_e4m3" | "f8_e4m3" => Ok(KvDType::Fp8E4m3),
+        other => Err(format!(
+            "unsupported --kv-dtype {other:?} (expected f16, bf16, q8_0, q4_0, fp8)"
+        )),
+    }
+}
+
+fn parse_layer_indices(s: &str) -> std::result::Result<Vec<isize>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',').filter(|p| !p.trim().is_empty()) {
+        let idx = part
+            .trim()
+            .parse::<isize>()
+            .map_err(|_| format!("invalid layer index {part:?}"))?;
+        out.push(idx);
+    }
+    if out.is_empty() {
+        return Err("--layer-indices must contain at least one index".into());
+    }
+    Ok(out)
+}
+
+fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> std::result::Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
+    let sub = args.first().map(String::as_str).ok_or_else(|| {
+        "usage: qwen-bench <decode|te-parity> --model <dir|file|synthetic:arch> [options]".to_owned()
+    })?;
+    match sub {
+        "decode" => {
+            let mut model: Option<String> = None;
+            let mut prompt = "Hello, world!".to_owned();
+            let mut max_tokens = 128usize;
+            let mut warmup = 16usize;
+            let mut graph = false;
+            let mut verify_graph = false;
+            let mut mtp_draft = 0usize;
+            let mut vram_gib: Option<f64> = None;
+            let mut kv_dtype = KvDType::F16;
+            let mut force_cpu = false;
+
+            let mut i = 1usize;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                if let Some(v) = tok.strip_prefix("--graph=") {
+                    graph = match v {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => return Err(format!("invalid boolean for --graph=: {v:?}")),
+                    };
+                } else {
+                    match tok {
+                        "--model" => model = Some(next_val(args, &mut i, "--model")?.to_owned()),
+                        "--prompt" => prompt = next_val(args, &mut i, "--prompt")?.to_owned(),
+                        "--max-tokens" => {
+                            let v = next_val(args, &mut i, "--max-tokens")?;
+                            max_tokens = v
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid --max-tokens {v:?}"))?;
+                        }
+                        "--warmup" => {
+                            let v = next_val(args, &mut i, "--warmup")?;
+                            warmup = v
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid --warmup {v:?}"))?;
+                        }
+                        "--graph" => graph = true,
+                        "--no-graph" => graph = false,
+                        "--verify-graph" => verify_graph = true,
+                        "--mtp-draft" => {
+                            let v = next_val(args, &mut i, "--mtp-draft")?;
+                            mtp_draft = v
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid --mtp-draft {v:?}"))?;
+                        }
+                        "--vram-gib" => {
+                            let v = next_val(args, &mut i, "--vram-gib")?;
+                            let parsed = v
+                                .parse::<f64>()
+                                .map_err(|_| format!("invalid --vram-gib {v:?}"))?;
+                            if !(parsed.is_finite() && parsed > 0.0) {
+                                return Err("--vram-gib must be a positive finite number".into());
+                            }
+                            vram_gib = Some(parsed);
+                        }
+                        "--kv-dtype" => {
+                            let v = next_val(args, &mut i, "--kv-dtype")?;
+                            kv_dtype = parse_kv_dtype(v)?;
+                        }
+                        "--cpu" => force_cpu = true,
+                        other => return Err(format!("unknown decode argument: {other:?}")),
+                    }
+                }
+                i += 1;
+            }
+            let model = model.ok_or_else(|| "decode requires --model <path|synthetic:arch>".to_owned())?;
+            if max_tokens == 0 {
+                return Err("--max-tokens must be > 0".into());
+            }
+            Ok(Command::Decode(DecodeArgs {
+                model,
+                prompt,
+                max_tokens,
+                warmup,
+                graph,
+                verify_graph,
+                mtp_draft,
+                vram_gib,
+                kv_dtype,
+                force_cpu,
+            }))
+        }
+        "te-parity" => {
+            let mut model: Option<String> = None;
+            let mut prompt = "A cinematic photograph of a cozy mountain cabin at dusk.".to_owned();
+            let mut reference_bin: Option<PathBuf> = None;
+            let mut dump_bin: Option<PathBuf> = None;
+            let mut layer_indices = vec![-2isize, -1isize];
+            let mut vram_gib: Option<f64> = None;
+            let mut force_cpu = false;
+
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--model" => model = Some(next_val(args, &mut i, "--model")?.to_owned()),
+                    "--prompt" => prompt = next_val(args, &mut i, "--prompt")?.to_owned(),
+                    "--reference-bin" => {
+                        reference_bin = Some(PathBuf::from(next_val(args, &mut i, "--reference-bin")?));
+                    }
+                    "--dump-bin" => {
+                        dump_bin = Some(PathBuf::from(next_val(args, &mut i, "--dump-bin")?));
+                    }
+                    "--layer-indices" => {
+                        let v = next_val(args, &mut i, "--layer-indices")?;
+                        layer_indices = parse_layer_indices(v)?;
+                    }
+                    "--vram-gib" => {
+                        let v = next_val(args, &mut i, "--vram-gib")?;
+                        let parsed = v
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid --vram-gib {v:?}"))?;
+                        if !(parsed.is_finite() && parsed > 0.0) {
+                            return Err("--vram-gib must be a positive finite number".into());
+                        }
+                        vram_gib = Some(parsed);
+                    }
+                    "--cpu" => force_cpu = true,
+                    other => return Err(format!("unknown te-parity argument: {other:?}")),
+                }
+                i += 1;
+            }
+            let model =
+                model.ok_or_else(|| "te-parity requires --model <path|synthetic:arch>".to_owned())?;
+            Ok(Command::TeParity(TeParityArgs {
+                model,
+                prompt,
+                reference_bin,
+                dump_bin,
+                layer_indices,
+                vram_gib,
+                force_cpu,
+            }))
+        }
+        other => Err(format!(
+            "unknown subcommand {other:?} (expected `decode` or `te-parity`)"
+        )),
+    }
+}
+
+// ============================================================================
+// 2. Numerical Parity Helpers (Exact f64 Cosine Similarity & Max Abs Diff)
+// ============================================================================
+
+fn compute_parity_metrics(actual: &[f32], reference: &[f32]) -> Result<(f64, f32)> {
+    if actual.len() != reference.len() {
+        return Err(Error::Config(format!(
+            "TE parity length mismatch: actual={} floats, reference={} floats",
+            actual.len(),
+            reference.len()
+        )));
+    }
+    if actual.is_empty() {
+        return Ok((1.0, 0.0));
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    let mut max_diff = 0.0_f32;
+    for (&a, &b) in actual.iter().zip(reference.iter()) {
+        let af = f64::from(a);
+        let bf = f64::from(b);
+        dot += af * bf;
+        norm_a += af * af;
+        norm_b += bf * bf;
+        let diff = (a - b).abs();
+        if diff > max_diff {
+            max_diff = diff;
+        }
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    let cos = if denom > 0.0 { dot / denom } else { 1.0 };
+    Ok((cos, max_diff))
+}
+
+fn read_f32_bin(path: &Path) -> Result<Vec<f32>> {
+    let bytes = fs::read(path).map_err(Error::Io)?;
+    if !bytes.len().is_multiple_of(4) {
+        return Err(Error::Config(format!(
+            "reference f32 bin '{}' has {} bytes (not a multiple of 4)",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
+    }
+    Ok(out)
+}
+
+fn write_f32_bin(path: &Path, vals: &[f32]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(path, bytes).map_err(Error::Io)
+}
+
+// ============================================================================
+// 3. Pure-Rust GGUF v2/v3 Reader (Zero Python, Zero Transcoding -> GgmlWeightBank)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum GgufValue {
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    F32(f32),
+    Str(String),
+    StrArray(Vec<String>),
+    Other,
+}
+
+impl GgufValue {
+    fn as_usize(&self) -> Option<usize> {
+        match *self {
+            Self::U32(v) => Some(v as usize),
+            Self::I32(v) if v >= 0 => Some(v as usize),
+            Self::U64(v) => usize::try_from(v).ok(),
+            Self::I64(v) if v >= 0 => usize::try_from(v as u64).ok(),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::F32(v) => Some(f64::from(v)),
+            Self::U32(v) => Some(f64::from(v)),
+            Self::I32(v) => Some(f64::from(v)),
+            Self::U64(v) => Some(v as f64),
+            Self::I64(v) => Some(v as f64),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+struct GgufTensorMeta {
+    name: String,
+    dims_ggml: Vec<usize>,
+    ggml_type: i32,
+    offset: u64,
+}
+
+fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+fn read_u16<R: Read>(r: &mut R) -> io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+fn read_gguf_str<R: Read>(r: &mut R) -> io::Result<String> {
+    let len = usize::try_from(read_u64(r)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "GGUF string length overflow"))?;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn skip_gguf_scalar<R: Read>(r: &mut R, vtype: u32) -> io::Result<()> {
+    match vtype {
+        0 | 1 | 7 => {
+            let _ = read_u8(r)?;
+        }
+        2 | 3 => {
+            let _ = read_u16(r)?;
+        }
+        4..=6 => {
+            let _ = read_u32(r)?;
+        }
+        10..=12 => {
+            let _ = read_u64(r)?;
+        }
+        8 => {
+            let _ = read_gguf_str(r)?;
+        }
+        9 => {
+            let elem_type = read_u32(r)?;
+            let count = read_u64(r)?;
+            for _ in 0..count {
+                skip_gguf_scalar(r, elem_type)?;
+            }
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown GGUF value type {other}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_str_array: bool) -> io::Result<GgufValue> {
+    match vtype {
+        0 => Ok(GgufValue::U32(u32::from(read_u8(r)?))),
+        1 => Ok(GgufValue::I32(i32::from(read_u8(r)? as i8))),
+        2 => Ok(GgufValue::U32(u32::from(read_u16(r)?))),
+        3 => Ok(GgufValue::I32(i32::from(read_u16(r)? as i16))),
+        4 => Ok(GgufValue::U32(read_u32(r)?)),
+        5 => Ok(GgufValue::I32(read_u32(r)? as i32)),
+        6 => Ok(GgufValue::F32(f32::from_bits(read_u32(r)?))),
+        7 => {
+            let _ = read_u8(r)?;
+            Ok(GgufValue::Other)
+        }
+        8 => Ok(GgufValue::Str(read_gguf_str(r)?)),
+        10 => Ok(GgufValue::U64(read_u64(r)?)),
+        11 => Ok(GgufValue::I64(read_u64(r)? as i64)),
+        12 => Ok(GgufValue::F32(f64::from_bits(read_u64(r)?) as f32)),
+        9 => {
+            let elem_type = read_u32(r)?;
+            let count = read_u64(r)?;
+            if keep_str_array && elem_type == 8 {
+                let mut arr = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    arr.push(read_gguf_str(r)?);
+                }
+                Ok(GgufValue::StrArray(arr))
+            } else {
+                for _ in 0..count {
+                    skip_gguf_scalar(r, elem_type)?;
+                }
+                Ok(GgufValue::Other)
+            }
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown GGUF value type {other}"),
+        )),
+    }
+}
+
+fn map_gguf_tensor_name(name: &str) -> String {
+    match name {
+        "token_embd.weight" => return "model.embed_tokens.weight".to_owned(),
+        "output_norm.weight" => return "model.norm.weight".to_owned(),
+        "output.weight" => return "lm_head.weight".to_owned(),
+        _ => {}
+    }
+    if let Some(rest) = name.strip_prefix("blk.")
+        && let Some((idx, tail)) = rest.split_once('.')
+    {
+        let mapped = match tail {
+            "attn_norm.weight" => "input_layernorm.weight",
+            "ffn_norm.weight" => "post_attention_layernorm.weight",
+            "post_attention_norm.weight" => "post_attention_layernorm.weight",
+            "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
+            "attn_q.weight" => "self_attn.q_proj.weight",
+            "attn_q.bias" => "self_attn.q_proj.bias",
+            "attn_k.weight" => "self_attn.k_proj.weight",
+            "attn_k.bias" => "self_attn.k_proj.bias",
+            "attn_v.weight" => "self_attn.v_proj.weight",
+            "attn_v.bias" => "self_attn.v_proj.bias",
+            "attn_output.weight" => "self_attn.o_proj.weight",
+            "attn_q_norm.weight" => "self_attn.q_norm.weight",
+            "attn_k_norm.weight" => "self_attn.k_norm.weight",
+            "ffn_gate.weight" => "mlp.gate_proj.weight",
+            "ffn_up.weight" => "mlp.up_proj.weight",
+            "ffn_down.weight" => "mlp.down_proj.weight",
+            "ffn_gate_inp.weight" => "mlp.gate.weight",
+            "ffn_gate_exps.weight" => "mlp.experts.gate_proj.weight",
+            "ffn_up_exps.weight" => "mlp.experts.up_proj.weight",
+            "ffn_down_exps.weight" => "mlp.experts.down_proj.weight",
+            "ffn_gate_shexp.weight" => "mlp.shared_expert.gate_proj.weight",
+            "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
+            "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight",
+            "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
+            "attn_qkv.weight" => "linear_attn.in_proj_qkv.weight",
+            "attn_gate.weight" => "linear_attn.in_proj_z.weight",
+            "ssm_alpha.weight" => "linear_attn.in_proj_a.weight",
+            "ssm_beta.weight" => "linear_attn.in_proj_b.weight",
+            "ssm_a" => "linear_attn.A_log",
+            "ssm_dt.bias" => "linear_attn.dt_bias",
+            "ssm_conv1d.weight" => "linear_attn.conv1d.weight",
+            "ssm_norm.weight" => "linear_attn.norm.weight",
+            "ssm_out.weight" => "linear_attn.out_proj.weight",
+            other => other,
+        };
+        return format!("model.layers.{idx}.{mapped}");
+    }
+    name.to_owned()
+}
+
+fn qwen_config_from_gguf_kv(
+    kv: &BTreeMap<String, GgufValue>,
+    tensors: &[GgufTensorMeta],
+) -> Result<QwenLmConfig> {
+    let arch_str = kv
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .unwrap_or("qwen3");
+    let get_u = |suffix: &str| -> Option<usize> {
+        kv.get(&format!("{arch_str}.{suffix}")).and_then(GgufValue::as_usize)
+    };
+    let get_f = |suffix: &str| -> Option<f64> {
+        kv.get(&format!("{arch_str}.{suffix}")).and_then(GgufValue::as_f64)
+    };
+
+    let num_hidden_layers = get_u("block_count")
+        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.block_count")))?;
+    let hidden_size = get_u("embedding_length")
+        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.embedding_length")))?;
+    let num_attention_heads = get_u("attention.head_count")
+        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.attention.head_count")))?;
+    let num_key_value_heads = get_u("attention.head_count_kv").unwrap_or(num_attention_heads);
+    let head_dim = get_u("attention.key_length").unwrap_or(hidden_size / num_attention_heads);
+    let intermediate_size = get_u("feed_forward_length").unwrap_or(hidden_size * 4);
+    let max_position_embeddings = get_u("context_length").unwrap_or(32768);
+    let rope_theta = get_f("rope.freq_base").unwrap_or(1_000_000.0);
+    let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
+    let vocab_size = kv
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| match v {
+            GgufValue::StrArray(a) => Some(a.len()),
+            _ => None,
+        })
+        .or_else(|| {
+            tensors
+                .iter()
+                .find(|t| t.name == "token_embd.weight")
+                .and_then(|t| t.dims_ggml.get(1).copied())
+        })
+        .ok_or_else(|| Error::Config("GGUF missing vocab_size".into()))?;
+
+    let has_lm_head = tensors.iter().any(|t| t.name == "output.weight");
+    let has_q_norm = tensors.iter().any(|t| t.name.ends_with(".attn_q_norm.weight"));
+    let has_q_bias = tensors.iter().any(|t| t.name.ends_with(".attn_q.bias"));
+    let has_gdn = tensors.iter().any(|t| t.name.ends_with(".ssm_conv1d.weight"));
+    let num_experts = get_u("expert_count").unwrap_or(0);
+    let top_k = get_u("expert_used_count").unwrap_or(0);
+    let expert_inter = get_u("expert_feed_forward_length").unwrap_or(intermediate_size);
+    let shared_inter = get_u("expert_shared_feed_forward_length");
+
+    let arch = if has_gdn && num_experts > 0 {
+        QwenArch::Qwen35Moe
+    } else if has_gdn {
+        QwenArch::Qwen35
+    } else if arch_str.starts_with("gemma") {
+        QwenArch::Gemma4
+    } else if arch_str.contains("mistral") {
+        QwenArch::Mistral3
+    } else {
+        QwenArch::Qwen3
+    };
+
+    let output_gated = tensors
+        .iter()
+        .find(|t| t.name.ends_with(".attn_q.weight"))
+        .is_some_and(|t| t.dims_ggml.get(1).copied() == Some(num_attention_heads * head_dim * 2));
+
+    let ssm_conv_k = get_u("ssm.conv_kernel").unwrap_or(4);
+    let ssm_state_size = get_u("ssm.state_size").unwrap_or(128);
+    let ssm_group_count = get_u("ssm.group_count").unwrap_or(16);
+    let ssm_time_step_rank = get_u("ssm.time_step_rank").unwrap_or(32);
+    let ssm_inner_size = get_u("ssm.inner_size").unwrap_or(ssm_time_step_rank * ssm_state_size);
+    let v_head_dim = ssm_inner_size / ssm_time_step_rank.max(1);
+
+    let mut layer_attention = Vec::with_capacity(num_hidden_layers);
+    let mut layer_ffn = Vec::with_capacity(num_hidden_layers);
+    for i in 0..num_hidden_layers {
+        let is_gdn = tensors
+            .iter()
+            .any(|t| t.name == format!("blk.{i}.ssm_conv1d.weight"));
+        if is_gdn {
+            layer_attention.push(LayerAttentionKind::GatedDeltaNet {
+                num_k_heads: ssm_group_count,
+                num_v_heads: ssm_time_step_rank,
+                key_head_dim: ssm_state_size,
+                value_head_dim: v_head_dim,
+                conv_kernel_size: ssm_conv_k,
+            });
+        } else {
+            layer_attention.push(LayerAttentionKind::FullAttention {
+                head_dim,
+                num_kv_heads: num_key_value_heads,
+                sliding_window: None,
+                rope_theta,
+                rotary_dim: get_u("rope.dimension_count").unwrap_or(head_dim),
+                proportional_rope: false,
+                shared_kv_source_layer: None,
+            });
+        }
+        let is_moe = num_experts > 0
+            && tensors
+                .iter()
+                .any(|t| t.name == format!("blk.{i}.ffn_gate_exps.weight"));
+        if is_moe {
+            layer_ffn.push(LayerFfnKind::MoeSwiGlu {
+                num_experts,
+                top_k: top_k.max(1),
+                expert_intermediate_size: expert_inter,
+                shared_expert_intermediate_size: shared_inter,
+            });
+        } else {
+            layer_ffn.push(LayerFfnKind::DenseSwiGlu { intermediate_size });
+        }
+    }
+
+    let mut cfg = QwenLmConfig::tiny_for_arch(arch);
+    cfg.arch = arch;
+    cfg.vocab_size = vocab_size;
+    cfg.hidden_size = hidden_size;
+    cfg.intermediate_size = intermediate_size;
+    cfg.num_hidden_layers = num_hidden_layers;
+    cfg.num_attention_heads = num_attention_heads;
+    cfg.num_key_value_heads = num_key_value_heads;
+    cfg.head_dim = head_dim;
+    cfg.rms_norm_eps = rms_norm_eps;
+    cfg.rope_theta = rope_theta;
+    cfg.max_position_embeddings = max_position_embeddings;
+    cfg.has_lm_head = has_lm_head;
+    cfg.use_qkv_bias = has_q_bias;
+    cfg.use_qk_norm = has_q_norm;
+    cfg.output_gated_attention = output_gated;
+    cfg.zero_centered_rmsnorm = matches!(arch, QwenArch::Qwen35 | QwenArch::Qwen35Moe);
+    cfg.layer_attention = layer_attention;
+    cfg.layer_ffn = layer_ffn;
+    cfg.ple = None;
+    cfg.mtp = None;
+    cfg.vision = None;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn load_from_gguf(
+    ctx: &StepCtx,
+    gguf_path: &Path,
+) -> Result<(QwenLmModel, GgmlWeightBank, Option<Vec<String>>)> {
+    let file = File::open(gguf_path).map_err(Error::Io)?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(Error::Io)?;
+    if &magic != b"GGUF" {
+        return Err(Error::Weights(format!(
+            "'{}' is not a GGUF file (bad magic)",
+            gguf_path.display()
+        )));
+    }
+    let version = read_u32(&mut r).map_err(Error::Io)?;
+    if version != 2 && version != 3 {
+        return Err(Error::Weights(format!("unsupported GGUF version {version}")));
+    }
+    let tensor_count = read_u64(&mut r).map_err(Error::Io)? as usize;
+    let kv_count = read_u64(&mut r).map_err(Error::Io)? as usize;
+
+    let mut kv = BTreeMap::new();
+    for _ in 0..kv_count {
+        let key = read_gguf_str(&mut r).map_err(Error::Io)?;
+        let vtype = read_u32(&mut r).map_err(Error::Io)?;
+        let keep_arr = key == "tokenizer.ggml.tokens";
+        let val = read_gguf_value(&mut r, vtype, keep_arr).map_err(Error::Io)?;
+        kv.insert(key, val);
+    }
+
+    let alignment = kv
+        .get("general.alignment")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(32) as u64;
+
+    let mut metas = Vec::with_capacity(tensor_count);
+    for _ in 0..tensor_count {
+        let name = read_gguf_str(&mut r).map_err(Error::Io)?;
+        let n_dims = read_u32(&mut r).map_err(Error::Io)? as usize;
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(read_u64(&mut r).map_err(Error::Io)? as usize);
+        }
+        let ggml_type = read_u32(&mut r).map_err(Error::Io)? as i32;
+        let offset = read_u64(&mut r).map_err(Error::Io)?;
+        metas.push(GgufTensorMeta {
+            name,
+            dims_ggml: dims,
+            ggml_type,
+            offset,
+        });
+    }
+
+    let pos = r.stream_position().map_err(Error::Io)?;
+    let data_base = pos.div_ceil(alignment) * alignment;
+
+    // Prefer sibling `config.json` if present; otherwise derive `QwenLmConfig` from GGUF KV.
+    let cfg = if let Some(parent) = gguf_path.parent()
+        && parent.join("config.json").is_file()
+    {
+        let raw = fs::read_to_string(parent.join("config.json")).map_err(Error::Io)?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| Error::Config(format!("invalid config.json: {e}")))?;
+        QwenLmConfig::from_hf_json(&val)?
+    } else {
+        qwen_config_from_gguf_kv(&kv, &metas)?
+    };
+
+    let gguf_vocab = kv.get("tokenizer.ggml.tokens").and_then(|v| match v {
+        GgufValue::StrArray(arr) => Some(arr.clone()),
+        _ => None,
+    });
+
+    let mut bank = GgmlWeightBank::new();
+    for meta in &metas {
+        let gtype = GgmlType::from_raw(meta.ggml_type).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "GGUF tensor {:?} uses unsupported ggml_type {}",
+                meta.name, meta.ggml_type
+            ))
+        })?;
+        // Reverse GGML dimension order `[ne0, ne1, ...]` into canonical row-major `[..., ne1, ne0]`.
+        let mut shape = meta.dims_ggml.clone();
+        shape.reverse();
+        let ncols = *shape.last().unwrap_or(&1);
+        let nrows: usize = shape[..shape.len().saturating_sub(1)]
+            .iter()
+            .copied()
+            .product::<usize>()
+            .max(1);
+        let row_bytes = gtype.row_bytes(ncols)?;
+        let data_bytes = nrows * row_bytes;
+        let mut raw = vec![0u8; data_bytes];
+        r.seek(SeekFrom::Start(data_base + meta.offset))
+            .map_err(Error::Io)?;
+        r.read_exact(&mut raw).map_err(Error::Io)?;
+
+        let canonical_key = map_gguf_tensor_name(&meta.name);
+        if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
+            bank.register_ggml_raw(ctx, canonical_key, shape, gtype, &raw)?;
+        } else {
+            let dt = match gtype {
+                GgmlType::F32 => DType::F32,
+                GgmlType::F16 => DType::Fp16,
+                GgmlType::Bf16 => DType::Bf16,
+                GgmlType::F8E4m3 => DType::Fp8E4m3,
+                GgmlType::I32 => DType::I32,
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "GGUF non-matrix tensor {:?} has unsupported dtype {other:?}",
+                        meta.name
+                    )));
+                }
+            };
+            let mut dev = ctx.alloc_persistent(shape.as_slice(), dt)?;
+            let host = Tensor::from_host_bytes(raw, shape.as_slice(), dt)?;
+            copy_into(ctx, &host, &mut dev)?;
+            bank.register_plain_tensor(canonical_key, shape, dev)?;
+        }
+    }
+
+    let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
+    let model = QwenLmModel::load(cfg, &loader)?;
+    Ok((model, bank, gguf_vocab))
+}
+
+// ============================================================================
+// 4. Unified Model Loader (.cozytensors, .gguf, .safetensors, synthetic:<arch>)
+// ============================================================================
+
+struct LoadedBundle {
+    display_name: String,
+    quant: String,
+    model: QwenLmModel,
+    ggml_bank: Option<GgmlWeightBank>,
+    tokenizer: Arc<dyn PromptTokenizer>,
+    hf_tokenizer: Option<Tokenizer>,
+    gguf_vocab: Option<Vec<String>>,
+}
+
+fn wire_dtype_to_strassen(dt: &WireDtype) -> Result<DType> {
+    match dt {
+        WireDtype::F32 => Ok(DType::F32),
+        WireDtype::BF16 => Ok(DType::Bf16),
+        WireDtype::F16 => Ok(DType::Fp16),
+        WireDtype::F8_E4M3 => Ok(DType::Fp8E4m3),
+        WireDtype::I32 => Ok(DType::I32),
+        WireDtype::U8 => Ok(DType::U8),
+        other => Err(Error::Unsupported(format!(
+            "unsupported cozytensors wire dtype {other:?}"
+        ))),
+    }
+}
+
+fn load_from_cozytensors_checkpoint(
+    ctx: &StepCtx,
+    ckpt: &Checkpoint,
+    model_path: &Path,
+) -> Result<(QwenLmModel, GgmlWeightBank, Option<Tokenizer>)> {
+    let header = ckpt.header();
+    // Pick the first text/llm component or the only declared component.
+    let comp = header
+        .components()
+        .iter()
+        .find(|c| {
+            let n = c.name.to_ascii_lowercase();
+            n.contains("llm") || n.contains("text") || n.contains("language") || n == "model"
+        })
+        .or_else(|| header.components().first())
+        .ok_or_else(|| Error::Weights("cozytensors checkpoint contains 0 components".into()))?;
+
+    // Resolve `QwenLmConfig` from sibling `config.json` or component asset `config.json`.
+    let cfg_bytes = if model_path.is_dir() && model_path.join("config.json").is_file() {
+        fs::read(model_path.join("config.json")).map_err(Error::Io)?
+    } else if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
+        bytes
+    } else if let Some(parent) = model_path.parent()
+        && parent.join("config.json").is_file()
+    {
+        fs::read(parent.join("config.json")).map_err(Error::Io)?
+    } else {
+        return Err(Error::Config(format!(
+            "could not locate config.json for cozytensors checkpoint '{}'",
+            model_path.display()
+        )));
+    };
+    let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes)
+        .map_err(|e| Error::Config(format!("invalid config.json: {e}")))?;
+    let cfg = QwenLmConfig::from_hf_json(&cfg_val)?;
+
+    let hf_tok = if model_path.is_dir() && model_path.join("tokenizer.json").is_file() {
+        Tokenizer::from_file(&model_path.join("tokenizer.json")).ok()
+    } else if let Ok(bytes) = ckpt.asset(&comp.name, "tokenizer.json") {
+        Tokenizer::from_json_bytes(&bytes).ok()
+    } else if let Some(parent) = model_path.parent()
+        && parent.join("tokenizer.json").is_file()
+    {
+        Tokenizer::from_file(&parent.join("tokenizer.json")).ok()
+    } else {
+        None
+    };
+
+    // Prefer streaming folder DirectReader when backed by a folder, else Checkpoint::bytes_into!
+    let bank = if model_path.is_dir() {
+        let dir = model_path.to_path_buf();
+        GgmlWeightBank::load_from_cozytensors_header(
+            ctx,
+            header,
+            &comp.name,
+            |chunk_idx| {
+                let sha = &header.chunks[chunk_idx].sha256;
+                Ok(dir.join("chunks").join(sha))
+            },
+            DirectReaderConfig::default(),
+        )?
+    } else {
+        let mut bank = GgmlWeightBank::new();
+        for wire in &comp.tensors {
+            let layout = ExecLayout::validate_canonical(wire)
+                .map_err(|e| Error::Weights(format!("canonical ExecLayout check failed: {e}")))?;
+            let shape: Vec<usize> = wire.shape.iter().map(|&d| d as usize).collect();
+            match layout {
+                ExecLayout::Ggml(_) => {
+                    let placement = ExecLayout::ggml_placement(wire)
+                        .map_err(|e| Error::Weights(e.to_string()))?;
+                    let data_bytes = placement.data_bytes as usize;
+                    let alloc_bytes = placement.alloc_bytes as usize;
+                    let mut buf = vec![0u8; alloc_bytes.max(data_bytes + GGML_MATRIX_ROW_PADDING)];
+                    let Body::Encoded { parts, .. } = &wire.body else {
+                        unreachable!();
+                    };
+                    ckpt.bytes_into(&parts[0].at(), &mut buf[..data_bytes])
+                        .map_err(|e| Error::Weights(format!("cozytensors read failed: {e}")))?;
+                    let gtype = ggml_quant_to_type(placement.quant);
+                    bank.register_ggml_raw(ctx, wire.key.clone(), shape, gtype, &buf[..data_bytes])?;
+                }
+                ExecLayout::Plain(ref wdt) => {
+                    let dt = wire_dtype_to_strassen(wdt)?;
+                    let Body::Data(loc) = &wire.body else {
+                        unreachable!();
+                    };
+                    let mut buf = vec![0u8; loc.length as usize];
+                    ckpt.bytes_into(loc, &mut buf)
+                        .map_err(|e| Error::Weights(format!("cozytensors read failed: {e}")))?;
+                    let mut dev = ctx.alloc_persistent(shape.as_slice(), dt)?;
+                    let host = Tensor::from_host_bytes(buf, shape.as_slice(), dt)?;
+                    copy_into(ctx, &host, &mut dev)?;
+                    bank.register_plain_tensor(wire.key.clone(), shape, dev)?;
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "portable cozytensors tensor {:?} has unsupported layout {other:?}",
+                        wire.key
+                    )));
+                }
+            }
+        }
+        bank
+    };
+
+    let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
+    let model = QwenLmModel::load(cfg, &loader)?;
+    Ok((model, bank, hf_tok))
+}
+
+fn parse_synthetic_arch(tag: &str) -> Result<QwenArch> {
+    match tag.to_ascii_lowercase().as_str() {
+        "qwen3" => Ok(QwenArch::Qwen3),
+        "qwen25-vl" | "qwen2.5-vl" => Ok(QwenArch::Qwen25Vl),
+        "qwen3-vl" => Ok(QwenArch::Qwen3Vl),
+        "qwen35" | "qwen3.5" => Ok(QwenArch::Qwen35),
+        "qwen35-moe" | "qwen3.5-moe" => Ok(QwenArch::Qwen35Moe),
+        "qwen4" | "qwen4exp" => Ok(QwenArch::Qwen4Exp),
+        "mistral3" => Ok(QwenArch::Mistral3),
+        "gemma4" => Ok(QwenArch::Gemma4),
+        other => Err(Error::Config(format!(
+            "unknown synthetic arch {other:?} (expected qwen3, qwen35, qwen35-moe, qwen4exp, mistral3, gemma4)"
+        ))),
+    }
+}
+
+fn load_model_bundle(
+    engine: &Arc<Engine>,
+    ctx: &StepCtx,
+    model_spec: &str,
+) -> Result<LoadedBundle> {
+    if let Some(arch_tag) = model_spec.strip_prefix("synthetic:") {
+        let arch = parse_synthetic_arch(arch_tag)?;
+        let cfg = QwenLmConfig::tiny_for_arch(arch);
+        let vocab = cfg.vocab_size;
+        let loader = WeightLoader::synthetic_on(Arc::clone(engine), QuantLane::Bf16, 42);
+        let model = loader.pinned_group("qwen_lm", |g| QwenLmModel::load(cfg, g))?.into_inner();
+        let tok: Arc<dyn PromptTokenizer> = Arc::new(DeterministicHashTokenizer::new(vocab));
+        return Ok(LoadedBundle {
+            display_name: model_spec.to_owned(),
+            quant: "bf16_synthetic".to_owned(),
+            model,
+            ggml_bank: None,
+            tokenizer: tok,
+            hf_tokenizer: None,
+            gguf_vocab: None,
+        });
+    }
+
+    let path = Path::new(model_spec);
+    if !path.exists() {
+        return Err(Error::Config(format!(
+            "model path does not exist: '{}'",
+            path.display()
+        )));
+    }
+
+    // 1. Direct `.gguf` file or directory containing a `.gguf` file.
+    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+        let (model, bank, gguf_vocab) = load_from_gguf(ctx, path)?;
+        let hf_tok = path
+            .parent()
+            .map(|p| p.join("tokenizer.json"))
+            .filter(|p| p.is_file())
+            .and_then(|p| Tokenizer::from_file(&p).ok());
+        let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
+            Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
+            None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
+        };
+        let quant = bank.quant_summary();
+        return Ok(LoadedBundle {
+            display_name: path
+                .file_name()
+                .map_or_else(|| model_spec.to_owned(), |s| s.to_string_lossy().into_owned()),
+            quant,
+            model,
+            ggml_bank: Some(bank),
+            tokenizer,
+            hf_tokenizer: hf_tok,
+            gguf_vocab,
+        });
+    }
+
+    // 2. Portable `.cozytensors` file.
+    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cozytensors") {
+        let ckpt = Checkpoint::open_file(path)
+            .map_err(|e| Error::Weights(format!("open portable cozytensors failed: {e}")))?;
+        let (model, bank, hf_tok) = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
+        let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
+            Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
+            None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
+        };
+        let quant = bank.quant_summary();
+        return Ok(LoadedBundle {
+            display_name: path
+                .file_name()
+                .map_or_else(|| model_spec.to_owned(), |s| s.to_string_lossy().into_owned()),
+            quant,
+            model,
+            ggml_bank: Some(bank),
+            tokenizer,
+            hf_tokenizer: hf_tok,
+            gguf_vocab: None,
+        });
+    }
+
+    // 3. Directory: check `.cozytensors` folder, then `.gguf`, then `.safetensors`.
+    if path.is_dir() {
+        if let Ok(ckpt) = Checkpoint::open_folder(path, None) {
+            let (model, bank, hf_tok) = load_from_cozytensors_checkpoint(ctx, &ckpt, path)?;
+            let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
+                Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
+                None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
+            };
+            let quant = bank.quant_summary();
+            return Ok(LoadedBundle {
+                display_name: path
+                    .file_name()
+                    .map_or_else(|| model_spec.to_owned(), |s| s.to_string_lossy().into_owned()),
+                quant,
+                model,
+                ggml_bank: Some(bank),
+                tokenizer,
+                hf_tokenizer: hf_tok,
+                gguf_vocab: None,
+            });
+        }
+
+        let mut ggufs = Vec::new();
+        let mut safetensors = Vec::new();
+        for entry in fs::read_dir(path).map_err(Error::Io)? {
+            let p = entry.map_err(Error::Io)?.path();
+            if p.is_file() {
+                match p.extension().and_then(|e| e.to_str()) {
+                    Some("gguf") => ggufs.push(p),
+                    Some("safetensors") => safetensors.push(p),
+                    _ => {}
+                }
+            }
+        }
+        ggufs.sort();
+        safetensors.sort();
+
+        if let Some(gguf_file) = ggufs.first() {
+            let (model, bank, gguf_vocab) = load_from_gguf(ctx, gguf_file)?;
+            let hf_tok = path
+                .join("tokenizer.json")
+                .is_file()
+                .then(|| Tokenizer::from_file(&path.join("tokenizer.json")).ok())
+                .flatten();
+            let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
+                Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
+                None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
+            };
+            let quant = bank.quant_summary();
+            return Ok(LoadedBundle {
+                display_name: path
+                    .file_name()
+                    .map_or_else(|| model_spec.to_owned(), |s| s.to_string_lossy().into_owned()),
+                quant,
+                model,
+                ggml_bank: Some(bank),
+                tokenizer,
+                hf_tokenizer: hf_tok,
+                gguf_vocab,
+            });
+        }
+
+        if !safetensors.is_empty() {
+            let cfg_raw = fs::read_to_string(path.join("config.json")).map_err(Error::Io)?;
+            let cfg_val: serde_json::Value = serde_json::from_str(&cfg_raw)
+                .map_err(|e| Error::Config(format!("invalid config.json: {e}")))?;
+            let cfg = QwenLmConfig::from_hf_json(&cfg_val)?;
+            let loader = WeightLoader::from_safetensors_files(Arc::clone(engine), &safetensors)?;
+            let model = loader
+                .pinned_group("qwen_lm", |g| QwenLmModel::load(cfg, g))?
+                .into_inner();
+            let hf_tok = path
+                .join("tokenizer.json")
+                .is_file()
+                .then(|| Tokenizer::from_file(&path.join("tokenizer.json")).ok())
+                .flatten();
+            let tokenizer: Arc<dyn PromptTokenizer> = match hf_tok.clone() {
+                Some(t) => Arc::new(StrassenTokenizerAdapter::new(t, EncodeOptions::default())),
+                None => Arc::new(DeterministicHashTokenizer::new(model.config.vocab_size)),
+            };
+            return Ok(LoadedBundle {
+                display_name: path
+                    .file_name()
+                    .map_or_else(|| model_spec.to_owned(), |s| s.to_string_lossy().into_owned()),
+                quant: "bf16".to_owned(),
+                model,
+                ggml_bank: None,
+                tokenizer,
+                hf_tokenizer: hf_tok,
+                gguf_vocab: None,
+            });
+        }
+    }
+
+    Err(Error::Config(format!(
+        "could not recognize model format at '{}' (expected .cozytensors, .gguf, .safetensors dir, or synthetic:<arch>)",
+        path.display()
+    )))
+}
+
+// ============================================================================
+// 5. Engine Init, Decode Benchmark & TE Parity Runners
+// ============================================================================
+
+fn build_engine(vram_gib: Option<f64>, force_cpu: bool) -> Result<(Arc<Engine>, String)> {
+    let budget_bytes = vram_gib.map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
+    #[cfg(feature = "cuda")]
+    if !force_cpu {
+        let mut cfg = EngineConfig::new();
+        cfg.vram_budget_bytes = budget_bytes;
+        let engine = Engine::cuda(cfg)?;
+        let dev_name = format!(
+            "cuda:{} ({:?}, {} SMs)",
+            engine.device_ordinal(),
+            engine.arch(),
+            engine.sm_count()
+        );
+        return Ok((engine, dev_name));
+    }
+    let _ = force_cpu;
+    let engine = match budget_bytes {
+        Some(b) => Engine::cpu_with_vram_budget(SmArch::Sm120, b),
+        None => Engine::cpu(SmArch::Sm120),
+    };
+    Ok((engine, "cpu".to_owned()))
+}
+
+fn sample_used_vram_mib(engine: &Engine, fallback_bytes: usize) -> f64 {
+    if let Some((free, total)) = engine.mem_info() {
+        return total.saturating_sub(free) as f64 / (1024.0 * 1024.0);
+    }
+    fallback_bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn decode_token_ids(
+    ids: &[u32],
+    hf_tok: Option<&Tokenizer>,
+    gguf_vocab: Option<&[String]>,
+) -> String {
+    if let Some(tok) = hf_tok {
+        return tok.decode(ids, true);
+    }
+    if let Some(vocab) = gguf_vocab {
+        let mut s = String::new();
+        for &id in ids {
+            if let Some(piece) = vocab.get(id as usize) {
+                s.push_str(&piece.replace(['\u{2581}', '\u{0120}'], " "));
+            }
+        }
+        return s;
+    }
+    ids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
+    let (engine, device_label) = build_engine(args.vram_gib, args.force_cpu)?;
+    let scratch_bytes = 64 * 1024 * 1024;
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
+    let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
+
+    let tokenized = bundle.tokenizer.tokenize(&args.prompt, 4096)?;
+    let prompt_tokens = tokenized.input_ids;
+    let step_mode = if args.mtp_draft > 0 {
+        DecodeStepMode::HostSyncMtp {
+            draft_len: args.mtp_draft,
+        }
+    } else {
+        DecodeStepMode::SingleStepOverlap
+    };
+    let max_seq_len = (prompt_tokens.len() + args.warmup + args.max_tokens + 64).max(128);
+    let bank_ref = bundle.ggml_bank.as_ref();
+
+    // Optional eager-vs-graphed bit-equivalence / max-abs-diff check!
+    let graph_max_abs_diff = if args.verify_graph {
+        let verify_steps = args.max_tokens.clamp(1, 4).max(3);
+        let mut s_eager = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "verify-eager",
+            101,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            max_seq_len,
+            None,
+            false,
+        )?;
+        let mut s_graph = QwenDecodeSession::new(
+            &ctx,
+            &bundle.model,
+            "verify-graph",
+            102,
+            DecodeStepMode::SingleStepOverlap,
+            args.kv_dtype,
+            max_seq_len,
+            None,
+            true,
+        )?;
+        let mut logits_e = s_eager.prefill_prompt(&ctx, &bundle.model, bank_ref, &prompt_tokens)?;
+        let mut logits_g = s_graph.prefill_prompt(&ctx, &bundle.model, bank_ref, &prompt_tokens)?;
+        let mut max_diff = 0.0_f32;
+        for (&a, &b) in logits_e.iter().zip(logits_g.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        let greedy = SamplingParams::default();
+        for _ in 0..verify_steps {
+            let (_, next_e) = s_eager.step_from_logits(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &logits_e,
+                greedy,
+                None,
+                None,
+            )?;
+            let (_, next_g) = s_graph.step_from_logits(
+                &mut ctx,
+                &bundle.model,
+                bank_ref,
+                &logits_g,
+                greedy,
+                None,
+                None,
+            )?;
+            for (&a, &b) in next_e.iter().zip(next_g.iter()) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            logits_e = next_e;
+            logits_g = next_g;
+        }
+        Some(max_diff)
+    } else {
+        None
+    };
+
+    let mut session = QwenDecodeSession::new(
+        &ctx,
+        &bundle.model,
+        "bench-main",
+        1,
+        step_mode,
+        args.kv_dtype,
+        max_seq_len,
+        None,
+        args.graph,
+    )?;
+
+    let fallback_mem = bundle
+        .ggml_bank
+        .as_ref()
+        .map_or(0, GgmlWeightBank::total_device_bytes)
+        + session.kv_cache.plan().total_payload_bytes
+        + scratch_bytes;
+
+    let mut peak_vram_mib = sample_used_vram_mib(&engine, fallback_mem);
+
+    // Measure prefill / TTFT!
+    engine.sync_compute()?;
+    let t_prefill = Instant::now();
+    let mut cur_logits = session.prefill_prompt(&ctx, &bundle.model, bank_ref, &prompt_tokens)?;
+    engine.sync_compute()?;
+    let prefill_s = t_prefill.elapsed().as_secs_f64().max(1e-9);
+    let ttft_ms = prefill_s * 1000.0;
+    let prefill_tok_s = (prompt_tokens.len() as f64) / prefill_s;
+    peak_vram_mib = peak_vram_mib.max(sample_used_vram_mib(&engine, fallback_mem));
+
+    let params = SamplingParams::default();
+    let mut warmup_done = 0usize;
+    while warmup_done < args.warmup {
+        let (summary, next_logits) = session.step_from_logits(
+            &mut ctx,
+            &bundle.model,
+            bank_ref,
+            &cur_logits,
+            params,
+            None,
+            None,
+        )?;
+        warmup_done += summary.committed_tokens.len().max(1);
+        cur_logits = next_logits;
+    }
+
+    // Measure steady-state decode!
+    engine.sync_compute()?;
+    let t_decode = Instant::now();
+    let mut generated = Vec::with_capacity(args.max_tokens);
+    while generated.len() < args.max_tokens {
+        let (summary, next_logits) = session.step_from_logits(
+            &mut ctx,
+            &bundle.model,
+            bank_ref,
+            &cur_logits,
+            params,
+            None,
+            None,
+        )?;
+        generated.extend_from_slice(&summary.committed_tokens);
+        cur_logits = next_logits;
+    }
+    engine.sync_compute()?;
+    let decode_s = t_decode.elapsed().as_secs_f64().max(1e-9);
+    peak_vram_mib = peak_vram_mib.max(sample_used_vram_mib(&engine, fallback_mem));
+
+    let measured_toks = generated.len().max(1) as f64;
+    let decode_tok_s = measured_toks / decode_s;
+    let decode_ms_per_tok = (decode_s * 1000.0) / measured_toks;
+    let stats = session.graph_cache.stats();
+    let output_text = decode_token_ids(
+        &generated,
+        bundle.hf_tokenizer.as_ref(),
+        bundle.gguf_vocab.as_deref(),
+    );
+
+    Ok(DecodeReport {
+        model: bundle.display_name,
+        quant: bundle.quant,
+        device: device_label,
+        prefill_tok_s,
+        ttft_ms,
+        decode_tok_s,
+        decode_ms_per_tok,
+        graph_captures: stats.step.captures,
+        graph_replays: stats.step.replays,
+        graph_segments: stats.max_captured_segments,
+        graph_has_eager_segments: stats.any_eager_segments,
+        graph_max_abs_diff,
+        peak_vram_mib,
+        output_text,
+    })
+}
+
+fn run_te_parity(args: &TeParityArgs) -> Result<TeParityReport> {
+    let (engine, device_label) = build_engine(args.vram_gib, args.force_cpu)?;
+    let scratch_bytes = 64 * 1024 * 1024;
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
+    let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
+
+    let te_cfg = NativeTextEncoderConfig {
+        chat_template: ChatTemplateMode::Raw,
+        include_pooled_last_token: false,
+        scratch_capacity_bytes: scratch_bytes,
+        ..NativeTextEncoderConfig::default()
+    };
+    let mut svc = NativeTextEncoderService::new(
+        Arc::clone(&engine),
+        Arc::new(bundle.model),
+        Arc::clone(&bundle.tokenizer),
+        te_cfg,
+    );
+    if let Some(bank) = bundle.ggml_bank {
+        svc = svc.with_ggml_weights(Arc::new(bank));
+    }
+
+    let layers_i32: Vec<i32> = args
+        .layer_indices
+        .iter()
+        .map(|&idx| {
+            i32::try_from(idx)
+                .map_err(|_| Error::Config(format!("layer index {idx} overflows i32")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let req = TextEncodeRequest::new(args.prompt.clone(), 512).with_layer_indices(layers_i32);
+    engine.sync_compute()?;
+    let t0 = Instant::now();
+    let out = svc
+        .encode(&req)
+        .map_err(|e| Error::TextEncoder(format!("NativeTextEncoderService::encode failed: {e}")))?;
+    engine.sync_compute()?;
+    let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let shape = out.shape.to_vec();
+    let token_count = out.token_count;
+    let hidden_f32 = out.hidden_states;
+
+    let dumped_bin = if let Some(ref dump_path) = args.dump_bin {
+        write_f32_bin(dump_path, &hidden_f32)?;
+        Some(dump_path.display().to_string())
+    } else {
+        None
+    };
+
+    let (cosine_similarity, max_abs_diff, reference_len) =
+        if let Some(ref ref_path) = args.reference_bin {
+            let ref_f32 = read_f32_bin(ref_path)?;
+            let (cos, diff) = compute_parity_metrics(&hidden_f32, &ref_f32)?;
+            (Some(cos), Some(diff), Some(ref_f32.len()))
+        } else {
+            (None, None, None)
+        };
+
+    Ok(TeParityReport {
+        model: bundle.display_name,
+        quant: bundle.quant,
+        device: device_label,
+        encode_ms,
+        token_count,
+        shape,
+        layer_indices: args.layer_indices.clone(),
+        cosine_similarity,
+        max_abs_diff,
+        reference_len,
+        dumped_bin,
+    })
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse_args(&raw_args) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match cmd {
+        Command::Decode(args) => run_decode(&args).and_then(|rep| {
+            serde_json::to_string_pretty(&rep)
+                .map_err(|e| Error::Runtime(format!("JSON encode failed: {e}")))
+        }),
+        Command::TeParity(args) => run_te_parity(&args).and_then(|rep| {
+            serde_json::to_string_pretty(&rep)
+                .map_err(|e| Error::Runtime(format!("JSON encode failed: {e}")))
+        }),
+    };
+    match result {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|&x| x.to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_parse_decode_all_flags() {
+        let cmd = parse_args(&s(&[
+            "decode",
+            "--model",
+            "/models/qwen3-8b",
+            "--prompt",
+            "Explain CUDA graphs",
+            "--max-tokens",
+            "64",
+            "--warmup",
+            "8",
+            "--graph",
+            "--verify-graph",
+            "--mtp-draft",
+            "4",
+            "--vram-gib",
+            "6.0",
+            "--kv-dtype",
+            "q8_0",
+            "--cpu",
+        ]))
+        .expect("parse decode args");
+
+        assert_eq!(
+            cmd,
+            Command::Decode(DecodeArgs {
+                model: "/models/qwen3-8b".to_owned(),
+                prompt: "Explain CUDA graphs".to_owned(),
+                max_tokens: 64,
+                warmup: 8,
+                graph: true,
+                verify_graph: true,
+                mtp_draft: 4,
+                vram_gib: Some(6.0),
+                kv_dtype: KvDType::Q8_0,
+                force_cpu: true,
+            })
+        );
+    }
+
+    #[test]
+    fn cli_parse_te_parity_all_flags() {
+        let cmd = parse_args(&s(&[
+            "te-parity",
+            "--model",
+            "/models/qwen3-4b.cozytensors",
+            "--prompt",
+            "A misty forest",
+            "--reference-bin",
+            "/tmp/ref.f32",
+            "--dump-bin",
+            "/tmp/out.f32",
+            "--layer-indices",
+            "-3,-2,-1",
+            "--vram-gib",
+            "8",
+        ]))
+        .expect("parse te-parity args");
+
+        assert_eq!(
+            cmd,
+            Command::TeParity(TeParityArgs {
+                model: "/models/qwen3-4b.cozytensors".to_owned(),
+                prompt: "A misty forest".to_owned(),
+                reference_bin: Some(PathBuf::from("/tmp/ref.f32")),
+                dump_bin: Some(PathBuf::from("/tmp/out.f32")),
+                layer_indices: vec![-3, -2, -1],
+                vram_gib: Some(8.0),
+                force_cpu: false,
+            })
+        );
+    }
+
+    #[test]
+    fn cli_parse_rejects_missing_or_invalid_flags() {
+        assert!(parse_args(&s(&[])).is_err());
+        assert!(parse_args(&s(&["decode"])).is_err());
+        assert!(parse_args(&s(&["decode", "--model", "x", "--max-tokens", "0"])).is_err());
+        assert!(parse_args(&s(&["decode", "--model", "x", "--kv-dtype", "int2"])).is_err());
+        assert!(parse_args(&s(&["decode", "--model", "x", "--vram-gib", "-1"])).is_err());
+        assert!(parse_args(&s(&["te-parity", "--model", "x", "--layer-indices", ""])).is_err());
+    }
+
+    #[test]
+    fn parity_metrics_and_json_report_format() {
+        let a = vec![1.0_f32, -2.0, 3.0, 4.0];
+        let (cos_id, diff_id) = compute_parity_metrics(&a, &a).unwrap();
+        assert!((cos_id - 1.0).abs() < 1e-12);
+        assert_eq!(diff_id, 0.0);
+
+        let b = vec![1.0_f32, -2.001, 3.0, 4.002];
+        let (cos_near, diff_near) = compute_parity_metrics(&a, &b).unwrap();
+        assert!(cos_near > 0.999_99);
+        assert!((diff_near - 0.002).abs() < 1e-6);
+
+        // End-to-end synthetic CPU smoke of BOTH `run_decode` and `run_te_parity` + JSON schema!
+        let decode_rep = run_decode(&DecodeArgs {
+            model: "synthetic:qwen3".to_owned(),
+            prompt: "hello bench".to_owned(),
+            max_tokens: 4,
+            warmup: 2,
+            graph: true,
+            verify_graph: true,
+            mtp_draft: 0,
+            vram_gib: Some(6.0),
+            kv_dtype: KvDType::F16,
+            force_cpu: true,
+        })
+        .expect("synthetic decode smoke");
+        let decode_json: serde_json::Value =
+            serde_json::to_value(&decode_rep).expect("serialize decode report");
+        for field in [
+            "model",
+            "quant",
+            "device",
+            "prefill_tok_s",
+            "ttft_ms",
+            "decode_tok_s",
+            "decode_ms_per_tok",
+            "graph_captures",
+            "graph_replays",
+            "graph_segments",
+            "graph_has_eager_segments",
+            "graph_max_abs_diff",
+            "peak_vram_mib",
+            "output_text",
+        ] {
+            assert!(
+                decode_json.get(field).is_some(),
+                "missing decode JSON field {field}"
+            );
+        }
+        assert_eq!(decode_rep.graph_max_abs_diff, Some(0.0));
+        assert_eq!(decode_rep.graph_segments, 1);
+        assert!(!decode_rep.graph_has_eager_segments);
+
+        let te_rep = run_te_parity(&TeParityArgs {
+            model: "synthetic:qwen3".to_owned(),
+            prompt: "a cozy cabin".to_owned(),
+            reference_bin: None,
+            dump_bin: None,
+            layer_indices: vec![-2, -1],
+            vram_gib: Some(6.0),
+            force_cpu: true,
+        })
+        .expect("synthetic te-parity smoke");
+        let te_json: serde_json::Value =
+            serde_json::to_value(&te_rep).expect("serialize te-parity report");
+        for field in [
+            "model",
+            "quant",
+            "device",
+            "encode_ms",
+            "token_count",
+            "shape",
+            "cosine_similarity",
+            "max_abs_diff",
+        ] {
+            assert!(te_json.get(field).is_some(), "missing te JSON field {field}");
+        }
+        assert!(te_rep.token_count >= 1);
+        assert_eq!(te_rep.shape.len(), 3);
+    }
+}

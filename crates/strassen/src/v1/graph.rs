@@ -602,6 +602,31 @@ impl StepGraph {
             .map(|e| e.segments.len())
     }
 
+    /// Whether the captured entry for `(block_id, phase_id)` contains any `no_graph` eager
+    /// break segments (`false` means 100% monolithic single-`CUgraphExec` capture!).
+    pub fn has_eager_segments(&self, block_id: usize, phase_id: u16) -> Option<bool> {
+        self.entries
+            .get(&(block_id, phase_id))
+            .map(|e| e.has_eager_segments)
+    }
+
+    /// Maximum segment count across all currently captured entries (`1` for pure monolithic graphs).
+    pub fn max_captured_segments(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.state == GraphState::Captured)
+            .map(|e| e.segments.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True if ANY captured entry currently contains a `no_graph` eager break segment.
+    pub fn any_eager_segments(&self) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.state == GraphState::Captured && e.has_eager_segments)
+    }
+
     /// Aggregate warmup / capture / replay / invalidation statistics.
     #[inline]
     pub fn stats(&self) -> GraphStats {

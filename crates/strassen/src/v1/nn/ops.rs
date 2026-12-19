@@ -123,17 +123,36 @@ pub fn gelu_tanh(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if x_c.dtype() != DType::Bf16 {
-            return Err(Error::Unsupported(format!(
-                "CUDA nn::gelu_tanh currently requires BF16 (got {})",
-                x_c.dtype()
-            )));
-        }
         let cuda = ctx.engine().cuda_inner()?;
         let x_va = cuda.resolve_va(&x_c)?;
         let out_va = cuda.resolve_va(&out)?;
-        cuda.ops()
-            .gelu_tanh_bf16(x_va, out_va, x_c.numel() as i64, cuda.compute_stream())?;
+        match x_c.dtype() {
+            DType::Bf16 => {
+                cuda.ops()
+                    .gelu_tanh_bf16(x_va, out_va, x_c.numel() as i64, cuda.compute_stream())?;
+            }
+            DType::F32 | DType::Fp16 => {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA nn::gelu_tanh (F32/FP16) requires strassen_conv_vae bundle".into(),
+                    )
+                })?;
+                conv_ops.unary(
+                    x_c.dtype(),
+                    x_va,
+                    out_va,
+                    6,
+                    0.0,
+                    x_c.numel(),
+                    cuda.compute_stream(),
+                )?;
+            }
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA nn::gelu_tanh requires BF16, FP16, or F32 (got {dt})"
+                )));
+            }
+        }
         return Ok(out);
     }
 
@@ -374,28 +393,38 @@ pub fn swiglu_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor>
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if gate_c.dtype() != DType::Bf16 {
-            return Err(Error::Unsupported(format!(
-                "CUDA nn::swiglu_split currently requires BF16 (got {})",
-                gate_c.dtype()
-            )));
+        match gate_c.dtype() {
+            DType::Bf16 => {
+                let cuda = ctx.engine().cuda_inner()?;
+                let gate_va = cuda.resolve_va(&gate_c)?;
+                let up_va = cuda.resolve_va(&up_c)?;
+                let out_va = cuda.resolve_va(&out)?;
+                cuda.ops().silu_mul_bf16(
+                    gate_va,
+                    Some(up_va),
+                    out_va,
+                    rows as i64,
+                    inner as i32,
+                    inner as i64,
+                    inner as i64,
+                    true,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
+            DType::F32 | DType::Fp16 => {
+                let gate_silu = silu(ctx, &gate_c)?;
+                let prod = mul(ctx, &gate_silu, &up_c)?;
+                let mut out_mut = out;
+                copy_into(ctx, &prod, &mut out_mut)?;
+                return Ok(out_mut);
+            }
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA nn::swiglu_split requires BF16, FP16, or F32 (got {dt})"
+                )));
+            }
         }
-        let cuda = ctx.engine().cuda_inner()?;
-        let gate_va = cuda.resolve_va(&gate_c)?;
-        let up_va = cuda.resolve_va(&up_c)?;
-        let out_va = cuda.resolve_va(&out)?;
-        cuda.ops().silu_mul_bf16(
-            gate_va,
-            Some(up_va),
-            out_va,
-            rows as i64,
-            inner as i32,
-            inner as i64,
-            inner as i64,
-            true,
-            cuda.compute_stream(),
-        )?;
-        return Ok(out);
     }
 
     let g_vals = ctx.engine().read_tensor_f32_cpu(&gate_c)?;
@@ -592,21 +621,31 @@ pub fn sigmoid_mul(ctx: &StepCtx, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if x_c.dtype() != DType::Bf16 {
-            return Err(Error::Unsupported(format!(
-                "CUDA nn::sigmoid_mul currently requires BF16 (got {})",
-                x_c.dtype()
-            )));
+        match x_c.dtype() {
+            DType::Bf16 => {
+                let cuda = ctx.engine().cuda_inner()?;
+                cuda.ops().sigmoid_mul_bf16(
+                    cuda.resolve_va(&x_c)?,
+                    cuda.resolve_va(&g_c)?,
+                    cuda.resolve_va(&out)?,
+                    x_c.numel() as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
+            DType::F32 | DType::Fp16 => {
+                let sig = unary(ctx, &g_c, UnaryOp::Sigmoid)?;
+                let prod = mul(ctx, &x_c, &sig)?;
+                let mut out_mut = out;
+                copy_into(ctx, &prod, &mut out_mut)?;
+                return Ok(out_mut);
+            }
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA nn::sigmoid_mul requires BF16, FP16, or F32 (got {dt})"
+                )));
+            }
         }
-        let cuda = ctx.engine().cuda_inner()?;
-        cuda.ops().sigmoid_mul_bf16(
-            cuda.resolve_va(&x_c)?,
-            cuda.resolve_va(&g_c)?,
-            cuda.resolve_va(&out)?,
-            x_c.numel() as i64,
-            cuda.compute_stream(),
-        )?;
-        return Ok(out);
     }
 
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
@@ -4140,6 +4179,18 @@ pub enum UnaryOp {
     Sigmoid,
     TwoSigmoid,
     LeakyRelu(f32),
+    Softplus,
+}
+
+#[inline]
+fn softplus_f32_exact(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
 }
 
 fn erf_f64_exact(x: f64) -> f64 {
@@ -4225,6 +4276,7 @@ pub fn unary(ctx: &StepCtx, x: &Tensor, op: UnaryOp) -> Result<Tensor> {
             UnaryOp::Sigmoid => (2, 0.0),
             UnaryOp::TwoSigmoid => (3, 0.0),
             UnaryOp::LeakyRelu(slope) => (4, slope),
+            UnaryOp::Softplus => (5, 0.0),
         };
         let cuda = ctx.engine().cuda_inner()?;
         let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
@@ -4258,6 +4310,7 @@ pub fn unary(ctx: &StepCtx, x: &Tensor, op: UnaryOp) -> Result<Tensor> {
             .into_iter()
             .map(|v| if v >= 0.0 { v } else { v * slope })
             .collect(),
+        UnaryOp::Softplus => vals.into_iter().map(softplus_f32_exact).collect(),
     };
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
     Ok(out)
@@ -5759,4 +5812,430 @@ pub fn aim_gate_fuse_f32(
     }
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
     Ok(out)
+}
+
+#[inline]
+fn scalar_dtype_tag(dt: DType, name: &str) -> Result<i32> {
+    match dt {
+        DType::F32 => Ok(0),
+        DType::Fp16 => Ok(1),
+        DType::Bf16 => Ok(2),
+        other => Err(Error::Unsupported(format!(
+            "{name} expects F32, FP16, or BF16 (got {other})"
+        ))),
+    }
+}
+
+/// Graph-capturable Gated DeltaNet (GDN) log-decay & optional beta sigmoid
+/// (`strassen_gdn_decay_gate`, `cr-401` M2C):
+/// - `g_out[r, h] = -exp(clamp(a_log[h], -20, 20)) * softplus(a[r, h] + dt_bias[h])`
+/// - if `b_opt` & `beta_out_opt` are `Some`, also writes `beta_out[r, h] = sigmoid(b[r, h])`.
+///
+/// Supports `a_log` and `dt_bias` in `F32`, `Fp16`, or `Bf16` directly on GPU with zero host
+/// round-trips and zero graph breaks.
+pub fn gdn_decay_gate(
+    ctx: &StepCtx,
+    a: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    b_opt: Option<&Tensor>,
+    g_out: &mut Tensor,
+    beta_out_opt: Option<&mut Tensor>,
+) -> Result<()> {
+    a.validate_live()?;
+    a_log.validate_live()?;
+    dt_bias.validate_live()?;
+    g_out.validate_live()?;
+    if a.dtype() != DType::F32 || g_out.dtype() != DType::F32 {
+        return Err(Error::Config(
+            "nn::gdn_decay_gate requires F32 `a` and `g_out`".into(),
+        ));
+    }
+    if b_opt.is_some() != beta_out_opt.is_some() {
+        return Err(Error::Config(
+            "nn::gdn_decay_gate requires `b_opt` and `beta_out_opt` to be both Some or both None"
+                .into(),
+        ));
+    }
+    let a_log_tag = scalar_dtype_tag(a_log.dtype(), "nn::gdn_decay_gate a_log")?;
+    let dt_bias_tag = scalar_dtype_tag(dt_bias.dtype(), "nn::gdn_decay_gate dt_bias")?;
+    let num_v_heads = a_log.numel();
+    if num_v_heads == 0 || dt_bias.numel() != num_v_heads {
+        return Err(Error::Config(format!(
+            "nn::gdn_decay_gate head count mismatch: a_log={}, dt_bias={}",
+            num_v_heads,
+            dt_bias.numel()
+        )));
+    }
+    let total = a.numel();
+    if !total.is_multiple_of(num_v_heads) || g_out.numel() != total {
+        return Err(Error::Config(format!(
+            "nn::gdn_decay_gate shape mismatch: a.numel={total}, g_out.numel={}, num_v_heads={num_v_heads}",
+            g_out.numel()
+        )));
+    }
+    if !g_out.is_contiguous() {
+        return Err(Error::Config(
+            "nn::gdn_decay_gate requires contiguous `g_out`".into(),
+        ));
+    }
+    if let (Some(b), Some(beta_out)) = (b_opt, beta_out_opt.as_ref()) {
+        b.validate_live()?;
+        beta_out.validate_live()?;
+        if b.dtype() != DType::F32
+            || beta_out.dtype() != DType::F32
+            || b.numel() != total
+            || beta_out.numel() != total
+            || !beta_out.is_contiguous()
+        {
+            return Err(Error::Config(
+                "nn::gdn_decay_gate requires contiguous F32 `b` and `beta_out` matching `a.numel()`"
+                    .into(),
+            ));
+        }
+    }
+    if total == 0 {
+        return Ok(());
+    }
+    let rows = total / num_v_heads;
+    let a_c = contiguous(ctx, a)?;
+    let a_log_c = contiguous(ctx, a_log)?;
+    let dt_bias_c = contiguous(ctx, dt_bias)?;
+    let b_c = match b_opt {
+        Some(b) => Some(contiguous(ctx, b)?),
+        None => None,
+    };
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let b_va = match b_c.as_ref() {
+            Some(b) => Some(cuda.resolve_va(b)?),
+            None => None,
+        };
+        let beta_va = match beta_out_opt.as_ref() {
+            Some(bo) => Some(cuda.resolve_va(bo)?),
+            None => None,
+        };
+        return cuda.ops().gdn_decay_gate(
+            cuda.resolve_va(&a_c)?,
+            cuda.resolve_va(&a_log_c)?,
+            cuda.resolve_va(&dt_bias_c)?,
+            b_va,
+            cuda.resolve_va(g_out)?,
+            beta_va,
+            rows as i64,
+            i32::try_from(num_v_heads)
+                .map_err(|_| Error::Config("num_v_heads overflows i32".into()))?,
+            a_log_tag,
+            dt_bias_tag,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = (a_log_tag, dt_bias_tag);
+    let a_vals = ctx.engine().read_tensor_f32_cpu(&a_c)?;
+    let a_log_vals = ctx.engine().read_tensor_f32_cpu(&a_log_c)?;
+    let dt_bias_vals = ctx.engine().read_tensor_f32_cpu(&dt_bias_c)?;
+    let mut g_vals = vec![0.0_f32; total];
+    for r in 0..rows {
+        for h in 0..num_v_heads {
+            let decay_rate = a_log_vals[h].clamp(-20.0, 20.0).exp();
+            g_vals[r * num_v_heads + h] =
+                -decay_rate * softplus_f32_exact(a_vals[r * num_v_heads + h] + dt_bias_vals[h]);
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(g_out, &g_vals)?;
+    if let (Some(b), Some(beta_out)) = (b_c.as_ref(), beta_out_opt) {
+        let b_vals = ctx.engine().read_tensor_f32_cpu(b)?;
+        let beta_vals: Vec<f32> = b_vals
+            .into_iter()
+            .map(|v| sigmoid_f64_exact(f64::from(v)) as f32)
+            .collect();
+        ctx.engine().write_tensor_f32_cpu(beta_out, &beta_vals)?;
+    }
+    Ok(())
+}
+
+/// Graph-capturable weighted MoE combine (`strassen_moe_weighted_sum_f32`, `cr-401` M2C):
+/// `dst[t, c] (+)= sum_{k=0..top_k} expert_out[t, k, c] * weights[t, k]`.
+pub fn moe_weighted_sum_f32(
+    ctx: &StepCtx,
+    expert_out: &Tensor,
+    weights: &Tensor,
+    dst: &mut Tensor,
+    accumulate: bool,
+) -> Result<()> {
+    expert_out.validate_live()?;
+    weights.validate_live()?;
+    dst.validate_live()?;
+    if expert_out.dtype() != DType::F32
+        || weights.dtype() != DType::F32
+        || dst.dtype() != DType::F32
+    {
+        return Err(Error::Config(
+            "nn::moe_weighted_sum_f32 requires F32 tensors".into(),
+        ));
+    }
+    if expert_out.ndim() != 3 || weights.ndim() != 2 || dst.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_weighted_sum_f32 expects [m, top_k, hidden], [m, top_k], [m, hidden]; got {:?}, {:?}, {:?}",
+            expert_out.shape(),
+            weights.shape(),
+            dst.shape()
+        )));
+    }
+    let m = expert_out.dim(0)?;
+    let top_k = expert_out.dim(1)?;
+    let hidden = expert_out.dim(2)?;
+    if weights.dim(0)? != m
+        || weights.dim(1)? != top_k
+        || dst.dim(0)? != m
+        || dst.dim(1)? != hidden
+        || !dst.is_contiguous()
+    {
+        return Err(Error::Config(format!(
+            "nn::moe_weighted_sum_f32 shape mismatch: expert_out={:?}, weights={:?}, dst={:?}",
+            expert_out.shape(),
+            weights.shape(),
+            dst.shape()
+        )));
+    }
+    if m == 0 || top_k == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let exp_c = contiguous(ctx, expert_out)?;
+    let w_c = contiguous(ctx, weights)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().moe_weighted_sum_f32(
+            cuda.resolve_va(&exp_c)?,
+            cuda.resolve_va(&w_c)?,
+            cuda.resolve_va(dst)?,
+            i32::try_from(m).map_err(|_| Error::Config("m overflows i32".into()))?,
+            i32::try_from(top_k).map_err(|_| Error::Config("top_k overflows i32".into()))?,
+            i32::try_from(hidden).map_err(|_| Error::Config("hidden overflows i32".into()))?,
+            accumulate,
+            cuda.compute_stream(),
+        );
+    }
+
+    let exp_vals = ctx.engine().read_tensor_f32_cpu(&exp_c)?;
+    let w_vals = ctx.engine().read_tensor_f32_cpu(&w_c)?;
+    let mut out_vals = if accumulate {
+        ctx.engine().read_tensor_f32_cpu(dst)?
+    } else {
+        vec![0.0_f32; m * hidden]
+    };
+    for t in 0..m {
+        for k in 0..top_k {
+            let wk = w_vals[t * top_k + k];
+            let src_base = (t * top_k + k) * hidden;
+            let dst_base = t * hidden;
+            for c in 0..hidden {
+                out_vals[dst_base + c] += exp_vals[src_base + c] * wk;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(dst, &out_vals)
+}
+
+/// Graph-capturable Qwen4Exp PLE multi-head table gather + dilated causal Conv1d
+/// (`strassen_ple_gather_conv_f32`, `cr-401` M2C).
+///
+/// - `table`: `[table_rows, d_ple]` (`F32`, `Fp16`, or `Bf16`)
+/// - `hash_rows`: `[m, num_heads]` (`I32`)
+/// - `conv_w`: `[d_ple, kernel_size]` (`F32`, `Fp16`, or `Bf16`)
+/// - `hist_in`: optional `[d_ple, hist_w]` (`F32`, required when `hist_w > 0`)
+/// - `conved_out`: `[m, d_ple]` (`F32`)
+/// - `hist_out`: optional non-aliasing `[d_ple, hist_w]` (`F32`) receiving shifted history
+#[allow(clippy::too_many_arguments)]
+pub fn ple_gather_conv_f32(
+    ctx: &StepCtx,
+    table: &Tensor,
+    hash_rows: &Tensor,
+    conv_w: &Tensor,
+    hist_in: Option<&Tensor>,
+    conved_out: &mut Tensor,
+    hist_out: Option<&mut Tensor>,
+    kernel_size: usize,
+    dilation: usize,
+) -> Result<()> {
+    table.validate_live()?;
+    hash_rows.validate_live()?;
+    conv_w.validate_live()?;
+    conved_out.validate_live()?;
+    let table_tag = scalar_dtype_tag(table.dtype(), "nn::ple_gather_conv_f32 table")?;
+    let conv_w_tag = scalar_dtype_tag(conv_w.dtype(), "nn::ple_gather_conv_f32 conv_w")?;
+    if hash_rows.dtype() != DType::I32 || conved_out.dtype() != DType::F32 {
+        return Err(Error::Config(
+            "nn::ple_gather_conv_f32 expects I32 hash_rows and F32 conved_out".into(),
+        ));
+    }
+    if table.ndim() != 2 || hash_rows.ndim() != 2 || conved_out.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::ple_gather_conv_f32 expects 2D table/hash_rows/conved_out, got {:?}/{:?}/{:?}",
+            table.shape(),
+            hash_rows.shape(),
+            conved_out.shape()
+        )));
+    }
+    let table_rows = table.dim(0)?;
+    let d_ple = table.dim(1)?;
+    let m = hash_rows.dim(0)?;
+    let num_heads = hash_rows.dim(1)?;
+    if table_rows == 0
+        || num_heads == 0
+        || kernel_size == 0
+        || dilation == 0
+        || conv_w.numel() != d_ple * kernel_size
+        || conved_out.dim(0)? != m
+        || conved_out.dim(1)? != d_ple
+        || !conved_out.is_contiguous()
+    {
+        return Err(Error::Config(format!(
+            "nn::ple_gather_conv_f32 invalid geometry: table={:?}, hash_rows={:?}, conv_w={:?}, conved_out={:?}, k={kernel_size}, dil={dilation}",
+            table.shape(),
+            hash_rows.shape(),
+            conv_w.shape(),
+            conved_out.shape()
+        )));
+    }
+    let hist_w = match hist_in {
+        Some(h) => {
+            h.validate_live()?;
+            if h.dtype() != DType::F32 || h.ndim() != 2 || h.dim(0)? != d_ple {
+                return Err(Error::Config(format!(
+                    "nn::ple_gather_conv_f32 hist_in must be F32 [{d_ple}, hist_w], got {:?} ({})",
+                    h.shape(),
+                    h.dtype()
+                )));
+            }
+            h.dim(1)?
+        }
+        None => 0,
+    };
+    if let Some(ref ho) = hist_out {
+        ho.validate_live()?;
+        if ho.dtype() != DType::F32
+            || ho.ndim() != 2
+            || ho.dim(0)? != d_ple
+            || ho.dim(1)? != hist_w
+            || !ho.is_contiguous()
+        {
+            return Err(Error::Config(format!(
+                "nn::ple_gather_conv_f32 hist_out must be contiguous F32 [{d_ple}, {hist_w}], got {:?} ({})",
+                ho.shape(),
+                ho.dtype()
+            )));
+        }
+    }
+    if m == 0 || d_ple == 0 {
+        return Ok(());
+    }
+    let table_c = contiguous(ctx, table)?;
+    let hash_c = contiguous(ctx, hash_rows)?;
+    let conv_w_c = contiguous(ctx, conv_w)?;
+    let hist_in_c = match hist_in {
+        Some(h) if hist_w > 0 => Some(contiguous(ctx, h)?),
+        _ => None,
+    };
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let hist_in_va = match hist_in_c.as_ref() {
+            Some(h) => Some(cuda.resolve_va(h)?),
+            None => None,
+        };
+        let hist_out_va = match hist_out.as_ref() {
+            Some(ho) if hist_w > 0 => Some(cuda.resolve_va(ho)?),
+            _ => None,
+        };
+        return cuda.ops().ple_gather_conv_f32(
+            cuda.resolve_va(&table_c)?,
+            cuda.resolve_va(&hash_c)?,
+            cuda.resolve_va(&conv_w_c)?,
+            hist_in_va,
+            cuda.resolve_va(conved_out)?,
+            hist_out_va,
+            i32::try_from(table_rows).map_err(|_| Error::Config("table_rows overflows i32".into()))?,
+            table_tag,
+            conv_w_tag,
+            i32::try_from(m).map_err(|_| Error::Config("m overflows i32".into()))?,
+            i32::try_from(num_heads).map_err(|_| Error::Config("num_heads overflows i32".into()))?,
+            i32::try_from(d_ple).map_err(|_| Error::Config("d_ple overflows i32".into()))?,
+            i32::try_from(kernel_size).map_err(|_| Error::Config("kernel_size overflows i32".into()))?,
+            i32::try_from(dilation).map_err(|_| Error::Config("dilation overflows i32".into()))?,
+            i32::try_from(hist_w).map_err(|_| Error::Config("hist_w overflows i32".into()))?,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = (table_tag, conv_w_tag);
+    let table_vals = ctx.engine().read_tensor_f32_cpu(&table_c)?;
+    let hash_bytes = ctx.engine().download_tensor_bytes(&hash_c)?;
+    let conv_w_vals = ctx.engine().read_tensor_f32_cpu(&conv_w_c)?;
+    let hist_in_vals = match hist_in_c.as_ref() {
+        Some(h) => ctx.engine().read_tensor_f32_cpu(h)?,
+        None => Vec::new(),
+    };
+    let inv_heads = 1.0_f32 / (num_heads as f32);
+    let gather_col = |t: usize, c: usize| -> f32 {
+        let mut acc = 0.0_f32;
+        let row_base = t * num_heads;
+        for h in 0..num_heads {
+            let off = (row_base + h) * 4;
+            let row = i32::from_le_bytes([
+                hash_bytes[off],
+                hash_bytes[off + 1],
+                hash_bytes[off + 2],
+                hash_bytes[off + 3],
+            ]);
+            if row >= 0 && (row as usize) < table_rows {
+                acc += table_vals[(row as usize) * d_ple + c] * inv_heads;
+            }
+        }
+        acc
+    };
+
+    let mut out_vals = vec![0.0_f32; m * d_ple];
+    for t in 0..m {
+        for c in 0..d_ple {
+            let mut acc = 0.0_f32;
+            for tap in 0..kernel_size {
+                let lag = (kernel_size - 1 - tap) * dilation;
+                let sample = if lag <= t {
+                    gather_col(t - lag, c)
+                } else if hist_w > 0 && (lag - t) <= hist_w {
+                    hist_in_vals[c * hist_w + (hist_w - (lag - t))]
+                } else {
+                    0.0_f32
+                };
+                acc += sample * conv_w_vals[c * kernel_size + tap];
+            }
+            out_vals[t * d_ple + c] = acc;
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(conved_out, &out_vals)?;
+
+    if let Some(ho) = hist_out
+        && hist_w > 0
+    {
+        let mut next_hist = vec![0.0_f32; d_ple * hist_w];
+        for c in 0..d_ple {
+            for j in 0..hist_w {
+                let offset_from_end = hist_w - 1 - j;
+                next_hist[c * hist_w + j] = if offset_from_end < m {
+                    gather_col(m - 1 - offset_from_end, c)
+                } else {
+                    hist_in_vals[c * hist_w + (j + m)]
+                };
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(ho, &next_hist)?;
+    }
+    Ok(())
 }
