@@ -3178,3 +3178,279 @@ fn ggml_weight_bank_tied_embeddings_and_f32_norm_prefill_e2e() {
     assert_eq!(logits1.len(), cfg.vocab_size);
     assert!(logits1.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn m2e_fuse_qkv_projections_layout_zero_tail_and_vram_neutral() {
+    use crate::{LayerAttentionKind, LayerFfnKind};
+    use strassen::nn::{GGML_MATRIX_ROW_PADDING, GgmlType};
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+    // 1. Qwen3-VL (2 FullAttention layers, no QKV bias -> both layers fuse!).
+    let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3Vl);
+    cfg.hidden_size = 64;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 32;
+    cfg.num_hidden_layers = 2;
+    cfg.layer_attention = vec![
+        LayerAttentionKind::FullAttention {
+            head_dim: 32,
+            num_kv_heads: 2,
+            sliding_window: None,
+            rope_theta: 5_000_000.0,
+            rotary_dim: 32,
+            proportional_rope: false,
+            shared_kv_source_layer: None,
+        };
+        2
+    ];
+    cfg.layer_ffn = vec![LayerFfnKind::DenseSwiGlu { intermediate_size: 128 }; 2];
+
+    let d = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim; // 128
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim; // 64
+    let row_bytes = GgmlType::Q8_0.row_bytes(d).unwrap();
+
+    let mut bank = GgmlWeightBank::new();
+    let mut expected_payloads = Vec::new();
+    for layer_idx in 0..2usize {
+        let sa = format!("model.layers.{layer_idx}.self_attn");
+        let q_raw: Vec<u8> = (0..q_dim * row_bytes)
+            .map(|i| ((i + layer_idx * 17 + 1) % 251) as u8)
+            .collect();
+        let k_raw: Vec<u8> = (0..kv_dim * row_bytes)
+            .map(|i| ((i + layer_idx * 29 + 7) % 241) as u8)
+            .collect();
+        let v_raw: Vec<u8> = (0..kv_dim * row_bytes)
+            .map(|i| ((i + layer_idx * 43 + 13) % 239) as u8)
+            .collect();
+        bank.register_ggml_raw(&ctx, format!("{sa}.q_proj.weight"), vec![q_dim, d], GgmlType::Q8_0, &q_raw)
+            .unwrap();
+        bank.register_ggml_raw(&ctx, format!("{sa}.k_proj.weight"), vec![kv_dim, d], GgmlType::Q8_0, &k_raw)
+            .unwrap();
+        bank.register_ggml_raw(&ctx, format!("{sa}.v_proj.weight"), vec![kv_dim, d], GgmlType::Q8_0, &v_raw)
+            .unwrap();
+        let mut concat = Vec::with_capacity((q_dim + 2 * kv_dim) * row_bytes);
+        concat.extend_from_slice(&q_raw);
+        concat.extend_from_slice(&k_raw);
+        concat.extend_from_slice(&v_raw);
+        expected_payloads.push(concat);
+    }
+
+    let bytes_before = bank.total_device_bytes();
+    let fused_count = bank.fuse_qkv_projections(&ctx, &cfg).unwrap();
+    assert_eq!(fused_count, 2);
+    assert_eq!(bank.fused_qkv_layer_count(&cfg), 2);
+    assert_eq!(
+        bank.total_device_bytes(),
+        bytes_before - 2 * 2 * GGML_MATRIX_ROW_PADDING,
+        "fusing drops 2 redundant GGML_MATRIX_ROW_PADDING tails per layer (<= 0 steady-state overhead)"
+    );
+    // Idempotent second call keeps fused count == 2.
+    assert_eq!(bank.fuse_qkv_projections(&ctx, &cfg).unwrap(), 2);
+
+    for (layer_idx, expected) in expected_payloads.iter().enumerate() {
+        let sa = format!("model.layers.{layer_idx}.self_attn");
+        assert!(bank.get(&format!("{sa}.q_proj.weight")).is_none());
+        assert!(bank.get(&format!("{sa}.k_proj.weight")).is_none());
+        assert!(bank.get(&format!("{sa}.v_proj.weight")).is_none());
+        let (fused_t, gtype, pl) = bank
+            .get_ggml_matrix(&format!("{sa}.qkv_proj.weight"), q_dim + 2 * kv_dim, d)
+            .unwrap()
+            .expect("fused qkv_proj must exist");
+        assert_eq!(gtype, GgmlType::Q8_0);
+        assert_eq!(pl.data_bytes as usize, expected.len());
+        assert_eq!(pl.zeroed_tail_bytes as usize, GGML_MATRIX_ROW_PADDING);
+        let raw_dev = ctx.to_host_bytes(fused_t).unwrap();
+        assert_eq!(raw_dev.len(), expected.len() + GGML_MATRIX_ROW_PADDING);
+        assert_eq!(&raw_dev[..expected.len()], expected.as_slice());
+        assert!(
+            raw_dev[expected.len()..].iter().all(|&b| b == 0),
+            "trailing GGML_MATRIX_ROW_PADDING must be zeroed"
+        );
+    }
+
+    // 2. Models with QKV bias (e.g. Qwen2.5-VL) must skip fusion cleanly.
+    let mut bias_cfg = cfg.clone();
+    bias_cfg.use_qkv_bias = true;
+    let mut bias_bank = GgmlWeightBank::new();
+    bias_bank
+        .register_ggml_raw(
+            &ctx,
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![q_dim, d],
+            GgmlType::Q8_0,
+            &vec![1u8; q_dim * row_bytes],
+        )
+        .unwrap();
+    assert_eq!(bias_bank.fuse_qkv_projections(&ctx, &bias_cfg).unwrap(), 0);
+}
+
+#[test]
+fn m2e_fused_add_rms_norm_q8_1_bit_exact_parity() {
+    use strassen::nn::{
+        GGML_BLOCK_Q8_1_BYTES, GGML_QK8_1, GgmlType, add_in_place, ggml_add_rms_norm_q8_1_into,
+        ggml_rms_norm_q8_1_into, to_dtype,
+    };
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+    for (nrows, ncols) in [(1usize, 64usize), (3usize, 96usize)] {
+        let h_vals: Vec<f32> = (0..nrows * ncols)
+            .map(|i| ((i as f32) * 0.23 - 1.7).sin() * 1.4)
+            .collect();
+        let r_vals: Vec<f32> = (0..nrows * ncols)
+            .map(|i| ((i as f32) * 0.37 + 0.5).cos() * 0.9)
+            .collect();
+        let w_vals: Vec<f32> = (0..ncols)
+            .map(|i| 0.75 + ((i as f32) * 0.13).sin() * 0.3)
+            .collect();
+        let q8_bytes = nrows * GgmlType::q8_1_row_bytes(ncols);
+        let padded_k = GgmlType::padded_k(ncols);
+        let tail_blocks = (padded_k - ncols) / GGML_QK8_1;
+
+        for w_dtype in [None, Some(DType::F32), Some(DType::Fp16), Some(DType::Bf16)] {
+            let w_t = w_dtype.map(|dt| {
+                let wf32 = ctx.from_host_f32(&w_vals, [ncols]).unwrap();
+                if dt == DType::F32 {
+                    wf32
+                } else {
+                    to_dtype(&ctx, &wf32, dt).unwrap()
+                }
+            });
+            for add_one in [false, true] {
+                for emit_norm in [false, true] {
+                    // Reference: separate `add_in_place` + `ggml_rms_norm_q8_1_into`.
+                    let mut h_ref = ctx.from_host_f32(&h_vals, [nrows, ncols]).unwrap();
+                    let r_t = ctx.from_host_f32(&r_vals, [nrows, ncols]).unwrap();
+                    add_in_place(&ctx, &mut h_ref, &r_t).unwrap();
+                    let mut q8_ref = ctx.alloc([q8_bytes], DType::U8).unwrap();
+                    let mut norm_ref = ctx.alloc([nrows, ncols], DType::F32).unwrap();
+                    ggml_rms_norm_q8_1_into(
+                        &ctx,
+                        &h_ref,
+                        w_t.as_ref(),
+                        1e-6,
+                        add_one,
+                        &mut q8_ref,
+                        if emit_norm { Some(&mut norm_ref) } else { None },
+                    )
+                    .unwrap();
+
+                    // Fused: single `ggml_add_rms_norm_q8_1_into`.
+                    let mut h_fused = ctx.from_host_f32(&h_vals, [nrows, ncols]).unwrap();
+                    let mut q8_fused = ctx.alloc([q8_bytes], DType::U8).unwrap();
+                    let mut norm_fused = ctx.alloc([nrows, ncols], DType::F32).unwrap();
+                    ggml_add_rms_norm_q8_1_into(
+                        &ctx,
+                        &mut h_fused,
+                        &r_t,
+                        w_t.as_ref(),
+                        1e-6,
+                        add_one,
+                        &mut q8_fused,
+                        if emit_norm { Some(&mut norm_fused) } else { None },
+                    )
+                    .unwrap();
+
+                    assert_eq!(
+                        ctx.to_host_f32(&h_fused).unwrap(),
+                        ctx.to_host_f32(&h_ref).unwrap(),
+                        "hidden_inout mismatch (nrows={nrows}, ncols={ncols}, dt={w_dtype:?}, add_one={add_one})"
+                    );
+                    let fused_q8_bytes = ctx.to_host_bytes(&q8_fused).unwrap();
+                    let ref_q8_bytes = ctx.to_host_bytes(&q8_ref).unwrap();
+                    assert_eq!(
+                        fused_q8_bytes, ref_q8_bytes,
+                        "Q8_1 bytes mismatch (nrows={nrows}, ncols={ncols}, dt={w_dtype:?}, add_one={add_one})"
+                    );
+                    if tail_blocks > 0 {
+                        let row_bytes = GgmlType::q8_1_row_bytes(ncols);
+                        let valid_bytes = (ncols / GGML_QK8_1) * GGML_BLOCK_Q8_1_BYTES;
+                        for row in 0..nrows {
+                            let tail = &fused_q8_bytes[row * row_bytes + valid_bytes..(row + 1) * row_bytes];
+                            assert!(tail.iter().all(|&b| b == 0), "padding tail must be zeroed");
+                        }
+                    }
+                    if emit_norm {
+                        assert_eq!(
+                            ctx.to_host_f32(&norm_fused).unwrap(),
+                            ctx.to_host_f32(&norm_ref).unwrap()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn m2e_multi_block_argmax_f32_ties_and_nans() {
+    use strassen::nn::argmax_f32_into;
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+    let mut dst = ctx.alloc_persistent([1], DType::I32).unwrap();
+
+    // Vocab size > 256 * 8 = 2048 (multi-block Stage 1 + Stage 2) with non-multiple-of-4 tail!
+    let vocab = 10_003usize;
+    let mut logits = vec![-5.0_f32; vocab];
+    logits[2047] = 9.5; // block 0
+    logits[2048] = 9.5; // block 1 exact tie -> block 0 (2047) must win lowest-index tiebreak!
+    logits[6144] = f32::NAN;
+    logits[9999] = 9.5; // later block exact tie -> 2047 still wins!
+    let t = ctx.from_host_f32(&logits, [1, vocab]).unwrap();
+    argmax_f32_into(&ctx, &t, &mut dst).unwrap();
+    let b = ctx.to_host_bytes(&dst).unwrap();
+    assert_eq!(i32::from_le_bytes([b[0], b[1], b[2], b[3]]), 2047);
+
+    // Winner at very last non-multiple-of-4 scalar tail element (`vocab - 1 = 10_002`).
+    logits[vocab - 1] = 10.25;
+    let t2 = ctx.from_host_f32(&logits, [1, vocab]).unwrap();
+    argmax_f32_into(&ctx, &t2, &mut dst).unwrap();
+    let b2 = ctx.to_host_bytes(&dst).unwrap();
+    assert_eq!(i32::from_le_bytes([b2[0], b2[1], b2[2], b2[3]]), (vocab - 1) as i32);
+}
+
+#[test]
+fn m2e_coalesced_step_meta_upload_and_profile_smoke() {
+    let (engine, model) = load_tiny_model(QwenArch::Qwen3Vl, 777);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    let mut sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "m2e-profile-smoke",
+        777,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        128,
+        None,
+        false,
+    )
+    .unwrap();
+    let bank = GgmlWeightBank::new();
+    let _ = sess.prefill_prompt(&ctx, &model, Some(&bank), &[1, 2, 3]).unwrap();
+
+    // Verify coalesced `d_step_meta` populates `d_token_ids`, 4-axis `d_pos`, and `d_seq_len` in 1 upload!
+    let mut bufs = DecodeGraphBuffers::allocate(&ctx, &model.config, sess.kv_cache.plan(), 1).unwrap();
+    bufs.upload_step_inputs_with_seq_len(&ctx, &[42], &[7], 8).unwrap();
+    let tok_b = ctx.to_host_bytes(&bufs.d_token_ids).unwrap();
+    let pos_b = ctx.to_host_bytes(&bufs.d_pos).unwrap();
+    let seq_b = ctx.to_host_bytes(&bufs.d_seq_len).unwrap();
+    assert_eq!(i32::from_le_bytes(tok_b[0..4].try_into().unwrap()), 42);
+    for axis in 0..4 {
+        assert_eq!(
+            i32::from_le_bytes(pos_b[axis * 4..(axis + 1) * 4].try_into().unwrap()),
+            7
+        );
+    }
+    assert_eq!(i32::from_le_bytes(seq_b[0..4].try_into().unwrap()), 8);
+
+    // Verify opt-in eager profiling runs cleanly and reports valid positive total_us + layer counts.
+    let prof = sess.profile_eager_decode_step(&mut ctx, &model, &bank, 42).unwrap();
+    assert_eq!(prof.total_layers, model.layers.len());
+    assert!(prof.total_us >= 0.0 && prof.total_us.is_finite());
+}

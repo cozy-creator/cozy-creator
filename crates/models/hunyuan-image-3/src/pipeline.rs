@@ -1112,7 +1112,7 @@ impl HunyuanImage3Pipeline {
 
     /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
     /// and autoregressive think steps so an interactive request can pause and reclaim 80B MoE
-    /// `varena` VMM weight slabs without losing latent or KV-cache progress.
+    /// Strassen VMM weight slabs without losing latent or KV-cache progress.
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
         self.yield_gate = Some(gate);
         self
@@ -1899,7 +1899,7 @@ impl HunyuanImage3Pipeline {
         drop(_yield_loop_guard);
 
         // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and release ephemeral
-        // buffers / unpin streamed MoE weights so `varena` can demand-reclaim only if the 3D VAE
+        // buffers / unpin streamed MoE weights so Strassen's VMM allocator can demand-reclaim only if the 3D VAE
         // decoder needs VRAM (preserving resident 80B MoE weights on 180 GiB B200s).
         drop(kv_cache);
         drop(base_hidden);

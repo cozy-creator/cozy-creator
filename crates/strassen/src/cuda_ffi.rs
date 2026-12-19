@@ -12686,13 +12686,17 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Device-side greedy argmax over FP32 logits (`strassen_argmax_f32`): writes lowest-index
-    /// winning token ID (`i32`) into `dst_token_id`.
+    /// Multi-SM 2-stage device-side greedy argmax over FP32 logits (`strassen_argmax_f32`):
+    /// writes lowest-index winning token ID (`i32`) into `dst_token_id` using caller-owned scratch.
+    #[allow(clippy::too_many_arguments)]
     pub fn argmax_f32(
         &self,
         logits: CuDevicePtr,
         vocab_size: i32,
         dst_token_id: CuDevicePtr,
+        scratch_vals: Option<CuDevicePtr>,
+        scratch_idxs: Option<CuDevicePtr>,
+        max_blocks: i32,
         stream: StreamHandle,
     ) -> Result<()> {
         let Some(func) = self.ew().argmax_f32 else {
@@ -12700,12 +12704,18 @@ impl StrassenKernelOps {
                 "loaded sidecar is missing strassen_argmax_f32; rebuild sidecar".into(),
             ));
         };
-        // SAFETY: Caller supplies valid FP32 logits `[vocab_size]` and 4-byte I32 `dst_token_id` device buffers.
+        let sv_ptr = scratch_vals.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        let si_ptr = scratch_idxs.map_or(std::ptr::null_mut(), |p| p as *mut i32);
+        // SAFETY: Caller supplies valid FP32 logits `[vocab_size]`, 4-byte I32 `dst_token_id`,
+        // and caller-owned scratch buffers (`[max_blocks]` when `vocab_size > 2048`).
         check_cu("strassen_argmax_f32", unsafe {
             func(
                 logits as *const f32,
                 vocab_size,
                 dst_token_id as *mut i32,
+                sv_ptr,
+                si_ptr,
+                max_blocks,
                 stream.raw(),
             )
         })
@@ -18553,6 +18563,46 @@ impl StrassenKernelOps {
         check_cu("strassen_ggml_rms_norm_q8_1", unsafe {
             (g.rms_norm_q8_1)(
                 x as *const f32,
+                weight_ptr,
+                weight_dtype,
+                eps,
+                i32::from(add_one_offset),
+                nrows,
+                ncols,
+                dst_q8_1 as *mut c_void,
+                norm_ptr,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused in-place residual add (`hidden_inout += residual`) + RMSNorm (`F32`/`F16`/`BF16`
+    /// weight, optional `+1.0` zero-center offset) + padded `block_q8_1` activation quantization
+    /// (+ optional FP32 normed output) (`strassen_ggml_add_rms_norm_q8_1`, `cr-401` M2E).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_add_rms_norm_q8_1(
+        &self,
+        hidden_inout: CuDevicePtr,
+        residual: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        weight_dtype: i32,
+        eps: f32,
+        add_one_offset: bool,
+        nrows: i32,
+        ncols: i32,
+        dst_q8_1: CuDevicePtr,
+        dst_norm_opt: Option<CuDevicePtr>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let weight_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let norm_ptr = dst_norm_opt.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid FP32 `hidden_inout` and `residual`, optional typed weight,
+        // padded `dst_q8_1`, and optional FP32 `dst_norm_opt`.
+        check_cu("strassen_ggml_add_rms_norm_q8_1", unsafe {
+            (g.add_rms_norm_q8_1)(
+                hidden_inout as *mut f32,
+                residual as *const f32,
                 weight_ptr,
                 weight_dtype,
                 eps,

@@ -20,11 +20,11 @@ use std::time::Instant;
 use cozytensors::format::{Body, Dtype as WireDtype};
 use cozytensors::{Checkpoint, DirectReaderConfig, ExecLayout};
 use qwen_lm::{
-    ChatTemplateMode, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank, GgufTensorMeta,
-    GgufValue, KvDType, LayerAttentionKind, LayerFfnKind, MropeLayout, NativeTextEncoderConfig,
-    NativeTextEncoderService, PleConfig, PromptTokenizer, QwenArch, QwenDecodeSession,
-    QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams, ggml_quant_to_type,
-    map_gguf_tensor_name_with_options, parse_gguf_header, sample_canonical,
+    ChatTemplateMode, DecodeStageProfile, DecodeStepMode, DeterministicHashTokenizer, GgmlWeightBank,
+    GgufTensorMeta, GgufValue, KvDType, LayerAttentionKind, LayerFfnKind, MropeLayout,
+    NativeTextEncoderConfig, NativeTextEncoderService, PleConfig, PromptTokenizer, QwenArch,
+    QwenDecodeSession, QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams,
+    ggml_quant_to_type, map_gguf_tensor_name_with_options, parse_gguf_header, sample_canonical,
 };
 use serde::Serialize;
 use strassen::ctx::StepCtx;
@@ -56,6 +56,8 @@ struct DecodeArgs {
     warmup: usize,
     graph: bool,
     verify_graph: bool,
+    chat: bool,
+    profile: bool,
     mtp_draft: usize,
     vram_gib: Option<f64>,
     kv_dtype: KvDType,
@@ -91,6 +93,8 @@ struct DecodeReport {
     graph_max_abs_diff: Option<f32>,
     peak_vram_mib: f64,
     output_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_profile: Option<DecodeStageProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -155,6 +159,8 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             let mut warmup = 16usize;
             let mut graph = false;
             let mut verify_graph = false;
+            let mut chat = false;
+            let mut profile = false;
             let mut mtp_draft = 0usize;
             let mut vram_gib: Option<f64> = None;
             let mut kv_dtype = KvDType::F16;
@@ -189,6 +195,8 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                         "--graph" => graph = true,
                         "--no-graph" => graph = false,
                         "--verify-graph" => verify_graph = true,
+                        "--chat" => chat = true,
+                        "--profile" => profile = true,
                         "--mtp-draft" => {
                             let v = next_val(args, &mut i, "--mtp-draft")?;
                             mtp_draft = v
@@ -229,6 +237,8 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 warmup,
                 graph,
                 verify_graph,
+                chat,
+                profile,
                 mtp_draft,
                 vram_gib,
                 kv_dtype,
@@ -459,15 +469,26 @@ fn qwen_config_from_gguf_kv(
             .and_then(|t| t.dims_ggml.get(1).copied())
     });
 
-    let arch = if arch_str.starts_with("qwen4") || has_qsa || has_ple {
+    let arch_lc = arch_str.to_ascii_lowercase();
+    let arch = if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
         QwenArch::Qwen4Exp
     } else if has_gdn && num_experts > 0 {
         QwenArch::Qwen35Moe
     } else if has_gdn {
         QwenArch::Qwen35
-    } else if arch_str.starts_with("gemma") {
+    } else if matches!(arch_lc.as_str(), "qwen3vl" | "qwen3_vl" | "qwen3-vl" | "qwen3vlmoe")
+        || arch_lc.starts_with("qwen3vl")
+        || arch_lc.starts_with("qwen3_vl")
+    {
+        QwenArch::Qwen3Vl
+    } else if matches!(arch_lc.as_str(), "qwen2vl" | "qwen25vl" | "qwen2_vl" | "qwen2_5_vl")
+        || arch_lc.starts_with("qwen2vl")
+        || arch_lc.starts_with("qwen25vl")
+    {
+        QwenArch::Qwen25Vl
+    } else if arch_lc.starts_with("gemma") {
         QwenArch::Gemma4
-    } else if arch_str.contains("mistral") {
+    } else if arch_lc.contains("mistral") {
         QwenArch::Mistral3
     } else {
         QwenArch::Qwen3
@@ -613,7 +634,7 @@ fn qwen_config_from_gguf_kv(
         ];
         cfg.mrope_layout = if matches!(
             arch,
-            QwenArch::Qwen35 | QwenArch::Qwen35Moe | QwenArch::Qwen4Exp
+            QwenArch::Qwen3Vl | QwenArch::Qwen35 | QwenArch::Qwen35Moe | QwenArch::Qwen4Exp
         ) {
             MropeLayout::Interleaved
         } else {
@@ -655,7 +676,15 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
     };
     cfg.zero_centered_rmsnorm = false;
 
-    let embedded_tok = QwenTokenizer::from_gguf_kv(&header.kv).ok();
+    let embedded_tok = match QwenTokenizer::from_gguf_kv(&header.kv) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            if header.kv.contains_key("tokenizer.ggml.tokens") {
+                eprintln!("warning: failed to construct embedded GGUF tokenizer: {e}");
+            }
+            None
+        }
+    };
     let gguf_vocab = header
         .kv
         .get("tokenizer.ggml.tokens")
@@ -808,6 +837,9 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
+    // Stack eligible Full/QSA Q/K/V GGML projections into single fused `qkv_proj.weight` buffers
+    // (100% SM occupancy on decode `mmvq` + 0 steady-state VRAM overhead).
+    let _ = bank.fuse_qkv_projections(ctx, &model.config)?;
     Ok(LoadedGguf {
         model,
         bank,
@@ -967,6 +999,7 @@ fn load_from_cozytensors_checkpoint(
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
+    let _ = bank.fuse_qkv_projections(ctx, &model.config)?;
     Ok((model, bank, hf_tok))
 }
 
@@ -1206,10 +1239,38 @@ fn build_engine(
 }
 
 fn sample_used_vram_mib(engine: &Engine, fallback_bytes: usize) -> f64 {
-    if let Some((free, total)) = engine.mem_info() {
-        return total.saturating_sub(free) as f64 / (1024.0 * 1024.0);
+    if let Some((used, _total)) = engine.mem_info() {
+        return used as f64 / (1024.0 * 1024.0);
     }
     fallback_bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn format_chat_prompt(prompt: &str) -> String {
+    format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+}
+
+fn print_stage_profile_stderr(p: &DecodeStageProfile) {
+    let tot = p.total_us.max(1e-9);
+    let pct = |us: f64| 100.0 * us / tot;
+    eprintln!(
+        "=== Decode Stage Profile (1 eager step, {} layers, qkv_fused={}/{}, fattn_parallel_blocks={}) ===",
+        p.total_layers, p.qkv_fused_layers, p.total_layers, p.fattn_parallel_blocks
+    );
+    for (name, us) in [
+        ("embed+kv_max", p.embed_kv_max_us),
+        ("rms_norm_q8", p.rms_norm_q8_us),
+        ("qkv_mmvq", p.qkv_mmvq_us),
+        ("qk_norm_rope_scatter", p.qk_norm_rope_scatter_us),
+        ("fattn_vec", p.fattn_vec_us),
+        ("o_proj+resid", p.o_proj_resid_us),
+        ("ffn_gate_up_swiglu", p.ffn_gate_up_swiglu_us),
+        ("ffn_down+resid", p.ffn_down_resid_us),
+        ("lm_head", p.lm_head_us),
+        ("argmax", p.argmax_us),
+    ] {
+        eprintln!("  {name:<22} {:8.1} us ({:5.1}%)", us, pct(us));
+    }
+    eprintln!("  {:<22} {:8.1} us ({:.2} ms)", "TOTAL", p.total_us, p.total_us / 1000.0);
 }
 
 fn decode_token_ids(
@@ -1242,7 +1303,12 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
     let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
 
-    let tokenized = bundle.tokenizer.tokenize(&args.prompt, 4096)?;
+    let effective_prompt = if args.chat {
+        format_chat_prompt(&args.prompt)
+    } else {
+        args.prompt.clone()
+    };
+    let tokenized = bundle.tokenizer.tokenize(&effective_prompt, 4096)?;
     let prompt_tokens = tokenized.input_ids;
     let step_mode = if args.mtp_draft > 0 {
         DecodeStepMode::HostSyncMtp {
@@ -1417,6 +1483,20 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let decode_tok_s = measured_toks / decode_s;
     let decode_ms_per_tok = (decode_s * 1000.0) / measured_toks;
     let stats = session.graph_cache.stats();
+    let stage_profile = if args.profile {
+        let profile_tok = generated
+            .last()
+            .copied()
+            .or_else(|| prompt_tokens.last().copied())
+            .unwrap_or(0);
+        let empty_bank = GgmlWeightBank::new();
+        let prof_bank = bank_ref.unwrap_or(&empty_bank);
+        let prof = session.profile_eager_decode_step(&mut ctx, &bundle.model, prof_bank, profile_tok)?;
+        print_stage_profile_stderr(&prof);
+        Some(prof)
+    } else {
+        None
+    };
     let output_text = decode_token_ids(
         &generated,
         bundle.qwen_tokenizer.as_ref(),
@@ -1438,6 +1518,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         graph_max_abs_diff,
         peak_vram_mib,
         output_text,
+        stage_profile,
     })
 }
 
@@ -1569,6 +1650,8 @@ mod tests {
             "8",
             "--graph",
             "--verify-graph",
+            "--chat",
+            "--profile",
             "--mtp-draft",
             "4",
             "--vram-gib",
@@ -1590,6 +1673,8 @@ mod tests {
                 warmup: 8,
                 graph: true,
                 verify_graph: true,
+                chat: true,
+                profile: true,
                 mtp_draft: 4,
                 vram_gib: Some(6.0),
                 kv_dtype: KvDType::Q8_0,
@@ -1665,6 +1750,8 @@ mod tests {
             warmup: 2,
             graph: true,
             verify_graph: true,
+            chat: false,
+            profile: true,
             mtp_draft: 0,
             vram_gib: Some(6.0),
             kv_dtype: KvDType::F16,
@@ -1698,6 +1785,11 @@ mod tests {
         assert_eq!(decode_rep.graph_max_abs_diff, Some(0.0));
         assert_eq!(decode_rep.graph_segments, 1);
         assert!(!decode_rep.graph_has_eager_segments);
+        assert!(decode_rep.stage_profile.is_some());
+        assert_eq!(
+            format_chat_prompt("Hi"),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
 
         let te_rep = run_te_parity(&TeParityArgs {
             model: "synthetic:qwen3".to_owned(),
@@ -1790,6 +1882,46 @@ mod tests {
         assert_eq!(cfg.mrope_layout, MropeLayout::None);
         assert_eq!(cfg.mrope_section, [0, 0, 0]);
         assert_eq!(cfg.gdn_chunk_size, 64);
+    }
+
+    #[test]
+    fn gguf_kv_config_maps_qwen3vl_to_interleaved_imrope() {
+        for arch_key in ["qwen3vl", "qwen3_vl"] {
+            let mut kv = BTreeMap::new();
+            kv.insert("general.architecture".into(), GgufValue::Str(arch_key.into()));
+            kv.insert(format!("{arch_key}.block_count"), GgufValue::U32(2));
+            kv.insert(format!("{arch_key}.embedding_length"), GgufValue::U32(64));
+            kv.insert(format!("{arch_key}.attention.head_count"), GgufValue::U32(4));
+            kv.insert(format!("{arch_key}.attention.head_count_kv"), GgufValue::U32(2));
+            kv.insert(format!("{arch_key}.attention.key_length"), GgufValue::U32(128));
+            kv.insert(format!("{arch_key}.feed_forward_length"), GgufValue::U32(128));
+            kv.insert(
+                format!("{arch_key}.rope.dimension_sections"),
+                GgufValue::I32Array(vec![24, 20, 20, 0]),
+            );
+            let tensors = vec![
+                GgufTensorMeta {
+                    name: "token_embd.weight".into(),
+                    dims_ggml: vec![64, 256],
+                    ggml_type: 8,
+                    offset: 0,
+                },
+                GgufTensorMeta {
+                    name: "blk.0.attn_q_norm.weight".into(),
+                    dims_ggml: vec![128],
+                    ggml_type: 0,
+                    offset: 0,
+                },
+            ];
+            let cfg = qwen_config_from_gguf_kv(&kv, &tensors).expect("derive qwen3vl config");
+            assert_eq!(cfg.arch, QwenArch::Qwen3Vl, "arch_key={arch_key}");
+            assert_eq!(
+                cfg.mrope_layout,
+                MropeLayout::Interleaved,
+                "qwen3vl must use Interleaved M-RoPE (IMROPE) matching llama.cpp"
+            );
+            assert_eq!(cfg.mrope_section, [24, 20, 20]);
+        }
     }
 
     #[test]

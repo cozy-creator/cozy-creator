@@ -234,10 +234,19 @@ fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Resu
                     arr.push(read_gguf_str(r)?);
                 }
                 Ok(GgufValue::StrArray(arr))
-            } else if keep_array && (elem_type == 4 || elem_type == 5) {
+            } else if keep_array && matches!(elem_type, 0..=5 | 10 | 11) {
                 let mut arr = Vec::with_capacity(count_usize);
                 for _ in 0..count_usize {
-                    arr.push(read_u32(r)? as i32);
+                    let v = match elem_type {
+                        0 => i32::from(read_u8(r)?),
+                        1 => i32::from(read_u8(r)? as i8),
+                        2 => i32::from(read_u16(r)?),
+                        3 => i32::from(read_u16(r)? as i16),
+                        4 | 5 => read_u32(r)? as i32,
+                        10 | 11 => read_u64(r)? as i32,
+                        _ => unreachable!(),
+                    };
+                    arr.push(v);
                 }
                 Ok(GgufValue::I32Array(arr))
             } else if keep_array && elem_type == 6 {

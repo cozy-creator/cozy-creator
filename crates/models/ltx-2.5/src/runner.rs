@@ -1241,7 +1241,7 @@ impl Ltx25Pipeline {
     }
 
     /// Release ephemeral DiT GPU scratch buffers and deactivate the streamed-block streaming plan
-    /// so `varena` can demand-reclaim unpinned DiT weight pages if downstream stages (e.g. 3D
+    /// so Strassen's VMM allocator can demand-reclaim unpinned DiT weight pages if downstream stages (e.g. 3D
     /// causal Video VAE decode on <= 32 GiB consumer GPUs) need VRAM, while keeping resident
     /// weights intact whenever ample headroom already exists.
     pub fn release_streamed_residency(&mut self) {

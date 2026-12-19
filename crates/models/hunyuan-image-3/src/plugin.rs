@@ -828,7 +828,7 @@ pub fn build_hunyuan_graph_key(
 /// Resident warm GPU/CPU session for `Hunyuan-Image-3`.
 ///
 /// Field declaration order is safety-critical: `pipeline` (which owns `ExpertBank` and all
-/// `PinnedModule` `varena` regions) drops BEFORE `engine`.
+/// `PinnedModule` VMM regions) drops BEFORE `engine`.
 pub struct HunyuanImage3Session {
     pub pipeline: HunyuanImage3Pipeline,
     pub dit_lane: strassen::QuantLane,
