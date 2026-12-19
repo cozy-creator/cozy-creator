@@ -10,7 +10,7 @@ use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInput};
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -18,13 +18,13 @@ pub struct GenerateInput {
     pub seed: Option<u64>,
     #[cozy(default)]
     pub boxes: BTreeMap<String, Vec<f64>>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(type_json = "{\"union\":[\"null\",{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":4,\"min_length\":4},\"name\":\"box\",\"type\":{\"list\":\"float\"}},{\"constraints\":{\"min_length\":1},\"name\":\"prompt\",\"type\":\"str\"},{\"constraints\":{\"min_length\":1},\"default\":null,\"name\":\"text\",\"type\":{\"union\":[\"null\",\"str\"]},\"wire\":\"optional\"}]}}]}")]
     pub regions: Option<Vec<Value>>,
     #[cozy(default = true)]
     pub prompt_drafting: bool,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -33,7 +33,7 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures.")]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -41,7 +41,7 @@ pub struct GenerateTurboInput {
     pub seed: Option<u64>,
     #[cozy(default)]
     pub boxes: BTreeMap<String, Vec<f64>>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(type_json = "{\"union\":[\"null\",{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":4,\"min_length\":4},\"name\":\"box\",\"type\":{\"list\":\"float\"}},{\"constraints\":{\"min_length\":1},\"name\":\"prompt\",\"type\":\"str\"},{\"constraints\":{\"min_length\":1},\"default\":null,\"name\":\"text\",\"type\":{\"union\":[\"null\",\"str\"]},\"wire\":\"optional\"}]}}]}")]
     pub regions: Option<Vec<Value>>,
@@ -52,7 +52,7 @@ pub struct GenerateTurboInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for.")]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -72,11 +72,11 @@ pub struct ImageInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "The picture larger: Klein edits it at the size asked, the picture Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start.")]
 pub struct UpscaleInput {
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "init_image")]
     pub image: StagedMedia,
     #[cozy(choices(2, 4), default = 4)]
     pub megapixels: i64,
-    #[cozy(default = 0.35, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.35, gt = 0.0, le = 1.0, advanced, alias = "strength")]
     pub denoise: f64,
     pub seed: Option<u64>,
 }

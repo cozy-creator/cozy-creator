@@ -1,22 +1,55 @@
-//! Thin `cozy-runtime` `PluginRegistry` + `PluginHost` dispatch layer (`cr-402` S6, `cr-419` Option (a)).
+//! Thin `cozy-runtime` `PluginRegistry` + `PluginHost` dispatch layer (`cr-402` S6, `cr-406`, `cr-419`).
 //!
 //! Runs cleanly **beside** legacy [`crate::dispatch::ModelFamily`] and [`crate::model_app::AppRegistry`]
 //! throughout Waves 1–4 so `rc/0.29.0` stays 100% buildable and shippable on every commit:
 //! - Migrated models resolve through [`PluginRegistry`] FIRST (`DispatchRoute::Plugin`).
-//! - Not-yet-migrated models fall back to [`ModelFamily`] (`DispatchRoute::LegacyFamily`) until
-//!   final Wave 5 (`cr-410`) deletes `ModelFamily` and `*_app.rs`.
+//! - Not-yet-migrated models fall back to [`ModelFamily`] / [`crate::model_app::AppRegistry`]
+//!   (`DispatchRoute::LegacyFamily`) until final Wave 5 (`cr-410`) deletes `ModelFamily` and
+//!   `*_app.rs`.
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-use cozy_plugin_spec::{ModelOutput, ModelSpec};
+use cozy_plugin_spec::{
+    ImageFormat as PluginImageFormat, MediaKind, ModelOutput, ModelSpec, ResolvedStagedMedia,
+    SchemaError, StagedInputs as PluginStagedInputs,
+};
 use serde_json::Value;
-use strassen_model::{ErasedModelPlugin, ModelError, ModelPlugin, RunCtx};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet};
+use strassen::engine::Engine;
+use strassen::{DenoiseGeometry, Error, Result};
+use strassen_model::{
+    ErasedModelPlugin, ModelError, ModelPlugin, ModelSession, PrepareMeta as PluginPrepareMeta,
+    PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink, TextEncodeOutput,
+    TextEncodeRequest, TextEncoderService,
+};
 use thiserror::Error;
 
 use crate::dispatch::ModelFamily;
+use crate::llm_client::{
+    LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache, resolve_hidden_states_cached,
+};
+use crate::media_io::{
+    BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
+    parse_sha256_digest,
+};
+use crate::model_app::{
+    AppBinding, AppOutputs, LoadCtx, PrepareMeta as HostPrepareMeta, ResolvePreparedError,
+    RunCtx as HostRunCtx, Runner, strip_unconsumed_host_fields_with_adjustments,
+};
+use crate::server::{GeneratedImage, OutputSchema, send_progress_frame};
+use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
+#[cfg(feature = "cuda")]
+use crate::model_app::WarmModelAppRunner;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunnerKey};
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
 #[derive(Debug, Error)]
@@ -42,8 +75,8 @@ fn normalize_lookup_key(raw: &str) -> String {
     trimmed.strip_prefix("_/").unwrap_or(trimmed).to_owned()
 }
 
-/// Registry mapping canonical [`ModelSpec::id`], short family slugs, and aliases to
-/// [`ErasedModelPlugin`] instances (`cr-402` S6).
+/// Registry mapping canonical [`ModelSpec::id`], `spec.family`, short family slugs, and aliases
+/// to [`ErasedModelPlugin`] instances (`cr-402` S6, `cr-406`).
 #[derive(Default)]
 pub struct PluginRegistry {
     by_canonical_id: BTreeMap<&'static str, Arc<dyn ErasedModelPlugin>>,
@@ -66,11 +99,13 @@ impl PluginRegistry {
 
     /// Construct the default built-in registry of migrated [`ModelPlugin`]s.
     ///
-    /// Wave 0 ships empty beside legacy `AppRegistry` / `ModelFamily`; Waves 1–4 add one
-    /// `reg.register(...)` line per migrated model crate while deleting its `*_app.rs` wrapper in
-    /// the same PR series (`cr-419` Option (a)).
+    /// Waves 1–4 add one `reg.register(...)` line per migrated model crate while deleting its
+    /// `*_app.rs` wrapper in the same PR series (`cr-406`, `cr-419` Option (a)).
     pub fn default_builtin() -> Self {
-        Self::new()
+        let mut reg = Self::new();
+        reg.register(flux_3_klein::Flux3KleinPlugin::new())
+            .expect("built-in Flux3KleinPlugin registration must never collide");
+        reg
     }
 
     /// Register a strongly-typed [`ModelPlugin`].
@@ -93,10 +128,14 @@ impl PluginRegistry {
             });
         }
 
-        // Pre-validate all lookup keys (canonical id, short slug, aliases) atomically.
-        let mut keys = Vec::with_capacity(2 + spec.aliases.len() * 2);
+        // Pre-validate all lookup keys (canonical id, short slug, family slug, aliases) atomically.
+        let mut keys = Vec::with_capacity(4 + spec.aliases.len() * 2);
         keys.push(spec.id.to_owned());
         keys.push(normalize_lookup_key(spec.id));
+        if !spec.family.trim().is_empty() {
+            keys.push(spec.family.trim().to_owned());
+            keys.push(normalize_lookup_key(spec.family));
+        }
         for &alias in spec.aliases {
             keys.push(alias.to_owned());
             keys.push(normalize_lookup_key(alias));
@@ -121,7 +160,8 @@ impl PluginRegistry {
         Ok(())
     }
 
-    /// Resolve a registered plugin by canonical `id`, short family name (without `_/`), or alias.
+    /// Resolve a registered plugin by canonical `id`, `family` slug, short name (without `_/`),
+    /// or alias.
     pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<dyn ErasedModelPlugin>> {
         let q = id_or_alias.trim();
         if q.is_empty() {
@@ -158,6 +198,9 @@ impl PluginRegistry {
 
     /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]
     /// at `Load` time before opening checkpoints.
+    ///
+    /// Supports both full `cozy.package/1` `functions[*].request.fields[*].name` arrays and the
+    /// compact `functions[*].inputs` object format used by unit tests.
     pub fn validate_package_interface(
         &self,
         id_or_alias: &str,
@@ -174,7 +217,23 @@ impl PluginRegistry {
             let Some(ep_name) = func.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if ep_name == "quantize" {
+            let is_weights_derive = ep_name == "quantize"
+                || func
+                    .get("weights_outputs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+                || func
+                    .get("module")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        func.get("invocable")
+                            .and_then(|inv| inv.get("module"))
+                            .and_then(Value::as_str)
+                    })
+                    .is_some_and(|m| {
+                        m.starts_with("cozy_runtime.derive.") || m.ends_with(".lanes")
+                    });
+            if is_weights_derive {
                 continue;
             }
             let Some(ep_spec) = spec.entrypoint(ep_name) else {
@@ -183,10 +242,26 @@ impl PluginRegistry {
                     spec.id
                 ));
             };
-            let Some(inputs) = func.get("inputs").and_then(Value::as_object) else {
-                continue;
-            };
-            for field_name in inputs.keys() {
+
+            let mut declared_fields: Vec<String> = Vec::new();
+            if let Some(fields) = func
+                .get("request")
+                .and_then(|r| r.get("fields"))
+                .and_then(Value::as_array)
+            {
+                for f in fields {
+                    if let Some(name) = f.get("name").and_then(Value::as_str) {
+                        declared_fields.push(name.to_owned());
+                    }
+                }
+            }
+            if let Some(inputs) = func.get("inputs").and_then(Value::as_object) {
+                for name in inputs.keys() {
+                    declared_fields.push(name.clone());
+                }
+            }
+
+            for field_name in &declared_fields {
                 if let Some(retired) = ep_spec
                     .retired_fields
                     .iter()
@@ -231,7 +306,342 @@ impl std::fmt::Debug for DispatchRoute {
     }
 }
 
-/// Thin runtime plugin host sitting beside legacy [`ModelFamily`] dispatch (`cr-402` S6, `cr-419`).
+// ============================================================================
+// Generic Warm Runner, TextEncoder, Progress, & Staged Media Adapters
+// ============================================================================
+
+/// Warm [`Runner`] adapter wrapping any [`ModelSession`] inside `ConstructionWarmCache`.
+///
+/// Tracks `active_adapters` so runtime LoRA hot-swaps happen in-place on the warm session with
+/// zero base-weight reload.
+pub struct WarmPluginRunner {
+    session: Box<dyn ModelSession>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    active_adapters: Vec<WarmAdapterKey>,
+}
+
+impl WarmPluginRunner {
+    pub fn new(session: Box<dyn ModelSession>) -> Self {
+        Self {
+            session,
+            active_adapters: Vec::new(),
+        }
+    }
+
+    pub fn session_mut(&mut self) -> &mut dyn ModelSession {
+        &mut *self.session
+    }
+}
+
+impl Runner for WarmPluginRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        self.session.engines()
+    }
+
+    fn supports_host_ram_demotion(&self) -> bool {
+        self.session.supports_host_ram_demotion()
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        self.session
+            .set_loras(set.unwrap_or_else(LoraSet::empty_arc))
+            .map_err(model_error_to_strassen)
+    }
+
+    fn release_scratch(&mut self) {
+        self.session.release_scratch();
+    }
+
+    fn demote(&mut self) {
+        self.session.demote();
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct PluginPlaceholderRunner;
+
+#[cfg(feature = "cuda")]
+impl Runner for PluginPlaceholderRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        Vec::new()
+    }
+
+    fn supports_host_ram_demotion(&self) -> bool {
+        false
+    }
+
+    fn release_scratch(&mut self) {}
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+/// Convert a generic [`TextEncodeRequest`] from any `ModelPlugin` into `cozy-runtime`'s
+/// [`LlmHiddenStateQuery`] for live `cozy-llama` hidden-state extraction and pre-encode overlap.
+pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenStateQuery {
+    LlmHiddenStateQuery {
+        prompt: req.prompt.clone(),
+        layers: req
+            .layer_indices
+            .iter()
+            .filter_map(|&idx| usize::try_from(idx).ok())
+            .collect(),
+        gemma4_all_layers: None,
+        packing: None,
+        hf_hidden_state_index: req.hf_hidden_state_index,
+        include_final_norm: false,
+        pre_final_norm: false,
+        concat_layers: req.concat_layers,
+        add_special_tokens: req.add_special_tokens,
+        parse_special: req.parse_special,
+        qwen3vl_mode: None,
+        references: Vec::new(),
+        pad_multiple: req.pad_multiple,
+        max_length: (req.max_tokens > 0).then_some(req.max_tokens),
+        drop_idx: 0,
+        return_image_pad_mask: false,
+        dtype: None,
+        max_layer: req.max_layer,
+        images: Vec::new(),
+        expected_hidden_dim: req.expected_hidden_dim,
+    }
+}
+
+/// Live [`TextEncoderService`] adapter backed by `cozy-runtime`'s persistent
+/// [`SharedLlmClientCache`] / `cozy-llama` hidden-state endpoint.
+pub struct LlmClientTextEncoder<'a> {
+    cfg: LlmClientConfig,
+    cache: Option<&'a SharedLlmClientCache>,
+    precomputed_override: Option<&'a Path>,
+    label: String,
+}
+
+impl<'a> LlmClientTextEncoder<'a> {
+    pub fn new(
+        cfg: LlmClientConfig,
+        cache: Option<&'a SharedLlmClientCache>,
+        precomputed_override: Option<&'a Path>,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            cfg,
+            cache,
+            precomputed_override,
+            label: label.into(),
+        }
+    }
+}
+
+impl TextEncoderService for LlmClientTextEncoder<'_> {
+    fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
+        let query = text_encode_request_to_llm_query(req);
+        let hs = resolve_hidden_states_cached(
+            &self.cfg,
+            self.cache,
+            self.precomputed_override,
+            &query,
+            &self.label,
+        )
+        .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
+        Ok(TextEncodeOutput::from_bf16(
+            hs.hidden_states_bf16,
+            hs.seq_len,
+            hs.hidden_dim,
+        ))
+    }
+}
+
+/// Live IPC [`RunProgressSink`] translating `ModelPlugin` step/stage events into 1-based
+/// `cozy-runtime` progress frames while keeping `wants_previews() == false` unless explicitly
+/// enabled (preserving `hello.previews == 0`).
+pub struct IpcRunProgressSink<'a> {
+    request_id: String,
+    writer: &'a mut (dyn Write + Send),
+    cancel: Arc<AtomicBool>,
+    stage: String,
+    global_step: u64,
+    last_at: Instant,
+    io_error: Option<std::io::Error>,
+    previews_enabled: bool,
+}
+
+impl<'a> IpcRunProgressSink<'a> {
+    pub fn new(
+        request_id: impl Into<String>,
+        writer: &'a mut (dyn Write + Send),
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            writer,
+            cancel,
+            stage: "denoising".to_owned(),
+            global_step: 0,
+            last_at: Instant::now(),
+            io_error: None,
+            previews_enabled: false,
+        }
+    }
+
+    pub fn take_io_error(&mut self) -> Option<std::io::Error> {
+        self.io_error.take()
+    }
+}
+
+impl RunProgressSink for IpcRunProgressSink<'_> {
+    fn on_stage(&mut self, stage: &str) {
+        self.stage = stage.to_owned();
+        self.last_at = Instant::now();
+    }
+
+    fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
+        self.last_at = Instant::now();
+        self.global_step = self.global_step.saturating_add(1);
+        let one_based_done = (step as u64).max(1);
+        let one_based_total = (total as u64).max(one_based_done);
+        if let Err(err) = send_progress_frame(
+            &mut self.writer,
+            &self.request_id,
+            &self.stage,
+            one_based_done,
+            one_based_total,
+            elapsed_ms,
+            self.global_step,
+        ) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
+    }
+
+    fn wants_previews(&self) -> bool {
+        self.previews_enabled
+    }
+}
+
+fn infer_media_kind(media_type: &str, path: &Path) -> MediaKind {
+    let mt = media_type.trim().to_ascii_lowercase();
+    if mt.starts_with("video/") {
+        return MediaKind::Video;
+    }
+    if mt.starts_with("audio/") {
+        return MediaKind::Audio;
+    }
+    if mt.starts_with("image/") {
+        return MediaKind::Image;
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4" | "mov" | "webm" | "mkv" | "avi") => MediaKind::Video,
+        Some("wav" | "mp3" | "flac" | "ogg" | "aac" | "m4a") => MediaKind::Audio,
+        _ => MediaKind::Image,
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Convert Engine's `Invoke.inputs` staged allowlist into a [`cozy_plugin_spec::StagedInputs`]
+/// allowlist for `ModelPlugin` staged-media resolution.
+///
+/// Mirrors [`executor_api::StagedInputs::from_invoke`]: indexes by exact field key, full
+/// `sha256:<64-hex>` digest, and bare 64-char hex digest, never exposing raw host paths as keys.
+pub fn staged_inputs_from_invoke(
+    inputs: &BTreeMap<String, executor_api::InputFile>,
+) -> PluginStagedInputs {
+    let mut staged = PluginStagedInputs::new();
+    for (field, file) in inputs {
+        let kind = infer_media_kind(&file.media_type, &file.local);
+        let digest = file.digest.trim();
+        let bare_hex = parse_sha256_digest(digest)
+            .map(str::to_owned)
+            .or_else(|| is_sha256_hex(digest).then(|| digest.to_owned()));
+        let make_entry = |id: &str| {
+            let mut resolved = ResolvedStagedMedia::from_path(id, kind, file.local.clone());
+            resolved.media_type = if file.media_type.trim().is_empty() {
+                "application/octet-stream".to_owned()
+            } else {
+                file.media_type.clone()
+            };
+            resolved.byte_len = file.length;
+            resolved.sha256 = bare_hex.clone();
+            resolved
+        };
+
+        let field_trimmed = field.trim();
+        if !field_trimmed.is_empty() && !field_trimmed.contains('\0') {
+            staged.insert(make_entry(field_trimmed));
+        }
+        if !digest.is_empty() && !digest.contains('\0') {
+            staged.insert(make_entry(digest));
+            if let Some(ref hex) = bare_hex {
+                staged.insert(make_entry(hex));
+                staged.insert(make_entry(&format!("sha256:{hex}")));
+            }
+        }
+    }
+    staged
+}
+
+/// Prepared invocation state stored between `PrepareRequest` and `Invoke` for a migrated
+/// [`ModelPlugin`].
+pub struct PreparedPluginCall {
+    pub plugin_id: &'static str,
+    pub entrypoint: String,
+    pub invocation: PreparedInvocation,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
+    pub pre_encode_query: Option<LlmHiddenStateQuery>,
+    pub adjustments: Vec<Value>,
+    pub features: BTreeMap<String, Value>,
+    pub geometry: Option<DenoiseGeometry>,
+}
+
+fn model_error_to_strassen(err: ModelError) -> Error {
+    match err {
+        ModelError::Cancelled => Error::Cancelled,
+        ModelError::Strassen(inner) => inner,
+        ModelError::Weights(msg) => Error::Weights(msg),
+        ModelError::TextEncoder(msg) => Error::TextEncoder(msg),
+        ModelError::Media(err) => Error::Media(err.to_string()),
+        ModelError::Schema(err) => Error::Config(err.to_string()),
+        ModelError::PlanVerification(err) => Error::Config(err.to_string()),
+        ModelError::OracleMismatch(msg)
+        | ModelError::InvalidInput(msg)
+        | ModelError::Execution(msg) => Error::Config(msg),
+    }
+}
+
+fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
+    match fmt {
+        PluginImageFormat::Png => RuntimeImageFormat::Png,
+        PluginImageFormat::Webp | PluginImageFormat::Jpeg => RuntimeImageFormat::Webp,
+    }
+}
+
+/// Thin runtime plugin host sitting beside legacy [`ModelFamily`] dispatch (`cr-402` S6, `cr-406`,
+/// `cr-419`).
 #[derive(Debug, Default)]
 pub struct PluginHost {
     registry: PluginRegistry,
@@ -266,14 +676,400 @@ impl PluginHost {
         ModelFamily::from_slug(&short).map(DispatchRoute::LegacyFamily)
     }
 
-    /// Execute a registered [`ModelPlugin`] with wire JSON payload validation and staged input
-    /// resolution.
+    /// Parse, validate, and prepare a wire request during `PrepareRequest` for a migrated
+    /// [`ModelPlugin`].
+    ///
+    /// Consumes host-level execution controls (`profile`, `attention_backend`, `attention_kernel`)
+    /// cleanly, emits `"ignored"` adjustments for unconsumed `HOST_ENVELOPE_FIELDS` (`lora_mode`,
+    /// `edit_frame`, `face_identity`), and forwards the sanitized model payload into
+    /// [`ErasedModelPlugin::prepare_wire`] so unknown and retired fields are refused loudly.
+    pub fn prepare_request(
+        &self,
+        id_or_family: &str,
+        entrypoint: &str,
+        payload: &Value,
+        meta: &HostPrepareMeta<'_>,
+    ) -> std::result::Result<PreparedPluginCall, String> {
+        let plugin = self
+            .registry
+            .resolve(id_or_family)
+            .ok_or_else(|| format!("no ModelPlugin registered for `{id_or_family}`"))?;
+        let spec = plugin.plugin_spec();
+
+        let normalized = if payload.is_null() {
+            serde_json::json!({})
+        } else {
+            payload.clone()
+        };
+        let obj = normalized
+            .as_object()
+            .ok_or_else(|| format!("request payload for `{}` must be a JSON object", spec.id))?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
+        // Strip unconsumed host envelope fields with explicit adjustment warnings while retaining
+        // `profile`/`attention_backend`/`attention_kernel` as host-consumed, then drop those three
+        // before handing the strict model payload to the plugin's `#[derive(ModelInputs)]` parser.
+        let (mut sanitized, mut adjustments) = strip_unconsumed_host_fields_with_adjustments(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+            id_or_family,
+            entrypoint,
+        );
+        if let Some(map) = sanitized.as_object_mut() {
+            map.remove("profile");
+            map.remove("attention_backend");
+            map.remove("attention_kernel");
+        }
+
+        let plugin_meta = PluginPrepareMeta {
+            variant_name: meta.variant_name.to_owned(),
+            block_count: meta.block_count,
+            residency_mode: meta.residency_mode.clone(),
+            single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
+        };
+        let mut invocation = plugin
+            .prepare_wire(entrypoint, sanitized, &plugin_meta)
+            .map_err(|e| e.to_string())?;
+        let pre_encode_query = invocation
+            .text_pre_encode
+            .as_ref()
+            .map(text_encode_request_to_llm_query);
+        let features = invocation.features.clone();
+        let geometry = invocation.geometry;
+        adjustments.append(&mut invocation.adjustments);
+
+        Ok(PreparedPluginCall {
+            plugin_id: spec.id,
+            entrypoint: entrypoint.to_owned(),
+            invocation,
+            profile,
+            attention_backend,
+            pre_encode_query,
+            adjustments,
+            features,
+            geometry,
+        })
+    }
+
+    /// Resolve staged file references for a previously prepared plugin call against Engine's
+    /// `Invoke.inputs`.
+    pub fn resolve_prepared_inputs(
+        &self,
+        id_or_family: &str,
+        call: &mut PreparedPluginCall,
+        invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
+    ) -> std::result::Result<(), ResolvePreparedError> {
+        let Some(plugin) = self.registry.resolve(id_or_family) else {
+            return Err(ResolvePreparedError::TypeMismatch(format!(
+                "no ModelPlugin registered for `{id_or_family}`"
+            )));
+        };
+        let staged = staged_inputs_from_invoke(invoke_inputs);
+        if let Err(err) = plugin.resolve_staged_prepared(&mut call.invocation, &staged) {
+            return match err {
+                ModelError::Schema(SchemaError::UnresolvedStagedMedia { field, id, .. }) => {
+                    Err(ResolvePreparedError::NotStaged(StagedInputError::new(
+                        field, id,
+                    )))
+                }
+                other => Err(ResolvePreparedError::TypeMismatch(other.to_string())),
+            };
+        }
+        call.geometry = call.invocation.geometry;
+        Ok(())
+    }
+
+    /// Execute a prepared migrated [`ModelPlugin`] end-to-end on the live runtime host:
+    /// warm session cache, shared `Flux2Vae` pooling, hot-swapped LoRAs, `cozy-llama`
+    /// `TextEncoderService`, 1-based IPC progress, cooperative cancel, `StepYieldGate`
+    /// preemption, optional `COZY_ORACLE_TAPS` oracle recording, and spool output conversion.
+    pub(crate) fn execute_prepared(
+        &self,
+        id_or_family: &str,
+        bind: &AppBinding<'_>,
+        warm_cache: &ConstructionWarmCache,
+        call: PreparedPluginCall,
+        load_ctx: &LoadCtx<'_>,
+        run_ctx: &mut HostRunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let plugin = self
+                .registry
+                .resolve(id_or_family)
+                .ok_or_else(|| Error::Config(format!("no ModelPlugin registered for `{id_or_family}`")))?;
+            let spec = plugin.plugin_spec();
+
+            let turbo = call.invocation.turbo
+                || call
+                    .features
+                    .get("turbo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let (active_dit, active_vae) = bind.select_dit_and_vae(turbo);
+            let vae_source = active_vae.or_else(|| {
+                active_dit
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then(|| Arc::clone(&active_dit))
+            });
+            let needs_vae = spec
+                .slots
+                .iter()
+                .any(|slot| slot.components.contains(&"vae"));
+            if needs_vae && vae_source.is_none() {
+                return Err(Error::Config(format!(
+                    "{} checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models",
+                    spec.title
+                )));
+            }
+
+            let vae_warm_tag = match vae_source.as_ref() {
+                Some(src) if src.header().component("vae").is_some() => {
+                    SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src).warm_key_tag()
+                }
+                Some(src) => src.id().sha256.clone(),
+                None => String::new(),
+            };
+            let warm_key = WarmRunnerKey::new(
+                bind.model.family(),
+                load_ctx.device,
+                &active_dit.id().sha256,
+                &vae_warm_tag,
+                load_ctx.quant_policy.clone(),
+            );
+
+            let mut lease = warm_cache.acquire_typed_lease(
+                warm_key,
+                |r| {
+                    let WarmRunner::ModelApp(boxed) = r;
+                    let any_box: Box<dyn Any + Send> = boxed.0.into_any();
+                    match any_box.downcast::<WarmPluginRunner>() {
+                        Ok(runner) => Ok(*runner),
+                        Err(other) => {
+                            drop(other);
+                            Err(WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(
+                                PluginPlaceholderRunner,
+                            )))))
+                        }
+                    }
+                },
+                |runner| WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(runner)))),
+                |ev_dev| {
+                    let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
+                },
+                || -> Result<WarmPluginRunner> {
+                    let engine = Engine::cuda(
+                        strassen::engine::EngineConfig::new()
+                            .with_device(load_ctx.device)
+                            .with_sidecar_path(load_ctx.sidecar_path)
+                            .with_optional_vram_budget_bytes(load_ctx.vram_cap_bytes),
+                    )?;
+                    let mut load_weights = strassen_model::WeightSlots::new();
+                    load_weights.insert_checkpoint(
+                        "transformer",
+                        Arc::clone(&active_dit),
+                        Some("transformer".to_owned()),
+                    );
+                    if let Some(ref vae_ckpt) = vae_source {
+                        load_weights.insert_checkpoint(
+                            "vae",
+                            Arc::clone(vae_ckpt),
+                            Some("vae".to_owned()),
+                        );
+                    }
+                    load_weights
+                        .insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
+                    let session = plugin
+                        .load_session(engine, &load_weights)
+                        .map_err(model_error_to_strassen)?;
+                    Ok(WarmPluginRunner::new(session))
+                },
+            )?;
+
+            // Build per-invoke WeightSlots, attaching pooled Flux2Vae when the VAE component is
+            // AutoencoderKLFlux2 (0s cross-model VAE reuse across FLUX.2, FLUX.3 Klein, Fibo 2,
+            // Ideogram 4.6, MOSS-Image).
+            let mut run_weights = strassen_model::WeightSlots::new();
+            run_weights.insert_checkpoint(
+                "transformer",
+                Arc::clone(&active_dit),
+                Some("transformer".to_owned()),
+            );
+            run_weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
+            if let Some(ref vae_ckpt) = vae_source {
+                run_weights.insert_checkpoint("vae", Arc::clone(vae_ckpt), Some("vae".to_owned()));
+                let is_flux2_vae = vae_ckpt
+                    .component("vae")
+                    .ok()
+                    .and_then(|comp| strassen_components::vae::VaeConfig::from_component(comp).ok())
+                    .is_some_and(|cfg| cfg.variant == strassen_components::vae::VaeVariant::Flux2);
+                if is_flux2_vae
+                    && let Some(shared_flux2_vae) = run_ctx.shared_flux2_vae()
+                {
+                    let policies = run_ctx.policies();
+                    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(policies.device, vae_ckpt);
+                    let (shared_entry, hit) = shared_flux2_vae.get_or_try_insert_with(
+                        vae_key.clone(),
+                        || -> Result<SharedFlux2VaeEntry> {
+                            let vae_engine = Engine::cuda(
+                                strassen::engine::EngineConfig::new()
+                                    .with_device(policies.device)
+                                    .with_sidecar_path(&policies.sidecar_path),
+                            )?;
+                            let vae = strassen_components::vae::autoencoder_kl::Flux2Vae::from_checkpoint(
+                                Arc::clone(&vae_engine),
+                                Arc::clone(vae_ckpt),
+                            )?;
+                            Ok(SharedFlux2VaeEntry {
+                                vae: Arc::new(vae),
+                                engine: vae_engine,
+                            })
+                        },
+                    )?;
+                    if hit {
+                        tracing::info!(
+                            plugin = spec.id,
+                            vae_weights_fp = %vae_key.weights_fingerprint,
+                            vae_config_fp = %vae_key.config_fingerprint,
+                            "ModelPlugin reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                        );
+                    }
+                    run_weights.insert_resource(
+                        strassen_components::vae::SHARED_FLUX2_VAE_RESOURCE_KEY,
+                        Arc::new(strassen_components::vae::SharedFlux2VaeHandle {
+                            vae: shared_entry.vae,
+                            engine: shared_entry.engine,
+                        }),
+                    );
+                }
+            }
+
+            // Hot-swap transformer LoRAs on the warm session without reloading base weights.
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &active_dit,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if lease.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set(spec.title, &lora_slots)?;
+                lease
+                    .session
+                    .set_loras(lora_set)
+                    .map_err(model_error_to_strassen)?;
+                lease.active_adapters = requested_adapters;
+                tracing::info!(
+                    plugin = spec.id,
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "ModelPlugin hot-swapped runtime LoraSet on warm session (0 base weight reload)"
+                );
+            }
+
+            let primary_engine = lease
+                .session
+                .engines()
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    Error::Config(format!("ModelSession for `{}` returned no Engine", spec.id))
+                })?;
+
+            let llm_cfg = run_ctx.llm_cfg().cloned();
+            let llm_cache = run_ctx.llm_cache();
+            let precomputed_override = run_ctx.precomputed_override();
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&primary_engine)));
+
+            let text_encoder = llm_cfg.map(|cfg| {
+                LlmClientTextEncoder::new(cfg, llm_cache, precomputed_override, spec.title)
+            });
+
+            let request_id = run_ctx.request_id().to_owned();
+            let cancel_token = run_ctx.cancel_token();
+            let yield_gate = crate::server::active_yield_gate(&request_id);
+            let taps_enabled = std::env::var_os("COZY_ORACLE_TAPS")
+                .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+
+            let mut progress_sink =
+                IpcRunProgressSink::new(&request_id, run_ctx.writer_mut(), Arc::clone(&cancel_token));
+
+            let exec_outcome: Result<AppOutputs> = {
+                let step_ctx =
+                    strassen::ctx::StepCtx::with_engine(Arc::clone(&primary_engine), 16 * 1024 * 1024)?;
+                let fallback_te = strassen_model::NullTextEncoder;
+                let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
+                    Some(enc) => enc,
+                    None => &fallback_te,
+                };
+                let empty_staged = PluginStagedInputs::new();
+                let tap_recorder = strassen_model::TapRecorder::new(taps_enabled);
+                let mut plugin_ctx = PluginRunCtx::new(
+                    Arc::clone(&primary_engine),
+                    step_ctx,
+                    &run_weights,
+                    te_ref,
+                    &empty_staged,
+                    &mut progress_sink,
+                    tap_recorder,
+                    yield_gate,
+                    Arc::clone(&cancel_token),
+                )
+                .with_session(&mut *lease.session)
+                .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone());
+
+                let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
+                let meta = plugin_ctx.run_meta().clone();
+                let emitted = plugin_ctx.take_emitted_images();
+                drop(plugin_ctx);
+
+                let mut peak_vram_bytes = meta.peak_vram_bytes;
+                if let Some((used, _)) = primary_engine.mem_info() {
+                    peak_vram_bytes = peak_vram_bytes.max(used);
+                }
+
+                if let Some(io_err) = progress_sink.take_io_error() {
+                    Err(Error::Io(io_err))
+                } else if cancel_token.load(Ordering::Acquire)
+                    || matches!(run_res, Err(ModelError::Cancelled))
+                {
+                    Ok(AppOutputs::Cancelled { peak_vram_bytes })
+                } else {
+                    match run_res {
+                        Ok(model_out) => {
+                            convert_plugin_output(model_out, emitted, meta, peak_vram_bytes)
+                        }
+                        Err(err) => Err(model_error_to_strassen(err)),
+                    }
+                }
+            };
+
+            lease.finish_result(&exec_outcome);
+            exec_outcome
+        }
+
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (id_or_family, bind, warm_cache, call, load_ctx, run_ctx);
+            Err(Error::Unsupported(
+                "ModelPlugin GPU execution requires a CUDA build (`cozy-runtime --features cuda`)"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Execute a registered [`ModelPlugin`] directly against an already-built [`PluginRunCtx`]
+    /// (used by standalone tests and offline harnesses).
     pub fn invoke(
         &self,
         id_or_alias: &str,
         entrypoint: &str,
         payload: Value,
-        ctx: &mut RunCtx<'_>,
+        ctx: &mut PluginRunCtx<'_>,
     ) -> std::result::Result<ModelOutput, PluginHostError> {
         let plugin = self
             .registry
@@ -292,8 +1088,121 @@ impl PluginHost {
     }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn convert_plugin_output(
+    model_out: ModelOutput,
+    emitted_images: Vec<strassen_model::EmittedImage>,
+    meta: strassen_model::RunArtifactMeta,
+    peak_vram_bytes: u64,
+) -> Result<AppOutputs> {
+    match model_out {
+        ModelOutput::Image(artifact) => {
+            let img = emitted_images.into_iter().next().ok_or_else(|| {
+                Error::Config(format!(
+                    "ModelPlugin returned ImageArtifact `{}` without emitting encoded bytes via RunCtx::emit_image",
+                    artifact.id
+                ))
+            })?;
+            let format = map_plugin_image_format(artifact.format);
+            let references = convert_bound_references(meta.references);
+            let width = img.artifact.width;
+            let height = img.artifact.height;
+            let seed = img.artifact.seed.or(artifact.seed).unwrap_or(meta.seed);
+            let prompt = if !meta.prompt.is_empty() {
+                meta.prompt
+            } else {
+                artifact.prompt.unwrap_or_default()
+            };
+            Ok(AppOutputs::GeneratedImages {
+                images: vec![GeneratedImage {
+                    png_bytes: img.bytes,
+                    width,
+                    height,
+                    seed,
+                }],
+                format,
+                prompt,
+                width,
+                height,
+                steps: meta.steps,
+                guidance_scale: meta.guidance_scale,
+                seed: meta.seed,
+                references,
+                peak_vram_bytes,
+            })
+        }
+        ModelOutput::Multi { artifacts } => {
+            if emitted_images.is_empty() {
+                return Err(Error::Config(format!(
+                    "ModelPlugin returned Multi ({} artifacts) without emitting image bytes",
+                    artifacts.len()
+                )));
+            }
+            let format = emitted_images
+                .first()
+                .map(|i| map_plugin_image_format(i.artifact.format))
+                .unwrap_or(RuntimeImageFormat::Webp);
+            let out_w = emitted_images.first().map_or(0, |i| i.artifact.width);
+            let out_h = emitted_images.first().map_or(0, |i| i.artifact.height);
+            let images: Vec<GeneratedImage> = emitted_images
+                .into_iter()
+                .enumerate()
+                .map(|(idx, img)| GeneratedImage {
+                    png_bytes: img.bytes,
+                    width: img.artifact.width,
+                    height: img.artifact.height,
+                    seed: img
+                        .artifact
+                        .seed
+                        .unwrap_or_else(|| meta.seed.wrapping_add(idx as u64)),
+                })
+                .collect();
+            let references = convert_bound_references(meta.references);
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format,
+                prompt: meta.prompt,
+                width: out_w,
+                height: out_h,
+                steps: meta.steps,
+                guidance_scale: meta.guidance_scale,
+                seed: meta.seed,
+                references,
+                peak_vram_bytes,
+            })
+        }
+        ModelOutput::Text(text) => Ok(AppOutputs::Text {
+            text: text.text,
+            extra_doc_fields: BTreeMap::new(),
+            peak_vram_bytes,
+        }),
+        other => Err(Error::Unsupported(format!(
+            "PluginHost output conversion not yet implemented for {other:?}"
+        ))),
+    }
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn convert_bound_references(
+    records: Vec<strassen_model::BoundReferenceRecord>,
+) -> Vec<BoundReference> {
+    records
+        .into_iter()
+        .map(|r| BoundReference {
+            digest: r.digest,
+            role: if r.role == "edit" {
+                ReferenceRole::Edit
+            } else {
+                ReferenceRole::Reference
+            },
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use cozy_plugin_spec::{
         ImageArtifact, ImageFormat, ModelInputs, OutputKind, PromptingSpec, RuntimeKind,
         entrypoint_spec,
@@ -319,16 +1228,16 @@ mod tests {
         &[entrypoint_spec::<MigratedTestInputs>(OutputKind::Image)];
 
     const TEST_SPEC: ModelSpec = ModelSpec {
-        id: "_/flux3-klein",
-        aliases: &["flux-3-klein"],
+        id: "_/synthetic-migrated",
+        aliases: &["synthetic-migrated-alias"],
         release: "0.29.0",
         revision: 1,
         updated_at: "2026-12-18",
         title: "Test Migrated Plugin",
         summary: "Verifies PluginRegistry takes precedence over legacy ModelFamily",
         runtime: RuntimeKind::Strassen,
-        family: "",
-        application: "",
+        family: "synthetic-migrated",
+        application: "synthetic_migrated:app",
         entrypoints: TEST_ENTRYPOINTS,
         slots: &[],
         parallel_degrees: &[1],
@@ -355,7 +1264,7 @@ mod tests {
 
         fn run(
             &self,
-            _ctx: &mut RunCtx<'_>,
+            _ctx: &mut PluginRunCtx<'_>,
             inputs: Self::Inputs,
         ) -> strassen_model::Result<ModelOutput> {
             let MigratedTestInputsFields { prompt, steps } = inputs.into_fields();
@@ -386,12 +1295,12 @@ mod tests {
 
         // Migrated slug & alias resolve to `DispatchRoute::Plugin` BEFORE `ModelFamily`.
         assert!(matches!(
-            host.resolve_route("flux3-klein"),
-            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/flux3-klein"
+            host.resolve_route("synthetic-migrated"),
+            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/synthetic-migrated"
         ));
         assert!(matches!(
-            host.resolve_route("flux-3-klein"),
-            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/flux3-klein"
+            host.resolve_route("synthetic-migrated-alias"),
+            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/synthetic-migrated"
         ));
 
         // Unmigrated model slugs fall back cleanly to `ModelFamily`.
@@ -411,7 +1320,7 @@ mod tests {
             let mut ctx = harness.ctx().unwrap();
             let out = host
                 .invoke(
-                    "flux-3-klein",
+                    "synthetic-migrated-alias",
                     "generate",
                     json!({ "prompt": "sunrise over ocean", "steps": 6 }),
                     &mut ctx,
@@ -421,7 +1330,7 @@ mod tests {
 
             let retired_err = host
                 .invoke(
-                    "flux3-klein",
+                    "synthetic-migrated",
                     "generate",
                     json!({ "prompt": "test", "legacy_knob": 1 }),
                     &mut ctx,
@@ -434,7 +1343,7 @@ mod tests {
         assert!(
             host.registry()
                 .validate_package_interface(
-                    "flux3-klein",
+                    "synthetic-migrated",
                     &json!({
                         "functions": [
                             { "name": "generate", "inputs": { "prompt": {}, "steps": {} } },
@@ -447,7 +1356,7 @@ mod tests {
         assert!(
             host.registry()
                 .validate_package_interface(
-                    "flux3-klein",
+                    "synthetic-migrated",
                     &json!({
                         "functions": [
                             { "name": "generate", "inputs": { "prompt": {}, "bogus_field": {} } }
@@ -456,5 +1365,171 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn default_builtin_routes_flux3_klein_to_plugin_and_validates_live_manifest() {
+        let host = PluginHost::default_builtin();
+
+        // All canonical IDs, family slug, and aliases resolve to `Flux3KleinPlugin` FIRST.
+        for key in [
+            "flux3-klein",
+            "flux-3-klein",
+            "flux.3-klein",
+            "_/flux.3-klein",
+            "_/flux3-klein",
+            "_/flux-3-klein",
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_route(key),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/flux.3-klein"
+                ),
+                "expected `{key}` to route to Flux3KleinPlugin"
+            );
+        }
+
+        // Unmigrated models still fall back cleanly to `ModelFamily`.
+        for legacy in ["sdxl", "flux2", "moss-image", "qwen-image-2", "ltx25"] {
+            assert!(
+                matches!(host.resolve_route(legacy), Some(DispatchRoute::LegacyFamily(_))),
+                "expected unmigrated `{legacy}` to stay on LegacyFamily"
+            );
+        }
+
+        // Validate against the real built-in `cozy.package/1` manifest projected by `api::builtins`.
+        let builtin = api::builtins::all()
+            .into_iter()
+            .find(|b| b.shown() == "flux.3-klein")
+            .expect("built-in flux.3-klein package exists");
+        let doc = builtin.interface_value();
+        host.registry()
+            .validate_package_interface("flux3-klein", &doc)
+            .expect("real built-in flux-3-klein cozy.package/1 manifest must validate cleanly");
+
+        // Validate host envelope + prepare_request + pre_encode_query parity + strict refusal.
+        let meta = HostPrepareMeta {
+            application: "flux_3_klein:app",
+            variant_name: "flux-3-klein-4b",
+            block_count: 43,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let mut payload = json!({
+            "prompt": "a ceramic teapot on a wooden desk",
+            "width": 1024,
+            "height": 1024,
+            "lora_mode": "bake",
+            "face_identity": "off",
+        });
+        crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
+        let prep = host
+            .prepare_request("flux3-klein", "generate", &payload, &meta)
+            .expect("flux3-klein prepare_request must accept valid payload + host envelope");
+        assert_eq!(prep.profile, InferenceProfile::Fast);
+        assert_eq!(
+            prep.geometry,
+            Some(
+                DenoiseGeometry::image(1024, 1024)
+                    .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
+            )
+        );
+        // `lora_mode` and `face_identity` produce explicit `"ignored"` adjustments; `profile` does not.
+        assert!(
+            prep.adjustments
+                .iter()
+                .any(|a| a["field"] == "lora_mode" && a["kind"] == "ignored")
+        );
+        assert!(
+            !prep
+                .adjustments
+                .iter()
+                .any(|a| a["field"] == "profile")
+        );
+
+        // Pre-encode query matches `LlmHiddenStateQuery::flux3_klein_qwen3_vl` 100%.
+        let expected_q =
+            LlmHiddenStateQuery::flux3_klein_qwen3_vl("a ceramic teapot on a wooden desk", None);
+        let actual_q = prep
+            .pre_encode_query
+            .as_ref()
+            .expect("pre_encode_query must be populated");
+        assert_eq!(actual_q.prompt, expected_q.prompt);
+        assert_eq!(actual_q.layers, expected_q.layers);
+        assert_eq!(actual_q.hf_hidden_state_index, expected_q.hf_hidden_state_index);
+        assert_eq!(actual_q.concat_layers, expected_q.concat_layers);
+        assert_eq!(actual_q.pad_multiple, expected_q.pad_multiple);
+        assert_eq!(actual_q.max_length, expected_q.max_length);
+        assert_eq!(actual_q.max_layer, expected_q.max_layer);
+        assert_eq!(actual_q.add_special_tokens, expected_q.add_special_tokens);
+        assert_eq!(actual_q.parse_special, expected_q.parse_special);
+
+        // Retired `attention_backend`, retired `keep_unchanged`, and unknown fields fail loudly.
+        assert!(
+            host.prepare_request(
+                "flux3-klein",
+                "generate",
+                &json!({"prompt": "hi", "attention_backend": "flash-attn3-fp8"}),
+                &meta,
+            )
+            .is_err()
+        );
+        let retired = host
+            .prepare_request(
+                "flux3-klein",
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &meta,
+            )
+            .err()
+            .expect("keep_unchanged must be refused");
+        assert!(retired.contains("keep_unchanged") || retired.contains("retired"));
+        let rogue = host
+            .prepare_request(
+                "flux3-klein",
+                "generate",
+                &json!({"prompt": "hi", "rogue_field": 123}),
+                &meta,
+            )
+            .err()
+            .expect("unknown field must be refused");
+        assert!(rogue.contains("rogue_field") || rogue.contains("unknown"));
+
+        // Staged input resolution maps missing refs cleanly to `input_not_staged`.
+        let mut up_call = host
+            .prepare_request(
+                "flux3-klein",
+                "upscale",
+                &json!({"image": {"file": "missing-ref"}}),
+                &meta,
+            )
+            .expect("upscale prepare succeeds before staging");
+        let err = host
+            .resolve_prepared_inputs("flux3-klein", &mut up_call, &BTreeMap::new())
+            .expect_err("unstaged ref must return NotStaged");
+        assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-ref"));
+
+        let hex = "a".repeat(64);
+        let mut staged_map = BTreeMap::new();
+        staged_map.insert(
+            "image".to_owned(),
+            executor_api::InputFile {
+                local: PathBuf::from("/spool/inputs/000-image.png"),
+                media_type: "image/png".to_owned(),
+                digest: format!("sha256:{hex}"),
+                length: 256,
+                order: 0,
+            },
+        );
+        let mut up_call_ok = host
+            .prepare_request(
+                "flux3-klein",
+                "upscale",
+                &json!({"image": {"file": format!("sha256:{hex}")}}),
+                &meta,
+            )
+            .unwrap();
+        host.resolve_prepared_inputs("flux3-klein", &mut up_call_ok, &staged_map)
+            .expect("staged sha256 ref must resolve cleanly");
     }
 }

@@ -1190,12 +1190,9 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with ALL 21 migrated `ModelApp` families
-    /// across Waves 1, 2A, 2B, and 2C (100% of `ModelFamily` variants: `bi-ref-net`,
-    /// `upscale-dat2`, `flux2`, `face-identity`, `sdxl`, `anima`, `fibo-2`, `flux3-klein`,
-    /// `hidream-o1`, `qwen-image-2`, `hunyuan-image-3`, `ideogram-4-6`, `krea2`, `moss-image`,
-    /// `p-h3-image`, `minimax-h3-image`, `ltx25`, `hy-nomas`, `kandinsky-6`, `minimax-h3`,
-    /// `relay-vsr`).
+    /// Build the default runtime registry populated with the remaining 20 unmigrated `ModelApp`
+    /// families while migrated Strassen v1 `ModelPlugin`s (starting with `flux3-klein`, `cr-406`)
+    /// are served FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
@@ -1205,7 +1202,6 @@ impl AppRegistry {
         reg.register(crate::sdxl_app::SdxlApp);
         reg.register(crate::anima_app::AnimaApp);
         reg.register(crate::fibo2_app::Fibo2App);
-        reg.register(crate::flux3_klein_app::Flux3KleinApp);
         reg.register(crate::hidream_o1_app::HiDreamO1App);
         reg.register(crate::qwen_image_2_app::QwenImage2App);
         reg.register(crate::hunyuan_image_3_app::HunyuanImage3App);
@@ -2038,7 +2034,8 @@ mod tests {
     #[test]
     fn default_builtin_registry_validates_every_builtin_manifest_file_for_registered_families() {
         let reg = AppRegistry::default_builtin();
-        let expected_families = [
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
+        let expected_legacy_families = [
             "bi-ref-net",
             "upscale-dat2",
             "flux2",
@@ -2046,7 +2043,6 @@ mod tests {
             "sdxl",
             "anima",
             "fibo-2",
-            "flux3-klein",
             "hidream-o1",
             "qwen-image-2",
             "hunyuan-image-3",
@@ -2061,15 +2057,19 @@ mod tests {
             "minimax-h3",
             "relay-vsr",
         ];
-        assert_eq!(reg.families().len(), expected_families.len());
-        for fam in expected_families {
+        assert_eq!(reg.families().len(), expected_legacy_families.len());
+        for fam in expected_legacy_families {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
         }
+        assert!(
+            plugins.registry().contains("flux3-klein") && !reg.contains("flux3-klein"),
+            "flux3-klein must be served exclusively by PluginRegistry (flux3_klein_app.rs deleted)"
+        );
 
         // Load EVERY real built-in manifest projected from `cozy_model_catalog::CATALOG`
         // (including `rmbg-3` which shares `family: "fibo-2"` and `orbit` which shares
         // `family: "minimax-h3"`!) and prove `validate_package_interface` succeeds on 100% of
-        // non-LLM manifests (only pure LLM packages served by `cozy-llama` have `family: "llm"`).
+        // non-LLM manifests across `PluginHost` (migrated) + `AppRegistry` (remaining legacy).
         let mut validated_pkgs: Vec<String> = Vec::new();
         let mut skipped_llm_pkgs: Vec<String> = Vec::new();
         for builtin in api::builtins::all() {
@@ -2082,16 +2082,27 @@ mod tests {
                 skipped_llm_pkgs.push(pkg_name);
                 continue;
             }
-            let app = reg.get(family).unwrap_or_else(|| {
-                panic!(
-                    "builtin manifest {pkg_name} declares non-LLM family `{family}` which is NOT registered in AppRegistry::default_builtin()"
-                )
-            });
-            app.validate_package_interface(&doc).unwrap_or_else(|e| {
-                panic!(
-                    "builtin manifest {pkg_name} (family `{family}`) failed Load-time validation: {e}"
-                )
-            });
+            if plugins.registry().contains(family) {
+                plugins
+                    .registry()
+                    .validate_package_interface(family, &doc)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "builtin manifest {pkg_name} (migrated plugin `{family}`) failed Load-time validation: {e}"
+                        )
+                    });
+            } else {
+                let app = reg.get(family).unwrap_or_else(|| {
+                    panic!(
+                        "builtin manifest {pkg_name} declares non-LLM family `{family}` which is NOT registered in PluginRegistry or AppRegistry"
+                    )
+                });
+                app.validate_package_interface(&doc).unwrap_or_else(|e| {
+                    panic!(
+                        "builtin manifest {pkg_name} (family `{family}`) failed Load-time validation: {e}"
+                    )
+                });
+            }
             validated_pkgs.push(pkg_name);
         }
         validated_pkgs.sort();
@@ -2176,7 +2187,6 @@ mod tests {
             ("sdxl", "sdxl:app", "sdxl-base-1.0", "generate", sdxl::SDXL_DEFAULT_TEXT_TOKENS),
             ("anima", "anima:app", "anima-base-28l-2048d", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
             ("fibo-2", "fibo_2:app", "fibo-2-dev", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
-            ("flux3-klein", "flux_3_klein:app", "flux-3-klein-4b", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
             ("hidream-o1", "hidream_o1:app", "hidream-o1", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
             (
                 "qwen-image-2",

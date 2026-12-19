@@ -1,12 +1,14 @@
-//! Named weight-slot container exposed on [`crate::RunCtx::weights`].
+//! Named weight-slot & shared-resource container exposed on [`crate::RunCtx::weights`].
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use strassen::WeightLoader;
+use tensorfs::store::Checkpoint;
 
 use crate::error::{ModelError, Result};
 
@@ -15,6 +17,8 @@ use crate::error::{ModelError, Result};
 pub struct BoundWeightSlot {
     pub name: String,
     pub loader: Option<Arc<WeightLoader>>,
+    pub checkpoint: Option<Arc<Checkpoint>>,
+    pub component: Option<String>,
     pub path: Option<PathBuf>,
 }
 
@@ -23,15 +27,28 @@ impl std::fmt::Debug for BoundWeightSlot {
         f.debug_struct("BoundWeightSlot")
             .field("name", &self.name)
             .field("has_loader", &self.loader.is_some())
+            .field("has_checkpoint", &self.checkpoint.is_some())
+            .field("component", &self.component)
             .field("path", &self.path)
             .finish()
     }
 }
 
-/// Named collection of bound weight slots available to a [`crate::ModelPlugin`].
-#[derive(Debug, Clone, Default)]
+/// Named collection of bound weight slots, TensorFS checkpoints, and host-shared sub-model
+/// resources (such as a pooled shared VAE) available to a [`crate::ModelPlugin`].
+#[derive(Clone, Default)]
 pub struct WeightSlots {
     slots: BTreeMap<String, BoundWeightSlot>,
+    resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for WeightSlots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeightSlots")
+            .field("slots", &self.slots)
+            .field("resources", &self.resources.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl WeightSlots {
@@ -46,29 +63,68 @@ impl WeightSlots {
         loader: Arc<WeightLoader>,
     ) -> &mut Self {
         let name = slot_name.into();
-        self.slots.insert(
-            name.clone(),
-            BoundWeightSlot {
-                name,
-                loader: Some(loader),
-                path: None,
-            },
-        );
+        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
+            name,
+            loader: None,
+            checkpoint: None,
+            component: None,
+            path: None,
+        });
+        entry.loader = Some(loader);
+        self
+    }
+
+    /// Attach a live TensorFS [`Checkpoint`] (with optional default component name) under `slot_name`.
+    pub fn insert_checkpoint(
+        &mut self,
+        slot_name: impl Into<String>,
+        checkpoint: Arc<Checkpoint>,
+        component: Option<String>,
+    ) -> &mut Self {
+        let name = slot_name.into();
+        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
+            name,
+            loader: None,
+            checkpoint: None,
+            component: None,
+            path: None,
+        });
+        entry.checkpoint = Some(checkpoint);
+        if component.is_some() {
+            entry.component = component;
+        }
         self
     }
 
     /// Attach a checkpoint path placeholder (useful for offline tests or lazy slots).
     pub fn insert_path(&mut self, slot_name: impl Into<String>, path: PathBuf) -> &mut Self {
         let name = slot_name.into();
-        self.slots.insert(
-            name.clone(),
-            BoundWeightSlot {
-                name,
-                loader: None,
-                path: Some(path),
-            },
-        );
+        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
+            name,
+            loader: None,
+            checkpoint: None,
+            component: None,
+            path: None,
+        });
+        entry.path = Some(path);
         self
+    }
+
+    /// Attach a host-managed shared sub-model resource (e.g., shared `Flux2Vae` + `Engine`).
+    pub fn insert_resource<T: Any + Send + Sync + 'static>(
+        &mut self,
+        key: impl Into<String>,
+        resource: Arc<T>,
+    ) -> &mut Self {
+        self.resources.insert(key.into(), resource);
+        self
+    }
+
+    /// Look up a typed shared resource previously registered under `key`.
+    pub fn resource<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
+        self.resources
+            .get(key)
+            .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
     }
 
     /// Whether `slot_name` is bound.
@@ -83,8 +139,30 @@ impl WeightSlots {
 
     /// Require a slot's live [`WeightLoader`], failing loudly if absent.
     pub fn require_loader(&self, slot_name: &str) -> Result<&Arc<WeightLoader>> {
-        self.loader(slot_name)
-            .ok_or_else(|| ModelError::Weights(format!("required weight slot `{slot_name}` is not loaded")))
+        self.loader(slot_name).ok_or_else(|| {
+            ModelError::Weights(format!("required weight slot `{slot_name}` is not loaded"))
+        })
+    }
+
+    /// Look up a slot's TensorFS [`Checkpoint`].
+    pub fn checkpoint(&self, slot_name: &str) -> Option<&Arc<Checkpoint>> {
+        self.slots.get(slot_name).and_then(|s| s.checkpoint.as_ref())
+    }
+
+    /// Require a slot's TensorFS [`Checkpoint`], failing loudly if absent.
+    pub fn require_checkpoint(&self, slot_name: &str) -> Result<&Arc<Checkpoint>> {
+        self.checkpoint(slot_name).ok_or_else(|| {
+            ModelError::Weights(format!(
+                "required checkpoint slot `{slot_name}` is not bound"
+            ))
+        })
+    }
+
+    /// Look up the default component name recorded for `slot_name`.
+    pub fn component_name(&self, slot_name: &str) -> Option<&str> {
+        self.slots
+            .get(slot_name)
+            .and_then(|s| s.component.as_deref())
     }
 
     /// Look up an attached filesystem path for `slot_name`, if recorded.

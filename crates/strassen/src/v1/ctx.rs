@@ -1249,6 +1249,32 @@ impl StepCtx {
         self.engine.upload_into_persistent(dst, data)
     }
 
+    /// Update an existing persistent FP32 tensor in-place from an `f32` slice (preserving its VA
+    /// across denoising steps and warm-runner calls); rejected loudly during CUDA graph capture.
+    pub fn upload_f32_into(&self, dst: &mut Tensor, data: &[f32]) -> Result<()> {
+        self.reject_if_capturing("upload_f32_into")?;
+        if dst.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "upload_f32_into requires F32 destination tensor, got {}",
+                dst.dtype()
+            )));
+        }
+        if data.len() != dst.numel() {
+            return Err(Error::Config(format!(
+                "upload_f32_into length {} != tensor numel {} (shape {:?})",
+                data.len(),
+                dst.numel(),
+                dst.shape()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.record_host_transfer();
+        self.engine.upload_into_persistent(dst, &bytes)
+    }
+
     /// Update an existing persistent BF16 tensor in-place from an `f32` slice; rejected loudly
     /// during CUDA graph capture.
     pub fn upload_f32_as_bf16_into(&self, dst: &mut Tensor, data: &[f32]) -> Result<()> {

@@ -452,3 +452,301 @@ pub fn reconcile_layout_table(text: &str, locked: &[Map<String, Value>]) -> Stri
 
     with_layout_table(&caption, &out)
 }
+
+// ============================================================================
+// Canvas Sizing, Normalized Box/Region Validation & RGBA Cropping
+// ============================================================================
+
+/// Structured layout region placed on FLUX.3 Klein's 0-1000 layout canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Flux3Region {
+    /// Normalized `[x0, y0, x1, y1]` corners in `[0.0, 1.0]` with `x0 < x1` and `y0 < y1`.
+    pub box_xyxy: [f64; 4],
+    /// Description of what goes in the box.
+    pub prompt: String,
+    /// Optional literal text to render inside the box.
+    pub text: Option<String>,
+}
+
+/// Validate a normalized `[x0, y0, x1, y1]` slice in `[0.0, 1.0]` with non-zero area on the
+/// 0..=1000 canvas grid, sorting corners ascending.
+pub fn parse_flux3_normalized_box_slice(
+    coords_raw: &[f64],
+    field: &str,
+) -> std::result::Result<[f64; 4], String> {
+    if coords_raw.len() != 4 {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` must have exactly 4 coordinates (got {})",
+            coords_raw.len()
+        ));
+    }
+    let mut coords = [0.0_f64; 4];
+    for (i, &v) in coords_raw.iter().enumerate() {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(format!(
+                "FLUX.3 Klein `{field}[{i}]` ({v}) must be finite and in [0.0, 1.0]"
+            ));
+        }
+        coords[i] = v;
+    }
+    let (x0, x1) = if coords[0] <= coords[2] {
+        (coords[0], coords[2])
+    } else {
+        (coords[2], coords[0])
+    };
+    let (y0, y1) = if coords[1] <= coords[3] {
+        (coords[1], coords[3])
+    } else {
+        (coords[3], coords[1])
+    };
+    if x0 == x1 || y0 == y1 {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` must have non-zero width and height, got {coords:?}"
+        ));
+    }
+    let grid = canvas_box([x0, y0, x1, y1]);
+    let grid_val = Value::Array(grid.into_iter().map(Value::from).collect());
+    if valid_box(&grid_val).is_none() {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` collapses to a degenerate 0-1000 canvas box {grid:?}"
+        ));
+    }
+    Ok([x0, y0, x1, y1])
+}
+
+/// Validate a JSON `[x0, y0, x1, y1]` normalized box array in `[0.0, 1.0]`.
+pub fn parse_flux3_normalized_box_json(
+    val: &Value,
+    field: &str,
+) -> std::result::Result<[f64; 4], String> {
+    let arr = val.as_array().ok_or_else(|| {
+        format!("FLUX.3 Klein `{field}` must be a 4-element array [x0, y0, x1, y1]")
+    })?;
+    if arr.len() != 4 {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` must have exactly 4 coordinates (got {})",
+            arr.len()
+        ));
+    }
+    let mut nums = [0.0_f64; 4];
+    for (i, item) in arr.iter().enumerate() {
+        if item.is_boolean() {
+            return Err(format!(
+                "FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]"
+            ));
+        }
+        nums[i] = item.as_f64().ok_or_else(|| {
+            format!("FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]")
+        })?;
+    }
+    parse_flux3_normalized_box_slice(&nums, field)
+}
+
+/// Parse and validate JSON `regions` rows into [`Flux3Region`]s.
+pub fn parse_flux3_regions(raw_regions: &[Value]) -> std::result::Result<Vec<Flux3Region>, String> {
+    let mut regions = Vec::with_capacity(raw_regions.len());
+    for (i, item) in raw_regions.iter().enumerate() {
+        let robj = item
+            .as_object()
+            .ok_or_else(|| format!("FLUX.3 Klein `regions[{i}]` must be a JSON object"))?;
+        let box_val = robj
+            .get("box")
+            .ok_or_else(|| format!("FLUX.3 Klein `regions[{i}]` is missing required `box`"))?;
+        let box_xyxy = parse_flux3_normalized_box_json(box_val, &format!("regions[{i}].box"))?;
+        let prompt_str = robj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("FLUX.3 Klein `regions[{i}].prompt` must be a non-empty string")
+            })?
+            .to_owned();
+        let text = match robj.get("text") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "FLUX.3 Klein `regions[{i}].text` must be a non-empty string or null"
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            Some(_) => {
+                return Err(format!(
+                    "FLUX.3 Klein `regions[{i}].text` must be a string or null"
+                ));
+            }
+        };
+        regions.push(Flux3Region {
+            box_xyxy,
+            prompt: prompt_str,
+            text,
+        });
+    }
+    Ok(regions)
+}
+
+/// Build FLUX.3 Klein's 0-1000 layout table rows matching verbatim upstream
+/// `packages/flux-3-klein/flux_3_klein/__init__.py::layout_rows`.
+pub fn build_flux3_layout_rows(
+    reference_boxes: &[Option<[f64; 4]>],
+    has_pictures: bool,
+    regions: &[Flux3Region],
+) -> Vec<Map<String, Value>> {
+    let mut rows = Vec::new();
+    for (i, maybe_box) in reference_boxes.iter().enumerate() {
+        if let Some(box_xyxy) = maybe_box {
+            let grid = canvas_box(*box_xyxy);
+            let mut row = Map::new();
+            row.insert("id".into(), Value::String(format!("obj_{}", rows.len() + 1)));
+            row.insert("from".into(), Value::String(format!("ref_image_{i}")));
+            row.insert("src_bbox".into(), Value::Null);
+            row.insert(
+                "tgt_bbox".into(),
+                Value::Array(grid.into_iter().map(Value::from).collect()),
+            );
+            row.insert("desc".into(), Value::String(String::new()));
+            rows.push(row);
+        }
+    }
+    for region in regions {
+        let grid = canvas_box(region.box_xyxy);
+        let desc = match region.text.as_deref() {
+            Some(text) if !text.is_empty() => format!("{} \"{text}\"", region.prompt.trim()),
+            _ => region.prompt.trim().to_owned(),
+        };
+        let mut row = Map::new();
+        row.insert("id".into(), Value::String(format!("obj_{}", rows.len() + 1)));
+        if has_pictures {
+            row.insert("from".into(), Value::String("target".to_owned()));
+            row.insert("src_bbox".into(), Value::Null);
+            row.insert(
+                "tgt_bbox".into(),
+                Value::Array(grid.into_iter().map(Value::from).collect()),
+            );
+            row.insert("desc".into(), Value::String(desc));
+        } else {
+            row.insert(
+                "bbox".into(),
+                Value::Array(grid.into_iter().map(Value::from).collect()),
+            );
+            row.insert("desc".into(), Value::String(desc));
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// Compile any `boxes`/`regions` layout rows into FLUX.3 Klein's 0-1000 JSON layout caption.
+pub fn resolve_flux3_effective_prompt(
+    prompt: &str,
+    reference_boxes: &[Option<[f64; 4]>],
+    has_pictures: bool,
+    regions: &[Flux3Region],
+) -> String {
+    let layout_rows = build_flux3_layout_rows(reference_boxes, has_pictures, regions);
+    if layout_rows.is_empty() {
+        return prompt.to_owned();
+    }
+    if detect_layout_table(prompt).is_some() {
+        reconcile_layout_table(prompt, &layout_rows)
+    } else {
+        with_layout_table(prompt, &layout_rows)
+    }
+}
+
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on FLUX.3 Klein's 32-pixel canvas grid (`64..=4096` px sides, `<= 4 MiP`, matching
+/// `packages/flux-3-klein/flux_3_klein/__init__.py::SIZES`).
+pub fn resolve_flux3_klein_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const GRID: u32 = 32;
+    const MIN_PIXELS: u64 = (FLUX3_MIN_SIDE as u64) * (FLUX3_MIN_SIDE as u64);
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "FLUX.3 Klein aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "FLUX.3 Klein `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let area = (target_megapixels * (1u64 << 20) as f64)
+        .clamp(MIN_PIXELS as f64, FLUX3_MATCH_MAX_PIXELS as f64);
+    let ratio = f64::from(aspect_w) / f64::from(aspect_h);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(FLUX3_MIN_SIDE), f64::from(FLUX3_MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID)
+            .clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > FLUX3_MATCH_MAX_PIXELS {
+        if w >= h && w > FLUX3_MIN_SIDE {
+            w -= GRID;
+        } else if h > FLUX3_MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
+
+/// Resolve the effective FLUX.3 Klein canvas dimensions given decoded reference/init dimensions
+/// and parsed request flags. Only `upscale`, `<edit:name>` (`has_edit_target`), or `init_image`
+/// inherits target aspect ratio; plain reference-only generations keep the neutral canvas
+/// (`xs-261`, Owner decision 2026-12-17).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_flux3_klein_canvas_dimensions(
+    params_w: u32,
+    params_h: u32,
+    explicit_dimensions: bool,
+    has_placed_references: bool,
+    inherits_target: bool,
+    megapixels: Option<f64>,
+    first_media_dims: Option<(u32, u32)>,
+) -> std::result::Result<(u32, u32), String> {
+    if has_placed_references || explicit_dimensions || !inherits_target {
+        return Ok((params_w, params_h));
+    }
+    let Some((ref_w, ref_h)) = first_media_dims else {
+        return Ok((params_w, params_h));
+    };
+    if ref_w == 0 || ref_h == 0 {
+        return Ok((params_w, params_h));
+    }
+    // Owner decision (2026-12-18): preserve edit/init/upscale target aspect ratio while defaulting
+    // omitted `megapixels` to 4.0 MP (clamped cleanly to FLUX.3 Klein's <= 4 MiP bounds).
+    let target_mp = megapixels.unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS);
+    resolve_flux3_klein_size(ref_w, ref_h, target_mp)
+}
+
+/// Crop an `[src_h, src_w, 4]` RGBA8 buffer to `[crop_h, crop_w, 4]` starting at `(left, top)`.
+pub fn crop_rgba8(
+    rgba: &[u8],
+    src_w: u32,
+    left: u32,
+    top: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let l = left as usize;
+    let t = top as usize;
+    let cw = crop_w as usize;
+    let ch = crop_h as usize;
+    let mut out = Vec::with_capacity(cw * ch * 4);
+    for y in t..(t + ch) {
+        let row_start = (y * sw + l) * 4;
+        out.extend_from_slice(&rgba[row_start..row_start + cw * 4]);
+    }
+    out
+}

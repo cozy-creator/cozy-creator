@@ -163,6 +163,18 @@ impl DenoiseLoop {
         }
     }
 
+    /// Attach a pre-existing fixed-VA [`SlotPool`] (e.g. persisted on a warm [`crate::ModelSession`]
+    /// so warm invocations reuse identical device VAs on Step 0).
+    pub fn with_slots(mut self, slots: SlotPool) -> Self {
+        self.slots = slots;
+        self
+    }
+
+    /// Consume this loop driver and reclaim its fixed-VA [`SlotPool`] for warm reuse.
+    pub fn into_slots(self) -> SlotPool {
+        self.slots
+    }
+
     /// Attach a [`LatentRgbPreviewer`] for automatic live RGB step previews.
     pub fn with_previewer(mut self, previewer: LatentRgbPreviewer) -> Self {
         self.previewer = Some(previewer);

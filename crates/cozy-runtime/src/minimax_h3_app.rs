@@ -11327,22 +11327,29 @@ mod tests {
             .is_err()
         );
 
-        // 5. Image apps (`flux3_klein`, `qwen_image_2`, `moss_image`) default to Quality,
+        // 5. Image apps/plugins (`flux3_klein`, `qwen_image_2`, `moss_image`) default to Quality,
         //    accept opt-in `fast`/`aggressive`, and refuse retired backends loudly.
-        let fk_def = crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
-            &json!({}),
-            "generate",
-            &inputs,
-        )
-        .unwrap();
+        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
+        let fk_meta = crate::model_app::PrepareMeta {
+            application: "flux_3_klein:app",
+            variant_name: "flux-3-klein-4b",
+            block_count: 43,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let fk_def = plugin_host
+            .prepare_request("flux3-klein", "generate", &json!({}), &fk_meta)
+            .unwrap();
         assert_eq!(fk_def.profile, InferenceProfile::Quality);
         assert!(
-            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
-                &json!({"attention_backend": "flash-attn3-fp8"}),
-                "generate",
-                &inputs,
-            )
-            .is_err()
+            plugin_host
+                .prepare_request(
+                    "flux3-klein",
+                    "generate",
+                    &json!({"attention_backend": "flash-attn3-fp8"}),
+                    &fk_meta,
+                )
+                .is_err()
         );
         let qi_fast = crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(
             &json!({"profile": "fast"}),

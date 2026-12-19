@@ -192,6 +192,7 @@ fn sample_staged_inputs() -> StagedInputs {
             width: Some(1024),
             height: Some(1024),
             duration_s: None,
+            path: None,
         })
         .with(ResolvedStagedMedia {
             id: "stage_mask_01".into(),
@@ -202,6 +203,7 @@ fn sample_staged_inputs() -> StagedInputs {
             width: Some(1024),
             height: Some(1024),
             duration_s: None,
+            path: None,
         })
         .with(ResolvedStagedMedia {
             id: "stage_video_take_01".into(),
@@ -212,6 +214,7 @@ fn sample_staged_inputs() -> StagedInputs {
             width: Some(1920),
             height: Some(1080),
             duration_s: Some(5.0),
+            path: None,
         })
         .with(ResolvedStagedMedia {
             id: "stage_audio_guide_01".into(),
@@ -222,6 +225,7 @@ fn sample_staged_inputs() -> StagedInputs {
             width: None,
             height: None,
             duration_s: Some(5.0),
+            path: None,
         })
 }
 
