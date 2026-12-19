@@ -52,7 +52,7 @@ use strassen_model::{
 };
 
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
-use crate::model_app::strip_unconsumed_host_fields;
+use crate::host_binding::strip_unconsumed_host_fields;
 
 /// Resource key in [`WeightSlots`] carrying an injectable [`OrbitHostBridge`] for
 /// [`OrbitPlugin`].
@@ -636,25 +636,6 @@ struct OrbitWireRequest {
     #[serde(default)]
     mode: Option<Value>,
 }
-
-pub(crate) const ORBIT_FIELDS: &[&str] = &[
-    "instructions",
-    "prompt",
-    "subject",
-    "image",
-    "first_frame",
-    "reference",
-    "subject_mention",
-    "subject_name",
-    "loop_mode",
-    "aspect_ratio",
-    "width",
-    "height",
-    "seed",
-    "turbo",
-    "orbit",
-    "mode",
-];
 
 pub(crate) fn parse_orbit_wire_request(
     payload: &Value,

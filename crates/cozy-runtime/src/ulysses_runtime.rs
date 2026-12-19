@@ -32,8 +32,6 @@ use strassen::{Error, Result};
 use std::collections::HashMap;
 
 #[cfg(feature = "cuda")]
-use crate::dispatch::ModelFamily;
-#[cfg(feature = "cuda")]
 use crate::warm_cache::WarmRunnerCache;
 
 /// Supported Ulysses parallelism degrees across all 4 wired DiT families
@@ -1487,7 +1485,7 @@ impl crate::warm_cache::WarmCacheValue for FollowerDitRunner {
 #[cfg(feature = "cuda")]
 #[derive(Default)]
 pub struct MultiRankWarmCache {
-    slots: Mutex<HashMap<(i32, ModelFamily), Arc<WarmRunnerCache<FollowerDitRunner>>>>,
+    slots: Mutex<HashMap<(i32, &'static str), Arc<WarmRunnerCache<FollowerDitRunner>>>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1504,7 +1502,7 @@ impl MultiRankWarmCache {
     pub(crate) fn slot(
         &self,
         device: i32,
-        family: ModelFamily,
+        family: &'static str,
     ) -> Arc<WarmRunnerCache<FollowerDitRunner>> {
         let (target, evicted_other_families): (
             Arc<WarmRunnerCache<FollowerDitRunner>>,
@@ -1750,7 +1748,7 @@ impl UlyssesRuntime {
     pub(crate) fn follower_warm_cache(
         &self,
         device: i32,
-        family: ModelFamily,
+        family: &'static str,
     ) -> Arc<WarmRunnerCache<FollowerDitRunner>> {
         self.follower_warm_cache.slot(device, family)
     }
@@ -1848,7 +1846,7 @@ impl UlyssesRuntime {
 
 #[cfg(feature = "cuda")]
 fn build_follower_dit_warm_key(
-    family: ModelFamily,
+    family: &'static str,
     device: i32,
     primary_sha256: &str,
     quant_policy: strassen::adapter::QuantPolicy,
@@ -1933,9 +1931,9 @@ impl UlyssesLtx25Driver {
     )> {
         let f_cache = self
             .ulysses_runtime
-            .follower_warm_cache(device, ModelFamily::Ltx25);
+            .follower_warm_cache(device, "ltx25");
         let f_key = build_follower_dit_warm_key(
-            ModelFamily::Ltx25,
+            "ltx25",
             device,
             &self.primary_checkpoint.id().sha256,
             self.quant_policy.clone(),
@@ -2284,9 +2282,9 @@ impl kandinsky_6::Kandinsky6MultiRankDriver for UlyssesKandinsky6Driver {
                 },
                 move |_rank, f_dev, f_pg| {
                     let f_cache =
-                        ulysses_for_f.follower_warm_cache(f_dev, ModelFamily::Kandinsky6);
+                        ulysses_for_f.follower_warm_cache(f_dev, "kandinsky-6");
                     let f_key = build_follower_dit_warm_key(
-                        ModelFamily::Kandinsky6,
+                        "kandinsky-6",
                         f_dev,
                         &primary_for_f.id().sha256,
                         qp_for_f.clone(),
@@ -2409,7 +2407,7 @@ impl kandinsky_6::Kandinsky6MultiRankDriver for UlyssesKandinsky6Driver {
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_plugin_multi_rank_drivers(
-    family: ModelFamily,
+    family: &str,
     target_devices: &[i32],
     ulysses: &Arc<UlyssesRuntime>,
     primary_checkpoint: &Arc<tensorfs::store::Checkpoint>,
@@ -2424,7 +2422,7 @@ pub(crate) fn attach_plugin_multi_rank_drivers(
         return None;
     }
     match family {
-        ModelFamily::Ltx25 => {
+        "ltx25" => {
             tracing::info!(
                 target_devices = ?target_devices,
                 world_size = target_devices.len(),
@@ -2461,7 +2459,7 @@ pub(crate) fn attach_plugin_multi_rank_drivers(
             );
             Some(warmup_guard)
         }
-        ModelFamily::Kandinsky6 => {
+        "kandinsky-6" => {
             let driver = Arc::new(UlyssesKandinsky6Driver {
                 target_devices: target_devices.to_vec(),
                 ulysses_runtime: Arc::clone(ulysses),

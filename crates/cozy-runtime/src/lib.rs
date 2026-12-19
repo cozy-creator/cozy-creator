@@ -15,12 +15,11 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod cli;
-pub mod dispatch;
-pub mod edit_frame;
+pub mod gpu_residency;
+pub mod host_binding;
 pub mod llm_client;
 pub mod lora_slots;
 pub mod media_io;
-pub mod model_app;
 pub(crate) mod model_need;
 pub mod orbit_plugin;
 pub mod plugin_host;
@@ -29,7 +28,6 @@ pub mod quantize;
 pub mod server;
 pub mod stage_memo;
 pub mod ulysses_runtime;
-pub mod gpu_residency;
 pub mod warm_cache;
 pub mod worker_state;
 
@@ -37,8 +35,7 @@ pub use cli::{
     MULTI_CALL_SUBCOMMAND, WASM_GPU_WORKER_SUBCOMMAND, run_from_args,
     run_wasm_gpu_worker_from_args,
 };
-pub use dispatch::ModelFamily;
-pub use plugin_host::{DispatchRoute, PluginHost, PluginHostError, PluginRegistry};
+pub use plugin_host::{PluginHost, PluginHostError, PluginRegistry};
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and
 /// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload, falling back

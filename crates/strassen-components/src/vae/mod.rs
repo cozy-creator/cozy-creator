@@ -2,8 +2,8 @@
 //! dependencies:
 //! - [`autoencoder_kl`]: Conv2d `AutoencoderKL` (SDXL `z = 4`) & `AutoencoderKLFlux2` (`z = 32`,
 //!   BN stats, 2×2 patchify/unpatchify, asymmetric MOSS-Image `[96, 192, 384, 384]` decoder,
-//!   overlap-tiled decode, CUDA [`autoencoder_kl::gpu`] runner, and [`autoencoder_kl::Flux2Vae`]
-//!   shared across `sdxl`, `flux-2`, `flux-3-klein`, `moss-image`, and `fibo-2`).
+//!   overlap-tiled decode, and [`autoencoder_kl::Flux2Vae`] shared across `sdxl`, `flux-2`,
+//!   `flux-3-klein`, `moss-image`, and `fibo-2`).
 //! - [`qwen_image`]: `AutoencoderKLQwenImage21` (238-tensor RGBA 16× `z = 64`) and lone-frame
 //!   `AutoencoderKLQwenImage` (194-tensor RGB 8× `z = 16`, exact row-strip tiled decoder, shared
 //!   across `qwen-image-2`, `krea-2`, and `anima`).
@@ -32,8 +32,6 @@ impl std::fmt::Debug for SharedFlux2VaeHandle {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
-pub use autoencoder_kl::gpu;
 pub use autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae, ReferencePrepPlan, VaeConfig, VaeDecoder,
     VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeExpectedTensor, VaeTileConfig, VaeVariant,

@@ -348,54 +348,6 @@ pub fn checkpoint_is_lora_only(checkpoint: &Checkpoint) -> bool {
     saw_lora
 }
 
-/// Extract active LoRA slots across ANY component (`"transformer"`, `"model"`,
-/// `"text_conditioner"`, etc.) for generic [`crate::plugin_host::PluginHost`] execution.
-pub fn extract_model_lora_slots<'a>(
-    primary_checkpoint: &Arc<Checkpoint>,
-    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
-) -> Vec<(String, Arc<Checkpoint>, f32)> {
-    let primary_sha = &primary_checkpoint.id().sha256;
-    let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
-
-    if primary_checkpoint
-        .header()
-        .component("transformer")
-        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
-    {
-        out.push((
-            "__composed_view__".to_owned(),
-            Arc::clone(primary_checkpoint),
-            1.0,
-        ));
-    }
-
-    for (slot_name, ck) in slots {
-        let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
-        if Arc::ptr_eq(ck, primary_checkpoint)
-            || &ck.id().sha256 == primary_sha
-            || matches!(leaf, "full" | "model")
-            || crate::server::is_optional_companion_slot(slot_name)
-        {
-            continue;
-        }
-        let has_lora = ck.header().components().iter().any(|c| {
-            c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
-                || c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
-        });
-        if !has_lora {
-            continue;
-        }
-        out.push((slot_name.to_owned(), Arc::clone(ck), 1.0));
-    }
-
-    out.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.id().sha256.cmp(&b.1.id().sha256))
-            .then_with(|| canonical_f32_bits(a.2).cmp(&canonical_f32_bits(b.2)))
-    });
-    out
-}
-
 /// Build deterministic [`WarmAdapterKey`] fingerprints for hot-swapping `Arc<LoraSet>` on a warm
 /// base runner without reloading base DiT / VAE weights.
 pub fn transformer_adapter_keys(
@@ -756,7 +708,7 @@ fn load_standalone_component_lora(
     ))
 }
 
-pub(crate) fn load_standalone_transformer_lora(
+fn load_standalone_transformer_lora(
     checkpoint: &Checkpoint,
     model_label: &str,
     adapter_name: &str,

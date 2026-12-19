@@ -19,7 +19,7 @@
 //!   live `CUgraphExec` capture/replay, geometry-hash invalidation, and capture-mode guards.
 //! - [`adapter`]: `#[non_exhaustive]` [`adapter::QuantPolicy`], [`adapter::AttentionPolicy`],
 //!   and generic [`adapter::LoraSet`] / [`adapter::LoraAdapter`] rank-merge baking & hot-swap.
-//! - [`model`]: `#[non_exhaustive]` multi-modal [`model::Pipeline`] contract.
+//! - [`model`]: shared [`model::RunCallbacks`] / [`model::NoopCallbacks`] inference callback contract.
 
 #![forbid(unsafe_code)]
 

@@ -13,6 +13,8 @@
 //! - Emits canonical `cr-420` oracle parity taps (`text.hidden`, `v.step0`, `latent.final`,
 //!   `image`) whenever `ctx.tap_enabled()` is active.
 
+#![forbid(unsafe_code)]
+
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;

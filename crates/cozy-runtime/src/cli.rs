@@ -11,7 +11,7 @@ use strassen::internal::kernels::{
 };
 use strassen::DenoiseGeometry;
 
-use crate::dispatch::inspect_checkpoint;
+use crate::plugin_host::inspect_checkpoint;
 use crate::llm_client::LlmClientConfig;
 use crate::server::{DEFAULT_VRAM_BUDGET_BYTES, ServerConfig, serve_connect, serve_listen};
 
