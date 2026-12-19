@@ -1,0 +1,27 @@
+//! Proc-macro derive crate for `#[derive(ModelInputs)]` (`cr-402`).
+//!
+//! Generates strict wire deserialization (rejecting unknown fields and refusing retired fields
+//! with explicit reasons), static `InputFieldSpec` metadata, range/choice/max-item validation,
+//! staged media resolution, and an exhaustive `#[must_use]` `<Name>Fields` struct for
+//! `into_fields()` so declared-but-unwired inputs fail to compile.
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+
+mod attrs;
+mod codegen;
+mod types;
+
+use proc_macro::TokenStream;
+use syn::{DeriveInput, parse_macro_input};
+
+/// Derive `cozy_plugin_spec::ModelInputs` and `cozy_plugin_spec::FlattenInputs` for a model's
+/// typed input struct, alongside a `#[must_use]` `<Name>Fields` struct for exhaustive consumption.
+#[proc_macro_derive(ModelInputs, attributes(cozy))]
+pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match codegen::expand_model_inputs(input) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
