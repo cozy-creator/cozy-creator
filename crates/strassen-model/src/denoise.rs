@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use strassen::diffusion::TimestepSchedule;
-use strassen::graph_cache::{GraphCache, GraphKey};
-use strassen::plan::{ExecutedOp, StepVerifier};
 use strassen::{DType, StepCtx, Tensor};
 
 use crate::ctx::RunCtx;
@@ -19,7 +17,7 @@ use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 /// Named persistent fixed-VA tensor slots owned by a warm [`DenoiseLoop`] or model runner.
 ///
 /// Warm second calls with matching `(shape, dtype)` reuse the exact same persistent [`Tensor`]
-/// handle (preserving its fixed device VA so [`GraphCache`] hits on Step 0!).
+/// handle (preserving its fixed device VA for warm `StepGraph` replay on Step 0).
 #[derive(Debug, Default)]
 pub struct SlotPool {
     slots: BTreeMap<String, Tensor>,
@@ -101,10 +99,6 @@ pub struct DenoiseStepOutput {
     /// Optional `[1, C, H, W]` or `[C, H, W]` clean-latent estimate to render via
     /// [`LatentRgbPreviewer`].
     pub preview_latent: Option<Tensor>,
-    /// Optional executed op records for Stage-3 [`StepVerifier`] checks (`cr-415`).
-    pub executed_ops: Vec<ExecutedOp>,
-    /// Optional observed live peak bytes for Stage-3 [`StepVerifier`] checks (`cr-415`).
-    pub observed_peak_bytes: Option<u64>,
 }
 
 /// Configuration for [`DenoiseLoop`].
@@ -132,14 +126,11 @@ pub struct DenoiseStats {
     pub steps_completed: usize,
     pub yields_completed: usize,
     pub previews_emitted: usize,
-    pub graph_captures: usize,
-    pub graph_replays: usize,
-    pub steps_verified: usize,
 }
 
 /// Unified denoising loop driver providing `SlotPool`, `StepYieldGate` preemption, cooperative
-/// cancellation, 1-based (and multi-image batch-offset) progress reporting, live
-/// `LatentRgbPreviewer` previews, and optional `StepVerifier` checks by construction.
+/// cancellation, 1-based (and multi-image batch-offset) progress reporting, and live
+/// `LatentRgbPreviewer` previews by construction.
 pub struct DenoiseLoop {
     config: DenoiseConfig,
     slots: SlotPool,
@@ -180,12 +171,6 @@ impl DenoiseLoop {
     /// Attach a [`LatentRgbPreviewer`] for automatic live RGB step previews.
     pub fn with_previewer(mut self, previewer: LatentRgbPreviewer) -> Self {
         self.previewer = Some(previewer);
-        self
-    }
-
-    /// Compatibility no-op shim: real CUDA Graph capture/replay is owned by Strassen `StepGraph`
-    /// inside model runners, not by a `GraphCache<()>` mutex wrapper around eager `step_fn`.
-    pub fn with_graph_cache(self, _cache: &GraphCache<()>) -> Self {
         self
     }
 
@@ -240,21 +225,17 @@ impl DenoiseLoop {
     /// - 1-based (or globally offset multi-image) progress reporting with active sigma;
     /// - Automatic [`LatentRgbPreviewer`] live preview rendering;
     /// - Direct eager invocation of `step_fn` preserving the original [`ModelError`] variant
-    ///   (including `ModelError::Strassen(strassen::Error::OutOfMemory(_))`);
-    /// - Optional Stage-3 [`StepVerifier`] op-sequence & peak-bytes checking (`cr-415`).
-    pub fn run<F, G, S, R>(
+    ///   (including `ModelError::Strassen(strassen::Error::OutOfMemory(_))`).
+    pub fn run<F, S, R>(
         &mut self,
         ctx: &mut RunCtx<'_>,
         schedule: &TimestepSchedule,
-        mut verifier: Option<&mut StepVerifier>,
-        _graph_key_fn: Option<G>,
         mut on_suspend: S,
         mut on_resume: R,
         mut step_fn: F,
     ) -> Result<DenoiseStats>
     where
         F: FnMut(&mut RunCtx<'_>, &mut SlotPool, &DenoiseStep) -> Result<DenoiseStepOutput>,
-        G: FnMut(&DenoiseStep) -> GraphKey,
         S: FnMut(&mut RunCtx<'_>) -> strassen::Result<u64>,
         R: FnMut(&mut RunCtx<'_>) -> strassen::Result<()>,
     {
@@ -293,18 +274,6 @@ impl DenoiseLoop {
             };
 
             let step_out = step_fn(ctx, &mut self.slots, &step_info)?;
-
-            if let Some(v) = verifier.as_deref_mut() {
-                v.begin_step(step_index);
-                for op in &step_out.executed_ops {
-                    v.record_op(op.clone());
-                }
-                if let Some(bytes) = step_out.observed_peak_bytes {
-                    v.observe_live_bytes(bytes);
-                }
-                v.verify_step()?;
-                stats.steps_verified += 1;
-            }
 
             let step_1based = step_index + 1;
             let global_step = self.step_offset.saturating_add(step_1based);
@@ -353,17 +322,14 @@ impl DenoiseLoop {
 
 #[cfg(test)]
 mod tests {
-    use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey};
-
     use super::*;
     use crate::ctx::LocalRunHarness;
 
     #[test]
-    fn denoise_loop_preserves_out_of_memory_error_intact_without_graph_cache_erasure() {
+    fn denoise_loop_preserves_out_of_memory_error_intact() {
         let mut harness = LocalRunHarness::new();
         let schedule = TimestepSchedule::linear(3);
-        let cache = GraphCache::<()>::new(4);
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default()).with_graph_cache(&cache);
+        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default());
 
         let err = {
             let mut ctx = harness.ctx().unwrap();
@@ -371,13 +337,6 @@ mod tests {
                 .run(
                     &mut ctx,
                     &schedule,
-                    None,
-                    Some(|step: &DenoiseStep| {
-                        GraphKey::builder(0, 0)
-                            .regime(&ExecutionRegime::new("steady"))
-                            .scratch_gen(step.slot_pool_epoch)
-                            .build()
-                    }),
                     |_c| Ok(0),
                     |_c| Ok(()),
                     |_c, _slots, _step| {
@@ -403,13 +362,11 @@ mod tests {
     fn denoise_loop_emits_monotonic_global_progress_with_step_offset_and_total_steps_all() {
         let mut harness = LocalRunHarness::new();
         let schedule = TimestepSchedule::linear(3);
-        let cache = GraphCache::<()>::new(4);
         let mut denoiser = DenoiseLoop::new(DenoiseConfig {
             preview_every: Some(1),
             world_size: 1,
         })
         .with_previewer(LatentRgbPreviewer::identity_rgb())
-        .with_graph_cache(&cache)
         .with_step_offset(0)
         .with_total_steps_all(Some(6));
 
@@ -424,24 +381,18 @@ mod tests {
                     .run(
                         &mut ctx,
                         &schedule,
-                        None,
-                        None::<fn(&DenoiseStep) -> GraphKey>,
                         |_c| Ok(0),
                         |_c| Ok(()),
                         |c, _slots, _step| {
                             let preview = c.step_ctx().from_host_f32(&init, [1, 3, 2, 2])?;
                             Ok(DenoiseStepOutput {
                                 preview_latent: Some(preview),
-                                executed_ops: Vec::new(),
-                                observed_peak_bytes: None,
                             })
                         },
                     )
                     .unwrap();
                 assert_eq!(stats.steps_completed, 3);
                 assert_eq!(stats.previews_emitted, 3);
-                assert_eq!(stats.graph_captures, 0);
-                assert_eq!(stats.graph_replays, 0);
             }
         }
 

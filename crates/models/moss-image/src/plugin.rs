@@ -7,7 +7,7 @@
 //! - Every declared entrypoint parses a typed `#[derive(ModelInputs)]` contract flattening
 //!   `cozy_model_catalog::models::moss_image::*`.
 //! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool` (`MossStepLayout`),
-//!   `GraphCache`/`GraphKey`, `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`),
+//!   `StepGraph`, `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`),
 //!   `MossSnappedSchedule`, Gaussian `strassen::noise::Noise`, `MossVae` (`SharedFlux2VaeHandle`),
 //!   and `encode_image_rgba`.
 //! - Emits canonical `cr-420` oracle parity taps (`text.hidden`, `v.step0`, `latent.final`,
@@ -19,7 +19,6 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::moss_image::{
     ControlInput, EditInput, GenerateInput, ImageInput, ImageToImageInput,
@@ -37,7 +36,6 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
 use strassen::nn::RopeTable;
 use strassen::noise::Noise;
 use strassen::scheduler::{MossSnappedSchedule, f32_to_bf16_bits};
@@ -58,7 +56,7 @@ use strassen_media::fit::SizeRule;
 use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb};
 use strassen_media::resize::{RoundingMode, downsample_rgb8_max_pixels, resize_cover_crop_rgb8};
 use strassen_model::{
-    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStep, DenoiseStepOutput, ModelError,
+    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
     ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool,
     TextEncodeRequest, TextEncodeRgbImage, WeightSlots,
 };
@@ -89,8 +87,6 @@ const MOSS_MIN_SIDE: u32 = 64;
 const MOSS_MAX_SIDE: u32 = 4096;
 const MOSS_CORESIDENT_VAE_MIN_VRAM: u64 = 20 * 1024 * 1024 * 1024;
 const MOSS_VAE_MIN_FREE_VRAM: u64 = 2 * 1024 * 1024 * 1024;
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Typed Wire Input Contracts (flattening cozy-model-catalog::models::moss_image)
@@ -1356,7 +1352,6 @@ struct MossRopeCacheKey {
 /// reference KV cache, and VMM-backed transformer weights MUST drop strictly before `engine`.
 pub struct MossImageSession {
     graph: StepGraph,
-    graph_cache: GraphCache<()>,
     slots: SlotPool,
     cond_rope_cache: Option<(MossRopeCacheKey, RopeTable)>,
     uncond_rope_cache: Option<(MossRopeCacheKey, RopeTable)>,
@@ -1366,8 +1361,6 @@ pub struct MossImageSession {
     transformer: MOSSImageTransformer,
     shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
     loras: Arc<LoraSet>,
-    lora_epoch: u64,
-    instance_id: u64,
     use_graphs: bool,
     engine: Arc<Engine>,
 }
@@ -1382,7 +1375,6 @@ impl MossImageSession {
         let use_graphs = engine.is_cuda();
         Self {
             graph: StepGraph::new(use_graphs),
-            graph_cache: GraphCache::new(8),
             slots: SlotPool::new(),
             cond_rope_cache: None,
             uncond_rope_cache: None,
@@ -1392,8 +1384,6 @@ impl MossImageSession {
             transformer,
             shared_vae,
             loras: LoraSet::empty_arc(),
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             use_graphs,
             engine,
         }
@@ -1407,7 +1397,6 @@ impl MossImageSession {
     fn clear_graphs(&mut self) {
         let _ = self.engine.sync_compute();
         self.graph.clear_and_destroy(&self.engine);
-        self.graph_cache.clear();
     }
 }
 
@@ -1423,16 +1412,13 @@ impl ModelSession for MossImageSession {
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         let _ = self.engine.sync_compute();
         self.loras = loras;
-        self.lora_epoch = self.lora_epoch.wrapping_add(1);
         self.graph.clear_and_destroy(&self.engine);
-        self.graph_cache.clear();
         Ok(())
     }
 
     fn release_scratch(&mut self) {
         let _ = self.engine.sync_compute();
         self.graph.clear_and_destroy(&self.engine);
-        self.graph_cache.clear();
         self.slots.clear();
         self.cond_rope_cache = None;
         self.uncond_rope_cache = None;
@@ -1643,14 +1629,12 @@ impl MossImagePlugin {
         };
         let effective_negative = req.effective_negative_prompt();
 
-        let (model_cfg, dit_dominant_lane, session_loras, session_lora_epoch, session_instance_id, use_graphs) = {
+        let (model_cfg, dit_dominant_lane, session_loras, use_graphs) = {
             let sess = Self::require_session_mut(ctx)?;
             (
                 sess.transformer.config.clone(),
                 sess.transformer.manifest.dominant_lane(),
                 Arc::clone(&sess.loras),
-                sess.lora_epoch,
-                sess.instance_id,
                 sess.use_graphs,
             )
         };
@@ -1752,7 +1736,6 @@ impl MossImagePlugin {
         if let Some(backend) = ctx.attention_backend() {
             attn_policy = attn_policy.with_validated_backend(backend, dit_engine.arch())?;
         }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
         let effective_loras = if ctx.loras().is_empty() {
             session_loras
         } else {
@@ -1872,7 +1855,7 @@ impl MossImagePlugin {
             0
         };
 
-        let (layout, warm_slots, graph_cache) = {
+        let (layout, warm_slots) = {
             let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
             let sess = sess_opt
                 .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
@@ -2036,8 +2019,7 @@ impl MossImagePlugin {
             }
 
             let slots_taken = std::mem::take(&mut sess.slots);
-            let cache_taken = std::mem::replace(&mut sess.graph_cache, GraphCache::new(8));
-            (layout, slots_taken, cache_taken)
+            (layout, slots_taken)
         };
 
         dit_engine.set_planned_denoise_steps(Some(req.steps.max(1)));
@@ -2054,9 +2036,7 @@ impl MossImagePlugin {
         let schedule = TimestepSchedule::from_sigmas(sigmas.clone())
             .map_err(|e| ModelError::InvalidInput(format!("invalid MOSS schedule: {e}")))?;
 
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default())
-            .with_slots(warm_slots)
-            .with_graph_cache(&graph_cache);
+        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default()).with_slots(warm_slots);
 
         let num_images = req.num_images.max(1);
         let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
@@ -2087,60 +2067,9 @@ impl MossImagePlugin {
                 let last_step_completed = Cell::new(0usize);
                 let mut v0_captured: Option<Vec<f32>> = None;
 
-                let key_fn = move |step: &DenoiseStep| {
-                    let tag = match (endpoint, use_cfg) {
-                        (MossEndpoint::Control, true) => "control_cfg",
-                        (MossEndpoint::Control, false) => "control",
-                        (MossEndpoint::Edit, true) => "edit_cfg",
-                        (MossEndpoint::Edit, false) => "edit",
-                        (MossEndpoint::Upscale, true) => "upscale_cfg",
-                        (MossEndpoint::Upscale, false) => "upscale",
-                        (MossEndpoint::ImageToImage, true) => "i2i_cfg",
-                        (MossEndpoint::ImageToImage, false) => "i2i",
-                        (MossEndpoint::TextToImage, true) => "t2i_cfg",
-                        (MossEndpoint::TextToImage, false) => "t2i",
-                    };
-                    let mut segs = vec![
-                        RefSegmentMeta {
-                            role_tag: 1,
-                            token_len: img_tokens,
-                            start_offset: 0,
-                        },
-                        RefSegmentMeta {
-                            role_tag: 2,
-                            token_len: cond_txt_tokens,
-                            start_offset: img_tokens,
-                        },
-                    ];
-                    if let Some(ut) = uncond_txt_tokens {
-                        segs.push(RefSegmentMeta {
-                            role_tag: 3,
-                            token_len: ut,
-                            start_offset: img_tokens + cond_txt_tokens,
-                        });
-                    }
-                    if total_ref_tokens > 0 {
-                        segs.push(RefSegmentMeta {
-                            role_tag: 4,
-                            token_len: total_ref_tokens,
-                            start_offset: 0,
-                        });
-                    }
-                    let regime = ExecutionRegime::new(tag).with_segments(segs);
-                    GraphKey::builder(0, 0)
-                        .model_instance_id(session_instance_id)
-                        .regime(&regime)
-                        .lora_epoch(session_lora_epoch)
-                        .scratch_gen(step.slot_pool_epoch)
-                        .attention_policy_hash(attn_policy_hash)
-                        .build()
-                };
-
                 denoiser.run(
                     ctx,
                     &schedule,
-                    None,
-                    Some(key_fn),
                     |c| {
                         let eng = Arc::clone(c.engine());
                         eng.sync_compute()?;
@@ -2243,14 +2172,13 @@ impl MossImagePlugin {
             Ok(())
         })();
 
-        // Always return fixed-VA `SlotPool` and `GraphCache` to `MossImageSession`!
+        // Always return fixed-VA `SlotPool` to `MossImageSession`!
         let reclaimed_slots = denoiser.into_slots();
         if let Some(sess) = ctx
             .session_mut()
             .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
         {
             sess.slots = reclaimed_slots;
-            sess.graph_cache = graph_cache;
         }
         batch_result?;
 
@@ -2388,18 +2316,6 @@ fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, St
         ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
     })?;
     Ok((w, h, rgb, digest))
-}
-
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
 }
 
 impl ModelPlugin for MossImagePlugin {

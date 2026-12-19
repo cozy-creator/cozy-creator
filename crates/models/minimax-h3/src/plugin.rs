@@ -371,7 +371,7 @@ pub fn build_h3_graph_key(params: &H3GraphKeyParams) -> GraphKey {
 }
 
 // ============================================================================
-// 3-Stage `DryRunTape` / `DevicePrepPlan` / `StepVerifier` (`cr-415`)
+// `DryRunTape` / `DevicePrepPlan` (`cr-415`)
 // ============================================================================
 
 /// Vendor workspace plan tag for striped low-VRAM SDPA.

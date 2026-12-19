@@ -14,7 +14,7 @@
 pub(crate) mod descriptors;
 /// Derived weights (merged LoRAs) in the OS's temporary storage, under a cap (cl-1318).
 pub mod derived;
-pub use cozytensors::{direct, err, home, host_budget, sha256, ExecLayout, GgmlQuant};
+pub use cozytensors::{direct, err, home, sha256, ExecLayout, GgmlQuant};
 pub mod failure;
 pub use failure::{Failure, Kind, Result};
 pub mod format;

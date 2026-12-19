@@ -12,7 +12,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use cozy_model_catalog::models::qwen_image_2::{
     GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
@@ -27,8 +27,6 @@ use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, ModelWorkloa
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, GraphOwner, TensorSig};
-use strassen::tensor::DType;
 use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::model::RunCallbacks;
 use strassen::noise::Noise;
@@ -70,8 +68,6 @@ use crate::{
     QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR,
     QwenImage2Error, QwenImage2SchedulerConfig, build_qwen2_schedule,
 };
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const QWEN2_SEED_SALT: u64 = 0x5157_454e_3200_0001;
 
@@ -1578,18 +1574,6 @@ fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
         .map(|(used, total)| total.saturating_sub(used))
 }
 
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
 /// Live [`RunCallbacks`] bridging Qwen-Image 2.1's per-step progress and cooperative cancel.
 struct ProgressCallbacks<'a> {
     cancel: Arc<AtomicBool>,
@@ -1612,19 +1596,14 @@ impl RunCallbacks for ProgressCallbacks<'_> {
 
 /// Warm GPU/CPU session for Qwen-Image 2.1 (`_/qwen-image-2`).
 ///
-/// Field declaration order is safety-critical: `graph_cache`, `slots`, and `pipeline` drop
-/// BEFORE `engine`.
+/// Field declaration order is safety-critical: `slots` and `pipeline` drop BEFORE `engine`.
 pub struct QwenImage2Session {
-    graph_owner: GraphOwner<()>,
-    graph_cache: GraphCache<()>,
     slots: SlotPool,
     pipeline: QwenImage2Pipeline,
     primary_checkpoint: Option<Arc<Checkpoint>>,
     primary_sha256: String,
     active_adapters: Vec<ActiveQwen2AdapterKey>,
     adapter_cache: Qwen2AdapterStackCache,
-    lora_epoch: u64,
-    instance_id: u64,
     engine: Arc<Engine>,
 }
 
@@ -1636,19 +1615,13 @@ impl QwenImage2Session {
         primary_checkpoint: Option<Arc<Checkpoint>>,
         primary_sha256: impl Into<String>,
     ) -> Self {
-        let graph_cache = GraphCache::new(16);
-        let graph_owner = graph_cache.create_owner();
         Self {
-            graph_owner,
-            graph_cache,
             slots: SlotPool::new(),
             pipeline,
             primary_checkpoint,
             primary_sha256: primary_sha256.into(),
             active_adapters: Vec::new(),
             adapter_cache: Qwen2AdapterStackCache::new(Qwen2AdapterStackCache::DEFAULT_CAPACITY),
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             engine,
         }
     }
@@ -1674,8 +1647,6 @@ impl QwenImage2Session {
                 &requested_keys,
                 || load_qwen_image_2_adapter_stack(&adapter_slots, turbo),
             )?;
-            self.lora_epoch = self.lora_epoch.wrapping_add(1);
-            self.graph_cache.clear();
             tracing::info!(
                 adapters = requested_keys.len(),
                 turbo,
@@ -1703,7 +1674,6 @@ impl ModelSession for QwenImage2Session {
 
     fn release_scratch(&mut self) {
         self.slots.clear();
-        self.graph_cache.clear();
         self.engine.release_ephemeral_buffers();
     }
 
@@ -1766,7 +1736,7 @@ impl QwenImage2Plugin {
         }
 
         // Hot-swap Fun Acc PDD, Restore LoRA, composed views, and caller LoRAs in O(1).
-        let (cfg, dit_dominant_lane, vae_scale, has_pdd, pdd_sigmas, lora_epoch, instance_id) = {
+        let (cfg, dit_dominant_lane, vae_scale, has_pdd, pdd_sigmas) = {
             let weights = ctx.weights().clone();
             let sess = ctx
                 .session_mut()
@@ -1785,8 +1755,6 @@ impl QwenImage2Plugin {
                     .unwrap_or(QWEN2_VAE_SCALE_FACTOR),
                 pdd_plan.is_some(),
                 pdd_plan.map(|p| p.sigmas.clone()),
-                sess.lora_epoch,
-                sess.instance_id,
             )
         };
 
@@ -1971,7 +1939,6 @@ impl QwenImage2Plugin {
         if let Some(backend) = ctx.attention_backend() {
             attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
         }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
 
         // 3. Encode optional reference images via `QwenImage21Vae` with VRAM guard + exact halo
         //    row-strip OOM fallback.
@@ -2005,30 +1972,6 @@ impl QwenImage2Plugin {
         };
         let actual_steps = sigmas.len().saturating_sub(1).max(1);
         engine.set_planned_denoise_steps(Some(actual_steps));
-
-        // Track structural GraphKey on `QwenImage2Session::graph_cache`.
-        let regime_tag = if has_pdd {
-            "qwen2_pdd_turbo"
-        } else {
-            "qwen2_base"
-        };
-        let mut key_builder = GraphKey::builder(0, 0)
-            .model_instance_id(instance_id)
-            .regime(&ExecutionRegime::new(regime_tag))
-            .lora_epoch(lora_epoch)
-            .attention_policy_hash(attn_policy_hash);
-        if let Ok(sig) = TensorSig::from_contiguous(&[1, eff_h as usize, eff_w as usize], DType::Bf16, 0) {
-            key_builder = key_builder.push_io_sig(sig);
-        }
-        let graph_key = key_builder.build();
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-        {
-            let _ = sess
-                .graph_owner
-                .get_or_capture(graph_key, |_| Ok(((), ())), |_, _| Ok(()));
-        }
 
         let num_images = req.num_images.max(1);
         let media_format = match req.output_format {
