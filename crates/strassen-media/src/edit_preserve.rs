@@ -685,6 +685,98 @@ pub fn preserve_unchanged_rgb8(
     }
 }
 
+/// Blend `preserved_rgb` (inside original overlap, `mask == 0`) with freshly generated
+/// `generated_rgb` (in outpaint margins, `mask == 255`) so pixel preservation never overwrites
+/// newly outpainted margins with synthetic edge fill.
+pub fn blend_outpaint_mask_rgb8(
+    preserved_rgb: &[u8],
+    generated_rgb: &[u8],
+    outpaint_mask: &[u8],
+) -> Result<Vec<u8>> {
+    let expected = outpaint_mask
+        .len()
+        .checked_mul(3)
+        .ok_or_else(|| MediaError::Geometry("outpaint mask RGB byte length overflow".into()))?;
+    if preserved_rgb.len() != expected || generated_rgb.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "outpaint mask length ({} pixels -> {expected} RGB bytes) does not match buffers ({} / {})",
+            outpaint_mask.len(),
+            preserved_rgb.len(),
+            generated_rgb.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected);
+    for (idx, &m) in outpaint_mask.iter().enumerate() {
+        let base = idx * 3;
+        if m == 0 {
+            out.extend_from_slice(&preserved_rgb[base..base + 3]);
+        } else if m == 255 {
+            out.extend_from_slice(&generated_rgb[base..base + 3]);
+        } else {
+            let keep = u16::from(255 - m);
+            let gen_w = u16::from(m);
+            for c in 0..3 {
+                let blended = (keep * u16::from(preserved_rgb[base + c])
+                    + gen_w * u16::from(generated_rgb[base + c])
+                    + 127)
+                    / 255;
+                out.push(blended as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Apply [`preserve_unchanged_rgb8`] scoped strictly to the original overlap when `outpaint_mask`
+/// (`0` = keep original overlap, `255` = outpaint margin) is present.
+pub fn preserve_unchanged_rgb8_masked(
+    picture: &SourceImage,
+    outpaint_mask: Option<&[u8]>,
+    output_rgb: &[u8],
+    width: usize,
+    height: usize,
+    cfg: &KeepUnchangedConfig,
+) -> Result<(Vec<u8>, Kept)> {
+    let (preserved, kept) = preserve_unchanged_rgb8(picture, output_rgb, width, height, cfg)?;
+    let Some(mask) = outpaint_mask else {
+        return Ok((preserved, kept));
+    };
+    let blended = blend_outpaint_mask_rgb8(&preserved, output_rgb, mask)?;
+    Ok((blended, kept))
+}
+
+/// Apply [`preserve_unchanged_rgb8_masked`] to interleaved RGBA8 pixels while preserving exact
+/// 8-bit alpha values verbatim.
+pub fn preserve_unchanged_rgba8_masked(
+    picture: &SourceImage,
+    outpaint_mask: Option<&[u8]>,
+    mut output_rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+    cfg: &KeepUnchangedConfig,
+) -> Result<(Vec<u8>, Kept)> {
+    if !output_rgba.len().is_multiple_of(4) {
+        return Err(MediaError::Config(format!(
+            "preserve_unchanged_rgba8_masked expected RGBA8 buffer divisible by 4, got {}",
+            output_rgba.len()
+        )));
+    }
+    let rgb = crate::image::rgba8_to_rgb8(&output_rgba);
+    let (processed, kept) =
+        preserve_unchanged_rgb8_masked(picture, outpaint_mask, &rgb, width, height, cfg)?;
+    for (dst, src) in output_rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(processed.as_chunks::<3>().0)
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Ok((output_rgba, kept))
+}
+
 // ============================================================================
 // Image Resampling, Warping, Blur, Lab & Edge Correlation Helpers
 // ============================================================================

@@ -9,7 +9,7 @@
 //!   per-tensor `.alpha` / `.lora_alpha` first, then component config / `adapter_config.json`
 //!   `lora_alpha`, falling back to `rank`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -103,6 +103,156 @@ fn decode_lora_tensor_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
         }
         other => convert_bytes_to_f32(other, raw).map_err(|e| Error::Weights(e.to_string())),
     }
+}
+
+fn component_has_lora_payload(comp: &tensorfs::format::Component) -> bool {
+    (comp.name == "transformer" && comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+        || comp.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+}
+
+/// Resolve the TensorFS component carrying LoRA factors in a standalone or composed adapter
+/// checkpoint.
+///
+/// Prefers `"transformer"` (matching Cozy composed views and standard Diffusers / `thedeoxen`
+/// control LoRA checkpoints that also carry an empty `"model"` component), then `"model"`
+/// (matching `chinoll/moss-image-edit@0.1.0` and `fal/flux-2-dev-turbo@0.2.0`), then falls back
+/// to any other component containing LoRA tensors.
+pub fn resolve_lora_component(ck: &Checkpoint) -> Option<&tensorfs::format::Component> {
+    if let Some(tf) = ck.header().component("transformer")
+        && component_has_lora_payload(tf)
+    {
+        return Some(tf);
+    }
+    if let Some(model) = ck.header().component("model")
+        && component_has_lora_payload(model)
+    {
+        return Some(model);
+    }
+    ck.header()
+        .components()
+        .iter()
+        .find(|c| component_has_lora_payload(c))
+}
+
+fn normalized_slot_leaf(slot_name: &str) -> String {
+    slot_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+}
+
+/// Canonical companion activation key for model-controlled companion LoRA slots (`turbo_lora`,
+/// `edit_lora`, or MOSS-Image control LoRAs) that must ONLY be loaded when explicitly activated in
+/// `PreparedInvocation::lora_activations`.
+fn canonical_companion_lora_key(slot_name: &str) -> Option<&'static str> {
+    let leaf = normalized_slot_leaf(slot_name);
+    match leaf.as_str() {
+        "edit_lora" => Some("edit_lora"),
+        "canny" | "control_canny" | "canny_control" => Some("canny"),
+        "depth" | "control_depth" | "depth_control" => Some("depth"),
+        "lineart" | "control_lineart" | "lineart_control" => Some("lineart"),
+        "pose" | "control_pose" | "pose_control" => Some("pose"),
+        "sketch" | "scribble" | "control_sketch" | "sketch_control" => Some("sketch"),
+        _ if leaf.contains("turbo") => Some("turbo_lora"),
+        _ => None,
+    }
+}
+
+/// Extract active LoRA slots `(slot_name, checkpoint, strength)` for a migrated `ModelPlugin`
+/// combining:
+/// 1. A Cozy composed `--lora` adapter view (`transformer/model_adapters.json`) on `primary_checkpoint`.
+/// 2. Model-controlled companion LoRA slots (`turbo_lora`, `edit_lora`, `canny`/`depth`/`lineart`/
+///    `pose`/`sketch`, or any slot explicitly named in `companion_activations`) armed strictly
+///    according to `companion_activations` with their requested strength.
+/// 3. Ambient caller-supplied LoRA slots bound in `Load.models` / `Invoke.sources` at strength `1.0`.
+///
+/// Deduplicates across `Load.models` + `Invoke.sources` so a companion checkpoint bound in both
+/// maps is never double-applied.
+pub fn extract_plugin_lora_slots<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+    companion_activations: &BTreeMap<String, f32>,
+) -> Vec<(String, Arc<Checkpoint>, f32)> {
+    let primary_sha = &primary_checkpoint.id().sha256;
+    let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if primary_checkpoint
+        .header()
+        .component("transformer")
+        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    {
+        out.push((
+            "__composed_view__".to_owned(),
+            Arc::clone(primary_checkpoint),
+            1.0,
+        ));
+    }
+
+    for (slot_name, ck) in slots {
+        let leaf = normalized_slot_leaf(slot_name);
+        if Arc::ptr_eq(ck, primary_checkpoint)
+            || &ck.id().sha256 == primary_sha
+            || matches!(leaf.as_str(), "full" | "model")
+        {
+            continue;
+        }
+
+        let canonical_key = canonical_companion_lora_key(slot_name);
+        let explicit_activation = companion_activations
+            .get(slot_name)
+            .or_else(|| companion_activations.get(leaf.as_str()))
+            .or_else(|| canonical_key.and_then(|k| companion_activations.get(k)))
+            .copied();
+
+        let strength = if let Some(s) = explicit_activation {
+            if !(s.is_finite() && s > 0.0) {
+                continue;
+            }
+            s
+        } else if canonical_key.is_some() || crate::server::is_optional_companion_slot(slot_name) {
+            continue;
+        } else {
+            1.0
+        };
+
+        if resolve_lora_component(ck).is_none() {
+            if explicit_activation.is_some() {
+                let comp_names: Vec<&str> = ck
+                    .header()
+                    .components()
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect();
+                tracing::warn!(
+                    slot = slot_name,
+                    sha256 = %ck.id().sha256,
+                    components = ?comp_names,
+                    "companion LoRA slot has no recognized LoRA component (expected 'transformer' or 'model' with LoRA factors)"
+                );
+            }
+            continue;
+        }
+
+        let dedup_key = (
+            canonical_key.unwrap_or(slot_name).to_owned(),
+            ck.id().sha256.clone(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        out.push((slot_name.to_owned(), Arc::clone(ck), strength));
+    }
+
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.id().sha256.cmp(&b.1.id().sha256))
+            .then_with(|| canonical_f32_bits(a.2).cmp(&canonical_f32_bits(b.2)))
+    });
+    out
 }
 
 /// Extract active `"transformer"` LoRA slots `(slot_name, checkpoint, strength)` from
@@ -368,11 +518,18 @@ pub(crate) fn load_standalone_transformer_lora(
             "{model_label} LoRA {adapter_name:?}: non-finite strength {strength}"
         )));
     }
-    let comp = checkpoint.component("transformer").map_err(|e| {
+    let comp = resolve_lora_component(checkpoint).ok_or_else(|| {
+        let comp_names: Vec<&str> = checkpoint
+            .header()
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         Error::Weights(format!(
-            "{model_label} LoRA {adapter_name:?} missing 'transformer' component: {e}"
+            "{model_label} LoRA {adapter_name:?} missing LoRA component (found components {comp_names:?})"
         ))
     })?;
+    let comp_name = comp.name.as_str();
 
     let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
         .unwrap_or_else(|_| Value::Object(Default::default()));
@@ -381,8 +538,12 @@ pub(crate) fn load_standalone_transformer_lora(
         .and_then(Value::as_f64)
         .map(|v| v as f32)
         .or_else(|| {
-            for asset_name in ["adapter_config.json", "transformer/adapter_config.json"] {
-                if let Ok(bytes) = checkpoint.asset("transformer", asset_name)
+            for asset_name in [
+                "adapter_config.json",
+                "transformer/adapter_config.json",
+                "model/adapter_config.json",
+            ] {
+                if let Ok(bytes) = checkpoint.asset(comp_name, asset_name)
                     && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
                     && let Some(a) = val.get("lora_alpha").and_then(Value::as_f64)
                 {
@@ -406,8 +567,8 @@ pub(crate) fn load_standalone_transformer_lora(
             continue;
         };
         let raw = checkpoint
-            .read("transformer", &t.key)
-            .map_err(|e| Error::Weights(format!("read {}: {e}", t.key)))?;
+            .read(comp_name, &t.key)
+            .map_err(|e| Error::Weights(format!("read {comp_name}/{}: {e}", t.key)))?;
         let vals = decode_lora_tensor_f32(t.dtype.name(), &raw)
             .map_err(|e| Error::Weights(format!("decode {}: {e}", t.key)))?;
         let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
@@ -432,7 +593,7 @@ pub(crate) fn load_standalone_transformer_lora(
 
     if partials.is_empty() {
         return Err(Error::Weights(format!(
-            "{model_label} LoRA {adapter_name:?}: checkpoint 'transformer' component has no LoRA factors"
+            "{model_label} LoRA {adapter_name:?}: checkpoint '{comp_name}' component has no LoRA factors"
         )));
     }
 
@@ -456,7 +617,18 @@ pub(crate) fn load_standalone_transformer_lora(
         }
         let (rank, in_features) = (down_shape[0], down_shape[1]);
         let out_features = up_shape[0];
-        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        let module_alpha = cfg_json
+            .get("modules")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(&target))
+            .and_then(|m| m.get("alpha"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let alpha = p
+            .alpha
+            .or(module_alpha)
+            .or(config_alpha)
+            .unwrap_or(rank as f32);
         let layer_fmt = if p.dora_mag.is_some() {
             adapter_format = LoraFormat::Dora;
             LoraFormat::Dora
@@ -763,5 +935,213 @@ mod tests {
         assert_eq!(zero_slots.len(), 1);
         let zero_set = load_transformer_lora_set("FLUX.3 Klein", &zero_slots).unwrap();
         assert!(zero_set.is_empty());
+    }
+
+    #[test]
+    fn extract_plugin_lora_slots_handles_model_component_per_module_alpha_and_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let d = 8usize;
+        let r = 2usize;
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
+        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
+        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
+
+        let make_ck_comps = |comps: Vec<Component>| -> Arc<Checkpoint> {
+            let hdr = Header::new(vec![obj.clone()], None, comps, Metadata::new()).unwrap();
+            let r = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r.sha256).unwrap())
+        };
+
+        let base_ck = make_ck_comps(vec![Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "layers.0.proj.q.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        }]);
+
+        // `chinoll/moss-image-edit@0.1.0` layout: LoRA weights in component `"model"` with
+        // per-module `modules.<target>.alpha`.
+        let mut edit_cfg = Config::new();
+        edit_cfg.insert(
+            "modules".into(),
+            json!({
+                "layers.0.proj.q": { "rank": r, "alpha": 12.0 }
+            }),
+        );
+        let edit_lora_ck = make_ck_comps(vec![Component {
+            name: "model".into(),
+            class: ClassRef::new("moss.lora", "1", "MossEditLora"),
+            config: edit_cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "layers.0.proj.q.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "layers.0.proj.q.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        }]);
+
+        // `thedeoxen/moss-image-*-controlnet@0.1.0` layout: empty `"model"` + populated `"transformer"`.
+        let mut ctrl_cfg = Config::new();
+        ctrl_cfg.insert("lora_alpha".into(), json!(8.0));
+        let ctrl_depth_ck = make_ck_comps(vec![
+            Component {
+                name: "model".into(),
+                class: ClassRef::new("moss.lora", "1", "EmptyMeta"),
+                config: Config::default(),
+                tensors: Vec::new(),
+                assets: BTreeMap::new(),
+                ..Default::default()
+            },
+            Component {
+                name: "transformer".into(),
+                class: ClassRef::new("moss.lora", "1", "MossDepthControlLora"),
+                config: ctrl_cfg,
+                tensors: vec![
+                    TfTensor {
+                        key: "layers.0.proj.k.lora_A.weight".into(),
+                        dtype: TfDtype::F32,
+                        shape: vec![r as u64, d as u64],
+                        body: loc(a_off, a_len),
+                    },
+                    TfTensor {
+                        key: "layers.0.proj.k.lora_B.weight".into(),
+                        dtype: TfDtype::F32,
+                        shape: vec![d as u64, r as u64],
+                        body: loc(b_off, b_len),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            },
+        ]);
+
+        // `fal/flux-2-dev-turbo@0.2.0` style LoRA in `"model"` component.
+        let mut turbo_cfg = Config::new();
+        turbo_cfg.insert("lora_alpha".into(), json!(1.0));
+        let turbo_lora_ck = make_ck_comps(vec![Component {
+            name: "model".into(),
+            class: ClassRef::new("flux2.lora", "1", "Flux2DevTurbo"),
+            config: turbo_cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        }]);
+
+        let style_lora_ck = make_ck_comps(vec![Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.lora", "1", "CallerStyle"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "layers.0.proj.v.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "layers.0.proj.v.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        }]);
+
+        let bound = [
+            ("model", &base_ck),
+            ("generate.models.edit_lora", &edit_lora_ck),
+            ("edit_lora", &edit_lora_ck),
+            ("control_depth", &ctrl_depth_ck),
+            ("depth", &ctrl_depth_ck),
+            ("generate.models.turbo_lora", &turbo_lora_ck),
+            ("style_lora", &style_lora_ck),
+        ];
+
+        // 1. Plain T2I (no activations): skips edit_lora, depth, turbo_lora; keeps ambient style_lora.
+        let t2i = extract_plugin_lora_slots(&base_ck, bound, &BTreeMap::new());
+        assert_eq!(t2i.len(), 1);
+        assert_eq!(t2i[0].0, "style_lora");
+
+        // 2. Edit activation: activates edit_lora ONCE (deduplicated) + ambient style_lora; uses per-module alpha=12.0.
+        let mut edit_act = BTreeMap::new();
+        edit_act.insert("edit_lora".to_owned(), 1.0);
+        let edit_slots = extract_plugin_lora_slots(&base_ck, bound, &edit_act);
+        assert_eq!(edit_slots.len(), 2);
+        let edit_set = load_transformer_lora_set("MOSS-Image", &edit_slots).unwrap();
+        let q_deltas = edit_set.deltas_for("layers.0.proj.q");
+        assert_eq!(q_deltas.len(), 1);
+        assert!((q_deltas[0].effective_scale - 6.0).abs() < 1e-6); // strength 1.0 * alpha 12.0 / rank 2
+
+        // 3. Control activation (`depth` at 0.75): skips edit_lora, loads populated `"transformer"`
+        //    from `thedeoxen` dual-component checkpoint ONCE at strength 0.75.
+        let mut ctrl_act = BTreeMap::new();
+        ctrl_act.insert("depth".to_owned(), 0.75);
+        let ctrl_slots = extract_plugin_lora_slots(&base_ck, bound, &ctrl_act);
+        assert_eq!(ctrl_slots.len(), 2);
+        let depth_slot = ctrl_slots
+            .iter()
+            .find(|(n, _, _)| n.contains("depth"))
+            .expect("depth slot present");
+        assert!((depth_slot.2 - 0.75).abs() < 1e-6);
+        let ctrl_set = load_transformer_lora_set("MOSS-Image", &ctrl_slots).unwrap();
+        let k_deltas = ctrl_set.deltas_for("layers.0.proj.k");
+        assert_eq!(k_deltas.len(), 1);
+        assert!((k_deltas[0].effective_scale - 3.0).abs() < 1e-6); // strength 0.75 * alpha 8.0 / rank 2
+
+        // 4. Turbo activation (`turbo_lora` at 1.0): loads `"model"` component turbo LoRA cleanly.
+        let mut turbo_act = BTreeMap::new();
+        turbo_act.insert("turbo_lora".to_owned(), 1.0);
+        let turbo_slots = extract_plugin_lora_slots(&base_ck, bound, &turbo_act);
+        assert_eq!(turbo_slots.len(), 2);
+        let turbo_set = load_transformer_lora_set("FLUX.2", &turbo_slots).unwrap();
+        assert_eq!(turbo_set.deltas_for("transformer_blocks.0.attn.to_q").len(), 1);
     }
 }

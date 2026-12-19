@@ -11357,12 +11357,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(qi_fast.profile, InferenceProfile::Fast);
-        let moss_agg = crate::moss_image_app::MossImageRequestExtras::from_payload(
-            &json!({"profile": "aggressive"}),
-            "generate",
-            &inputs,
-        )
-        .unwrap();
+        let moss_meta = crate::model_app::PrepareMeta {
+            application: "moss_image:app",
+            variant_name: "moss-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let moss_agg = plugin_host
+            .prepare_request(
+                "moss-image",
+                "generate",
+                &json!({"prompt": "test", "profile": "aggressive"}),
+                &moss_meta,
+            )
+            .unwrap();
         assert_eq!(moss_agg.profile, InferenceProfile::Aggressive);
         let img_pol = crate::resolve_image_attention_policy(
             moss_agg.profile,
@@ -11456,19 +11465,27 @@ mod tests {
             )
             .is_err()
         );
-        let flux2_def = crate::flux2_app::Flux2RequestExtras::from_payload(
-            &json!({}),
-            &inputs,
-        )
-        .unwrap();
+        let flux2_meta = crate::model_app::PrepareMeta {
+            application: "flux_2:app",
+            variant_name: "flux-2-dev",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let flux2_def = plugin_host
+            .prepare_request("flux2", "generate", &json!({"prompt": "test"}), &flux2_meta)
+            .unwrap();
         assert_eq!(flux2_def.profile, InferenceProfile::Quality);
         assert_eq!(flux2_def.attention_backend, None);
         assert!(
-            crate::flux2_app::Flux2RequestExtras::from_payload(
-                &json!({"attention_backend": "flash-attn3-fp8"}),
-                &inputs,
-            )
-            .is_err()
+            plugin_host
+                .prepare_request(
+                    "flux2",
+                    "generate",
+                    &json!({"prompt": "test", "attention_backend": "flash-attn3-fp8"}),
+                    &flux2_meta,
+                )
+                .is_err()
         );
     }
 

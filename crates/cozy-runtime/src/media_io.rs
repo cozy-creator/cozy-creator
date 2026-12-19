@@ -833,38 +833,8 @@ pub fn blend_outpaint_mask_rgb8(
     generated_rgb: &[u8],
     outpaint_mask: &[u8],
 ) -> Result<Vec<u8>> {
-    let expected = outpaint_mask
-        .len()
-        .checked_mul(3)
-        .ok_or_else(|| Error::Media("outpaint mask RGB byte length overflow".into()))?;
-    if preserved_rgb.len() != expected || generated_rgb.len() != expected {
-        return Err(Error::Media(format!(
-            "outpaint mask length ({} pixels -> {expected} RGB bytes) does not match buffers ({} / {})",
-            outpaint_mask.len(),
-            preserved_rgb.len(),
-            generated_rgb.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(expected);
-    for (idx, &m) in outpaint_mask.iter().enumerate() {
-        let base = idx * 3;
-        if m == 0 {
-            out.extend_from_slice(&preserved_rgb[base..base + 3]);
-        } else if m == 255 {
-            out.extend_from_slice(&generated_rgb[base..base + 3]);
-        } else {
-            let keep = u16::from(255 - m);
-            let gen_w = u16::from(m);
-            for c in 0..3 {
-                let blended = (keep * u16::from(preserved_rgb[base + c])
-                    + gen_w * u16::from(generated_rgb[base + c])
-                    + 127)
-                    / 255;
-                out.push(blended as u8);
-            }
-        }
-    }
-    Ok(out)
+    strassen_media::blend_outpaint_mask_rgb8(preserved_rgb, generated_rgb, outpaint_mask)
+        .map_err(|e| Error::Media(e.to_string()))
 }
 
 /// Apply shared smart non-fighting RGB8 pixel preservation scoped strictly to the original overlap

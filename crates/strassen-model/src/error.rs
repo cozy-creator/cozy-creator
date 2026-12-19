@@ -10,7 +10,7 @@ pub enum ModelError {
     #[error("input schema error: {0}")]
     Schema(#[from] cozy_plugin_spec::SchemaError),
     #[error("strassen execution error: {0}")]
-    Strassen(#[from] strassen::Error),
+    Strassen(strassen::Error),
     #[error("media error: {0}")]
     Media(#[from] strassen_media::MediaError),
     #[error("text encoder error: {0}")]
@@ -27,6 +27,15 @@ pub enum ModelError {
     InvalidInput(String),
     #[error("model execution error: {0}")]
     Execution(String),
+}
+
+impl From<strassen::Error> for ModelError {
+    fn from(err: strassen::Error) -> Self {
+        match err {
+            strassen::Error::Cancelled => Self::Cancelled,
+            other => Self::Strassen(other),
+        }
+    }
 }
 
 /// Crate-wide result alias for `strassen-model`.

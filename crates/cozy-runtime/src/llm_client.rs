@@ -925,7 +925,7 @@ impl Flux2EncoderProfile {
 
     /// Target FLUX.2 sequence length (`512`).
     pub const fn target_seq_len(self) -> usize {
-        flux_2::FLUX2_MAX_TEXT_TOKENS as usize
+        strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET as usize
     }
 }
 

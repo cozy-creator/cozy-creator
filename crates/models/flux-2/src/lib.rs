@@ -7,17 +7,21 @@
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod plugin;
 pub mod reference;
 pub mod runner;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen_components::fixture::convert_bytes_to_f32;
+use strassen_components::fixture::{convert_bytes_to_f32, f32_to_bf16_bytes};
 #[cfg(test)]
-use strassen_components::fixture::{DeterministicNormalRng, f32_to_bf16_bytes};
+use strassen_components::fixture::DeterministicNormalRng;
 pub use strassen_components::fixture::{noise_start_latent_bf16, noise_start_latent_f32_to_bf16};
 pub use strassen_components::rope::{
     flux2_grid_positions as grid_position_ids, flux2_text_positions as text_position_ids,
@@ -25,6 +29,7 @@ pub use strassen_components::rope::{
 pub use strassen_components::vae::autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae,
 };
+use strassen_model::SlotPool;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
@@ -48,6 +53,12 @@ use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
+pub use crate::plugin::{
+    Flux2GenerateInputs, Flux2GenerateTurboInputs, Flux2ImageInputs, Flux2NoiseSource,
+    Flux2Plugin, Flux2Session, Flux2UpscaleInputs, default_flux2_guidance,
+    flux2_text_encode_request, resolve_flux2_effective_sampling,
+    resolve_flux2_guidance_for_variant,
+};
 pub use crate::reference::{
     MAX_PIXELS, MAX_REFERENCE_ASPECT, MAX_REFERENCES, MAX_SIDE, MIN_PIXELS, MIN_SIDE,
     MULTI_REFERENCE_PIXELS, ReferencePrepPlan, SINGLE_REFERENCE_PIXELS, UPSCALE_PROMPT,
@@ -64,7 +75,7 @@ pub const FLUX2_REFERENCE_TIME_STEP: u32 = 10;
 pub const FLUX2_ROPE_THETA: f64 = 2000.0;
 pub const FLUX2_ROPE_AXES_DIMS: [usize; 4] = [32, 32, 32, 32];
 /// Max prompt token count (`packages/flux-2/flux_2/model.py::MAX_TOKENS`).
-pub const FLUX2_MAX_TEXT_TOKENS: u32 = 512;
+pub const FLUX2_MAX_TEXT_TOKENS: u32 = strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 /// Canonical repo identifier for fal's rank-256 FLUX.2 `[dev]` Turbo LoRA.
 pub const FLUX2_TURBO_LORA_REPO: &str = "fal/flux-2-dev-turbo@0.2.0";
 /// Default denoising steps per FLUX.2 regime (cm-003 / Owner decision 2026-12-16):
@@ -1246,6 +1257,120 @@ impl Flux2StepState {
     }
 }
 
+/// Canonical [`SlotPool`] buffer names for fixed-VA FLUX.2 execution (`cr-406`).
+pub const SLOT_LATENT_X: &str = "flux2.latent_x";
+pub const SLOT_PRED_OUT: &str = "flux2.pred_out";
+pub const SLOT_TEXT_EMBEDS: &str = "flux2.text_embeds";
+pub const SLOT_JOINT_HIDDEN: &str = "flux2.joint_hidden";
+pub const SLOT_T_SIN: &str = "flux2.t_sin";
+pub const SLOT_G_SIN: &str = "flux2.g_sin";
+pub const SLOT_MOD_IMG: &str = "flux2.mod_img";
+pub const SLOT_MOD_TXT: &str = "flux2.mod_txt";
+pub const SLOT_MOD_SINGLE: &str = "flux2.mod_single";
+pub const SLOT_MOD_FINAL: &str = "flux2.mod_final";
+pub const SLOT_REF_LATENTS: &str = "flux2.ref_latents";
+pub const SLOT_TEXT_EMBEDS_UNCOND: &str = "flux2.text_embeds_uncond";
+pub const SLOT_PRED_UNCOND: &str = "flux2.pred_uncond";
+
+fn require_slot(slots: &SlotPool, name: &str) -> strassen::Result<Tensor> {
+    slots
+        .get(name)
+        .cloned()
+        .ok_or_else(|| strassen::Error::Config(format!("FLUX.2 SlotPool missing `{name}`")))
+}
+
+/// Geometry descriptor & RoPE table paired with a fixed-VA [`SlotPool`] for FLUX.2 denoising.
+#[derive(Debug)]
+pub struct Flux2StepLayout {
+    pub rope: RopeTable,
+    pub img_tokens: usize,
+    pub ref_tokens: usize,
+    pub txt_tokens: usize,
+    pub with_cfg: bool,
+    pub guidance_embeds: bool,
+}
+
+impl Flux2StepLayout {
+    /// Allocate or reuse every persistent FLUX.2 step buffer in `slots` at fixed device VA.
+    ///
+    /// Returns `(layout, any_reallocated)` where `any_reallocated == true` signals that callers
+    /// must invalidate captured `StepGraph` handles because at least one tensor VA changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        slots: &mut SlotPool,
+        ctx: &StepCtx,
+        cfg: &Flux2Config,
+        img_tokens: usize,
+        ref_tokens: usize,
+        txt_tokens: usize,
+        with_cfg: bool,
+        rope: RopeTable,
+    ) -> strassen_model::Result<(Self, bool)> {
+        let d = cfg.hidden_dim() as usize;
+        let td = cfg.timestep_embed_dim as usize;
+        let total_img_tokens = img_tokens + ref_tokens;
+        let s_total = total_img_tokens + txt_tokens;
+        let mut any_reallocated = false;
+
+        let mut ensure = |name: &str, shape: &[usize]| -> strassen_model::Result<()> {
+            let (_, reused) = slots.allocate_or_reuse(ctx, name, shape, DType::Bf16)?;
+            if !reused {
+                any_reallocated = true;
+            }
+            Ok(())
+        };
+
+        ensure(SLOT_LATENT_X, &[img_tokens, cfg.in_channels as usize])?;
+        ensure(SLOT_PRED_OUT, &[img_tokens, cfg.out_channels as usize])?;
+        ensure(SLOT_TEXT_EMBEDS, &[txt_tokens, cfg.joint_attention_dim as usize])?;
+        ensure(SLOT_JOINT_HIDDEN, &[s_total, d])?;
+        ensure(SLOT_T_SIN, &[1, td])?;
+        if cfg.guidance_embeds {
+            ensure(SLOT_G_SIN, &[1, td])?;
+        }
+        ensure(SLOT_MOD_IMG, &[1, 6 * d])?;
+        ensure(SLOT_MOD_TXT, &[1, 6 * d])?;
+        ensure(SLOT_MOD_SINGLE, &[1, 3 * d])?;
+        ensure(SLOT_MOD_FINAL, &[1, 2 * d])?;
+        if ref_tokens > 0 {
+            ensure(SLOT_REF_LATENTS, &[ref_tokens, cfg.in_channels as usize])?;
+        }
+        if with_cfg {
+            ensure(
+                SLOT_TEXT_EMBEDS_UNCOND,
+                &[txt_tokens, cfg.joint_attention_dim as usize],
+            )?;
+            ensure(SLOT_PRED_UNCOND, &[img_tokens, cfg.out_channels as usize])?;
+        }
+
+        Ok((
+            Self {
+                rope,
+                img_tokens,
+                ref_tokens,
+                txt_tokens,
+                with_cfg,
+                guidance_embeds: cfg.guidance_embeds,
+            },
+            any_reallocated,
+        ))
+    }
+
+    /// Total image stream token count (`target_img_tokens + ref_tokens`).
+    #[inline]
+    pub const fn total_img_tokens(&self) -> usize {
+        self.img_tokens + self.ref_tokens
+    }
+}
+
+/// Generate standard-normal `N(0, 1)` BF16 initial latent noise using [`strassen::noise::Noise`]
+/// (`Noise::torch_cpu`, matching PyTorch CPU `MT19937` + ATen Box-Muller).
+pub fn gaussian_latent_bf16(seed: u64, elems: usize) -> Vec<u8> {
+    let mut noise = strassen::noise::Noise::torch_cpu(seed);
+    let vals = noise.randn_f32(elems);
+    f32_to_bf16_bytes(&vals)
+}
+
 /// Complete executable FLUX.2 DiT on `strassen::v1` (runs identically on CPU & CUDA).
 #[derive(Debug)]
 pub struct Flux2Transformer {
@@ -1525,6 +1650,269 @@ impl Flux2Transformer {
             nn::copy_into(s, &guided, &mut state.pred_out)?;
             nn::euler_step_in_place(s, &mut state.latent_x, &state.pred_out, dt)
         })
+    }
+
+    /// Deactivate VMM streaming plans before yielding at a `StepYieldGate` boundary.
+    pub fn suspend_vmm_plans(&mut self) {
+        self.blocks.deactivate_plan();
+    }
+
+    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
+    pub fn resume_vmm_plans(
+        &mut self,
+        loras: &Arc<LoraSet>,
+        allow_plan_activate: bool,
+    ) -> strassen::Result<()> {
+        self.blocks.resume_plan(loras, allow_plan_activate)
+    }
+
+    /// Execute one DiT forward pass against a fixed-VA [`SlotPool`], writing the target velocity
+    /// into [`SLOT_PRED_OUT`] while leaving [`SLOT_LATENT_X`] and [`SLOT_REF_LATENTS`] untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_velocity_slots(
+        &mut self,
+        ctx: &mut StepCtx,
+        slots: &SlotPool,
+        layout: &Flux2StepLayout,
+        graphs: Option<&mut StepGraph>,
+        timestep: f32,
+        guidance: Option<f32>,
+        use_uncond_text: bool,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> strassen::Result<()> {
+        let d = self.config.hidden_dim() as usize;
+        let td = self.config.timestep_embed_dim as usize;
+        let target_img_tokens = layout.img_tokens;
+        let ref_tokens = layout.ref_tokens;
+        let total_img_tokens = target_img_tokens + ref_tokens;
+        let txt_tokens = layout.txt_tokens;
+        let geom = geometry_hash(&[
+            target_img_tokens,
+            ref_tokens,
+            txt_tokens,
+            d,
+            usize::from(layout.with_cfg),
+        ]);
+
+        let mut t_sin = require_slot(slots, SLOT_T_SIN)?;
+        let mut g_sin = if layout.guidance_embeds {
+            Some(require_slot(slots, SLOT_G_SIN)?)
+        } else {
+            None
+        };
+        let mut mod_img = require_slot(slots, SLOT_MOD_IMG)?;
+        let mut mod_txt = require_slot(slots, SLOT_MOD_TXT)?;
+        let mut mod_single = require_slot(slots, SLOT_MOD_SINGLE)?;
+        let mut mod_final = require_slot(slots, SLOT_MOD_FINAL)?;
+        let mut joint_hidden = require_slot(slots, SLOT_JOINT_HIDDEN)?;
+        let latent_x = require_slot(slots, SLOT_LATENT_X)?;
+        let mut pred_out = require_slot(slots, SLOT_PRED_OUT)?;
+        let ref_latents = if ref_tokens > 0 {
+            Some(require_slot(slots, SLOT_REF_LATENTS)?)
+        } else {
+            None
+        };
+        let text_src = if use_uncond_text {
+            require_slot(slots, SLOT_TEXT_EMBEDS_UNCOND)?
+        } else {
+            require_slot(slots, SLOT_TEXT_EMBEDS)?
+        };
+
+        ctx.begin_step();
+
+        // 1. Pinned shared prefix: time/guidance embedders, shared AdaLN modulations, input projs.
+        let t_bytes = runner::timestep_sinusoidal_bf16(timestep, td);
+        ctx.upload_bf16_into(&mut t_sin, &t_bytes)?;
+        if let (Some(g), Some(g_slot)) = (guidance, g_sin.as_mut()) {
+            let g_bytes = runner::timestep_sinusoidal_bf16(g, td);
+            ctx.upload_bf16_into(g_slot, &g_bytes)?;
+        }
+
+        self.embedders.with_pinned(ctx, |emb| {
+            ctx.scope(|s| {
+                let mut temb = emb.timestep_2.forward_with_prologue(
+                    s,
+                    &emb.timestep_1.forward(s, &t_sin)?,
+                    LinearPrologue::Silu,
+                )?;
+                if let (Some((g1, g2)), Some(g_slot)) = (&emb.guidance, &g_sin)
+                    && guidance.is_some()
+                {
+                    let g_emb =
+                        g2.forward_with_prologue(s, &g1.forward(s, g_slot)?, LinearPrologue::Silu)?;
+                    nn::add_in_place(s, &mut temb, &g_emb)?;
+                }
+                let temb_silu = nn::silu(s, &temb)?;
+                emb.mod_img.forward_into(s, &temb_silu, &mut mod_img)?;
+                emb.mod_txt.forward_into(s, &temb_silu, &mut mod_txt)?;
+                emb.mod_single.forward_into(s, &temb_silu, &mut mod_single)?;
+                emb.norm_out.forward_into(s, &temb_silu, &mut mod_final)?;
+
+                let mut txt_dst = joint_hidden.narrow(0, 0, txt_tokens)?;
+                let mut target_dst = joint_hidden.narrow(0, txt_tokens, target_img_tokens)?;
+                emb.context_embedder.forward_into(s, &text_src, &mut txt_dst)?;
+                emb.x_embedder.forward_into(s, &latent_x, &mut target_dst)?;
+                if ref_tokens > 0
+                    && let Some(ref ref_lat) = ref_latents
+                {
+                    let mut ref_dst =
+                        joint_hidden.narrow(0, txt_tokens + target_img_tokens, ref_tokens)?;
+                    emb.x_embedder.forward_into(s, ref_lat, &mut ref_dst)?;
+                }
+                Ok(())
+            })
+        })?;
+
+        // 2. All double-stream + single-stream blocks over full `[txt; target; ref_0; ...]`.
+        let rope_txt = layout.rope.slice(0..txt_tokens)?;
+        let rope_img = layout.rope.slice(txt_tokens..txt_tokens + total_img_tokens)?;
+        let rope_all = &layout.rope;
+        self.blocks
+            .for_each_with_geometry(ctx, geom, graphs, |c, idx, block| match block {
+                Flux2Block::Double(dbl) => dbl.forward(
+                    c,
+                    &mut joint_hidden,
+                    &mod_img,
+                    &mod_txt,
+                    &rope_txt,
+                    &rope_img,
+                    txt_tokens,
+                    total_img_tokens,
+                    idx,
+                    step_idx,
+                    total_steps,
+                ),
+                Flux2Block::Single(sng) => sng.forward(
+                    c,
+                    &mut joint_hidden,
+                    &mod_single,
+                    rope_all,
+                    idx,
+                    step_idx,
+                    total_steps,
+                ),
+            })?;
+
+        // 3. Final head (`norm_out` + `proj_out`) strictly over target slice `[:, :target_img_tokens]`.
+        self.embedders.with_pinned(ctx, |emb| {
+            ctx.scope(|s| {
+                let target_img = joint_hidden.narrow(0, txt_tokens, target_img_tokens)?;
+                let final_scale = mod_final.narrow(1, 0, d)?;
+                let final_shift = mod_final.narrow(1, d, d)?;
+                emb.proj_out.forward_with_prologue_into(
+                    s,
+                    &target_img,
+                    LinearPrologue::AdaLnLayerNorm {
+                        shift: &final_shift,
+                        scale: &final_scale,
+                        eps: NORM_EPS,
+                    },
+                    &mut pred_out,
+                )
+            })
+        })
+    }
+
+    /// Execute one complete FLUX.2 denoising step against `slots` (optionally returning the
+    /// predicted velocity on host FP32 for the `v.step0` parity tap).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_slots(
+        &mut self,
+        ctx: &mut StepCtx,
+        slots: &SlotPool,
+        layout: &Flux2StepLayout,
+        graphs: Option<&mut StepGraph>,
+        timestep: f32,
+        guidance: Option<f32>,
+        dt: f32,
+        step_idx: usize,
+        total_steps: usize,
+        capture_v0: bool,
+    ) -> strassen::Result<Option<Vec<f32>>> {
+        self.forward_velocity_slots(
+            ctx,
+            slots,
+            layout,
+            graphs,
+            timestep,
+            guidance,
+            false,
+            step_idx,
+            total_steps,
+        )?;
+        let mut latent_x = require_slot(slots, SLOT_LATENT_X)?;
+        let pred_out = require_slot(slots, SLOT_PRED_OUT)?;
+        let v0 = if capture_v0 {
+            Some(ctx.to_host_f32(&pred_out)?)
+        } else {
+            None
+        };
+        ctx.scope(|s| nn::euler_step_in_place(s, &mut latent_x, &pred_out, dt))?;
+        Ok(v0)
+    }
+
+    /// Execute one FLUX.2 `[klein]` Base 2-pass CFG denoising step against `slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_cfg_slots(
+        &mut self,
+        ctx: &mut StepCtx,
+        slots: &SlotPool,
+        layout: &Flux2StepLayout,
+        mut graphs: Option<&mut StepGraph>,
+        timestep: f32,
+        cfg_scale: f32,
+        dt: f32,
+        step_idx: usize,
+        total_steps: usize,
+        capture_v0: bool,
+    ) -> strassen::Result<Option<Vec<f32>>> {
+        if !layout.with_cfg {
+            return Err(strassen::Error::Config(
+                "Flux2Transformer::denoise_step_cfg_slots requires Flux2StepLayout with_cfg=true"
+                    .into(),
+            ));
+        }
+
+        self.forward_velocity_slots(
+            ctx,
+            slots,
+            layout,
+            graphs.as_deref_mut(),
+            timestep,
+            None,
+            true,
+            step_idx,
+            total_steps,
+        )?;
+        let mut pred_uncond = require_slot(slots, SLOT_PRED_UNCOND)?;
+        let mut pred_out = require_slot(slots, SLOT_PRED_OUT)?;
+        ctx.scope(|s| nn::copy_into(s, &pred_out, &mut pred_uncond))?;
+
+        self.forward_velocity_slots(
+            ctx,
+            slots,
+            layout,
+            graphs,
+            timestep,
+            None,
+            false,
+            step_idx,
+            total_steps,
+        )?;
+
+        ctx.scope(|s| {
+            let guided = nn::cfg_blend(s, &pred_uncond, &pred_out, cfg_scale)?;
+            nn::copy_into(s, &guided, &mut pred_out)
+        })?;
+        let v0 = if capture_v0 {
+            Some(ctx.to_host_f32(&pred_out)?)
+        } else {
+            None
+        };
+        let mut latent_x = require_slot(slots, SLOT_LATENT_X)?;
+        ctx.scope(|s| nn::euler_step_in_place(s, &mut latent_x, &pred_out, dt))?;
+        Ok(v0)
     }
 }
 

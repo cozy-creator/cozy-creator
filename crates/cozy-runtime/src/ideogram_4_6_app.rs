@@ -1217,7 +1217,7 @@ impl ModelApp for Ideogram46App {
         let (w, h) = resolve_ideogram46_probed_dimensions(req);
         Some(
             DenoiseGeometry::image(w, h)
-                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
                 .with_reference_tokens(crate::server::estimate_ideogram46_reference_tokens(
                     w,
                     h,

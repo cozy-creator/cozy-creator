@@ -12,6 +12,28 @@ fn default_true() -> bool {
     true
 }
 
+/// Raw interleaved RGB8 image attached to a multimodal VLM [`TextEncodeRequest`] (e.g.
+/// MOSS-Image Qwen3.5 control pictures or Qwen-Image-2 VLM edits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEncodeRgbImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl TextEncodeRgbImage {
+    pub fn new(width: u32, height: u32, rgb: Vec<u8>, id: Option<String>) -> Self {
+        Self {
+            width,
+            height,
+            rgb,
+            id,
+        }
+    }
+}
+
 /// Model-agnostic text-encoding request issued by a [`crate::ModelPlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextEncodeRequest {
@@ -45,6 +67,18 @@ pub struct TextEncodeRequest {
     /// Optional expected concatenated hidden dimension verified loudly after encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hidden_dim: Option<usize>,
+    /// Leading prefix tokens dropped after encoding (e.g., Qwen-Image `drop_idx = 34` / `64`).
+    #[serde(default)]
+    pub drop_idx: usize,
+    /// Extract hidden states before the final RMSNorm instead of after it (`FinalNorm`).
+    #[serde(default)]
+    pub pre_final_norm: bool,
+    /// Optional Qwen3-VL multimodal encoder mode selector (e.g., `"t2i"` / `"edit"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen3vl_mode: Option<String>,
+    /// Optional RGB8 visual conditioning images for multimodal VLM text encoders (e.g. Qwen3.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<TextEncodeRgbImage>,
 }
 
 impl TextEncodeRequest {
@@ -62,6 +96,10 @@ impl TextEncodeRequest {
             add_special_tokens: true,
             parse_special: false,
             expected_hidden_dim: None,
+            drop_idx: 0,
+            pre_final_norm: false,
+            qwen3vl_mode: None,
+            images: Vec::new(),
         }
     }
 
@@ -103,6 +141,26 @@ impl TextEncodeRequest {
 
     pub fn with_expected_hidden_dim(mut self, dim: usize) -> Self {
         self.expected_hidden_dim = Some(dim);
+        self
+    }
+
+    pub fn with_drop_idx(mut self, drop_idx: usize) -> Self {
+        self.drop_idx = drop_idx;
+        self
+    }
+
+    pub fn with_pre_final_norm(mut self, pre_final_norm: bool) -> Self {
+        self.pre_final_norm = pre_final_norm;
+        self
+    }
+
+    pub fn with_qwen3vl_mode(mut self, mode: impl Into<String>) -> Self {
+        self.qwen3vl_mode = Some(mode.into());
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<TextEncodeRgbImage>) -> Self {
+        self.images = images;
         self
     }
 }
@@ -173,6 +231,16 @@ impl TextEncodeOutput {
 pub trait TextEncoderService: Send + Sync {
     /// Encode `req` into hidden states (+ optional mask / pooled vector).
     fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput>;
+
+    /// Encode multiple requests (e.g., CFG positive + negative prompts) inside one text-encoder
+    /// session window when the backend supports batched reuse.
+    fn encode_batch(&self, reqs: &[TextEncodeRequest]) -> Result<Vec<TextEncodeOutput>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.encode(req)?);
+        }
+        Ok(out)
+    }
 
     /// Whether this backend supports multi-layer hidden-state extraction (`layer_indices`).
     fn supports_layer_extraction(&self) -> bool {

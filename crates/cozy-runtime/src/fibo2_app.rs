@@ -1602,7 +1602,7 @@ impl ModelApp for Fibo2App {
     fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
         Some(
             DenoiseGeometry::image(req.params.width, req.params.height)
-                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_text_tokens(strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET)
                 .with_reference_tokens(crate::server::estimate_reference_tokens(
                     req.params.width,
                     req.params.height,

@@ -1,15 +1,23 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
+use cozy_plugin_spec::{MediaKind, ModelOutput, ResolvedStagedMedia, StagedInputs};
+use serde_json::json;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use crate::MossImageGenerateRequest;
-use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use strassen::nn::{self, LinearPrologue};
+use strassen::noise::Noise;
 use strassen::weights::WeightLoader;
-use strassen::{DenoiseGeometry, DitArchitecture, QuantLane, SmArch};
+use strassen::{DenoiseGeometry, DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
 use strassen_components::fixture::f32_to_bf16_bytes;
 use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeVariant};
+use strassen_model::{
+    ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, PrepareMeta, TextEncodeOutput,
+    TextEncodeRequest, TextEncodeRgbImage, TextEncoderService, compare_against_oracle,
+};
 use tensorfs::format::{
     Body, ClassRef, Component, Dtype as TfsDtype, Location, Tensor as TfsTensor,
 };
@@ -18,17 +26,18 @@ use crate::config::{
     MossImageConfig, MossImageModel, looks_like_moss_image_component, moss_tensor_lane,
 };
 use crate::model::{
-    MOSSImageTransformer, MossEndpoint, MossForwardMode, MossImagePipeline, MossRefKvCache,
-    build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions,
-    moss_image_positions_with_offset, moss_joint_positions, moss_joint_positions_with_offset,
-    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
-    moss_text_positions_with_offset, moss_vae_config, prepare_moss_control_rgb,
-    prepare_moss_reference_rgb,
+    MOSSImageTransformer, MossForwardMode, MossRefKvCache, build_moss_rope_table,
+    moss_cfg_geometry_hash, moss_image_positions, moss_image_positions_with_offset,
+    moss_joint_positions, moss_joint_positions_with_offset, moss_reference_positions,
+    moss_step_geometry_hash, moss_text_positions, moss_text_positions_with_offset, moss_vae_config,
+    prepare_moss_control_rgb, prepare_moss_reference_rgb,
 };
 use crate::{
-    LayoutRegion, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES,
-    compile_layout_prompt, load_moss_composed_view_loras, load_moss_lora_from_checkpoint,
-    load_moss_loras_from_checkpoint, pixel_box, resolve_moss_edit_dimensions,
+    LayoutRegion, MOSS_CONTROL_DEFAULT_GUIDANCE, MOSS_CONTROL_DEFAULT_STEPS,
+    MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_STEPS,
+    MOSS_DEFAULT_UPSCALE_DENOISE, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_STEPS,
+    MOSS_MAX_REFERENCES, MOSS_UPSCALE_PROMPT, MossImagePlugin, MossImageSession,
+    compile_layout_prompt, moss_image_text_encode_request, pixel_box, resolve_moss_edit_dimensions,
 };
 
 const MOSS_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/moss.json");
@@ -460,44 +469,111 @@ fn moss_geometry_hash_distinguishes_mode_cfg_and_skip_layers() {
 }
 
 #[test]
-fn moss_pipeline_endpoint_router() {
-    let req_t2i = MossImageGenerateRequest::text_to_image(32, 32, 2);
-    assert_eq!(
-        MossImagePipeline::resolve_endpoint(&req_t2i),
-        MossEndpoint::TextToImage
+fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
+    let plugin = MossImagePlugin::new();
+    let meta = PrepareMeta::default();
+
+    // 1. Plain T2I: 50 steps, CFG 3.0, zero companion LoRAs, pre-encode populated.
+    let t2i = plugin
+        .prepare("generate", json!({"prompt": "a snow owl"}), &meta)
+        .expect("t2i prepare");
+    assert_eq!(t2i.features["steps"], json!(MOSS_DEFAULT_STEPS));
+    assert_eq!(t2i.features["guidance_scale"], json!(MOSS_DEFAULT_GUIDANCE));
+    assert!(t2i.lora_activations.is_empty());
+    assert!(t2i.text_pre_encode.is_some());
+
+    // 2. Edit with references: 30 steps, CFG 4.0, activates `edit_lora` at 1.0.
+    let edit = plugin
+        .prepare(
+            "generate",
+            json!({
+                "prompt": {
+                    "text": "make the sky golden",
+                    "references": [{"key": "photo", "type": "image", "file": "in0", "role": "edit"}]
+                }
+            }),
+            &meta,
+        )
+        .expect("edit prepare");
+    assert_eq!(edit.features["steps"], json!(MOSS_EDIT_DEFAULT_STEPS));
+    assert_eq!(edit.features["guidance_scale"], json!(MOSS_EDIT_DEFAULT_GUIDANCE));
+    assert_eq!(edit.features["edit_preserve"], json!(true));
+    assert_eq!(edit.lora_activations.get("edit_lora"), Some(&1.0));
+
+    // 3. Control with active depth map: 30 steps, CFG 4.0, activates `depth` at 0.85, NEVER `edit_lora`,
+    //    and skips zero-strength controls!
+    let ctrl = plugin
+        .prepare(
+            "generate",
+            json!({
+                "prompt": {
+                    "text": "marble statue",
+                    "references": [{"key": "ref", "type": "image", "file": "in0"}]
+                },
+                "control": [
+                    {"kind": "depth", "image": {"file": "in1"}, "strength": 0.85},
+                    {"kind": "canny", "image": {"file": "in2"}, "strength": 0.0}
+                ]
+            }),
+            &meta,
+        )
+        .expect("control prepare");
+    assert_eq!(ctrl.features["steps"], json!(MOSS_CONTROL_DEFAULT_STEPS));
+    assert_eq!(ctrl.features["guidance_scale"], json!(MOSS_CONTROL_DEFAULT_GUIDANCE));
+    assert_eq!(ctrl.features["control_count"], json!(1));
+    assert_eq!(ctrl.lora_activations.get("depth"), Some(&0.85));
+    assert!(!ctrl.lora_activations.contains_key("edit_lora"));
+    assert!(!ctrl.lora_activations.contains_key("canny"));
+    assert!(ctrl.text_pre_encode.is_none());
+
+    // 4. `image_to_image` defaults strength=0.75, 50 steps, CFG 3.0.
+    let mut staged = StagedInputs::new();
+    staged.insert(ResolvedStagedMedia::from_path(
+        "in0",
+        MediaKind::Image,
+        PathBuf::from("/tmp/init.png"),
+    ));
+    let mut i2i = plugin
+        .prepare("image_to_image", json!({"image": {"file": "in0"}, "prompt": "oil painting"}), &meta)
+        .expect("i2i prepare");
+    ModelPlugin::resolve_staged_prepared(&plugin, &mut i2i, &staged).expect("i2i resolve");
+    assert_eq!(i2i.features["steps"], json!(MOSS_DEFAULT_STEPS));
+    assert_eq!(i2i.features["guidance_scale"], json!(MOSS_DEFAULT_GUIDANCE));
+    let _ = MOSS_DEFAULT_I2I_STRENGTH;
+
+    // 5. `upscale` defaults denoise=0.4, megapixels=4, substitutes MOSS_UPSCALE_PROMPT when empty.
+    let mut up = plugin
+        .prepare("upscale", json!({"image": {"file": "in0"}}), &meta)
+        .expect("upscale prepare");
+    ModelPlugin::resolve_staged_prepared(&plugin, &mut up, &staged).expect("upscale resolve");
+    assert_eq!(up.features["upscale"], json!(true));
+    assert_eq!(up.features["denoise"], json!(MOSS_DEFAULT_UPSCALE_DENOISE));
+    assert!(
+        up.text_pre_encode
+            .as_ref()
+            .unwrap()
+            .prompt
+            .contains(MOSS_UPSCALE_PROMPT)
     );
 
-    let mut req_edit = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
-    req_edit
-        .references
-        .push(ReferenceMedia::image(ReferenceRole::Subject, vec![0; 16], 16, 16));
-    assert_eq!(
-        MossImagePipeline::resolve_endpoint(&req_edit),
-        MossEndpoint::Edit
-    );
+    // 6. All remaining catalog entrypoints (`image`, `edit`, `control`, `text_to_image`) parse cleanly.
+    assert!(plugin.prepare("image", json!({"instructions": "a lantern"}), &meta).is_ok());
+    assert!(plugin.prepare("edit", json!({"prompt": "add rain"}), &meta).is_ok());
+    assert!(plugin.prepare("control", json!({"prompt": "neon alley"}), &meta).is_ok());
+    assert!(plugin.prepare("text_to_image", json!({"prompt": "mountain dawn"}), &meta).is_ok());
 
-    let mut req_ctrl = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
-    req_ctrl
-        .references
-        .push(ReferenceMedia::image(ReferenceRole::Canny, vec![0; 16], 16, 16));
-    assert_eq!(
-        MossImagePipeline::resolve_endpoint(&req_ctrl),
-        MossEndpoint::Control
+    // 7. Retired `keep_unchanged` and unknown fields fail loudly.
+    assert!(
+        plugin
+            .prepare("generate", json!({"prompt": "hi", "keep_unchanged": false}), &meta)
+            .unwrap_err()
+            .to_string()
+            .contains("retired")
     );
-
-    let mut req_i2i = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
-    req_i2i.references.push(
-        ReferenceMedia::image(ReferenceRole::StartFrame, vec![0; 16], 16, 16).with_weight(0.6),
-    );
-    assert_eq!(
-        MossImagePipeline::resolve_endpoint(&req_i2i),
-        MossEndpoint::ImageToImage
-    );
-
-    let req_up = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::Upscale);
-    assert_eq!(
-        MossImagePipeline::resolve_endpoint(&req_up),
-        MossEndpoint::Upscale
+    assert!(
+        plugin
+            .prepare("generate", json!({"prompt": "hi", "bogus_field": 1}), &meta)
+            .is_err()
     );
 }
 
@@ -781,572 +857,192 @@ fn resolve_moss_edit_dimensions_preserves_aspect_on_16px_grid() {
     assert!(resolve_moss_edit_dimensions(512, 512, Some(f64::NAN)).is_err());
 }
 
+
 // ============================================================================
-// 6. LoRA Checkpoint Parsing & Target Key Mapping Tests
+// 6. MossImagePlugin Text Encode, CFG `encode_batch`, Taps & StepYieldGate Tests
 // ============================================================================
 
 #[test]
-fn load_moss_lora_from_checkpoint_honors_tensor_alpha_config_alpha_and_composed_views() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tensorfs::format::{Config, Header, Metadata};
-    use tensorfs::store::Store;
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "moss_image_lora_test_{}_{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    struct DirGuard(std::path::PathBuf);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = DirGuard(tmp_dir.clone());
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let store = Store::open(&tmp_dir).unwrap();
-
-    // Helper to pack aligned tensors into one chunk.
-    let (d, r) = (8usize, 2usize);
-    let mut chunk = Vec::new();
-    let mut push_raw = |raw: &[u8]| -> (u64, u64) {
-        let rem = chunk.len() % 4096;
-        if rem != 0 {
-            chunk.resize(chunk.len() + (4096 - rem), 0);
-        }
-        let off = chunk.len() as u64;
-        chunk.extend_from_slice(raw);
-        (off, raw.len() as u64)
-    };
-    let a_bytes = f32_to_bf16_bytes(&vec![0.5_f32; r * d]);
-    let b_bytes = f32_to_bf16_bytes(&vec![-0.25_f32; d * r]);
-    let alpha_bytes = 12.0_f32.to_le_bytes();
-    let (a_off, a_len) = push_raw(&a_bytes);
-    let (b_off, b_len) = push_raw(&b_bytes);
-    let (al_off, al_len) = push_raw(&alpha_bytes);
-    let chunk_obj = store.put_bytes(&chunk).unwrap();
-
-    // 1. Standalone LoRA checkpoint: layer 0 has explicit per-tensor `.alpha = 12.0`,
-    //    layer 1 falls back to component config `lora_alpha = 6.0`.
-    let mut cfg = Config::new();
-    cfg.insert("lora_alpha".into(), serde_json::json!(6.0));
-    let comp = Component {
-        name: "transformer".into(),
-        class: ClassRef::new("moss.lora", "1", "MossEditLora"),
-        config: cfg,
-        tensors: vec![
-            TfsTensor {
-                key: "base_model.model.layers.0.proj.q.lora_A.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![r as u64, d as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: a_off,
-                    length: a_len,
-                }),
-            },
-            TfsTensor {
-                key: "base_model.model.layers.0.proj.q.lora_B.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![d as u64, r as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: b_off,
-                    length: b_len,
-                }),
-            },
-            TfsTensor {
-                key: "base_model.model.layers.0.proj.q.alpha".into(),
-                dtype: TfsDtype::F32,
-                shape: vec![1],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: al_off,
-                    length: al_len,
-                }),
-            },
-            TfsTensor {
-                key: "layers.1.proj.k.lora_A.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![r as u64, d as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: a_off,
-                    length: a_len,
-                }),
-            },
-            TfsTensor {
-                key: "layers.1.proj.k.lora_B.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![d as u64, r as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: b_off,
-                    length: b_len,
-                }),
-            },
-        ],
-        assets: BTreeMap::new(),
-        ..Default::default()
-    };
-    let hdr = Header::new(vec![chunk_obj.clone()], None, vec![comp], Metadata::new()).unwrap();
-    let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-    let ck = store.checkpoint_by_digest(&hdr_ref.sha256).unwrap();
-
-    let adapter = load_moss_lora_from_checkpoint(&ck, "edit_lora", 0.8).expect("load standalone");
-    assert_eq!(adapter.name, "edit_lora");
-    assert!((adapter.strength - 0.8).abs() < 1e-6);
-    let q_delta = adapter.get("layers.0.proj.q").expect("layers.0.proj.q");
-    assert!(
-        (q_delta.alpha - 12.0).abs() < 1e-6,
-        "per-tensor .alpha must win"
-    );
-    let k_delta = adapter.get("layers.1.proj.k").expect("layers.1.proj.k");
-    assert!(
-        (k_delta.alpha - 6.0).abs() < 1e-6,
-        "config lora_alpha must apply"
-    );
-
-    // 2. Composed adapter view (`model_adapters.json`) with 2 grafted adapters.
-    let graph = serde_json::json!({
-        "adapters": [
-            {"ref": "chinoll/moss-image-edit", "scale": 1.0, "component": "transformer"},
-            {"ref": "user/style-lora", "scale": 0.5, "component": "transformer"}
-        ],
-        "layers": [
-            {
-                "component": "transformer",
-                "target": "layers.0.proj.q",
-                "adapter": "adapter_0",
-                "rank": r,
-                "alpha": 4.0,
-                "strength": 1.0
-            },
-            {
-                "component": "transformer",
-                "target": "layers.0.proj.o",
-                "adapter": "adapter_1",
-                "rank": r,
-                "alpha": 8.0,
-                "strength": 0.5
-            }
-        ]
-    });
-    let graph_obj = store
-        .put_bytes(&serde_json::to_vec(&graph).unwrap())
-        .unwrap();
-    let mut composed_assets = BTreeMap::new();
-    composed_assets.insert(
-        strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
-        graph_obj,
-    );
-    let composed_comp = Component {
-        name: "transformer".into(),
-        class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
-        config: Config::default(),
-        tensors: vec![
-            TfsTensor {
-                key: "layers.0.proj.q.lora_A.adapter_0.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![r as u64, d as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: a_off,
-                    length: a_len,
-                }),
-            },
-            TfsTensor {
-                key: "layers.0.proj.q.lora_B.adapter_0.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![d as u64, r as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: b_off,
-                    length: b_len,
-                }),
-            },
-            TfsTensor {
-                key: "layers.0.proj.o.lora_A.adapter_1.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![r as u64, d as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: a_off,
-                    length: a_len,
-                }),
-            },
-            TfsTensor {
-                key: "layers.0.proj.o.lora_B.adapter_1.weight".into(),
-                dtype: TfsDtype::BF16,
-                shape: vec![d as u64, r as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: b_off,
-                    length: b_len,
-                }),
-            },
-        ],
-        assets: composed_assets,
-        ..Default::default()
-    };
-    let composed_hdr =
-        Header::new(vec![chunk_obj], None, vec![composed_comp], Metadata::new()).unwrap();
-    let composed_ref = store.put_bytes(&composed_hdr.to_cbor().unwrap()).unwrap();
-    let composed_ck = store.checkpoint_by_digest(&composed_ref.sha256).unwrap();
-
-    let composed_list = load_moss_composed_view_loras(&composed_ck, 1.0).expect("load composed");
-    assert_eq!(composed_list.len(), 2);
+fn moss_text_encode_request_formats_chat_template_and_control_pictures() {
+    let plain = moss_image_text_encode_request("a misty cedar forest", Vec::new(), Some(4096));
     assert_eq!(
-        composed_list[0].name,
-        "composed:adapter_0:chinoll/moss-image-edit"
+        plain.prompt,
+        "<|im_start|>user\na misty cedar forest<|im_end|>\n<|im_start|>assistant\n<think>\n"
     );
-    assert!((composed_list[0].strength - 1.0).abs() < 1e-6);
-    assert!((composed_list[0].get("layers.0.proj.q").unwrap().alpha - 4.0).abs() < 1e-6);
-    assert_eq!(composed_list[1].name, "composed:adapter_1:user/style-lora");
-    assert!((composed_list[1].strength - 0.5).abs() < 1e-6);
-    assert!((composed_list[1].get("layers.0.proj.o").unwrap().alpha - 8.0).abs() < 1e-6);
+    assert!(plain.layer_indices.is_empty());
+    assert!(!plain.add_special_tokens);
+    assert!(plain.parse_special);
+    assert_eq!(plain.max_tokens, 4096);
+    assert_eq!(plain.expected_hidden_dim, Some(4096));
+    assert!(plain.images.is_empty());
 
-    // `load_moss_loras_from_checkpoint` handles BOTH composed views and standalone checkpoints.
-    assert_eq!(
-        load_moss_loras_from_checkpoint(&composed_ck, "composed", 1.0)
-            .unwrap()
-            .len(),
-        2
+    let img = TextEncodeRgbImage::new(16, 16, vec![128u8; 16 * 16 * 3], None);
+    let with_pic = moss_image_text_encode_request(
+        "marble <__media__> bust",
+        vec![img.clone()],
+        Some(4096),
     );
     assert_eq!(
-        load_moss_loras_from_checkpoint(&ck, "standalone", 1.0)
-            .unwrap()
-            .len(),
-        1
+        with_pic.prompt,
+        "<|im_start|>user\nPicture 1: <__media__>marble  bust<|im_end|>\n<|im_start|>assistant\n<think>\n"
     );
+    assert_eq!(with_pic.images.len(), 1);
+    assert_eq!(with_pic.images[0], img);
 }
 
-#[test]
-fn chinoll_moss_image_edit_model_component_loads_and_matches_all_dit_projections() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tensorfs::format::{Config, Header, Metadata};
-    use tensorfs::store::Store;
-
-    let mut cfg = tiny_config(vec![1]);
-    cfg.num_layers = 2;
-    let d = cfg.dim;
-    let ff = cfg.ffn_dim;
-    let r = 4usize;
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "moss_image_edit_model_comp_test_{}_{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    struct DirGuard(std::path::PathBuf);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = DirGuard(tmp_dir.clone());
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let store = Store::open(&tmp_dir).unwrap();
-
-    let mut chunk = Vec::new();
-    let mut push_bf16 = |vals: &[f32]| -> (u64, u64) {
-        let rem = chunk.len() % 4096;
-        if rem != 0 {
-            chunk.resize(chunk.len() + (4096 - rem), 0);
-        }
-        let off = chunk.len() as u64;
-        let raw = f32_to_bf16_bytes(vals);
-        chunk.extend_from_slice(&raw);
-        (off, raw.len() as u64)
-    };
-
-    // Build all 6 projections across all 2 layers in component `"model"` (exact `chinoll/moss-image-edit@0.1.0` layout:
-    // NO `"transformer"` component!). Mix TensorFS `.lora_A.weight`/`.lora_B.weight` (layer 0) and raw
-    // `adapter_model.safetensors` `.lora_A`/`.lora_B` (layer 1) to verify both spellings!
-    let mut tensors = Vec::new();
-    let mut modules_meta = serde_json::Map::new();
-    let projs: [(&str, usize, usize); 6] = [
-        ("q", d, d),
-        ("k", d, d),
-        ("v", d, d),
-        ("o", d, d),
-        ("ffn_up_gate", d, 2 * ff),
-        ("ffn_down", ff, d),
-    ];
-    for layer_idx in 0..cfg.num_layers {
-        for &(proj, in_f, out_f) in &projs {
-            let target = format!("layers.{layer_idx}.proj.{proj}");
-            let a_vals: Vec<f32> = (0..(r * in_f))
-                .map(|i| (((i * 17 + layer_idx * 7) % 19) as f32 - 9.0) * 0.05)
-                .collect();
-            let b_vals: Vec<f32> = (0..(out_f * r))
-                .map(|i| (((i * 13 + layer_idx * 5) % 23) as f32 - 11.0) * 0.05)
-                .collect();
-            let (a_off, a_len) = push_bf16(&a_vals);
-            let (b_off, b_len) = push_bf16(&b_vals);
-            let (a_key, b_key) = if layer_idx == 0 {
-                (
-                    format!("{target}.lora_A.weight"),
-                    format!("{target}.lora_B.weight"),
-                )
-            } else {
-                (format!("{target}.lora_A"), format!("{target}.lora_B"))
-            };
-            tensors.push(TfsTensor {
-                key: a_key,
-                dtype: TfsDtype::BF16,
-                shape: vec![r as u64, in_f as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: a_off,
-                    length: a_len,
-                }),
-            });
-            tensors.push(TfsTensor {
-                key: b_key,
-                dtype: TfsDtype::BF16,
-                shape: vec![out_f as u64, r as u64],
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset: b_off,
-                    length: b_len,
-                }),
-            });
-            let alpha = if layer_idx == 0 && proj == "q" {
-                8.0
-            } else {
-                4.0
-            };
-            modules_meta.insert(
-                target,
-                serde_json::json!({
-                    "alpha": alpha,
-                    "in_features": in_f,
-                    "out_features": out_f,
-                    "rank": r,
-                }),
-            );
-        }
-    }
-
-    let chunk_obj = store.put_bytes(&chunk).unwrap();
-    let mut model_cfg = Config::new();
-    model_cfg.insert("format".into(), serde_json::json!("moss-edit-lora"));
-    model_cfg.insert("format_version".into(), serde_json::json!(1));
-    model_cfg.insert("lora_alpha".into(), serde_json::json!(4.0));
-    model_cfg.insert("r".into(), serde_json::json!(r));
-    model_cfg.insert("modules".into(), serde_json::Value::Object(modules_meta));
-
-    let edit_comp = Component {
-        name: "model".into(),
-        class: ClassRef::new("", "", ""),
-        config: model_cfg,
-        tensors,
-        assets: BTreeMap::new(),
-        ..Default::default()
-    };
-    let hdr = Header::new(
-        vec![chunk_obj.clone()],
-        None,
-        vec![edit_comp],
-        Metadata::new(),
-    )
-    .unwrap();
-    let ck_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-    let edit_ck = store.checkpoint_by_digest(&ck_ref.sha256).unwrap();
-
-    // 1. Must resolve `"model"` component and load all 12 (2 layers * 6 projections) deltas.
-    let resolved = crate::resolve_moss_lora_component(&edit_ck)
-        .expect("chinoll/moss-image-edit 'model' component must resolve");
-    assert_eq!(resolved.name, "model");
-
-    let adapter = load_moss_lora_from_checkpoint(&edit_ck, "image.models.edit_lora", 1.0)
-        .expect("must load moss-edit-lora from 'model' component");
-    assert_eq!(adapter.len(), cfg.num_layers * 6);
-    // Per-module `modules.<target>.alpha` overrides top-level `lora_alpha`.
-    assert!((adapter.get("layers.0.proj.q").unwrap().alpha - 8.0).abs() < 1e-6);
-    assert!((adapter.get("layers.1.proj.ffn_down").unwrap().alpha - 4.0).abs() < 1e-6);
-
-    // 2. Every loaded delta must match 1:1 with `MOSSImageTransformer`'s `MossDiTBlock` `Linear::name()`.
-    let loader = WeightLoader::manifest();
-    let dit = MOSSImageTransformer::load(cfg.clone(), &loader).unwrap();
-    let mut matched = 0usize;
-    for block_idx in 0..dit.blocks.len() {
-        let block = dit.blocks.get(block_idx).unwrap();
-        for lin in [
-            &block.proj_q,
-            &block.proj_k,
-            &block.proj_v,
-            &block.proj_o,
-            &block.ffn_up_gate,
-            &block.ffn_down,
-        ] {
-            for (target_name, target_out) in lin.lora_targets() {
-                let delta = adapter.get(target_name).unwrap_or_else(|| {
-                    panic!("missing LoRA delta for MossDiTBlock linear {target_name:?}")
-                });
-                assert_eq!(delta.in_features, lin.in_features);
-                assert_eq!(delta.out_features, target_out);
-                matched += 1;
-            }
-        }
-    }
-    assert_eq!(matched, cfg.num_layers * 6);
-
-    // 3. Control LoRA layout (`thedeoxen/moss-image-*-controlnet`: `"transformer"` with tensors
-    //    AND `"model"` with 0 tensors) still prefers `"transformer"` over empty `"model"`.
-    let tf_only = Component {
-        name: "transformer".into(),
-        class: ClassRef::new("", "", ""),
-        config: Config::default(),
-        tensors: vec![edit_ck.header().component("model").unwrap().tensors[0].clone()],
-        assets: BTreeMap::new(),
-        ..Default::default()
-    };
-    let empty_model = Component {
-        name: "model".into(),
-        class: ClassRef::new("", "", ""),
-        config: Config::default(),
-        tensors: vec![],
-        assets: BTreeMap::new(),
-        ..Default::default()
-    };
-    let ctrl_hdr = Header::new(
-        vec![chunk_obj],
-        None,
-        vec![empty_model, tf_only],
-        Metadata::new(),
-    )
-    .unwrap();
-    let ctrl_ref = store.put_bytes(&ctrl_hdr.to_cbor().unwrap()).unwrap();
-    let ctrl_ck = store.checkpoint_by_digest(&ctrl_ref.sha256).unwrap();
-    assert_eq!(
-        crate::resolve_moss_lora_component(&ctrl_ck).unwrap().name,
-        "transformer"
-    );
+struct SyntheticMossTextEncoder {
+    hidden_dim: usize,
+    batch_calls: Arc<AtomicUsize>,
 }
 
-#[test]
-fn generate_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use strassen::model::{NoopCallbacks, RunCallbacks};
-    use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
+impl TextEncoderService for SyntheticMossTextEncoder {
+    fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
+        let seq_len = (req.prompt.split_whitespace().count()).clamp(2, 8);
+        let mut noise = Noise::torch_cpu(req.prompt.len() as u64 ^ 0xA5A5);
+        let vals = noise.randn_f32(seq_len * self.hidden_dim);
+        Ok(TextEncodeOutput {
+            hidden_states: vals,
+            hidden_states_bf16: None,
+            shape: vec![seq_len, self.hidden_dim],
+            attention_mask: None,
+            pooled: None,
+            token_count: seq_len,
+        })
+    }
 
+    fn encode_batch(
+        &self,
+        reqs: &[TextEncodeRequest],
+    ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
+        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        reqs.iter().map(|r| self.encode(r)).collect()
+    }
+}
+
+fn synthetic_moss_session() -> MossImageSession {
     let cfg = tiny_config(vec![1]);
-    let text_dim = cfg.text_dim;
     let engine = Engine::cpu(SmArch::Sm89);
     let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-    let transformer = MOSSImageTransformer::load(cfg, &loader).unwrap();
-    let mut pipe = MossImagePipeline::new(Arc::clone(&engine), transformer, false);
-    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
-    let pe_bytes = f32_to_bf16_bytes(&vec![0.1_f32; 16 * text_dim]);
-    let pe = dl_ctx.from_host_bf16(&pe_bytes, [16, text_dim]).unwrap();
-    let mut req = MossImageGenerateRequest::text_to_image(32, 32, 3);
-    req.prompt_embeds = Some(pe);
+    let transformer = MOSSImageTransformer::load(cfg, &loader).expect("load synthetic MOSS");
+    MossImageSession::from_transformer(engine, transformer, None)
+}
 
-    // 1. Baseline unpreempted run.
-    let mut noop = NoopCallbacks::new();
-    let base_out = pipe.generate(&req, &mut noop).unwrap();
-    let base_latents = base_out
-        .latents
-        .as_ref()
-        .expect("generate returns latents")
-        .to_host_bytes(&dl_ctx)
-        .unwrap();
+#[test]
+fn moss_plugin_cfg_runs_single_batch_te_emits_taps_preempts_bit_identically_and_cancels() {
+    let plugin = MossImagePlugin::new();
 
-    struct YieldTriggerCallbacks {
-        gate: Arc<StepYieldGate>,
-        cancel: Arc<AtomicBool>,
-        cancel_while_yielded: bool,
-        steps_seen: Arc<AtomicUsize>,
-        waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>>,
-    }
+    let run_once = |with_yield: bool| {
+        let sess = synthetic_moss_session();
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let gate = StepYieldGate::new_arc();
+        let waiter = if with_yield {
+            let handle = gate.request_yield();
+            Some(thread::spawn(move || {
+                let outcome = handle.wait_until_yielded();
+                handle.release_yield();
+                outcome
+            }))
+        } else {
+            None
+        };
 
-    impl RunCallbacks for YieldTriggerCallbacks {
-        fn on_progress(&mut self, step: usize, _total_steps: usize, _sigma: f64) {
-            self.steps_seen.fetch_add(1, Ordering::Relaxed);
-            if step == 1 {
-                let handle = self.gate.request_yield();
-                let gate = Arc::clone(&self.gate);
-                let cancel = Arc::clone(&self.cancel);
-                let do_cancel = self.cancel_while_yielded;
-                self.waiter = Some(std::thread::spawn(move || {
-                    let outcome = handle.wait_until_yielded();
-                    if do_cancel {
-                        cancel.store(true, Ordering::Release);
-                        gate.cancel();
-                    }
-                    handle.release_yield();
-                    outcome
-                }));
-            }
+        let mut harness = LocalRunHarness::new()
+            .with_text_encoder(SyntheticMossTextEncoder {
+                hidden_dim: 24,
+                batch_calls: Arc::clone(&batch_calls),
+            })
+            .with_session(Box::new(sess))
+            .with_yield_gate(Arc::clone(&gate))
+            .with_taps_enabled();
+
+        let (output, report, emitted) = {
+            let mut ctx = harness.ctx().expect("harness ctx");
+            let out = plugin
+                .run_wire(
+                    &mut ctx,
+                    "generate",
+                    json!({
+                        "prompt": "a quiet alpine cabin in winter",
+                        "negative_prompt": "blurry",
+                        "width": 64,
+                        "height": 64,
+                        "steps": 3,
+                        "guidance": 3.0,
+                        "seed": 7,
+                        "output_format": "png",
+                    }),
+                )
+                .expect("MOSS CFG run");
+            let report = ctx.oracle_report(plugin.spec().id, "bf16", 7);
+            let emitted = ctx.take_emitted_images();
+            (out, report, emitted)
+        };
+
+        if let Some(t) = waiter {
+            let outcome = t.join().unwrap();
+            assert_eq!(
+                outcome,
+                YieldWaitOutcome::Yielded {
+                    step_idx: 0,
+                    freed_vram_bytes: 0,
+                }
+            );
+            assert_eq!(gate.stats().yield_count, 1);
         }
-
-        fn cancel_token(&self) -> Arc<AtomicBool> {
-            Arc::clone(&self.cancel)
-        }
-
-        fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-            Some(Arc::clone(&self.gate))
-        }
-    }
-
-    // 2. Preempted run between step 0 and step 1 must produce bit-identical latents.
-    let gate = StepYieldGate::new_arc();
-    let steps_seen = Arc::new(AtomicUsize::new(0));
-    let mut cb_yield = YieldTriggerCallbacks {
-        gate: Arc::clone(&gate),
-        cancel: Arc::new(AtomicBool::new(false)),
-        cancel_while_yielded: false,
-        steps_seen: Arc::clone(&steps_seen),
-        waiter: None,
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "CFG must encode pos+neg in one batch");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].artifact.width, 64);
+        assert_eq!(emitted[0].artifact.height, 64);
+        (output, report, emitted[0].bytes.clone())
     };
-    let yield_out = pipe.generate(&req, &mut cb_yield).unwrap();
-    let outcome = cb_yield
-        .waiter
-        .take()
-        .expect("step 1 must spawn yield waiter")
-        .join()
-        .unwrap();
-    assert_eq!(
-        outcome,
-        YieldWaitOutcome::Yielded {
-            step_idx: 0,
-            freed_vram_bytes: 0,
-        }
-    );
-    assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
-    assert_eq!(gate.stats().yield_count, 1);
-    assert_eq!(
-        yield_out
-            .latents
-            .as_ref()
-            .expect("generate returns latents")
-            .to_host_bytes(&dl_ctx)
-            .unwrap(),
-        base_latents
-    );
 
-    // 3. Cancellation while yielded returns `Error::Cancelled` without running steps 2..3.
+    let (out_base, rep_base, png_base) = run_once(false);
+    let (out_yield, rep_yield, png_yield) = run_once(true);
+
+    assert!(matches!(out_base, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
+    assert!(matches!(out_yield, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
+    let tap_names: Vec<&str> = rep_base.taps.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tap_names, vec!["text.hidden", "v.step0", "latent.final", "image"]);
+    let cmp = compare_against_oracle(&rep_base, &rep_yield, 0.9999, 60.0).unwrap();
+    assert!(cmp.passed, "StepYieldGate preemption must stay bit-identical: {cmp:?}");
+    assert_eq!(png_base, png_yield, "emitted PNG must be bit-identical across StepYieldGate yield");
+
+    // Verify clean cancellation while yielded returns `ModelError::Cancelled`.
+    let sess = synthetic_moss_session();
     let cancel_gate = StepYieldGate::new_arc();
-    let cancel_steps = Arc::new(AtomicUsize::new(0));
-    let mut cb_cancel = YieldTriggerCallbacks {
-        gate: Arc::clone(&cancel_gate),
-        cancel: Arc::new(AtomicBool::new(false)),
-        cancel_while_yielded: true,
-        steps_seen: Arc::clone(&cancel_steps),
-        waiter: None,
+    let handle = cancel_gate.request_yield();
+    let gate_clone = Arc::clone(&cancel_gate);
+    let mut harness = LocalRunHarness::new()
+        .with_text_encoder(SyntheticMossTextEncoder {
+            hidden_dim: 24,
+            batch_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .with_session(Box::new(sess))
+        .with_yield_gate(Arc::clone(&cancel_gate));
+    let cancel_flag = Arc::clone(&harness.cancel);
+    let waiter = thread::spawn(move || {
+        let outcome = handle.wait_until_yielded();
+        cancel_flag.store(true, Ordering::Release);
+        gate_clone.cancel();
+        handle.release_yield();
+        outcome
+    });
+    let res = {
+        let mut ctx = harness.ctx().expect("harness ctx");
+        plugin.run_wire(
+            &mut ctx,
+            "generate",
+            json!({
+                "prompt": "cancelled run",
+                "width": 64,
+                "height": 64,
+                "steps": 3,
+                "guidance": 1.0,
+                "seed": 7,
+            }),
+        )
     };
-    let res = pipe.generate(&req, &mut cb_cancel);
-    assert!(matches!(res, Err(strassen::Error::Cancelled)));
-    let cancel_outcome = cb_cancel
-        .waiter
-        .take()
-        .expect("step 1 must spawn cancel waiter")
-        .join()
-        .unwrap();
+    let cancel_outcome = waiter.join().unwrap();
     assert_eq!(
         cancel_outcome,
         YieldWaitOutcome::Yielded {
@@ -1354,5 +1050,9 @@ fn generate_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly()
             freed_vram_bytes: 0,
         }
     );
-    assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(res, Err(ModelError::Cancelled)),
+        "expected ModelError::Cancelled when cancelled during yield, got {res:?}"
+    );
+    assert_eq!(harness.sink.progress_events.len(), 1);
 }
