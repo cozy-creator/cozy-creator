@@ -1895,12 +1895,14 @@ fn var048_shared_gpu_foreign_pressure_surfaces_typed_wait_not_oom() {
     mgr.set_vram_cap(Some(12 * MIB));
     assert!(mgr.is_shared());
 
-    // Local process holds 6 MiB (`cap_remaining = 6 MiB`).
+    // Local process actively pins 6 MiB (`cap_remaining = 6 MiB`, non-reclaimable).
+    // (Unpinned idle local weights are reclaimed FIRST before raising ForeignMemoryPressure;
+    // see `p1_shared_gpu_foreign_pressure_reclaims_own_idle_weights_first_and_evicting_guard`.)
     let resident_model = mgr
         .weight_region(6 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
         .unwrap();
     #[allow(unsafe_code)]
-    drop(unsafe { resident_model.use_on(1) }.unwrap());
+    let _resident_pin = unsafe { resident_model.use_on(1) }.unwrap();
     assert_eq!(mgr.free_bytes(), 6 * MIB);
 
     // Foreign process suddenly takes 8 MiB on the shared 16 MiB GPU -> driver free drops to 2 MiB!
@@ -1946,8 +1948,8 @@ fn var048_shared_gpu_foreign_pressure_surfaces_typed_wait_not_oom() {
     assert!(err_w.is_foreign_pressure());
     assert_eq!(
         resident_model.state(),
-        RegionState::Mapped,
-        "foreign pressure must NOT thrash our own resident model"
+        RegionState::Pinned,
+        "foreign pressure must NOT thrash our own active resident model"
     );
 
     // 4. `run_adaptive` MUST propagate `ForeignMemoryPressure` immediately without stepping down!
@@ -1979,11 +1981,369 @@ fn var048_shared_gpu_foreign_pressure_surfaces_typed_wait_not_oom() {
         .expect_err("run_adaptive must surface ForeignMemoryPressure");
     assert!(err_a.is_foreign_pressure());
     assert_eq!(op.calls, 1, "run_adaptive must NOT step down on ForeignMemoryPressure");
-    assert_eq!(resident_model.state(), RegionState::Mapped);
+    assert_eq!(resident_model.state(), RegionState::Pinned);
 
     // Once foreign process releases its 8 MiB, the exact same allocation succeeds!
     backend.set_foreign_used_bytes(0);
     let ptr = mgr.alloc_persistent(4 * MIB, 1).unwrap();
     mgr.free_persistent(ptr, 1).unwrap();
     assert_eq!(mgr.trim_fast().unwrap(), 4 * MIB);
+    drop(_resident_pin);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic P0/P1 regression tests (event-race, capture-safe free,
+// non-sticky poison guard, shared-GPU reclaim-first, evicting VA guard).
+// ---------------------------------------------------------------------------
+
+struct StrictEvent {
+    complete: bool,
+    active_ops: usize,
+    destroyed: bool,
+    captured: bool,
+}
+
+#[derive(Default)]
+struct StrictEventState {
+    next_event: u64,
+    events: std::collections::HashMap<u64, StrictEvent>,
+    capturing_streams: std::collections::HashSet<u64>,
+    mapped_vas: std::collections::HashSet<u64>,
+}
+
+type EventHook = Arc<dyn Fn(u64) + Send + Sync>;
+type MemInfoHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Strict CUDA event/capture/VMM backend wrapper detecting use-after-destroy,
+/// concurrent destroy-during-sync, captured-event recording, and map-while-mapped.
+struct StrictEventBackend {
+    inner: MockBackend,
+    events_start_pending: AtomicBool,
+    use_after_destroy: AtomicUsize,
+    captured_event_records: AtomicUsize,
+    map_while_mapped: AtomicUsize,
+    state: Mutex<StrictEventState>,
+    on_sync_enter: Mutex<Option<EventHook>>,
+    on_unmap_enter: Mutex<Option<EventHook>>,
+    on_mem_info: Mutex<Option<MemInfoHook>>,
+}
+
+impl StrictEventBackend {
+    fn new(total_capacity: usize) -> Self {
+        Self {
+            inner: MockBackend::new(0, total_capacity, 0),
+            events_start_pending: AtomicBool::new(false),
+            use_after_destroy: AtomicUsize::new(0),
+            captured_event_records: AtomicUsize::new(0),
+            map_while_mapped: AtomicUsize::new(0),
+            state: Mutex::new(StrictEventState { next_event: 1, ..Default::default() }),
+            on_sync_enter: Mutex::new(None),
+            on_unmap_enter: Mutex::new(None),
+            on_mem_info: Mutex::new(None),
+        }
+    }
+    fn set_stream_capturing(&self, stream: u64, on: bool) {
+        let mut st = self.state.lock().unwrap();
+        if on { st.capturing_streams.insert(stream); } else { st.capturing_streams.remove(&stream); }
+    }
+    fn set_event_complete(&self, event: u64, complete: bool) {
+        if let Some(ev) = self.state.lock().unwrap().events.get_mut(&event) { ev.complete = complete; }
+    }
+    fn live_event_count(&self) -> usize {
+        self.state.lock().unwrap().events.values().filter(|e| !e.destroyed).count()
+    }
+    fn record_uad(&self, op: &'static str) -> Error {
+        self.use_after_destroy.fetch_add(1, Ordering::AcqRel);
+        Error::Cuda { operation: op, code: 400 }
+    }
+}
+
+impl crate::backend::VmmBackend for StrictEventBackend {
+    fn device_ordinal(&self) -> i32 { self.inner.device_ordinal() }
+    fn granularity(&self) -> usize { self.inner.granularity() }
+    fn nvml_free_at_open(&self) -> usize { self.inner.nvml_free_at_open() }
+    fn measured_ctx_overhead(&self) -> usize { self.inner.measured_ctx_overhead() }
+    fn reserve_va(&self, b: usize) -> Result<u64> { self.inner.reserve_va(b) }
+    fn free_va(&self, va: u64, b: usize) -> Result<()> { self.inner.free_va(va, b) }
+    fn create_physical(&self, b: usize) -> Result<u64> { self.inner.create_physical(b) }
+    fn release_physical(&self, h: u64) -> Result<()> { self.inner.release_physical(h) }
+    fn ctx_synchronize(&self) -> Result<()> { self.inner.ctx_synchronize() }
+    fn copy_dtoh_sync(&self, d: &mut [u8], s: u64, st: u64) -> Result<()> { self.inner.copy_dtoh_sync(d, s, st) }
+    fn copy_htod_sync(&self, d: u64, s: &[u8], st: u64) -> Result<()> { self.inner.copy_htod_sync(d, s, st) }
+    fn memset_async(&self, d: u64, v: u8, b: usize, st: u64) -> Result<()> { self.inner.memset_async(d, v, b, st) }
+    fn nvml_free_bytes(&self) -> Option<u64> { self.inner.nvml_free_bytes() }
+    fn nvml_process_used_bytes(&self, pid: u32) -> Option<u64> { self.inner.nvml_process_used_bytes(pid) }
+    fn device_graph_mem_trim(&self) -> Result<()> { self.inner.device_graph_mem_trim() }
+    fn mem_info(&self) -> Result<(usize, usize)> {
+        if let Some(f) = self.on_mem_info.lock().unwrap().clone() { f(); }
+        self.inner.mem_info()
+    }
+    fn map(&self, va: u64, b: usize, h: u64) -> Result<()> {
+        if !self.state.lock().unwrap().mapped_vas.insert(va) {
+            self.map_while_mapped.fetch_add(1, Ordering::AcqRel);
+            return Err(Error::Cuda { operation: "cuMemMap", code: 1 });
+        }
+        self.inner.map(va, b, h)
+    }
+    fn unmap(&self, va: u64, b: usize) -> Result<()> {
+        if let Some(f) = self.on_unmap_enter.lock().unwrap().clone() { f(va); }
+        self.state.lock().unwrap().mapped_vas.remove(&va);
+        self.inner.unmap(va, b)
+    }
+    fn record_event(&self, stream: u64) -> Result<u64> {
+        let mut st = self.state.lock().unwrap();
+        let captured = st.capturing_streams.contains(&stream);
+        if captured { self.captured_event_records.fetch_add(1, Ordering::AcqRel); }
+        let id = st.next_event;
+        st.next_event += 1;
+        let complete = !captured && !self.events_start_pending.load(Ordering::Acquire);
+        st.events.insert(id, StrictEvent { complete, active_ops: 0, destroyed: false, captured });
+        Ok(id)
+    }
+    fn query_event(&self, event: u64) -> Result<bool> {
+        match self.state.lock().unwrap().events.get(&event) {
+            Some(ev) if !ev.destroyed && ev.captured => Err(Error::Cuda { operation: "cuEventQuery", code: 907 }),
+            Some(ev) if !ev.destroyed => Ok(ev.complete),
+            _ => Err(self.record_uad("cuEventQuery")),
+        }
+    }
+    fn sync_event(&self, event: u64) -> Result<()> {
+        match self.state.lock().unwrap().events.get_mut(&event) {
+            Some(ev) if !ev.destroyed && ev.captured => return Err(Error::Cuda { operation: "cuEventSynchronize", code: 907 }),
+            Some(ev) if !ev.destroyed => ev.active_ops += 1,
+            _ => return Err(self.record_uad("cuEventSynchronize")),
+        }
+        if let Some(f) = self.on_sync_enter.lock().unwrap().clone() { f(event); }
+        let mut st = self.state.lock().unwrap();
+        let ev = st.events.get_mut(&event).unwrap();
+        ev.active_ops -= 1;
+        if ev.destroyed { return Err(self.record_uad("cuEventSynchronize")); }
+        ev.complete = true;
+        Ok(())
+    }
+    fn destroy_event(&self, event: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let Some(ev) = st.events.get_mut(&event) else { return Err(self.record_uad("cuEventDestroy_v2")); };
+        if ev.destroyed || ev.active_ops > 0 { let _ = self.record_uad("cuEventDestroy_v2"); }
+        ev.destroyed = true;
+        Ok(())
+    }
+    fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
+        if self.state.lock().unwrap().events.get(&event).is_none_or(|e| e.destroyed) {
+            return Err(self.record_uad("cuStreamWaitEvent"));
+        }
+        self.inner.stream_wait_event(stream, event)
+    }
+    fn stream_is_capturing(&self, stream: u64) -> Result<bool> {
+        Ok(self.state.lock().unwrap().capturing_streams.contains(&stream))
+    }
+}
+
+fn run_sync_vs_poll_race(
+    backend: &Arc<StrictEventBackend>,
+    sync_fn: impl FnOnce() -> Result<()> + Send + 'static,
+    poll_fn: impl FnOnce(),
+) {
+    use std::sync::Barrier;
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let synced_ev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (e_c, r_c, s_c) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&synced_ev));
+    *backend.on_sync_enter.lock().unwrap() = Some(Arc::new(move |ev| {
+        s_c.store(ev, Ordering::Release);
+        e_c.wait();
+        r_c.wait();
+    }));
+    let t = std::thread::spawn(sync_fn);
+    entered.wait();
+    backend.set_event_complete(synced_ev.load(Ordering::Acquire), true);
+    poll_fn();
+    release.wait();
+    *backend.on_sync_enter.lock().unwrap() = None;
+    t.join().unwrap().expect("concurrent off-lock sync must succeed cleanly");
+    assert_eq!(backend.use_after_destroy.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn p0_off_lock_sync_event_vs_poll_destroy_event_zero_use_after_destroy() {
+    // 1A: PersistentPool Rung 4 off-lock sync_event vs alloc_persistent -> poll_and_unmap_free.
+    {
+        let backend = Arc::new(StrictEventBackend::new(32 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let p = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+        let mgr_t = Arc::clone(&mgr);
+        let mut small = 0u64;
+        run_sync_vs_poll_race(
+            &backend,
+            move || mgr_t.reclaim(2 * MIB).map(|_| ()),
+            || small = mgr.alloc_persistent(4096, 2).unwrap(),
+        );
+        assert!(!mgr.is_poisoned());
+        mgr.free_persistent(small, 2).unwrap();
+        let _ = mgr.reclaim(2 * MIB).unwrap();
+        assert_eq!(backend.live_event_count(), 0);
+    }
+
+    // 1B: SlabAsyncFence sync_off_lock vs trim_fast -> poll_pending_retire -> poll_complete.
+    {
+        let backend = Arc::new(StrictEventBackend::new(32 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let retired = Arc::new(AtomicBool::new(false));
+        let reg = mgr
+            .weight_region(
+                2 * MIB,
+                Arc::new(AsyncMockWeightSource::new(10, Arc::clone(&retired))),
+                Some("async-race"),
+                Some([0x7A; 32]),
+            )
+            .unwrap();
+        #[allow(unsafe_code)]
+        drop(unsafe { reg.use_on(100) }.unwrap());
+        let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
+        run_sync_vs_poll_race(
+            &backend,
+            move || mgr_t.reclaim_regions(&[reg_id], true).map(|_| ()),
+            || { let _ = mgr.trim_fast().unwrap(); },
+        );
+        assert!(!mgr.is_poisoned());
+        assert!(retired.load(Ordering::Acquire));
+        assert_eq!(backend.live_event_count(), 0);
+    }
+
+    // 1C: WeightRegion::consumer_events sync_pending_fences_off_lock vs poll_consumer_events.
+    {
+        let backend = Arc::new(StrictEventBackend::new(32 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let reg = mgr
+            .weight_region(2 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
+            .unwrap();
+        #[allow(unsafe_code)]
+        let pin = unsafe { reg.use_on(1) }.unwrap();
+        #[allow(unsafe_code)]
+        let _ = unsafe { pin.try_into_fenced_region(&[1]) }.unwrap();
+        let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
+        run_sync_vs_poll_race(
+            &backend,
+            move || mgr_t.reclaim_regions(&[reg_id], true).map(|_| ()),
+            || { let _ = mgr.trim_fast().unwrap(); },
+        );
+        assert!(!mgr.is_poisoned());
+        assert_eq!(backend.live_event_count(), 0);
+    }
+}
+
+#[test]
+fn p0_free_persistent_on_capturing_stream_defers_without_captured_event_or_poison() {
+    const STREAM_A: u64 = 42;
+    let backend = Arc::new(StrictEventBackend::new(32 * MIB));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let p = mgr.alloc_persistent(2 * MIB, STREAM_A).unwrap();
+
+    let cap = mgr.enter_capture(STREAM_A).unwrap();
+    backend.set_stream_capturing(STREAM_A, true);
+
+    mgr.free_persistent(p, STREAM_A)
+        .expect("free_persistent during capture must defer cleanly");
+    assert_eq!(backend.captured_event_records.load(Ordering::Acquire), 0);
+    assert!(!mgr.is_poisoned());
+    assert_eq!(mgr.persistent_stats().quarantined_count, 0);
+    assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
+
+    backend.set_stream_capturing(STREAM_A, false);
+    drop(cap);
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+    assert!(!mgr.is_poisoned());
+    assert_eq!(backend.inner.allocated_bytes(), 0);
+    assert_eq!(backend.live_event_count(), 0);
+
+    // Non-sticky CUDA error (`CUDA_ERROR_INVALID_VALUE` = 1) must NOT poison GpuMemoryManager.
+    let mock = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr2 = GpuMemoryManager::with_backend_and_reserve(mock.clone(), 0);
+    let p2 = mgr2.alloc_persistent(2 * MIB, 1).unwrap();
+    mock.set_fail_next_record_event(Some(Error::Cuda { operation: "cuEventRecord", code: 1 }));
+    assert!(matches!(mgr2.free_persistent(p2, 1), Err(Error::Cuda { code: 1, .. })));
+    assert!(!mgr2.is_poisoned());
+}
+
+#[test]
+fn p1_shared_gpu_foreign_pressure_reclaims_own_idle_weights_first_and_evicting_guard() {
+    use std::sync::Barrier;
+
+    // Part A: Shared GPU reclaims own idle weights FIRST and drops `reserve_lock` across `mem_info`.
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        mgr.set_shared(true);
+        mgr.set_vram_cap(Some(12 * MIB));
+        let mgr_chk = Arc::clone(&mgr);
+        let saw_unlocked = Arc::new(AtomicBool::new(false));
+        let saw_c = Arc::clone(&saw_unlocked);
+        *backend.on_mem_info.lock().unwrap() = Some(Arc::new(move || {
+            assert!(mgr_chk.reserve_lock_is_unlocked(), "reserve_lock must NOT be held across mem_info()");
+            saw_c.store(true, Ordering::Release);
+        }));
+
+        let w1 = mgr.weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), None, None).unwrap();
+        let w2 = mgr.weight_region(4 * MIB, Arc::new(MockWeightSource::new(2)), None, None).unwrap();
+        #[allow(unsafe_code)]
+        {
+            drop(unsafe { w1.use_on(1) }.unwrap());
+            drop(unsafe { w2.use_on(1) }.unwrap());
+        }
+        backend.inner.set_foreign_used_bytes(6 * MIB); // driver_free = 2 MiB, cap_remaining = 4 MiB
+
+        let p = mgr
+            .alloc_persistent(4 * MIB, 1)
+            .expect("shared GPU must reclaim own idle weights before ForeignMemoryPressure");
+        assert!(saw_unlocked.load(Ordering::Acquire));
+        assert_eq!(w1.state(), RegionState::Unmapped);
+        assert_eq!(w2.state(), RegionState::Mapped);
+
+        // Pin `w2` so 0 own idle weights remain -> now ForeignMemoryPressure surfaces cleanly!
+        #[allow(unsafe_code)]
+        let _pin_w2 = unsafe { w2.use_on(1) }.unwrap();
+        let err = mgr.alloc_persistent(4 * MIB, 1).expect_err("expected ForeignMemoryPressure");
+        assert!(err.is_foreign_pressure() && !err.is_oom());
+        mgr.free_persistent(p, 1).unwrap();
+        assert_eq!(mgr.trim_fast().unwrap(), 4 * MIB);
+    }
+
+    // Part B: Evicting state guard blocks concurrent `use_on` until off-lock `unmap` completes!
+    {
+        let backend = Arc::new(StrictEventBackend::new(32 * MIB));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let reg = mgr.weight_region(2 * MIB, Arc::new(MockWeightSource::new(9)), None, None).unwrap();
+        #[allow(unsafe_code)]
+        drop(unsafe { reg.use_on(1) }.unwrap());
+
+        let (eu, ru) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let fired = Arc::new(AtomicBool::new(false));
+        let (eu_c, ru_c, f_c) = (Arc::clone(&eu), Arc::clone(&ru), Arc::clone(&fired));
+        *backend.on_unmap_enter.lock().unwrap() = Some(Arc::new(move |_va| {
+            if !f_c.swap(true, Ordering::AcqRel) {
+                eu_c.wait();
+                ru_c.wait();
+            }
+        }));
+
+        let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
+        let evict_t = std::thread::spawn(move || mgr_t.reclaim_regions(&[reg_id], true));
+        eu.wait();
+        let reg_t = Arc::clone(&reg);
+        let use_t = std::thread::spawn(move || {
+            #[allow(unsafe_code)]
+            unsafe { reg_t.use_on(1) }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(backend.map_while_mapped.load(Ordering::Acquire), 0);
+        ru.wait();
+        assert_eq!(evict_t.join().unwrap().unwrap(), 2 * MIB);
+        let pin = use_t.join().unwrap().expect("use_on after eviction must succeed");
+        assert_eq!(backend.map_while_mapped.load(Ordering::Acquire), 0);
+        drop(pin);
+    }
 }

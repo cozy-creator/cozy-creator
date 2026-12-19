@@ -2146,4 +2146,38 @@ mod tests {
         assert!(!cache.is_occupied());
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn poisoned_varena_manager_triggers_sticky_device_fault_and_drops_warm_lease() {
+        let mapped = strassen::Error::DeviceFault(
+            "cuda_context_poisoned: varena GPU memory manager poisoned: sticky fault".into(),
+        );
+        assert!(is_sticky_device_fault_error(&mapped));
+        assert!(executor_api::is_sticky_cuda_fault(&mapped.to_string()));
+
+        let raw_varena = strassen::Error::Kernel(
+            "varena VMM error: device poisoned; reservations retained: accounting underflow".into(),
+        );
+        assert!(is_sticky_device_fault_error(&raw_varena));
+        assert!(executor_api::is_sticky_cuda_fault(&raw_varena.to_string()));
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ephemera = Arc::new(AtomicUsize::new(0));
+        let cache: WarmRunnerCache<LeaseTestRunner> = WarmRunnerCache::new();
+        let key = base_key();
+        {
+            let mut lease = cache.lease(
+                key.clone(),
+                LeaseTestRunner {
+                    id: 99,
+                    drops: Arc::clone(&drops),
+                    ephemera_releases: Arc::clone(&ephemera),
+                },
+            );
+            let res: strassen::Result<()> = Err(raw_varena);
+            lease.finish_result(&res);
+        }
+        assert!(!cache.is_occupied());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 }

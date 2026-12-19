@@ -6268,6 +6268,10 @@ pub fn cudnn_scratch_bytes(device: i32) -> usize {
 /// `device` and return their `PersistentPool` backing buffers strictly stream-fenced on the
 /// exact streams that used them (ZERO `cuCtxSynchronize()` stall, ZERO recursive `trim_fast()`,
 /// `var-048`), returning bytes released.
+///
+/// Skips cleanly (returning `0` without clearing sidecar pointers or recording fence events)
+/// whenever ANY stream or bound cuDNN stream on `device` is currently undergoing CUDA Graph
+/// capture so cross-lane reclaim can never record a captured event or poison the manager.
 pub fn release_loaded_cudnn_scratch_reporting(device: i32) -> usize {
     let target_dev = if device >= 0 {
         device
@@ -6278,6 +6282,19 @@ pub fn release_loaded_cudnn_scratch_reporting(device: i32) -> usize {
         let mut map = CUDNN_VARENA_SCRATCH
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(mgr) = varena::GpuMemoryManager::get(target_dev) {
+            if mgr.is_any_stream_capturing() || mgr.is_stream_capturing_live(0) {
+                return 0;
+            }
+            if let Some(entry) = map.get(&target_dev)
+                && entry
+                    .bound_streams
+                    .iter()
+                    .any(|&s| mgr.is_stream_capturing_live(s))
+            {
+                return 0;
+            }
+        }
         let live = collect_live_cudnn_sidecars();
         for sidecar in &live {
             if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
@@ -6321,12 +6338,21 @@ pub fn ensure_cudnn_reclaim_hook_registered(mgr: &Arc<varena::GpuMemoryManager>)
         std::sync::Mutex<std::collections::BTreeMap<i32, varena::HookGuard>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
     let dev = mgr.device_ordinal();
+    let weak_mgr = Arc::downgrade(mgr);
     let mut map = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(dev).or_insert_with(|| {
         mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
             format!("gpu{dev}:cudnn_scratch"),
             varena::HookPriority::WarmCache,
-            move |_| release_loaded_cudnn_scratch_reporting(dev),
+            move |_| {
+                if weak_mgr
+                    .upgrade()
+                    .is_some_and(|m| m.is_any_stream_capturing())
+                {
+                    return 0;
+                }
+                release_loaded_cudnn_scratch_reporting(dev)
+            },
         )))
     });
 }
@@ -14619,9 +14645,12 @@ pub mod varena_bridge {
                 crate::cuda_errors::format_bytes_human(required_bytes as u64),
                 crate::cuda_errors::format_bytes_human(available_bytes as u64)
             )),
-            varena::Error::DeviceFault { operation, code } => Error::Kernel(format!(
+            varena::Error::DeviceFault { operation, code } => Error::DeviceFault(format!(
                 "varena VMM GPU device fault: {}",
                 crate::cuda_errors::format_cu_error(operation, code)
+            )),
+            varena::Error::Poisoned(reason) => Error::DeviceFault(format!(
+                "cuda_context_poisoned: varena GPU memory manager poisoned: {reason}"
             )),
             varena::Error::Cuda { operation, code } => {
                 let msg = format!(
@@ -14630,6 +14659,8 @@ pub mod varena_bridge {
                 );
                 if code == 2 {
                     Error::OutOfMemory(msg)
+                } else if varena::Error::is_sticky_cu_result(code) {
+                    Error::DeviceFault(msg)
                 } else {
                     Error::Kernel(msg)
                 }
@@ -19843,5 +19874,30 @@ mod conv2d_fallback_tests {
             std::mem::offset_of!(CudaGraphInstantiateParams, result_out),
             24
         );
+    }
+
+    #[test]
+    fn map_varena_err_classifies_poisoned_and_device_fault_as_sticky_device_fault() {
+        let poisoned = varena_bridge::map_varena_err(varena::Error::Poisoned("boom".into()));
+        assert!(poisoned.is_device_fault());
+        assert!(poisoned.to_string().contains("cuda_context_poisoned"));
+
+        let dev_fault = varena_bridge::map_varena_err(varena::Error::DeviceFault {
+            operation: "cuEventSynchronize",
+            code: 700,
+        });
+        assert!(dev_fault.is_device_fault());
+
+        let sticky_cuda = varena_bridge::map_varena_err(varena::Error::Cuda {
+            operation: "cuEventQuery",
+            code: 719,
+        });
+        assert!(sticky_cuda.is_device_fault());
+
+        let non_sticky = varena_bridge::map_varena_err(varena::Error::Cuda {
+            operation: "cuEventRecord",
+            code: 1,
+        });
+        assert!(!non_sticky.is_device_fault());
     }
 }

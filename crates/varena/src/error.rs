@@ -77,6 +77,35 @@ impl Error {
     pub fn is_foreign_pressure(&self) -> bool {
         matches!(self, Self::ForeignMemoryPressure { .. })
     }
+
+    /// Returns `true` when `code` is a sticky fatal CUDA Driver API `CUresult` after which
+    /// the current process's CUDA context cannot safely execute further GPU work until process exit.
+    #[inline]
+    pub const fn is_sticky_cu_result(code: i32) -> bool {
+        matches!(
+            code,
+            214 | 700 | 702 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719 | 721 | 999
+        )
+    }
+
+    /// Returns `true` when `code` is a CUDA Driver stream-capture status code (`900..=908`,
+    /// including `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT` and `CUDA_ERROR_CAPTURED_EVENT`).
+    #[inline]
+    pub const fn is_capture_cu_result(code: i32) -> bool {
+        matches!(code, 900..=908)
+    }
+
+    /// Returns `true` only for genuine sticky CUDA context faults or internal accounting
+    /// invariant corruption that require poisoning the [`crate::GpuMemoryManager`].
+    /// Non-sticky user, OOM, or stream-capture errors intentionally return `false`.
+    #[inline]
+    pub fn should_poison_manager(&self) -> bool {
+        match self {
+            Self::DeviceFault { .. } | Self::Poisoned(_) => true,
+            Self::Cuda { code, .. } => Self::is_sticky_cu_result(*code),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {

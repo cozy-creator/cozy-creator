@@ -16,9 +16,64 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::{SLAB_GRANULARITY, VmmBackend, align_up};
 use crate::error::{Error, Result};
+
+/// Reference-counted owner of a recorded CUDA event handle (`CUevent`).
+///
+/// Guarantees `backend.destroy_event(handle)` executes **exclusively** in `Drop` once the last
+/// holder releases its `Arc<TrackedEvent>` — eliminating use-after-destroy races between off-lock
+/// `sync_event` / `query_event` / `stream_wait_event` and concurrent completion polling.
+pub(crate) struct TrackedEvent {
+    backend: Arc<dyn VmmBackend>,
+    handle: u64,
+    completed: AtomicBool,
+}
+
+impl TrackedEvent {
+    pub(crate) fn new(backend: Arc<dyn VmmBackend>, handle: u64) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            handle,
+            completed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn query(&self) -> Result<bool> {
+        if self.completed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let done = self.backend.query_event(self.handle)?;
+        if done {
+            self.completed.store(true, Ordering::Release);
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn sync(&self) -> Result<()> {
+        if self.completed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.backend.sync_event(self.handle)?;
+        self.completed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn stream_wait(&self, stream: u64) -> Result<()> {
+        if self.completed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.backend.stream_wait_event(stream, self.handle)
+    }
+}
+
+impl Drop for TrackedEvent {
+    fn drop(&mut self) {
+        let _ = self.backend.destroy_event(self.handle);
+    }
+}
 
 /// Size classes for small allocations (`4 KiB .. 1 MiB`), all carved from 2 MiB VMM slabs.
 pub const SIZE_CLASSES: [usize; 9] = [
@@ -89,7 +144,10 @@ enum PendingKind {
 struct PendingFree {
     id: u64,
     kind: PendingKind,
-    events: Vec<u64>,
+    events: Vec<Arc<TrackedEvent>>,
+    /// Streams that were undergoing CUDA Graph capture at `drop_on_stream` time so recording a
+    /// fence event was deferred until capture ends (avoiding `CUDA_ERROR_CAPTURED_EVENT`).
+    deferred_streams: Vec<u64>,
     streams: Vec<u64>,
 }
 
@@ -351,14 +409,19 @@ impl PersistentPool {
     /// Stream-fenced free: records a `CUevent` on `stream` (and any extra recorded streams)
     /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 4).
     ///
+    /// Any stream currently undergoing CUDA Graph capture is recorded in `deferred_streams`
+    /// without calling `record_event` (avoiding `CUDA_ERROR_CAPTURED_EVENT` / poisoning) and
+    /// fenced automatically once capture ends.
+    ///
     /// Refuses with [`Error::NcclPinned`] if the allocation overlaps an NCCL-registered range.
-    /// If `record_event` fails on any stream, the allocation is **quarantined** (NEVER recycled
-    /// or unmapped) and the original CUDA error is propagated!
+    /// If `record_event` fails on a non-capturing stream, the allocation is **quarantined**
+    /// (NEVER recycled or unmapped) and the original CUDA error is propagated!
     pub(crate) fn drop_on_stream(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         ptr: u64,
         stream: u64,
+        is_stream_capturing: impl Fn(u64) -> bool,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> Result<()> {
         if ptr == 0 {
@@ -385,96 +448,127 @@ impl PersistentPool {
             });
         }
 
-        if let Some(alloc) = self.live_small.remove(&ptr) {
+        let (kind, extra_streams) = if let Some(alloc) = self.live_small.remove(&ptr) {
             self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            let mut streams = Vec::with_capacity(1 + alloc.extra_streams.len());
-            streams.push(stream);
-            for &s in &alloc.extra_streams {
-                if s != stream {
-                    streams.push(s);
-                }
-            }
-            let kind = PendingKind::Small {
-                slab_id: alloc.slab_id,
-                slot_idx: alloc.slot_idx,
-            };
-            match Self::record_fences(backend, stream, &alloc.extra_streams) {
-                Ok(events) => {
-                    let id = self.next_pending_id;
-                    self.next_pending_id += 1;
-                    self.pending.push(PendingFree {
-                        id,
-                        kind,
-                        events,
-                        streams,
-                    });
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.quarantine(kind);
-                    return Err(err);
-                }
+            (
+                PendingKind::Small {
+                    slab_id: alloc.slab_id,
+                    slot_idx: alloc.slot_idx,
+                },
+                alloc.extra_streams,
+            )
+        } else if let Some(alloc) = self.live_large.remove(&ptr) {
+            self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
+            (
+                PendingKind::Large {
+                    va: alloc.va,
+                    physical_bytes: alloc.physical_bytes,
+                    handles: alloc.handles,
+                },
+                alloc.extra_streams,
+            )
+        } else {
+            return Err(Error::Invalid("free on unknown persistent pointer"));
+        };
+
+        let mut streams = Vec::with_capacity(1 + extra_streams.len());
+        streams.push(stream);
+        for &s in &extra_streams {
+            if s != stream {
+                streams.push(s);
             }
         }
-        if let Some(alloc) = self.live_large.remove(&ptr) {
-            self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            let mut streams = Vec::with_capacity(1 + alloc.extra_streams.len());
-            streams.push(stream);
-            for &s in &alloc.extra_streams {
-                if s != stream {
-                    streams.push(s);
-                }
+        match Self::record_fences_or_defer(backend, &streams, &is_stream_capturing) {
+            Ok((events, deferred_streams)) => {
+                let id = self.next_pending_id;
+                self.next_pending_id += 1;
+                self.pending.push(PendingFree {
+                    id,
+                    kind,
+                    events,
+                    deferred_streams,
+                    streams,
+                });
+                Ok(())
             }
-            let kind = PendingKind::Large {
-                va: alloc.va,
-                physical_bytes: alloc.physical_bytes,
-                handles: alloc.handles,
-            };
-            match Self::record_fences(backend, stream, &alloc.extra_streams) {
-                Ok(events) => {
-                    let id = self.next_pending_id;
-                    self.next_pending_id += 1;
-                    self.pending.push(PendingFree {
-                        id,
-                        kind,
-                        events,
-                        streams,
-                    });
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.quarantine(kind);
-                    return Err(err);
-                }
+            Err(err) => {
+                self.quarantine(kind);
+                Err(err)
             }
         }
-        Err(Error::Invalid("free on unknown persistent pointer"))
     }
 
-    fn record_fences(
+    pub(crate) fn has_deferred_frees(&self) -> bool {
+        self.pending.iter().any(|p| !p.deferred_streams.is_empty())
+    }
+
+    fn record_fences_or_defer(
         backend: &Arc<dyn VmmBackend>,
-        primary_stream: u64,
-        extra_streams: &[u64],
-    ) -> Result<Vec<u64>> {
-        let mut events = Vec::with_capacity(1 + extra_streams.len());
-        match backend.record_event(primary_stream) {
-            Ok(ev) => events.push(ev),
-            Err(err) => return Err(err),
+        streams: &[u64],
+        is_stream_capturing: &impl Fn(u64) -> bool,
+    ) -> Result<(Vec<Arc<TrackedEvent>>, Vec<u64>)> {
+        let mut events = Vec::with_capacity(streams.len());
+        let mut deferred = Vec::new();
+        for &s in streams {
+            if is_stream_capturing(s) {
+                deferred.push(s);
+                continue;
+            }
+            match backend.record_event(s) {
+                Ok(ev) => events.push(TrackedEvent::new(Arc::clone(backend), ev)),
+                Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                    deferred.push(s);
+                }
+                Err(err) => return Err(err),
+            }
         }
-        for &s in extra_streams {
-            if s != primary_stream {
+        Ok((events, deferred))
+    }
+
+    /// Record post-capture events for any deferred streams that are no longer capturing.
+    pub(crate) fn flush_deferred_fences(
+        &mut self,
+        backend: &Arc<dyn VmmBackend>,
+        is_stream_capturing: impl Fn(u64) -> bool,
+    ) -> Option<Error> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut remaining = Vec::with_capacity(pending.len());
+        let mut first_err: Option<Error> = None;
+
+        for mut entry in pending {
+            if entry.deferred_streams.is_empty() {
+                remaining.push(entry);
+                continue;
+            }
+            let mut still_deferred = Vec::new();
+            let mut failed = false;
+            for s in entry.deferred_streams.drain(..) {
+                if failed || is_stream_capturing(s) {
+                    still_deferred.push(s);
+                    continue;
+                }
                 match backend.record_event(s) {
-                    Ok(ev) => events.push(ev),
+                    Ok(ev) => entry.events.push(TrackedEvent::new(Arc::clone(backend), ev)),
+                    Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                        still_deferred.push(s);
+                    }
                     Err(err) => {
-                        for prev in events {
-                            let _ = backend.destroy_event(prev);
+                        if first_err.is_none() {
+                            first_err = Some(err);
                         }
-                        return Err(err);
+                        failed = true;
                     }
                 }
             }
+            if failed {
+                self.quarantine(entry.kind);
+            } else {
+                entry.deferred_streams = still_deferred;
+                remaining.push(entry);
+            }
         }
-        Ok(events)
+        self.pending = remaining;
+        first_err
     }
 
     fn is_pending_nccl_pinned(
@@ -493,86 +587,35 @@ impl PersistentPool {
         }
     }
 
-    /// **Rung 1 (zero-sync)**: poll every pending event non-blockingly; recycle completed slots
-    /// and immediately unmap + release any completely empty 2 MiB slabs or completed large
-    /// ranges (skipping any NCCL-registered VA ranges or capturing streams).
-    /// Returns `(physical_bytes_released, first_fence_error)`.
-    ///
-    /// On any `query_event` error, the affected allocation is **quarantined** (never recycled or
-    /// unmapped) and the original error is returned!
+    /// **Rung 1 (zero-sync)**: flush any post-capture deferred frees, poll every pending event
+    /// non-blockingly, recycle completed slots, and unmap empty 2 MiB slabs / completed large
+    /// ranges (skipping NCCL-pinned VA ranges or capturing streams).
     pub(crate) fn poll_and_unmap_free(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         excluded_streams: &HashSet<u64>,
+        is_stream_capturing: impl Fn(u64) -> bool,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> (usize, Option<Error>) {
-        let pending = std::mem::take(&mut self.pending);
-        let mut remaining = Vec::with_capacity(pending.len());
-        let mut freed = 0usize;
-        let mut first_err: Option<Error> = None;
-
-        for mut entry in pending {
-            if !excluded_streams.is_empty()
-                && entry.streams.iter().any(|s| excluded_streams.contains(s))
-            {
-                remaining.push(entry);
-                continue;
-            }
-            let mut still_pending = Vec::new();
-            let mut fence_failed = false;
-            for ev in entry.events.drain(..) {
-                if fence_failed {
-                    let _ = backend.destroy_event(ev);
-                    continue;
-                }
-                match backend.query_event(ev) {
-                    Ok(true) => {
-                        let _ = backend.destroy_event(ev);
-                    }
-                    Ok(false) => {
-                        still_pending.push(ev);
-                    }
-                    Err(err) => {
-                        let _ = backend.destroy_event(ev);
-                        for pending_ev in still_pending.drain(..) {
-                            let _ = backend.destroy_event(pending_ev);
-                        }
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                        fence_failed = true;
-                    }
-                }
-            }
-            if fence_failed {
-                self.quarantine(entry.kind);
-            } else if still_pending.is_empty() {
-                if self.is_pending_nccl_pinned(&entry.kind, &is_nccl_pinned) {
-                    entry.events = Vec::new();
-                    remaining.push(entry);
-                } else {
-                    freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
-                }
-            } else {
-                entry.events = still_pending;
-                remaining.push(entry);
-            }
-        }
-        self.pending = remaining;
-        freed = freed.saturating_add(self.unmap_empty_small_slabs(backend, &is_nccl_pinned));
-        (freed, first_err)
+        let err0 = self.flush_deferred_fences(backend, &is_stream_capturing);
+        let (freed, err1) =
+            self.finish_synced_and_unmap(backend, &[], &[], excluded_streams, is_nccl_pinned);
+        (freed, err0.or(err1))
     }
 
-    /// **Rung 4 (step A, under lock)**: collect pending `(pending_id, event_handle, approx_bytes)`
-    /// tuples excluding capturing streams and NCCL-pinned ranges so the caller can call
-    /// `backend.sync_event(ev)` strictly **outside** the `state` Mutex!
+    /// **Rung 4 (step A, under lock)**: collect pending `(pending_id, tracked_event, approx_bytes)`
+    /// tuples excluding capturing/deferred streams and NCCL-pinned ranges so the caller can call
+    /// `ev.sync()` strictly **outside** the `state` Mutex with guaranteed handle liveness!
     pub(crate) fn collect_pending_events_excluding(
         &self,
         excluded_streams: &HashSet<u64>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
-    ) -> Vec<(u64, u64, usize)> {
+    ) -> Vec<(u64, Arc<TrackedEvent>, usize)> {
         let mut out = Vec::new();
         for entry in &self.pending {
+            if !entry.deferred_streams.is_empty() {
+                continue;
+            }
             if !excluded_streams.is_empty()
                 && entry.streams.iter().any(|s| excluded_streams.contains(s))
             {
@@ -588,22 +631,22 @@ impl PersistentPool {
                     .map_or(self.granularity, |s| s.physical_bytes),
                 PendingKind::Large { physical_bytes, .. } => *physical_bytes,
             };
-            for &ev in &entry.events {
-                out.push((entry.id, ev, approx_bytes));
+            for ev in &entry.events {
+                out.push((entry.id, Arc::clone(ev), approx_bytes));
             }
         }
         out
     }
 
     /// **Rung 4 (step C, re-locked after off-lock sync)**: mark synced `(pending_id, event)` pairs
-    /// complete, destroy them, quarantine any entry whose fence failed `sync_event` or
+    /// complete, release their references, quarantine any entry whose fence failed `sync_event` or
     /// `query_event`, and unmap every verified-completed 2 MiB slab / large allocation (skipping
     /// any NCCL-registered VA ranges or capturing streams).
     pub(crate) fn finish_synced_and_unmap(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
-        synced_events: &[(u64, u64)],
-        failed_events: &[(u64, u64)],
+        synced_events: &[(u64, Arc<TrackedEvent>)],
+        failed_events: &[(u64, Arc<TrackedEvent>)],
         excluded_streams: &HashSet<u64>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> (usize, Option<Error>) {
@@ -613,8 +656,9 @@ impl PersistentPool {
         let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
-            if !excluded_streams.is_empty()
-                && entry.streams.iter().any(|s| excluded_streams.contains(s))
+            if !entry.deferred_streams.is_empty()
+                || (!excluded_streams.is_empty()
+                    && entry.streams.iter().any(|s| excluded_streams.contains(s)))
             {
                 remaining.push(entry);
                 continue;
@@ -624,30 +668,25 @@ impl PersistentPool {
             let mut fence_failed = false;
             for ev in entry.events.drain(..) {
                 if fence_failed {
-                    let _ = backend.destroy_event(ev);
                     continue;
                 }
-                if failed_events.contains(&(entry_id, ev)) {
-                    let _ = backend.destroy_event(ev);
-                    for pending_ev in still_pending.drain(..) {
-                        let _ = backend.destroy_event(pending_ev);
-                    }
+                if failed_events
+                    .iter()
+                    .any(|(id, f)| *id == entry_id && Arc::ptr_eq(f, &ev))
+                {
+                    still_pending.clear();
                     fence_failed = true;
-                } else if synced_events.contains(&(entry_id, ev)) {
-                    let _ = backend.destroy_event(ev);
+                } else if synced_events
+                    .iter()
+                    .any(|(id, s)| *id == entry_id && Arc::ptr_eq(s, &ev))
+                {
+                    // Drop `ev` from this entry; underlying handle destroys only when all holders drop.
                 } else {
-                    match backend.query_event(ev) {
-                        Ok(true) => {
-                            let _ = backend.destroy_event(ev);
-                        }
-                        Ok(false) => {
-                            still_pending.push(ev);
-                        }
+                    match ev.query() {
+                        Ok(true) => {}
+                        Ok(false) => still_pending.push(ev),
                         Err(err) => {
-                            let _ = backend.destroy_event(ev);
-                            for pending_ev in still_pending.drain(..) {
-                                let _ = backend.destroy_event(pending_ev);
-                            }
+                            still_pending.clear();
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }
