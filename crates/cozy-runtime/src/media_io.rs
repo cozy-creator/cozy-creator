@@ -648,10 +648,10 @@ pub(crate) fn reclaim_vram_for_vae_decode(
     {
         let dev = engine.device_ordinal();
         if dev >= 0 {
-            if force_llm {
-                let _ = crate::gpu_residency::reclaim_device_vram(dev);
-            } else {
+            if min_free_bytes > 0 {
                 let _ = crate::gpu_residency::ensure_free_vram(dev, min_free_bytes);
+            } else if force_llm {
+                let _ = crate::gpu_residency::reclaim_device_vram(dev);
             }
             if !force_llm
                 && let Some(free) = query_engine_free_vram(engine)

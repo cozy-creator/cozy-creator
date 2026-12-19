@@ -502,6 +502,15 @@ fn global_managers() -> &'static Mutex<BTreeMap<i32, Arc<GpuMemoryManager>>> {
 /// Single authoritative GPU memory manager for one physical GPU.
 pub struct GpuMemoryManager {
     backend: Arc<dyn VmmBackend>,
+    /// Physical total VRAM of this GPU (`cuMemGetInfo_v2` total, falling back to `nvml_free_at_open`).
+    total_vram_bytes: usize,
+    /// Non-varena VRAM already resident on this GPU before `open()` (`total - nvml_free_at_open`).
+    preexisting_external_at_open: usize,
+    /// Live unaccounted non-varena VRAM (`total - (driver_free + tracked_vmm + own_external)`),
+    /// refreshed strictly outside `reserve_lock` so pre-existing external sidecars (`cozy-llama`)
+    /// are NEVER subtracted twice once debited under `InProcessLlmGrant` and freed external VRAM
+    /// recovers automatically without restarting the worker.
+    unaccounted_external_bytes: AtomicUsize,
     /// True if constructed with an explicit test/caller physical reserve (`with_backend_and_reserve`).
     custom_reserve: bool,
     /// Safety slack subtracted on top of measured baseline overhead (`FALLBACK_PHYSICAL_RESERVE_BYTES`
@@ -591,6 +600,13 @@ impl GpuMemoryManager {
     ) -> Arc<Self> {
         let gran = backend.granularity();
         let hooks = HookRegistry::new();
+        let open_free = backend.nvml_free_at_open();
+        let total_vram_bytes = backend
+            .mem_info()
+            .map(|(_, total)| total)
+            .unwrap_or(open_free)
+            .max(open_free);
+        let preexisting_external_at_open = total_vram_bytes.saturating_sub(open_free);
         let initial_ctx = backend.measured_ctx_overhead();
         let mut ext_table = BTreeMap::new();
         if initial_ctx > 0 {
@@ -617,6 +633,9 @@ impl GpuMemoryManager {
 
             Self {
                 backend,
+                total_vram_bytes,
+                preexisting_external_at_open,
+                unaccounted_external_bytes: AtomicUsize::new(preexisting_external_at_open),
                 custom_reserve,
                 safety_slack_bytes: AtomicUsize::new(initial_reserve_bytes),
                 baseline_measured: AtomicBool::new(false),
@@ -920,6 +939,10 @@ impl GpuMemoryManager {
     /// Configure whether this GPU is shared with foreign processes (`var-048`).
     pub fn set_shared(&self, shared: bool) {
         self.shared_gpu.store(shared, Ordering::Release);
+        if shared {
+            self.unaccounted_external_bytes
+                .fetch_min(self.preexisting_external_at_open, Ordering::AcqRel);
+        }
     }
 
     /// Returns `true` if this GPU is marked shared with foreign processes.
@@ -987,6 +1010,7 @@ impl GpuMemoryManager {
             self.recompute_external_totals_locked(&table);
             prev.unwrap_or(0) != bytes
         };
+        self.refresh_device_ceiling();
         if changed {
             self.room_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -1006,6 +1030,7 @@ impl GpuMemoryManager {
             }
             prev
         };
+        self.refresh_device_ceiling();
         if removed > 0 {
             self.room_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -1065,9 +1090,9 @@ impl GpuMemoryManager {
         self.room_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Measure and record live CUDA/cuBLAS/cuDNN library baseline overhead relative to
-    /// `nvml_free_at_open`, excluding `varena`'s own VMM slabs and non-baseline external debits
-    /// (`var-048`). Returns the recorded baseline overhead in bytes.
+    /// Measure and record live CUDA/cuBLAS/cuDNN library baseline overhead, excluding `varena`'s
+    /// own VMM slabs and non-baseline external debits (including pre-existing or exited external
+    /// LLM sidecars, `var-048`). Returns the recorded baseline overhead in bytes.
     pub fn measure_baseline_overhead(&self) -> usize {
         let live_free = self
             .backend
@@ -1076,7 +1101,7 @@ impl GpuMemoryManager {
             .or_else(|| self.backend.mem_info().ok().map(|(free, _)| free));
         let measured = match live_free {
             Some(free_now) => {
-                let total_delta = self.backend.nvml_free_at_open().saturating_sub(free_now);
+                let open_free = self.backend.nvml_free_at_open();
                 let vmm_mapped = self
                     .weight_resident_bytes
                     .load(Ordering::Acquire)
@@ -1094,10 +1119,20 @@ impl GpuMemoryManager {
                         .fold(0u64, u64::saturating_add);
                     usize::try_from(sum).unwrap_or(usize::MAX)
                 };
-                total_delta
+                let delta_from_total = self
+                    .total_vram_bytes
+                    .saturating_sub(free_now)
                     .saturating_sub(vmm_mapped)
-                    .saturating_sub(non_baseline_external)
-                    .max(self.backend.measured_ctx_overhead())
+                    .saturating_sub(non_baseline_external);
+                let raw = if free_now <= open_free {
+                    let delta_since_open = open_free
+                        .saturating_sub(free_now)
+                        .saturating_sub(vmm_mapped);
+                    delta_since_open.min(delta_from_total)
+                } else {
+                    delta_from_total
+                };
+                raw.max(self.backend.measured_ctx_overhead())
             }
             None => self.backend.measured_ctx_overhead(),
         };
@@ -1123,14 +1158,70 @@ impl GpuMemoryManager {
         self.safety_slack_bytes.load(Ordering::Acquire)
     }
 
-    /// Device-level ceiling before subtracting tracked VMM & external VRAM:
-    /// `min(nvml_free_at_open, vram_cap) - safety_slack`.
+    /// Refresh live unaccounted non-varena GPU usage strictly outside `reserve_lock` from a
+    /// freshly observed `(driver_free, driver_total)` pair so:
+    /// - Pre-existing external allocations (`cozy-llama` already holding VRAM at `open()`) are
+    ///   NEVER subtracted twice once debited via `ExternalVramKind::InProcessLlmGrant`.
+    /// - Freed external VRAM recovers the device ceiling automatically without restarting the
+    ///   worker.
+    /// - On shared GPUs (`is_shared() == true`), post-open foreign growth does NOT shrink the
+    ///   local cap ceiling so `Error::ForeignMemoryPressure` continues to surface cleanly.
+    fn refresh_unaccounted_external_from_driver(&self, driver_free: usize, driver_total: usize) {
+        let total = driver_total.max(self.total_vram_bytes);
+        let accounted_plus_free = driver_free
+            .saturating_add(self.tracked_resident_bytes())
+            .saturating_add(self.own_external_vram_bytes.load(Ordering::Acquire));
+        let observed = total.saturating_sub(accounted_plus_free);
+        let (prev, next) = if self.is_shared() {
+            let prev = self
+                .unaccounted_external_bytes
+                .fetch_min(observed, Ordering::AcqRel);
+            (prev, prev.min(observed))
+        } else {
+            let prev = self
+                .unaccounted_external_bytes
+                .swap(observed, Ordering::AcqRel);
+            (prev, observed)
+        };
+        if prev != next {
+            self.room_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Refresh the live device capacity ceiling against current driver free VRAM strictly outside
+    /// `reserve_lock`.
+    pub fn refresh_device_ceiling(&self) {
+        let live = self
+            .backend
+            .mem_info()
+            .ok()
+            .or_else(|| {
+                self.backend
+                    .nvml_free_bytes()
+                    .and_then(|f| usize::try_from(f).ok())
+                    .map(|free| (free, self.total_vram_bytes))
+            });
+        if let Some((driver_free, driver_total)) = live {
+            self.refresh_unaccounted_external_from_driver(driver_free, driver_total);
+        }
+    }
+
+    /// Physical total VRAM of this GPU (bytes).
     #[inline]
-    fn effective_ceiling_bytes(&self) -> usize {
-        let open_free = self.backend.nvml_free_at_open();
+    pub fn total_vram_bytes(&self) -> usize {
+        self.total_vram_bytes
+    }
+
+    /// Device-level ceiling before subtracting tracked VMM & `own_external` VRAM:
+    /// `min(total_vram_bytes - unaccounted_external_bytes, vram_cap) - safety_slack`.
+    #[inline]
+    pub fn effective_ceiling_bytes(&self) -> usize {
+        let available_device = self
+            .total_vram_bytes
+            .saturating_sub(self.unaccounted_external_bytes.load(Ordering::Acquire));
         let capped = match self.vram_cap_bytes() {
-            Some(cap) => open_free.min(cap),
-            None => open_free,
+            Some(cap) => available_device.min(cap),
+            None => available_device,
         };
         capped.saturating_sub(self.safety_slack_bytes())
     }
@@ -1334,26 +1425,44 @@ impl GpuMemoryManager {
 
     /// Cap-aware free VRAM bytes available for new allocations:
     /// `min(driver_free_after_slack, cap_remaining)` — ALWAYS respects `--vram-cap` and all
-    /// external VRAM debits (`var-047`, `var-048`).
+    /// external VRAM debits (`var-047`, `var-048`), refreshing the device ceiling from the live
+    /// driver reading with zero extra ioctls.
     pub fn free_bytes(&self) -> usize {
+        let slack = self.safety_slack_bytes();
+        let live_driver_free = match self.backend.mem_info() {
+            Ok((free, total)) => {
+                self.refresh_unaccounted_external_from_driver(free, total);
+                Some(free.saturating_sub(slack))
+            }
+            Err(_) => None,
+        };
         let cap_remaining = self
             .usable_capacity_bytes()
             .saturating_sub(self.tracked_resident_bytes());
-        let slack = self.safety_slack_bytes();
-        let driver_free = self
-            .backend
-            .mem_info()
-            .map(|(free, _)| free.saturating_sub(slack))
-            .unwrap_or(cap_remaining);
-        cap_remaining.min(driver_free)
+        live_driver_free.map_or(cap_remaining, |df| cap_remaining.min(df))
     }
 
     /// Ensure at least `min_free_bytes` are available under `min(driver_free, cap_remaining)`:
     /// always obeys `vram_cap_bytes` (`var-048`) and reclaims only the exact aligned shortfall
     /// needed (never bypassing the cap via raw NVML free memory alone).
     pub fn ensure_free_vram(&self, min_free_bytes: usize) -> Result<usize> {
+        self.ensure_free_vram_on_stream_opt(min_free_bytes, None)
+    }
+
+    /// Stream-scoped variant of [`Self::ensure_free_vram`]: refuses with [`Error::CaptureMap`]
+    /// ONLY if `stream` itself is capturing, allowing a non-capturing lane to ensure headroom
+    /// while a sibling lane captures (`var-048`).
+    pub fn ensure_free_vram_on_stream(&self, min_free_bytes: usize, stream: u64) -> Result<usize> {
+        self.ensure_free_vram_on_stream_opt(min_free_bytes, Some(stream))
+    }
+
+    fn ensure_free_vram_on_stream_opt(
+        &self,
+        min_free_bytes: usize,
+        stream: Option<u64>,
+    ) -> Result<usize> {
         self.check_not_poisoned()?;
-        let mut freed = self.trim_fast()?;
+        let mut freed = self.trim_fast_on_stream_opt(stream)?;
         if min_free_bytes == 0 {
             return Ok(freed);
         }
@@ -1362,7 +1471,7 @@ impl GpuMemoryManager {
             return Ok(freed);
         }
         let shortfall = align_up(min_free_bytes.saturating_sub(free_now), self.granularity())?;
-        let report = self.reclaim(shortfall)?;
+        let report = self.reclaim_on_stream_opt(shortfall, ReclaimProtect::NONE, stream)?;
         freed = freed.saturating_add(report.reclaimed_bytes);
         Ok(freed)
     }
@@ -1867,14 +1976,36 @@ impl GpuMemoryManager {
     pub fn acquire_with_reclaim<T>(
         &self,
         requested_bytes: usize,
+        f: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        self.acquire_with_reclaim_on_stream_opt(requested_bytes, None, f)
+    }
+
+    /// Stream-scoped variant of [`Self::acquire_with_reclaim`]: refuses with [`Error::CaptureMap`]
+    /// ONLY if `stream` itself is capturing, allowing a non-capturing lane's retry reclaim to
+    /// succeed while a sibling lane is capturing (`var-048`).
+    pub fn acquire_with_reclaim_on_stream<T>(
+        &self,
+        requested_bytes: usize,
+        stream: u64,
+        f: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        self.acquire_with_reclaim_on_stream_opt(requested_bytes, Some(stream), f)
+    }
+
+    fn acquire_with_reclaim_on_stream_opt<T>(
+        &self,
+        requested_bytes: usize,
+        stream: Option<u64>,
         mut f: impl FnMut() -> Result<T>,
     ) -> Result<T> {
         self.check_not_poisoned()?;
         match f() {
             Ok(val) => Ok(val),
             Err(err) if err.is_oom() => {
-                let report = self.reclaim(requested_bytes)?;
-                if report.reclaimed_bytes == 0 && self.is_any_stream_capturing() {
+                let report =
+                    self.reclaim_on_stream_opt(requested_bytes, ReclaimProtect::NONE, stream)?;
+                if report.reclaimed_bytes == 0 && self.is_capturing_for_stream_opt(stream) {
                     return Err(Error::CaptureMap { requested_bytes });
                 }
                 f()
@@ -1888,8 +2019,19 @@ impl GpuMemoryManager {
     /// poll already-completed `PersistentPool` events + unmap empty 2 MiB slabs + poll completed
     /// `WeightRegion` fences + invoke `HookPriority::ZeroCost` hooks off-lock.
     pub fn trim_fast(&self) -> Result<usize> {
+        self.trim_fast_on_stream_opt(None)
+    }
+
+    /// Stream-scoped variant of [`Self::trim_fast`]: refuses with [`Error::CaptureMap`] ONLY if
+    /// `stream` itself is capturing; while a sibling stream captures, skips capturing streams'
+    /// pending events and reclaims completed slabs on non-capturing streams (`var-048`).
+    pub fn trim_fast_on_stream(&self, stream: u64) -> Result<usize> {
+        self.trim_fast_on_stream_opt(Some(stream))
+    }
+
+    fn trim_fast_on_stream_opt(&self, stream: Option<u64>) -> Result<usize> {
         self.check_not_poisoned()?;
-        if self.is_any_stream_capturing() {
+        if self.is_capturing_for_stream_opt(stream) {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
         if is_in_reclaim_hook() {
@@ -1897,7 +2039,10 @@ impl GpuMemoryManager {
                 "recursive varena trim_fast inside ReclaimHook is forbidden",
             ));
         }
-        let excluded = HashSet::new();
+        let _vmm_guard = stream
+            .map(|s| self.begin_stream_vmm_op(s, 0))
+            .transpose()?;
+        let excluded = self.capturing_stream_set();
         let freed = self.run_rung1(usize::MAX, ReclaimProtect::NONE, &excluded)?;
         if freed > 0 {
             self.reclaimed_bytes
@@ -1990,7 +2135,7 @@ impl GpuMemoryManager {
         //   - evict unpinned already-idle cold WeightRegions ordered furthest-ahead-in-queue
         //     first (`upcoming_region_positions` / Belady `LoopPlan`, fallback LRU)
         //   - skips NCCL-registered & pending-fence regions
-        //   - off-lock capture_before_evict into PinnedHostCache
+        //   - off-lock capture_before_evict into host RAM
         //   - keeps live scratch, idle scratch, LoRA cache & cuDNN plans intact!
         // ------------------------------------------------------------------
         report.rung_reached = 2;
@@ -2117,7 +2262,7 @@ impl GpuMemoryManager {
             };
             skipped.insert(region.id());
 
-            // Off-lock D2H capture into PinnedHostCache if evict_capture_needed is set!
+            // Off-lock D2H capture into host RAM if evict_capture_needed is set!
             if region.evict_capture_needed() {
                 let Some(temp_pin) = region.try_pin_for_evict_capture() else {
                     continue;
@@ -2495,13 +2640,37 @@ impl GpuMemoryManager {
     /// Targeted owner-scoped eviction of ONLY the regions listed in `region_ids`, leaving every
     /// sibling model's resident regions and every NCCL-registered region (`var-047`) untouched!
     pub fn reclaim_regions(&self, region_ids: &[u64], sync_fences: bool) -> Result<usize> {
+        self.reclaim_regions_on_stream_opt(region_ids, sync_fences, None)
+    }
+
+    /// Stream-scoped variant of [`Self::reclaim_regions`]: refuses with [`Error::CaptureMap`]
+    /// ONLY if `stream` itself is capturing, allowing a non-capturing lane to demote its own
+    /// idle regions while a sibling lane is capturing (`var-048`).
+    pub fn reclaim_regions_on_stream(
+        &self,
+        region_ids: &[u64],
+        sync_fences: bool,
+        stream: u64,
+    ) -> Result<usize> {
+        self.reclaim_regions_on_stream_opt(region_ids, sync_fences, Some(stream))
+    }
+
+    fn reclaim_regions_on_stream_opt(
+        &self,
+        region_ids: &[u64],
+        sync_fences: bool,
+        stream: Option<u64>,
+    ) -> Result<usize> {
         self.check_not_poisoned()?;
-        if self.is_any_stream_capturing() {
+        if self.is_capturing_for_stream_opt(stream) {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
         if region_ids.is_empty() {
             return Ok(0);
         }
+        let _vmm_guard = stream
+            .map(|s| self.begin_stream_vmm_op(s, 0))
+            .transpose()?;
         let id_set: BTreeSet<u64> = region_ids.iter().copied().collect();
         self.ahead.stop_and_wait_for_ids(&id_set);
 
@@ -2666,8 +2835,8 @@ impl GpuMemoryManager {
         let resident = weight_resident
             .saturating_add(scratch_mapped)
             .saturating_add(persistent_mapped);
-        let usable = self.usable_capacity_bytes();
         let free = self.free_bytes();
+        let usable = self.usable_capacity_bytes();
         Stats {
             device: self.backend.device_ordinal(),
             granularity: self.backend.granularity(),
@@ -2768,7 +2937,7 @@ impl GpuMemoryManager {
                             ReclaimProtect::NONE,
                         );
                     } else {
-                        let _ = self.trim_fast();
+                        let _ = self.trim_fast_on_stream(stream);
                     }
                     level = next;
                 }
@@ -2913,6 +3082,13 @@ impl OwnerHandle {
     pub fn demote_to_host(&self) -> Result<usize> {
         let ids = self.region_ids();
         self.manager.reclaim_regions(&ids, true)
+    }
+
+    /// Stream-scoped variant of [`Self::demote_to_host`]: refuses with [`Error::CaptureMap`]
+    /// ONLY if `stream` itself is capturing (`var-048`).
+    pub fn demote_to_host_on_stream(&self, stream: u64) -> Result<usize> {
+        let ids = self.region_ids();
+        self.manager.reclaim_regions_on_stream(&ids, true, stream)
     }
 }
 

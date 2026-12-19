@@ -3040,7 +3040,7 @@ pub(crate) fn relieve_vram_for_llm_load_gated(
     mut demote_idle_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
     allow_incoming_vmm_eviction: impl FnOnce(u64) -> bool,
     mut demote_incoming_vmm: impl FnMut(u64) -> u64,
-    mut reclaim_device_idle: impl FnMut() -> u64,
+    mut reclaim_device_idle: impl FnMut(u64) -> u64,
 ) -> PreLlmReliefStats {
     let mut stats = PreLlmReliefStats::default();
     let Some(free0) = query_free() else {
@@ -3098,9 +3098,11 @@ pub(crate) fn relieve_vram_for_llm_load_gated(
         }
     }
 
-    // Tier 4: Device-wide idle `varena` working slab sweep (full emergency fallback).
+    // Tier 4: Shortfall-bounded device-wide `varena` reclaim (never `usize::MAX`).
     stats.tiers_executed = 4;
-    stats.device_idle_freed_bytes = reclaim_device_idle();
+    let remaining_shortfall =
+        needed_llm_bytes.saturating_sub(stats.free_after_bytes.saturating_add(will_release_llm_bytes));
+    stats.device_idle_freed_bytes = reclaim_device_idle(remaining_shortfall);
     if let Some(f) = query_free() {
         stats.free_after_bytes = f;
     }
@@ -3116,7 +3118,7 @@ pub(crate) fn relieve_vram_for_llm_load_with(
     trim_ephemera: impl FnMut() -> u64,
     demote_idle_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
     demote_incoming_vmm: impl FnMut(u64) -> u64,
-    reclaim_device_idle: impl FnMut() -> u64,
+    reclaim_device_idle: impl FnMut(u64) -> u64,
 ) -> PreLlmReliefStats {
     relieve_vram_for_llm_load_gated(
         needed_llm_bytes,
@@ -4253,7 +4255,7 @@ impl SharedLlmClientCache {
                 }
                 freed
             },
-            || cuda_reclaimer.reclaim_device_idle_bytes(),
+            |shortfall| cuda_reclaimer.reclaim_device_shortfall_bytes(shortfall),
         );
 
         if stats.tiers_executed > 0 {
@@ -9082,7 +9084,7 @@ mod tests {
                 live_free.fetch_add(47 * gib, Ordering::AcqRel);
                 47 * gib
             },
-            || {
+            |_| {
                 panic!("Tier 4 device-wide reclaim_idle must NOT run when Tier 3 satisfied needed_llm_bytes");
             },
         );
@@ -9100,7 +9102,7 @@ mod tests {
             || panic!("Tier 1 must not run when free >= needed"),
             |_| panic!("Tier 2 must not run when free >= needed"),
             |_| panic!("Tier 3 must not run when free >= needed"),
-            || panic!("Tier 4 must not run when free >= needed"),
+            |_| panic!("Tier 4 must not run when free >= needed"),
         );
         assert_eq!(stats_noop.tiers_executed, 0);
 
@@ -9116,7 +9118,7 @@ mod tests {
             },
             |_| panic!("Tier 2 must not run when Tier 1 satisfied headroom"),
             |_| panic!("Tier 3 must not run when Tier 1 satisfied headroom"),
-            || panic!("Tier 4 must not run when Tier 1 satisfied headroom"),
+            |_| panic!("Tier 4 must not run when Tier 1 satisfied headroom"),
         );
         assert_eq!(stats_t1.tiers_executed, 1);
         assert_eq!(stats_t1.free_after_bytes, 36 * gib);
@@ -9135,7 +9137,7 @@ mod tests {
                 1
             },
             |_| panic!("Tier 3 must not demote incoming weights when idle sibling freed enough VRAM"),
-            || panic!("Tier 4 must not run"),
+            |_| panic!("Tier 4 must not run"),
         );
         assert_eq!(stats_t2.tiers_executed, 2);
         assert_eq!(stats_t2.siblings_demoted, 1);
@@ -9154,7 +9156,8 @@ mod tests {
                 free_t4.fetch_add(8 * gib, Ordering::AcqRel);
                 8 * gib
             },
-            || {
+            |shortfall| {
+                assert_eq!(shortfall, 3 * gib);
                 free_t4.fetch_add(6 * gib, Ordering::AcqRel);
                 6 * gib
             },
@@ -9171,7 +9174,7 @@ mod tests {
             || panic!("10 GiB free + 29 GiB old LLM being released = 39 GiB >= 35 GiB; must be no-op"),
             |_| panic!("must be no-op"),
             |_| panic!("must be no-op"),
-            || panic!("must be no-op"),
+            |_| panic!("must be no-op"),
         );
         assert_eq!(stats_switch.tiers_executed, 0);
     }
@@ -9201,7 +9204,7 @@ mod tests {
                 live_free.fetch_add(evict, Ordering::AcqRel);
                 evict
             },
-            || panic!("Tier 4 must not run when deficit-sized Tier 3 met the 5 GiB shortfall"),
+            |_| panic!("Tier 4 must not run when deficit-sized Tier 3 met the 5 GiB shortfall"),
         );
         assert_eq!(stats.tiers_executed, 3);
         assert_eq!(stats.incoming_vmm_freed_bytes, 5 * gib);
@@ -9227,7 +9230,7 @@ mod tests {
                 live_free_credit.fetch_add(shortfall, Ordering::AcqRel);
                 shortfall
             },
-            || panic!("Tier 4 must not run once deficit + release credit meets needed_llm_bytes"),
+            |_| panic!("Tier 4 must not run once deficit + release credit meets needed_llm_bytes"),
         );
         assert_eq!(stats_credit.tiers_executed, 3);
         assert_eq!(stats_credit.incoming_vmm_freed_bytes, 5 * gib);
@@ -9248,7 +9251,8 @@ mod tests {
                 live_free_fb.fetch_add(4 * gib, Ordering::AcqRel);
                 4 * gib
             },
-            || {
+            |shortfall| {
+                assert_eq!(shortfall, 6 * gib);
                 live_free_fb.fetch_add(8 * gib, Ordering::AcqRel);
                 8 * gib
             },
@@ -9291,7 +9295,7 @@ mod tests {
             |_| 0,
             |eff| should_demote_incoming_vmm_for_llm(eff, needed_5090, incoming_5090, false),
             |_| panic!("Tier 3 must NOT evict unpinned incoming DiT on low-RAM 30 GiB 5090 pod"),
-            || panic!("Tier 4 reclaim_idle must NOT sweep incoming DiT when Tier 3 is gated off"),
+            |_| panic!("Tier 4 reclaim_idle must NOT sweep incoming DiT when Tier 3 is gated off"),
         );
         assert_eq!(stats_low_ram.tiers_executed, 2);
         assert_eq!(stats_low_ram.incoming_vmm_freed_bytes, 0);
@@ -9322,7 +9326,7 @@ mod tests {
                 free_h100.fetch_add(evict, Ordering::AcqRel);
                 evict
             },
-            || panic!("Tier 4 must not run once Tier 3 satisfied H100 headroom"),
+            |_| panic!("Tier 4 must not run once Tier 3 satisfied H100 headroom"),
         );
         assert_eq!(stats_h100.tiers_executed, 3);
         assert_eq!(
@@ -9352,7 +9356,13 @@ mod tests {
                 free_crit.fetch_add(evict, Ordering::AcqRel);
                 evict
             },
-            || 0,
+            |shortfall| {
+                assert_eq!(
+                    shortfall,
+                    needed_5090.saturating_sub(free_crit.load(Ordering::Acquire))
+                );
+                0
+            },
         );
         assert!(stats_crit.tiers_executed >= 3);
         assert_eq!(stats_crit.incoming_vmm_freed_bytes, incoming_5090);
@@ -9379,7 +9389,7 @@ mod tests {
                 free_h100_inv2.fetch_add(evict, Ordering::AcqRel);
                 evict
             },
-            || panic!("Tier 4 must not run once already-pinned Tier 3 satisfied headroom"),
+            |_| panic!("Tier 4 must not run once already-pinned Tier 3 satisfied headroom"),
         );
         assert_eq!(stats_inv2.tiers_executed, 3);
         assert_eq!(

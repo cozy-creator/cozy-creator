@@ -166,17 +166,22 @@ impl DeviceResidencyState {
             let st = mgr.stats();
             driver_overhead_bytes =
                 (st.baseline_overhead_bytes.saturating_add(st.physical_reserve_bytes)) as u64;
-            let v_usable = mgr.usable_capacity_bytes() as u64;
+            // `mgr.usable_capacity_bytes()` already subtracts `InProcessLlmGrant`, whereas
+            // `GpuResidencySnapshot` subtracts `llm_sidecar_vram_bytes` below — add the current
+            // `InProcessLlmGrant` charge back so the LLM sidecar is never double-subtracted.
+            let llm_grant =
+                mgr.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant);
+            let v_usable = (st.usable_capacity_bytes as u64).saturating_add(llm_grant);
             usable_capacity_bytes = if usable_capacity_bytes > 0 {
                 usable_capacity_bytes.min(v_usable)
             } else {
                 v_usable
             };
             if effective_capacity_bytes == 0 {
-                effective_capacity_bytes = match st.vram_cap_bytes {
-                    Some(cap) => (st.nvml_free_at_open_bytes.min(cap)) as u64,
-                    None => st.nvml_free_at_open_bytes as u64,
-                };
+                effective_capacity_bytes = (mgr
+                    .effective_ceiling_bytes()
+                    .saturating_add(st.physical_reserve_bytes))
+                    as u64;
             }
         } else if effective_capacity_bytes == 0
             && let Some(nvml_total) = varena::query_nvml_total_bytes(gpu_id)
@@ -760,7 +765,45 @@ pub(crate) fn reclaim_after_eviction(gpu_id: i32) -> u64 {
     }
 }
 
-/// Full 4-rung `varena::GpuMemoryManager::reclaim(usize::MAX)` sweep on `gpu_id`.
+/// Shortfall-bounded 4-rung reclaim on `gpu_id`: runs Rung-1 zero-sync `trim_fast()` when
+/// `shortfall_bytes == 0`, otherwise asks `varena::GpuMemoryManager::reclaim(aligned)` for ONLY
+/// the exact aligned shortfall needed (never `usize::MAX`, `var-048`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn reclaim_device_shortfall(gpu_id: i32, shortfall_bytes: u64) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return 0;
+        }
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return 0;
+        };
+        if shortfall_bytes == 0 {
+            return mgr.trim_fast().unwrap_or(0) as u64;
+        }
+        let gran = mgr.granularity().max(1);
+        let raw = usize::try_from(shortfall_bytes).unwrap_or_else(|_| mgr.tracked_resident_bytes());
+        let rem = raw % gran;
+        let aligned = if rem == 0 {
+            raw
+        } else {
+            raw.saturating_add(gran - rem)
+        };
+        mgr.reclaim(aligned)
+            .map_or(0, |r| r.reclaimed_bytes as u64)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (gpu_id, shortfall_bytes);
+        0
+    }
+}
+
+/// Bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a blind
+/// `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and `StepGraph` generations:
+/// 1. Runs Rung-1 zero-sync `trim_fast()` (completed `PersistentPool` frees + graph mempool).
+/// 2. If unpinned resident weight bytes remain, runs shortfall-bounded `reclaim(unpinned_weights)`
+///    so Rung 2 evicts only idle unpinned weights without needlessly reaching Rung 3's cuDNN hook.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
     #[cfg(feature = "cuda")]
@@ -768,9 +811,19 @@ pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
         if gpu_id < 0 {
             return 0;
         }
-        varena::GpuMemoryManager::get(gpu_id)
-            .and_then(|m| m.reclaim(usize::MAX).ok())
-            .map_or(0, |r| r.reclaimed_bytes as u64)
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return 0;
+        };
+        let mut freed = mgr.trim_fast().unwrap_or(0) as u64;
+        let st = mgr.stats();
+        let unpinned_weights = st.weight_resident_bytes.saturating_sub(st.pinned_bytes);
+        if unpinned_weights > 0 {
+            freed = freed.saturating_add(
+                mgr.reclaim(unpinned_weights)
+                    .map_or(0, |r| r.reclaimed_bytes as u64),
+            );
+        }
+        freed
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -837,8 +890,8 @@ impl CudaDeviceVramReclaimer {
         freed
     }
 
-    pub(crate) fn reclaim_device_idle_bytes(&self) -> u64 {
-        reclaim_device_vram(self.gpu_id)
+    pub(crate) fn reclaim_device_shortfall_bytes(&self, shortfall_bytes: u64) -> u64 {
+        reclaim_device_shortfall(self.gpu_id, shortfall_bytes)
     }
 }
 
@@ -904,6 +957,37 @@ mod tests {
         assert_eq!(
             decision.usable_vram_bytes as u64,
             dev.snapshot().usable_capacity_bytes
+        );
+    }
+
+    #[test]
+    fn gpu_device_residency_llm_sidecar_is_never_double_subtracted() {
+        let dev = Arc::new(GpuDeviceResidency::new(-1, 24 * GIB));
+        dev.update_llm_residency(LlmSidecarResidency {
+            vram_bytes: 8 * GIB,
+            host_ram_bytes: 0,
+            active_allocations: 1,
+            loaded_constructions: 1,
+            in_flight: true,
+            source: LlmMemorySource::RpcSnapshot,
+        });
+        let snap = dev.snapshot();
+        assert_eq!(snap.usable_capacity_bytes, 24 * GIB - DEFAULT_DRIVER_OVERHEAD_BYTES);
+        assert_eq!(snap.llm_sidecar_vram_bytes, 8 * GIB);
+        assert_eq!(
+            snap.accounted_free_vram_bytes,
+            24 * GIB - DEFAULT_DRIVER_OVERHEAD_BYTES - 8 * GIB
+        );
+        // Active in-flight LLM reserves only 8 GiB once, so 15 GiB still fits!
+        let _guard = dev
+            .try_reserve_floor(15 * GIB, &BTreeSet::new())
+            .expect("8 GiB in-flight LLM on 24 GiB GPU must leave >= 15 GiB available");
+        // Clearing LLM residency restores full usable headroom immediately.
+        drop(_guard);
+        dev.update_llm_residency(LlmSidecarResidency::default());
+        assert_eq!(
+            dev.snapshot().accounted_free_vram_bytes,
+            24 * GIB - DEFAULT_DRIVER_OVERHEAD_BYTES
         );
     }
 }

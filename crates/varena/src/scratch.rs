@@ -360,51 +360,55 @@ impl ScratchArena {
         }
     }
 
-    /// Mark this arena actively in use so Rung 1 `reclaim()` will not tail-trim it.
+    /// Mark this arena actively in use so Rung 3 `reclaim()` will not tail-trim it.
+    ///
+    /// When transitioning `in_use` from `0 -> 1`, briefly locks `inner` to linearize against any
+    /// concurrent `trim_tail_inner` that observed `in_use == 0` before our increment.
     pub fn acquire_use(&self) -> ScratchUseGuard {
-        self.core.in_use.fetch_add(1, Ordering::AcqRel);
+        let prev = self.core.in_use.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let _sync = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        }
         ScratchUseGuard {
             core: Arc::clone(&self.core),
         }
     }
 
     /// Ensure at least `min_bytes` of physical VRAM are mapped contiguously from [`Self::base_va`]
-    /// in 2 MiB increments.
+    /// in 2 MiB increments and return a continuously held [`ScratchUseGuard`] lease.
     ///
-    /// Guarantees:
-    /// - Holds an internal [`ScratchUseGuard`] AND passes [`ReclaimProtect::scratch_arena`] so
-    ///   reclaim can NEVER evict this arena's own live scratch pages while growing.
-    /// - Reserves the entire physical growth delta atomically before allocating/mapping slabs.
-    /// - Re-evaluates remaining needed pages against live `mapped_bytes` on every loop iteration
-    ///   and asserts `mapped_bytes >= target` before returning `Ok(true)`.
-    /// - On any mid-growth failure, rolls back ONLY the slabs added during this call (preserving
-    ///   all pre-existing live scratch data and exact VRAM accounting).
+    /// Acquires the lease BEFORE checking `mapped_bytes()` or growing physical slabs so Rung 3
+    /// cannot tail-trim the arena between mapping and kernel execution (zero TOCTOU window).
     ///
-    /// Returns `Ok(true)` if mapped, `Ok(false)` if `min_bytes > reserved_bytes`, or
+    /// Returns `Ok(Some(guard))` if mapped, `Ok(None)` if `min_bytes > reserved_bytes`, or
     /// `Err(Error::CaptureMap)` if frozen or CUDA capture is active when growth is needed.
-    pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
-        self.ensure_mapped_on(min_bytes, self.stream())
+    pub fn ensure_mapped_leased(&self, min_bytes: usize) -> Result<Option<ScratchUseGuard>> {
+        self.ensure_mapped_leased_on(min_bytes, self.stream())
     }
 
-    /// Stream-scoped variant of [`Self::ensure_mapped`]: checks capture state ONLY on `stream`
-    /// and coordinates with `enter_capture(stream)` via `begin_stream_vmm_op(stream)` so a sibling
-    /// capturing stream never blocks this lane (`var-048`).
-    pub fn ensure_mapped_on(&self, min_bytes: usize, stream: u64) -> Result<bool> {
+    /// Stream-scoped variant of [`Self::ensure_mapped_leased`]: checks capture state ONLY on
+    /// `stream` and coordinates with `enter_capture(stream)` via `begin_stream_vmm_op(stream)` so
+    /// a sibling capturing stream never blocks this lane (`var-048`).
+    pub fn ensure_mapped_leased_on(
+        &self,
+        min_bytes: usize,
+        stream: u64,
+    ) -> Result<Option<ScratchUseGuard>> {
         if min_bytes == 0 {
-            return Ok(true);
+            return Ok(Some(self.acquire_use()));
         }
         let target = align_up(min_bytes, self.core.granularity)?;
         if target > self.core.reserved_bytes {
-            return Ok(false);
+            return Ok(None);
         }
+        // Acquire the active-use lease BEFORE checking `mapped_bytes()` so Rung 3 cannot
+        // tail-trim the arena between the fast-path check / growth completion and caller use.
+        let use_guard = self.acquire_use();
         if self.core.mapped_bytes() >= target {
-            return Ok(true);
+            return Ok(Some(use_guard));
         }
         self.core.manager.check_not_poisoned()?;
 
-        // Unconditionally protect this arena from reclaim (both via active-use lease AND
-        // explicit `ReclaimProtect::scratch_arena(id)`).
-        let _use_guard = self.acquire_use();
         let _grow_guard = self.core.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
         let protect = ReclaimProtect::scratch_arena(self.core.id);
         let gran = self.core.granularity;
@@ -530,7 +534,23 @@ impl ScratchArena {
                 requested_bytes: target.saturating_sub(final_mapped),
             });
         }
-        Ok(true)
+        Ok(Some(use_guard))
+    }
+
+    /// Ensure at least `min_bytes` of physical VRAM are mapped contiguously from [`Self::base_va`]
+    /// in 2 MiB increments.
+    ///
+    /// Prefer [`Self::ensure_mapped_leased`] when the caller will immediately launch GPU work on
+    /// this arena so the [`ScratchUseGuard`] stays held continuously across growth and execution.
+    pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
+        self.ensure_mapped_on(min_bytes, self.stream())
+    }
+
+    /// Stream-scoped variant of [`Self::ensure_mapped`]: checks capture state ONLY on `stream`
+    /// and coordinates with `enter_capture(stream)` via `begin_stream_vmm_op(stream)` so a sibling
+    /// capturing stream never blocks this lane (`var-048`).
+    pub fn ensure_mapped_on(&self, min_bytes: usize, stream: u64) -> Result<bool> {
+        Ok(self.ensure_mapped_leased_on(min_bytes, stream)?.is_some())
     }
 
     /// Tail-trim trailing 2 MiB physical slabs down to `keep_bytes` (aligned up to 2 MiB)
@@ -554,6 +574,18 @@ impl ScratchArena {
         self.trim_tail_on(0, stream)
     }
 
+    /// Remap 2 MiB physical slabs back up to `high_water_mapped_bytes` at the identical `base_va`
+    /// and return a continuously held [`ScratchUseGuard`] lease.
+    pub fn remap_high_water_leased(&self) -> Result<Option<ScratchUseGuard>> {
+        self.remap_high_water_leased_on(self.stream())
+    }
+
+    /// Stream-scoped variant of [`Self::remap_high_water_leased`].
+    pub fn remap_high_water_leased_on(&self, stream: u64) -> Result<Option<ScratchUseGuard>> {
+        let hw = self.high_water_mapped_bytes();
+        self.ensure_mapped_leased_on(hw, stream)
+    }
+
     /// Remap 2 MiB physical slabs back up to `high_water_mapped_bytes` at the identical `base_va`.
     pub fn remap_high_water(&self) -> Result<bool> {
         self.remap_high_water_on(self.stream())
@@ -561,10 +593,6 @@ impl ScratchArena {
 
     /// Stream-scoped variant of [`Self::remap_high_water`].
     pub fn remap_high_water_on(&self, stream: u64) -> Result<bool> {
-        let hw = self.high_water_mapped_bytes();
-        if hw == 0 {
-            return Ok(true);
-        }
-        self.ensure_mapped_on(hw, stream)
+        Ok(self.remap_high_water_leased_on(stream)?.is_some())
     }
 }
