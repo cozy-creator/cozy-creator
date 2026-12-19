@@ -4,7 +4,7 @@
 # `with_vmm_streaming` non-VMM weight toggle anywhere under `crates/` outside `varena`.
 #
 # Sole permitted exclusions:
-# - `crates/varena/src/cuda_vmm/` (centralized CUDA VMM memory authority)
+# - `crates/varena/src/backend.rs` (centralized CUDA VMM memory authority)
 # - `crates/platform/src/gpu/cuda.rs` (one-shot 1 MiB hardware discovery probe; no `varena` dep)
 # - `crates/llm/patches/` (upstream ggml patch files until Phase 3)
 # - `crates/strassen/tests/` (standalone CUDA unit-test harnesses; production kernels live in `csrc/` and `src/`)
@@ -20,7 +20,7 @@ scopes=(
   'crates/*.cpp'
   'crates/*.h'
   'crates/*.hpp'
-  ':!crates/varena/src/cuda_vmm/'
+  ':!crates/varena/src/backend.rs'
   ':!crates/platform/src/gpu/cuda.rs'
   ':!crates/llm/patches/'
   ':!crates/strassen/tests/'
@@ -43,14 +43,14 @@ RAW_CUDA_ALLOC_NAMES='cudaMalloc|cudaMallocAsync|cudaMallocPitch|cudaMalloc3D|cu
 
 # 1. Direct C/CUDA/Rust calls to raw CUDA allocation APIs (ignoring quoted test strings).
 check_pattern \
-  "raw CUDA allocation call outside crates/varena/src/cuda_vmm" \
+  "raw CUDA allocation call outside crates/varena/src/backend.rs" \
   "(^|[^\"'A-Za-z0-9_])(${RAW_CUDA_ALLOC_NAMES})\\s*\\("
 
-# 2. Dynamic symbol resolution (`libloading` byte literals, `dlsym`, `symbol!`, `GetProcAddress`)
+# 2. Dynamic symbol resolution (`libloading` byte literals, `dlsym`, `sym!`, `symbol!`, `GetProcAddress`)
 #    for raw CUDA allocation entrypoints.
 check_pattern \
-  "dynamic symbol load of raw CUDA allocator outside crates/varena/src/cuda_vmm" \
-  "b\"(${RAW_CUDA_ALLOC_NAMES})(\\\\0)?\"|(\\.get\\b|dlsym|symbol!|GetProcAddress)[^;]*(${RAW_CUDA_ALLOC_NAMES})"
+  "dynamic symbol load of raw CUDA allocator outside crates/varena/src/backend.rs" \
+  "b\"(${RAW_CUDA_ALLOC_NAMES})(\\\\0)?\"|(\\.get\\b|dlsym|sym!|symbol!|GetProcAddress)[^;]*(${RAW_CUDA_ALLOC_NAMES})"
 
 # 3. Deleted `with_vmm_streaming` non-VMM engine escape hatch.
 check_pattern \
@@ -58,7 +58,7 @@ check_pattern \
   '\bwith_vmm_streaming\b'
 
 if [ -n "$violations" ]; then
-  echo "::error::Raw CUDA allocation escape hatch detected outside crates/varena/src/cuda_vmm/:" >&2
+  echo "::error::Raw CUDA allocation escape hatch detected outside crates/varena/src/backend.rs:" >&2
   printf '%s\n' "$violations" >&2
   echo "Route all GPU allocations through crates/varena (WorkingScope, StableScratch, OwnerHandle::weight_region)." >&2
   exit 1

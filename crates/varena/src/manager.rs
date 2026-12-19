@@ -20,7 +20,7 @@ use crate::backend::{
 use crate::chunk_slab::{ChunkSha256, ChunkSlabPool, SlabPoolStats};
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
-use crate::persistent::{PersistentPool, PersistentPoolStats};
+use crate::persistent::{PersistentPool, PersistentPoolStats, TrackedEvent};
 use crate::regime::{
     FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeDecision, RegimeInput,
     select_regime as select_regime_pure,
@@ -196,14 +196,8 @@ impl<'a> VramReservation<'a> {
         match self.manager.backend.create_physical(bytes) {
             Ok(h) => Ok(h),
             Err(err) if err.is_oom() => {
-                if self.manager.is_shared() {
-                    let cap_rem = self
-                        .manager
-                        .cap_remaining_for_reserved_bytes(self.remaining_bytes);
-                    if let Some(fp) = self.manager.check_foreign_pressure(bytes, cap_rem) {
-                        return Err(fp);
-                    }
-                }
+                // Reclaim own idle weights/ephemera FIRST before surfacing ForeignMemoryPressure
+                // on a shared GPU so we never stall while hoarding reclaimable local slabs.
                 let _ = self
                     .manager
                     .reclaim_on_stream_opt(bytes, protect, self.stream)?;
@@ -213,7 +207,11 @@ impl<'a> VramReservation<'a> {
                         let cap_rem = self
                             .manager
                             .cap_remaining_for_reserved_bytes(self.remaining_bytes);
-                        if let Some(fp) = self.manager.check_foreign_pressure(bytes, cap_rem) {
+                        if let Some(fp) = self.manager.check_foreign_pressure(
+                            bytes,
+                            cap_rem,
+                            self.remaining_bytes,
+                        ) {
                             return Err(fp);
                         }
                         Err(err2)
@@ -239,7 +237,11 @@ impl<'a> VramReservation<'a> {
                 let cap_rem = self
                     .manager
                     .cap_remaining_for_reserved_bytes(self.remaining_bytes);
-                if let Some(fp) = self.manager.check_foreign_pressure(bytes, cap_rem) {
+                if let Some(fp) = self.manager.check_foreign_pressure(
+                    bytes,
+                    cap_rem,
+                    self.remaining_bytes,
+                ) {
                     return Err(fp);
                 }
                 Err(err)
@@ -525,6 +527,7 @@ pub struct GpuMemoryManager {
     chunk_slabs: Arc<ChunkSlabPool<u64>>,
     ahead: AheadWorker,
     capture_cv: (Mutex<CaptureState>, Condvar),
+    has_deferred_persistent_frees: AtomicBool,
     lru_seq: AtomicU64,
     room_epoch: AtomicU64,
     weight_resident_bytes: AtomicUsize,
@@ -637,6 +640,7 @@ impl GpuMemoryManager {
                 chunk_slabs: Arc::new(ChunkSlabPool::new()),
                 ahead: AheadWorker::default(),
                 capture_cv: (Mutex::new(CaptureState::default()), Condvar::new()),
+                has_deferred_persistent_frees: AtomicBool::new(false),
                 lru_seq: AtomicU64::new(1),
                 room_epoch: AtomicU64::new(1),
                 weight_resident_bytes: AtomicUsize::new(0),
@@ -773,15 +777,37 @@ impl GpuMemoryManager {
         })
     }
 
+    /// Returns `true` if `stream` is capturing according to EITHER `varena`'s per-stream capture
+    /// tracker OR the live CUDA driver (`cuStreamIsCapturing`), treating stream `0` as capturing
+    /// whenever any stream on this GPU is capturing (global-mode implicit capture safety).
+    pub fn is_stream_capturing_live(&self, stream: u64) -> bool {
+        if self.is_stream_capturing(stream) {
+            return true;
+        }
+        if stream == 0 && self.is_any_stream_capturing_or_pending() {
+            return true;
+        }
+        match self.backend.stream_is_capturing(stream) {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Returns `true` if a sticky CUDA fence/device fault or accounting lifecycle fault occurred.
     #[inline]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
     }
 
-    /// Record a sticky device/fence fault so future allocations fail closed without recycling
-    /// uncertain slabs.
+    /// Record a genuine sticky CUDA context fault or internal accounting corruption so future
+    /// allocations fail closed without recycling uncertain slabs. Non-sticky user, OOM, or
+    /// stream-capture errors never poison the manager.
     pub(crate) fn mark_poisoned(&self, err: &Error) {
+        if !err.should_poison_manager() {
+            return;
+        }
         let mut reason = self.poison_reason.lock().unwrap_or_else(|e| e.into_inner());
         if reason.is_none() {
             *reason = Some(err.to_string());
@@ -1262,6 +1288,7 @@ impl GpuMemoryManager {
         &self,
         requested_bytes: usize,
         cap_remaining_bytes: usize,
+        self_pending_bytes: usize,
     ) -> Option<Error> {
         if !self.is_shared() {
             return None;
@@ -1287,7 +1314,10 @@ impl GpuMemoryManager {
             .backend
             .nvml_process_used_bytes(std::process::id())
             .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or_else(|| self.total_accounted_bytes());
+            .unwrap_or_else(|| {
+                self.total_accounted_bytes()
+                    .saturating_sub(self_pending_bytes)
+            });
         let observed_foreign = total_driver_used.saturating_sub(own_proc_used);
         let foreign_used_bytes = explicit_foreign.max(observed_foreign);
         if available_driver_bytes < cap_remaining_bytes || foreign_used_bytes > 0 {
@@ -1475,7 +1505,8 @@ impl GpuMemoryManager {
     }
 
     /// Exit per-stream CUDA Graph capture mode on `stream` (called automatically by
-    /// [`CaptureGuard::drop`]).
+    /// [`CaptureGuard::drop`]), flushing any capture-deferred `free_persistent` fences now that
+    /// capture has ended.
     pub fn exit_capture(&self, stream: u64) {
         let (lock, cv) = &self.capture_cv;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1487,6 +1518,21 @@ impl GpuMemoryManager {
             }
         }
         cv.notify_all();
+        drop(st);
+        if self.has_deferred_persistent_frees.load(Ordering::Acquire) {
+            let flush_err = {
+                let mut mgr_st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let err = mgr_st
+                    .persistent
+                    .flush_deferred_fences(&self.backend, |s| self.is_stream_capturing_live(s));
+                self.has_deferred_persistent_frees
+                    .store(mgr_st.persistent.has_deferred_frees(), Ordering::Release);
+                err
+            };
+            if let Some(err) = flush_err {
+                self.mark_poisoned(&err);
+            }
+        }
     }
 
     /// Enter per-stream CUDA Graph replay mode on `stream`: waits for any active or pending
@@ -1523,6 +1569,22 @@ impl GpuMemoryManager {
     /// - Large (`> 1 MiB`): dedicated VMM range backed by exact 2 MiB physical handles.
     /// - Capture checks are scoped strictly to `stream` (`var-048`): while stream A captures,
     ///   stream B allocates cleanly without [`Error::CaptureMap`].
+    fn poll_persistent_locked(
+        &self,
+        st: &mut ManagerState,
+        excluded_streams: &HashSet<u64>,
+    ) -> (usize, Option<Error>) {
+        let res = st.persistent.poll_and_unmap_free(
+            &self.backend,
+            excluded_streams,
+            |s| self.is_stream_capturing_live(s),
+            |va, len| self.is_va_range_nccl_pinned(va, len),
+        );
+        self.has_deferred_persistent_frees
+            .store(st.persistent.has_deferred_frees(), Ordering::Release);
+        res
+    }
+
     pub fn alloc_persistent(&self, bytes: usize, stream: u64) -> Result<u64> {
         if bytes == 0 {
             return Ok(0);
@@ -1537,11 +1599,7 @@ impl GpuMemoryManager {
             }
             // Try Rung-1 zero-sync event poll on small slabs if THIS stream is not capturing.
             if !self.is_stream_capturing(stream) {
-                let (pool_freed, fence_err) = st.persistent.poll_and_unmap_free(
-                    &self.backend,
-                    &excluded_streams,
-                    |va, len| self.is_va_range_nccl_pinned(va, len),
-                );
+                let (pool_freed, fence_err) = self.poll_persistent_locked(&mut st, &excluded_streams);
                 if pool_freed > 0 {
                     self.account_persistent_sub(pool_freed);
                 }
@@ -1643,20 +1701,30 @@ impl GpuMemoryManager {
 
     /// Stream-fenced free for a persistent allocation (`drop_on_stream`).
     ///
+    /// If `stream` (or any extra recorded stream) is currently undergoing CUDA Graph capture,
+    /// defers event recording cleanly until capture ends (avoiding `CUDA_ERROR_CAPTURED_EVENT`
+    /// and never poisoning the manager).
+    ///
     /// Refuses with [`Error::NcclPinned`] if the allocation overlaps an NCCL-registered range.
-    /// If recording the completion fence fails, the allocation is quarantined (never recycled or
-    /// unmapped), this manager is marked poisoned, and the original CUDA error is propagated.
+    /// If recording the completion fence fails with a sticky CUDA fault, the allocation is
+    /// quarantined, this manager is marked poisoned, and the original CUDA error is propagated.
     pub fn free_persistent(&self, ptr: u64, stream: u64) -> Result<()> {
         let res = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.persistent
-                .drop_on_stream(&self.backend, ptr, stream, |va, len| {
-                    self.is_va_range_nccl_pinned(va, len)
-                })
+            let r = st.persistent.drop_on_stream(
+                &self.backend,
+                ptr,
+                stream,
+                |s| self.is_stream_capturing_live(s),
+                |va, len| self.is_va_range_nccl_pinned(va, len),
+            );
+            if st.persistent.has_deferred_frees() {
+                self.has_deferred_persistent_frees
+                    .store(true, Ordering::Release);
+            }
+            r
         };
-        if let Err(ref err) = res
-            && !matches!(err, Error::Invalid(_) | Error::NcclPinned { .. })
-        {
+        if let Err(ref err) = res {
             self.mark_poisoned(err);
         }
         res
@@ -1696,32 +1764,40 @@ impl GpuMemoryManager {
                 stream,
             });
         }
-        let _guard = self.reserve_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let usable = self.usable_capacity_bytes();
-        let used = self.tracked_resident_bytes();
-        let cap_remaining = usable.saturating_sub(used);
-        if bytes > cap_remaining {
-            return Err(Error::Exhausted {
-                requested_bytes: bytes,
-                available_bytes: cap_remaining,
-            });
-        }
-        if self.is_shared()
-            && let Some(fp_err) = self.check_foreign_pressure(bytes, cap_remaining)
-        {
-            return Err(fp_err);
-        }
-        self.pending_reserved_bytes
-            .fetch_add(bytes, Ordering::AcqRel);
-        Ok(VramReservation {
+        let cap_remaining = {
+            let _guard = self.reserve_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let usable = self.usable_capacity_bytes();
+            let used = self.tracked_resident_bytes();
+            let cap_remaining = usable.saturating_sub(used);
+            if bytes > cap_remaining {
+                return Err(Error::Exhausted {
+                    requested_bytes: bytes,
+                    available_bytes: cap_remaining,
+                });
+            }
+            self.pending_reserved_bytes
+                .fetch_add(bytes, Ordering::AcqRel);
+            cap_remaining
+        };
+        let reservation = VramReservation {
             manager: self,
             remaining_bytes: bytes,
             stream,
-        })
+        };
+        // Check shared-GPU driver free / NVML strictly OUTSIDE `reserve_lock`.
+        // Dropping `reservation` on `Err(fp_err)` automatically rolls back `pending_reserved_bytes`.
+        if self.is_shared()
+            && let Some(fp_err) = self.check_foreign_pressure(bytes, cap_remaining, bytes)
+        {
+            return Err(fp_err);
+        }
+        Ok(reservation)
     }
 
     /// Atomically reserve `bytes` of physical VRAM capacity, running the protected cost-ordered
-    /// 4-rung `reclaim()` ladder once for the exact shortfall if local cap headroom is exhausted.
+    /// 4-rung `reclaim()` ladder for the exact shortfall whenever local cap headroom OR shared-GPU
+    /// driver free memory is insufficient (reclaiming own idle weights FIRST before surfacing
+    /// [`Error::ForeignMemoryPressure`]).
     pub(crate) fn reserve_vram_with_reclaim_on_stream(
         &self,
         bytes: usize,
@@ -1739,25 +1815,47 @@ impl GpuMemoryManager {
                 "recursive varena allocation inside ReclaimHook is forbidden",
             ));
         }
+        let shortfall_for = |err: &Error| -> usize {
+            let delta = match err {
+                Error::Exhausted {
+                    requested_bytes,
+                    available_bytes,
+                } => requested_bytes.saturating_sub(*available_bytes),
+                Error::ForeignMemoryPressure {
+                    requested_bytes,
+                    available_driver_bytes,
+                    ..
+                } => requested_bytes.saturating_sub(*available_driver_bytes),
+                _ => bytes,
+            };
+            if delta > 0 {
+                align_up(delta, self.granularity()).unwrap_or(bytes)
+            } else {
+                bytes
+            }
+        };
         match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
             Ok(res) => Ok(res),
-            Err(err) if err.is_oom() => {
-                let shortfall = match &err {
-                    Error::Exhausted {
-                        requested_bytes,
-                        available_bytes,
-                    } => {
-                        let delta = requested_bytes.saturating_sub(*available_bytes);
-                        if delta > 0 {
-                            align_up(delta, self.granularity()).unwrap_or(bytes)
+            Err(err) if err.is_oom() || err.is_foreign_pressure() => {
+                let was_foreign = err.is_foreign_pressure();
+                let shortfall = shortfall_for(&err);
+                let _ = self.reclaim_on_stream_opt(shortfall, protect, stream)?;
+                match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
+                    Ok(res) => Ok(res),
+                    // If cap-shortfall reclaim cleared `Exhausted` but shared-GPU driver free is
+                    // still short of `bytes`, run one bounded pass to reclaim remaining own idle
+                    // weights before raising `ForeignMemoryPressure`.
+                    Err(fp_err) if !was_foreign && fp_err.is_foreign_pressure() => {
+                        let fp_shortfall = shortfall_for(&fp_err);
+                        let rep = self.reclaim_on_stream_opt(fp_shortfall, protect, stream)?;
+                        if rep.reclaimed_bytes > 0 {
+                            self.try_reserve_vram_no_reclaim_on_stream(bytes, stream)
                         } else {
-                            bytes
+                            Err(fp_err)
                         }
                     }
-                    _ => bytes,
-                };
-                let _ = self.reclaim_on_stream_opt(shortfall, protect, stream)?;
-                self.try_reserve_vram_no_reclaim_on_stream(bytes, stream)
+                    Err(err2) => Err(err2),
+                }
             }
             Err(err) => Err(err),
         }
@@ -1961,11 +2059,7 @@ impl GpuMemoryManager {
     ) -> Result<usize> {
         let (mut freed, mut first_err, live_regions) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (pool_freed, pool_err) = st.persistent.poll_and_unmap_free(
-                &self.backend,
-                excluded_streams,
-                |va, len| self.is_va_range_nccl_pinned(va, len),
-            );
+            let (pool_freed, pool_err) = self.poll_persistent_locked(&mut st, excluded_streams);
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
             }
@@ -2113,11 +2207,7 @@ impl GpuMemoryManager {
             // without any whole-device `ctx_synchronize()`.
             let (pool_freed, pool_err) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.persistent.poll_and_unmap_free(
-                    &self.backend,
-                    excluded_streams,
-                    |va, len| self.is_va_range_nccl_pinned(va, len),
-                )
+                self.poll_persistent_locked(&mut st, excluded_streams)
             };
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
@@ -2152,9 +2242,10 @@ impl GpuMemoryManager {
         };
 
         // Step B (STRICTLY OFF-LOCK): sync ONLY enough individual PersistentPool events to cover
-        // `target_bytes`, NEVER calling `ctx_synchronize()` and NEVER ignoring sync errors (`var-045`).
-        let mut synced_pool: Vec<(u64, u64)> = Vec::new();
-        let mut failed_pool: Vec<(u64, u64)> = Vec::new();
+        // `target_bytes`, holding `Arc<TrackedEvent>` so concurrent polls cannot destroy a handle
+        // mid-sync, NEVER calling `ctx_synchronize()` and NEVER ignoring sync errors (`var-045`).
+        let mut synced_pool: Vec<(u64, Arc<TrackedEvent>)> = Vec::new();
+        let mut failed_pool: Vec<(u64, Arc<TrackedEvent>)> = Vec::new();
         let mut synced_entries: HashSet<u64> = HashSet::new();
         let mut approx_synced_bytes = 0usize;
 
@@ -2162,7 +2253,7 @@ impl GpuMemoryManager {
             if approx_synced_bytes >= target_bytes && !synced_entries.contains(&pending_id) {
                 break;
             }
-            match self.backend.sync_event(ev) {
+            match ev.sync() {
                 Ok(()) => {
                     synced_pool.push((pending_id, ev));
                     if synced_entries.insert(pending_id) {
@@ -2190,6 +2281,8 @@ impl GpuMemoryManager {
                     |va, len| self.is_va_range_nccl_pinned(va, len),
                 )
             };
+            drop(synced_pool);
+            drop(failed_pool);
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
                 freed = freed.saturating_add(pool_freed);
@@ -2247,11 +2340,7 @@ impl GpuMemoryManager {
 
             let (pool_freed, pool_err) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.persistent.poll_and_unmap_free(
-                    &self.backend,
-                    excluded_streams,
-                    |va, len| self.is_va_range_nccl_pinned(va, len),
-                )
+                self.poll_persistent_locked(&mut st, excluded_streams)
             };
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
@@ -2317,6 +2406,7 @@ impl GpuMemoryManager {
                 let basic = inner.state == RegionState::Mapped
                     && inner.pin_count == 0
                     && !inner.filling
+                    && !inner.evicting
                     && !inner.quarantined;
                 (basic, inner.last_used_seq)
             };
@@ -2691,6 +2781,12 @@ impl GpuMemoryManager {
     #[cfg(test)]
     pub(crate) fn state_is_unlocked(&self) -> bool {
         self.state.try_lock().is_ok()
+    }
+
+    /// For tests: verify whether `self.reserve_lock` is currently unlocked (non-blocking `try_lock`).
+    #[cfg(test)]
+    pub(crate) fn reserve_lock_is_unlocked(&self) -> bool {
+        self.reserve_lock.try_lock().is_ok()
     }
 }
 

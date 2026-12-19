@@ -24,7 +24,7 @@ pub const CUDA_CONTEXT_POISONED_CODE: &str = "cuda_context_poisoned";
 pub const fn is_sticky_cu_result(code: i32) -> bool {
     matches!(
         code,
-        214 | 700 | 702 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719 | 999
+        214 | 700 | 702 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719 | 721 | 999
     )
 }
 
@@ -205,6 +205,8 @@ pub fn is_sticky_cuda_fault(err_msg: &str) -> bool {
         "uncorrectable ecc",
         "ecc uncorrectable",
         "cuda context has been destroyed",
+        "device poisoned; reservations retained",
+        "varena gpu memory manager poisoned",
     ];
     if UNCONDITIONAL_PHRASES.iter().any(|p| lower.contains(p)) {
         return true;
@@ -441,5 +443,36 @@ mod tests {
             "execution_failed",
             "CUDA_ERROR_ILLEGAL_ADDRESS",
         )));
+    }
+
+    #[test]
+    fn varena_poisoned_error_maps_to_sticky_cuda_fault_for_worker_recycling() {
+        assert!(is_sticky_cu_result(721));
+        for msg in [
+            "device poisoned; reservations retained: varena weight_resident_bytes accounting underflow",
+            "varena VMM error: device poisoned; reservations retained: sticky GPU memory manager fault",
+            "cuda_context_poisoned: varena GPU memory manager poisoned: cuEventSynchronize failed",
+            "varena GPU memory manager poisoned: sticky fault",
+        ] {
+            assert!(
+                is_sticky_cuda_fault(msg),
+                "poisoned varena error MUST trigger sticky worker recycling: {msg}"
+            );
+        }
+
+        let frame = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            quiescent: true,
+            outcome: Some(Outcome {
+                terminal: "failed".into(),
+                origin: "runtime".into(),
+                code: "execution_failed".into(),
+                message: "device poisoned; reservations retained: sticky GPU fault".into(),
+                traceback: String::new(),
+            }),
+            ..Frame::default()
+        };
+        assert!(is_frame_cuda_poisoned(&frame));
     }
 }
