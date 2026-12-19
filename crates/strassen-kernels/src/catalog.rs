@@ -12,7 +12,7 @@
 //!   `gemm_fp8_gated_residual_tma.cu`), `w4a8.convrot` (`gemm_w4a8_mma.cu`), `svdq.nvfp4`
 //!   (`svdquant.cu`), `nvfp4` (`gemm_nvfp4.cu`, `gemm_nvfp4_tcgen05.cu`), MoE grouped GEMM
 //!   (`moe.cu`), and fused activation-quantization prologues (`gemm_int8.h`).
-//! - Attention (`csrc/shims/cudnn_fe.cu`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
+//! - Attention (`csrc/shims/cudnn_fe.cpp`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
 //!   (`flash_attention.cu`, `flash_attention_fp16acc.cu`), `mma.sync` INT8 dense & block-sparse
 //!   (`attention_int8_mma.cu`), Hopper `sm_90a` WGMMA INT8+FP8 (`attention_int8_fp8_wgmma.cu`),
 //!   Blackwell `sm_100a`/`sm_103a` `tcgen05` FP8 (`attention_fp8_tcgen05.cu`), and 3D window /
@@ -1145,7 +1145,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
     KernelDescriptor {
         id: "attention_cudnn",
         category: KernelCategory::Attention,
-        csrc_files: &["csrc/shims/cudnn_fe.cu", "csrc/custom/flash_attention.cu"],
+        csrc_files: &["csrc/shims/cudnn_fe.cpp", "csrc/custom/flash_attention.cu"],
         entrypoints: &["cudnn_sdpa_bf16", "flash_attention_d128"],
         supported_arches: ALL_ARCHES,
         lanes: &[

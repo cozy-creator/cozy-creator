@@ -197,11 +197,16 @@ jobs:
           PY
           )"
           cudnn_frontend_ref="$(python3 - <<'PY'
-          import pathlib, tomllib
-          pins = tomllib.loads(pathlib.Path("crates/strassen-kernels/UPSTREAM-PINS.toml").read_text())["pins"]["cudnn_frontend"]
-          ref = pins.get("commit") or pins.get("tag")
-          assert ref, "missing pins.cudnn_frontend commit/tag in UPSTREAM-PINS.toml"
-          print(ref)
+          import pathlib, re, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/strassen-kernels/UPSTREAM-PINS.toml").read_text())["pins"]
+          wf = pathlib.Path(".github/workflows/strassen-publish.yaml").read_text()
+          for key, repo in (("cutlass", "NVIDIA/cutlass"), ("comfy_kitchen", "Comfy-Org/comfy-kitchen"), ("cudnn_frontend", "NVIDIA/cudnn-frontend")):
+              sha = doc[key].get("commit", "")
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), f"pins.{key}.commit must be a 40-hex SHA in UPSTREAM-PINS.toml (got {sha!r})"
+              if key != "cudnn_frontend":
+                  refs = re.findall(rf"repository:\s*{re.escape(repo)}\s*\n\s*ref:\s*([0-9a-f]{{40}})", wf)
+                  assert refs and all(r == sha for r in refs), f"{repo} ref mismatch vs UPSTREAM-PINS.toml: workflow={refs} pin={sha}"
+          print(doc["cudnn_frontend"]["commit"])
           PY
           )"
           echo "windows_sms=$windows_sms" >> "$GITHUB_OUTPUT"
@@ -903,6 +908,10 @@ jobs:
           # Always fetch cuda_cudart + libcublas so cublasLt64_13.dll, cublas64_13.dll, and
           # cudart64_13.dll are bundled into strassen-runtime-x86_64-pc-windows-msvc.zip for
           # consumer Windows hosts that only have the NVIDIA display driver (nvcuda.dll).
+          # Note (`cr-412`): `cuda_nvrtc` (~100 MiB) is intentionally omitted. `cudnn-frontend`
+          # v1.35.1 includes `<nvrtc.h>` for its unused experimental OSS engine; `CMakeLists.txt`
+          # falls back to `csrc/shims/nvrtc_stub/nvrtc.h` when the toolkit lacks `nvrtc.h`, and
+          # hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy link symbols with zero nvrtc linkage.
           $Archives = @(
             @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
             @{ Path = "libcublas/windows-x86_64/libcublas-windows-x86_64-13.3.0.5-archive.zip"; Sha256 = "438a88f07af3721eda15ed1f4d2b957ea810e29061b2a6292837f35520dbd212" }
@@ -1695,6 +1704,10 @@ jobs:
           $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-13.2"
           New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
           $Base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          # Note (`cr-412`): `cuda_nvrtc` (~100 MiB) is intentionally omitted. `cudnn-frontend`
+          # v1.35.1 includes `<nvrtc.h>` for its unused experimental OSS engine; `CMakeLists.txt`
+          # falls back to `csrc/shims/nvrtc_stub/nvrtc.h` when the toolkit lacks `nvrtc.h`, and
+          # hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy link symbols with zero nvrtc linkage.
           $Archives = @(
             @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
             @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },

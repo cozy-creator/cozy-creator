@@ -7,7 +7,6 @@
 // zero `cudaMalloc` (caller-supplied `varena` workspace), bounded LRU plan cache, and 100% CUDA
 // Graph capture safety.
 
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -37,8 +36,12 @@
 #include "export.h"
 #include "kernel_table.hpp"
 
+#ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
 #define CUDNN_FRONTEND_SKIP_JSON_LIB
+#endif
+#ifndef NV_CUDNN_DISABLE_EXCEPTION
 #define NV_CUDNN_DISABLE_EXCEPTION
+#endif
 #if !defined(_WIN32)
 #pragma GCC visibility push(hidden)
 #endif
@@ -438,63 +441,80 @@ PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> build_sdpa_plan_locked(
     }
 
     const auto io_dt = to_fe_dt(k.dt);
-    auto graph = std::make_shared<fe::graph::Graph>();
-    graph->set_io_data_type(io_dt)
-        .set_intermediate_data_type(fe::DataType_t::FLOAT)
-        .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto try_build = [&](fe::AttentionImplementation_t impl) -> PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> {
+        PlanBuildResult<PlanCache<SdpaPlanKey>::Entry> res;
+        auto graph = std::make_shared<fe::graph::Graph>();
+        graph->set_io_data_type(io_dt)
+            .set_intermediate_data_type(fe::DataType_t::FLOAT)
+            .set_compute_data_type(fe::DataType_t::FLOAT);
 
-    auto t_q = graph->tensor(fe::graph::Tensor_attributes()
-        .set_name("Q").set_uid(kUidQ).set_alignment(16)
-        .set_dim({k.batch, k.h_q, k.seq_q, k.head_dim})
-        .set_stride({k.q_bs, k.head_dim, k.q_s, 1}));
-    auto t_k = graph->tensor(fe::graph::Tensor_attributes()
-        .set_name("K").set_uid(kUidK).set_alignment(16)
-        .set_dim({k.batch, k.h_kv, k.seq_k, k.head_dim})
-        .set_stride({k.k_bs, k.head_dim, k.k_s, 1}));
-    auto t_v = graph->tensor(fe::graph::Tensor_attributes()
-        .set_name("V").set_uid(kUidV).set_alignment(16)
-        .set_dim({k.batch, k.h_kv, k.seq_k, k.head_dim})
-        .set_stride({k.v_bs, k.head_dim, k.v_s, 1}));
-    auto t_scale = graph->tensor(fe::graph::Tensor_attributes()
-        .set_name("attn_scale").set_uid(kUidScale)
-        .set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1})
-        .set_data_type(fe::DataType_t::FLOAT).set_is_pass_by_value(true));
+        auto t_q = graph->tensor(fe::graph::Tensor_attributes()
+            .set_name("Q").set_uid(kUidQ).set_alignment(16)
+            .set_dim({k.batch, k.h_q, k.seq_q, k.head_dim})
+            .set_stride({k.q_bs, k.head_dim, k.q_s, 1}));
+        auto t_k = graph->tensor(fe::graph::Tensor_attributes()
+            .set_name("K").set_uid(kUidK).set_alignment(16)
+            .set_dim({k.batch, k.h_kv, k.seq_k, k.head_dim})
+            .set_stride({k.k_bs, k.head_dim, k.k_s, 1}));
+        auto t_v = graph->tensor(fe::graph::Tensor_attributes()
+            .set_name("V").set_uid(kUidV).set_alignment(16)
+            .set_dim({k.batch, k.h_kv, k.seq_k, k.head_dim})
+            .set_stride({k.v_bs, k.head_dim, k.v_s, 1}));
+        auto t_scale = graph->tensor(fe::graph::Tensor_attributes()
+            .set_name("attn_scale").set_uid(kUidScale)
+            .set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1})
+            .set_data_type(fe::DataType_t::FLOAT).set_is_pass_by_value(true));
 
-    auto opts = fe::graph::SDPA_attributes()
-        .set_name("sdpa").set_generate_stats(false).set_attn_scale(t_scale);
+        auto opts = fe::graph::SDPA_attributes()
+            .set_name("sdpa").set_generate_stats(false).set_attn_scale(t_scale)
+            .set_implementation(impl);
 
-    if (k.has_bias) {
-        if (k.bias_b <= 0 || k.bias_h <= 0 || k.bias_q <= 0 || k.bias_k != k.seq_k) {
-            out.status = PlanStatus::Unsupported;
-            return out;
+        if (k.has_bias) {
+            if (k.bias_b <= 0 || k.bias_h <= 0 || k.bias_q <= 0 || k.bias_k != k.seq_k) {
+                res.status = PlanStatus::Unsupported;
+                return res;
+            }
+            const int64_t bb = k.bias_b, hb = k.bias_h, qb = k.bias_q, kb = k.bias_k;
+            const int64_t eb = k.bias_is_f32 ? 4 : 2;
+            auto t_bias = graph->tensor(fe::graph::Tensor_attributes()
+                .set_name("bias").set_uid(kUidBias)
+                .set_data_type(k.bias_is_f32 ? fe::DataType_t::FLOAT : io_dt)
+                .set_dim({bb, hb, qb, kb}).set_stride({hb * qb * kb, qb * kb, kb, 1})
+                .set_alignment(((kb * eb) % 16 == 0) ? 16 : eb));
+            opts.set_bias(t_bias);
         }
-        const int64_t bb = k.bias_b, hb = k.bias_h, qb = k.bias_q, kb = k.bias_k;
-        const int64_t eb = k.bias_is_f32 ? 4 : 2;
-        auto t_bias = graph->tensor(fe::graph::Tensor_attributes()
-            .set_name("bias").set_uid(kUidBias)
-            .set_data_type(k.bias_is_f32 ? fe::DataType_t::FLOAT : io_dt)
-            .set_dim({bb, hb, qb, kb}).set_stride({hb * qb * kb, qb * kb, kb, 1})
-            .set_alignment(((kb * eb) % 16 == 0) ? 16 : eb));
-        opts.set_bias(t_bias);
-    }
-    if (k.causal) {
-        opts.set_diagonal_alignment(
-                k.seq_q == k.seq_k ? fe::DiagonalAlignment_t::TOP_LEFT : fe::DiagonalAlignment_t::BOTTOM_RIGHT)
-            .set_diagonal_band_right_bound(0);
-    }
+        if (k.causal) {
+            opts.set_diagonal_alignment(
+                    k.seq_q == k.seq_k ? fe::DiagonalAlignment_t::TOP_LEFT : fe::DiagonalAlignment_t::BOTTOM_RIGHT)
+                .set_diagonal_band_right_bound(0);
+        }
 
-    auto [t_o, t_stats] = graph->sdpa(t_q, t_k, t_v, opts);
-    (void)t_stats;
-    t_o->set_output(true).set_uid(kUidO).set_alignment(16)
-        .set_dim({k.batch, k.h_q, k.seq_q, k.head_dim})
-        .set_stride({k.o_bs, k.head_dim, k.o_s, 1});
+        auto [t_o, t_stats] = graph->sdpa(t_q, t_k, t_v, opts);
+        (void)t_stats;
+        t_o->set_output(true).set_uid(kUidO).set_alignment(16)
+            .set_dim({k.batch, k.h_q, k.seq_q, k.head_dim})
+            .set_stride({k.o_bs, k.head_dim, k.o_s, 1});
 
-    int64_t ws = 0;
-    out.status = finalize_fe_graph(*graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK}, ws);
-    if (out.status == PlanStatus::Ok) {
-        out.entry.graph = std::move(graph);
-        out.entry.workspace_bytes = ws;
-        out.entry.supported = true;
+        int64_t ws = 0;
+        res.status = finalize_fe_graph(*graph, ds.handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK}, ws);
+        if (res.status == PlanStatus::Ok) {
+            res.entry.graph = std::move(graph);
+            res.entry.workspace_bytes = ws;
+            res.entry.supported = true;
+        }
+        return res;
+    };
+
+    // Row-bias SDPA (`Fibo-2`, `Krea-2`) passes broadcast bias `(1, 1, 1, S_kv)`. cuDNN 9.21+
+    // `AUTO` selects `UNIFIED` without checking bias broadcast dims and fails with Unsupported;
+    // force `COMPOSITE` whenever a bias tensor is present (`cr-413`), and fall back once to
+    // `COMPOSITE` if `AUTO` returns deterministic `Unsupported` before caching a negative entry.
+    if (k.has_bias) {
+        return try_build(fe::AttentionImplementation_t::COMPOSITE);
+    }
+    out = try_build(fe::AttentionImplementation_t::AUTO);
+    if (out.status == PlanStatus::Unsupported) {
+        return try_build(fe::AttentionImplementation_t::COMPOSITE);
     }
     return out;
 }

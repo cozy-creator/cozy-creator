@@ -1422,7 +1422,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_available"
 fn_type = "FnStrassenCudnnAvailable"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1434,7 +1434,7 @@ args = []
 [[kernel]]
 name = "cudnn_conv2d_bf16_ex"
 fn_type = "FnStrassenCudnnConv2dBf16Ex"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1469,7 +1469,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_bf16"
 fn_type = "FnStrassenCudnnConv2dBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1502,7 +1502,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_f16_ex"
 fn_type = "FnStrassenCudnnConv2dBf16Ex"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1537,7 +1537,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_f16"
 fn_type = "FnStrassenCudnnConv2dBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1570,7 +1570,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_f16_workspace_bytes"
 fn_type = "FnStrassenCudnnConv2dWorkspaceBytes"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1599,7 +1599,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_nhwc_bf16"
 fn_type = "FnStrassenCudnnConv2dBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1632,7 +1632,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_nhwc_f16"
 fn_type = "FnStrassenCudnnConv2dBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1665,7 +1665,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_nhwc_prepare"
 fn_type = "FnStrassenCudnnConv2dPrepare"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1691,7 +1691,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_prepare"
 fn_type = "FnStrassenCudnnConv2dPrepare"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1717,7 +1717,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv2d_workspace_bytes"
 fn_type = "FnStrassenCudnnConv2dWorkspaceBytes"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1745,7 +1745,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_bf16_ex"
 fn_type = "FnStrassenCudnnConv3dEx"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1786,7 +1786,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_f16_ex"
 fn_type = "FnStrassenCudnnConv3dEx"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1827,7 +1827,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_f32_ex"
 fn_type = "FnStrassenCudnnConv3dEx"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1868,7 +1868,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_ndhwc_bf16"
 fn_type = "FnStrassenCudnnConv3dNdhwc"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1907,7 +1907,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_ndhwc_f16"
 fn_type = "FnStrassenCudnnConv3dNdhwc"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1946,7 +1946,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_ndhwc_f32"
 fn_type = "FnStrassenCudnnConv3dNdhwc"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -1985,7 +1985,7 @@ args = [
 [[kernel]]
 name = "cudnn_conv3d_workspace_bytes"
 fn_type = "FnStrassenCudnnConv3dWorkspaceBytes"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2020,7 +2020,7 @@ args = [
 [[kernel]]
 name = "cudnn_release_scratch"
 fn_type = "FnStrassenCudnnReleaseScratch"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2034,7 +2034,7 @@ args = [
 [[kernel]]
 name = "cudnn_scratch_generation"
 fn_type = "FnStrassenCudnnScratchGeneration"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2048,7 +2048,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_available"
 fn_type = "FnStrassenCudnnAvailable"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2060,7 +2060,7 @@ args = []
 [[kernel]]
 name = "cudnn_sdpa_bf16_ex"
 fn_type = "FnStrassenCudnnSdpaBf16Ex"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2103,7 +2103,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_bf16"
 fn_type = "FnStrassenFlashSdpaBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2132,7 +2132,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_causal_bf16"
 fn_type = "FnStrassenFlashSdpaBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2161,7 +2161,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_causal_f16"
 fn_type = "FnStrassenFlashSdpaBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2190,7 +2190,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_causal_prepare"
 fn_type = "FnStrassenCudnnSdpaPrepare"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2212,7 +2212,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_f16_ex"
 fn_type = "FnStrassenCudnnSdpaBf16Ex"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2255,7 +2255,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_f16"
 fn_type = "FnStrassenFlashSdpaBf16"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2284,7 +2284,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_f16_workspace_bytes"
 fn_type = "FnStrassenCudnnSdpaWorkspaceBytes"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2308,7 +2308,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_prepare"
 fn_type = "FnStrassenCudnnSdpaPrepare"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2330,7 +2330,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_prepare_desc"
 fn_type = "FnStrassenCudnnSdpaPrepareDesc"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2346,7 +2346,7 @@ args = [
 [[kernel]]
 name = "cudnn_sdpa_workspace_bytes"
 fn_type = "FnStrassenCudnnSdpaWorkspaceBytes"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
@@ -2369,7 +2369,7 @@ args = [
 [[kernel]]
 name = "cudnn_set_external_workspace"
 fn_type = "FnStrassenCudnnSetExternalWorkspace"
-unit = "shims/cudnn_fe.cu"
+unit = "shims/cudnn_fe.cpp"
 group = "cudnn"
 precision = "cudnn"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]

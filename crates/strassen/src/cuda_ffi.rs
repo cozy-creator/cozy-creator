@@ -7912,6 +7912,11 @@ impl StrassenKernelOps {
                 )
             };
         }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_nhwc_bf16 declined shape (CUresult 801)".into(),
+            ));
+        }
         check_cu("cudnn_conv2d_nhwc_bf16", rc)
     }
 
@@ -8052,6 +8057,11 @@ impl StrassenKernelOps {
                 };
             }
         }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_bf16 declined shape (CUresult 801)".into(),
+            ));
+        }
         check_cu("cudnn_conv2d_bf16", rc)
     }
 
@@ -8157,6 +8167,11 @@ impl StrassenKernelOps {
                     stream.raw(),
                 )
             };
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_nhwc_f16 declined shape (CUresult 801)".into(),
+            ));
         }
         check_cu("cudnn_conv2d_nhwc_f16", rc)
     }
@@ -8295,6 +8310,11 @@ impl StrassenKernelOps {
                     )
                 };
             }
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_f16 declined shape (CUresult 801)".into(),
+            ));
         }
         check_cu("cudnn_conv2d_f16", rc)
     }
@@ -14960,6 +14980,58 @@ impl StrassenConvVaeOps {
             }
         }
 
+        self.conv2d_f16_im2col(
+            cublas,
+            x,
+            weight,
+            bias,
+            out,
+            batch,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            k_h,
+            k_w,
+            pad,
+            pad,
+            stride,
+            stride,
+            im2col_buf,
+            conv_out_buf,
+            cublas_ws,
+            stream,
+        )
+    }
+
+    /// Strip-tiled FP16 `im2col + cuBLASLt` NCHW Conv2d fallback supporting asymmetric
+    /// `(pad_h, pad_w)` and `(stride_h, stride_w)` (`dilation == (1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_f16_im2col(
+        &self,
+        cublas: &CublasLt,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let h_out = (h_in + 2 * pad_h - k_h) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - k_w) / stride_w + 1;
         let im2col_fn = self
             .cv()
             .im2col_nchw_strip_f16
@@ -15023,10 +15095,10 @@ impl StrassenConvVaeOps {
                     w_in as c_int,
                     k_h as c_int,
                     k_w as c_int,
-                    pad as c_int,
-                    pad as c_int,
-                    stride as c_int,
-                    stride as c_int,
+                    pad_h as c_int,
+                    pad_w as c_int,
+                    stride_h as c_int,
+                    stride_w as c_int,
                     h_start as c_int,
                     strip_h as c_int,
                     stream.raw(),
@@ -15248,6 +15320,58 @@ impl StrassenConvVaeOps {
             }
         }
 
+        self.conv2d_bf16_im2col(
+            cublas,
+            x,
+            weight,
+            bias,
+            out,
+            batch,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            k_h,
+            k_w,
+            pad,
+            pad,
+            stride,
+            stride,
+            im2col_buf,
+            conv_out_buf,
+            cublas_ws,
+            stream,
+        )
+    }
+
+    /// Strip-tiled BF16 `im2col + cuBLASLt` NCHW Conv2d fallback supporting asymmetric
+    /// `(pad_h, pad_w)` and `(stride_h, stride_w)` (`dilation == (1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_bf16_im2col(
+        &self,
+        cublas: &CublasLt,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let h_out = (h_in + 2 * pad_h - k_h) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - k_w) / stride_w + 1;
         let plan = plan_conv2d_im2col_fallback(
             batch,
             c_in,
@@ -15302,10 +15426,10 @@ impl StrassenConvVaeOps {
                     w_in as c_int,
                     k_h as c_int,
                     k_w as c_int,
-                    pad as c_int,
-                    pad as c_int,
-                    stride as c_int,
-                    stride as c_int,
+                    pad_h as c_int,
+                    pad_w as c_int,
+                    stride_h as c_int,
+                    stride_w as c_int,
                     h_start as c_int,
                     strip_h as c_int,
                     stream.raw(),

@@ -337,7 +337,33 @@ pub fn load_spec_from_path(path: &Path) -> Result<KernelSpec, String> {
 }
 
 pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
+    const ROOT_KEYS: &[&str] = &["schema_version", "abi_version"];
+    const TABLE_KINDS: &[&str] = &["struct", "kernel", "bundle"];
+    const STRUCT_KEYS: &[&str] = &["name", "c_name", "default", "fields", "consts"];
+    const KERNEL_KEYS: &[&str] = &[
+        "name",
+        "table_slot",
+        "fn_type",
+        "unit",
+        "group",
+        "precision",
+        "sm",
+        "os",
+        "domain",
+        "head_dims",
+        "max_spill_bytes",
+        "optional",
+        "guard",
+        "required_symbol",
+        "ret",
+        "args",
+    ];
+    const BUNDLE_KEYS: &[&str] = &["name", "all_optional", "fields"];
+
     let doc = toml_mini::parse_document(src)?;
+    doc.reject_unknown_root_keys(ROOT_KEYS)?;
+    doc.reject_unknown_array_tables(TABLE_KINDS)?;
+
     let schema_version = doc.req_u32("schema_version")?;
     if schema_version != 1 {
         return Err(format!("unsupported schema_version={schema_version}, expected 1"));
@@ -348,7 +374,13 @@ pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
     }
 
     let mut structs = Vec::new();
-    for tbl in doc.array_of_tables("struct") {
+    for (idx, tbl) in doc.array_of_tables("struct").iter().enumerate() {
+        let name_hint = tbl
+            .opt_str("name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("#{idx}"));
+        tbl.reject_unknown_keys(&format!("[[struct]] `{name_hint}`"), STRUCT_KEYS)?;
         let name = tbl.req_str("name")?;
         let c_name = tbl.opt_str("c_name")?.unwrap_or_else(|| name.clone());
         let derive_default = tbl.opt_bool("default")?.unwrap_or(false);
@@ -399,7 +431,13 @@ pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
     }
 
     let mut kernels = Vec::new();
-    for tbl in doc.array_of_tables("kernel") {
+    for (idx, tbl) in doc.array_of_tables("kernel").iter().enumerate() {
+        let name_hint = tbl
+            .opt_str("name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("#{idx}"));
+        tbl.reject_unknown_keys(&format!("[[kernel]] `{name_hint}`"), KERNEL_KEYS)?;
         let name = tbl.req_str("name")?;
         let table_slot = tbl.opt_bool("table_slot")?.unwrap_or(true);
         let fn_type = if table_slot {
@@ -453,7 +491,13 @@ pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
     }
 
     let mut bundles = Vec::new();
-    for tbl in doc.array_of_tables("bundle") {
+    for (idx, tbl) in doc.array_of_tables("bundle").iter().enumerate() {
+        let name_hint = tbl
+            .opt_str("name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("#{idx}"));
+        tbl.reject_unknown_keys(&format!("[[bundle]] `{name_hint}`"), BUNDLE_KEYS)?;
         let name = tbl.req_str("name")?;
         let all_optional = tbl.opt_bool("all_optional")?.unwrap_or(false);
         let mut fields = Vec::new();
@@ -1360,6 +1404,18 @@ mod toml_mini {
     }
 
     impl Table {
+        pub(crate) fn reject_unknown_keys(&self, ctx: &str, allowed: &[&str]) -> Result<(), String> {
+            for key in self.entries.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!(
+                        "unknown key `{key}` in {ctx} (allowed keys: {})",
+                        allowed.join(", ")
+                    ));
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn req_str(&self, key: &str) -> Result<String, String> {
             self.entries
                 .get(key)
@@ -1450,6 +1506,22 @@ mod toml_mini {
     }
 
     impl Document {
+        pub(crate) fn reject_unknown_root_keys(&self, allowed: &[&str]) -> Result<(), String> {
+            self.root.reject_unknown_keys("document root", allowed)
+        }
+
+        pub(crate) fn reject_unknown_array_tables(&self, allowed: &[&str]) -> Result<(), String> {
+            for name in self.array_tables.keys() {
+                if !allowed.contains(&name.as_str()) {
+                    return Err(format!(
+                        "unknown array-of-tables `[[{name}]]` (allowed tables: {})",
+                        allowed.join(", ")
+                    ));
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn req_u32(&self, key: &str) -> Result<u32, String> {
             let v = self
                 .root
@@ -1542,20 +1614,23 @@ mod toml_mini {
             if self.bump() != Some(b'"') {
                 return Err(format!("line {line}: expected `\"`"));
             }
-            let mut out = String::new();
+            let mut out = Vec::new();
             while let Some(b) = self.bump() {
                 match b {
-                    b'"' => return Ok(out),
+                    b'"' => {
+                        return String::from_utf8(out)
+                            .map_err(|e| format!("line {line}: invalid UTF-8 in string literal: {e}"));
+                    }
                     b'\\' => {
                         let esc = self
                             .bump()
                             .ok_or_else(|| format!("line {line}: unterminated escape"))?;
                         match esc {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
+                            b'"' => out.push(b'"'),
+                            b'\\' => out.push(b'\\'),
+                            b'n' => out.push(b'\n'),
+                            b'r' => out.push(b'\r'),
+                            b't' => out.push(b'\t'),
                             other => {
                                 return Err(format!(
                                     "line {}: unsupported escape `\\{}`",
@@ -1567,7 +1642,7 @@ mod toml_mini {
                     b'\n' => {
                         return Err(format!("line {line}: unterminated string literal"));
                     }
-                    _ => out.push(b as char),
+                    _ => out.push(b),
                 }
             }
             Err(format!("line {line}: unterminated string literal"))
@@ -1875,5 +1950,58 @@ fields = [
         assert_ne!(base, compute_schema_hash(&parse_spec(&head_dim_mod).unwrap()));
         assert_ne!(base, compute_schema_hash(&parse_spec(&guard_mod).unwrap()));
         assert_ne!(base, compute_schema_hash(&parse_spec(&opt_mod).unwrap()));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_tables_per_table_kind() {
+        let bad_guard = SAMPLE_TOML.replace("guard = \"GEMM_INT8_TMA\"", "gaurd = \"SVDQUANT\"");
+        let err = parse_spec(&bad_guard).unwrap_err();
+        assert!(
+            err.contains("unknown key `gaurd`") && err.contains("[[kernel]]"),
+            "unexpected error: {err}"
+        );
+
+        let bad_req_sym = SAMPLE_TOML.replace("required_symbol = true", "requried_symbol = true");
+        let err = parse_spec(&bad_req_sym).unwrap_err();
+        assert!(
+            err.contains("unknown key `requried_symbol`") && err.contains("[[kernel]]"),
+            "unexpected error: {err}"
+        );
+
+        let bad_struct_key = SAMPLE_TOML.replace(
+            "c_name = \"cozy_int8::Prologue\"",
+            "c_nmae = \"cozy_int8::Prologue\"",
+        );
+        let err = parse_spec(&bad_struct_key).unwrap_err();
+        assert!(
+            err.contains("unknown key `c_nmae`") && err.contains("[[struct]]"),
+            "unexpected error: {err}"
+        );
+
+        let bad_bundle_key = SAMPLE_TOML.replace("all_optional = false", "all_optinal = false");
+        let err = parse_spec(&bad_bundle_key).unwrap_err();
+        assert!(
+            err.contains("unknown key `all_optinal`") && err.contains("[[bundle]]"),
+            "unexpected error: {err}"
+        );
+
+        let bad_root_key = format!("unexpected_root = 1\n{SAMPLE_TOML}");
+        let err = parse_spec(&bad_root_key).unwrap_err();
+        assert!(
+            err.contains("unknown key `unexpected_root`") && err.contains("document root"),
+            "unexpected error: {err}"
+        );
+
+        let bad_table_kind = format!("{SAMPLE_TOML}\n[[kernle]]\nname = \"typo\"\n");
+        let err = parse_spec(&bad_table_kind).unwrap_err();
+        assert!(
+            err.contains("unknown array-of-tables `[[kernle]]`"),
+            "unexpected error: {err}"
+        );
+
+        // Verify the real repository `kernels.toml` passes strict key validation.
+        let real_spec = parse_spec(include_str!("../../kernels.toml"))
+            .expect("crates/strassen-kernels/kernels.toml must have zero unknown keys");
+        assert!(real_spec.kernels.len() >= 200);
     }
 }

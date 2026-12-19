@@ -138,11 +138,16 @@ jobs:
             esac
           done
           cudnn_frontend_ref="$(python3 - <<'PY'
-          import pathlib, tomllib
-          pins = tomllib.loads(pathlib.Path("crates/strassen-kernels/UPSTREAM-PINS.toml").read_text())["pins"]["cudnn_frontend"]
-          ref = pins.get("commit") or pins.get("tag")
-          assert ref, "missing pins.cudnn_frontend commit/tag in UPSTREAM-PINS.toml"
-          print(ref)
+          import pathlib, re, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/strassen-kernels/UPSTREAM-PINS.toml").read_text())["pins"]
+          wf = pathlib.Path(".github/workflows/strassen-rc-dev.yaml").read_text()
+          for key, repo in (("cutlass", "NVIDIA/cutlass"), ("comfy_kitchen", "Comfy-Org/comfy-kitchen"), ("cudnn_frontend", "NVIDIA/cudnn-frontend")):
+              sha = doc[key].get("commit", "")
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), f"pins.{key}.commit must be a 40-hex SHA in UPSTREAM-PINS.toml (got {sha!r})"
+              if key != "cudnn_frontend":
+                  refs = re.findall(rf"repository:\s*{re.escape(repo)}\s*\n\s*ref:\s*([0-9a-f]{{40}})", wf)
+                  assert refs and all(r == sha for r in refs), f"{repo} ref mismatch vs UPSTREAM-PINS.toml: workflow={refs} pin={sha}"
+          print(doc["cudnn_frontend"]["commit"])
           PY
           )"
           sidecar_sm_matrix="$(python3 -c 'import json, sys; print(json.dumps([s for s in sys.argv[1].split(",") if s]))' "$sidecar_arches")"

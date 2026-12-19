@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lazy `dlopen("libcudnn.so.9")` / `LoadLibraryA("cudnn64_9.dll")` C-API trampoline for
-// NVIDIA `cudnn-frontend` v1.35.1 (`csrc/shims/cudnn_fe.cu`).
+// NVIDIA `cudnn-frontend` v1.35.1 (`csrc/shims/cudnn_fe.cpp`).
 //
-// Keeps zero link-time `DT_NEEDED` dependency on `libcudnn` and keeps every `cudnn*`
-// symbol hidden inside the sidecar shared library (`xs-257` Rule 7).
+// Keeps zero link-time `DT_NEEDED` dependency on `libcudnn` or `libnvrtc` and keeps every
+// `cudnn*` / `nvrtc*` symbol hidden inside the sidecar shared library (`xs-257` Rule 7).
 
 #include "export.h"
 
@@ -32,6 +32,7 @@
 #pragma GCC visibility push(hidden)
 #endif
 #include <cudnn.h>
+#include <nvrtc.h>
 #if !defined(_WIN32)
 #pragma GCC visibility pop
 #endif
@@ -76,7 +77,7 @@ struct LoaderState {
             : LoadLibraryA(name);
 #else
         (void)altered_search;
-        void* h = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
+        void* h = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
 #endif
         if (h != nullptr) libs[num_libs++] = h;
     }
@@ -356,6 +357,64 @@ STRASSEN_EXPORT cudnnStatus_t CUDNNWINAPI cudnnReorderFilterAndBias(
     cudnnHandle_t handle, const cudnnFilterDescriptor_t filterDesc, cudnnReorderType_t reorderType,
     const void* filterData, void* reorderedFilterData, int reorderBias, const void* biasData, void* reorderedBiasData) {
     STRASSEN_CUDNN_CALL(cudnnReorderFilterAndBias, handle, filterDesc, reorderType, filterData, reorderedFilterData, reorderBias, biasData, reorderedBiasData);
+}
+
+// Hidden NVRTC stubs (`cr-412`): cudnn-frontend v1.35.1 unconditionally compiles its experimental
+// `Sm100RmsNormSiluEngine` (only invoked under `HeurMode_t::OPENSOURCE`, which Strassen never
+// requests), emitting direct calls to NVRTC symbols when `NV_CUDNN_FRONTEND_USE_DYNAMIC_LOADING`
+// is disabled. Defining hidden in-DSO stubs avoids linking ~100 MiB `libnvrtc` while satisfying
+// `-Wl,-z,defs` on Linux and MSVC `LNK2019` on Windows.
+STRASSEN_EXPORT const char* nvrtcGetErrorString(nvrtcResult /*result*/) {
+    return "nvrtc disabled";
+}
+STRASSEN_EXPORT nvrtcResult nvrtcVersion(int* major, int* minor) {
+    if (major) *major = 0;
+    if (minor) *minor = 0;
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcCreateProgram(
+    nvrtcProgram* prog, const char* /*src*/, const char* /*name*/, int /*numHeaders*/,
+    const char* const* /*headers*/, const char* const* /*includeNames*/) {
+    if (prog) *prog = nullptr;
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcDestroyProgram(nvrtcProgram* prog) {
+    if (prog) *prog = nullptr;
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcCompileProgram(
+    nvrtcProgram /*prog*/, int /*numOptions*/, const char* const* /*options*/) {
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetPTXSize(nvrtcProgram /*prog*/, size_t* ptxSizeRet) {
+    if (ptxSizeRet) *ptxSizeRet = 0;
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetPTX(nvrtcProgram /*prog*/, char* /*ptx*/) {
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetCUBINSize(nvrtcProgram /*prog*/, size_t* cubinSizeRet) {
+    if (cubinSizeRet) *cubinSizeRet = 0;
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetCUBIN(nvrtcProgram /*prog*/, char* /*cubin*/) {
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetProgramLogSize(nvrtcProgram /*prog*/, size_t* logSizeRet) {
+    if (logSizeRet) *logSizeRet = 0;
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetProgramLog(nvrtcProgram /*prog*/, char* /*log*/) {
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcAddNameExpression(
+    nvrtcProgram /*prog*/, const char* const /*name_expression*/) {
+    return NVRTC_ERROR_INTERNAL_ERROR;
+}
+STRASSEN_EXPORT nvrtcResult nvrtcGetLoweredName(
+    nvrtcProgram /*prog*/, const char* const /*name_expression*/, const char** lowered_name) {
+    if (lowered_name) *lowered_name = nullptr;
+    return NVRTC_ERROR_INTERNAL_ERROR;
 }
 
 }  // extern "C"

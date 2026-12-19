@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.27)
 # Per-SM C-ABI CUDA sidecar build (`libstrassen_kernels_sm<SM>.so` / `strassen_kernels_sm<SM>.dll`).
 # Zero Python/PyTorch/Triton dependencies; 4 precision/standard-isolated OBJECT libraries:
 #   - sk_exact:    IEEE-754 exact custom kernels (C++20, NEVER compiled with --use_fast_math)
-#   - sk_cudnn:    NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (C++20, zero DT_NEEDED libcudnn)
+#   - sk_cudnn:    NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
 #   - sk_adapted:  Cozy-owned CUTLASS adapted kernels + comfy-kitchen shim (C++20)
 #   - sk_upstream: Third-party upstream comfy-kitchen units only (C++17; ops/adaln.cu NEVER --use_fast_math)
 
@@ -49,24 +49,77 @@ else()
     set(STRASSEN_OS "linux")
 endif()
 
-# Resolve pinned upstream checkouts; FAIL HARD if any required repo or header is missing.
-macro(sk_require_dep var sentinel)
-    if(NOT ${var})
-        foreach(_cand ${ARGN})
-            if(EXISTS "${_cand}/${sentinel}")
-                set(${var} "${_cand}")
-                break()
+# Parse a pinned 40-hex commit SHA from `UPSTREAM-PINS.toml` for `[pins.<pin_name>]`.
+function(sk_read_upstream_pin pin_name out_var)
+    set(_pins_file "${CMAKE_CURRENT_SOURCE_DIR}/UPSTREAM-PINS.toml")
+    if(NOT EXISTS "${_pins_file}")
+        message(FATAL_ERROR "Missing ${_pins_file}")
+    endif()
+    file(STRINGS "${_pins_file}" _lines)
+    set(_in_sec FALSE)
+    set(_sha "")
+    foreach(_line ${_lines})
+        if(_line MATCHES "^\\[pins\\.([^]]+)\\]")
+            if("${CMAKE_MATCH_1}" STREQUAL "${pin_name}")
+                set(_in_sec TRUE)
+            else()
+                set(_in_sec FALSE)
             endif()
-        endforeach()
+        elseif(_line MATCHES "^\\[")
+            set(_in_sec FALSE)
+        elseif(_in_sec AND _line MATCHES "^[ \t]*commit[ \t]*=[ \t]*\"([0-9a-fA-F]{40})\"")
+            set(_sha "${CMAKE_MATCH_1}")
+            break()
+        endif()
+    endforeach()
+    if("${_sha}" STREQUAL "")
+        message(FATAL_ERROR "UPSTREAM-PINS.toml missing 40-hex commit pin for [pins.${pin_name}]")
+    endif()
+    string(TOLOWER "${_sha}" _sha)
+    set(${out_var} "${_sha}" PARENT_SCOPE)
+endfunction()
+
+find_program(_sk_git_exe git)
+
+# Resolve pinned upstream checkouts ONLY from explicit `-D<VAR>` / `$ENV{<VAR>}` or repo-local
+# `third_party/` (zero world-writable `/tmp` or ambient `/opt` fallbacks), and verify `git HEAD`
+# matches the exact 40-hex commit SHA pinned in `UPSTREAM-PINS.toml` whenever `.git` exists.
+macro(sk_require_dep var pin_name sentinel default_rel_dir)
+    if(NOT ${var})
+        if(EXISTS "${REPO_ROOT}/${default_rel_dir}/${sentinel}")
+            set(${var} "${REPO_ROOT}/${default_rel_dir}")
+        endif()
     endif()
     if(NOT ${var} OR NOT EXISTS "${${var}}/${sentinel}")
-        message(FATAL_ERROR "${var}='${${var}}' missing ${sentinel} (pass -D${var}=<path> from UPSTREAM-PINS.toml)")
+        message(FATAL_ERROR
+            "${var}='${${var}}' missing ${sentinel} (checkout pinned [pins.${pin_name}] into ${REPO_ROOT}/${default_rel_dir} or pass explicit -D${var}=<path>)")
+    endif()
+    sk_read_upstream_pin("${pin_name}" "_expected_sha_${pin_name}")
+    if(EXISTS "${${var}}/.git")
+        if(NOT _sk_git_exe)
+            message(FATAL_ERROR "git is required to verify ${var}='${${var}}' against UPSTREAM-PINS.toml (${_expected_sha_${pin_name}})")
+        endif()
+        execute_process(
+            COMMAND "${_sk_git_exe}" -c "safe.directory=${${var}}" -C "${${var}}" rev-parse HEAD
+            RESULT_VARIABLE _git_rc
+            OUTPUT_VARIABLE _actual_sha
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_VARIABLE _git_err
+        )
+        if(NOT _git_rc EQUAL 0)
+            message(FATAL_ERROR "Failed to inspect git HEAD of ${var}='${${var}}': ${_git_err}")
+        endif()
+        string(TOLOWER "${_actual_sha}" _actual_sha)
+        if(NOT _actual_sha STREQUAL "${_expected_sha_${pin_name}}")
+            message(FATAL_ERROR
+                "${var}='${${var}}' HEAD '${_actual_sha}' does not match UPSTREAM-PINS.toml [pins.${pin_name}] commit '${_expected_sha_${pin_name}}'")
+        endif()
     endif()
 endmacro()
 
-sk_require_dep(CUTLASS_DIR "include/cutlass/cutlass.h" "${REPO_ROOT}/third_party/cutlass" "/opt/cutlass" "/usr/local/include")
-sk_require_dep(COMFY_KITCHEN_DIR "comfy_kitchen/backends/cuda/ops/na3d.cu" "${REPO_ROOT}/third_party/comfy-kitchen" "/tmp/comfy-kitchen-0244" "/opt/comfy-kitchen")
-sk_require_dep(CUDNN_FRONTEND_DIR "include/cudnn_frontend.h" "${REPO_ROOT}/third_party/cudnn-frontend" "/opt/cudnn-frontend")
+sk_require_dep(CUTLASS_DIR cutlass "include/cutlass/cutlass.h" "third_party/cutlass")
+sk_require_dep(COMFY_KITCHEN_DIR comfy_kitchen "comfy_kitchen/backends/cuda/ops/na3d.cu" "third_party/comfy-kitchen")
+sk_require_dep(CUDNN_FRONTEND_DIR cudnn_frontend "include/cudnn_frontend.h" "third_party/cudnn-frontend")
 if(NOT CUDNN_INCLUDE_DIR)
     foreach(_cand "${REPO_ROOT}/third_party/cudnn-include" "/usr/local/cuda/include" "/usr/include/x86_64-linux-gnu" "/usr/include")
         if(EXISTS "${_cand}/cudnn.h")
@@ -160,13 +213,21 @@ add_library(sk_exact OBJECT ${EXACT_SOURCES})
 sk_apply_common(sk_exact 20 TRUE)
 target_compile_options(sk_exact PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
 
-# 2. sk_cudnn: NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (C++20, zero DT_NEEDED libcudnn)
-add_library(sk_cudnn OBJECT "${CSRC_DIR}/shims/cudnn_fe.cu" "${CSRC_DIR}/shims/cudnn_dlopen_trampoline.cpp")
-sk_apply_common(sk_cudnn 20 TRUE)
+# 2. sk_cudnn: NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
+add_library(sk_cudnn OBJECT "${CSRC_DIR}/shims/cudnn_fe.cpp" "${CSRC_DIR}/shims/cudnn_dlopen_trampoline.cpp")
+sk_apply_common(sk_cudnn 20 FALSE)
 target_compile_definitions(sk_cudnn PRIVATE CUDNN_FRONTEND_SKIP_JSON_LIB)
 target_include_directories(sk_cudnn PRIVATE "${CSRC_DIR}/shims" "${CUDNN_FRONTEND_DIR}/include")
 if(CUDNN_INCLUDE_DIR)
     target_include_directories(sk_cudnn PRIVATE "${CUDNN_INCLUDE_DIR}")
+endif()
+# cudnn-frontend v1.35.1 includes <nvrtc.h> from its experimental OSS engine even though Strassen
+# never requests `HeurMode_t::OPENSOURCE`. Windows CI omits the ~100 MiB `cuda_nvrtc` redistrib
+# archive; fall back to our minimal stub header ONLY when the toolkit lacks `nvrtc.h`, while
+# hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy all NVRTC symbols without linking libnvrtc.
+find_file(_sk_toolkit_nvrtc_h NAMES nvrtc.h HINTS ${CUDAToolkit_INCLUDE_DIRS} NO_DEFAULT_PATH)
+if(NOT _sk_toolkit_nvrtc_h)
+    target_include_directories(sk_cudnn PRIVATE "${CSRC_DIR}/shims/nvrtc_stub")
 endif()
 
 # 3. sk_adapted: Cozy-owned CUTLASS adapted kernels + conv3d_int8_mma + comfy_kitchen shim (C++20)
@@ -270,7 +331,7 @@ add_library("${SIDECAR_TARGET}" SHARED "${GEN_DIR}/kernel_table.cu"
 sk_apply_common("${SIDECAR_TARGET}" 20 FALSE)
 target_compile_definitions("${SIDECAR_TARGET}" PRIVATE ${TABLE_DEFINES})
 if(UNIX AND NOT APPLE)
-    target_link_options("${SIDECAR_TARGET}" PRIVATE -Wl,-Bsymbolic)
+    target_link_options("${SIDECAR_TARGET}" PRIVATE -Wl,-Bsymbolic -Wl,-z,defs)
     target_link_libraries("${SIDECAR_TARGET}" PRIVATE ${CMAKE_DL_LIBS})
 endif()
 

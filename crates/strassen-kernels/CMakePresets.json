@@ -143,8 +143,8 @@
     { "name": "sm103", "configurePreset": "sm103" },
     { "name": "sm120", "configurePreset": "sm120" },
     { "name": "sm121", "configurePreset": "sm121" },
-    { "name": "sm86-win", "configurePreset": "sm86-win" },
-    { "name": "sm89-win", "configurePreset": "sm89-win" },
-    { "name": "sm120-win", "configurePreset": "sm120-win" }
+    { "name": "sm86-win", "configurePreset": "sm86-win", "jobs": 2 },
+    { "name": "sm89-win", "configurePreset": "sm89-win", "jobs": 2 },
+    { "name": "sm120-win", "configurePreset": "sm120-win", "jobs": 2 }
   ]
 }
