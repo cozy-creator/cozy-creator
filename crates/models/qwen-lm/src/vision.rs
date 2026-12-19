@@ -14,6 +14,694 @@ use strassen::{Error, Result};
 
 use crate::config::VisionTowerConfig;
 
+/// Default Qwen3-VL / MiniMax-H3 video conditioning sample rate (2 frames per second).
+pub const DEFAULT_VIDEO_SAMPLE_FPS: f64 = 2.0;
+
+/// Default Qwen3-VL temporal patch merge size (2 consecutive frames per vision block).
+pub const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
+
+/// Validated tightly-packed RGB24 image or video frame (`width * height * 3` bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionRgbImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl VisionRgbImage {
+    /// Construct and validate an RGB24 image buffer (`width > 0`, `height > 0`, `rgb.len() == w * h * 3`).
+    pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(Error::Config(format!(
+                "VisionRgbImage dimensions must be positive, got {width}x{height}"
+            )));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| {
+                Error::Config(format!("VisionRgbImage dimensions overflow: {width}x{height}"))
+            })?;
+        if rgb.len() != expected {
+            return Err(Error::Config(format!(
+                "VisionRgbImage byte length {} != {width}x{height}x3 ({expected})",
+                rgb.len()
+            )));
+        }
+        Ok(Self { width, height, rgb })
+    }
+}
+
+/// Preprocessed vision-tower patch batch paired with post-merge grids for M-RoPE construction.
+#[derive(Debug, Clone)]
+pub struct PreprocessedVisionBatch {
+    pub patch_batch: VisionPatchBatch,
+    /// Post-merge `(grid_t, grid_h / merge, grid_w / merge)` grids per media item.
+    pub merged_grids: Vec<(usize, usize, usize)>,
+    /// Total number of pre-merge patch tokens (`sum(t * h * w)`).
+    pub total_patches: usize,
+}
+
+/// Preprocess still RGB images into Qwen2.5-VL / Qwen3-VL patch vectors (`Qwen2VLImageProcessor`).
+///
+/// Exact parity with `hidream-o1/src/vision.rs:47-99`:
+/// - Each image's `(width, height)` must be non-zero multiples of `patch_size * spatial_merge_size`.
+/// - Single still images are temporally duplicated across `temporal_patch_size` (`2`) frames at
+///   temporal grid `grid_t = 1`.
+/// - Pixels are normalized to `[-1, 1]` via `(byte / 255.0 - 0.5) / 0.5` and emitted in exact
+///   spatial merge order `(grid_t=1, hm, wm, mh, mw, C, T_p, ph, pw)`.
+pub fn preprocess_still_images(
+    images: &[VisionRgbImage],
+    cfg: &VisionTowerConfig,
+) -> Result<PreprocessedVisionBatch> {
+    let p = cfg.patch_size;
+    let t_p = cfg.temporal_patch_size;
+    let m = cfg.spatial_merge_size;
+    if p == 0 || t_p == 0 || m == 0 || cfg.in_channels != 3 {
+        return Err(Error::Config(format!(
+            "preprocess_still_images invalid vision config: patch={p}, t_patch={t_p}, merge={m}, channels={}",
+            cfg.in_channels
+        )));
+    }
+    let step = p * m;
+    let patch_dim = cfg.patch_in_features();
+
+    let mut patch_values = Vec::new();
+    let mut grid_thw = Vec::with_capacity(images.len());
+    let mut merged_grids = Vec::with_capacity(images.len());
+    let mut total_patches = 0usize;
+
+    for (idx, img) in images.iter().enumerate() {
+        let width = img.width as usize;
+        let height = img.height as usize;
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(step)
+            || !height.is_multiple_of(step)
+        {
+            return Err(Error::Config(format!(
+                "still image #{idx} ({width}x{height}) must be non-zero multiples of {step}"
+            )));
+        }
+        if img.rgb.len() != width * height * 3 {
+            return Err(Error::Config(format!(
+                "still image #{idx} RGB length {} != {} ({width}x{height}x3)",
+                img.rgb.len(),
+                width * height * 3
+            )));
+        }
+        let grid_t = 1usize;
+        let grid_h = height / p;
+        let grid_w = width / p;
+        let hm = grid_h / m;
+        let wm = grid_w / m;
+        let n_img = grid_t * grid_h * grid_w;
+        patch_values.reserve(n_img * patch_dim);
+
+        // Emit in exact HF Qwen3-VL merge order:
+        // (grid_t = 1, hm, wm, mh, mw, C, T_p, ph, pw).
+        for bh in 0..hm {
+            for bw in 0..wm {
+                for mh in 0..m {
+                    for mw in 0..m {
+                        let py0 = (bh * m + mh) * p;
+                        let px0 = (bw * m + mw) * p;
+                        for c in 0..cfg.in_channels {
+                            for _ti in 0..t_p {
+                                for dy in 0..p {
+                                    let y = py0 + dy;
+                                    for dx in 0..p {
+                                        let x = px0 + dx;
+                                        let byte = img.rgb[(y * width + x) * 3 + c];
+                                        patch_values.push((f32::from(byte) / 255.0 - 0.5) / 0.5);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        grid_thw.push((grid_t, grid_h, grid_w));
+        merged_grids.push((grid_t, hm, wm));
+        total_patches += n_img;
+    }
+
+    Ok(PreprocessedVisionBatch {
+        patch_batch: VisionPatchBatch {
+            patch_values,
+            grid_thw,
+        },
+        merged_grids,
+        total_patches,
+    })
+}
+
+/// Schedule of sampled frame indices and per-pair block timestamps produced by
+/// [`sample_video_condition_frames`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledVideoSchedule {
+    /// Source frame indices selected at `sample_fps` (deduplicated, in ascending order).
+    pub frame_indices: Vec<usize>,
+    /// Padded frame indices of length divisible by `temporal_patch` (last frame repeated if odd).
+    pub padded_frame_indices: Vec<usize>,
+    /// Midpoint timestamp (seconds) for each merged temporal block.
+    pub block_timestamps: Vec<f64>,
+}
+
+/// Format a video-pair midpoint timestamp using exact IEEE-754 round-half-to-even (`<{ts:.1f} seconds>`),
+/// matching `crates/llm/src/vision.rs:186-196` and Diffusers MiniMax-H3 (`encoders.py:603`).
+///
+/// At 2 fps (`dt = 0.5 s`), frame pairs `(0, 1)`, `(2, 3)`, `(4, 5)` have midpoints `0.25`, `1.25`,
+/// `2.25`, which round half-to-even to `<0.2 seconds>`, `<1.2 seconds>`, `<2.2 seconds>` (never
+/// `<0.3 seconds>`).
+pub fn format_qwen3vl_timestamp(ts: f64) -> String {
+    let normalized = if ts == 0.0 { 0.0 } else { ts };
+    format!("<{normalized:.1} seconds>")
+}
+
+/// Sample conditioning frames from a reference video and compute per-pair timestamps.
+///
+/// Exact parity with `crates/llm/src/vision.rs:208-283` and Diffusers 0.40.0
+/// `MiniMaxH3Ref2VATextEncoderStep._sample_video_condition_frames`:
+/// - Walks `cursor = 0.0` by `stride = source_fps / sample_fps`, selecting `round_ties_even(cursor)`
+///   while `< total_frames` and deduplicating consecutive equal indices.
+/// - Requires at least `temporal_patch` sampled frames.
+/// - Assigns sampled timestamps `[0 / sample_fps, 1 / sample_fps, ...]`, repeats the last frame
+///   and timestamp to reach a multiple of `temporal_patch`, and labels each group with the mean of
+///   its first and last timestamp.
+pub fn sample_video_condition_frames(
+    total_frames: usize,
+    source_fps: f64,
+    sample_fps: f64,
+    temporal_patch: usize,
+) -> Result<SampledVideoSchedule> {
+    if total_frames == 0 {
+        return Err(Error::Config(
+            "reference video must contain at least 1 frame".into(),
+        ));
+    }
+    if !source_fps.is_finite() || source_fps <= 0.0 {
+        return Err(Error::Config(format!(
+            "source_fps must be finite and > 0, got {source_fps}"
+        )));
+    }
+    if !sample_fps.is_finite() || sample_fps <= 0.0 {
+        return Err(Error::Config(format!(
+            "sample_fps must be finite and > 0, got {sample_fps}"
+        )));
+    }
+    if temporal_patch == 0 {
+        return Err(Error::Config("temporal_patch must be >= 1".into()));
+    }
+
+    let stride = source_fps / sample_fps;
+    let mut indices: Vec<usize> = Vec::new();
+    let mut cursor = 0.0_f64;
+    loop {
+        let idx_f = cursor.round_ties_even();
+        if idx_f < 0.0 || !idx_f.is_finite() {
+            break;
+        }
+        let idx = idx_f as usize;
+        if idx >= total_frames {
+            break;
+        }
+        if indices.last().is_none_or(|&prev| idx > prev) {
+            indices.push(idx);
+        }
+        cursor += stride;
+    }
+
+    if indices.len() < temporal_patch {
+        let minimum = (((temporal_patch - 1) as f64) * stride).round_ties_even() as usize + 1;
+        return Err(Error::Config(format!(
+            "reference video read at {sample_fps} fps with temporal_patch={temporal_patch} requires at least {minimum} frames at {source_fps} fps, got {total_frames}"
+        )));
+    }
+
+    let mut timestamps: Vec<f64> = (0..indices.len())
+        .map(|i| (i as f64) / sample_fps)
+        .collect();
+    let mut padded_indices = indices.clone();
+    let rem = timestamps.len() % temporal_patch;
+    if rem != 0 {
+        let pad = temporal_patch - rem;
+        let last_ts = *timestamps.last().expect("non-empty timestamps");
+        let last_idx = *padded_indices.last().expect("non-empty indices");
+        timestamps.extend(std::iter::repeat_n(last_ts, pad));
+        padded_indices.extend(std::iter::repeat_n(last_idx, pad));
+    }
+
+    let block_timestamps = timestamps
+        .chunks_exact(temporal_patch)
+        .map(|grp| (grp[0] + grp[temporal_patch - 1]) / 2.0)
+        .collect();
+
+    Ok(SampledVideoSchedule {
+        frame_indices: indices,
+        padded_frame_indices: padded_indices,
+        block_timestamps,
+    })
+}
+
+/// Compute per-pair block timestamps directly from already-sampled video frames at `sample_fps`
+/// (or explicit per-frame timestamps when supplied), matching `crates/llm/src/vision.rs:287-345`.
+pub fn video_block_timestamps_from_frames(
+    num_sampled_frames: usize,
+    sample_fps: f64,
+    temporal_patch: usize,
+    explicit_timestamps: Option<&[f64]>,
+) -> Result<(Vec<usize>, Vec<f64>)> {
+    if temporal_patch == 0 {
+        return Err(Error::Config("temporal_patch must be >= 1".into()));
+    }
+    if num_sampled_frames < temporal_patch {
+        return Err(Error::Config(format!(
+            "video requires at least {temporal_patch} sampled frames, got {num_sampled_frames}"
+        )));
+    }
+    let mut timestamps = if let Some(ts) = explicit_timestamps {
+        if ts.len() != num_sampled_frames {
+            return Err(Error::Config(format!(
+                "explicit timestamp count ({}) must match sampled frame count ({num_sampled_frames})",
+                ts.len()
+            )));
+        }
+        for &t in ts {
+            if !t.is_finite() || t < 0.0 {
+                return Err(Error::Config(format!(
+                    "frame timestamp must be finite and >= 0, got {t}"
+                )));
+            }
+        }
+        ts.to_vec()
+    } else {
+        if !sample_fps.is_finite() || sample_fps <= 0.0 {
+            return Err(Error::Config(format!(
+                "sample_fps must be finite and > 0, got {sample_fps}"
+            )));
+        }
+        (0..num_sampled_frames)
+            .map(|i| (i as f64) / sample_fps)
+            .collect()
+    };
+
+    let mut padded_indices: Vec<usize> = (0..num_sampled_frames).collect();
+    let rem = timestamps.len() % temporal_patch;
+    if rem != 0 {
+        let pad = temporal_patch - rem;
+        let last_ts = *timestamps.last().expect("non-empty");
+        let last_idx = *padded_indices.last().expect("non-empty");
+        timestamps.extend(std::iter::repeat_n(last_ts, pad));
+        padded_indices.extend(std::iter::repeat_n(last_idx, pad));
+    }
+
+    let block_timestamps = timestamps
+        .chunks_exact(temporal_patch)
+        .map(|grp| (grp[0] + grp[temporal_patch - 1]) / 2.0)
+        .collect();
+
+    Ok((padded_indices, block_timestamps))
+}
+
+/// Preprocess sampled+padded video frames into Qwen2.5-VL / Qwen3-VL temporal patch vectors
+/// in exact spatial merge order `(grid_t, hm, wm, mh, mw, C, T_p, ph, pw)`.
+pub fn preprocess_video_frames(
+    frames: &[VisionRgbImage],
+    padded_frame_indices: &[usize],
+    cfg: &VisionTowerConfig,
+) -> Result<PreprocessedVisionBatch> {
+    let p = cfg.patch_size;
+    let t_p = cfg.temporal_patch_size;
+    let m = cfg.spatial_merge_size;
+    if p == 0 || t_p == 0 || m == 0 || cfg.in_channels != 3 {
+        return Err(Error::Config(format!(
+            "preprocess_video_frames invalid vision config: patch={p}, t_patch={t_p}, merge={m}, channels={}",
+            cfg.in_channels
+        )));
+    }
+    if padded_frame_indices.is_empty() || !padded_frame_indices.len().is_multiple_of(t_p) {
+        return Err(Error::Config(format!(
+            "preprocess_video_frames padded_frame_indices len {} must be a positive multiple of temporal_patch_size={t_p}",
+            padded_frame_indices.len()
+        )));
+    }
+    let first = frames.get(padded_frame_indices[0]).ok_or_else(|| {
+        Error::Config(format!(
+            "preprocess_video_frames index {} out of range for {} frames",
+            padded_frame_indices[0],
+            frames.len()
+        ))
+    })?;
+    let width = first.width as usize;
+    let height = first.height as usize;
+    let step = p * m;
+    if width == 0 || height == 0 || !width.is_multiple_of(step) || !height.is_multiple_of(step) {
+        return Err(Error::Config(format!(
+            "video frame dimensions ({width}x{height}) must be non-zero multiples of {step}"
+        )));
+    }
+    for &fi in padded_frame_indices {
+        let f = frames.get(fi).ok_or_else(|| {
+            Error::Config(format!(
+                "preprocess_video_frames index {fi} out of range for {} frames",
+                frames.len()
+            ))
+        })?;
+        if f.width as usize != width || f.height as usize != height || f.rgb.len() != width * height * 3 {
+            return Err(Error::Config(format!(
+                "video frame #{fi} ({}x{}, {} bytes) does not match first frame ({width}x{height})",
+                f.width,
+                f.height,
+                f.rgb.len()
+            )));
+        }
+    }
+
+    let grid_t = padded_frame_indices.len() / t_p;
+    let grid_h = height / p;
+    let grid_w = width / p;
+    let hm = grid_h / m;
+    let wm = grid_w / m;
+    let total_patches = grid_t * grid_h * grid_w;
+    let patch_dim = cfg.patch_in_features();
+    let mut patch_values = Vec::with_capacity(total_patches * patch_dim);
+
+    for gt in 0..grid_t {
+        let group = &padded_frame_indices[gt * t_p..(gt + 1) * t_p];
+        for bh in 0..hm {
+            for bw in 0..wm {
+                for mh in 0..m {
+                    for mw in 0..m {
+                        let py0 = (bh * m + mh) * p;
+                        let px0 = (bw * m + mw) * p;
+                        for c in 0..cfg.in_channels {
+                            for &fi in group {
+                                let img = &frames[fi];
+                                for dy in 0..p {
+                                    let y = py0 + dy;
+                                    for dx in 0..p {
+                                        let x = px0 + dx;
+                                        let byte = img.rgb[(y * width + x) * 3 + c];
+                                        patch_values.push((f32::from(byte) / 255.0 - 0.5) / 0.5);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PreprocessedVisionBatch {
+        patch_batch: VisionPatchBatch {
+            patch_values,
+            grid_thw: vec![(grid_t, grid_h, grid_w)],
+        },
+        merged_grids: vec![(grid_t, hm, wm)],
+        total_patches,
+    })
+}
+
+/// Bilinearly interpolate `[side * side, D]` learned vision positional embeddings into exact
+/// Qwen3-VL merge-ordered `[N_total, D]` FP32 vectors (`fast_pos_embed_interpolate`, matching
+/// `hidream-o1/src/vision.rs:123-214`).
+pub fn fast_pos_embed_interpolate(
+    pos_embed: &[f32],
+    num_grid_per_side: usize,
+    hidden_size: usize,
+    merge_size: usize,
+    grid_thw: &[(usize, usize, usize)],
+) -> Result<Vec<f32>> {
+    if num_grid_per_side == 0 || hidden_size == 0 || merge_size == 0 {
+        return Err(Error::Config(
+            "fast_pos_embed_interpolate requires positive grid_per_side, hidden_size, and merge_size".into(),
+        ));
+    }
+    let expected = num_grid_per_side * num_grid_per_side * hidden_size;
+    if pos_embed.len() != expected {
+        return Err(Error::Config(format!(
+            "fast_pos_embed_interpolate: pos_embed len {} != expected {expected}",
+            pos_embed.len()
+        )));
+    }
+    let total_patches: usize = grid_thw.iter().map(|&(t, h, w)| t * h * w).sum();
+    let mut out = vec![0.0_f32; total_patches * hidden_size];
+    let mut dst_tok = 0usize;
+    let max_idx = num_grid_per_side.saturating_sub(1);
+
+    let linspace = |n: usize| -> Vec<f64> {
+        if n <= 1 {
+            vec![0.0; n]
+        } else {
+            let step = (max_idx as f64) / ((n - 1) as f64);
+            (0..n).map(|i| (i as f64) * step).collect()
+        }
+    };
+
+    for &(t, h, w) in grid_thw {
+        if !h.is_multiple_of(merge_size) || !w.is_multiple_of(merge_size) {
+            return Err(Error::Config(format!(
+                "fast_pos_embed_interpolate: grid ({h}, {w}) not divisible by merge_size {merge_size}"
+            )));
+        }
+        let h_idxs = linspace(h);
+        let w_idxs = linspace(w);
+        let hm = h / merge_size;
+        let wm = w / merge_size;
+
+        let mut grid_emb = vec![0.0_f32; h * w * hidden_size];
+        for (r, &h_idx) in h_idxs.iter().enumerate().take(h) {
+            let hf = h_idx.floor() as usize;
+            let hc = (hf + 1).min(max_idx);
+            let dh = (h_idx - (hf as f64)) as f32;
+            let one_m_dh = 1.0 - dh;
+            for (c, &w_idx) in w_idxs.iter().enumerate().take(w) {
+                let wf = w_idx.floor() as usize;
+                let wc = (wf + 1).min(max_idx);
+                let dw = (w_idx - (wf as f64)) as f32;
+                let one_m_dw = 1.0 - dw;
+
+                let w00 = one_m_dh * one_m_dw;
+                let w01 = one_m_dh * dw;
+                let w10 = dh * one_m_dw;
+                let w11 = dh * dw;
+
+                let p00 = (hf * num_grid_per_side + wf) * hidden_size;
+                let p01 = (hf * num_grid_per_side + wc) * hidden_size;
+                let p10 = (hc * num_grid_per_side + wf) * hidden_size;
+                let p11 = (hc * num_grid_per_side + wc) * hidden_size;
+                let dst = (r * w + c) * hidden_size;
+                for d in 0..hidden_size {
+                    grid_emb[dst + d] = w00 * pos_embed[p00 + d]
+                        + w01 * pos_embed[p01 + d]
+                        + w10 * pos_embed[p10 + d]
+                        + w11 * pos_embed[p11 + d];
+                }
+            }
+        }
+
+        for _ti in 0..t {
+            for bh in 0..hm {
+                for bw in 0..wm {
+                    for mh in 0..merge_size {
+                        for mw in 0..merge_size {
+                            let r = bh * merge_size + mh;
+                            let c = bw * merge_size + mw;
+                            let src = (r * w + c) * hidden_size;
+                            let dst = dst_tok * hidden_size;
+                            out[dst..dst + hidden_size]
+                                .copy_from_slice(&grid_emb[src..src + hidden_size]);
+                            dst_tok += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Build 2D vision RoPE `(cos, sin)` FP32 tables of shape `[N_total, head_dim / 2]` for
+/// `RopeLayout::SplitHalf` (`Qwen3VLVisionModel.rot_pos_emb`, matching `hidream-o1/src/vision.rs:218-261`).
+pub fn build_vision_2d_rope_cos_sin(
+    cfg: &VisionTowerConfig,
+    grid_thw: &[(usize, usize, usize)],
+    rope_theta: f64,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    if cfg.num_heads == 0 || !cfg.hidden_size.is_multiple_of(cfg.num_heads) {
+        return Err(Error::Config(format!(
+            "build_vision_2d_rope_cos_sin invalid head geometry: hidden={}, heads={}",
+            cfg.hidden_size, cfg.num_heads
+        )));
+    }
+    let head_dim = cfg.hidden_size / cfg.num_heads;
+    if head_dim < 4 || !head_dim.is_multiple_of(4) {
+        return Err(Error::Config(format!(
+            "build_vision_2d_rope_cos_sin requires head_dim divisible by 4, got {head_dim}"
+        )));
+    }
+    let half = head_dim / 2;
+    let axis_freqs = half / 2;
+    let inv: Vec<f64> = (0..axis_freqs)
+        .map(|i| 1.0 / rope_theta.powf((2 * i) as f64 / (half as f64)))
+        .collect();
+
+    let total_patches: usize = grid_thw.iter().map(|&(t, h, w)| t * h * w).sum();
+    let mut cos_out = Vec::with_capacity(total_patches * half);
+    let mut sin_out = Vec::with_capacity(total_patches * half);
+    let m = cfg.spatial_merge_size;
+
+    for &(t, h, w) in grid_thw {
+        if m == 0 || !h.is_multiple_of(m) || !w.is_multiple_of(m) {
+            return Err(Error::Config(format!(
+                "build_vision_2d_rope_cos_sin grid ({t},{h},{w}) not divisible by merge_size={m}"
+            )));
+        }
+        let hm = h / m;
+        let wm = w / m;
+        for _ti in 0..t {
+            for bh in 0..hm {
+                for bw in 0..wm {
+                    for mh in 0..m {
+                        for mw in 0..m {
+                            let row = (bh * m + mh) as f64;
+                            let col = (bw * m + mw) as f64;
+                            for &f in &inv {
+                                let a = row * f;
+                                cos_out.push(a.cos() as f32);
+                                sin_out.push(a.sin() as f32);
+                            }
+                            for &f in &inv {
+                                let a = col * f;
+                                cos_out.push(a.cos() as f32);
+                                sin_out.push(a.sin() as f32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((cos_out, sin_out))
+}
+
+/// Build exact 3D M-RoPE / IMROPE `[pos_t, pos_h, pos_w]` coordinates for mixed text + image +
+/// video sequences containing `<|image_pad|>` and/or `<|video_pad|>` spans aligned to post-merge
+/// `(grid_t, grid_h, grid_w)` grids.
+pub fn build_multimodal_mrope_positions(
+    token_ids: &[u32],
+    image_pad_id: Option<u32>,
+    video_pad_id: Option<u32>,
+    merged_grids: &[(usize, usize, usize)],
+) -> Result<[Vec<i64>; 3]> {
+    let seq_len = token_ids.len();
+    if merged_grids.is_empty() || (image_pad_id.is_none() && video_pad_id.is_none()) {
+        let ramp: Vec<i64> = (0..seq_len as i64).collect();
+        return Ok([ramp.clone(), ramp.clone(), ramp]);
+    }
+
+    let is_vis_pad = |tok: u32| -> bool {
+        image_pad_id.is_some_and(|id| tok == id) || video_pad_id.is_some_and(|id| tok == id)
+    };
+
+    let mut pos_t = Vec::with_capacity(seq_len);
+    let mut pos_h = Vec::with_capacity(seq_len);
+    let mut pos_w = Vec::with_capacity(seq_len);
+
+    let mut cur_idx = 0usize;
+    let mut grid_idx = 0usize;
+    let mut next_pos = 0i64;
+
+    while cur_idx < seq_len {
+        if is_vis_pad(token_ids[cur_idx]) && grid_idx < merged_grids.len() {
+            let pad_tok = token_ids[cur_idx];
+            let (gt, gh, gw) = merged_grids[grid_idx];
+            let n_vis = gt * gh * gw;
+            if n_vis == 0
+                || cur_idx + n_vis > seq_len
+                || !token_ids[cur_idx..cur_idx + n_vis]
+                    .iter()
+                    .all(|&id| id == pad_tok)
+            {
+                return Err(Error::Config(format!(
+                    "M-RoPE multimodal grid #{grid_idx} ({gt}x{gh}x{gw}={n_vis}) does not match contiguous vision pad run at offset {cur_idx}"
+                )));
+            }
+            for t in 0..gt {
+                for h in 0..gh {
+                    for w in 0..gw {
+                        pos_t.push(next_pos + t as i64);
+                        pos_h.push(next_pos + h as i64);
+                        pos_w.push(next_pos + w as i64);
+                    }
+                }
+            }
+            let span = gt.max(gh).max(gw) as i64;
+            next_pos += span;
+            cur_idx += n_vis;
+            grid_idx += 1;
+        } else {
+            pos_t.push(next_pos);
+            pos_h.push(next_pos);
+            pos_w.push(next_pos);
+            next_pos += 1;
+            cur_idx += 1;
+        }
+    }
+
+    if grid_idx != merged_grids.len() {
+        return Err(Error::Config(format!(
+            "M-RoPE multimodal consumed {grid_idx} vision grids, expected {}",
+            merged_grids.len()
+        )));
+    }
+    Ok([pos_t, pos_h, pos_w])
+}
+
+/// Assemble a validated [`VisionPrefillInjection`] (scatter indices + exact 3D M-RoPE coordinates)
+/// from `token_ids` and a [`VisionEncodeOutput`].
+pub fn build_vision_prefill_injection(
+    token_ids: &[u32],
+    image_pad_id: Option<u32>,
+    video_pad_id: Option<u32>,
+    vis_out: VisionEncodeOutput,
+) -> Result<VisionPrefillInjection> {
+    let image_pad_indices: Vec<usize> = token_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &tok)| {
+            let matched = image_pad_id.is_some_and(|id| tok == id)
+                || video_pad_id.is_some_and(|id| tok == id);
+            matched.then_some(i)
+        })
+        .collect();
+    let expected_rows = vis_out.visual_embeds.dim(0)?;
+    if image_pad_indices.len() != expected_rows {
+        return Err(Error::Config(format!(
+            "build_vision_prefill_injection: found {} vision pad tokens in sequence, expected {expected_rows}",
+            image_pad_indices.len()
+        )));
+    }
+    let mrope_positions = build_multimodal_mrope_positions(
+        token_ids,
+        image_pad_id,
+        video_pad_id,
+        &vis_out.merged_grids,
+    )?;
+    Ok(VisionPrefillInjection {
+        visual_embeds: vis_out.visual_embeds,
+        merged_grids: vis_out.merged_grids,
+        image_pad_indices,
+        mrope_positions: Some(mrope_positions),
+        deepstack_features: vis_out.deepstack_features,
+    })
+}
+
 /// Pre-merged patch tensor input for [`VisionTower::encode_vision`].
 #[derive(Debug, Clone)]
 pub struct VisionPatchBatch {
@@ -226,20 +914,36 @@ impl VisionTower for QwenVisionTower {
         let x_in = strassen::nn::to_dtype(ctx, &x_f32, DType::Bf16)?;
         let mut h = self.patch_embed.forward(ctx, &x_in)?;
 
-        // Add learned 2D position embeddings (modulo table rows for arbitrary grid sizes).
+        // Add learned 2D position embeddings using exact Qwen3-VL bilinear interpolation whenever
+        // `num_position_embeddings` forms a square `side * side` grid; fallback to modulo indexing.
         let pos_table = ctx.to_host_f32(self.pos_embed.as_tensor())?;
         let d = self.config.hidden_size;
         let n_pos = self.config.num_position_embeddings.max(1);
-        let mut pos_add = vec![0.0_f32; total_patches * d];
-        for tok in 0..total_patches {
-            let src = (tok % n_pos) * d;
-            pos_add[tok * d..(tok + 1) * d].copy_from_slice(&pos_table[src..src + d]);
-        }
+        let side = (n_pos as f64).sqrt().round() as usize;
+        let pos_add = if side > 0 && side * side == n_pos && pos_table.len() == n_pos * d {
+            fast_pos_embed_interpolate(&pos_table, side, d, m, &batch.grid_thw)?
+        } else {
+            let mut fallback = vec![0.0_f32; total_patches * d];
+            for tok in 0..total_patches {
+                let src = (tok % n_pos) * d;
+                fallback[tok * d..(tok + 1) * d].copy_from_slice(&pos_table[src..src + d]);
+            }
+            fallback
+        };
         let pos_t = strassen::nn::to_dtype(ctx, &ctx.from_host_f32(&pos_add, [total_patches, d])?, h.dtype())?;
         add_in_place(ctx, &mut h, &pos_t)?;
 
         let head_dim = self.config.hidden_size / self.config.num_heads;
-        let rope = RopeTable::from_1d(ctx, total_patches, head_dim, 10_000.0, RopeLayout::SplitHalf)?;
+        let rope = if head_dim >= 4 && head_dim.is_multiple_of(4) {
+            let (cos_vals, sin_vals) =
+                build_vision_2d_rope_cos_sin(&self.config, &batch.grid_thw, 10_000.0)?;
+            let half = head_dim / 2;
+            let cos = ctx.from_host_f32(&cos_vals, [total_patches, half])?;
+            let sin = ctx.from_host_f32(&sin_vals, [total_patches, half])?;
+            RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)?
+        } else {
+            RopeTable::from_1d(ctx, total_patches, head_dim, 10_000.0, RopeLayout::SplitHalf)?
+        };
 
         let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
         for (idx, blk) in self.blocks.iter().enumerate() {
@@ -287,5 +991,151 @@ impl VisionTower for QwenVisionTower {
             deepstack_features,
             merged_grids,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_vision_cfg() -> VisionTowerConfig {
+        VisionTowerConfig {
+            in_channels: 3,
+            patch_size: 2,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            hidden_size: 8,
+            out_hidden_size: 16,
+            depth: 1,
+            num_heads: 2,
+            intermediate_size: 16,
+            num_position_embeddings: 16,
+            deepstack_visual_indexes: vec![],
+        }
+    }
+
+    #[test]
+    fn still_image_preprocessing_duplicates_temporally_at_grid_t_1() {
+        let cfg = tiny_vision_cfg();
+        // 4x4 image with patch=2, merge=2 -> grid_t=1, grid_h=2, grid_w=2 -> 4 patches, 1 merged token.
+        let mut rgb = Vec::with_capacity(4 * 4 * 3);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgb.push(y * 50); // R
+                rgb.push(x * 60); // G
+                rgb.push((x + y) * 30); // B
+            }
+        }
+        let img = VisionRgbImage::new(4, 4, rgb).unwrap();
+        let batch = preprocess_still_images(&[img], &cfg).unwrap();
+        assert_eq!(batch.patch_batch.grid_thw, vec![(1, 2, 2)]);
+        assert_eq!(batch.merged_grids, vec![(1, 1, 1)]);
+        assert_eq!(batch.total_patches, 4);
+
+        let patch_dim = cfg.patch_in_features(); // 3 * 2 * 2 * 2 = 24
+        assert_eq!(batch.patch_batch.patch_values.len(), 4 * patch_dim);
+        // Verify temporal duplication: for each patch and each channel, t=0 and t=1 slices are identical.
+        let spatial_per_t = cfg.patch_size * cfg.patch_size; // 4
+        let per_channel = cfg.temporal_patch_size * spatial_per_t; // 8
+        for patch_idx in 0..4 {
+            let patch = &batch.patch_batch.patch_values[patch_idx * patch_dim..(patch_idx + 1) * patch_dim];
+            for c in 0..3 {
+                let ch = &patch[c * per_channel..(c + 1) * per_channel];
+                assert_eq!(
+                    &ch[..spatial_per_t],
+                    &ch[spatial_per_t..2 * spatial_per_t],
+                    "still image patch {patch_idx} channel {c} must duplicate identically across temporal_patch_size=2"
+                );
+            }
+        }
+
+        // Non-multiple of patch_size * merge_size (=4) must fail loudly.
+        let bad = VisionRgbImage::new(6, 4, vec![0u8; 6 * 4 * 3]).unwrap();
+        assert!(preprocess_still_images(&[bad], &cfg).is_err());
+    }
+
+    #[test]
+    fn video_sampling_and_half_even_timestamps_match_qwen3vl_spec() {
+        // IEEE-754 round-half-to-even timestamp formatting (matching crates/llm/src/vision.rs:186-196).
+        assert_eq!(format_qwen3vl_timestamp(0.25), "<0.2 seconds>");
+        assert_eq!(format_qwen3vl_timestamp(1.25), "<1.2 seconds>");
+        assert_eq!(format_qwen3vl_timestamp(2.25), "<2.2 seconds>");
+        assert_eq!(format_qwen3vl_timestamp(0.75), "<0.8 seconds>");
+        assert_eq!(format_qwen3vl_timestamp(-0.0), "<0.0 seconds>");
+
+        // 24 fps -> 2 fps (stride = 12): 61 frames yields indices [0, 12, 24, 36, 48, 60] (6 frames = 3 pairs).
+        let sched = sample_video_condition_frames(61, 24.0, 2.0, 2).unwrap();
+        assert_eq!(sched.frame_indices, vec![0, 12, 24, 36, 48, 60]);
+        assert_eq!(sched.padded_frame_indices, vec![0, 12, 24, 36, 48, 60]);
+        let formatted: Vec<String> = sched
+            .block_timestamps
+            .iter()
+            .map(|&t| format_qwen3vl_timestamp(t))
+            .collect();
+        assert_eq!(
+            formatted,
+            vec!["<0.2 seconds>", "<1.2 seconds>", "<2.2 seconds>"]
+        );
+
+        // Odd sampled frame count (3 frames -> padded to 4 by repeating last frame & timestamp).
+        let odd = sample_video_condition_frames(25, 24.0, 2.0, 2).unwrap();
+        assert_eq!(odd.frame_indices, vec![0, 12, 24]);
+        assert_eq!(odd.padded_frame_indices, vec![0, 12, 24, 24]);
+        assert_eq!(odd.block_timestamps, vec![0.25, 1.0]);
+
+        // Too-short video rejected loudly.
+        assert!(sample_video_condition_frames(5, 24.0, 2.0, 2).is_err());
+
+        // Pre-sampled frames path with explicit timestamps.
+        let (padded, ts) =
+            video_block_timestamps_from_frames(3, 2.0, 2, Some(&[0.0, 0.5, 1.0])).unwrap();
+        assert_eq!(padded, vec![0, 1, 2, 2]);
+        assert_eq!(ts, vec![0.25, 1.0]);
+    }
+
+    #[test]
+    fn preprocess_video_frames_packs_distinct_temporal_pairs() {
+        let cfg = tiny_vision_cfg();
+        let f0 = VisionRgbImage::new(4, 4, vec![0u8; 4 * 4 * 3]).unwrap();
+        let f1 = VisionRgbImage::new(4, 4, vec![255u8; 4 * 4 * 3]).unwrap();
+        let batch = preprocess_video_frames(&[f0, f1], &[0, 1, 1, 0], &cfg).unwrap();
+        assert_eq!(batch.patch_batch.grid_thw, vec![(2, 2, 2)]);
+        assert_eq!(batch.merged_grids, vec![(2, 1, 1)]);
+        assert_eq!(batch.total_patches, 8);
+
+        let patch_dim = cfg.patch_in_features();
+        // First temporal group [f0=0 (-1.0), f1=255 (+1.0)]: t=0 is -1.0, t=1 is +1.0.
+        let p0 = &batch.patch_batch.patch_values[0..patch_dim];
+        assert_eq!(&p0[0..4], &[-1.0; 4]);
+        assert_eq!(&p0[4..8], &[1.0; 4]);
+        // Second temporal group [f1=255 (+1.0), f0=0 (-1.0)]: t=0 is +1.0, t=1 is -1.0.
+        let p4 = &batch.patch_batch.patch_values[4 * patch_dim..5 * patch_dim];
+        assert_eq!(&p4[0..4], &[1.0; 4]);
+        assert_eq!(&p4[4..8], &[-1.0; 4]);
+    }
+
+    #[test]
+    fn multimodal_mrope_positions_match_exact_3d_coordinates_for_image_and_video() {
+        // Sequence: [text=1, img_pad x4 (grid 1x2x2), text=2, vid_pad x2 (grid 2x1x1), text=3]
+        let tokens = [1u32, 99, 99, 99, 99, 2, 100, 100, 3];
+        let grids = [(1usize, 2usize, 2usize), (2usize, 1usize, 1usize)];
+        let pos = build_multimodal_mrope_positions(&tokens, Some(99), Some(100), &grids).unwrap();
+
+        // text@0 -> (0,0,0), next=1
+        // img (1x2x2) -> t=[1,1,1,1], h=[1,1,2,2], w=[1,2,1,2], span=max(1,2,2)=2 -> next=3
+        // text@5 -> (3,3,3), next=4
+        // vid (2x1x1) -> t=[4,5], h=[4,4], w=[4,4], span=max(2,1,1)=2 -> next=6
+        // text@8 -> (6,6,6)
+        assert_eq!(pos[0], vec![0, 1, 1, 1, 1, 3, 4, 5, 6]);
+        assert_eq!(pos[1], vec![0, 1, 1, 2, 2, 3, 4, 4, 6]);
+        assert_eq!(pos[2], vec![0, 1, 2, 1, 2, 3, 4, 4, 6]);
+    }
+
+    #[test]
+    fn fast_pos_embed_interpolate_preserves_exact_corners() {
+        // 2x2 grid, D=1: values [1.0, 2.0; 3.0, 4.0], interpolated onto 2x2 grid with merge=2.
+        let table = [1.0_f32, 2.0, 3.0, 4.0];
+        let out = fast_pos_embed_interpolate(&table, 2, 1, 2, &[(1, 2, 2)]).unwrap();
+        assert_eq!(out, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }
