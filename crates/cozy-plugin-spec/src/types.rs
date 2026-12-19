@@ -6,7 +6,9 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::SchemaError;
-use crate::spec::{CanvasPolicy, DefaultValue, FieldConstraint, FieldType, InputFieldSpec};
+use crate::spec::{
+    CanvasPolicy, DefaultValue, FieldConstraint, FieldType, FieldWire, InputFieldSpec,
+};
 use crate::traits::FlattenInputs;
 
 /// Kind of media carried by a staged input reference.
@@ -612,8 +614,13 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         doc: "Explicit output width in pixels (must be paired with height).",
         ty: FieldType::U64,
         required: false,
+        wire: FieldWire::Optional,
         default: Some(DefaultValue::Null),
         constraints: &[FieldConstraint::RangeI64 { min: 1, max: 16384 }],
+        advanced: false,
+        hidden: false,
+        type_json: None,
+        extra_json: None,
     },
     InputFieldSpec {
         name: "height",
@@ -621,8 +628,13 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         doc: "Explicit output height in pixels (must be paired with width).",
         ty: FieldType::U64,
         required: false,
+        wire: FieldWire::Optional,
         default: Some(DefaultValue::Null),
         constraints: &[FieldConstraint::RangeI64 { min: 1, max: 16384 }],
+        advanced: false,
+        hidden: false,
+        type_json: None,
+        extra_json: None,
     },
     InputFieldSpec {
         name: "aspect_ratio",
@@ -630,8 +642,13 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         doc: "Target aspect ratio (`W:H`, e.g. `16:9`).",
         ty: FieldType::AspectRatio,
         required: false,
+        wire: FieldWire::Optional,
         default: Some(DefaultValue::Null),
         constraints: &[],
+        advanced: false,
+        hidden: false,
+        type_json: None,
+        extra_json: None,
     },
     InputFieldSpec {
         name: "megapixels",
@@ -639,8 +656,13 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         doc: "Target pixel budget in megapixels.",
         ty: FieldType::F64,
         required: false,
+        wire: FieldWire::Optional,
         default: Some(DefaultValue::Null),
         constraints: &[],
+        advanced: false,
+        hidden: false,
+        type_json: None,
+        extra_json: None,
     },
 ];
 

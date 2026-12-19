@@ -114,6 +114,7 @@ const FLUX3_KLEIN_SLOTS: &[SlotSpec] = &[
         required: true,
         lora_target: Some("transformer"),
         default_ref: Some("black-forest-labs/flux-3-klein-base@0.1.0"),
+        ..SlotSpec::EMPTY
     },
     SlotSpec {
         name: "text_encoder",
@@ -121,6 +122,7 @@ const FLUX3_KLEIN_SLOTS: &[SlotSpec] = &[
         required: true,
         lora_target: None,
         default_ref: Some("dreamfast/qwen3-vl-4b-heretic-klein@0.2.0"),
+        ..SlotSpec::EMPTY
     },
     SlotSpec {
         name: "expander",
@@ -128,6 +130,7 @@ const FLUX3_KLEIN_SLOTS: &[SlotSpec] = &[
         required: false,
         lora_target: None,
         default_ref: Some("black-forest-labs/flux-3-klein-upsampler@0.2.0"),
+        ..SlotSpec::EMPTY
     },
 ];
 
@@ -148,6 +151,8 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
     title: "FLUX.3 Klein",
     summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base.",
     runtime: RuntimeKind::Strassen,
+    family: "",
+    application: "flux_3_klein:app",
     entrypoints: FLUX3_KLEIN_ENTRYPOINTS,
     slots: FLUX3_KLEIN_SLOTS,
     parallel_degrees: &[1, 2],
@@ -171,6 +176,8 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
         }),
         supports_negative: true,
     },
+    prompting_profiles: &[],
+    recipes: &[],
     retired_fields: FLUX3_KLEIN_RETIRED,
 };
 

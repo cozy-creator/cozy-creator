@@ -1,10 +1,13 @@
-//! Embedded canonical `cozy.package.interface/1` manifests for Cozy's built-in Strassen and LLM
-//! packages.
+//! Built-in `cozy.package/1` manifests projected directly from [`cozy_model_catalog::CATALOG`]
+//! (`cr-402` S3).
 //!
-//! These manifests live in `api` so `cli`, `calcifer`, `engine`, and `cozy-runtime` share one
-//! lightweight source of truth (and `cozy-runtime` enforces 1:1 parity with `ModelFamily` in its
-//! tests and falls back to these manifests when running built-in packages offline).
+//! Every built-in Strassen and native LLM package declares its typed input/output/slot/prompting
+//! contract once in pure Rust inside `crates/cozy-model-catalog`. This module projects those
+//! specs directly for `api`, `cli`, `calcifer`, `engine`, `cozy-runtime`, and `cozy-eval` with
+//! zero static JSON copies.
 
+use cozy_model_catalog::CATALOG;
+use cozy_plugin_spec::{ModelSpec, RuntimeKind};
 use serde_json::Value;
 
 use crate::{
@@ -35,18 +38,18 @@ impl BuiltinRuntime {
     }
 }
 
-/// One built-in package shipped natively with Cozy.
+/// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
 #[derive(Clone, Copy, Debug)]
 pub struct BuiltinPackage {
     /// Canonical Hub package name (`_/flux-2`).
     pub package: &'static str,
     /// Additional accepted package names / legacy spellings (`_/flux-3-klein`, `_/upscale-dat2`).
     pub aliases: &'static [&'static str],
-    /// Canonical release version of the embedded `cozy.package.interface/1` manifest.
+    /// Canonical release version of the `cozy.package/1` manifest.
     pub release: &'static str,
     /// Monotonic card revision within `release` used to break ties against equal-version Hub cards.
     pub revision: u64,
-    /// RFC 3339 UTC timestamp when this embedded manifest was last updated (tie-breaker after `revision`).
+    /// RFC 3339 UTC timestamp when this manifest was last updated (tie-breaker after `revision`).
     pub updated_at: &'static str,
     /// Application entrypoint (`module:app`) passed in `executor_api::Start.application`.
     pub application: &'static str,
@@ -56,8 +59,31 @@ pub struct BuiltinPackage {
     pub runtime: BuiltinRuntime,
     /// Matching `cozy_runtime::ModelFamily` kebab-case name, when backed by a Strassen family.
     pub model_family: Option<&'static str>,
-    /// Embedded canonical `cozy.package.interface/1` JSON document.
-    pub interface_json: &'static str,
+    /// Single-source-of-truth [`ModelSpec`] from [`cozy_model_catalog::CATALOG`].
+    pub spec: &'static ModelSpec,
+}
+
+const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
+    let runtime = match spec.runtime {
+        RuntimeKind::Strassen => BuiltinRuntime::Strassen,
+        RuntimeKind::NativeLlm => BuiltinRuntime::Llm,
+    };
+    let model_family = match spec.runtime {
+        RuntimeKind::Strassen => Some(spec.family),
+        RuntimeKind::NativeLlm => None,
+    };
+    BuiltinPackage {
+        package: spec.id,
+        aliases: spec.aliases,
+        release: spec.release,
+        revision: spec.revision,
+        updated_at: spec.updated_at,
+        application: spec.application,
+        summary: spec.summary,
+        runtime,
+        model_family,
+        spec,
+    }
 }
 
 impl BuiltinPackage {
@@ -74,17 +100,16 @@ impl BuiltinPackage {
         tool::title(&self.shown(), self.summary)
     }
 
-    /// Parse the embedded `cozy.package.interface/1` JSON into a `serde_json::Value`.
+    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`].
     pub fn interface_value(&self) -> Value {
-        serde_json::from_str(self.interface_json)
-            .expect("embedded built-in package interface is valid JSON")
+        self.spec.to_package_manifest_json()
     }
 
-    /// Parse the embedded `cozy.package.interface/1` JSON into a typed [`Interface`].
+    /// Parse the projected `cozy.package/1` JSON into a typed [`Interface`].
     pub fn interface(&self) -> Interface {
         let value = self.interface_value();
         Interface::parse(&value)
-            .expect("embedded built-in package interface parses cleanly")
+            .expect("projected built-in package manifest parses cleanly")
     }
 
     /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
@@ -99,338 +124,19 @@ impl BuiltinPackage {
     }
 }
 
+const BUILTINS_LEN: usize = CATALOG.len();
+const BUILTINS_ARRAY: [BuiltinPackage; BUILTINS_LEN] = {
+    let mut out = [project_spec(CATALOG[0]); BUILTINS_LEN];
+    let mut i = 1;
+    while i < BUILTINS_LEN {
+        out[i] = project_spec(CATALOG[i]);
+        i += 1;
+    }
+    out
+};
+
 /// All built-in Strassen and native LLM packages bundled with Cozy.
-pub const BUILTINS: &[BuiltinPackage] = &[
-    BuiltinPackage {
-        package: "_/anima",
-        aliases: &[],
-        release: "0.13.1",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "anima:app",
-        summary: "Anima anime images for Cozy: text, pictures and control maps",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("anima"),
-        interface_json: include_str!("../builtins/anima.json"),
-    },
-    BuiltinPackage {
-        package: "_/birefnet",
-        aliases: &[],
-        release: "0.10.1",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "birefnet:app",
-        summary: "BiRefNet background removal for supplied character references",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("bi-ref-net"),
-        interface_json: include_str!("../builtins/birefnet.json"),
-    },
-    BuiltinPackage {
-        package: "_/face-identity",
-        aliases: &[
-            "_/face-detailer",
-            "_/face-swap",
-            "_/refine-faces",
-            "_/swap-face",
-        ],
-        release: "0.1.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "face_identity:app",
-        summary: "Multi-face detailer refinement and identity lock for images",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("face-identity"),
-        interface_json: include_str!("../builtins/face-identity.json"),
-    },
-    BuiltinPackage {
-        package: "_/fibo-2",
-        aliases: &[],
-        release: "0.12.2",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "fibo_2:app",
-        summary: "Cozy text-to-image and image editing with Bria Fibo 2.0, Dev and Edit Turbo",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("fibo-2"),
-        interface_json: include_str!("../builtins/fibo-2.json"),
-    },
-    BuiltinPackage {
-        package: "_/flux-2",
-        aliases: &["_/flux2", "_/flux-2-klein", "_/flux.2-klein"],
-        release: "0.13.2",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "flux_2:app",
-        summary: "Cozy text-to-image and reference editing with FLUX.2 Klein (9B default, 4B selectable)",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("flux2"),
-        interface_json: include_str!("../builtins/flux-2.json"),
-    },
-    BuiltinPackage {
-        package: "_/flux.3-klein",
-        aliases: &["_/flux-3-klein", "_/flux3-klein"],
-        release: "0.13.2",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "flux_3_klein:app",
-        summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("flux3-klein"),
-        interface_json: include_str!("../builtins/flux.3-klein.json"),
-    },
-    BuiltinPackage {
-        package: "_/hidream-o1",
-        aliases: &["_/hidream_o1"],
-        release: "0.4.0",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "hidream_o1:app",
-        summary: "Cozy text-to-image and reference editing with HiDream-O1-Image, full and Dev",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("hidream-o1"),
-        interface_json: include_str!("../builtins/hidream-o1.json"),
-    },
-    BuiltinPackage {
-        package: "_/hunyuan-image-3",
-        aliases: &["_/hunyuan-image3"],
-        release: "0.13.2",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "hunyuan_image_3:app",
-        summary: "Tencent HunyuanImage 3.0 Instruct & Distil: 83B MoE think-and-paint text-to-image and multi-picture editing",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("hunyuan-image-3"),
-        interface_json: include_str!("../builtins/hunyuan-image-3.json"),
-    },
-    BuiltinPackage {
-        package: "_/hy-nomas",
-        aliases: &["_/hynomas"],
-        release: "0.1.0",
-        revision: 2,
-        updated_at: "2026-12-18T00:00:00Z",
-        application: "hy_nomas:app",
-        summary: "Hy-Nomas 8.5B interactive multi-turn world model (720p 24fps, SE(3) camera control, PixelUMM default + optional DC-AE-V)",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("hy-nomas"),
-        interface_json: include_str!("../builtins/hy-nomas.json"),
-    },
-    BuiltinPackage {
-        package: "_/ideogram-4-6",
-        aliases: &["_/ideogram-4.6", "_/ideogram46"],
-        release: "0.1.0",
-        revision: 3,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "ideogram_4_6:app",
-        summary: "Cozy text-to-image and multi-reference editing with Ideogram 4.6 dev (12-step CFG-free + Snapback)",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("ideogram-4-6"),
-        interface_json: include_str!("../builtins/ideogram-4-6.json"),
-    },
-    BuiltinPackage {
-        package: "_/kandinsky-6",
-        aliases: &["_/kandinsky6", "_/kandinsky-6.0"],
-        release: "0.1.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "kandinsky_6:app",
-        summary: "Kandinsky 6.0 native 44.1 kHz audio and video generation, image-to-video, and lip-sync (Lite 3B and Pro 29B)",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("kandinsky-6"),
-        interface_json: include_str!("../builtins/kandinsky-6.json"),
-    },
-    BuiltinPackage {
-        package: "_/krea-2",
-        aliases: &["_/krea2"],
-        release: "0.12.2",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "krea_2:app",
-        summary: "Cozy Krea 2: Raw and Turbo, text to image, and through its community adapters edits, image-to-image and control maps",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("krea2"),
-        interface_json: include_str!("../builtins/krea-2.json"),
-    },
-    BuiltinPackage {
-        package: "_/ltx-2.5",
-        aliases: &["_/ltx-2-5", "_/ltx25"],
-        release: "0.4.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "ltx_2_5:app",
-        summary: "LTX-2.5 synchronized video and audio from text or a first frame, a take continued, and a range of a take redone",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("ltx25"),
-        interface_json: include_str!("../builtins/ltx-2.5.json"),
-    },
-    BuiltinPackage {
-        package: "_/minimax-h3",
-        aliases: &["_/minimax_h3", "_/minimaxh3"],
-        release: "0.17.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "h3:app",
-        summary: "MiniMax H3 video with sound: a shot of any length, an edit of a plate, and its upscale",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("minimax-h3"),
-        interface_json: include_str!("../builtins/minimax-h3.json"),
-    },
-    BuiltinPackage {
-        package: "_/minimax-h3-image",
-        aliases: &[],
-        release: "0.3.0",
-        revision: 2,
-        updated_at: "2026-12-18T00:00:00Z",
-        application: "minimax_h3_image:app",
-        summary: "MiniMax-H3-Image, MiniMax's image model: text to image, or an edit of up to 16 pictures, at 4 MP (up to 20 MP) in 6 steps",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("minimax-h3-image"),
-        interface_json: include_str!("../builtins/minimax-h3-image.json"),
-    },
-    BuiltinPackage {
-        package: "_/moss-image",
-        aliases: &[],
-        release: "0.14.0",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "moss_image:app",
-        summary: "Cozy text-to-image with MOSS-Image (OpenMOSS): layout boxes for objects and rendered text",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("moss-image"),
-        interface_json: include_str!("../builtins/moss-image.json"),
-    },
-    BuiltinPackage {
-        package: "_/orbit",
-        aliases: &[],
-        release: "0.6.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "orbit:app",
-        summary: "Orbit: a picture's subject seen from all the way round, one clockwise camera turn by MiniMax H3 and ORB360",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("minimax-h3"),
-        interface_json: include_str!("../builtins/orbit.json"),
-    },
-    BuiltinPackage {
-        package: "_/p-h3-image",
-        aliases: &["_/ph3-image"],
-        release: "0.6.1",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "p_h3_image:app",
-        summary: "P-H3-Image, Pruna AI's image model: text to image, or an edit of up to 8 pictures, at 8 MP in 8 steps",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("p-h3-image"),
-        interface_json: include_str!("../builtins/p-h3-image.json"),
-    },
-    BuiltinPackage {
-        package: "_/qwen-image-2",
-        aliases: &["_/qwen-image2"],
-        release: "0.17.0",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "qwen_image_2:app",
-        summary: "Cozy image generation and reference editing with Qwen Image 2.1",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("qwen-image-2"),
-        interface_json: include_str!("../builtins/qwen-image-2.json"),
-    },
-    BuiltinPackage {
-        package: "_/relayvsr",
-        aliases: &["_/relay-vsr"],
-        release: "0.4.1",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "relayvsr:app",
-        summary: "RelayVSR streaming 4x video upscaling",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("relay-vsr"),
-        interface_json: include_str!("../builtins/relayvsr.json"),
-    },
-    BuiltinPackage {
-        package: "_/rmbg-3",
-        aliases: &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"],
-        release: "0.1.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "rmbg_3:app",
-        summary: "Bria RMBG 3.0 generative soft alpha matting on Fibo 2.0 + FLUX.2 VAE",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("fibo-2"),
-        interface_json: include_str!("../builtins/rmbg-3.json"),
-    },
-    BuiltinPackage {
-        package: "_/sdxl",
-        aliases: &["_/stable-diffusion-xl"],
-        release: "0.16.0",
-        revision: 2,
-        updated_at: "2026-12-18T11:00:00Z",
-        application: "sdxl:app",
-        summary: "Stable Diffusion XL text-to-image",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("sdxl"),
-        interface_json: include_str!("../builtins/sdxl.json"),
-    },
-    BuiltinPackage {
-        package: "_/upscale-models",
-        aliases: &["_/upscale-dat2"],
-        release: "0.1.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "upscale_models:app",
-        summary: "Dedicated upscale networks (spandrel's architectures) for pictures",
-        runtime: BuiltinRuntime::Strassen,
-        model_family: Some("upscale-dat2"),
-        interface_json: include_str!("../builtins/upscale-models.json"),
-    },
-    BuiltinPackage {
-        package: "_/qwen3",
-        aliases: &[],
-        release: "0.3.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "qwen3:app",
-        summary: "Qwen3: single-turn questions about text, images and videos, on any Qwen3.5, 3.6 or 3.8 checkpoint",
-        runtime: BuiltinRuntime::Llm,
-        model_family: None,
-        interface_json: include_str!("../builtins/qwen3.json"),
-    },
-    BuiltinPackage {
-        package: "_/qwen3.5",
-        aliases: &[],
-        release: "0.9.0",
-        revision: 2,
-        updated_at: "2026-12-18T00:00:00Z",
-        application: "qwen3_5:app",
-        summary: "Qwen3.5: single-turn questions about text, images and videos",
-        runtime: BuiltinRuntime::Llm,
-        model_family: None,
-        interface_json: include_str!("../builtins/qwen3.5.json"),
-    },
-    BuiltinPackage {
-        package: "_/qwen3.6",
-        aliases: &[],
-        release: "0.8.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
-        application: "qwen3_6:app",
-        summary: "Qwen3.6: single-turn questions about text, images and videos",
-        runtime: BuiltinRuntime::Llm,
-        model_family: None,
-        interface_json: include_str!("../builtins/qwen3.6.json"),
-    },
-    BuiltinPackage {
-        package: "_/qwen4",
-        aliases: &["_/qwen-4"],
-        release: "0.1.0",
-        revision: 2,
-        updated_at: "2026-12-18T00:00:00Z",
-        application: "qwen4:app",
-        summary: "Qwen4: single-turn questions about text, images and videos with Qwen4-35B-A3B",
-        runtime: BuiltinRuntime::Llm,
-        model_family: None,
-        interface_json: include_str!("../builtins/qwen4.json"),
-    },
-];
+pub const BUILTINS: &[BuiltinPackage] = &BUILTINS_ARRAY;
 
 /// Every built-in Strassen and LLM package shipped with Cozy.
 pub fn all() -> &'static [BuiltinPackage] {
@@ -557,11 +263,24 @@ mod tests {
                 "{} application mismatch",
                 builtin.package
             );
+            crate::package_manifest::PackageManifest::validate_for_publish(&value)
+                .unwrap_or_else(|errs| {
+                    panic!(
+                        "{} failed strict cozy.package/1 publish validation: {errs:?}",
+                        builtin.package
+                    )
+                });
             let interface = builtin.interface();
             assert!(
                 !interface.callables.is_empty(),
                 "{} must expose callables",
                 builtin.package
+            );
+            assert!(
+                interface.unavailable.is_empty(),
+                "{} has unavailable callables: {:?}",
+                builtin.package,
+                interface.unavailable
             );
             let tools = builtin.tools();
             assert!(
@@ -639,18 +358,13 @@ mod tests {
     fn builtin_image_models_expose_owner_approved_default_megapixels() {
         let check_default = |pkg: &str, ep_name: &str, expected: serde_json::Value| {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
-            let parsed: serde_json::Value =
-                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
+            let parsed = builtin.interface_value();
             let ep = parsed["functions"]
                 .as_array()
-                .expect("entrypoints array")
+                .expect("functions array")
                 .iter()
                 .find(|e| e["name"] == ep_name)
                 .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
-            assert_eq!(
-                ep["invocable"]["defaults"]["request/megapixels"], expected,
-                "{pkg}/{ep_name} invocable default megapixels mismatch"
-            );
             let field = ep["request"]["fields"]
                 .as_array()
                 .expect("request fields")
@@ -660,14 +374,6 @@ mod tests {
             assert_eq!(
                 field["default"], expected,
                 "{pkg}/{ep_name} field default megapixels mismatch"
-            );
-            assert!(
-                ep["invocable"]["parameters"]
-                    .as_array()
-                    .expect("parameters array")
-                    .iter()
-                    .any(|p| p == "megapixels"),
-                "{pkg}/{ep_name} missing megapixels parameter"
             );
         };
 
@@ -708,9 +414,8 @@ mod tests {
     #[test]
     fn flux_2_builtin_declares_on_demand_turbo_lora_slot_gated_on_request_turbo() {
         let builtin = find("flux-2").expect("flux-2 builtin");
-        let parsed: serde_json::Value =
-            serde_json::from_str(builtin.interface_json).expect("valid flux-2.json");
-        let entrypoints = parsed["functions"].as_array().expect("entrypoints");
+        let parsed = builtin.interface_value();
+        let entrypoints = parsed["functions"].as_array().expect("functions");
         let image = entrypoints
             .iter()
             .find(|e| e["name"] == "image")
@@ -744,25 +449,13 @@ mod tests {
     #[test]
     fn sdxl_builtin_defaults_image_to_4mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
         let builtin = find("sdxl").expect("sdxl builtin");
-        let parsed: serde_json::Value =
-            serde_json::from_str(builtin.interface_json).expect("valid sdxl.json");
-        let entrypoints = parsed["functions"]
-            .as_array()
-            .expect("entrypoints array");
+        let parsed = builtin.interface_value();
+        let entrypoints = parsed["functions"].as_array().expect("functions array");
 
         let generate = entrypoints
             .iter()
             .find(|e| e["name"] == "generate")
             .expect("sdxl/generate entrypoint");
-        assert_eq!(generate["invocable"]["defaults"]["request/hidiffusion"], serde_json::Value::Null);
-        assert!(
-            generate["invocable"]["parameters"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p == "hidiffusion"),
-            "sdxl/generate missing hidiffusion parameter"
-        );
         let hi_field = generate["request"]["fields"]
             .as_array()
             .unwrap()
@@ -778,7 +471,6 @@ mod tests {
             .iter()
             .find(|e| e["name"] == "image")
             .expect("sdxl/image entrypoint");
-        assert_eq!(image["invocable"]["defaults"]["request/megapixels"], 4);
         let img_mp = image["request"]["fields"]
             .as_array()
             .unwrap()
@@ -792,7 +484,6 @@ mod tests {
             .iter()
             .find(|e| e["name"] == "upscale")
             .expect("sdxl/upscale entrypoint");
-        assert_eq!(upscale["invocable"]["defaults"]["request/megapixels"], 8);
         let up_mp = upscale["request"]["fields"]
             .as_array()
             .unwrap()
@@ -811,27 +502,17 @@ mod tests {
             ("ideogram-4-6", &["generate", "image"][..], "snapback"),
         ] {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
-            let parsed: serde_json::Value =
-                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
+            let parsed = builtin.interface_value();
+            assert!(
+                parsed["retired_fields"].get(retired_key).is_some(),
+                "{pkg} must declare retired_fields.{retired_key}"
+            );
+            let entrypoints = parsed["functions"].as_array().expect("functions array");
             for ep_name in eps {
                 let ep = entrypoints
                     .iter()
                     .find(|e| e["name"] == *ep_name)
                     .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
-                let default_key = format!("request/{retired_key}");
-                assert!(
-                    ep["invocable"]["defaults"].get(&default_key).is_none(),
-                    "{pkg}/{ep_name} must not expose retired default `{default_key}`"
-                );
-                assert!(
-                    !ep["invocable"]["parameters"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|p| p == retired_key),
-                    "{pkg}/{ep_name} must not expose retired parameter `{retired_key}`"
-                );
                 assert!(
                     !ep["request"]["fields"]
                         .as_array()
@@ -882,9 +563,8 @@ mod tests {
         assert!(swap.fields.iter().any(|f| f.field == "references"));
         assert!(swap.fields.iter().any(|f| f.field == "strength"));
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(builtin.interface_json).expect("valid face-identity.json");
-        let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
+        let parsed = builtin.interface_value();
+        let entrypoints = parsed["functions"].as_array().expect("functions array");
         assert_eq!(entrypoints.len(), 3);
         let extract_ep = entrypoints
             .iter()
@@ -899,12 +579,24 @@ mod tests {
             .iter()
             .find(|e| e["name"] == "refine_faces")
             .expect("refine_faces entrypoint");
-        assert_eq!(refine_ep["invocable"]["defaults"]["request/strength"], 0.45);
+        let refine_strength = refine_ep["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "strength")
+            .unwrap();
+        assert_eq!(refine_strength["default"], 0.45);
         let swap_ep = entrypoints
             .iter()
             .find(|e| e["name"] == "swap_face")
             .expect("swap_face entrypoint");
-        assert_eq!(swap_ep["invocable"]["defaults"]["request/strength"], 1.0);
+        let swap_strength = swap_ep["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "strength")
+            .unwrap();
+        assert_eq!(swap_strength["default"], 1.0);
     }
 
     #[test]
@@ -919,27 +611,13 @@ mod tests {
             ("fibo-2", &["generate", "generate_turbo", "image"][..]),
         ] {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
-            let parsed: serde_json::Value =
-                serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
+            let parsed = builtin.interface_value();
+            let entrypoints = parsed["functions"].as_array().expect("functions array");
             for ep_name in eps {
                 let ep = entrypoints
                     .iter()
                     .find(|e| e["name"] == *ep_name)
                     .unwrap_or_else(|| panic!("{pkg} missing entrypoint {ep_name}"));
-                assert_eq!(
-                    ep["invocable"]["defaults"]["request/edit_frame"],
-                    serde_json::Value::Null,
-                    "{pkg}/{ep_name} must default request/edit_frame to null"
-                );
-                assert!(
-                    ep["invocable"]["parameters"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|p| p == "edit_frame"),
-                    "{pkg}/{ep_name} missing edit_frame parameter"
-                );
                 let field = ep["request"]["fields"]
                     .as_array()
                     .unwrap()
@@ -984,7 +662,6 @@ mod tests {
     #[test]
     fn legacy_python_packages_are_not_builtins() {
         for legacy in [
-            // Both `hidream-o1` (#4320) and `hunyuan-image-3` (#4323) are now built-in Strassen packages.
             "ideogram-4",
             "qwen-image",
             "seedvr2",
@@ -1105,9 +782,6 @@ mod tests {
                         );
                     }
                 } else if builtin.package != "_/sdxl" {
-                    // Mixed Strassen DiT + cozy-llama text_encoder/prompt_upsampler checkpoints
-                    // must override every cozy-llama component to native ggml.q8_0/ggml.q4_k
-                    // while keeping Strassen transformer/connectors recipes intact.
                     let comps: HashSet<&str> = plan["components"]
                         .as_array()
                         .into_iter()
@@ -1140,7 +814,6 @@ mod tests {
             }
         }
 
-        // Pure Strassen DiT/UNet/native-CUDA recipes remain intact.
         for pkg in ["qwen3", "qwen3.5", "qwen3.6"] {
             let doc = find(pkg).expect("qwen builtin").interface_value();
             let lanes: HashSet<&str> = doc["recipes"]
@@ -1180,8 +853,7 @@ mod tests {
     #[test]
     fn force_bf16_components_are_not_quantized_in_builtin_recipes() {
         let ph3 = find("p-h3-image").expect("p-h3-image builtin");
-        let ph3_doc: serde_json::Value =
-            serde_json::from_str(ph3.interface_json).expect("valid p-h3-image.json");
+        let ph3_doc = ph3.interface_value();
         let ph3_gen = ph3_doc["functions"]
             .as_array()
             .unwrap()
@@ -1199,8 +871,7 @@ mod tests {
         assert_eq!(ph3_exp["components"], serde_json::json!(["prompt_upsampler"]));
 
         let f3 = find("flux.3-klein").expect("flux.3-klein builtin");
-        let f3_doc: serde_json::Value =
-            serde_json::from_str(f3.interface_json).expect("valid flux.3-klein.json");
+        let f3_doc = f3.interface_value();
         for ep_name in ["generate", "generate_turbo", "image"] {
             let ep = f3_doc["functions"]
                 .as_array()
@@ -1224,8 +895,7 @@ mod tests {
         }
 
         let k6 = find("kandinsky-6").expect("kandinsky-6 builtin");
-        let k6_doc: serde_json::Value =
-            serde_json::from_str(k6.interface_json).expect("valid kandinsky-6.json");
+        let k6_doc = k6.interface_value();
         let k6_gen = k6_doc["functions"]
             .as_array()
             .unwrap()
@@ -1243,10 +913,14 @@ mod tests {
             k6_up["models"][0]["default"],
             "kandinskylab/kandinsky-6.0-vsr-2.0-distilled2steps@0.1.0"
         );
-        assert_eq!(
-            k6_up["invocable"]["defaults"]["request/resolution_scale"],
-            2.25
-        );
+        let k6_scale = k6_up["request"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "resolution_scale")
+            .expect("kandinsky-6/upscale missing resolution_scale");
+        assert_eq!(k6_scale["default"], 2.25);
+
         for recipe in ph3_doc["recipes"].as_array().expect("recipes array") {
             let comps = recipe["plan"]["components"]
                 .as_array()
@@ -1270,8 +944,7 @@ mod tests {
         assert_eq!(ph3.interface().recipes.len(), 3);
 
         let sdxl = find("sdxl").expect("sdxl builtin");
-        let sdxl_doc: serde_json::Value =
-            serde_json::from_str(sdxl.interface_json).expect("valid sdxl.json");
+        let sdxl_doc = sdxl.interface_value();
         for recipe in sdxl_doc["recipes"].as_array().expect("recipes array") {
             let comps = recipe["plan"]["components"]
                 .as_array()
@@ -1296,8 +969,7 @@ mod tests {
         assert_eq!(sdxl.interface().recipes.len(), 3);
 
         let h3 = find("minimax-h3").expect("minimax-h3 builtin");
-        let h3_doc: serde_json::Value =
-            serde_json::from_str(h3.interface_json).expect("valid minimax-h3.json");
+        let h3_doc = h3.interface_value();
         assert!(
             !h3_doc["recipes"]
                 .as_array()
@@ -1508,9 +1180,8 @@ mod tests {
     #[test]
     fn ltx25_builtin_exposes_loras_keyframes_a2vid_ic_lora_4k_dfr() {
         let builtin = find("ltx-2.5").expect("ltx-2.5 builtin");
-        let parsed: serde_json::Value =
-            serde_json::from_str(builtin.interface_json).expect("valid ltx-2.5.json");
-        let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
+        let parsed = builtin.interface_value();
+        let entrypoints = parsed["functions"].as_array().expect("functions array");
 
         for ep_name in ["generate", "retake"] {
             let ep = entrypoints
@@ -1539,12 +1210,7 @@ mod tests {
         let fields = generate_ep["request"]["fields"]
             .as_array()
             .expect("fields array");
-        for name in [
-            "last_frame",
-            "audio_input",
-            "video_input",
-            "dfr",
-        ] {
+        for name in ["last_frame", "audio_input", "video_input", "dfr"] {
             assert!(
                 fields.iter().any(|f| f["name"] == name),
                 "ltx-2.5 generate missing field {name}"
@@ -1558,8 +1224,11 @@ mod tests {
             res_field["type"]["literal"],
             serde_json::json!(["720p", "1080p", "4k"])
         );
-        assert_eq!(generate_ep["invocable"]["defaults"]["request/dfr"], false);
-        // Ensure full `Interface` parser accepts the updated builtin cleanly.
+        let dfr_field = fields
+            .iter()
+            .find(|f| f["name"] == "dfr")
+            .expect("dfr field");
+        assert_eq!(dfr_field["default"], false);
         let iface = builtin.interface();
         assert!(iface.callables.iter().any(|c| c.name == "generate"));
     }

@@ -11,6 +11,7 @@ members = [
     "crates/cozy-eval",
     "crates/cozy-journeys",
     "crates/cozy-inputs-derive",
+    "crates/cozy-model-catalog",
     "crates/cozy-package",
     "crates/cozy-plugin-spec",
     "crates/cozy-runtime",
@@ -68,6 +69,7 @@ api = { path = "crates/api" }
 calcifer = { path = "crates/calcifer" }
 cli = { path = "crates/cli" }
 cozy-inputs-derive = { path = "crates/cozy-inputs-derive" }
+cozy-model-catalog = { path = "crates/cozy-model-catalog" }
 cozy-package = { path = "crates/cozy-package" }
 cozy-plugin-spec = { path = "crates/cozy-plugin-spec" }
 cozy-wasm-host = { path = "crates/cozy-wasm-host", default-features = false }

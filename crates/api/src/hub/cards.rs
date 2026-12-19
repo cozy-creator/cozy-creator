@@ -185,7 +185,7 @@ impl Card {
         }
     }
 
-    /// Build a card for a built-in Strassen / LLM package (`crates/api/builtins/*.json`).
+    /// Build a card for a built-in Strassen / LLM package (`cozy_model_catalog::CATALOG`).
     pub fn from_builtin(builtin: &crate::builtins::BuiltinPackage) -> Self {
         let interface_doc = builtin.interface_value();
         let interface = Interface::parse(&interface_doc)
@@ -211,7 +211,7 @@ impl Card {
 /// Which card won offline-first built-in card resolution (`pick_newest_builtin_card`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinCardSource {
-    /// The embedded manifest compiled into this binary (`crates/api/builtins/*.json`).
+    /// The embedded manifest projected from `cozy_model_catalog::CATALOG`.
     Embedded,
     /// A newer locally cached TensorHub release card (`~/.cozy/cache/hub-cards/`).
     CachedHub,

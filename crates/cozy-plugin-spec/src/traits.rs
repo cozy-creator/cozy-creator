@@ -307,4 +307,79 @@ pub mod __private {
         }
         Ok(())
     }
+
+    pub fn check_gt_f64(field: &str, value: f64, bound: f64) -> Result<(), SchemaError> {
+        check_finite_f64(field, value)?;
+        if !(value > bound) {
+            return Err(SchemaError::OutOfRangeF64 {
+                field: field.to_owned(),
+                value,
+                min: bound,
+                max: f64::INFINITY,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_ge_f64(field: &str, value: f64, bound: f64) -> Result<(), SchemaError> {
+        check_finite_f64(field, value)?;
+        if value < bound {
+            return Err(SchemaError::OutOfRangeF64 {
+                field: field.to_owned(),
+                value,
+                min: bound,
+                max: f64::INFINITY,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_le_f64(field: &str, value: f64, bound: f64) -> Result<(), SchemaError> {
+        check_finite_f64(field, value)?;
+        if value > bound {
+            return Err(SchemaError::OutOfRangeF64 {
+                field: field.to_owned(),
+                value,
+                min: f64::NEG_INFINITY,
+                max: bound,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_ge_i128(field: &str, value: i128, bound: i64) -> Result<(), SchemaError> {
+        if value < i128::from(bound) {
+            let clamped = value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            return Err(SchemaError::OutOfRangeI64 {
+                field: field.to_owned(),
+                value: clamped,
+                min: bound,
+                max: i64::MAX,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_le_i128(field: &str, value: i128, bound: i64) -> Result<(), SchemaError> {
+        if value > i128::from(bound) {
+            let clamped = value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            return Err(SchemaError::OutOfRangeI64 {
+                field: field.to_owned(),
+                value: clamped,
+                min: i64::MIN,
+                max: bound,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_min_length(field: &str, len: usize, min_len: usize) -> Result<(), SchemaError> {
+        if len < min_len {
+            return Err(SchemaError::Custom {
+                field: field.to_owned(),
+                message: format!("length {len} is below minimum {min_len}"),
+            });
+        }
+        Ok(())
+    }
 }

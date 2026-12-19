@@ -1,0 +1,197 @@
+//! Single-source-of-truth Rust catalog of Cozy's 27 built-in Strassen and native LLM models
+//! (`cr-402` S3).
+//!
+//! Every built-in model declares its typed `#[derive(ModelInputs)]` request structs and static
+//! [`ModelSpec`] once in [`models`]. Downstream crates (`api`, `cli`, `calcifer`, `engine`,
+//! `cozy-runtime`, `cozy-eval`) project `cozy.package/1` manifests directly from [`CATALOG`]
+//! without any static JSON copies or GPU/network dependencies.
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+
+pub mod models;
+pub mod shared;
+
+pub use cozy_plugin_spec::{ModelSpec, RuntimeKind};
+
+/// Canonical ordered registry of all 27 built-in Cozy Strassen and native LLM models.
+pub const CATALOG: &[&ModelSpec] = &[
+    &models::anima::SPEC,
+    &models::birefnet::SPEC,
+    &models::face_identity::SPEC,
+    &models::fibo_2::SPEC,
+    &models::flux_2::SPEC,
+    &models::flux_3_klein::SPEC,
+    &models::hidream_o1::SPEC,
+    &models::hunyuan_image_3::SPEC,
+    &models::hy_nomas::SPEC,
+    &models::ideogram_4_6::SPEC,
+    &models::kandinsky_6::SPEC,
+    &models::krea_2::SPEC,
+    &models::ltx_2_5::SPEC,
+    &models::minimax_h3::SPEC,
+    &models::minimax_h3_image::SPEC,
+    &models::moss_image::SPEC,
+    &models::orbit::SPEC,
+    &models::p_h3_image::SPEC,
+    &models::qwen_image_2::SPEC,
+    &models::relayvsr::SPEC,
+    &models::rmbg_3::SPEC,
+    &models::sdxl::SPEC,
+    &models::upscale_models::SPEC,
+    &models::qwen3::SPEC,
+    &models::qwen3_5::SPEC,
+    &models::qwen3_6::SPEC,
+    &models::qwen4::SPEC,
+];
+
+/// Alias for [`CATALOG`] containing every built-in [`ModelSpec`].
+pub const ALL_SPECS: &[&ModelSpec] = CATALOG;
+
+/// Look up a built-in [`ModelSpec`] by canonical package id (`_/flux-2`), short name (`flux-2`),
+/// versioned ref (`_/flux-2@0.13.2`), or alias (`flux-3-klein`, `upscale-dat2`).
+pub fn find_spec(id_or_alias: &str) -> Option<&'static ModelSpec> {
+    CATALOG.iter().copied().find(|spec| spec.matches_id(id_or_alias))
+}
+
+/// Look up a built-in [`ModelSpec`] by its executor application entrypoint (`flux_2:app`, `h3:app`).
+pub fn find_spec_by_application(application: &str) -> Option<&'static ModelSpec> {
+    let trimmed = application.trim();
+    if !trimmed.contains(':') {
+        return None;
+    }
+    CATALOG
+        .iter()
+        .copied()
+        .find(|spec| spec.application.eq_ignore_ascii_case(trimmed))
+}
+
+/// All built-in Strassen diffusion / video / vision models (`RuntimeKind::Strassen`).
+pub fn strassen_specs() -> impl Iterator<Item = &'static ModelSpec> {
+    CATALOG
+        .iter()
+        .copied()
+        .filter(|spec| spec.runtime == RuntimeKind::Strassen)
+}
+
+/// All built-in native LLM / VLM models (`RuntimeKind::NativeLlm`).
+pub fn llm_specs() -> impl Iterator<Item = &'static ModelSpec> {
+    CATALOG
+        .iter()
+        .copied()
+        .filter(|spec| spec.runtime == RuntimeKind::NativeLlm)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use cozy_plugin_spec::{ModelInputs, PACKAGE_FORMAT, SchemaError};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn catalog_contains_all_27_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 27);
+        assert_eq!(ALL_SPECS.len(), 27);
+        assert_eq!(strassen_specs().count(), 23);
+        assert_eq!(llm_specs().count(), 4);
+
+        let mut ids = HashSet::new();
+        let mut apps = HashSet::new();
+        for spec in CATALOG {
+            assert!(ids.insert(spec.id), "duplicate model id {}", spec.id);
+            assert!(
+                apps.insert(spec.application),
+                "duplicate application {}",
+                spec.application
+            );
+            assert!(!spec.release.is_empty(), "{} missing release", spec.id);
+            assert!(spec.revision >= 1, "{} revision must be >= 1", spec.id);
+            assert!(!spec.title.is_empty(), "{} missing title", spec.id);
+            assert!(!spec.summary.is_empty(), "{} missing summary", spec.id);
+            assert!(!spec.family.is_empty(), "{} missing family", spec.id);
+            assert!(
+                !spec.entrypoints.is_empty(),
+                "{} must declare entrypoints",
+                spec.id
+            );
+
+            // Emit canonical cozy.package/1 JSON with zero legacy keys.
+            let doc = spec.to_package_manifest_json();
+            let obj = doc.as_object().expect("manifest must be JSON object");
+            assert_eq!(doc["format"], PACKAGE_FORMAT);
+            assert_eq!(doc["package"], spec.canonical_package_name());
+            assert_eq!(doc["family"], spec.family_name());
+            assert!(!obj.contains_key("entrypoints"));
+            assert!(!obj.contains_key("application"));
+            assert!(!obj.contains_key("schema"));
+
+            let funcs = doc["functions"].as_array().expect("functions array");
+            assert_eq!(funcs.len(), spec.entrypoints.len());
+            for func in funcs {
+                assert!(
+                    func.get("invocable").is_none(),
+                    "{}/{} must not emit legacy `invocable` block",
+                    spec.id,
+                    func["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_spec_resolves_canonical_short_versioned_and_aliases() {
+        assert_eq!(find_spec("flux-2").map(|s| s.id), Some("_/flux-2"));
+        assert_eq!(find_spec("_/flux-2@0.13.2").map(|s| s.id), Some("_/flux-2"));
+        assert_eq!(
+            find_spec("flux-3-klein").map(|s| s.id),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find_spec("upscale-dat2").map(|s| s.id),
+            Some("_/upscale-models")
+        );
+        assert_eq!(find_spec("qwen-4").map(|s| s.id), Some("_/qwen4"));
+        assert_eq!(
+            find_spec_by_application("h3:app").map(|s| s.id),
+            Some("_/minimax-h3")
+        );
+        assert_eq!(
+            find_spec_by_application("qwen4:app").map(|s| s.id),
+            Some("_/qwen4")
+        );
+        assert!(find_spec("nonexistent-model").is_none());
+    }
+
+    #[test]
+    fn typed_model_inputs_roundtrip_and_strict_validation() {
+        let flux2_img = models::flux_2::ImageInput::from_wire_value(json!({
+            "instructions": "A serene alpine lake at sunrise",
+            "megapixels": 4
+        }))
+        .expect("flux-2 image input parses");
+        assert!(flux2_img.turbo);
+        assert_eq!(flux2_img.megapixels, 4);
+
+        let bad_mp = models::flux_2::ImageInput::from_wire_value(json!({
+            "megapixels": 99
+        }))
+        .unwrap_err();
+        assert!(matches!(bad_mp, SchemaError::InvalidChoiceI64 { .. }));
+
+        let unknown = models::birefnet::RemoveBackgroundInput::from_wire_value(json!({
+            "image": "sha256:abc123",
+            "bogus": true
+        }))
+        .unwrap_err();
+        assert!(matches!(unknown, SchemaError::UnknownField { .. }));
+
+        // Retired field check at spec level
+        let err = models::qwen_image_2::SPEC
+            .check_retired_field(Some("generate"), "keep_unchanged")
+            .unwrap_err();
+        assert!(matches!(err, SchemaError::RetiredField { .. }));
+    }
+}
