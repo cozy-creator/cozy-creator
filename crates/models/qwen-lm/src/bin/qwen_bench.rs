@@ -161,6 +161,8 @@ struct ContextDecodeGate {
     measurement: ContextProof,
     prefill_ms: f64,
     first_token: u32,
+    prompt_text: Option<String>,
+    prompt_ids_sha256: String,
     decode_tokens: usize,
     passed: bool,
 }
@@ -1956,7 +1958,7 @@ fn decoder_for(
 fn verify_graph(
     ctx: &mut StepCtx, model: &QwenLmModel, bank: Option<&GgmlWeightBank>,
     decoder: &mut MtpSpeculativeDecoder, prompt: &[u32], kv_dtype: KvDType,
-    capacity: usize, grammar: Option<GrammarState>,
+    capacity: usize, grammar: Option<GrammarState>, warmup: usize,
 ) -> Result<GraphVerification> {
     let mode = decoder.recommended_step_mode();
     let mut eager = QwenDecodeSession::new(
@@ -1982,7 +1984,7 @@ fn verify_graph(
             Ok((out.committed_tokens, 1, out.graph_outcome.step_outcome, out.hit_eos, next))
         }
     };
-    for _ in 0..4 {
+    for _ in 0..warmup.max(4) {
         let (a, ma, _, stop, an) = step(&mut eager, &left)?;
         let (b, mb, outcome, stop_b, bn) = step(&mut graph, &right)?;
         if a != b || ma != mb || stop != stop_b || a.is_empty() {
@@ -2097,7 +2099,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         }
         let result = verify_graph(
             &mut ctx, &bundle.model, bank_ref, &mut mtp_decoder, &prompt_tokens,
-            args.kv_dtype, max_seq_len, grammar.clone(),
+            args.kv_dtype, max_seq_len, grammar.clone(), 4,
         )?;
         if !result.passed(args.mtp_draft + 1) {
             return Err(Error::Config(format!("CUDA replay verification failed: {result:?}")));
@@ -2411,11 +2413,17 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
 fn measure_context_decode_gate(
     engine: &Arc<Engine>, ctx: &mut StepCtx, model: &QwenLmModel,
     bank: Option<&GgmlWeightBank>, seed_tokens: &[u32], requested_ctx: usize,
-    args: &QualifyArgs, decoder: &mut MtpSpeculativeDecoder,
+    args: &QualifyArgs, decoder: &mut MtpSpeculativeDecoder, tokenizer: Option<&QwenTokenizer>,
 ) -> Result<ContextDecodeGate> {
-    let capacity = requested_ctx + args.warmup + args.max_tokens + 32;
+    let warmup_tokens = args.warmup.max(4).saturating_mul(args.mtp_steps + 1);
+    let capacity = requested_ctx.saturating_add(warmup_tokens.max(args.max_tokens)).saturating_add(32);
+    if capacity > model.config.max_position_embeddings || args.max_tokens < 2 {
+        return Err(Error::Config("qualification needs two or more tokens and sufficient context".into()));
+    }
     let prompt = make_repeated_prompt_tokens(seed_tokens, requested_ctx, model.config.vocab_size);
-    let verify = verify_graph(ctx, model, bank, decoder, &prompt, args.kv_dtype, capacity, None)?;
+    let verify = verify_graph(ctx, model, bank, decoder, &prompt, args.kv_dtype, capacity, None, args.warmup)?;
+    let ids = serde_json::to_vec(&prompt).map_err(|e| Error::Config(e.to_string()))?;
+    let prompt_ids_sha256 = cozytensors::sha256::hex(&cozytensors::sha256::digest(&ids));
     // Verification sessions have dropped before measuring a single user's decode.
     let samples = VramSamples::start(engine)?;
     engine.sync_compute()?;
@@ -2432,40 +2440,40 @@ fn measure_context_decode_gate(
     let mut tok = sample_canonical(
         &logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
     );
-    let mut first = None;
+    // Match b13235 server-common.h::n_gen_steps(). Emit the first token from
+    // the prompt logits. Decode throughput counts only subsequent tokens.
+    let first_token = tok;
+    let ttft = request_start.elapsed();
     let mut timed = GraphVerification::default();
     let mut decode_tokens = 0;
-    let mut start = None;
     let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
-    let mut warm = args.warmup;
-    while decode_tokens < args.max_tokens {
-        if warm == 0 && start.is_none() {
-            engine.sync_compute()?;
-            start = Some(Instant::now());
-        }
+    let start = Instant::now();
+    while decode_tokens < args.max_tokens - 1 {
+        let anchor = tok;
         let (committed, width, outcome) = if decoder.is_enabled() {
             let (step, next) = decoder.step_from_logits(
                 ctx, &mut sess, model, bank, &logits, params, None, None,
             )?;
             logits = next;
+            tok = sample_canonical(
+                &logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
+            );
             (step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome)
         } else {
             let (step, next) = sess.step_greedy_token(ctx, model, bank, tok, None)?;
             tok = next;
             (step.committed_tokens, 1, step.graph_outcome.step_outcome)
         };
-        let emitted = committed.first().ok_or_else(|| Error::Runtime("empty decode step".into()))?;
-        first.get_or_insert_with(|| (*emitted, request_start.elapsed()));
-        if warm > 0 {
-            warm = warm.saturating_sub(committed.len());
-        } else {
-            timed.observe(width, cuda, outcome);
-            decode_tokens += committed.len();
+        if committed.first() != Some(&anchor) {
+            return Err(Error::Runtime("committed anchor differed from emitted token".into()));
         }
+        // committed[0] was already emitted. Each verified suffix token and the
+        // next sampled anchor are new, subject to the requested output limit.
+        decode_tokens += committed.len().min(args.max_tokens - 1 - decode_tokens);
+        timed.observe(width, cuda, outcome);
     }
     engine.sync_compute()?;
-    let secs = start.ok_or_else(|| Error::Runtime("empty decode".into()))?.elapsed().as_secs_f64().max(1e-9);
-    let (first_token, ttft) = first.ok_or_else(|| Error::Runtime("no first token".into()))?;
+    let secs = start.elapsed().as_secs_f64().max(1e-9);
     let stats = sess.graph_cache.stats();
     let width = args.mtp_steps + 1;
     let passed = decoder.active_steps() == args.mtp_steps && verify.passed(width)
@@ -2485,6 +2493,7 @@ fn measure_context_decode_gate(
             graph_mean_abs_diff: verify.mean_abs_diff,
         },
         first_token, prefill_ms: pre_s * 1000.0, decode_tokens,
+        prompt_text: tokenizer.map(|t| t.decode(&prompt, false)), prompt_ids_sha256,
         passed,
     })
 }
@@ -2521,12 +2530,8 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
     }
     let base_regime = bank_ref.map_or(MemoryRegime::Resident, GgmlWeightBank::memory_regime);
     let mut mtp_dec = decoder_for(&bundle.model, bank_ref, bundle.is_synthetic, args.mtp_steps, base_regime)?;
-    if args.ctx_short.max(args.ctx_long).saturating_add(args.warmup).saturating_add(args.max_tokens)
-        .saturating_add(32) > bundle.model.config.max_position_embeddings {
-        return Err(Error::Config("requested qualification context exceeds model capacity".into()));
-    }
     let mut measure = |len| measure_context_decode_gate(
-        &engine, &mut ctx, &bundle.model, bank_ref, &seed, len, args, &mut mtp_dec,
+        &engine, &mut ctx, &bundle.model, bank_ref, &seed, len, args, &mut mtp_dec, bundle.qwen_tokenizer.as_ref(),
     );
     let ctx_1k = measure(args.ctx_short)?;
     let ctx_16k = measure(args.ctx_long)?;
@@ -3724,6 +3729,7 @@ mod tests {
         assert!(!rep.ctx_1k.passed && !rep.ctx_16k.passed);
         assert_eq!(rep.ctx_1k.measurement.graph_replays_by_width.get(&3), Some(&0));
         assert!(rep.ctx_1k.measurement.ttft_ms > rep.ctx_1k.prefill_ms);
+        assert_eq!(rep.ctx_1k.decode_tokens, 3);
         assert!(rep.load_ms > 0.0);
         assert!(rep.prefill_boundary_63_64_65.passed);
         assert!(!rep.kv_boundary_255_256_257.passed);
@@ -3798,6 +3804,7 @@ mod tests {
         ])).unwrap() else { panic!() };
         let report = run_qualify(&args).unwrap();
         assert!(!report.all_gates_passed);
+        assert_eq!(report.ctx_16k.decode_tokens, 3);
         assert!(!report.d3_selector_decision.meets_d3_gate);
         assert!(report.swap_ms.is_some_and(|ms| ms >= report.load_ms));
         assert_eq!(report.ctx_1k.measurement.graph_replays_by_width.get(&1), Some(&0));
