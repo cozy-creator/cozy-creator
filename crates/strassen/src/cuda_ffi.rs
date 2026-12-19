@@ -18238,17 +18238,18 @@ impl StrassenKernelOps {
         }
 
         // Use caller's workspace when large enough; otherwise allocate an exact lane-scoped
-        // `varena::working` scratch buffer (never relying on an assumed 32 MiB cuBLAS buffer).
+        // `varena::GpuMemoryManager` persistent scratch buffer (never relying on an assumed 32 MiB cuBLAS buffer).
         let stream_u64 = stream.raw() as u64;
-        let (ws_ptr, ws_bytes, temp_ws_ptr): (*mut c_void, usize, Option<u64>) =
+        let (ws_ptr, ws_bytes, temp_ws_guard): (*mut c_void, usize, Option<TransientCudnnScratch>) =
             if needed_ws <= workspace.bytes() {
                 (workspace.ptr() as *mut c_void, workspace.bytes(), None)
             } else if capturing {
                 return Ok(false);
             } else {
-                let ptr = varena::working::alloc(device, needed_ws, stream_u64, None)
-                    .map_err(varena_bridge::map_varena_err)?;
-                (ptr as *mut c_void, needed_ws, Some(ptr))
+                let guard = TransientCudnnScratch::alloc(device, needed_ws, stream_u64)?;
+                let ptr = guard.ptr as *mut c_void;
+                let bytes = guard.bytes;
+                (ptr, bytes, Some(guard))
             };
 
         // SAFETY: All device pointers, strides, optional bias, exact-sized workspace, and stream
@@ -18286,9 +18287,7 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         };
-        if let Some(ptr) = temp_ws_ptr {
-            let _ = varena::working::free(device, ptr, stream_u64);
-        }
+        drop(temp_ws_guard);
         match rc {
             0 => {
                 crate::v1::telemetry::inc_attn_cudnn9_gqa();
