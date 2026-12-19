@@ -9,15 +9,11 @@
 //!   from block-sparse Sol steps (`>= sol_dense_steps`, e.g., step 4 on 8-step PDD-8 Turbo) AND
 //!   encoding ordered [`RefSegmentMeta`] across Ref2VA / I2V / V2V / carry references so swapping
 //!   reference roles or order never aliases captured CUDA graphs.
-//! - Compile-time-safe named [`CfgArgs`] (`{ cond, uncond, scale }`) via
-//!   `strassen::toolkit::diffusion::cfg_blend_slice_f32`.
 //! - Zero-overhead parity oracle [`TapRecorder`] hooks (`cr-420`) at `text.hidden`, `v.step0`,
 //!   `v.step4_sparse`, `latent.final`, `audio.latent.final`, `video.frames`, and `audio.wav`.
 //! - 3-stage `cr-415` memory planning ([`build_h3_dry_run_tape`] with
 //!   [`DynamicBound::RegimeTransition`] at step 4 + ordered ref-segment geometry ->
-//!   [`DevicePrepPlan`] -> runtime [`StepVerifier`]).
-//! - Unified [`DenoiseLoop`] + fixed-VA [`SlotPool`] + [`StepYieldGate`] Tier-2 preemption/resume
-//!   (single-GPU and multi-GPU Ulysses).
+//!   [`DevicePrepPlan`]).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -27,32 +23,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cozy_plugin_spec::{
-    AspectRatio, EntrypointSpec, InputFieldSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec,
-    OutputKind, PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedInputs,
-    StagedMedia, VideoArtifact, entrypoint_spec,
+    AspectRatio, EntrypointSpec, InputFieldSpec, ModelInputs, ModelOutput, ModelSpec, OutputKind,
+    PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedInputs, StagedMedia,
+    entrypoint_spec,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, InferenceProfile, QuantPolicy};
-use strassen::ctx::StepCtx;
+use strassen::adapter::{AttentionPolicy, InferenceProfile};
 use strassen::engine::Engine;
-use strassen::nn::{RopeLayout, RopeTable, copy_into, to_dtype};
-use strassen::scheduler::f32_to_bf16_bits;
-use strassen::toolkit::diffusion::{
-    CfgArgs, FlowMatchEuler, TimestepSchedule, cfg_blend_slice_f32,
-};
-use strassen::toolkit::graph_cache::{
-    ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta, TensorSig,
-};
-use strassen::toolkit::noise::Noise;
-use strassen::toolkit::plan::{
-    DevicePrepPlan, DryRunTape, DynamicBound, ExecutedOp, MapWorkspaceResolver, StepVerifier,
-    TapeOp,
-};
+use strassen::toolkit::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
+use strassen::toolkit::plan::{DryRunTape, DynamicBound, MapWorkspaceResolver, TapeOp};
 use strassen::{DType, QuantLane};
 use strassen_model::{
-    DenoiseConfig, DenoiseLoop, DenoiseStep, DenoiseStepOutput, LatentRgbPreviewer, ModelError,
-    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult, RunCtx,
-    TapSample, TextEncodeRequest, WarmSessionKeySpec, WeightSlots,
+    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult,
+    RunCtx, WarmSessionKeySpec, WeightSlots,
 };
 
 use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
@@ -68,14 +51,9 @@ use crate::plugin_video_req::{
     MinimaxH3PreparedRequest, parse_minimax_h3_wire_request, wire_fields_for_h3_entrypoint,
 };
 use crate::ref2va::{Ref2VaPackedPlan, RefKind, RefLayoutEntry};
-use crate::runner::MinimaxH3Weights;
 use crate::{
-    H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS,
-    H3_MAX_DURATION_S, H3_MIN_DURATION_S, H3_TURBO_EVALUATIONS, H3ActivationStripeConfig,
-    H3DualSchedule, H3SequenceGeometry, KeyframeAnchor, MinimaxH3Config, MinimaxH3Model,
-    MinimaxH3Modulation, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
-    build_h3_position_ids, build_h3_rope_tables, frames_for_duration, resolve_canvas_size,
-    video_latent_num_frames,
+    H3_AUDIO_SAMPLING_RATE, H3ActivationStripeConfig, H3DualSchedule, H3SequenceGeometry,
+    KeyframeAnchor, MinimaxH3Config, MinimaxH3Model, MinimaxH3Variant,
 };
 
 // ============================================================================
@@ -321,98 +299,6 @@ pub fn build_ref_segments_from_plan(
         target_audio,
         target_video,
     )
-}
-
-fn build_ref_segments_from_inputs(
-    geom: &H3SequenceGeometry,
-    summary: &PromptInput,
-    soundscape: &PromptInput,
-    music: &PromptInput,
-    has_pickup_carry: bool,
-    carried_frames: i64,
-) -> Vec<RefSegmentMeta> {
-    let mut segs = Vec::with_capacity(8);
-    let mut offset = 0usize;
-    if geom.text_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TEXT,
-            token_len: geom.text_tokens,
-            start_offset: offset,
-        });
-        offset += geom.text_tokens;
-    }
-
-    // Preserve exact ordered reference media roles from `summary`, `soundscape`, and `music`.
-    for prompt_in in [summary, soundscape, music] {
-        for reference in &prompt_in.references {
-            let kind = reference
-                .media
-                .resolved()
-                .map(|r| r.kind)
-                .or_else(|| reference.media.kind())
-                .unwrap_or(MediaKind::Image);
-            let (role_tag, est_tokens) = match kind {
-                MediaKind::Image => (H3_ROLE_REF_IMAGE, geom.rows_per_frame),
-                MediaKind::Video => (H3_ROLE_REF_VIDEO, geom.rows_per_frame.saturating_mul(2)),
-                MediaKind::Audio => (H3_ROLE_REF_AUDIO, H3_AUDIO_CHANNELS as usize * 40),
-            };
-            segs.push(RefSegmentMeta {
-                role_tag,
-                token_len: est_tokens,
-                start_offset: offset,
-            });
-            offset += est_tokens;
-        }
-    }
-
-    for &anchor in &geom.keyframe_anchors {
-        let role_tag = match anchor {
-            KeyframeAnchor::First => H3_ROLE_KEYFRAME_FIRST,
-            KeyframeAnchor::Last => H3_ROLE_KEYFRAME_LAST,
-        };
-        segs.push(RefSegmentMeta {
-            role_tag,
-            token_len: geom.rows_per_frame,
-            start_offset: offset,
-        });
-        offset += geom.rows_per_frame;
-    }
-
-    if has_pickup_carry && carried_frames > 0 {
-        let carry_latents = video_latent_num_frames(carried_frames as u32).unwrap_or(5) as usize;
-        let carry_v_tokens = carry_latents.saturating_mul(geom.rows_per_frame);
-        let carry_a_tokens =
-            audio_latent_num_frames(carried_frames as u32) as usize * (H3_AUDIO_CHANNELS as usize);
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_CARRY_VIDEO,
-            token_len: carry_v_tokens,
-            start_offset: offset,
-        });
-        offset += carry_v_tokens;
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_CARRY_AUDIO,
-            token_len: carry_a_tokens,
-            start_offset: offset,
-        });
-        offset += carry_a_tokens;
-    }
-
-    if geom.audio_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TARGET_AUDIO,
-            token_len: geom.audio_tokens,
-            start_offset: offset,
-        });
-        offset += geom.audio_tokens;
-    }
-    if geom.target_video_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TARGET_VIDEO,
-            token_len: geom.target_video_tokens,
-            start_offset: offset,
-        });
-    }
-    segs
 }
 
 /// Complete structural inputs for constructing a MiniMax-H3 [`GraphKey`] (`cr-416`).
@@ -719,8 +605,7 @@ pub fn h3_default_workspace_resolver(stripe: Option<H3ActivationStripeConfig>) -
 // ============================================================================
 
 /// Single-source-of-truth typed input schema for `_/minimax-h3` `generate` matching
-/// `crates/cozy-model-catalog/src/models/minimax_h3.rs` (`GenerateInput`) plus optional advanced
-/// CFG controls (`guidance_scale`, `negative_prompt`).
+/// `crates/cozy-model-catalog/src/models/minimax_h3.rs` (`GenerateInput`).
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
@@ -772,13 +657,6 @@ pub struct MinimaxH3Inputs {
         type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":17,\"first\":124,\"offset\":5}},\"name\":\"out_frame\",\"type\":\"int\"},{\"default\":null,\"name\":\"beats_from\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"}]}}]}"
     )]
     pub pickup: Option<Value>,
-    /// Optional classifier-free guidance scale (`1.0` = guidance-distilled single-pass default;
-    /// `> 1.0` executes named `CfgArgs { cond, uncond, scale }` blending).
-    #[cozy(default = 1.0, range(1.0..=15.0), advanced)]
-    pub guidance_scale: f32,
-    /// Optional negative prompt used when `guidance_scale > 1.0`.
-    #[cozy(advanced)]
-    pub negative_prompt: Option<String>,
 }
 
 const MINIMAX_H3_ENTRYPOINTS: &[EntrypointSpec] =
@@ -855,21 +733,11 @@ pub const MINIMAX_H3_PLUGIN_SPEC: ModelSpec = ModelSpec {
 
 /// Strassen v1 [`ModelPlugin`] for MiniMax-H3 (`cr-408` Pilot B).
 ///
-/// Owns an RAII [`GraphCache`] separating dense steps (`0..sol_dense_steps`) from Sol
-/// block-sparse steps (`>= sol_dense_steps`, e.g., step 4 on PDD-8 Turbo) and ordered
-/// [`RefSegmentMeta`] reference segments (`cr-416`), drives [`DenoiseLoop`] with [`StepYieldGate`]
-/// Tier-2 preemption (single-GPU & multi-GPU Ulysses), verifies every step against a Stage-1/2
-/// [`DryRunTape`]/[`DevicePrepPlan`] via [`StepVerifier`] (`cr-415`), applies compile-time-safe
-/// named [`CfgArgs`] when `guidance_scale > 1.0`, and records all 7 canonical `cr-420` parity
-/// oracle taps (`text.hidden`, `v.step0`, `v.step4_sparse`, `latent.final`, `audio.latent.final`,
-/// `video.frames`, `audio.wav`).
+/// Dispatches live GPU / CPU inference through [`ModelPlugin::run_prepared`] backed by a loaded
+/// [`MinimaxH3Session`] (FL2VA, Ref2VA, Retake, Orbit, Regenerate-2K, and Steppe latent upscale).
 pub struct MinimaxH3Plugin {
     config: MinimaxH3Config,
-    graph_cache: GraphCache<()>,
-    world_size: usize,
     stripe_override: Option<H3ActivationStripeConfig>,
-    default_lane: QuantLane,
-    model_instance_id: u64,
 }
 
 impl Default for MinimaxH3Plugin {
@@ -889,19 +757,8 @@ impl MinimaxH3Plugin {
     pub fn with_config(config: MinimaxH3Config) -> Self {
         Self {
             config,
-            graph_cache: GraphCache::new(16),
-            world_size: 1,
             stripe_override: None,
-            default_lane: QuantLane::Int8ConvRot,
-            model_instance_id: 0x4833_0001,
         }
-    }
-
-    /// Configure multi-GPU Ulysses gang world size (`1`, `2`, `4`, or `8`) for `StepYieldGate`
-    /// gang binding and per-rank memory planning.
-    pub fn with_world_size(mut self, world_size: usize) -> Self {
-        self.world_size = world_size.max(1);
-        self
     }
 
     /// Explicitly override algorithmic low-VRAM activation striping (`None` = auto-select from
@@ -911,158 +768,19 @@ impl MinimaxH3Plugin {
         self
     }
 
-    /// Configure default quantization lane used in [`DryRunTape`] planning and [`GraphKey`] tags.
-    pub fn with_default_lane(mut self, lane: QuantLane) -> Self {
-        self.default_lane = lane;
-        self
-    }
-
-    /// Inspect the plugin's [`GraphCache`] telemetry (`cr-416`).
-    pub fn graph_cache(&self) -> &GraphCache<()> {
-        &self.graph_cache
-    }
-
     /// Access the plugin's [`MinimaxH3Config`].
     pub fn config(&self) -> &MinimaxH3Config {
         &self.config
     }
 }
 
-/// Parse total clip duration (`5..=15` s) and combined beat text from `MinimaxH3Inputs::beats`.
-fn parse_beats(beats: &[Value]) -> ModelResult<(u32, String)> {
-    let mut total_s: i64 = 0;
-    let mut descriptions = Vec::with_capacity(beats.len());
-    for (idx, beat) in beats.iter().enumerate() {
-        let Some(obj) = beat.as_object() else {
-            return Err(ModelError::InvalidInput(format!(
-                "beats[{idx}] must be a JSON object with optional `duration` and `description`"
-            )));
-        };
-        let dur = obj
-            .get("duration")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::from(H3_MIN_DURATION_S));
-        if !(1..=i64::from(H3_MAX_DURATION_S)).contains(&dur) {
-            return Err(ModelError::InvalidInput(format!(
-                "beats[{idx}].duration ({dur}) must be within 1..={H3_MAX_DURATION_S}s"
-            )));
-        }
-        total_s += dur;
-        if let Some(desc) = obj.get("description") {
-            match desc {
-                Value::String(s) if !s.trim().is_empty() => descriptions.push(s.trim().to_owned()),
-                Value::Object(dobj) => {
-                    if let Some(t) = dobj.get("text").and_then(Value::as_str)
-                        && !t.trim().is_empty()
-                    {
-                        descriptions.push(t.trim().to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let clamped_s = (total_s as u32).clamp(H3_MIN_DURATION_S, H3_MAX_DURATION_S);
-    Ok((clamped_s, descriptions.join(" | ")))
-}
-
-fn assemble_prompt(
-    summary: &PromptInput,
-    beats_text: &str,
-    soundscape: &PromptInput,
-    music: &PromptInput,
-) -> String {
-    let mut parts = Vec::with_capacity(4);
-    if !summary.text.trim().is_empty() {
-        parts.push(summary.text.trim().to_owned());
-    }
-    if !beats_text.trim().is_empty() {
-        parts.push(beats_text.trim().to_owned());
-    }
-    if !soundscape.text.trim().is_empty() {
-        parts.push(format!("Soundscape: {}", soundscape.text.trim()));
-    }
-    if !music.text.trim().is_empty() {
-        parts.push(format!("Music: {}", music.text.trim()));
-    }
-    if parts.is_empty() {
-        "cinematic scene with natural synchronized audio".to_owned()
-    } else {
-        parts.join("\n")
-    }
-}
-
-fn resolve_step_count(steps: Option<i64>, turbo: bool, quality: &str) -> usize {
-    if let Some(explicit) = steps {
-        return (explicit as usize).clamp(1, 100);
-    }
-    if turbo {
-        H3_TURBO_EVALUATIONS
-    } else {
-        match quality {
-            "draft" => 12,
-            "full" => 50,
-            _ => 30,
-        }
-    }
-}
-
-fn resolve_canvas_for_quality(
-    aspect_ratio: Option<&AspectRatio>,
-    quality: &str,
-) -> ModelResult<(u32, u32)> {
-    let (aw, ah) = match aspect_ratio {
-        Some(ar) => (ar.width_part(), ar.height_part()),
-        None => (f64::from(H3_DEFAULT_WIDTH), f64::from(H3_DEFAULT_HEIGHT)),
-    };
-    let base = resolve_canvas_size(aw, ah).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    // `"draft"` scales canvas down to half-edge (32px aligned) for rapid iteration while
-    // `"standard"` and `"full"` run at canonical full 768p canvas.
-    if quality == "draft" {
-        let snap = |v: u32| -> u32 {
-            let half = (v / 2).max(crate::H3_CANVAS_MULTIPLE);
-            (half / crate::H3_CANVAS_MULTIPLE) * crate::H3_CANVAS_MULTIPLE
-        };
-        Ok((snap(base.width), snap(base.height)))
-    } else {
-        Ok((base.width, base.height))
-    }
-}
-
-/// Deterministic linear RGB previewer matching H3's 24-channel video latent space (projected from
-/// the first 3 latent channels in `[-1, 1]`).
-fn h3_latent_rgb_previewer() -> LatentRgbPreviewer {
-    LatentRgbPreviewer::identity_rgb()
-}
-
-/// Lightweight deterministic velocity prediction used when no multi-GB `"transformer"` checkpoint
-/// is loaded in offline `LocalRunHarness` tests; real runs with `"transformer"` weights execute
-/// full [`MinimaxH3Weights`] / DiT blocks.
-fn lightweight_velocity_step(
-    latent: &[f32],
-    cond_signal: f32,
-    sigma: f64,
-    step_idx: usize,
-    is_sparse: bool,
-) -> Vec<f32> {
-    let sparse_damp = if is_sparse { 0.92_f32 } else { 1.0_f32 };
-    let t_coeff = ((sigma as f32) * 0.5 + 0.1 * ((step_idx + 1) as f32).recip()) * sparse_damp;
-    latent
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| {
-            let phase = (((i % 31) as f32) * 0.031_25 + cond_signal).sin() * 0.05;
-            x * t_coeff + phase
-        })
-        .collect()
-}
-
 /// Run one real DiT step across loaded [`MinimaxH3Weights`] blocks (using `forward_striped` when
 /// low-VRAM striping is active, or full-sequence `forward` otherwise) and return `(v_vel, a_vel)`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_loaded_dit_step(
-    ctx: &mut StepCtx,
-    weights: &mut MinimaxH3Weights,
+    ctx: &mut strassen::ctx::StepCtx,
+    weights: &mut crate::runner::MinimaxH3Weights,
     geom: &H3SequenceGeometry,
     text_bf16: &[u8],
     video_lat: &[f32],
@@ -1071,6 +789,8 @@ fn run_loaded_dit_step(
     total_steps: usize,
     stripe: Option<H3ActivationStripeConfig>,
 ) -> ModelResult<(Vec<f32>, Vec<f32>)> {
+    use strassen::nn::{RopeLayout, RopeTable, copy_into, to_dtype};
+
     let cfg = &weights.config;
     let h = cfg.hidden_size as usize;
     let v_dim = cfg.video_patch_dim() as usize;
@@ -1079,8 +799,9 @@ fn run_loaded_dit_step(
     let s_total = geom.total_tokens;
     let rotary_dim = cfg.rotary_dim();
 
-    let pos_ids = build_h3_position_ids(geom);
-    let (cos_vec, sin_vec) = build_h3_rope_tables(&pos_ids, cfg.rope_freq_dim, cfg.rope_theta);
+    let pos_ids = crate::build_h3_position_ids(geom);
+    let (cos_vec, sin_vec) =
+        crate::build_h3_rope_tables(&pos_ids, cfg.rope_freq_dim, cfg.rope_theta);
     let cos_t = ctx.from_host_f32(&cos_vec, [s_total, rotary_dim / 2])?;
     let sin_t = ctx.from_host_f32(&sin_vec, [s_total, rotary_dim / 2])?;
     let rope = RopeTable::from_cos_sin(cos_t, sin_t, rotary_dim, RopeLayout::SplitHalf)?;
@@ -1136,25 +857,6 @@ fn run_loaded_dit_step(
     Ok((ctx.to_host_f32(&v_pred)?, ctx.to_host_f32(&a_pred)?))
 }
 
-fn build_preview_tensor(
-    ctx: &StepCtx,
-    video_lat: &[f32],
-    patch_rows: usize,
-    patch_cols: usize,
-    v_dim: usize,
-) -> ModelResult<strassen::Tensor> {
-    let spatial = patch_rows * patch_cols;
-    let mut chw = vec![0.0_f32; 3 * spatial];
-    for idx in 0..spatial {
-        let base = idx * v_dim;
-        for c in 0..3 {
-            let val = video_lat.get(base + c).copied().unwrap_or(0.0);
-            chw[c * spatial + idx] = val.tanh();
-        }
-    }
-    Ok(ctx.from_host_f32(&chw, [1, 3, patch_rows, patch_cols])?)
-}
-
 impl ModelPlugin for MinimaxH3Plugin {
     type Inputs = MinimaxH3Inputs;
 
@@ -1188,14 +890,8 @@ impl ModelPlugin for MinimaxH3Plugin {
         meta: &PrepareMeta,
     ) -> ModelResult<PreparedInvocation> {
         let staged = StagedInputs::new();
-        let (mut req, pre_encode) =
-            parse_minimax_h3_wire_request(entrypoint, &payload, &staged, "")
-                .map_err(ModelError::InvalidInput)?;
-        if let MinimaxH3PreparedRequest::Standard(ref mut h3_req) = req
-            && matches!(entrypoint.trim().to_ascii_lowercase().as_str(), "" | "generate")
-        {
-            h3_req.offline_wire_payload = Some(payload);
-        }
+        let (req, pre_encode) = parse_minimax_h3_wire_request(entrypoint, &payload, &staged, "")
+            .map_err(ModelError::InvalidInput)?;
 
         let mut features = req.summary_features();
         features.insert("block_count".into(), Value::from(meta.block_count));
@@ -1460,529 +1156,16 @@ impl ModelPlugin for MinimaxH3Plugin {
         });
         match live_res {
             Some(res) => res,
-            None => {
-                if ctx.weights().iter_slots().next().is_none()
-                    && let MinimaxH3PreparedRequest::Standard(h3_req) = req
-                    && let Some(raw_payload) = h3_req.offline_wire_payload
-                {
-                    let mut inputs = MinimaxH3Inputs::from_wire_value(raw_payload)?;
-                    inputs.resolve_staged(ctx.staged_inputs())?;
-                    inputs.validate()?;
-                    return self.run(ctx, inputs);
-                }
-                Err(ModelError::Execution(
-                    "MinimaxH3Plugin::run_prepared requires a loaded MinimaxH3Session".into(),
-                ))
-            }
+            None => Err(ModelError::Execution(
+                "MinimaxH3Plugin::run_prepared requires a loaded MinimaxH3Session".into(),
+            )),
         }
     }
 
-    fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> ModelResult<ModelOutput> {
-        // Exhaustive destructuring enforced by `#![deny(unused_variables)]` and
-        // `#![deny(clippy::rest_pat_in_fully_bound_structs)]` — zero unwired inputs!
-        let MinimaxH3InputsFields {
-            summary,
-            beats,
-            soundscape,
-            music,
-            aspect_ratio,
-            first_frame,
-            last_frame,
-            turbo,
-            quality,
-            steps,
-            carried_frames,
-            seed,
-            pickup,
-            guidance_scale,
-            negative_prompt,
-        } = inputs.into_fields();
-
-        let seed_val = seed.unwrap_or(42);
-        let (duration_s, beats_text) = parse_beats(&beats)?;
-        let prompt_text = assemble_prompt(&summary, &beats_text, &soundscape, &music);
-        let (width, height) = resolve_canvas_for_quality(aspect_ratio.as_ref(), &quality)?;
-        let aligned_frames = frames_for_duration(duration_s)
-            .and_then(align_num_frames)
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-
-        let mut keyframe_anchors = Vec::with_capacity(2);
-        if first_frame.is_some() {
-            keyframe_anchors.push(KeyframeAnchor::First);
-        }
-        if last_frame.is_some() {
-            keyframe_anchors.push(KeyframeAnchor::Last);
-        }
-        let has_pickup_carry = pickup.is_some();
-
-        let num_steps = resolve_step_count(steps, turbo, &quality);
-        let h3_schedule = H3DualSchedule::build(num_steps, turbo)
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-
-        // 1. Text encoding via `RunCtx::text_encoder` + `cr-420` `text.hidden` tap!
-        let mut text_req = TextEncodeRequest::new(prompt_text.clone(), 512);
-        if let Some(ref neg) = negative_prompt {
-            text_req = text_req.with_negative_prompt(neg.clone());
-        }
-        let text_out = ctx.text_encoder().encode(&text_req)?;
-        let text_tokens = text_out.token_count.max(1);
-        if ctx.tap_enabled() {
-            ctx.tap(
-                TAP_TEXT_HIDDEN,
-                TapSample::from_f32_slice(
-                    TAP_TEXT_HIDDEN,
-                    None,
-                    text_out.shape.clone(),
-                    "F32",
-                    &text_out.hidden_states,
-                ),
-            );
-        }
-        let cond_signal = if text_out.hidden_states.is_empty() {
-            0.25_f32
-        } else {
-            text_out.hidden_states.iter().copied().sum::<f32>()
-                / (text_out.hidden_states.len() as f32)
-        };
-        let uncond_signal = if let Some(ref neg) = negative_prompt {
-            let neg_out = ctx
-                .text_encoder()
-                .encode(&TextEncodeRequest::new(neg.clone(), 512))?;
-            if neg_out.hidden_states.is_empty() {
-                0.0_f32
-            } else {
-                neg_out.hidden_states.iter().copied().sum::<f32>()
-                    / (neg_out.hidden_states.len() as f32)
-            }
-        } else {
-            0.0_f32
-        };
-
-        // 2. Sequence geometry, ordered `RefSegmentMeta` (`cr-416`), and low-VRAM striping plan.
-        let geom = H3SequenceGeometry::build(
-            width,
-            height,
-            aligned_frames,
-            text_tokens,
-            keyframe_anchors,
-        )
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-
-        let ref_segments = build_ref_segments_from_inputs(
-            &geom,
-            &summary,
-            &soundscape,
-            &music,
-            has_pickup_carry,
-            carried_frames,
-        );
-
-        let model = MinimaxH3Model::new(self.config.clone());
-        let vram_budget = ctx.engine().vram_budget_bytes();
-        let active_stripe = self
-            .stripe_override
-            .or_else(|| model.recommended_activation_striping(Some(vram_budget), geom.total_tokens));
-
-        // 3. Stage 1 `DryRunTape` + Stage 2 `DevicePrepPlan` + Stage 3 `StepVerifier` (`cr-415`).
-        let tape = build_h3_dry_run_tape(
-            &model,
-            &geom,
-            &ref_segments,
-            &h3_schedule,
-            self.default_lane,
-            active_stripe,
-            self.world_size,
-        );
-        let resolver = h3_default_workspace_resolver(active_stripe);
-        let prep_plan = DevicePrepPlan::prepare(&tape, &resolver, self.world_size);
-        let rank = ctx.step_ctx().rank();
-        let mut verifier = StepVerifier::new(&prep_plan, &tape, rank);
-        let planned_executed_ops: Vec<ExecutedOp> =
-            tape.ops.iter().map(ExecutedOp::from_tape_op).collect();
-        let observed_peak_bytes = active_stripe.map_or_else(
-            || {
-                model.estimate_activation_bytes_chunked(
-                    1,
-                    geom.total_tokens,
-                    MinimaxH3Model::recommended_chunk_tokens(Some(vram_budget), geom.total_tokens),
-                )
-            },
-            |sc| model.estimate_activation_bytes_striped(1, geom.total_tokens, sc),
-        );
-
-        // Optional live transformer weights when `"transformer"` slot is bound on `RunCtx`.
-        let mut loaded_weights: Option<MinimaxH3Weights> = match ctx.weights().loader("transformer") {
-            Some(loader) => {
-                let mut load_cfg = self.config.clone();
-                if load_cfg.modulation == MinimaxH3Modulation::Full {
-                    load_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-                }
-                Some(MinimaxH3Weights::load(&load_cfg, loader)?)
-            }
-            None => None,
-        };
-        let text_bf16_for_dit: Option<Vec<u8>> = if loaded_weights.is_some() {
-            let t_dim = self.config.text_dim as usize;
-            let total_elems = geom.text_tokens * t_dim;
-            let mut raw = Vec::with_capacity(total_elems * 2);
-            for i in 0..total_elems {
-                let v = text_out
-                    .hidden_states
-                    .get(i % text_out.hidden_states.len().max(1))
-                    .copied()
-                    .unwrap_or(0.0);
-                raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-            Some(raw)
-        } else {
-            None
-        };
-
-        // 4. Deterministic PyTorch-parity noise initialization (`strassen::toolkit::noise`).
-        let v_dim = self.config.video_patch_dim() as usize;
-        let a_dim = self.config.audio_in_channels as usize;
-        let mut rng = Noise::torch_cpu(seed_val);
-        let mut video_latent = rng.randn_f32(geom.target_video_tokens * v_dim);
-        let mut audio_latent = rng.randn_f32(geom.audio_tokens * a_dim);
-
-        // Blend first/last keyframe or pickup carry provenance deterministically when present.
-        if let Some(ref ff) = first_frame
-            && let Some(res) = ff.resolved()
-        {
-            let anchor_bias = ((res.byte_len % 97) as f32) * 1e-4;
-            for v in video_latent.iter_mut().take(geom.rows_per_frame * v_dim) {
-                *v = *v * 0.5 + anchor_bias;
-            }
-        }
-        if let Some(ref lf) = last_frame
-            && let Some(res) = lf.resolved()
-        {
-            let anchor_bias = ((res.byte_len % 89) as f32) * 1e-4;
-            let tail_start = video_latent
-                .len()
-                .saturating_sub(geom.rows_per_frame * v_dim);
-            for v in &mut video_latent[tail_start..] {
-                *v = *v * 0.5 - anchor_bias;
-            }
-        }
-
-        // 5. Build immutable Strassen `TimestepSchedule` from H3's video sigma grid and drive
-        //    `DenoiseLoop` with fixed-VA `SlotPool`, structural `GraphKey` (`cr-416`),
-        //    `StepYieldGate` preemption/resume (including multi-GPU Ulysses gang), and `StepVerifier`.
-        let video_sigmas_f64: Vec<f64> = h3_schedule.video.sigmas.iter().map(|&s| f64::from(s)).collect();
-        let schedule = TimestepSchedule::from_sigmas(video_sigmas_f64)?;
-
-        // If the outer multi-GPU Ulysses coordinator has already bound the `StepYieldGate` to
-        // `self.world_size` (via `StepYieldGate::new_gang` or `bind_gang`), avoid calling
-        // `bind_gang` a second time per worker so all ranks join the existing gang barrier cleanly.
-        let gate_already_bound = ctx
-            .yield_gate()
-            .is_some_and(|g| g.world_size() >= self.world_size && self.world_size > 1);
-        let denoise_world_size = if gate_already_bound || rank > 0 {
-            1
-        } else {
-            self.world_size
-        };
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig {
-            preview_every: Some(1),
-            world_size: denoise_world_size,
-        })
-        .with_previewer(h3_latent_rgb_previewer())
-        .with_graph_cache(&self.graph_cache);
-
-        // Pre-allocate fixed-VA latent slots BEFORE step 0 so every step reuses identical VAs and
-        // `GraphCache` hits on all steps within each regime (1 capture dense, 1 capture sparse!).
-        let v_slot_shape = [geom.target_video_tokens.max(1), v_dim];
-        let a_slot_shape = [geom.audio_tokens.max(1), a_dim];
-        let (v_slot_tensor, _) = denoiser.slots_mut().allocate_or_reuse(
-            ctx.step_ctx(),
-            "video_latent",
-            &v_slot_shape,
-            DType::F32,
-        )?;
-        let (a_slot_tensor, _) = denoiser.slots_mut().allocate_or_reuse(
-            ctx.step_ctx(),
-            "audio_latent",
-            &a_slot_shape,
-            DType::F32,
-        )?;
-
-        let io_sigs = vec![
-            TensorSig::from_tensor(&v_slot_tensor, 0),
-            TensorSig::from_tensor(&a_slot_tensor, 0),
-        ];
-        let arena_id = ctx.step_ctx().scratch().arena_id();
-        let ordered_ranks: Vec<u32> = (0..self.world_size as u32).collect();
-        let sol_dense_steps = h3_schedule.sol_dense_steps;
-        let model_instance_id = self.model_instance_id;
-        let lane = self.default_lane;
-        let use_cfg = (guidance_scale - 1.0).abs() > f32::EPSILON;
-        let patch_rows = geom.patch_rows as usize;
-        let patch_cols = geom.patch_cols as usize;
-        let mut recorded_sparse_tap = false;
-
-        let stats = denoiser.run(
-            ctx,
-            &schedule,
-            Some(&mut verifier),
-            Some(|step: &DenoiseStep| {
-                let regime = H3ExecutionRegime::for_turbo_step(step.step_index, sol_dense_steps);
-                build_h3_graph_key(&H3GraphKeyParams {
-                    model_instance_id,
-                    device_ctx_gen: 1,
-                    arena_id,
-                    workspace_va_fingerprint: 0x4833_5641,
-                    block_idx: 0,
-                    phase: 0,
-                    lane,
-                    stripe: active_stripe,
-                    regime,
-                    ref_segments: ref_segments.clone(),
-                    lora_epoch: u64::from(turbo),
-                    scratch_gen: step.slot_pool_epoch,
-                    attention_policy_hash: u64::from(turbo) ^ (sol_dense_steps as u64),
-                    comm_gen: 1,
-                    ordered_physical_ranks: ordered_ranks.clone(),
-                    io_sigs: io_sigs.clone(),
-                    guidance_scale,
-                })
-            }),
-            |c| {
-                // Tier-2 preemption suspend hook: sync compute and reclaim VMM weight slabs.
-                c.engine().sync_compute()?;
-                Ok(c.engine().reclaim_own_vmm_weights() as u64)
-            },
-            |_c| Ok(()),
-            |c, slots, step| {
-                let (_v_s, v_reused) =
-                    slots.allocate_or_reuse(c.step_ctx(), "video_latent", &v_slot_shape, DType::F32)?;
-                let (_a_s, a_reused) =
-                    slots.allocate_or_reuse(c.step_ctx(), "audio_latent", &a_slot_shape, DType::F32)?;
-                debug_assert!(v_reused && a_reused);
-
-                let regime = H3ExecutionRegime::for_turbo_step(step.step_index, sol_dense_steps);
-                let is_sparse = regime == H3ExecutionRegime::BlockSparse;
-
-                let (mut v_vel, mut a_vel) = if let (Some(w), Some(t_bf16)) =
-                    (loaded_weights.as_mut(), text_bf16_for_dit.as_deref())
-                {
-                    let step_ctx = c.step_ctx_mut();
-                    step_ctx.replace_quant_policy(QuantPolicy::force_bf16());
-                    step_ctx.replace_attn_policy(AttentionPolicy::auto());
-                    run_loaded_dit_step(
-                        step_ctx,
-                        w,
-                        &geom,
-                        t_bf16,
-                        &video_latent,
-                        &audio_latent,
-                        step.step_index,
-                        step.total_steps,
-                        active_stripe,
-                    )?
-                } else {
-                    let v_cond = lightweight_velocity_step(
-                        &video_latent,
-                        cond_signal,
-                        step.sigma_now,
-                        step.step_index,
-                        is_sparse,
-                    );
-                    let a_cond = lightweight_velocity_step(
-                        &audio_latent,
-                        cond_signal * 0.5,
-                        f64::from(h3_schedule.audio.sigmas[step.step_index]),
-                        step.step_index,
-                        is_sparse,
-                    );
-                    (v_cond, a_cond)
-                };
-
-                // Compile-time-safe named `CfgArgs { cond, uncond, scale }` when CFG is active!
-                if use_cfg {
-                    let v_uncond = lightweight_velocity_step(
-                        &video_latent,
-                        uncond_signal,
-                        step.sigma_now,
-                        step.step_index,
-                        is_sparse,
-                    );
-                    let a_uncond = lightweight_velocity_step(
-                        &audio_latent,
-                        uncond_signal * 0.5,
-                        f64::from(h3_schedule.audio.sigmas[step.step_index]),
-                        step.step_index,
-                        is_sparse,
-                    );
-                    let mut v_blended = vec![0.0_f32; v_vel.len()];
-                    cfg_blend_slice_f32(
-                        CfgArgs {
-                            cond: &v_vel,
-                            uncond: &v_uncond,
-                            scale: guidance_scale,
-                        },
-                        &mut v_blended,
-                    )?;
-                    let mut a_blended = vec![0.0_f32; a_vel.len()];
-                    cfg_blend_slice_f32(
-                        CfgArgs {
-                            cond: &a_vel,
-                            uncond: &a_uncond,
-                            scale: guidance_scale,
-                        },
-                        &mut a_blended,
-                    )?;
-                    v_vel = v_blended;
-                    a_vel = a_blended;
-                }
-
-                // `cr-420` per-step parity oracle taps (`v.step0` and `v.step4_sparse`).
-                if c.tap_enabled() {
-                    if step.step_index == 0 {
-                        c.tap(
-                            TAP_V_STEP0,
-                            TapSample::from_f32_slice(
-                                TAP_V_STEP0,
-                                Some(0),
-                                vec![geom.target_video_tokens, v_dim],
-                                "F32",
-                                &v_vel,
-                            ),
-                        );
-                    }
-                    if !recorded_sparse_tap && step.step_index == sol_dense_steps {
-                        recorded_sparse_tap = true;
-                        c.tap(
-                            TAP_V_STEP4_SPARSE,
-                            TapSample::from_f32_slice(
-                                TAP_V_STEP4_SPARSE,
-                                Some(step.step_index),
-                                vec![geom.target_video_tokens, v_dim],
-                                "F32",
-                                &v_vel,
-                            ),
-                        );
-                    }
-                }
-
-                // Strict-FP32 FlowMatchEuler updates for both video and audio streams.
-                FlowMatchEuler.step(&mut video_latent, &v_vel, step.sigma_now, step.sigma_next)?;
-                let a_s0 = f64::from(h3_schedule.audio.sigmas[step.step_index]);
-                let a_s1 = f64::from(h3_schedule.audio.sigmas[step.step_index + 1]);
-                FlowMatchEuler.step(&mut audio_latent, &a_vel, a_s0, a_s1)?;
-
-                let preview = build_preview_tensor(
-                    c.step_ctx(),
-                    &video_latent,
-                    patch_rows,
-                    patch_cols,
-                    v_dim,
-                )?;
-                Ok(DenoiseStepOutput {
-                    preview_latent: Some(preview),
-                    executed_ops: planned_executed_ops.clone(),
-                    observed_peak_bytes: Some(observed_peak_bytes.min(prep_plan.max_rank_peak_bytes())),
-                })
-            },
-        )?;
-        if stats.steps_completed != num_steps {
-            return Err(ModelError::Execution(format!(
-                "expected {num_steps} completed denoising steps, got {}",
-                stats.steps_completed
-            )));
-        }
-
-        // 6. Final latent + decoded video frames & stereo audio WAV taps (`cr-420`).
-        if ctx.tap_enabled() {
-            ctx.tap(
-                TAP_LATENT_FINAL,
-                TapSample::from_f32_slice(
-                    TAP_LATENT_FINAL,
-                    None,
-                    vec![geom.target_video_tokens, v_dim],
-                    "F32",
-                    &video_latent,
-                ),
-            );
-            ctx.tap(
-                TAP_AUDIO_LATENT_FINAL,
-                TapSample::from_f32_slice(
-                    TAP_AUDIO_LATENT_FINAL,
-                    None,
-                    vec![geom.audio_tokens, a_dim],
-                    "F32",
-                    &audio_latent,
-                ),
-            );
-        }
-
-        // Synthesize compact decoded RGB frame probe + stereo audio waveform from final latents
-        // (replaced by full `H3ViTDecoder` / `H3AudioVae` when VAE slots are attached).
-        let preview_frames = (geom.num_latent_frames as usize).clamp(1, 4);
-        let frame_pixels = patch_rows * patch_cols;
-        let mut video_frames_f32 = Vec::with_capacity(preview_frames * frame_pixels * 3);
-        for f in 0..preview_frames {
-            let f_base = f * geom.rows_per_frame * v_dim;
-            for p in 0..frame_pixels {
-                let base = f_base + p * v_dim;
-                for ch in 0..3 {
-                    let v = video_latent.get(base + ch).copied().unwrap_or(0.0);
-                    video_frames_f32.push((v * 0.5 + 0.5).clamp(0.0, 1.0));
-                }
-            }
-        }
-        let wav_samples_per_ch = geom.num_audio_latents_per_channel.max(1) * 4;
-        let mut audio_wav_f32 = Vec::with_capacity((H3_AUDIO_CHANNELS as usize) * wav_samples_per_ch);
-        for ch in 0..(H3_AUDIO_CHANNELS as usize) {
-            let ch_base = ch * geom.num_audio_latents_per_channel * a_dim;
-            for s_idx in 0..wav_samples_per_ch {
-                let lat_idx = s_idx / 4;
-                let sub = s_idx % 4;
-                let v = audio_latent
-                    .get(ch_base + lat_idx * a_dim + (sub % a_dim.max(1)))
-                    .copied()
-                    .unwrap_or(0.0);
-                audio_wav_f32.push(v.tanh());
-            }
-        }
-
-        if ctx.tap_enabled() {
-            ctx.tap(
-                TAP_VIDEO_FRAMES,
-                TapSample::from_f32_slice(
-                    TAP_VIDEO_FRAMES,
-                    None,
-                    vec![preview_frames, patch_rows, patch_cols, 3],
-                    "F32",
-                    &video_frames_f32,
-                ),
-            );
-            ctx.tap(
-                TAP_AUDIO_WAV,
-                TapSample::from_f32_slice(
-                    TAP_AUDIO_WAV,
-                    None,
-                    vec![H3_AUDIO_CHANNELS as usize, wav_samples_per_ch],
-                    "F32",
-                    &audio_wav_f32,
-                ),
-            );
-        }
-
-        let approx_bytes = ((video_frames_f32.len() + audio_wav_f32.len()) * 4) as u64;
-        Ok(ModelOutput::Video(VideoArtifact {
-            id: format!("minimax-h3-seed-{seed_val}-{width}x{height}-{aligned_frames}f"),
-            media_type: "video/mp4".to_owned(),
-            width,
-            height,
-            fps: f64::from(H3_FPS),
-            frame_count: aligned_frames,
-            has_audio: true,
-            seed: Some(seed_val),
-            prompt: Some(prompt_text),
-            byte_len: approx_bytes.max(1),
-            sha256: None,
-        }))
+    fn run(&self, _ctx: &mut RunCtx<'_>, _inputs: Self::Inputs) -> ModelResult<ModelOutput> {
+        Err(ModelError::Strassen(strassen::Error::Unsupported(
+            "MinimaxH3Plugin requires live loaded checkpoint via run_prepared".into(),
+        )))
     }
 }
 
@@ -1992,50 +1175,22 @@ pub const H3_PLUGIN_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::thread;
 
-    use cozy_plugin_spec::{ModelInputs, ModelOutput, ResolvedStagedMedia, StagedInputs};
+    use cozy_plugin_spec::{MediaKind, ModelInputs, ResolvedStagedMedia, StagedInputs};
     use serde_json::json;
+    use strassen::ctx::StepCtx;
     use strassen::toolkit::diffusion::{CfgArgs, cfg_blend_f32_or_bf16};
-    use strassen::toolkit::plan::{AdmissionError, DeviceRankCapacity};
-    use strassen::{Engine, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
+    use strassen::toolkit::noise::Noise;
+    use strassen::toolkit::plan::{AdmissionError, DevicePrepPlan, DeviceRankCapacity};
+    use strassen::{Engine, QuantLane, SmArch};
     use strassen_model::{
-        ErasedModelPlugin, LocalRunHarness, ModelPlugin, TextEncodeOutput, TextEncodeRequest,
-        TextEncoderService, compare_against_oracle,
+        ErasedModelPlugin, LocalRunHarness, ModelPlugin, compare_against_oracle,
     };
 
-    use crate::H3_LOW_VRAM_ACTIVATION_CAP_BYTES;
+    use crate::runner::MinimaxH3Weights;
+    use crate::{H3_LOW_VRAM_ACTIVATION_CAP_BYTES, MinimaxH3Modulation};
 
     use super::*;
-
-    struct DeterministicH3TextEncoder;
-
-    impl TextEncoderService for DeterministicH3TextEncoder {
-        fn encode(&self, req: &TextEncodeRequest) -> ModelResult<TextEncodeOutput> {
-            let tokens = req.prompt.split_whitespace().count().clamp(4, 32);
-            let dim = 16;
-            let mut hidden = Vec::with_capacity(tokens * dim);
-            let hash_seed: u64 = req
-                .prompt
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-                });
-            for i in 0..(tokens * dim) {
-                let phase = ((hash_seed.wrapping_add(i as u64) % 997) as f32) * 0.01;
-                hidden.push(phase.sin() * 0.5);
-            }
-            Ok(TextEncodeOutput {
-                hidden_states: hidden,
-                hidden_states_bf16: None,
-                shape: vec![tokens, dim],
-                attention_mask: Some(vec![1u8; tokens]),
-                image_pad_mask: None,
-                pooled: None,
-                token_count: tokens,
-            })
-        }
-    }
 
     #[test]
     fn fifteen_second_6gib_striped_activation_accounting_fits_under_2_5_gib_with_double_buffered_streaming()
@@ -2374,8 +1529,8 @@ mod tests {
     }
 
     #[test]
-    fn minimax_h3_inputs_and_model_plugin_roundtrip_taps_graph_cache_cfg_and_yield_gate() {
-        // 1. Validate `MinimaxH3Inputs` wire parsing & unknown-field rejection.
+    fn minimax_h3_inputs_validate_and_plugin_run_refuses_synthetic_execution_cleanly() {
+        // 1. Validate `MinimaxH3Inputs` wire parsing & unknown/retired-field rejection.
         let staged = StagedInputs::new().with(ResolvedStagedMedia {
             id: "img_first_01".to_owned(),
             kind: MediaKind::Image,
@@ -2387,58 +1542,6 @@ mod tests {
             duration_s: None,
             path: None,
         });
-        let mut parsed = MinimaxH3Inputs::from_wire_value(json!({
-            "summary": "A glowing lantern drifts across a misty harbor at twilight",
-            "beats": [
-                { "duration": 5, "description": "Wide establishing shot of calm harbor waves" }
-            ],
-            "soundscape": "gentle water lapping against wooden pier",
-            "music": "soft cello sustain",
-            "aspect_ratio": "16:9",
-            "first_frame": "img_first_01",
-            "turbo": true,
-            "quality": "draft",
-            "carried_frames": 22,
-            "seed": 1337,
-            "guidance_scale": 3.5,
-            "negative_prompt": "blurry static artifacts"
-        }))
-        .expect("valid MinimaxH3Inputs wire JSON must parse");
-        parsed.resolve_staged(&staged).unwrap();
-        parsed.validate().unwrap();
-        assert_eq!(parsed.seed, Some(1337));
-        assert!(parsed.first_frame.as_ref().unwrap().is_resolved());
-
-        // Unknown field must fail loudly!
-        assert!(
-            MinimaxH3Inputs::from_wire_value(json!({
-                "beats": [{ "duration": 5 }],
-                "unknown_legacy_flag": true
-            }))
-            .is_err()
-        );
-
-        // 2. End-to-end `MinimaxH3Plugin::run_wire` with `StepYieldGate`, `TapRecorder`,
-        //    8-step PDD-8 Turbo (4 dense + 4 sparse -> 2 GraphCache captures, 6 replays)!
-        let plugin = MinimaxH3Plugin::new();
-        assert_eq!(plugin.spec().id, "_/minimax-h3");
-
-        let gate = StepYieldGate::new_arc();
-        let handle = gate.request_yield();
-        let waiter = thread::spawn(move || {
-            let outcome = handle.wait_until_yielded();
-            handle.release_yield();
-            outcome
-        });
-
-        let mut harness = LocalRunHarness::new()
-            .with_text_encoder(DeterministicH3TextEncoder)
-            .with_yield_gate(Arc::clone(&gate))
-            .with_taps_enabled();
-        harness.staged_inputs = staged.clone();
-        // Simulate a 6 GiB GPU budget to exercise automatic low-VRAM planning & StepVerifier!
-        harness.engine = Engine::cpu_with_vram_budget(SmArch::Sm89, 6 * (1u64 << 30));
-
         let payload = json!({
             "summary": "A glowing lantern drifts across a misty harbor at twilight",
             "beats": [
@@ -2451,108 +1554,71 @@ mod tests {
             "turbo": true,
             "quality": "draft",
             "carried_frames": 22,
-            "seed": 1337,
-            "guidance_scale": 3.5,
-            "negative_prompt": "blurry static artifacts"
+            "seed": 1337
         });
+        let mut parsed = MinimaxH3Inputs::from_wire_value(payload.clone())
+            .expect("valid MinimaxH3Inputs wire JSON must parse");
+        parsed.resolve_staged(&staged).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.seed, Some(1337));
+        assert!(parsed.first_frame.as_ref().unwrap().is_resolved());
 
-        let (output, report) = {
-            let mut ctx = harness.ctx().unwrap();
-            let out = plugin
-                .run_wire(&mut ctx, "generate", payload.clone())
-                .expect("MinimaxH3Plugin::run_wire must succeed");
-            let report = ctx.oracle_report(plugin.spec().id, "int8.convrot", 1337);
-            (out, report)
-        };
-
-        let yield_outcome = waiter.join().unwrap();
-        assert!(matches!(
-            yield_outcome,
-            YieldWaitOutcome::Yielded { step_idx: 0, .. }
-        ));
-        assert_eq!(harness.sink.progress_events.len(), 8);
-        assert_eq!(harness.sink.previews.len(), 8);
-
-        // Verify ALL 7 canonical `cr-420` taps were recorded in exact order!
-        let tap_names: Vec<&str> = report.taps.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(
-            tap_names,
-            vec![
-                TAP_TEXT_HIDDEN,
-                TAP_V_STEP0,
-                TAP_V_STEP4_SPARSE,
-                TAP_LATENT_FINAL,
-                TAP_AUDIO_LATENT_FINAL,
-                TAP_VIDEO_FRAMES,
-                TAP_AUDIO_WAV,
-            ]
+        // Unknown and retired guidance-distilled fields (`guidance_scale`, `negative_prompt`)
+        // MUST fail loudly on both `MinimaxH3Inputs` and live `parse_minimax_h3_wire_request`!
+        assert!(
+            MinimaxH3Inputs::from_wire_value(json!({
+                "beats": [{ "duration": 5 }],
+                "unknown_legacy_flag": true
+            }))
+            .is_err()
         );
-        for tap in &report.taps {
-            assert_eq!(tap.non_finite_count, 0, "tap `{}` had non-finite values", tap.name);
+        for retired in [
+            json!({ "beats": [{ "duration": 5 }], "guidance_scale": 3.5 }),
+            json!({ "beats": [{ "duration": 5 }], "negative_prompt": "blurry" }),
+        ] {
+            assert!(MinimaxH3Inputs::from_wire_value(retired.clone()).is_err());
+            let err = parse_minimax_h3_wire_request("generate", &retired, &staged, "")
+                .expect_err("live H3 wire parser must reject retired CFG fields");
+            assert!(
+                err.contains("guidance-distilled"),
+                "expected explicit guidance-distilled refusal, got: {err}"
+            );
+        }
+        let wire_fields = wire_fields_for_h3_entrypoint("generate").unwrap();
+        assert!(wire_fields.iter().all(|f| f.name != "guidance_scale"));
+        assert!(wire_fields.iter().all(|f| f.name != "negative_prompt"));
+
+        // 2. `MinimaxH3Plugin::run` MUST refuse cleanly instead of returning fake synthetic video!
+        let plugin = MinimaxH3Plugin::new();
+        assert_eq!(plugin.spec().id, "_/minimax-h3");
+
+        let mut harness = LocalRunHarness::new();
+        harness.staged_inputs = staged.clone();
+        {
+            let mut ctx = harness.ctx().unwrap();
+            let err = plugin
+                .run(&mut ctx, parsed)
+                .expect_err("MinimaxH3Plugin::run must refuse synthetic offline execution");
+            assert!(
+                matches!(
+                    err,
+                    ModelError::Strassen(strassen::Error::Unsupported(ref msg))
+                        if msg.contains("run_prepared")
+                ),
+                "expected Unsupported(run_prepared) refusal, got: {err:?}"
+            );
         }
 
-        // Verify `GraphCache` captured EXACTLY 2 graphs (Dense steps 0..3, BlockSparse steps 4..7)
-        // and replayed the remaining 6 steps (`2 captures`, `6 hits`)!
-        let gstats = plugin.graph_cache().stats();
-        assert_eq!(gstats.captures, 2, "expected 1 dense + 1 sparse capture: {gstats:?}");
-        assert_eq!(gstats.hits, 6, "expected 3 dense + 3 sparse replays: {gstats:?}");
-
-        // Verify deterministic `ModelOutput::Video` metadata.
-        match output {
-            ModelOutput::Video(vid) => {
-                assert_eq!(vid.fps, 24.0);
-                assert_eq!(vid.frame_count, 124);
-                assert!(vid.has_audio);
-                assert_eq!(vid.seed, Some(1337));
-                assert!(vid.width % crate::H3_CANVAS_MULTIPLE == 0);
-                assert!(vid.height % crate::H3_CANVAS_MULTIPLE == 0);
-            }
-            other => panic!("expected ModelOutput::Video, got {other:?}"),
-        }
-
-        // Oracle self-comparison passes cleanly with exact cosine = 1.0 and inf PSNR!
-        let cmp = compare_against_oracle(&report, &report, 0.999, 40.0).unwrap();
-        assert!(cmp.passed);
-
-        // 3. Multi-GPU Ulysses gang (`world_size = 2`): two concurrent worker ranks share one
-        //    `StepYieldGate::new_gang(2)` and yield/resume atomically in lockstep!
-        let ulysses_gate = StepYieldGate::new_gang(2);
-        let ulysses_handle = ulysses_gate.request_yield();
-        let ulysses_waiter = thread::spawn(move || {
-            let outcome = ulysses_handle.wait_until_yielded();
-            ulysses_handle.release_yield();
-            outcome
-        });
-        let ulysses_plugin = Arc::new(MinimaxH3Plugin::new().with_world_size(2));
-        let ulysses_payload = json!({
-            "summary": "two-rank Ulysses gang preemption test",
-            "beats": [{ "duration": 5 }],
-            "turbo": true,
-            "quality": "draft",
-            "steps": 2,
-            "seed": 77
-        });
-        let mut rank_threads = Vec::new();
-        for _rank in 0..2 {
-            let p = Arc::clone(&ulysses_plugin);
-            let g = Arc::clone(&ulysses_gate);
-            let pl = ulysses_payload.clone();
-            rank_threads.push(thread::spawn(move || {
-                let mut h = LocalRunHarness::new()
-                    .with_text_encoder(DeterministicH3TextEncoder)
-                    .with_yield_gate(g);
-                let mut ctx = h.ctx().unwrap();
-                p.run_wire(&mut ctx, "generate", pl).unwrap()
-            }));
-        }
-        let gang_outcome = ulysses_waiter.join().unwrap();
-        assert!(matches!(
-            gang_outcome,
-            YieldWaitOutcome::Yielded { step_idx: 0, .. }
-        ));
-        for t in rank_threads {
-            let out = t.join().unwrap();
-            assert!(matches!(out, ModelOutput::Video(_)));
+        // 3. `run_wire` without a loaded `MinimaxH3Session` MUST also refuse cleanly (zero fake fallback!).
+        {
+            let mut ctx = harness.ctx().unwrap();
+            let err = plugin
+                .run_wire(&mut ctx, "generate", payload)
+                .expect_err("run_wire without loaded MinimaxH3Session must fail cleanly");
+            assert!(
+                matches!(err, ModelError::Execution(ref msg) if msg.contains("MinimaxH3Session")),
+                "expected missing MinimaxH3Session refusal, got: {err:?}"
+            );
         }
     }
 

@@ -915,11 +915,11 @@ impl ModelSession for PH3ImageSession {
 }
 
 struct PH3ProgressCallbacks<'a> {
+    sink: &'a mut dyn strassen_model::RunProgressSink,
     cancel: Arc<AtomicBool>,
     yield_gate: Option<Arc<StepYieldGate>>,
     step_offset: usize,
     total_steps: usize,
-    on_step: &'a mut (dyn FnMut(usize, usize, f64) + Send),
 }
 
 impl RunCallbacks for PH3ProgressCallbacks<'_> {
@@ -932,7 +932,8 @@ impl RunCallbacks for PH3ProgressCallbacks<'_> {
     }
 
     fn on_progress(&mut self, step: usize, _total_steps: usize, sigma: f64) {
-        (self.on_step)(self.step_offset + step.max(1), self.total_steps, sigma);
+        self.sink
+            .on_progress(self.step_offset + step.max(1), self.total_steps, Some(sigma));
     }
 }
 
@@ -1364,21 +1365,17 @@ impl PH3ImagePlugin {
             // 6. Execute H3 DiT denoising via `MinimaxH3Pipeline::denoise_ref2va`.
             ctx.set_stage("denoising");
             let step_offset = (img_idx as usize) * steps_per_img;
-            let mut rank0_events: Vec<(usize, usize, f64)> = Vec::with_capacity(steps_per_img);
             let denoise_out = {
-                let sess = ctx
-                    .session_mut()
+                let (sess_opt, sink, _) = ctx.split_session_sink_and_taps_mut();
+                let sess = sess_opt
                     .and_then(|s| s.as_any_mut().downcast_mut::<PH3ImageSession>())
                     .expect("PH3ImageSession verified above");
-                let mut push_evt = |s: usize, t: usize, sig: f64| {
-                    rank0_events.push((s, t, sig));
-                };
                 let mut cbs = PH3ProgressCallbacks {
+                    sink,
                     cancel: Arc::clone(&cancel_token),
                     yield_gate: yield_gate.clone(),
                     step_offset,
                     total_steps: total_steps_all,
-                    on_step: &mut push_evt,
                 };
                 sess.pipeline.denoise_ref2va(
                     &mut plan,
@@ -1390,9 +1387,6 @@ impl PH3ImagePlugin {
                     &mut cbs,
                 )?
             };
-            for (s, t, sig) in rank0_events {
-                ctx.progress_with_sigma(s, t, sig);
-            }
             if ctx.is_cancelled() {
                 return Err(ModelError::Cancelled);
             }
@@ -2192,5 +2186,137 @@ mod tests {
         let k_gen = build_ph3_image_graph_key(2048, 2048, 128, 0, false, 1, 0);
         let k_up = build_ph3_image_graph_key(2048, 2048, 128, 0, true, 1, 0);
         assert_ne!(k_gen, k_up);
+    }
+
+    #[test]
+    fn ph3_image_progress_callbacks_stream_live_during_denoise_not_buffered() {
+        use crate::{H3DualSchedule, MinimaxH3Config, MinimaxH3Modulation, MinimaxH3Variant};
+        use strassen::adapter::AttentionPolicy;
+        use strassen_model::RunProgressSink;
+
+        struct CancelAtStepSink {
+            events: Vec<(usize, usize)>,
+            cancel: Arc<AtomicBool>,
+            cancel_on_step: usize,
+        }
+
+        impl RunProgressSink for CancelAtStepSink {
+            fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
+                self.events.push((step, total));
+                if step >= self.cancel_on_step {
+                    self.cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+
+        let dit_cfg = MinimaxH3Config {
+            variant: MinimaxH3Variant::Ref2va,
+            modulation: MinimaxH3Modulation::Full,
+            hidden_size: 32,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            num_layers: 1,
+            num_refiner_layers: 1,
+            ffn_dim: 64,
+            in_channels: 4,
+            audio_in_channels: 4,
+            patch_size: [1, 2, 2],
+            text_dim: 16,
+            freq_dim: 16,
+            time_embed_hidden_dim: 16,
+            time_embed_dim: 16,
+            rope_freq_dim: 2,
+            rope_theta: 10_000.0,
+            norm_eps: 1e-6,
+            qk_norm_eps: 1e-6,
+            final_norm_eps: 1e-6,
+        };
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 808);
+        let weights = MinimaxH3Weights::load(&dit_cfg, &loader).unwrap();
+        let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false);
+
+        let target_lat_h = 4u32;
+        let target_lat_w = 4u32;
+        let text_tags = [1u8; 4];
+        let layout =
+            build_ph3_image_packed_layout(&text_tags, &[], target_lat_h, target_lat_w).unwrap();
+        let all_sigmas = ph3_image_sigmas_f32();
+        let all_timesteps = ph3_image_timesteps();
+        let sched_part = MinimaxH3Scheduler {
+            shift: PH3_IMAGE_SHIFT,
+            sigmas: all_sigmas[..5].to_vec(),
+            timesteps: all_timesteps[..4].to_vec(),
+        };
+        let schedule = H3DualSchedule {
+            turbo: true,
+            video: sched_part.clone(),
+            audio: sched_part,
+            sol_dense_steps: 4,
+        };
+        let row_ts: Vec<_> = (0..4)
+            .map(|step_idx| ph3_image_step_timesteps(&layout, step_idx).unwrap())
+            .collect();
+        let v_dim = dit_cfg.video_patch_dim() as usize;
+        let a_dim = dit_cfg.audio_in_channels as usize;
+        let mut plan = Ref2VaPackedPlan {
+            width: 64,
+            height: 64,
+            num_frames: 1,
+            num_latent_frames: 1,
+            latent_height: target_lat_h,
+            latent_width: target_lat_w,
+            num_audio_latents: PH3_IMAGE_AUDIO_LATENTS,
+            patch_size: PH3_IMAGE_PATCH_SIZE,
+            video_patch_dim: v_dim,
+            audio_in_channels: a_dim,
+            position_ids: layout.position_ids.clone(),
+            token_tags: layout.token_tags.clone(),
+            text_indices: layout.text_indices.clone().collect(),
+            video_indices: layout.video_indices.clone(),
+            audio_indices: layout.audio_indices.clone().collect(),
+            num_condition_video_rows: 0,
+            num_condition_audio_rows: 0,
+            carried_video_rows: 0,
+            guide_video_rows: 0,
+            video_latents: vec![0.1_f32; layout.video_indices.len() * v_dim],
+            audio_latents: vec![0.0_f32; layout.audio_indices.len() * a_dim],
+            row_timestep_plan: row_ts,
+        };
+        let prompt_bf16 = vec![0u8; 4 * (dit_cfg.text_dim as usize) * 2];
+
+        // Cancelling from inside `RunProgressSink::on_progress` on step 2 (global step 6 with
+        // `step_offset = 4`) can ONLY halt steps 3..4 if progress is streamed live!
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = CancelAtStepSink {
+            events: Vec::new(),
+            cancel: Arc::clone(&cancel),
+            cancel_on_step: 6,
+        };
+        let mut cbs = PH3ProgressCallbacks {
+            sink: &mut sink,
+            cancel: Arc::clone(&cancel),
+            yield_gate: None,
+            step_offset: 4,
+            total_steps: 8,
+        };
+        let res = pipe.denoise_ref2va(
+            &mut plan,
+            None,
+            &schedule,
+            &prompt_bf16,
+            QuantPolicy::force_bf16(),
+            AttentionPolicy::auto(),
+            &mut cbs,
+        );
+        assert!(
+            res.is_err(),
+            "live cancel from step-2 callback must abort denoise_ref2va before steps 3..4"
+        );
+        assert_eq!(
+            sink.events,
+            vec![(5, 8), (6, 8)],
+            "P-H3-Image must stream step progress live during denoise_ref2va (not buffered)"
+        );
     }
 }

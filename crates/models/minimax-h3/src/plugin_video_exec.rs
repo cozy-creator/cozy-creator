@@ -3715,14 +3715,40 @@ pub fn execute_minimax_h3_on_session(
                 "Steppe-H3-Video latent upscaling was requested, but no `steppe-h3-video` upscaler pipeline is loaded".into(),
             ));
         };
+        ctx.set_stage("upscaling");
+        let steppe_cancel = Arc::clone(ctx.cancellation());
+        let steppe_yield = ctx.yield_gate().cloned();
+        let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
+        let mut on_step = |step: usize, total: usize, sigma: f64| {
+            sink_ref.on_progress(step, total, Some(sigma));
+        };
+        let hooks = steppe_h3_video::SteppeRunHooks {
+            yield_gate: steppe_yield,
+            cancel: Some(steppe_cancel.as_ref()),
+            on_step: Some(&mut on_step),
+            on_tap: None,
+        };
         let up = steppe
-            .upscale(
+            .upscale_with_hooks(
                 &video_ncthw_f32,
                 [1, v_channels, f_lat, h_lat, w_lat],
                 steppe_opts,
+                None,
+                hooks,
             )
-            .map_err(|e| ModelError::Execution(format!("Steppe-H3-Video latent upscale failed: {e}")))?;
+            .map_err(|err| match err {
+                steppe_h3_video::SteppeH3VideoError::Strassen(Error::Cancelled) => {
+                    ModelError::Cancelled
+                }
+                steppe_h3_video::SteppeH3VideoError::Strassen(err @ Error::OutOfMemory(_)) => {
+                    ModelError::Strassen(err)
+                }
+                other => {
+                    ModelError::Execution(format!("Steppe-H3-Video latent upscale failed: {other}"))
+                }
+            })?;
         engine.release_ephemeral_buffers();
+        ctx.set_stage_phase("decoding", "peak_decode");
         let up_w = (up.w_out as u32) * H3_VAE_SPATIAL_COMPRESSION;
         let up_h = (up.h_out as u32) * H3_VAE_SPATIAL_COMPRESSION;
         let up_frames = up.pixel_frames_out as u32;

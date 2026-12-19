@@ -347,9 +347,6 @@ pub struct MinimaxH3Request {
     pub attention_backend: Option<AttentionBackend>,
     /// Non-fatal prompt/reference normalization warnings emitted during request parsing.
     pub warnings: Vec<String>,
-    /// Raw wire JSON retained ONLY for offline weightless `LocalRunHarness` `run_wire` fallback
-    /// (never used on live GPU `MinimaxH3Session` runs).
-    pub(crate) offline_wire_payload: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -2038,7 +2035,6 @@ impl MinimaxH3Request {
             profile,
             attention_backend,
             warnings,
-            offline_wire_payload: None,
         };
         req.refresh_canvas_from_media();
         Ok(req)
@@ -2145,7 +2141,6 @@ impl MinimaxH3Request {
             profile: InferenceProfile::Fast,
             attention_backend: None,
             warnings: call.warnings,
-            offline_wire_payload: None,
         })
     }
 
@@ -3215,10 +3210,6 @@ struct MinimaxH3WireRequest {
     attention_backend: Option<Value>,
     #[serde(default)]
     attention_kernel: Option<Value>,
-    #[serde(default)]
-    guidance_scale: Option<Value>,
-    #[serde(default)]
-    negative_prompt: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3359,6 +3350,16 @@ pub fn parse_minimax_h3_wire_request(
         payload.clone()
     };
 
+    if let Some(obj) = normalized.as_object() {
+        for retired in ["guidance_scale", "negative_prompt"] {
+            if obj.contains_key(retired) {
+                return Err(format!(
+                    "minimax-h3 is guidance-distilled and does not support retired field `{retired}`"
+                ));
+            }
+        }
+    }
+
     if is_orbit_request(application, entrypoint, &normalized) {
         let _wire: OrbitWireRequest = serde_json::from_value(normalized.clone())
             .map_err(|e| format!("invalid orbit request: {e}"))?;
@@ -3461,8 +3462,6 @@ pub const MINIMAX_H3_COMMON_WIRE_FIELDS: &[InputFieldSpec] = &[
     wf("profile"),
     wf("attention_backend"),
     wf("attention_kernel"),
-    wf("guidance_scale"),
-    wf("negative_prompt"),
 ];
 
 pub const MINIMAX_H3_FL2VA_SEGMENT_WIRE_FIELDS: &[InputFieldSpec] = &[
