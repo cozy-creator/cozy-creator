@@ -21,8 +21,8 @@ path = "src/bin/bench_ulysses.rs"
 
 [features]
 default = ["wasm"]
-# Sandboxed WebAssembly Component Model plugin execution via `wasmtime` (zero `unsafe`, zero WASI).
-wasm = ["dep:wasmtime"]
+# Sandboxed WebAssembly Component Model plugin execution via `cozy-wasm-host` (zero `unsafe`, zero WASI).
+wasm = ["cozy-wasm-host/wasm"]
 # Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 + Tier-2 models.
 cuda = [
     "varena/cuda",
@@ -64,6 +64,7 @@ api = { workspace = true, default-features = false }
 anima = { path = "../models/anima" }
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true
+cozy-wasm-host = { workspace = true }
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
 strassen-components.workspace = true
@@ -96,7 +97,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 varena.workspace = true
-wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
 
 [dev-dependencies]
 tempfile.workspace = true

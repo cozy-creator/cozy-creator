@@ -89,9 +89,10 @@ use crate::warm_cache::{
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
-use crate::wasm_host::{
-    BuiltinCaller, CompiledWasmPlugin, EventSink, WIT_CONTRACT_VERSION, WasmError, WasmHostEvent,
-    WasmInvokeContext, WasmSandboxConfig,
+use cozy_wasm_host::{
+    CancelSignal, CompiledPlugin, EventSink, HostError, LlmRequest, LlmResponse,
+    MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
+    WasmError, WasmHostEvent, WasmSandboxConfig,
 };
 use strassen::internal::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
@@ -109,7 +110,7 @@ use strassen::{Error, Result};
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
-/// Optional in-process hook handling `cozy:package/host.call-builtin` when running outside
+/// Optional in-process hook handling `cozy:plugin/host@0.2.0.call` when running outside
 /// Engine's `ChildCall` broker (for example in standalone socket mode or contract tests).
 pub type BuiltinHandler =
     Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
@@ -149,7 +150,7 @@ pub struct ServerConfig {
     /// Sandbox resource limits (memory ceiling, fuel budget, epoch cancellation interval) for
     /// `.wasm` plugin invocations.
     pub wasm_sandbox: WasmSandboxConfig,
-    /// Optional host callback for `cozy:package/host.call-builtin` (overrides Engine `ChildCall`).
+    /// Optional host callback for `cozy:plugin/host@0.2.0.call` (overrides Engine `ChildCall`).
     pub builtin_handler: Option<BuiltinHandler>,
     /// When `true`, disables advertising `Hello::multi_lane` and refuses `Command::OpenLane`
     /// (used for backward-compatibility / legacy single-lane testing).
@@ -2206,7 +2207,7 @@ pub struct ExecutorSession {
     prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
     app_registry: AppRegistry,
-    wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
+    wasm_plugin: Option<Arc<CompiledPlugin>>,
     wasm_constructions: BTreeSet<String>,
     request_seq: Arc<AtomicU64>,
     child_call_index: AtomicU64,
@@ -3344,7 +3345,7 @@ impl ExecutorSession {
         }
         let mut described_uses_custom_gpu_kernels = false;
         if let Some(wasm_path) = wasm_path {
-            match CompiledWasmPlugin::from_file(
+            match CompiledPlugin::from_file(
                 &wasm_path,
                 wasm_sha256.as_deref(),
                 self.config.wasm_sandbox.clone(),
@@ -3437,7 +3438,7 @@ impl ExecutorSession {
             native_kernels: reg.descriptors().len(),
             fatbin_budget_mib: reg.total_estimated_fatbin_mib(),
             wasm_sha256: self.wasm_plugin.as_ref().map(|p| p.sha256().to_owned()),
-            wasm_wit: self.wasm_plugin.as_ref().map(|_| WIT_CONTRACT_VERSION),
+            wasm_wit: self.wasm_plugin.as_ref().map(|_| WIT_PLUGIN_CONTRACT_VERSION),
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -4343,7 +4344,7 @@ impl ExecutorSession {
 
     fn on_invoke_wasm<W: Write + Send>(
         &mut self,
-        plugin: Arc<CompiledWasmPlugin>,
+        plugin: Arc<CompiledPlugin>,
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
@@ -4431,18 +4432,18 @@ impl ExecutorSession {
             }
         }
 
-        struct BridgeBuiltins {
+        struct BridgeBackend {
             tx: mpsc::SyncSender<HostBridgeMsg>,
             cancel_flag: Arc<AtomicBool>,
         }
-        impl BuiltinCaller for BridgeBuiltins {
-            fn call_builtin(
+        impl BridgeBackend {
+            fn call_raw(
                 &mut self,
                 target: &str,
                 request_json: &str,
-            ) -> std::result::Result<String, String> {
+            ) -> std::result::Result<String, HostError> {
                 if self.cancel_flag.load(Ordering::Acquire) {
-                    return Err("cancelled".to_owned());
+                    return Err(HostError::cancelled());
                 }
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 self.tx
@@ -4451,10 +4452,74 @@ impl ExecutorSession {
                         request_json: request_json.to_owned(),
                         reply_tx,
                     })
-                    .map_err(|_| "wasm host bridge closed".to_owned())?;
+                    .map_err(|_| HostError::internal("wasm host bridge closed"))?;
                 reply_rx
                     .recv()
-                    .map_err(|_| "wasm host builtin callback closed".to_owned())?
+                    .map_err(|_| HostError::internal("wasm host builtin callback closed"))?
+                    .map_err(|msg| HostError::new("call_failed", msg, false))
+            }
+        }
+        impl PluginHostBackend for BridgeBackend {
+            fn call(
+                &mut self,
+                function: &str,
+                request_json: &str,
+            ) -> std::result::Result<String, HostError> {
+                self.call_raw(function, request_json)
+            }
+
+            fn llm_ask(&mut self, req: LlmRequest) -> std::result::Result<LlmResponse, HostError> {
+                let target = match req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    Some(m) if m.contains('/') => m.to_owned(),
+                    Some(m) => format!("{m}/ask"),
+                    None => "_/qwen3.6/ask".to_owned(),
+                };
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "instructions".into(),
+                    json!({
+                        "text": req.prompt,
+                        "references": req.images,
+                    }),
+                );
+                if let Some(system) = req.system {
+                    payload.insert("system".into(), Value::String(system));
+                }
+                if let Some(max_tokens) = req.max_tokens {
+                    payload.insert("max_tokens".into(), json!(max_tokens));
+                }
+                if let Some(temperature) = req.temperature {
+                    payload.insert("temperature".into(), json!(temperature));
+                }
+                if let Some(schema) = req.json_schema {
+                    payload.insert("json_schema".into(), Value::String(schema));
+                }
+                let raw = self.call_raw(&target, &Value::Object(payload).to_string())?;
+                let parsed = serde_json::from_str::<Value>(&raw).ok();
+                let text = parsed
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("result")
+                            .and_then(|r| r.get("text"))
+                            .or_else(|| v.get("text"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or(raw);
+                let finish_reason = parsed
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("result")
+                            .and_then(|r| r.get("finish_reason"))
+                            .or_else(|| v.get("finish_reason"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned);
+                Ok(LlmResponse {
+                    text,
+                    model: target,
+                    finish_reason,
+                })
             }
         }
 
@@ -4465,14 +4530,14 @@ impl ExecutorSession {
                 .get(&invoke.request_id)
                 .is_some_and(|dl| *dl > now);
 
-        let ctx = WasmInvokeContext {
+        let ctx = PluginInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
             request_json,
             spool: invoke.spool.clone(),
             max_output_bytes: invoke.max_output_bytes,
             allowed_inputs,
-            cancel_flag: Arc::clone(&cancel_flag),
+            cancel: CancelSignal::from_flag(Arc::clone(&cancel_flag)),
             deadline,
             previews_enabled,
         };
@@ -4487,11 +4552,11 @@ impl ExecutorSession {
                 tx: tx.clone(),
                 cancel_flag: Arc::clone(&cancel_flag),
             });
-            let builtins = Box::new(BridgeBuiltins {
+            let backend = Box::new(BridgeBackend {
                 tx,
                 cancel_flag: Arc::clone(&cancel_flag),
             });
-            let worker = scope.spawn(move || plugin.invoke(ctx, sink, builtins));
+            let worker = scope.spawn(move || plugin.invoke(ctx, sink, backend));
 
             while let Ok(msg) = rx.recv() {
                 if cancel_flag.load(Ordering::Acquire) {
@@ -4612,7 +4677,7 @@ impl ExecutorSession {
 
         match exec_res {
             Ok(outcome) => {
-                let max_result_bytes = crate::wasm_host::MAX_RESULT_JSON_BYTES;
+                let max_result_bytes = MAX_RESULT_JSON_BYTES;
                 if outcome.response_json.len() > max_result_bytes {
                     return Ok(Frame {
                         reply: "invoke".into(),
@@ -4715,7 +4780,7 @@ impl ExecutorSession {
             Err(WasmError::Cancelled) => Ok(cancelled_invoke_frame(&invoke.request_id, t0)),
             Err(err) => {
                 let origin = match err {
-                    WasmError::GuestError(_)
+                    WasmError::GuestError { .. }
                     | WasmError::FuelExhausted
                     | WasmError::MemoryLimitExceeded(_)
                     | WasmError::OutputLimitExceeded(_)
@@ -9580,10 +9645,6 @@ pub(crate) fn validate_spool_dir_pub(spool: &Path) -> io::Result<()> {
 }
 
 /// Crate-internal wrapper for symlink-checked spool writes (reused by `minimax_h3_app`).
-pub(crate) fn write_spool_file_checked_pub(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_spool_file_checked(path, bytes)
-}
-
 /// Validate `invoke.spool` before creating or writing any artifact: reject empty paths,
 /// `..` parent traversals, and symlinks (matching TensorD's `O_NOFOLLOW` spool custody).
 fn validate_spool_dir(spool: &Path) -> io::Result<()> {

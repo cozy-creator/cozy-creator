@@ -1,19 +1,24 @@
-//! Detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`, `#4590`).
+//! Detached sandboxed `.wasm` workflow execution (`cozy:workflow@0.2.0` via `cozy-wasm-host`).
 //!
-//! Owner decision (2026-12-15):
+//! Owner decision (2026-12-15, 2026-12-18):
 //! - Strictly two execution paths: local HTTP/2 scripts OR compiled sandboxed `.wasm` sent to a
 //!   machine for detached execution. Raw `.py`/`.sh` host `exec` is never accepted.
 //! - Zero WASI capabilities (`wasi:filesystem/*`, `wasi:sockets/*`, `wasi:cli/*`, etc. are refused
 //!   at `instantiate_pre` link time).
-//! - Strict memory (`ResourceLimiter`), deterministic fuel, and epoch interruption limits.
-//! - Native-speed `cozy:media/ops@0.1.0` backed by `strassen-media` with pre-decode header bounds.
-//! - Local 0ms-hop `call-tool` dispatch into Engine's own `Runs` service, RAM-only SSE event ring
-//!   buffer (zero workflow logs persisted to disk), cooperative cancellation & timeout propagating
-//!   to active child runs, and zero-trace child-run cleanup on exit.
+//! - Strict memory (`TrackingLimits`), deterministic fuel, and condvar-woken epoch interruption
+//!   owned by the unified `cozy-wasm-host` crate (`#![forbid(unsafe_code)]`).
+//! - Native-speed `cozy:media/ops@0.2.0` RAII resources (`image`, `audio`) backed by
+//!   `strassen-media` with pre-decode header bounds.
+//! - Local 0ms-hop `call` and bounded parallel `call-batch` dispatch into Engine's own `Runs`
+//!   service, `llm-ask` & guide-backed `rewrite` via Engine runs, actor-scoped `memo-get`/`memo-put`
+//!   backed by Engine's object store, RAII `artifact` resource lease release on drop, RAM-only SSE
+//!   event ring buffer, cooperative cancellation & timeout propagating to active child runs, and
+//!   zero-trace child-run cleanup on exit.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::error::{Error, Kind};
@@ -22,12 +27,14 @@ use api::workflow::{
     decode_workflow_wasm, validate_workflow_id, WorkflowEvent, WorkflowEventKind, WorkflowList,
     WorkflowOutput, WorkflowRequest, WorkflowState, WorkflowStatus,
 };
-use futures_util::Stream;
-use strassen_media::{
-    decode_webp_lossless_header, decode_webp_lossless_rgba, encode_png_rgb, encode_ppm_rgb,
-    encode_webp_rgb, resize_bilinear_rgb8, resize_lanczos3_rgb8, try_decode_ppm_p6,
-    try_decode_wav_stereo_f32, RoundingMode,
+use cozy_wasm_host::{
+    validate_output_name, ArtifactDescriptor, CallOutput, CallSpec, CancelSignal, CompiledWorkflow,
+    HostError, LlmRequest, LlmResponse, LogLevel, RewriteRequest, RewriteResponse, WasmError,
+    WasmSandboxConfig, WorkflowHostBackend, WorkflowRunContext, DEFAULT_MAX_BATCH_CONCURRENCY,
+    DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_COUNT,
+    DEFAULT_MAX_TABLE_ELEMENTS, DEFAULT_MAX_TOOL_CALLS,
 };
+use futures_util::Stream;
 use tokio::sync::broadcast;
 
 use crate::api::auth::VerifiedActor;
@@ -38,36 +45,12 @@ use crate::runs::{actor_id, Log as RunLog, OutputSnapshot, Runs};
 const MAX_RETAINED_WORKFLOWS: usize = 256;
 /// Maximum RAM-only SSE events buffered per workflow.
 const MAX_EVENTS_PER_WORKFLOW: usize = 4096;
-/// Default Wasmtime linear memory cap per detached workflow (256 MiB).
-const DEFAULT_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
-/// Default instruction fuel budget per detached workflow.
-const DEFAULT_MAX_FUEL: u64 = 10_000_000_000;
-/// Default max table elements per workflow.
-const DEFAULT_MAX_TABLE_ELEMENTS: usize = 10_000;
-/// Maximum `call-tool` invocations per workflow (prevents infinite spawn bombs).
-const DEFAULT_MAX_TOOL_CALLS: u32 = 256;
-/// Maximum emitted outputs per workflow.
-const DEFAULT_MAX_OUTPUTS: usize = 256;
-/// Maximum result JSON size returned by `run()` (16 MiB).
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-const MAX_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum single log message length (16 KiB).
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-const MAX_LOG_BYTES: usize = 16 * 1024;
+/// Maximum actor-scoped memo index entries tracked in RAM per `WorkflowManager`.
+const MAX_WORKFLOW_MEMO_ENTRIES: usize = 1024;
 /// Bounded wait for a cancelled child run to settle before purging its artifacts.
 const CHILD_PURGE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Maximum live opaque media handles per workflow store.
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-const MAX_MEDIA_HANDLES: usize = 64;
-/// Maximum single decoded media buffer (32 MiB).
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-const MAX_MEDIA_BUFFER_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum total decoded media buffers per workflow store (128 MiB).
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-const MAX_TOTAL_MEDIA_BYTES: usize = 128 * 1024 * 1024;
-/// Maximum image width/height in `cozy:media/ops`.
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-const MAX_MEDIA_DIMENSION: u32 = 8192;
+/// Default Cozy LLM package/entrypoint used by `llm-ask` and `rewrite`.
+const DEFAULT_LLM_TARGET: &str = "_/qwen3.6/ask";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -75,86 +58,40 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn normalize_log_level(level: &str) -> &'static str {
-    match level.trim().to_ascii_lowercase().as_str() {
-        "debug" | "trace" => "debug",
-        "warn" | "warning" => "warning",
-        "error" | "critical" | "fatal" => "error",
-        _ => "info",
-    }
-}
-
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
-}
-
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn validate_output_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 128 {
-        return Err("output name must be 1..=128 bytes".into());
-    }
-    if name.starts_with('.') || name.contains("..") {
-        return Err(format!("invalid output name {name:?}"));
-    }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']'))
-    {
-        return Err(format!(
-            "output name {name:?} contains disallowed characters"
-        ));
-    }
-    Ok(())
-}
-
 /// Parse a canonical tool target (`org/package-name/function`, with first-party `_` org
 /// silent/dropped when omitted) into `(package, entrypoint, release)`.
 pub(crate) fn parse_tool_target(target: &str) -> Result<(String, String, Option<String>), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return Err("call-tool target must not be empty".into());
+        return Err("call target must not be empty".into());
     }
     let parsed = api::target::Published::parse(trimmed).map_err(|e| e.into_message())?;
     let function = parsed.function.ok_or_else(|| {
         format!(
-            "call-tool target {trimmed:?} must include a function (expected [org/]package/function)"
+            "call target {trimmed:?} must include a function (expected [org/]package/function)"
         )
     })?;
     Ok((parsed.package, function, parsed.release))
 }
 
-/// Convert JSON `WorkflowRequest::params` into guest-facing string values (`get-param(name)`).
-fn stringify_params(params: &BTreeMap<String, serde_json::Value>) -> BTreeMap<String, String> {
-    params
-        .iter()
-        .map(|(k, v)| {
-            let text = match v {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            (k.clone(), text)
-        })
-        .collect()
+fn resolve_llm_target(model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) if m.contains('/') => m.to_owned(),
+        Some(m) => format!("{m}/ask"),
+        None => DEFAULT_LLM_TARGET.to_owned(),
+    }
 }
 
 /// Sandbox resource caps for a detached workflow execution.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 pub(crate) struct WorkflowLimits {
     pub(crate) max_memory_bytes: usize,
     pub(crate) max_fuel: u64,
     pub(crate) max_table_elements: usize,
     pub(crate) max_tool_calls: u32,
     pub(crate) max_outputs: usize,
+    pub(crate) max_batch_size: usize,
+    pub(crate) max_batch_concurrency: usize,
     pub(crate) max_retained_workflows: usize,
 }
 
@@ -165,14 +102,65 @@ impl Default for WorkflowLimits {
             max_fuel: DEFAULT_MAX_FUEL,
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
             max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
-            max_outputs: DEFAULT_MAX_OUTPUTS,
+            max_outputs: DEFAULT_MAX_OUTPUT_COUNT,
+            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+            max_batch_concurrency: DEFAULT_MAX_BATCH_CONCURRENCY,
             max_retained_workflows: MAX_RETAINED_WORKFLOWS,
         }
     }
 }
 
-/// Host dispatch backend invoked by a running workflow for `call-tool`, `rewrite`, `guide`,
-/// `discover`, `emit-output` validation, and child-run cancellation/cleanup.
+impl WorkflowLimits {
+    fn to_sandbox_config(&self) -> WasmSandboxConfig {
+        WasmSandboxConfig {
+            max_memory_bytes: self.max_memory_bytes,
+            max_fuel: self.max_fuel,
+            max_table_elements: self.max_table_elements,
+            max_tool_calls: self.max_tool_calls,
+            max_output_count: self.max_outputs,
+            max_batch_size: self.max_batch_size,
+            max_batch_concurrency: self.max_batch_concurrency,
+            ..WasmSandboxConfig::default()
+        }
+    }
+}
+
+/// Bounded actor-scoped index mapping `(actor, memo_key)` -> `sha256:<hex>` digest stored in
+/// Engine's `Objects` store.
+#[derive(Default)]
+struct WorkflowMemoStore {
+    order: VecDeque<(String, String)>,
+    entries: HashMap<(String, String), String>,
+}
+
+impl WorkflowMemoStore {
+    fn get(&self, actor: &str, key: &str) -> Option<String> {
+        self.entries
+            .get(&(actor.to_owned(), key.to_owned()))
+            .cloned()
+    }
+
+    fn put(&mut self, actor: &str, key: &str, digest: String) {
+        let map_key = (actor.to_owned(), key.to_owned());
+        if self.entries.contains_key(&map_key) {
+            self.entries.insert(map_key, digest);
+            return;
+        }
+        while self.entries.len() >= MAX_WORKFLOW_MEMO_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(map_key.clone());
+        self.entries.insert(map_key, digest);
+    }
+}
+
+/// Host dispatch backend invoked by a running workflow for `call`, `call-batch`, `llm-ask`,
+/// `rewrite`, `memo-get`/`memo-put`, `guide`, `discover`, `emit-output`, artifact reads, and
+/// RAII lease/child-run lifecycle management.
 pub(crate) trait WorkflowDispatcher: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn call_tool(
@@ -181,12 +169,181 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         step_index: u32,
         target: &str,
         json_input: &str,
-        stays: bool,
         prior_child_runs: &[String],
         cancel_flag: &AtomicBool,
         timed_out: &AtomicBool,
         on_starting: &dyn Fn(&str) -> Result<(), String>,
-    ) -> Result<(String, String), String>;
+    ) -> Result<(String, CallOutput), HostError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn llm_ask(
+        &self,
+        workflow_id: &str,
+        step_index: u32,
+        req: &LlmRequest,
+        prior_child_runs: &[String],
+        cancel_flag: &AtomicBool,
+        timed_out: &AtomicBool,
+        on_starting: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<LlmResponse, HostError> {
+        let target = resolve_llm_target(req.model.as_deref());
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "instructions".into(),
+            serde_json::json!({
+                "text": req.prompt,
+                "references": req.images,
+            }),
+        );
+        if let Some(ref system) = req.system {
+            payload.insert("system".into(), serde_json::Value::String(system.clone()));
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            payload.insert("max_tokens".into(), serde_json::json!(max_tokens));
+        }
+        if let Some(temperature) = req.temperature {
+            payload.insert("temperature".into(), serde_json::json!(temperature));
+        }
+        if let Some(ref schema) = req.json_schema {
+            payload.insert(
+                "json_schema".into(),
+                serde_json::Value::String(schema.clone()),
+            );
+        }
+        let (_, output) = self.call_tool(
+            workflow_id,
+            step_index,
+            &target,
+            &serde_json::Value::Object(payload).to_string(),
+            prior_child_runs,
+            cancel_flag,
+            timed_out,
+            on_starting,
+        )?;
+        let parsed = serde_json::from_str::<serde_json::Value>(&output.result_json).ok();
+        let text = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("result")
+                    .and_then(|r| r.get("text"))
+                    .or_else(|| v.get("text"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_owned)
+            .unwrap_or(output.result_json);
+        let finish_reason = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("result")
+                    .and_then(|r| r.get("finish_reason"))
+                    .or_else(|| v.get("finish_reason"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_owned);
+        Ok(LlmResponse {
+            text,
+            model: target,
+            finish_reason,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite(
+        &self,
+        workflow_id: &str,
+        step_index: u32,
+        req: &RewriteRequest,
+        prior_child_runs: &[String],
+        cancel_flag: &AtomicBool,
+        timed_out: &AtomicBool,
+        on_starting: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<RewriteResponse, HostError> {
+        let model = req.model.trim();
+        let guide = api::guides::find(model);
+        let mut system_parts = vec![format!(
+            "Rewrite the user prompt for target model `{model}`. Return only the rewritten prompt text."
+        )];
+        let mut json_schema: Option<String> = None;
+        let mut negative_prompt: Option<String> = None;
+        if let Some(g) = guide {
+            if !g.prompting.rules.trim().is_empty() {
+                system_parts.push(format!("Model prompting rules:\n{}", g.prompting.rules));
+            }
+            if !g.prompting.dialect.trim().is_empty() {
+                system_parts.push(format!("Target dialect: {}", g.prompting.dialect));
+            }
+            if !g.prompting.avoid.is_empty() {
+                system_parts.push(format!("Avoid: {}", g.prompting.avoid.join("; ")));
+            }
+            if let Some(ref hint) = g.prompting.json_schema_hint {
+                json_schema = Some(hint.clone());
+            }
+            negative_prompt = g.prompting.default_negative_prompt.clone();
+        }
+        if let Some(ref dialect) = req.dialect {
+            if !dialect.trim().is_empty() {
+                system_parts.push(format!("Requested dialect: {}", dialect.trim()));
+            }
+        }
+        if let Some(ref style) = req.style {
+            if !style.trim().is_empty() {
+                system_parts.push(format!("Requested style: {}", style.trim()));
+            }
+        }
+        let llm_req = LlmRequest {
+            model: None,
+            system: Some(system_parts.join("\n\n")),
+            prompt: req.prompt.trim().to_owned(),
+            images: Vec::new(),
+            max_tokens: Some(1024),
+            temperature: Some(0.4),
+            json_schema,
+        };
+        let llm_resp = self.llm_ask(
+            workflow_id,
+            step_index,
+            &llm_req,
+            prior_child_runs,
+            cancel_flag,
+            timed_out,
+            on_starting,
+        )?;
+        Ok(RewriteResponse {
+            prompt: llm_resp.text.trim().to_owned(),
+            negative_prompt,
+            model: model.to_owned(),
+        })
+    }
+
+    fn memo_get(&self, _key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        Ok(None)
+    }
+
+    fn memo_put(&self, _key: &str, _value: &[u8]) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn input_artifact_descriptor(&self, raw_ref: &str) -> ArtifactDescriptor {
+        ArtifactDescriptor {
+            id: raw_ref.to_owned(),
+            media_type: "application/octet-stream".to_owned(),
+        }
+    }
+
+    fn read_artifact_bytes(
+        &self,
+        _child_runs: &[String],
+        artifact_id: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, HostError> {
+        Err(HostError::new(
+            "artifact_unreadable",
+            format!("artifact {artifact_id:?} bytes are unavailable in this dispatcher"),
+            false,
+        ))
+    }
+
+    fn release_artifact_lease(&self, _artifact_id: &str) {}
 
     fn normalize_emitted_ref(
         &self,
@@ -238,34 +395,37 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         None
     }
 
-    fn rewrite(&self, prompt: &str, model: &str) -> Result<String, String>;
-
-    fn guide(&self, model: &str) -> Result<String, String> {
+    fn guide(&self, model: &str) -> Result<String, HostError> {
         let asked = model.trim();
         if asked.is_empty() {
             return serde_json::to_string(api::guides::registry())
-                .map_err(|e| format!("guide serialization failed: {e}"));
+                .map_err(|e| HostError::internal(format!("guide serialization failed: {e}")));
         }
         if let Some(found) = api::guides::find(asked) {
             return serde_json::to_string(found)
-                .map_err(|e| format!("guide serialization failed: {e}"));
+                .map_err(|e| HostError::internal(format!("guide serialization failed: {e}")));
         }
         let known: Vec<&str> = api::guides::all()
             .iter()
             .map(|g| g.lineage.as_str())
             .collect();
-        Err(format!(
-            "guide_not_found: no guide for {asked:?}; available: {}",
-            known.join(", ")
+        Err(HostError::new(
+            "guide_not_found",
+            format!(
+                "no guide for {asked:?}; available: {}",
+                known.join(", ")
+            ),
+            false,
         ))
     }
 
-    fn discover(&self, query_json: &str) -> Result<String, String> {
+    fn discover(&self, query_json: &str) -> Result<String, HostError> {
         let query: serde_json::Value = if query_json.trim().is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::from_str(query_json)
-                .map_err(|e| format!("discover query is not valid JSON: {e}"))?
+            serde_json::from_str(query_json).map_err(|e| {
+                HostError::invalid_input(format!("discover query is not valid JSON: {e}"))
+            })?
         };
         let filter = query
             .get("query")
@@ -304,6 +464,7 @@ struct ChildOutputMeta {
     output: String,
     index: Option<u32>,
     media_type: String,
+    digest: String,
 }
 
 #[derive(Default)]
@@ -316,14 +477,16 @@ struct WorkflowOutputIndex {
     by_attempt_ref: HashMap<String, ChildOutputMeta>,
 }
 
-/// Real Engine dispatcher executing `call-tool` locally at 0ms hop latency against `Arc<Runs>`.
+/// Real Engine dispatcher executing `call`, `call-batch`, `llm-ask`, `rewrite`, and `memo`
+/// locally at 0ms hop latency against `Arc<Runs>`.
 struct EngineRunsDispatcher {
     runs: Arc<Runs>,
     actor: VerifiedActor,
     workflow_id: String,
     lease_nonce: String,
+    memo_store: Arc<Mutex<WorkflowMemoStore>>,
     output_index: Mutex<WorkflowOutputIndex>,
-    /// Active workflow-lifetime leases protecting inputs & intermediates until completion.
+    /// Active workflow-lifetime leases protecting inputs & intermediates until drop or completion.
     pin_leases: Mutex<HashMap<String, String>>,
     /// Emitted final output leases retained until explicit release or eviction.
     out_leases: Mutex<HashMap<String, String>>,
@@ -334,12 +497,14 @@ impl EngineRunsDispatcher {
         runs: Arc<Runs>,
         actor: VerifiedActor,
         workflow_id: String,
+        memo_store: Arc<Mutex<WorkflowMemoStore>>,
     ) -> Self {
         Self {
             runs,
             actor,
             workflow_id,
             lease_nonce: crate::uuid::simple()[..8].to_owned(),
+            memo_store,
             output_index: Mutex::new(WorkflowOutputIndex::default()),
             pin_leases: Mutex::new(HashMap::new()),
             out_leases: Mutex::new(HashMap::new()),
@@ -454,6 +619,7 @@ impl EngineRunsDispatcher {
                 output: p.output.clone(),
                 index: idx_opt,
                 media_type: p.media_type.clone(),
+                digest: p.digest.clone(),
             };
             index
                 .by_output
@@ -586,6 +752,64 @@ impl EngineRunsDispatcher {
             }
         }
     }
+    fn release_single_pin_lease(&self, hex: &str) {
+        let lease_id = self
+            .pin_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(hex);
+        let Some(lease_id) = lease_id else {
+            return;
+        };
+        if !self.runs.service.engine.is_zero_trace() {
+            return;
+        }
+        let actor_key = self.actor_lease_key();
+        if let Err(err) = self
+            .runs
+            .service
+            .engine
+            .release_artifact_lease(&actor_key, &lease_id)
+        {
+            tracing::warn!(
+                workflow = %self.workflow_id,
+                lease_id = %lease_id,
+                "workflow RAII artifact lease release failed: {err}"
+            );
+        }
+    }
+}
+
+fn read_output_snapshot_bounded(
+    snap: OutputSnapshot,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HostError> {
+    if snap.length > max_bytes as u64 {
+        return Err(HostError::new(
+            "artifact_too_large",
+            format!(
+                "artifact size {} bytes exceeds {max_bytes} byte limit",
+                snap.length
+            ),
+            false,
+        ));
+    }
+    let mut out = Vec::with_capacity((snap.length as usize).min(max_bytes));
+    for (mut part, _) in snap.parts {
+        let remaining = max_bytes.saturating_sub(out.len());
+        let mut limited = (&mut part).take((remaining as u64) + 1);
+        limited.read_to_end(&mut out).map_err(|e| {
+            HostError::new("io_error", format!("failed reading artifact: {e}"), false)
+        })?;
+        if out.len() > max_bytes {
+            return Err(HostError::new(
+                "artifact_too_large",
+                format!("artifact exceeds {max_bytes} byte limit"),
+                false,
+            ));
+        }
+    }
+    Ok(out)
 }
 
 impl WorkflowDispatcher for EngineRunsDispatcher {
@@ -595,35 +819,37 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
         step_index: u32,
         target: &str,
         json_input: &str,
-        _stays: bool,
         prior_child_runs: &[String],
         cancel_flag: &AtomicBool,
         timed_out: &AtomicBool,
         on_starting: &dyn Fn(&str) -> Result<(), String>,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, CallOutput), HostError> {
         if cancel_flag.load(Ordering::Acquire) {
-            return Err("cancelled: workflow cancelled before call-tool".into());
+            return Err(HostError::cancelled());
         }
         if timed_out.load(Ordering::Acquire) {
-            return Err("workflow_timeout: workflow deadline exceeded before call-tool".into());
+            return Err(HostError::timed_out());
         }
-        let (package, entrypoint, release) = parse_tool_target(target)?;
+        let (package, entrypoint, release) =
+            parse_tool_target(target).map_err(HostError::invalid_input)?;
         let (payload, resolved_inputs) = if json_input.trim().is_empty() {
             (None, Vec::new())
         } else {
             let mut value: serde_json::Value = serde_json::from_str(json_input)
-                .map_err(|e| format!("call-tool json-input is not valid JSON: {e}"))?;
+                .map_err(|e| HostError::invalid_input(format!("call input is not valid JSON: {e}")))?;
             let resolved_inputs = resolve_json_inputs(&mut value, &|parsed| {
                 self.resolve_tool_input(prior_child_runs, parsed)
-            })?;
+            })
+            .map_err(HostError::invalid_input)?;
             let rewritten = if resolved_inputs.is_empty() {
                 json_input.to_owned()
             } else {
-                serde_json::to_string(&value)
-                    .map_err(|e| format!("call-tool json-input serialization failed: {e}"))?
+                serde_json::to_string(&value).map_err(|e| {
+                    HostError::internal(format!("call input serialization failed: {e}"))
+                })?
             };
             let json = v1::Json::parse(rewritten)
-                .map_err(|e| format!("call-tool json-input is not valid JSON: {e}"))?;
+                .map_err(|e| HostError::invalid_input(format!("call input is not valid JSON: {e}")))?;
             (Some(json), resolved_inputs)
         };
         for input in &resolved_inputs {
@@ -636,7 +862,15 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
             &crate::uuid::simple()[..8]
         );
         // Pre-register `child_id` BEFORE `accept()` so a concurrent cancel/timeout cannot miss it.
-        on_starting(&child_id)?;
+        on_starting(&child_id).map_err(|msg| {
+            if cancel_flag.load(Ordering::Acquire) {
+                HostError::cancelled()
+            } else if timed_out.load(Ordering::Acquire) {
+                HostError::timed_out()
+            } else {
+                HostError::internal(msg)
+            }
+        })?;
         let req = v1::RunRequest {
             id: child_id.clone(),
             spec: v1::RunSpec {
@@ -652,32 +886,38 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
                 ..Default::default()
             },
         };
-        let accepted = self
-            .runs
-            .accept(self.actor, vec![req])
-            .map_err(|e| format!("call-tool admission failed ({}): {}", e.code, e.message))?;
+        let accepted = self.runs.accept(self.actor, vec![req]).map_err(|e| {
+            HostError::new(
+                e.code.clone(),
+                format!("call admission failed: {}", e.message),
+                e.kind == Kind::Capacity || e.kind == Kind::Unavailable,
+            )
+        })?;
         let first = accepted
             .into_iter()
             .next()
-            .ok_or_else(|| "call-tool admission returned no result".to_owned())?;
-        first.map_err(|e| format!("call-tool refused ({}): {}", e.code, e.message))?;
+            .ok_or_else(|| HostError::internal("call admission returned no result"))?;
+        first.map_err(|e| {
+            HostError::new(
+                e.code.clone(),
+                format!("call refused: {}", e.message),
+                e.kind == Kind::Capacity || e.kind == Kind::Unavailable,
+            )
+        })?;
 
         let mut log = RunLog::default();
         loop {
             if cancel_flag.load(Ordering::Acquire) {
                 let _ = self.runs.cancel(self.actor, &child_id);
-                return Err("cancelled: workflow cancelled while waiting on child run".into());
+                return Err(HostError::cancelled());
             }
             if timed_out.load(Ordering::Acquire) {
                 let _ = self.runs.cancel(self.actor, &child_id);
-                return Err(
-                    "workflow_timeout: workflow timed out while waiting on child run".into(),
-                );
+                return Err(HostError::timed_out());
             }
-            let events = self
-                .runs
-                .read(self.actor, &child_id, &mut log)
-                .map_err(|e| format!("call-tool read failed ({}): {}", e.code, e.message))?;
+            let events = self.runs.read(self.actor, &child_id, &mut log).map_err(|e| {
+                HostError::new(e.code.clone(), format!("call read failed: {}", e.message), true)
+            })?;
             for ev in events {
                 if let v1::Event::Outcome(outcome) = ev.event {
                     match outcome.status.as_str() {
@@ -690,11 +930,20 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
                                 })
                                 .unwrap_or_else(|| serde_json::json!({}));
                             self.record_child_outputs(&child_id, &result_val, &outcome.outputs);
+                            let mut artifacts = Vec::new();
                             for p in &outcome.outputs {
                                 if p.checkpoint.is_none() {
                                     if let Some(hex) = parse_sha256_hex(&p.digest) {
                                         self.pin_active_object(hex, p.length);
                                     }
+                                    artifacts.push(ArtifactDescriptor {
+                                        id: canonical_run_output_ref(&child_id, &p.output, p.index),
+                                        media_type: if p.media_type.is_empty() {
+                                            "application/octet-stream".to_owned()
+                                        } else {
+                                            p.media_type.clone()
+                                        },
+                                    });
                                 }
                             }
                             let outputs: Vec<serde_json::Value> = outcome
@@ -717,22 +966,169 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
                                 "result": result_val,
                                 "outputs": outputs,
                             });
-                            return Ok((child_id, response.to_string()));
+                            return Ok((
+                                child_id,
+                                CallOutput {
+                                    result_json: response.to_string(),
+                                    artifacts,
+                                },
+                            ));
                         }
                         "canceled" => {
-                            return Err(format!("child run {child_id} was canceled"));
+                            return Err(HostError::new(
+                                "cancelled",
+                                format!("child run {child_id} was canceled"),
+                                false,
+                            ));
                         }
                         other => {
-                            let reason = outcome
+                            let (code, message) = outcome
                                 .reason
-                                .map(|r| format!("{}: {}", r.code, r.message))
-                                .unwrap_or_else(|| format!("child run ended with status {other}"));
-                            return Err(reason);
+                                .map(|r| (r.code, r.message))
+                                .unwrap_or_else(|| {
+                                    (
+                                        "child_run_failed".into(),
+                                        format!("child run ended with status {other}"),
+                                    )
+                                });
+                            return Err(HostError::new(code, message, false));
                         }
                     }
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        let owner = actor_id(self.actor);
+        let digest = self
+            .memo_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&owner, key);
+        let Some(digest) = digest else {
+            return Ok(None);
+        };
+        match self.runs.objects.read(&owner, &digest) {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(HostError::new(
+                "memo_read_failed",
+                format!("failed to read memo object {digest}: {err}"),
+                true,
+            )),
+        }
+    }
+
+    fn memo_put(&self, key: &str, value: &[u8]) -> Result<(), HostError> {
+        let owner = actor_id(self.actor);
+        let hex = tensorfs::sha256::hex_digest(value);
+        let digest = format!("sha256:{hex}");
+        self.runs
+            .objects
+            .carried(&owner, &digest, value)
+            .map_err(|e| {
+                HostError::new(
+                    "memo_store_failed",
+                    format!("failed to store memo object: {e:?}"),
+                    true,
+                )
+            })?;
+        self.pin_active_object(&hex, value.len() as u64);
+        self.memo_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(&owner, key, digest);
+        Ok(())
+    }
+
+    fn input_artifact_descriptor(&self, raw_ref: &str) -> ArtifactDescriptor {
+        let media_type = match parse_workflow_ref(raw_ref) {
+            Ok(Some(ParsedWorkflowRef::ArtifactDigest { hex, .. })) => self
+                .runs
+                .open_object_snapshot(&actor_id(self.actor), &hex, None)
+                .ok()
+                .map(|snap| snap.media_type)
+                .filter(|mt| !mt.is_empty())
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            _ => "application/octet-stream".to_owned(),
+        };
+        ArtifactDescriptor {
+            id: raw_ref.to_owned(),
+            media_type,
+        }
+    }
+
+    fn read_artifact_bytes(
+        &self,
+        child_runs: &[String],
+        artifact_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, HostError> {
+        let parsed = parse_workflow_ref(artifact_id)
+            .map_err(HostError::invalid_input)?
+            .ok_or_else(|| {
+                HostError::invalid_input(format!("unrecognized artifact ref {artifact_id:?}"))
+            })?;
+        match parsed {
+            ParsedWorkflowRef::RunOutput {
+                child_id,
+                output,
+                index,
+            } => {
+                if !child_runs.iter().any(|c| c == &child_id) {
+                    return Err(HostError::new(
+                        "unauthorized_artifact",
+                        format!("artifact {artifact_id:?} does not belong to this workflow"),
+                        false,
+                    ));
+                }
+                let snap = self
+                    .runs
+                    .open_output(self.actor, &child_id, &output, index)
+                    .map_err(|e| HostError::new(e.code.clone(), e.message.clone(), false))?;
+                read_output_snapshot_bounded(snap, max_bytes)
+            }
+            ParsedWorkflowRef::ArtifactDigest { hex, digest } => {
+                let hint = self.output_media_type_hint(&digest);
+                let snap = self
+                    .runs
+                    .open_object_snapshot(&actor_id(self.actor), &hex, hint.as_deref())
+                    .map_err(|e| HostError::new(e.code.clone(), e.message.clone(), false))?;
+                read_output_snapshot_bounded(snap, max_bytes)
+            }
+            ParsedWorkflowRef::AttemptRef(raw) => Err(HostError::invalid_input(format!(
+                "cannot read executor-internal spool ref {raw:?}"
+            ))),
+        }
+    }
+
+    fn release_artifact_lease(&self, artifact_id: &str) {
+        let Ok(Some(parsed)) = parse_workflow_ref(artifact_id) else {
+            return;
+        };
+        match parsed {
+            ParsedWorkflowRef::ArtifactDigest { hex, .. } => {
+                self.release_single_pin_lease(&hex);
+            }
+            ParsedWorkflowRef::RunOutput {
+                child_id,
+                output,
+                index,
+            } => {
+                let digest = self
+                    .output_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_output
+                    .get(&(child_id, output, index))
+                    .map(|m| m.digest.clone());
+                if let Some(hex) = digest.as_deref().and_then(parse_sha256_hex) {
+                    self.release_single_pin_lease(hex);
+                }
+            }
+            ParsedWorkflowRef::AttemptRef(_) => {}
         }
     }
 
@@ -901,16 +1297,6 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
             .filter(|mt| !mt.is_empty())
     }
 
-    fn rewrite(&self, prompt: &str, model: &str) -> Result<String, String> {
-        let guide = api::guides::find(model.trim());
-        let summary = guide.map(|g| g.summary.as_str()).unwrap_or("");
-        if summary.is_empty() {
-            Ok(prompt.trim().to_owned())
-        } else {
-            Ok(format!("{} [model={}]", prompt.trim(), model.trim()))
-        }
-    }
-
     fn cancel_child_run(&self, child_run_id: &str) {
         let _ = self.runs.cancel(self.actor, child_run_id);
     }
@@ -959,19 +1345,6 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
     }
 }
 
-#[derive(Default)]
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-struct WatchdogSignal {
-    canceled: bool,
-    done: bool,
-}
-
-type WatchdogWake = Arc<(Mutex<WatchdogSignal>, Condvar)>;
-
-fn new_watchdog_wake() -> WatchdogWake {
-    Arc::new((Mutex::new(WatchdogSignal::default()), Condvar::new()))
-}
-
 /// Internal per-workflow RAM-only state and event ring buffer.
 struct WorkflowRecord {
     owner_actor: String,
@@ -980,8 +1353,7 @@ struct WorkflowRecord {
     events: VecDeque<WorkflowEvent>,
     next_seq: u64,
     active_child_runs: Vec<String>,
-    cancel_flag: Arc<AtomicBool>,
-    cancel_wake: WatchdogWake,
+    cancel: CancelSignal,
     timed_out: Arc<AtomicBool>,
     dispatcher: Arc<dyn WorkflowDispatcher>,
     tx: broadcast::Sender<WorkflowEvent>,
@@ -1007,6 +1379,7 @@ impl WorkflowRecord {
 /// Manager owning all active and recent detached `.wasm` workflows in RAM.
 pub(crate) struct WorkflowManager {
     inner: Mutex<WorkflowStore>,
+    memo_store: Arc<Mutex<WorkflowMemoStore>>,
     limits: WorkflowLimits,
 }
 
@@ -1098,6 +1471,7 @@ impl WorkflowManager {
     pub(crate) fn with_limits(limits: WorkflowLimits) -> Self {
         Self {
             inner: Mutex::new(WorkflowStore::default()),
+            memo_store: Arc::new(Mutex::new(WorkflowMemoStore::default())),
             limits,
         }
     }
@@ -1113,8 +1487,12 @@ impl WorkflowManager {
     ) -> Result<WorkflowState, Error> {
         let id = resolve_workflow_id(&request.id)?;
         request.id = id.clone();
-        let dispatcher: Arc<dyn WorkflowDispatcher> =
-            Arc::new(EngineRunsDispatcher::new(runs, actor, id));
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(
+            runs,
+            actor,
+            id,
+            Arc::clone(&self.memo_store),
+        ));
         self.launch_with_dispatcher(actor_id(actor), dispatcher, request, admission)
     }
 
@@ -1134,16 +1512,22 @@ impl WorkflowManager {
 
         // Compile and link-validate synchronously BEFORE spawning so bad or WASI-escaping
         // `.wasm` components fail immediately with 400.
-        let compiled = runtime::CompiledWorkflow::from_bytes(&wasm_bytes, self.limits.clone())?;
+        let compiled =
+            CompiledWorkflow::from_bytes(&wasm_bytes, None, self.limits.to_sandbox_config())
+                .map_err(wasm_compile_error_to_api)?;
 
         // Only enforce a wall-clock deadline when the caller explicitly passes `--timeout` (category b, cl-1376).
         let deadline = request
             .timeout_s
             .map(|s| Instant::now() + Duration::from_secs(s.max(1)));
-        let params = stringify_params(&request.params);
+        let params_json = serde_json::to_string(&request.params).map_err(|e| {
+            Error::validation(
+                "workflow_params_invalid",
+                format!("workflow params cannot be serialized as JSON: {e}"),
+            )
+        })?;
         let inputs = request.inputs;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_wake = new_watchdog_wake();
+        let cancel = CancelSignal::new();
         let timed_out = Arc::new(AtomicBool::new(false));
         let started_at_ms = now_ms();
 
@@ -1172,8 +1556,7 @@ impl WorkflowManager {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
-            cancel_flag: Arc::clone(&cancel_flag),
-            cancel_wake: Arc::clone(&cancel_wake),
+            cancel: cancel.clone(),
             timed_out: Arc::clone(&timed_out),
             dispatcher: Arc::clone(&dispatcher),
             tx,
@@ -1214,20 +1597,43 @@ impl WorkflowManager {
         let dispatcher_bg = Arc::clone(&dispatcher);
         let spawned = std::thread::Builder::new()
             .name(format!("cozy-wf-{id}"))
-            .spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || {
+            .spawn(move || crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
                 // Keep the rental/local `Lifecycle::Admission` lease alive until execution AND
                 // child-run cleanup finish so a rental pod never idle-releases mid-workflow.
                 let _admission = admission;
-                let run_outcome = compiled.execute(
-                    &id_bg,
-                    params,
+                let timeout_record = Arc::clone(&record_bg);
+                let timeout_dispatcher = Arc::clone(&dispatcher_bg);
+                let timeout_scope = vault_scope.clone();
+                let on_timeout: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    crate::sealed_vault::within_optional_scope(timeout_scope, || {
+                        let active = {
+                            let guard = timeout_record.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active_child_runs.clone()
+                        };
+                        for child_id in active {
+                            timeout_dispatcher.cancel_child_run(&child_id);
+                        }
+                    });
+                });
+                let backend = Box::new(EngineWorkflowBackend {
+                    workflow_id: id_bg.clone(),
                     inputs,
-                    Arc::clone(&cancel_flag),
-                    Arc::clone(&cancel_wake),
-                    Arc::clone(&timed_out),
-                    deadline,
-                    Arc::clone(&record_bg),
-                    Arc::clone(&dispatcher_bg),
+                    step_counter: AtomicU32::new(0),
+                    cancel_flag: cancel.flag(),
+                    timed_out: Arc::clone(&timed_out),
+                    record: Arc::clone(&record_bg),
+                    dispatcher: Arc::clone(&dispatcher_bg),
+                });
+                let run_outcome = compiled.run(
+                    WorkflowRunContext {
+                        workflow_id: id_bg.clone(),
+                        params_json,
+                        cancel,
+                        timed_out: Arc::clone(&timed_out),
+                        deadline,
+                        on_timeout: Some(on_timeout),
+                    },
+                    backend,
                 );
                 let finished_at_ms = now_ms();
                 // Pin long-lived leases for emitted final outputs BEFORE publishing `Done` or
@@ -1257,29 +1663,41 @@ impl WorkflowManager {
                     guard.active_child_runs.clear();
                     if !guard.state.status.is_terminal() {
                         match run_outcome {
-                            Ok((response_json, fuel)) => {
+                            Ok(res) => {
                                 guard.state.status = WorkflowStatus::Succeeded;
-                                guard.state.result = Some(response_json);
-                                guard.state.fuel_consumed = fuel;
+                                guard.state.result = Some(res.response_json);
+                                guard.state.fuel_consumed = res.fuel_consumed;
                                 guard.state.finished_at_ms = Some(finished_at_ms);
                             }
-                            Err(WorkflowRunError::Cancelled) => {
+                            Err(WasmError::Cancelled) => {
                                 guard.state.status = WorkflowStatus::Canceled;
                                 guard.state.error_code = Some("cancelled".into());
                                 guard.state.error_message = Some("workflow cancelled".into());
                                 guard.state.finished_at_ms = Some(finished_at_ms);
                             }
-                            Err(WorkflowRunError::TimedOut) => {
+                            Err(WasmError::TimedOut) => {
                                 guard.state.status = WorkflowStatus::Failed;
                                 guard.state.error_code = Some("workflow_timeout".into());
                                 guard.state.error_message =
                                     Some("workflow execution timed out".into());
                                 guard.state.finished_at_ms = Some(finished_at_ms);
                             }
-                            Err(WorkflowRunError::Failed { code, message }) => {
+                            Err(WasmError::GuestError {
+                                code, message, ..
+                            }) => {
                                 guard.state.status = WorkflowStatus::Failed;
-                                guard.state.error_code = Some(code.to_owned());
+                                guard.state.error_code = Some(if code.is_empty() {
+                                    "wasm_guest_error".into()
+                                } else {
+                                    code
+                                });
                                 guard.state.error_message = Some(message);
+                                guard.state.finished_at_ms = Some(finished_at_ms);
+                            }
+                            Err(err) => {
+                                guard.state.status = WorkflowStatus::Failed;
+                                guard.state.error_code = Some(err.code().to_owned());
+                                guard.state.error_message = Some(err.to_string());
                                 guard.state.finished_at_ms = Some(finished_at_ms);
                             }
                         }
@@ -1433,10 +1851,9 @@ impl WorkflowManager {
     /// Cancel workflow `id` and propagate cancellation to every active child run.
     pub(crate) fn cancel(&self, actor: VerifiedActor, id: &str) -> Result<WorkflowState, Error> {
         let rec = self.lookup(actor, id)?;
-        let (state, active_children, dispatcher, cancel_wake) = {
+        let (state, active_children, dispatcher, cancel) = {
             let mut guard = rec.lock().unwrap_or_else(|e| e.into_inner());
-            guard.cancel_flag.store(true, Ordering::Release);
-            let cancel_wake = Arc::clone(&guard.cancel_wake);
+            let cancel = guard.cancel.clone();
             let active = guard.active_child_runs.clone();
             let dispatcher = Arc::clone(&guard.dispatcher);
             if !guard.state.status.is_terminal() {
@@ -1447,13 +1864,9 @@ impl WorkflowManager {
                 let final_state = guard.state.clone();
                 guard.push_event(WorkflowEventKind::Done { state: final_state });
             }
-            (guard.state.clone(), active, dispatcher, cancel_wake)
+            (guard.state.clone(), active, dispatcher, cancel)
         };
-        {
-            let mut sig = cancel_wake.0.lock().unwrap_or_else(|e| e.into_inner());
-            sig.canceled = true;
-            cancel_wake.1.notify_all();
-        }
+        cancel.cancel();
         for child_id in active_children {
             dispatcher.cancel_child_run(&child_id);
         }
@@ -1786,6 +2199,7 @@ fn collect_attempt_bindings(
                                 output: product.output.clone(),
                                 index: (product.index > 0).then_some(product.index),
                                 media_type: product.media_type.clone(),
+                                digest: product.digest.clone(),
                             },
                         );
                     }
@@ -1804,1126 +2218,349 @@ fn collect_attempt_bindings(
     }
 }
 
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-enum WorkflowRunError {
-    Cancelled,
-    TimedOut,
-    Failed { code: &'static str, message: String },
-}
-
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-struct DecodedImage {
-    width: u32,
-    height: u32,
-    rgb: Vec<u8>,
-}
-
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-struct DecodedAudio {
-    sample_rate: u32,
-    left: Vec<f32>,
-    right: Vec<f32>,
-}
-
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-struct MediaHandleTable {
-    next_handle: u32,
-    images: BTreeMap<u32, DecodedImage>,
-    audios: BTreeMap<u32, DecodedAudio>,
-    total_bytes: usize,
-}
-
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-impl MediaHandleTable {
-    fn new() -> Self {
-        Self {
-            next_handle: 1,
-            images: BTreeMap::new(),
-            audios: BTreeMap::new(),
-            total_bytes: 0,
-        }
-    }
-
-    fn alloc_handle(&mut self) -> Result<u32, String> {
-        let count = self.images.len().saturating_add(self.audios.len());
-        if count >= MAX_MEDIA_HANDLES {
-            return Err(format!(
-                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
-            ));
-        }
-        let h = self.next_handle;
-        self.next_handle = self
-            .next_handle
-            .checked_add(1)
-            .ok_or_else(|| "media handle space exhausted".to_owned())?;
-        Ok(h)
-    }
-
-    fn reserve_bytes(&mut self, bytes: usize) -> Result<(), String> {
-        if bytes > MAX_MEDIA_BUFFER_BYTES {
-            return Err(format!(
-                "media_buffer_limit_exceeded: media buffer {bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
-            ));
-        }
-        let next = self.total_bytes.saturating_add(bytes);
-        if next > MAX_TOTAL_MEDIA_BYTES {
-            return Err(format!(
-                "media_memory_limit_exceeded: aggregate media buffers {next} bytes exceed {MAX_TOTAL_MEDIA_BYTES} byte limit"
-            ));
-        }
-        self.total_bytes = next;
-        Ok(())
-    }
-
-    fn check_image_budget(
-        &self,
-        width: u32,
-        height: u32,
-        decode_channels: usize,
-    ) -> Result<(), String> {
-        if width == 0 || height == 0 || width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION
-        {
-            return Err(format!(
-                "decode_image: dimensions {width}x{height} out of 1..={MAX_MEDIA_DIMENSION} range"
-            ));
-        }
-        let count = self.images.len().saturating_add(self.audios.len());
-        if count >= MAX_MEDIA_HANDLES {
-            return Err(format!(
-                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
-            ));
-        }
-        let decode_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(decode_channels))
-            .ok_or_else(|| "decode_image: pixel buffer size overflow".to_owned())?;
-        if decode_bytes > MAX_MEDIA_BUFFER_BYTES {
-            return Err(format!(
-                "media_buffer_limit_exceeded: decoded image {width}x{height} ({decode_bytes} bytes) exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
-            ));
-        }
-        let rgb_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(3))
-            .ok_or_else(|| "decode_image: RGB buffer size overflow".to_owned())?;
-        if self.total_bytes.saturating_add(rgb_bytes) > MAX_TOTAL_MEDIA_BYTES {
-            return Err(format!(
-                "media_memory_limit_exceeded: decoded image would exceed {MAX_TOTAL_MEDIA_BYTES} byte aggregate media limit"
-            ));
-        }
-        Ok(())
-    }
-
-    fn decode_image(&mut self, bytes: &[u8]) -> Result<u32, String> {
-        if bytes.is_empty() || bytes.len() > MAX_MEDIA_BUFFER_BYTES {
-            return Err("invalid image payload size".into());
-        }
-        let (width, height, rgb) = if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-            let (w, h) = precheck_png_header(bytes)?;
-            self.check_image_budget(w, h, 4)?;
-            strassen_media::image::try_decode_png(bytes, false)
-                .ok_or_else(|| "decode_image: unsupported or corrupt PNG payload".to_owned())?
-        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let header = decode_webp_lossless_header(bytes)
-                .map_err(|e| format!("decode_image (webp header): {e}"))?;
-            self.check_image_budget(header.width, header.height, 4)?;
-            let (rgba, w, h) = decode_webp_lossless_rgba(bytes)
-                .map_err(|e| format!("decode_image (webp): {e}"))?;
-            let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-            for px in rgba.chunks_exact(4) {
-                rgb.extend_from_slice(&px[..3]);
-            }
-            (w, h, rgb)
-        } else if bytes.starts_with(b"P6") {
-            let (w, h) = precheck_ppm_header(bytes)?;
-            self.check_image_budget(w, h, 3)?;
-            try_decode_ppm_p6(bytes)
-                .ok_or_else(|| "decode_image: corrupt PPM P6 payload".to_owned())?
-        } else {
-            return Err("unsupported image format (expected PNG, lossless WebP, or PPM P6)".into());
-        };
-        if width == 0 || height == 0 || width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION
-        {
-            return Err(format!("image dimensions {width}x{height} out of bounds"));
-        }
-        self.reserve_bytes(rgb.len())?;
-        let handle = match self.alloc_handle() {
-            Ok(h) => h,
-            Err(e) => {
-                self.total_bytes = self.total_bytes.saturating_sub(rgb.len());
-                return Err(e);
-            }
-        };
-        self.images
-            .insert(handle, DecodedImage { width, height, rgb });
-        Ok(handle)
-    }
-
-    fn image_meta(&self, handle: u32) -> Result<(u32, u32, u8), String> {
-        let img = self
-            .images
-            .get(&handle)
-            .ok_or_else(|| format!("unknown image handle {handle}"))?;
-        Ok((img.width, img.height, 3))
-    }
-
-    fn resize_image(
-        &mut self,
-        handle: u32,
-        width: u32,
-        height: u32,
-        filter: &str,
-    ) -> Result<u32, String> {
-        if width == 0 || height == 0 || width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION
-        {
-            return Err(format!("resize dimensions {width}x{height} out of bounds"));
-        }
-        let dst_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|v| v.checked_mul(3))
-            .ok_or_else(|| "resize buffer overflow".to_owned())?;
-        if dst_bytes > MAX_MEDIA_BUFFER_BYTES
-            || self.total_bytes.saturating_add(dst_bytes) > MAX_TOTAL_MEDIA_BYTES
-        {
-            return Err("resize target exceeds media memory budget".into());
-        }
-        let src = self
-            .images
-            .get(&handle)
-            .ok_or_else(|| format!("unknown image handle {handle}"))?;
-        let resized = match filter.trim().to_ascii_lowercase().as_str() {
-            "" | "lanczos" | "lanczos3" => resize_lanczos3_rgb8(
-                &src.rgb,
-                src.width as usize,
-                src.height as usize,
-                width as usize,
-                height as usize,
-                RoundingMode::HalfAwayFromZero,
-            ),
-            "bilinear" => resize_bilinear_rgb8(
-                &src.rgb,
-                src.width as usize,
-                src.height as usize,
-                width as usize,
-                height as usize,
-                RoundingMode::HalfAwayFromZero,
-            ),
-            other => return Err(format!("unsupported resize filter {other:?}")),
-        }
-        .map_err(|e| format!("resize_image: {e}"))?;
-        self.reserve_bytes(resized.len())?;
-        let new_handle = match self.alloc_handle() {
-            Ok(h) => h,
-            Err(e) => {
-                self.total_bytes = self.total_bytes.saturating_sub(resized.len());
-                return Err(e);
-            }
-        };
-        self.images.insert(
-            new_handle,
-            DecodedImage {
-                width,
-                height,
-                rgb: resized,
-            },
-        );
-        Ok(new_handle)
-    }
-
-    fn encode_image(&self, handle: u32, format: &str) -> Result<Vec<u8>, String> {
-        let img = self
-            .images
-            .get(&handle)
-            .ok_or_else(|| format!("unknown image handle {handle}"))?;
-        match format.trim().to_ascii_lowercase().as_str() {
-            "" | "png" => encode_png_rgb(&img.rgb, img.width, img.height),
-            "webp" => encode_webp_rgb(&img.rgb, img.width, img.height),
-            "ppm" => encode_ppm_rgb(&img.rgb, img.width, img.height),
-            other => return Err(format!("unsupported image format {other:?}")),
-        }
-        .map_err(|e| format!("encode_image: {e}"))
-    }
-
-    fn drop_image(&mut self, handle: u32) {
-        if let Some(img) = self.images.remove(&handle) {
-            self.total_bytes = self.total_bytes.saturating_sub(img.rgb.len());
-        }
-    }
-
-    fn decode_audio(&mut self, bytes: &[u8]) -> Result<u32, String> {
-        if bytes.is_empty() || bytes.len() > MAX_MEDIA_BUFFER_BYTES {
-            return Err("invalid audio payload size".into());
-        }
-        let count = self.images.len().saturating_add(self.audios.len());
-        if count >= MAX_MEDIA_HANDLES {
-            return Err(format!(
-                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
-            ));
-        }
-        let (sample_rate, estimated_bytes) = precheck_wav_header(bytes)?;
-        if estimated_bytes > MAX_MEDIA_BUFFER_BYTES {
-            return Err(format!(
-                "media_buffer_limit_exceeded: decoded audio {estimated_bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
-            ));
-        }
-        if self.total_bytes.saturating_add(estimated_bytes) > MAX_TOTAL_MEDIA_BYTES {
-            return Err(format!(
-                "media_memory_limit_exceeded: decoded audio would exceed {MAX_TOTAL_MEDIA_BYTES} byte aggregate media limit"
-            ));
-        }
-        let (left, right) = try_decode_wav_stereo_f32(bytes)
-            .ok_or_else(|| "unsupported audio format (expected RIFF/WAVE PCM16/f32)".to_owned())?;
-        let byte_len = (left.len().saturating_add(right.len())).saturating_mul(4);
-        self.reserve_bytes(byte_len)?;
-        let handle = match self.alloc_handle() {
-            Ok(h) => h,
-            Err(e) => {
-                self.total_bytes = self.total_bytes.saturating_sub(byte_len);
-                return Err(e);
-            }
-        };
-        self.audios.insert(
-            handle,
-            DecodedAudio {
-                sample_rate,
-                left,
-                right,
-            },
-        );
-        Ok(handle)
-    }
-
-    fn audio_meta(&self, handle: u32) -> Result<(u32, u16, u64), String> {
-        let audio = self
-            .audios
-            .get(&handle)
-            .ok_or_else(|| format!("unknown audio handle {handle}"))?;
-        Ok((audio.sample_rate, 2, audio.left.len() as u64))
-    }
-
-    fn encode_audio(&self, handle: u32, format: &str) -> Result<Vec<u8>, String> {
-        let audio = self
-            .audios
-            .get(&handle)
-            .ok_or_else(|| format!("unknown audio handle {handle}"))?;
-        match format.trim().to_ascii_lowercase().as_str() {
-            "" | "wav" => encode_wav_stereo_pcm16(audio.sample_rate, &audio.left, &audio.right),
-            other => Err(format!("unsupported audio format {other:?}")),
-        }
-    }
-
-    fn drop_audio(&mut self, handle: u32) {
-        if let Some(audio) = self.audios.remove(&handle) {
-            let byte_len = (audio.left.len().saturating_add(audio.right.len())).saturating_mul(4);
-            self.total_bytes = self.total_bytes.saturating_sub(byte_len);
-        }
+fn wasm_compile_error_to_api(err: WasmError) -> Error {
+    match err {
+        WasmError::Disabled => Error::new(
+            Kind::Unavailable,
+            "wasm_runtime_disabled",
+            "detached .wasm workflows are disabled in this Engine build (compile with `--features wasm`)",
+        ),
+        WasmError::InvalidModule(msg) => Error::validation("wasm_module_invalid", msg),
+        WasmError::DigestMismatch { expected, actual } => Error::validation(
+            "wasm_sha256_mismatch",
+            format!(".wasm SHA-256 mismatch: expected {expected}, got {actual}"),
+        ),
+        WasmError::Compile(msg) => Error::validation("wasm_compile_failed", msg),
+        WasmError::Instantiate(msg) => Error::validation("wasm_instantiate_failed", msg),
+        other => Error::internal(other.code(), other.to_string()),
     }
 }
 
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn precheck_png_header(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
-        return Err("decode_image: malformed PNG IHDR header".into());
-    }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    Ok((width, height))
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedCallOutput {
+    result_json: String,
+    artifacts: Vec<(String, String)>,
 }
 
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn precheck_ppm_header(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if !bytes.starts_with(b"P6") {
-        return Err("decode_image: expected PPM P6 header".into());
-    }
-    let mut pos = 2usize;
-    let mut nums = [0u32; 3];
-    for slot in &mut nums {
-        while pos < bytes.len() {
-            let b = bytes[pos];
-            if b.is_ascii_whitespace() {
-                pos += 1;
-            } else if b == b'#' {
-                while pos < bytes.len() && bytes[pos] != b'\n' {
-                    pos += 1;
+/// Bridge connecting `cozy-wasm-host`'s `WorkflowHostBackend` to Engine's `WorkflowRecord`
+/// and `WorkflowDispatcher`.
+struct EngineWorkflowBackend {
+    workflow_id: String,
+    inputs: BTreeMap<String, String>,
+    step_counter: AtomicU32,
+    cancel_flag: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    record: Arc<Mutex<WorkflowRecord>>,
+    dispatcher: Arc<dyn WorkflowDispatcher>,
+}
+
+impl EngineWorkflowBackend {
+    fn execute_one_call(&self, spec: CallSpec) -> Result<CallOutput, HostError> {
+        if let Some(ref key) = spec.memo_key {
+            if let Ok(Some(bytes)) = self.dispatcher.memo_get(key) {
+                if let Ok(cached) = serde_json::from_slice::<CachedCallOutput>(&bytes) {
+                    return Ok(CallOutput {
+                        result_json: cached.result_json,
+                        artifacts: cached
+                            .artifacts
+                            .into_iter()
+                            .map(|(id, media_type)| ArtifactDescriptor { id, media_type })
+                            .collect(),
+                    });
                 }
-            } else {
-                break;
             }
         }
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - start < 16 {
-            pos += 1;
-        }
-        if start == pos {
-            return Err("decode_image: malformed PPM P6 dimensions".into());
-        }
-        let token = std::str::from_utf8(&bytes[start..pos])
-            .map_err(|_| "decode_image: invalid PPM header UTF-8".to_owned())?;
-        *slot = token
-            .parse::<u32>()
-            .map_err(|_| "decode_image: PPM dimension overflow".to_owned())?;
-    }
-    if nums[2] != 255 {
-        return Err(format!(
-            "decode_image: unsupported PPM maxval {} (expected 255)",
-            nums[2]
-        ));
-    }
-    Ok((nums[0], nums[1]))
-}
+        let step_index = self.step_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let target_trimmed = spec.target.trim().to_owned();
+        let rec_for_start = Arc::clone(&self.record);
+        let target_for_start = target_trimmed.clone();
+        let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let started_id_cb = Arc::clone(&started_id);
 
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn precheck_wav_header(bytes: &[u8]) -> Result<(u32, usize), String> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("decode_audio: expected RIFF/WAVE header".into());
-    }
-    let mut pos = 12usize;
-    let mut audio_fmt = 0u16;
-    let mut channels = 0u16;
-    let mut sample_rate = 0u32;
-    let mut bits_per_sample = 0u16;
-    let mut data_size: Option<usize> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        let body_start = pos + 8;
-        let body_end = body_start
-            .checked_add(size)
-            .ok_or_else(|| "decode_audio: WAV chunk size overflow".to_owned())?;
-        if id == b"fmt " && size >= 16 && body_end <= bytes.len() {
-            audio_fmt = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
-            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
-            sample_rate = u32::from_le_bytes([
-                bytes[body_start + 4],
-                bytes[body_start + 5],
-                bytes[body_start + 6],
-                bytes[body_start + 7],
-            ]);
-            bits_per_sample = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
-        } else if id == b"data" {
-            data_size = Some(size);
-        }
-        if body_end > bytes.len() {
-            if data_size.is_some() {
-                break;
-            }
-            return Err("decode_audio: truncated WAV chunk".into());
-        }
-        pos = body_end
-            .checked_add(size & 1)
-            .ok_or_else(|| "decode_audio: WAV offset overflow".to_owned())?;
-    }
-    let data_bytes = data_size.ok_or_else(|| "decode_audio: missing WAV data chunk".to_owned())?;
-    if !matches!(channels, 1 | 2) || !matches!((audio_fmt, bits_per_sample), (1, 16) | (3, 32)) {
-        return Err(
-            "decode_audio: unsupported WAV format (expected mono/stereo PCM16 or float32)".into(),
+        let prior_child_runs = {
+            let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            guard.state.child_runs.clone()
+        };
+
+        let res = self.dispatcher.call_tool(
+            &self.workflow_id,
+            step_index,
+            &target_trimmed,
+            &spec.input_json,
+            &prior_child_runs,
+            &self.cancel_flag,
+            &self.timed_out,
+            &move |run_id: &str| {
+                let mut guard = rec_for_start.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.cancel.is_cancelled() {
+                    return Err("cancelled: workflow cancellation requested".into());
+                }
+                if guard.timed_out.load(Ordering::Acquire) {
+                    return Err("workflow_timeout: workflow deadline exceeded".into());
+                }
+                *started_id_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(run_id.to_owned());
+                guard.active_child_runs.push(run_id.to_owned());
+                guard.state.child_runs.push(run_id.to_owned());
+                guard.push_event(WorkflowEventKind::Step {
+                    target: target_for_start.clone(),
+                    run_id: run_id.to_owned(),
+                    status: "running".into(),
+                });
+                Ok(())
+            },
         );
+
+        let run_id_opt = started_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let final_status = match &res {
+            Ok(_) => "succeeded",
+            Err(_) if self.cancel_flag.load(Ordering::Acquire) => "canceled",
+            Err(_) if self.timed_out.load(Ordering::Acquire) => "timed_out",
+            Err(_) => "failed",
+        };
+        {
+            let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref run_id) = run_id_opt {
+                guard.active_child_runs.retain(|id| id != run_id);
+                guard.push_event(WorkflowEventKind::Step {
+                    target: target_trimmed,
+                    run_id: run_id.clone(),
+                    status: final_status.into(),
+                });
+            }
+        }
+        let (_, output) = res?;
+        if let Some(ref key) = spec.memo_key {
+            let cached = CachedCallOutput {
+                result_json: output.result_json.clone(),
+                artifacts: output
+                    .artifacts
+                    .iter()
+                    .map(|a| (a.id.clone(), a.media_type.clone()))
+                    .collect(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cached) {
+                let _ = self.dispatcher.memo_put(key, &bytes);
+            }
+        }
+        Ok(output)
     }
-    let bytes_per_frame = usize::from(channels) * usize::from(bits_per_sample / 8);
-    let frames = data_bytes / bytes_per_frame.max(1);
-    let decoded_bytes = frames
-        .checked_mul(8)
-        .ok_or_else(|| "decode_audio: decoded audio buffer overflow".to_owned())?;
-    Ok((
-        if sample_rate > 0 { sample_rate } else { 44_100 },
-        decoded_bytes,
-    ))
+
+    fn execute_with_step<T>(
+        &self,
+        target_label: &str,
+        f: impl FnOnce(u32, &[String], &dyn Fn(&str) -> Result<(), String>) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let step_index = self.step_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let rec_for_start = Arc::clone(&self.record);
+        let target_for_start = target_label.to_owned();
+        let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let started_id_cb = Arc::clone(&started_id);
+        let prior_child_runs = {
+            let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            guard.state.child_runs.clone()
+        };
+        let res = f(step_index, &prior_child_runs, &move |run_id: &str| {
+            let mut guard = rec_for_start.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.cancel.is_cancelled() {
+                return Err("cancelled: workflow cancellation requested".into());
+            }
+            if guard.timed_out.load(Ordering::Acquire) {
+                return Err("workflow_timeout: workflow deadline exceeded".into());
+            }
+            *started_id_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(run_id.to_owned());
+            guard.active_child_runs.push(run_id.to_owned());
+            guard.state.child_runs.push(run_id.to_owned());
+            guard.push_event(WorkflowEventKind::Step {
+                target: target_for_start.clone(),
+                run_id: run_id.to_owned(),
+                status: "running".into(),
+            });
+            Ok(())
+        });
+        let run_id_opt = started_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let final_status = match &res {
+            Ok(_) => "succeeded",
+            Err(_) if self.cancel_flag.load(Ordering::Acquire) => "canceled",
+            Err(_) if self.timed_out.load(Ordering::Acquire) => "timed_out",
+            Err(_) => "failed",
+        };
+        {
+            let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref run_id) = run_id_opt {
+                guard.active_child_runs.retain(|id| id != run_id);
+                guard.push_event(WorkflowEventKind::Step {
+                    target: target_label.to_owned(),
+                    run_id: run_id.clone(),
+                    status: final_status.into(),
+                });
+            }
+        }
+        res
+    }
 }
 
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn encode_wav_stereo_pcm16(
-    sample_rate: u32,
-    left: &[f32],
-    right: &[f32],
-) -> Result<Vec<u8>, String> {
-    let frames = left.len().min(right.len());
-    let data_bytes = frames
-        .checked_mul(4)
-        .ok_or_else(|| "WAV length overflow".to_owned())?;
-    let data_u32 =
-        u32::try_from(data_bytes).map_err(|_| "WAV payload exceeds 4 GiB RIFF limit".to_owned())?;
-    let riff_size = data_u32
-        .checked_add(36)
-        .ok_or_else(|| "RIFF chunk size overflow".to_owned())?;
-    let sr = sample_rate.max(1);
-    let byte_rate = sr.saturating_mul(4);
-
-    let mut out = Vec::with_capacity(44 + data_bytes);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&sr.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_u32.to_le_bytes());
-    for i in 0..frames {
-        let l = (left[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        let r = (right[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        out.extend_from_slice(&l.to_le_bytes());
-        out.extend_from_slice(&r.to_le_bytes());
+impl WorkflowHostBackend for EngineWorkflowBackend {
+    fn call(&mut self, spec: CallSpec) -> Result<CallOutput, HostError> {
+        self.execute_one_call(spec)
     }
-    Ok(out)
-}
 
-#[cfg(feature = "wasm")]
-mod runtime {
-    use super::*;
-    use wasmtime::component::{Component, InstancePre, Linker};
-    use wasmtime::{
-        Config, Engine, OptLevel, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap,
-        UpdateDeadline,
-    };
+    fn call_batch(
+        &mut self,
+        specs: Vec<CallSpec>,
+        max_concurrency: usize,
+    ) -> Result<Vec<Result<CallOutput, HostError>>, HostError> {
+        let count = specs.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = count.min(max_concurrency.max(1));
+        if workers <= 1 {
+            return Ok(specs
+                .into_iter()
+                .map(|spec| self.execute_one_call(spec))
+                .collect());
+        }
+        let vault_scope = crate::sealed_vault::current_scope();
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<CallOutput, HostError>>>> =
+            (0..count).map(|_| Mutex::new(None)).collect();
+        let specs_ref = &specs;
+        let slots_ref = &slots;
+        let next_ref = &next_idx;
+        let this = &*self;
 
-    #[allow(unreachable_pub)]
-    mod workflow_bindings {
-        wasmtime::component::bindgen!({
-            path: "../cozy-runtime/wit",
-            world: "cozy:workflow/runtime@0.1.0",
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let scope_clone = vault_scope.clone();
+                scope.spawn(move || {
+                    crate::sealed_vault::within_optional_scope(scope_clone, || loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= specs_ref.len() {
+                            break;
+                        }
+                        let res = this.execute_one_call(specs_ref[idx].clone());
+                        *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    });
+                });
+            }
+        });
+
+        let mut out = Vec::with_capacity(count);
+        for slot in slots {
+            let item = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| Err(HostError::internal("call-batch worker did not produce a result")));
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    fn llm_ask(&mut self, req: LlmRequest) -> Result<LlmResponse, HostError> {
+        let target = resolve_llm_target(req.model.as_deref());
+        self.execute_with_step(&target, |step_index, prior_child_runs, on_starting| {
+            self.dispatcher.llm_ask(
+                &self.workflow_id,
+                step_index,
+                &req,
+                prior_child_runs,
+                &self.cancel_flag,
+                &self.timed_out,
+                on_starting,
+            )
+        })
+    }
+
+    fn rewrite(&mut self, req: RewriteRequest) -> Result<RewriteResponse, HostError> {
+        let label = format!("rewrite:{}", req.model.trim());
+        self.execute_with_step(&label, |step_index, prior_child_runs, on_starting| {
+            self.dispatcher.rewrite(
+                &self.workflow_id,
+                step_index,
+                &req,
+                prior_child_runs,
+                &self.cancel_flag,
+                &self.timed_out,
+                on_starting,
+            )
+        })
+    }
+
+    fn memo_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        self.dispatcher.memo_get(key)
+    }
+
+    fn memo_put(&mut self, key: &str, value: &[u8]) -> Result<(), HostError> {
+        self.dispatcher.memo_put(key, value)
+    }
+
+    fn get_input(&mut self, name: &str) -> Option<ArtifactDescriptor> {
+        let raw_ref = self.inputs.get(name)?;
+        Some(self.dispatcher.input_artifact_descriptor(raw_ref))
+    }
+
+    fn read_artifact_bytes(
+        &mut self,
+        artifact_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, HostError> {
+        let child_runs = {
+            let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            guard.state.child_runs.clone()
+        };
+        self.dispatcher
+            .read_artifact_bytes(&child_runs, artifact_id, max_bytes)
+    }
+
+    fn emit_output(&mut self, name: &str, artifact_id: &str) -> Result<String, HostError> {
+        let raw_ref = artifact_id.trim();
+        if raw_ref.is_empty() || raw_ref.len() > 1024 {
+            return Err(HostError::invalid_input(
+                "artifact id must be 1..=1024 bytes",
+            ));
+        }
+        let child_runs = {
+            let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            guard.state.child_runs.clone()
+        };
+        let normalized_ref = self
+            .dispatcher
+            .normalize_emitted_ref(&child_runs, raw_ref)
+            .map_err(HostError::invalid_input)?;
+        let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        record_emitted_output(&mut guard, name.to_owned(), normalized_ref.clone());
+        Ok(normalized_ref)
+    }
+
+    fn on_artifact_dropped(&mut self, artifact_id: &str, was_emitted: bool) {
+        if !was_emitted {
+            self.dispatcher.release_artifact_lease(artifact_id);
+        }
+    }
+
+    fn progress(&mut self, stage: String, fraction: Option<f32>, detail: Option<String>) {
+        let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_event(WorkflowEventKind::Progress {
+            stage,
+            fraction,
+            detail,
         });
     }
 
-    struct TrackingLimits {
-        inner: StoreLimits,
-        max_memory_bytes: usize,
-        total_memory_bytes: usize,
-        memory_denied: bool,
-    }
-
-    impl TrackingLimits {
-        fn new(max_memory_bytes: usize, max_table_elements: usize) -> Self {
-            let inner = StoreLimitsBuilder::new()
-                .memory_size(max_memory_bytes)
-                .table_elements(max_table_elements)
-                .instances(10)
-                .tables(10)
-                .memories(2)
-                .trap_on_grow_failure(false)
-                .build();
-            Self {
-                inner,
-                max_memory_bytes,
-                total_memory_bytes: 0,
-                memory_denied: false,
-            }
-        }
-    }
-
-    impl ResourceLimiter for TrackingLimits {
-        fn memory_growing(
-            &mut self,
-            current: usize,
-            desired: usize,
-            maximum: Option<usize>,
-        ) -> wasmtime::Result<bool> {
-            let next_total = self
-                .total_memory_bytes
-                .saturating_sub(current)
-                .saturating_add(desired);
-            if next_total > self.max_memory_bytes {
-                self.memory_denied = true;
-                return Ok(false);
-            }
-            match self.inner.memory_growing(current, desired, maximum) {
-                Ok(true) => {
-                    self.total_memory_bytes = next_total;
-                    Ok(true)
-                }
-                Ok(false) => {
-                    self.memory_denied = true;
-                    Ok(false)
-                }
-                Err(err) => {
-                    self.memory_denied = true;
-                    Err(err)
-                }
-            }
-        }
-
-        fn table_growing(
-            &mut self,
-            current: usize,
-            desired: usize,
-            maximum: Option<usize>,
-        ) -> wasmtime::Result<bool> {
-            self.inner.table_growing(current, desired, maximum)
-        }
-
-        fn instances(&self) -> usize {
-            self.inner.instances()
-        }
-
-        fn tables(&self) -> usize {
-            self.inner.tables()
-        }
-
-        fn memories(&self) -> usize {
-            self.inner.memories()
-        }
-    }
-
-    struct HostState {
-        limits: TrackingLimits,
-        workflow_id: String,
-        params: BTreeMap<String, String>,
-        inputs: BTreeMap<String, String>,
-        max_tool_calls: u32,
-        tool_calls: u32,
-        max_outputs: usize,
-        emitted_outputs: usize,
-        cancel_flag: Arc<AtomicBool>,
-        timed_out: Arc<AtomicBool>,
-        record: Arc<Mutex<WorkflowRecord>>,
-        dispatcher: Arc<dyn WorkflowDispatcher>,
-        media: MediaHandleTable,
-    }
-
-    impl workflow_bindings::cozy::workflow::host::Host for HostState {
-        fn call_tool(
-            &mut self,
-            target: String,
-            json_input: String,
-            stays: bool,
-        ) -> Result<String, String> {
-            if self.cancel_flag.load(Ordering::Acquire) {
-                return Err("cancelled: workflow cancellation requested".into());
-            }
-            if self.timed_out.load(Ordering::Acquire) {
-                return Err("workflow_timeout: workflow deadline exceeded".into());
-            }
-            let target_trimmed = target.trim().to_owned();
-            if target_trimmed.is_empty() {
-                return Err("call-tool target must not be empty".into());
-            }
-            if self.tool_calls >= self.max_tool_calls {
-                return Err(format!(
-                    "tool_call_limit_exceeded: workflow exceeded max {} call-tool calls",
-                    self.max_tool_calls
-                ));
-            }
-            self.tool_calls += 1;
-            let step_index = self.tool_calls;
-            let rec_for_start = Arc::clone(&self.record);
-            let target_for_start = target_trimmed.clone();
-            let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-            let started_id_cb = Arc::clone(&started_id);
-
-            let prior_child_runs = {
-                let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-                guard.state.child_runs.clone()
-            };
-
-            let res = self.dispatcher.call_tool(
-                &self.workflow_id,
-                step_index,
-                &target_trimmed,
-                &json_input,
-                stays,
-                &prior_child_runs,
-                &self.cancel_flag,
-                &self.timed_out,
-                &move |run_id: &str| {
-                    let mut guard = rec_for_start.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.cancel_flag.load(Ordering::Acquire) {
-                        return Err("cancelled: workflow cancellation requested".into());
-                    }
-                    if guard.timed_out.load(Ordering::Acquire) {
-                        return Err("workflow_timeout: workflow deadline exceeded".into());
-                    }
-                    *started_id_cb.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(run_id.to_owned());
-                    guard.active_child_runs.push(run_id.to_owned());
-                    guard.state.child_runs.push(run_id.to_owned());
-                    guard.push_event(WorkflowEventKind::Step {
-                        target: target_for_start.clone(),
-                        run_id: run_id.to_owned(),
-                        status: "running".into(),
-                    });
-                    Ok(())
-                },
-            );
-
-            let run_id_opt = started_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let final_status = match &res {
-                Ok(_) => "succeeded",
-                Err(_) if self.cancel_flag.load(Ordering::Acquire) => "canceled",
-                Err(_) if self.timed_out.load(Ordering::Acquire) => "timed_out",
-                Err(_) => "failed",
-            };
-            {
-                let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref run_id) = run_id_opt {
-                    guard.active_child_runs.retain(|id| id != run_id);
-                    guard.push_event(WorkflowEventKind::Step {
-                        target: target_trimmed,
-                        run_id: run_id.clone(),
-                        status: final_status.into(),
-                    });
-                }
-            }
-            res.map(|(_, body)| body)
-        }
-
-        fn rewrite(&mut self, prompt: String, model: String) -> Result<String, String> {
-            if self.cancel_flag.load(Ordering::Acquire) {
-                return Err("cancelled: workflow cancellation requested".into());
-            }
-            if self.timed_out.load(Ordering::Acquire) {
-                return Err("workflow_timeout: workflow deadline exceeded".into());
-            }
-            self.dispatcher.rewrite(&prompt, model.trim())
-        }
-
-        fn guide(&mut self, model: String) -> Result<String, String> {
-            self.dispatcher.guide(model.trim())
-        }
-
-        fn discover(&mut self, query_json: String) -> Result<String, String> {
-            self.dispatcher.discover(&query_json)
-        }
-
-        fn emit_output(&mut self, name: String, artifact_ref: String) -> Result<(), String> {
-            validate_output_name(&name)?;
-            let raw_ref = artifact_ref.trim().to_owned();
-            if raw_ref.is_empty() || raw_ref.len() > 1024 {
-                return Err("artifact-ref must be 1..=1024 bytes".into());
-            }
-            if self.emitted_outputs >= self.max_outputs {
-                return Err(format!(
-                    "output_count_limit_exceeded: workflow exceeded max {} emitted outputs",
-                    self.max_outputs
-                ));
-            }
-            let child_runs = {
-                let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-                guard.state.child_runs.clone()
-            };
-            let normalized_ref = self
-                .dispatcher
-                .normalize_emitted_ref(&child_runs, &raw_ref)?;
-            self.emitted_outputs += 1;
-            let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            record_emitted_output(&mut guard, name, normalized_ref);
-            Ok(())
-        }
-
-        fn log(&mut self, level: String, msg: String) {
-            let level = normalize_log_level(&level).to_owned();
-            let message = truncate_utf8(&msg, MAX_LOG_BYTES);
-            let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            guard.push_event(WorkflowEventKind::Log { level, message });
-        }
-
-        fn get_param(&mut self, name: String) -> Option<String> {
-            self.params.get(&name).cloned()
-        }
-
-        fn get_input(&mut self, name: String) -> Option<String> {
-            self.inputs.get(&name).cloned()
-        }
-    }
-
-    impl workflow_bindings::cozy::media::ops::Host for HostState {
-        fn decode_image(&mut self, bytes: Vec<u8>) -> Result<u32, String> {
-            self.media.decode_image(&bytes)
-        }
-
-        fn image_meta(
-            &mut self,
-            handle: u32,
-        ) -> Result<workflow_bindings::cozy::media::ops::ImageInfo, String> {
-            let (width, height, channels) = self.media.image_meta(handle)?;
-            Ok(workflow_bindings::cozy::media::ops::ImageInfo {
-                width,
-                height,
-                channels,
-            })
-        }
-
-        fn resize_image(
-            &mut self,
-            handle: u32,
-            width: u32,
-            height: u32,
-            filter: String,
-        ) -> Result<u32, String> {
-            self.media.resize_image(handle, width, height, &filter)
-        }
-
-        fn encode_image(&mut self, handle: u32, format: String) -> Result<Vec<u8>, String> {
-            self.media.encode_image(handle, &format)
-        }
-
-        fn drop_image(&mut self, handle: u32) {
-            self.media.drop_image(handle);
-        }
-
-        fn decode_audio(&mut self, bytes: Vec<u8>) -> Result<u32, String> {
-            self.media.decode_audio(&bytes)
-        }
-
-        fn audio_meta(
-            &mut self,
-            handle: u32,
-        ) -> Result<workflow_bindings::cozy::media::ops::AudioInfo, String> {
-            let (sample_rate, channels, frames) = self.media.audio_meta(handle)?;
-            Ok(workflow_bindings::cozy::media::ops::AudioInfo {
-                sample_rate,
-                channels,
-                frames,
-            })
-        }
-
-        fn encode_audio(&mut self, handle: u32, format: String) -> Result<Vec<u8>, String> {
-            self.media.encode_audio(handle, &format)
-        }
-
-        fn drop_audio(&mut self, handle: u32) {
-            self.media.drop_audio(handle);
-        }
-    }
-
-    struct WatchdogGuard {
-        wake: WatchdogWake,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl WatchdogGuard {
-        fn spawn(
-            engine: Engine,
-            cancel_flag: Arc<AtomicBool>,
-            wake: WatchdogWake,
-            timed_out: Arc<AtomicBool>,
-            deadline: Option<Instant>,
-            record: Arc<Mutex<WorkflowRecord>>,
-            dispatcher: Arc<dyn WorkflowDispatcher>,
-        ) -> Result<Self, WorkflowRunError> {
-            let wake_bg = Arc::clone(&wake);
-            let vault_scope = crate::sealed_vault::current_scope();
-            let handle = std::thread::Builder::new()
-                .name("cozy-wf-epoch".into())
-                .spawn(move || {
-                    crate::sealed_vault::within_optional_scope(vault_scope, || {
-                        let mut sig = wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if sig.done {
-                                break;
-                            }
-                            if sig.canceled || cancel_flag.load(Ordering::Acquire) {
-                                drop(sig);
-                                engine.increment_epoch();
-                                break;
-                            }
-                            match deadline {
-                                Some(dl) => {
-                                    let now = Instant::now();
-                                    if now >= dl {
-                                        drop(sig);
-                                        timed_out.store(true, Ordering::Release);
-                                        let active = {
-                                            let guard =
-                                                record.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.active_child_runs.clone()
-                                        };
-                                        for child_id in active {
-                                            dispatcher.cancel_child_run(&child_id);
-                                        }
-                                        engine.increment_epoch();
-                                        break;
-                                    }
-                                    let (next, _) = wake_bg
-                                        .1
-                                        .wait_timeout(sig, dl.saturating_duration_since(now))
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    sig = next;
-                                }
-                                None => {
-                                    sig = wake_bg
-                                        .1
-                                        .wait(sig)
-                                        .unwrap_or_else(|e| e.into_inner());
-                                }
-                            }
-                        }
-                    })
-                })
-                .map_err(|e| WorkflowRunError::Failed {
-                    code: "wasm_io_error",
-                    message: format!("failed to spawn epoch watchdog: {e}"),
-                })?;
-            Ok(Self {
-                wake,
-                handle: Some(handle),
-            })
-        }
-    }
-
-    impl Drop for WatchdogGuard {
-        fn drop(&mut self) {
-            {
-                let mut sig = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
-                sig.done = true;
-                self.wake.1.notify_all();
-            }
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    pub(super) struct CompiledWorkflow {
-        engine: Engine,
-        instance_pre: InstancePre<HostState>,
-        limits: WorkflowLimits,
-    }
-
-    impl CompiledWorkflow {
-        pub(super) fn from_bytes(bytes: &[u8], limits: WorkflowLimits) -> Result<Self, Error> {
-            let mut engine_cfg = Config::new();
-            engine_cfg.wasm_component_model(true);
-            engine_cfg.consume_fuel(true);
-            engine_cfg.epoch_interruption(true);
-            engine_cfg.cranelift_opt_level(OptLevel::Speed);
-            let engine = Engine::new(&engine_cfg)
-                .map_err(|e| Error::internal("wasm_compile_failed", format!("engine init: {e}")))?;
-
-            let component = Component::new(&engine, bytes)
-                .map_err(|e| Error::validation("wasm_compile_failed", format!("{e}")))?;
-
-            let mut linker: Linker<HostState> = Linker::new(&engine);
-            workflow_bindings::Runtime::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
-                &mut linker,
-                |state| state,
-            )
-            .map_err(|e| {
-                Error::internal("wasm_instantiate_failed", format!("linker setup: {e}"))
-            })?;
-            let instance_pre = linker
-                .instantiate_pre(&component)
-                .map_err(|e| Error::validation("wasm_instantiate_failed", format!("{e}")))?;
-
-            Ok(Self {
-                engine,
-                instance_pre,
-                limits,
-            })
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        pub(super) fn execute(
-            &self,
-            workflow_id: &str,
-            params: BTreeMap<String, String>,
-            inputs: BTreeMap<String, String>,
-            cancel_flag: Arc<AtomicBool>,
-            cancel_wake: WatchdogWake,
-            timed_out: Arc<AtomicBool>,
-            deadline: Option<Instant>,
-            record: Arc<Mutex<WorkflowRecord>>,
-            dispatcher: Arc<dyn WorkflowDispatcher>,
-        ) -> Result<(String, u64), WorkflowRunError> {
-            if cancel_flag.load(Ordering::Acquire) {
-                return Err(WorkflowRunError::Cancelled);
-            }
-            if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                timed_out.store(true, Ordering::Release);
-                return Err(WorkflowRunError::TimedOut);
-            }
-            let state = HostState {
-                limits: TrackingLimits::new(
-                    self.limits.max_memory_bytes,
-                    self.limits.max_table_elements,
-                ),
-                workflow_id: workflow_id.to_owned(),
-                params,
-                inputs,
-                max_tool_calls: self.limits.max_tool_calls,
-                tool_calls: 0,
-                max_outputs: self.limits.max_outputs,
-                emitted_outputs: 0,
-                cancel_flag: Arc::clone(&cancel_flag),
-                timed_out: Arc::clone(&timed_out),
-                record: Arc::clone(&record),
-                dispatcher: Arc::clone(&dispatcher),
-                media: MediaHandleTable::new(),
-            };
-            let mut store = Store::new(&self.engine, state);
-            store.limiter(|s| &mut s.limits);
-            store
-                .set_fuel(self.limits.max_fuel)
-                .map_err(|e| WorkflowRunError::Failed {
-                    code: "wasm_instantiate_failed",
-                    message: format!("set_fuel: {e}"),
-                })?;
-            store.set_epoch_deadline(1);
-            let cb_cancel = Arc::clone(&cancel_flag);
-            let cb_timed_out = Arc::clone(&timed_out);
-            store.epoch_deadline_callback(move |_| {
-                if cb_cancel.load(Ordering::Acquire) {
-                    return Ok(UpdateDeadline::Interrupt);
-                }
-                if cb_timed_out.load(Ordering::Acquire)
-                    || deadline.is_some_and(|dl| Instant::now() >= dl)
-                {
-                    cb_timed_out.store(true, Ordering::Release);
-                    return Ok(UpdateDeadline::Interrupt);
-                }
-                Ok(UpdateDeadline::Continue(1))
-            });
-
-            let _watchdog = WatchdogGuard::spawn(
-                self.engine.clone(),
-                Arc::clone(&cancel_flag),
-                cancel_wake,
-                Arc::clone(&timed_out),
-                deadline,
-                record,
-                dispatcher,
-            )?;
-
-            let instance = self.instance_pre.instantiate(&mut store).map_err(|e| {
-                classify_error(
-                    &store.data().limits,
-                    e,
-                    cancel_flag.load(Ordering::Acquire),
-                    timed_out.load(Ordering::Acquire),
-                )
-            })?;
-            let rt = workflow_bindings::Runtime::new(&mut store, &instance).map_err(|e| {
-                WorkflowRunError::Failed {
-                    code: "wasm_instantiate_failed",
-                    message: format!("{e}"),
-                }
-            })?;
-
-            let call_res = rt.call_run(&mut store);
-            let cancelled = cancel_flag.load(Ordering::Acquire);
-            let expired = timed_out.load(Ordering::Acquire)
-                || deadline.is_some_and(|dl| Instant::now() >= dl);
-            drop(_watchdog);
-
-            if cancelled {
-                return Err(WorkflowRunError::Cancelled);
-            }
-            if expired {
-                return Err(WorkflowRunError::TimedOut);
-            }
-            let guest_res = call_res
-                .map_err(|e| classify_error(&store.data().limits, e, cancelled, expired))?;
-            let response_json = guest_res.map_err(|msg| WorkflowRunError::Failed {
-                code: "wasm_guest_error",
-                message: msg,
-            })?;
-            if response_json.len() > MAX_RESULT_JSON_BYTES {
-                return Err(WorkflowRunError::Failed {
-                    code: "wasm_output_limit_exceeded",
-                    message: format!(
-                        "workflow result size {} bytes exceeds {} byte limit",
-                        response_json.len(),
-                        MAX_RESULT_JSON_BYTES
-                    ),
-                });
-            }
-            let remaining_fuel = store.get_fuel().unwrap_or(0);
-            let consumed = self.limits.max_fuel.saturating_sub(remaining_fuel);
-            Ok((response_json, consumed))
-        }
-    }
-
-    fn classify_error(
-        limits: &TrackingLimits,
-        err: wasmtime::Error,
-        cancelled: bool,
-        timed_out: bool,
-    ) -> WorkflowRunError {
-        if cancelled {
-            return WorkflowRunError::Cancelled;
-        }
-        if timed_out {
-            return WorkflowRunError::TimedOut;
-        }
-        if let Some(trap) = err.downcast_ref::<Trap>() {
-            match trap {
-                Trap::Interrupt => return WorkflowRunError::Cancelled,
-                Trap::OutOfFuel => {
-                    return WorkflowRunError::Failed {
-                        code: "wasm_fuel_exhausted",
-                        message: "workflow exceeded fuel budget".into(),
-                    };
-                }
-                _ => {}
-            }
-        }
-        let msg = format!("{err:#}");
-        if limits.memory_denied
-            || msg.contains("memory minimum size")
-            || msg.contains("exceeds memory limits")
-            || msg.contains("memory_size")
-            || msg.contains("failed to grow memory")
-        {
-            return WorkflowRunError::Failed {
-                code: "wasm_memory_limit_exceeded",
-                message: msg,
-            };
-        }
-        if msg.contains("all fuel consumed") || msg.contains("out of fuel") {
-            return WorkflowRunError::Failed {
-                code: "wasm_fuel_exhausted",
-                message: "workflow exceeded fuel budget".into(),
-            };
-        }
-        if msg.contains("epoch") && msg.contains("interrupt") {
-            return WorkflowRunError::Cancelled;
-        }
-        WorkflowRunError::Failed {
-            code: "wasm_trap",
+    fn log(&mut self, level: LogLevel, msg: String) {
+        let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_event(WorkflowEventKind::Log {
+            level: level.as_str().to_owned(),
             message: msg,
-        }
+        });
     }
-}
 
-#[cfg(not(feature = "wasm"))]
-mod runtime {
-    use super::*;
+    fn discover(&mut self, query_json: &str) -> Result<String, HostError> {
+        self.dispatcher.discover(query_json)
+    }
 
-    pub(super) struct CompiledWorkflow;
-
-    impl CompiledWorkflow {
-        pub(super) fn from_bytes(_bytes: &[u8], _limits: WorkflowLimits) -> Result<Self, Error> {
-            Err(Error::new(
-                Kind::Unavailable,
-                "wasm_runtime_disabled",
-                "detached .wasm workflows are disabled in this Engine build (compile with `--features wasm`)",
-            ))
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        pub(super) fn execute(
-            &self,
-            _workflow_id: &str,
-            _params: BTreeMap<String, String>,
-            _inputs: BTreeMap<String, String>,
-            _cancel_flag: Arc<AtomicBool>,
-            _cancel_wake: WatchdogWake,
-            _timed_out: Arc<AtomicBool>,
-            _deadline: Option<Instant>,
-            _record: Arc<Mutex<WorkflowRecord>>,
-            _dispatcher: Arc<dyn WorkflowDispatcher>,
-        ) -> Result<(String, u64), WorkflowRunError> {
-            Err(WorkflowRunError::Failed {
-                code: "wasm_runtime_disabled",
-                message: "wasm runtime disabled".into(),
-            })
-        }
+    fn guide(&mut self, model: &str) -> Result<String, HostError> {
+        self.dispatcher.guide(model)
     }
 }
 
@@ -2941,9 +2578,11 @@ mod tests {
 
     #[derive(Default)]
     struct MockDispatcher {
-        calls: Mutex<Vec<(String, String, bool)>>,
+        calls: Mutex<Vec<(String, String)>>,
         canceled: Mutex<Vec<String>>,
         purged: Mutex<Vec<String>>,
+        released_leases: Mutex<Vec<String>>,
+        memo: Mutex<BTreeMap<String, Vec<u8>>>,
         block_until_stop: AtomicBool,
     }
 
@@ -2954,37 +2593,58 @@ mod tests {
             step_index: u32,
             target: &str,
             json_input: &str,
-            stays: bool,
             _prior_child_runs: &[String],
             cancel_flag: &AtomicBool,
             timed_out: &AtomicBool,
             on_starting: &dyn Fn(&str) -> Result<(), String>,
-        ) -> Result<(String, String), String> {
+        ) -> Result<(String, CallOutput), HostError> {
             let run_id = format!("{workflow_id}-mock-{step_index}");
-            on_starting(&run_id)?;
+            on_starting(&run_id).map_err(HostError::internal)?;
             self.calls
                 .lock()
                 .unwrap()
-                .push((target.to_owned(), json_input.to_owned(), stays));
+                .push((target.to_owned(), json_input.to_owned()));
             if self.block_until_stop.load(Ordering::Acquire) {
                 while !cancel_flag.load(Ordering::Acquire) && !timed_out.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                return Err("stopped".into());
+                return Err(HostError::cancelled());
             }
+            let art_ref = format!("run:{run_id}/outputs/image");
             Ok((
                 run_id.clone(),
-                serde_json::json!({
-                    "run_id": run_id,
-                    "status": "succeeded",
-                    "asset_ref": format!("run:{run_id}/outputs/image"),
-                })
-                .to_string(),
+                CallOutput {
+                    result_json: serde_json::json!({
+                        "run_id": run_id,
+                        "status": "succeeded",
+                        "asset_ref": art_ref,
+                    })
+                    .to_string(),
+                    artifacts: vec![ArtifactDescriptor {
+                        id: art_ref,
+                        media_type: "image/png".into(),
+                    }],
+                },
             ))
         }
 
-        fn rewrite(&self, prompt: &str, model: &str) -> Result<String, String> {
-            Ok(format!("rewritten:{model}:{prompt}"))
+        fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+            Ok(self.memo.lock().unwrap().get(key).cloned())
+        }
+
+        fn memo_put(&self, key: &str, value: &[u8]) -> Result<(), HostError> {
+            self.memo
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), value.to_vec());
+            Ok(())
+        }
+
+        fn release_artifact_lease(&self, artifact_id: &str) {
+            self.released_leases
+                .lock()
+                .unwrap()
+                .push(artifact_id.to_owned());
         }
 
         fn cancel_child_run(&self, child_run_id: &str) {
@@ -3024,7 +2684,7 @@ mod tests {
 
     #[test]
     fn media_prechecks_reject_oom_bombs_before_decoding() {
-        let mut table = MediaHandleTable::new();
+        let mut table = cozy_wasm_host::MediaHandleTable::new();
         let mut png_bomb = Vec::new();
         png_bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         png_bomb.extend_from_slice(&13u32.to_be_bytes());
@@ -3109,19 +2769,24 @@ mod tests {
         let wasm = wat_bytes(
             r#"
 (component
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $wf "error" (type $werr))
   (import "wasi:filesystem/preopens@0.2.0" (instance $fs
     (export "get-directories" (func (result (list string))))
   ))
   (core module $m
     (memory (export "memory") 1)
     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-    (func (export "run") (result i32) (i32.const 0))
+    (func (export "run") (param i32 i32) (result i32) (i32.const 0))
   )
   (core instance $i (instantiate $m))
   (alias core export $i "memory" (core memory $mem))
   (alias core export $i "cabi_realloc" (core func $realloc))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3146,10 +2811,15 @@ mod tests {
         let loop_wasm = wat_bytes(
             r#"
 (component
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $wf "error" (type $werr))
   (core module $m
     (memory (export "memory") 1)
     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-    (func (export "run") (result i32)
+    (func (export "run") (param i32 i32) (result i32)
       (loop $spin (br $spin))
       (i32.const 0)
     )
@@ -3158,7 +2828,7 @@ mod tests {
   (alias core export $i "memory" (core memory $mem))
   (alias core export $i "cabi_realloc" (core func $realloc))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3189,10 +2859,15 @@ mod tests {
         let mem_bomb = wat_bytes(
             r#"
 (component
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $wf "error" (type $werr))
   (core module $m
     (memory (export "memory") 1)
     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-    (func (export "run") (result i32)
+    (func (export "run") (param i32 i32) (result i32)
       (if (i32.eq (memory.grow (i32.const 64)) (i32.const -1))
         (then (unreachable))
       )
@@ -3203,7 +2878,7 @@ mod tests {
   (alias core export $i "memory" (core memory $mem))
   (alias core export $i "cabi_realloc" (core func $realloc))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3235,12 +2910,23 @@ mod tests {
         let wasm = wat_bytes(
             r#"
 (component
-  (import "cozy:workflow/host@0.1.0" (instance $wf
-    (export "call-tool" (func (param "target" string) (param "json-input" string) (param "stays" bool) (result (result string (error string)))))
-    (export "emit-output" (func (param "name" string) (param "artifact-ref" string) (result (result (error string)))))
-    (export "log" (func (param "level" string) (param "msg" string)))
-    (export "get-param" (func (param "name" string) (result (option string))))
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (type $lvl_t (enum "debug" "info" "warn" "error"))
+    (export "log-level" (type $lvl (eq $lvl_t)))
+    (export "artifact" (type $art (sub resource)))
+    (type $spec_t (record (field "target" string) (field "input-json" string) (field "memo-key" (option string))))
+    (export "call-spec" (type $spec (eq $spec_t)))
+    (type $out_t (record (field "result-json" string) (field "artifacts" (list (own $art)))))
+    (export "call-output" (type $out (eq $out_t)))
+    (export "call" (func (param "spec" $spec) (result (result $out (error $err)))))
+    (export "emit-output" (func (param "name" string) (param "art" (borrow $art)) (result (result (error $err)))))
+    (export "log" (func (param "level" $lvl) (param "msg" string)))
+    (export "params-json" (func (result string)))
   ))
+  (alias export $wf "error" (type $werr))
+  (alias export $wf "artifact" (type $wart))
   (core module $mem_mod
     (memory (export "memory") 2)
     (global $bump (mut i32) (i32.const 8192))
@@ -3254,40 +2940,53 @@ mod tests {
   (core instance $mem_inst (instantiate $mem_mod))
   (alias core export $mem_inst "memory" (core memory $mem))
   (alias core export $mem_inst "cabi_realloc" (core func $realloc))
-  (alias export $wf "call-tool" (func $f_call))
+  (alias export $wf "call" (func $f_call))
   (alias export $wf "emit-output" (func $f_emit))
   (alias export $wf "log" (func $f_log))
-  (alias export $wf "get-param" (func $f_param))
+  (alias export $wf "params-json" (func $f_params))
   (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
   (core func $c_emit (canon lower (func $f_emit) (memory $mem) (realloc $realloc)))
   (core func $c_log (canon lower (func $f_log) (memory $mem)))
-  (core func $c_param (canon lower (func $f_param) (memory $mem) (realloc $realloc)))
+  (core func $c_params (canon lower (func $f_params) (memory $mem) (realloc $realloc)))
+  (core func $c_drop_art (canon resource.drop $wart))
   (core instance $wf_core
-    (export "call-tool" (func $c_call))
+    (export "call" (func $c_call))
     (export "emit-output" (func $c_emit))
     (export "log" (func $c_log))
-    (export "get-param" (func $c_param))
+    (export "params-json" (func $c_params))
+    (export "drop-art" (func $c_drop_art))
   )
   (core module $m
     (import "mem" "memory" (memory 2))
-    (import "wf" "call-tool" (func $call_tool (param i32 i32 i32 i32 i32 i32)))
-    (import "wf" "emit-output" (func $emit (param i32 i32 i32 i32 i32)))
-    (import "wf" "log" (func $log (param i32 i32 i32 i32)))
-    (import "wf" "get-param" (func $get_param (param i32 i32 i32)))
-    (data (i32.const 100) "info")
+    (import "wf" "call" (func $call_tool (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "wf" "emit-output" (func $emit (param i32 i32 i32 i32)))
+    (import "wf" "log" (func $log (param i32 i32 i32)))
+    (import "wf" "params-json" (func $params_json (param i32)))
+    (import "wf" "drop-art" (func $drop_art (param i32)))
     (data (i32.const 110) "step 1")
     (data (i32.const 130) "flux-2/generate")
     (data (i32.const 160) "{\"prompt\":\"hi\"}")
     (data (i32.const 190) "upscale-dat2/upscale")
     (data (i32.const 220) "{\"scale\":2}")
     (data (i32.const 250) "final")
-    (data (i32.const 270) "run:wf-chain-mock-2/outputs/image")
     (data (i32.const 320) "{\"steps\":2}")
-    (func (export "run") (result i32)
-      (call $log (i32.const 100) (i32.const 4) (i32.const 110) (i32.const 6))
-      (call $call_tool (i32.const 130) (i32.const 15) (i32.const 160) (i32.const 15) (i32.const 1) (i32.const 2048))
-      (call $call_tool (i32.const 190) (i32.const 20) (i32.const 220) (i32.const 11) (i32.const 0) (i32.const 2064))
-      (call $emit (i32.const 250) (i32.const 5) (i32.const 270) (i32.const 33) (i32.const 2080))
+    (func (export "run") (param $p_ptr i32) (param $p_len i32) (result i32)
+      (local $art1 i32)
+      (local $art2 i32)
+      ;; log(info=1, "step 1")
+      (call $log (i32.const 1) (i32.const 110) (i32.const 6))
+      ;; Step 1: call("flux-2/generate", "{\"prompt\":\"hi\"}", None)
+      (call $call_tool (i32.const 130) (i32.const 15) (i32.const 160) (i32.const 15) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2048))
+      ;; Grab artifact 0 handle from call-output (retptr+12 = artifacts.ptr) and immediately drop it (RAII lease release!)
+      (local.set $art1 (i32.load (i32.load (i32.const 2060))))
+      (call $drop_art (local.get $art1))
+      ;; Step 2: call("upscale-dat2/upscale", "{\"scale\":2}", None)
+      (call $call_tool (i32.const 190) (i32.const 20) (i32.const 220) (i32.const 11) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2112))
+      (local.set $art2 (i32.load (i32.load (i32.const 2124))))
+      ;; Emit artifact 2 as "final", then drop handle
+      (call $emit (i32.const 250) (i32.const 5) (local.get $art2) (i32.const 2200))
+      (call $drop_art (local.get $art2))
+      ;; Return Ok("{\"steps\":2}")
       (i32.store8 (i32.const 4096) (i32.const 0))
       (i32.store (i32.const 4100) (i32.const 320))
       (i32.store (i32.const 4104) (i32.const 11))
@@ -3296,7 +2995,7 @@ mod tests {
   )
   (core instance $i (instantiate $m (with "mem" (instance $mem_inst)) (with "wf" (instance $wf_core))))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3319,7 +3018,7 @@ mod tests {
             )
             .unwrap();
         let done = wait_terminal(&mgr, &launched.id);
-        assert_eq!(done.status, WorkflowStatus::Succeeded);
+        assert_eq!(done.status, WorkflowStatus::Succeeded, "{done:?}");
         assert_eq!(done.result.as_deref(), Some(r#"{"steps":2}"#));
         assert_eq!(done.outputs.len(), 1);
         assert_eq!(done.outputs[0].name, "final");
@@ -3328,9 +3027,12 @@ mod tests {
         let calls = mock.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "flux-2/generate");
-        assert!(calls[0].2);
         assert_eq!(calls[1].0, "upscale-dat2/upscale");
-        assert!(!calls[1].2);
+
+        // Step 1's un-emitted artifact handle dropped -> RAII lease release triggered immediately,
+        // while emitted step 2 artifact was NOT lease-released on drop!
+        let released = mock.released_leases.lock().unwrap();
+        assert_eq!(*released, vec!["run:wf-chain-mock-1/outputs/image".to_owned()]);
 
         // Step 1 was an ephemeral intermediate (not emitted); step 2 was emitted and kept.
         let purged = mock.purged.lock().unwrap();
@@ -3343,9 +3045,17 @@ mod tests {
         let wasm = wat_bytes(
             r#"
 (component
-  (import "cozy:workflow/host@0.1.0" (instance $wf
-    (export "call-tool" (func (param "target" string) (param "json-input" string) (param "stays" bool) (result (result string (error string)))))
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "artifact" (type $art (sub resource)))
+    (type $spec_t (record (field "target" string) (field "input-json" string) (field "memo-key" (option string))))
+    (export "call-spec" (type $spec (eq $spec_t)))
+    (type $out_t (record (field "result-json" string) (field "artifacts" (list (own $art)))))
+    (export "call-output" (type $out (eq $out_t)))
+    (export "call" (func (param "spec" $spec) (result (result $out (error $err)))))
   ))
+  (alias export $wf "error" (type $werr))
   (core module $mem_mod
     (memory (export "memory") 2)
     (global $bump (mut i32) (i32.const 8192))
@@ -3359,16 +3069,16 @@ mod tests {
   (core instance $mem_inst (instantiate $mem_mod))
   (alias core export $mem_inst "memory" (core memory $mem))
   (alias core export $mem_inst "cabi_realloc" (core func $realloc))
-  (alias export $wf "call-tool" (func $f_call))
+  (alias export $wf "call" (func $f_call))
   (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
-  (core instance $wf_core (export "call-tool" (func $c_call)))
+  (core instance $wf_core (export "call" (func $c_call)))
   (core module $m
     (import "mem" "memory" (memory 2))
-    (import "wf" "call-tool" (func $call_tool (param i32 i32 i32 i32 i32 i32)))
+    (import "wf" "call" (func $call_tool (param i32 i32 i32 i32 i32 i32 i32 i32)))
     (data (i32.const 100) "flux-2/generate")
     (data (i32.const 130) "{}")
-    (func (export "run") (result i32)
-      (call $call_tool (i32.const 100) (i32.const 15) (i32.const 130) (i32.const 2) (i32.const 0) (i32.const 2048))
+    (func (export "run") (param i32 i32) (result i32)
+      (call $call_tool (i32.const 100) (i32.const 15) (i32.const 130) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2048))
       (i32.store8 (i32.const 4096) (i32.const 0))
       (i32.store (i32.const 4100) (i32.const 130))
       (i32.store (i32.const 4104) (i32.const 2))
@@ -3377,7 +3087,7 @@ mod tests {
   )
   (core instance $i (instantiate $m (with "mem" (instance $mem_inst)) (with "wf" (instance $wf_core))))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3428,7 +3138,7 @@ mod tests {
             vec!["wf-cancel-mock-1".to_owned()]
         );
 
-        // 2. Timeout expires blocked call_tool -> Failed with `workflow_timeout`, cancels + purges child.
+        // 2. Timeout expires blocked call -> Failed with `workflow_timeout`, cancels + purges child.
         let mock_to = Arc::new(MockDispatcher::default());
         mock_to.block_until_stop.store(true, Ordering::Release);
         mgr.launch_with_dispatcher(
@@ -3468,11 +3178,16 @@ mod tests {
         let fast_wasm = wat_bytes(
             r#"
 (component
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $wf "error" (type $werr))
   (core module $m
     (memory (export "memory") 1)
     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
     (data (i32.const 100) "{}")
-    (func (export "run") (result i32)
+    (func (export "run") (param i32 i32) (result i32)
       (i32.store8 (i32.const 200) (i32.const 0))
       (i32.store (i32.const 204) (i32.const 100))
       (i32.store (i32.const 208) (i32.const 2))
@@ -3483,7 +3198,7 @@ mod tests {
   (alias core export $i "memory" (core memory $mem))
   (alias core export $i "cabi_realloc" (core func $realloc))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3492,16 +3207,21 @@ mod tests {
         let spin_wasm = wat_bytes(
             r#"
 (component
+  (import "cozy:workflow/host@0.2.0" (instance $wf
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $wf "error" (type $werr))
   (core module $m
     (memory (export "memory") 1)
     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-    (func (export "run") (result i32) (loop $s (br $s)) (i32.const 0))
+    (func (export "run") (param i32 i32) (result i32) (loop $s (br $s)) (i32.const 0))
   )
   (core instance $i (instantiate $m))
   (alias core export $i "memory" (core memory $mem))
   (alias core export $i "cabi_realloc" (core func $realloc))
   (alias core export $i "run" (core func $c_run))
-  (func (export "run") (result (result string (error string)))
+  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
     (canon lift (core func $c_run) (memory $mem) (realloc $realloc))
   )
 )
@@ -3854,8 +3574,12 @@ mod tests {
             .carried(&actor_id(actor_b), &other_art_digest, other_art_bytes)
             .unwrap();
 
-        let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-a".into());
+        let dispatcher = EngineRunsDispatcher::new(
+            Arc::clone(&runs),
+            actor_a,
+            "wf-a".into(),
+            Arc::new(Mutex::new(WorkflowMemoStore::default())),
+        );
         let child_runs = vec![
             "wf-a-step-1-aaaa1111".to_owned(),
             "wf-a-step-2-bbbb2222".to_owned(),
@@ -3908,8 +3632,12 @@ mod tests {
         assert_eq!(inputs[3].order, 0);
 
         // 2. Fail closed on cross-workflow `run:...` (even owned by same actor or even by owner!).
-        let owner_dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), owner_actor(), "wf-a".into());
+        let owner_dispatcher = EngineRunsDispatcher::new(
+            Arc::clone(&runs),
+            owner_actor(),
+            "wf-a".into(),
+            Arc::new(Mutex::new(WorkflowMemoStore::default())),
+        );
         let mut cross_wf = serde_json::json!({
             "image": "run:wf-other-step-1-cccc3333/outputs/image"
         });
@@ -3994,8 +3722,12 @@ mod tests {
             .carried(&actor_id(actor_b), &unauth_digest, unauth_bytes)
             .unwrap();
 
-        let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-norm".into());
+        let dispatcher = EngineRunsDispatcher::new(
+            Arc::clone(&runs),
+            actor_a,
+            "wf-norm".into(),
+            Arc::new(Mutex::new(WorkflowMemoStore::default())),
+        );
         dispatcher.record_child_outputs(
             "wf-norm-step-1-12345678",
             &serde_json::json!({
@@ -4100,6 +3832,7 @@ mod tests {
             Arc::clone(&runs),
             actor_a,
             "wf-download-test".into(),
+            Arc::new(Mutex::new(WorkflowMemoStore::default())),
         ));
         let wf_id = "wf-download-test";
         let state = WorkflowState {
@@ -4130,8 +3863,7 @@ mod tests {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            cancel_wake: new_watchdog_wake(),
+            cancel: CancelSignal::new(),
             timed_out: Arc::new(AtomicBool::new(false)),
             dispatcher,
             tx,
@@ -4383,8 +4115,12 @@ mod tests {
         );
 
         let wf_id = "wf-zt-test";
-        let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, wf_id.into());
+        let dispatcher = EngineRunsDispatcher::new(
+            Arc::clone(&runs),
+            actor_a,
+            wf_id.into(),
+            Arc::new(Mutex::new(WorkflowMemoStore::default())),
+        );
 
         // Pin active workflow lease for uploaded `artifact:sha256:...` BEFORE step 1 finishes.
         let mut req_inputs = BTreeMap::new();
@@ -4470,13 +4206,13 @@ mod tests {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            cancel_wake: new_watchdog_wake(),
+            cancel: CancelSignal::new(),
             timed_out: Arc::new(AtomicBool::new(false)),
             dispatcher: Arc::new(EngineRunsDispatcher::new(
                 Arc::clone(&runs),
                 actor_a,
                 wf_id.into(),
+                Arc::new(Mutex::new(WorkflowMemoStore::default())),
             )),
             tx,
         };
@@ -4568,8 +4304,12 @@ mod tests {
             final_bytes,
         );
 
-        let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-persist".into());
+        let dispatcher = EngineRunsDispatcher::new(
+            Arc::clone(&runs),
+            actor_a,
+            "wf-persist".into(),
+            Arc::new(Mutex::new(WorkflowMemoStore::default())),
+        );
 
         let mut req_inputs = BTreeMap::new();
         req_inputs.insert("hero".into(), format!("artifact:{shared_digest}"));

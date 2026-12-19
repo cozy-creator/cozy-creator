@@ -2211,6 +2211,7 @@ async fn get_workflow(
             let name = match &ev.kind {
                 v1::WorkflowEventKind::Status { .. } => "status",
                 v1::WorkflowEventKind::Log { .. } => "log",
+                v1::WorkflowEventKind::Progress { .. } => "progress",
                 v1::WorkflowEventKind::Step { .. } => "step",
                 v1::WorkflowEventKind::Output { .. } => "output",
                 v1::WorkflowEventKind::Done { .. } => "done",

@@ -51,7 +51,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 /// Default WIT contract version recorded when none is explicitly provided.
-pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:package@0.1.0";
+pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:plugin@0.2.0";
 
 const INDEX_FILE: &str = "installed.json";
 const MODULE_FILE: &str = "module.wasm";
@@ -1242,7 +1242,7 @@ mod tests {
                 wasm_bytes: wasm.clone(),
                 expected_sha256: Some(expected_sha.clone()),
                 interface_doc: sample_interface(),
-                wit_version: Some("strassen:v1@0.1.0".into()),
+                wit_version: Some("cozy:plugin@0.2.0".into()),
                 signature: Some(json!({ "alg": "ml-dsa-65", "sig": "deadbeef" })),
                 origin: Some("local".into()),
             })
@@ -1473,7 +1473,7 @@ mod tests {
                 wasm_bytes: sample_wasm(),
                 expected_sha256: None,
                 interface_doc: sample_interface(),
-                wit_version: Some("cozy:package@0.1.0".into()),
+                wit_version: Some("cozy:plugin@0.2.0".into()),
                 signature: None,
                 origin: Some("local".into()),
             })

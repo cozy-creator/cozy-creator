@@ -7,11 +7,12 @@ publish.workspace = true
 
 [features]
 default = ["wasm"]
-# Detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`) via embedded `wasmtime`.
-wasm = ["dep:wasmtime"]
+# Detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`) via `cozy-wasm-host`.
+wasm = ["cozy-wasm-host/wasm"]
 
 [dependencies]
 clap.workspace = true
+cozy-wasm-host = { workspace = true }
 platform = { workspace = true, features = ["fetch", "gpu", "sqlite"] }
 getrandom.workspace = true
 api = { workspace = true, features = ["hub"] }
@@ -51,7 +52,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 varena.workspace = true
 strassen-media.workspace = true
-wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
 
 [dev-dependencies]
 wat = "1.264.0"

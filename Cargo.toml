@@ -14,6 +14,7 @@ members = [
     "crates/cozy-package",
     "crates/cozy-plugin-spec",
     "crates/cozy-runtime",
+    "crates/cozy-wasm-host",
     "crates/engine",
     "crates/executor-api",
     "crates/llm",
@@ -68,6 +69,7 @@ cli = { path = "crates/cli" }
 cozy-inputs-derive = { path = "crates/cozy-inputs-derive" }
 cozy-package = { path = "crates/cozy-package" }
 cozy-plugin-spec = { path = "crates/cozy-plugin-spec" }
+cozy-wasm-host = { path = "crates/cozy-wasm-host", default-features = false }
 executor-api = { path = "crates/executor-api" }
 needs = { path = "crates/needs" }
 # Only `signal` unless a member asks for `seams` or `fetch`: varena links nothing else.
