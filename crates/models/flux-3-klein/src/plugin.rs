@@ -874,15 +874,26 @@ fn consume_upscale_inputs(
 // Warm ModelSession (Resident DiT + SlotPool + GraphCache + Shared Flux2Vae)
 // ============================================================================
 
+/// Cache key for persistent 4D RoPE tables reused across warm `Flux3KleinSession` invocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flux3RopeCacheKey {
+    pub rows: u32,
+    pub cols: u32,
+    pub txt_tokens: usize,
+    pub ref_grids: Vec<(u32, u32)>,
+}
+
 /// Resident warm GPU/CPU session for FLUX.3 Klein.
 ///
-/// Field declaration order is safety-critical: GPU buffers (`slots`, `step_graph`, `transformer`,
-/// `shared_vae`) drop BEFORE `engine`.
+/// Field declaration order is safety-critical: GPU buffers (`slots`, `rope_cache`,
+/// `rope_uncond_cache`, `step_graph`, `transformer`, `shared_vae`) drop BEFORE `engine`.
 pub struct Flux3KleinSession {
     pub transformer: Flux3Transformer2DModel,
     pub step_graph: StepGraph,
     pub graph_cache: GraphCache<()>,
     pub slots: SlotPool,
+    pub rope_cache: Option<(Flux3RopeCacheKey, RopeTable)>,
+    pub rope_uncond_cache: Option<(Flux3RopeCacheKey, RopeTable)>,
     pub shared_vae: Option<(Arc<Flux2Vae>, Option<Arc<Engine>>)>,
     pub loras: Arc<LoraSet>,
     pub lora_epoch: u64,
@@ -903,6 +914,8 @@ impl Flux3KleinSession {
             step_graph: StepGraph::new(cuda_graphs),
             graph_cache: GraphCache::new(16),
             slots: SlotPool::new(),
+            rope_cache: None,
+            rope_uncond_cache: None,
             shared_vae: None,
             loras: LoraSet::empty_arc(),
             lora_epoch: 0,
@@ -910,6 +923,40 @@ impl Flux3KleinSession {
             use_graphs,
             engine,
         }
+    }
+
+    /// Reuse cached 4D interleaved RoPE table if geometry matches, or build and cache a fresh one
+    /// so warm invocations preserve exact GPU VAs (0-recapture Step-0 warm CUDA Graph replay!).
+    fn get_or_build_rope(
+        slot: &mut Option<(Flux3RopeCacheKey, RopeTable)>,
+        step_ctx: &StepCtx,
+        cfg: &Flux3KleinConfig,
+        rows: u32,
+        cols: u32,
+        txt_tokens: usize,
+        ref_grids: &[(u32, u32)],
+    ) -> Result<RopeTable> {
+        let key = Flux3RopeCacheKey {
+            rows,
+            cols,
+            txt_tokens,
+            ref_grids: ref_grids.to_vec(),
+        };
+        if let Some((cached_key, cached_rope)) = slot.as_ref()
+            && cached_key == &key
+        {
+            return Ok(cached_rope.clone());
+        }
+        let positions = joint_position_ids(rows, cols, txt_tokens, ref_grids);
+        let rope = RopeTable::from_nd_axes(
+            step_ctx,
+            &positions,
+            &cfg.axes_dims_rope,
+            cfg.rope_theta,
+            RopeLayout::Interleaved,
+        )?;
+        *slot = Some((key, rope.clone()));
+        Ok(rope)
     }
 
     pub fn with_vae(mut self, vae: Arc<Flux2Vae>, vae_engine: Option<Arc<Engine>>) -> Self {
@@ -958,15 +1005,19 @@ impl ModelSession for Flux3KleinSession {
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
+        let _ = self.engine.sync_compute();
         self.loras = loras;
         self.lora_epoch = self.lora_epoch.wrapping_add(1);
-        self.step_graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        self.step_graph.clear_and_destroy(&self.engine);
         Ok(())
     }
 
     fn release_scratch(&mut self) {
+        let _ = self.engine.sync_compute();
+        self.step_graph.clear_and_destroy(&self.engine);
         self.slots.clear();
-        self.step_graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        self.rope_cache = None;
+        self.rope_uncond_cache = None;
         if let Some((_, Some(ref vae_engine))) = self.shared_vae {
             vae_engine.release_ephemeral_buffers();
         }
@@ -1199,15 +1250,17 @@ impl Flux3KleinPlugin {
             Arc::clone(ctx.loras())
         };
 
-        // Configure `ctx.step_ctx_mut()` policies, LoRAs, and cancel token.
+        // Configure `ctx.step_ctx_mut()` policies, LoRAs, and cancel token IN-PLACE so warm
+        // invocations preserve the exact same `ScratchArena` virtual address (0-recapture replay!).
         let cancel_tok = Arc::clone(ctx.cancellation());
-        let configured_step_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_loras(Arc::clone(&effective_loras))
-            .with_cancel(cancel_tok);
-        configured_step_ctx.begin_step();
-        *ctx.step_ctx_mut() = configured_step_ctx;
+        {
+            let step_ctx = ctx.step_ctx_mut();
+            step_ctx.replace_quant_policy(quant_policy);
+            step_ctx.replace_attn_policy(attn_policy);
+            step_ctx.set_loras(Arc::clone(&effective_loras));
+            step_ctx.set_cancel(cancel_tok);
+            step_ctx.begin_step();
+        }
 
         // 4. Encode reference images & optional upscale/I2I start frame via shared `Flux2Vae`.
         let rows = effective_h / patch_px;
@@ -1317,29 +1370,42 @@ impl Flux3KleinPlugin {
         let active_steps = schedule.steps();
         engine.set_planned_denoise_steps(Some(active_steps));
 
-        // 6. Build 4D interleaved RoPE tables once per request geometry.
-        let positions = joint_position_ids(rows, cols, pos_seq, &ref_grids);
-        let rope_joint = RopeTable::from_nd_axes(
-            ctx.step_ctx(),
-            &positions,
-            &dit_cfg.axes_dims_rope,
-            dit_cfg.rope_theta,
-            RopeLayout::Interleaved,
-        )?;
+        // 6. Reuse or build cached 4D interleaved RoPE tables on the warm session so warm runs
+        //    with matching geometry keep the exact same GPU VAs (0-recapture Step-0 replay!).
         let uncond_txt_tokens = neg_pair.as_ref().map(|(s, _)| *s);
-        let rope_joint_uncond = match uncond_txt_tokens {
-            Some(u_txt) if u_txt == pos_seq => Some(rope_joint.clone()),
-            Some(u_txt) => {
-                let u_positions = joint_position_ids(rows, cols, u_txt, &ref_grids);
-                Some(RopeTable::from_nd_axes(
-                    ctx.step_ctx(),
-                    &u_positions,
-                    &dit_cfg.axes_dims_rope,
-                    dit_cfg.rope_theta,
-                    RopeLayout::Interleaved,
-                )?)
-            }
-            None => None,
+        let (rope_joint, rope_joint_uncond, mut warm_slots, graph_cache) = {
+            let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
+            let sess = sess_opt
+                .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
+                .expect("Flux3KleinSession attached");
+            let r_joint = Flux3KleinSession::get_or_build_rope(
+                &mut sess.rope_cache,
+                step_ctx,
+                &dit_cfg,
+                rows,
+                cols,
+                pos_seq,
+                &ref_grids,
+            )?;
+            let r_uncond = match uncond_txt_tokens {
+                Some(u_txt) if u_txt == pos_seq => Some(r_joint.clone()),
+                Some(u_txt) => Some(Flux3KleinSession::get_or_build_rope(
+                    &mut sess.rope_uncond_cache,
+                    step_ctx,
+                    &dit_cfg,
+                    rows,
+                    cols,
+                    u_txt,
+                    &ref_grids,
+                )?),
+                None => None,
+            };
+            (
+                r_joint,
+                r_uncond,
+                std::mem::take(&mut sess.slots),
+                sess.graph_cache.clone(),
+            )
         };
 
         let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
@@ -1352,15 +1418,6 @@ impl Flux3KleinPlugin {
         let mut artifacts = Vec::with_capacity(num_images as usize);
         let mut peak_vram_bytes = 0u64;
         let mut final_out_dims = (effective_w, effective_h);
-
-        // Borrow persistent `SlotPool` & `GraphCache` from warm session so Step 0 reuses fixed VAs!
-        let (mut warm_slots, graph_cache) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
-                .expect("Flux3KleinSession attached");
-            (std::mem::take(&mut sess.slots), sess.graph_cache.clone())
-        };
 
         let mut layout = Flux3StepLayout::prepare(
             ctx.step_ctx(),
@@ -1901,4 +1958,120 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
         h = h.wrapping_mul(FNV_PRIME);
     }
     h
+}
+
+#[cfg(test)]
+mod warm_va_safety_tests {
+    use super::*;
+
+    #[test]
+    fn flux3_rope_cache_reuses_va_and_fresh_rope_changes_graph_key() {
+        let cfg = Flux3KleinConfig {
+            dim: 32,
+            num_heads: 4,
+            head_dim: 8,
+            mlp_ratio: 2.0,
+            in_channels: 16,
+            cond_in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 24,
+            timestep_channels: 16,
+            num_mode_blocks: 2,
+            num_single_blocks: 2,
+            eps: 1e-6,
+            rope_theta: 10_000.0,
+            axes_dims_rope: [2, 2, 2, 2],
+            flow_map: false,
+        };
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        let mut slots = SlotPool::new();
+        let mut rope_cache = None;
+
+        // Warm Run 1 & Warm Run 2 with identical geometry reuse the EXACT same RopeTable VA
+        // and produce bit-identical GraphKey fingerprints (0-recapture warm replay!).
+        let rope_1 = Flux3KleinSession::get_or_build_rope(&mut rope_cache, &ctx, &cfg, 2, 2, 4, &[])
+            .unwrap();
+        let rope_2 = Flux3KleinSession::get_or_build_rope(&mut rope_cache, &ctx, &cfg, 2, 2, 4, &[])
+            .unwrap();
+        assert_eq!(
+            rope_1.cos().storage_va_fingerprint(),
+            rope_2.cos().storage_va_fingerprint()
+        );
+        assert_eq!(
+            rope_1.sin().storage_va_fingerprint(),
+            rope_2.sin().storage_va_fingerprint()
+        );
+
+        let layout_1 = Flux3StepLayout::prepare(
+            &ctx,
+            &mut slots,
+            &cfg,
+            4,
+            0,
+            0,
+            4,
+            None,
+            rope_1,
+            None,
+            0,
+            11,
+            1,
+        )
+        .unwrap();
+        let fp_1 = layout_1.build_graph_key(&slots, false, true, false).fingerprint();
+
+        let layout_2 = Flux3StepLayout::prepare(
+            &ctx,
+            &mut slots,
+            &cfg,
+            4,
+            0,
+            0,
+            4,
+            None,
+            rope_2,
+            None,
+            0,
+            11,
+            1,
+        )
+        .unwrap();
+        let fp_2 = layout_2.build_graph_key(&slots, false, true, false).fingerprint();
+        assert_eq!(fp_1, fp_2, "reused cached RopeTable + SlotPool must preserve GraphKey");
+
+        // Freshly allocated RopeTable with identical geometry MUST produce a distinct GraphKey
+        // fingerprint so a stale StepGraph can NEVER replay freed RopeTable GPU memory!
+        let positions = joint_position_ids(2, 2, 4, &[]);
+        let rope_fresh = RopeTable::from_nd_axes(
+            &ctx,
+            &positions,
+            &cfg.axes_dims_rope,
+            cfg.rope_theta,
+            RopeLayout::Interleaved,
+        )
+        .unwrap();
+        let layout_fresh = Flux3StepLayout::prepare(
+            &ctx,
+            &mut slots,
+            &cfg,
+            4,
+            0,
+            0,
+            4,
+            None,
+            rope_fresh,
+            None,
+            0,
+            11,
+            1,
+        )
+        .unwrap();
+        let fp_fresh = layout_fresh
+            .build_graph_key(&slots, false, true, false)
+            .fingerprint();
+        assert_ne!(
+            fp_1, fp_fresh,
+            "freshly allocated RopeTable must change GraphKey fingerprint to prevent Xid 31 replay"
+        );
+    }
 }

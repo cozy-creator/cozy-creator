@@ -707,10 +707,21 @@ pub struct HyNomasForwardInput<'a> {
 }
 
 /// Complete 8.553B `HyNomasDiT` (`2,268` tensors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HyNomasRopeCacheKey {
+    t_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    global_frame_counter: usize,
+    has_cam: bool,
+    cam_offset: usize,
+}
+
 pub struct HyNomasDiT {
     pub config: HyNomasConfig,
     pub pinned: PinnedModule<HyNomasPinned>,
     pub layers: StreamedBlocks<HyNomasLayerBlock>,
+    cached_ropes: Option<(HyNomasRopeCacheKey, RopeTable, Option<(RopeTable, RopeTable)>)>,
 }
 
 impl HyNomasDiT {
@@ -766,7 +777,13 @@ impl HyNomasDiT {
             config: config.clone(),
             pinned,
             layers,
+            cached_ropes: None,
         })
+    }
+
+    /// Drop any cached persistent 3D/camera RoPE tables (e.g. on session scratch release).
+    pub fn clear_cached_ropes(&mut self) {
+        self.cached_ropes = None;
     }
 
     /// Execute one DiT forward pass predicting velocity `[B, C_out, T_lat, H_lat, W_lat]`.
@@ -861,40 +878,58 @@ impl HyNomasDiT {
             Ok((img_tok, txt_tok, vec, vec_silu, cam_emb))
         })?;
 
-        // 2. Build 3D RoPE shifted by `global_frame_counter` + optional camera 1D temporal RoPE.
-        let img_rope = build_hy_nomas_3d_rope(
-            ctx,
+        // 2. Reuse or build cached persistent 3D RoPE + optional camera 1D temporal RoPE so
+        //    multi-step `StepGraph` replay never reads freed per-step RoPE GPU memory (`Xid 31`).
+        let has_cam = cam_emb.is_some();
+        let cam_offset = if has_cam && self.config.use_global_camera_rope_offset {
+            input.global_frame_counter
+        } else {
+            0
+        };
+        let rope_key = HyNomasRopeCacheKey {
             t_lat,
             h_lat,
             w_lat,
-            input.global_frame_counter,
-            self.config.rope_axes_dim,
-            self.config.rope_theta,
-        )?;
-        let cam_ropes = if cam_emb.is_some() {
-            let cam_offset = if self.config.use_global_camera_rope_offset {
-                input.global_frame_counter
-            } else {
-                0
-            };
-            let cam_img_rope = build_camera_img_rope(
-                ctx,
-                t_lat,
-                hw,
-                cam_offset,
-                self.config.camera_rope_axes_dim,
-                self.config.rope_theta,
-            )?;
-            let cam_kb_rope = build_camera_temporal_rope(
-                ctx,
-                t_lat,
-                cam_offset,
-                self.config.camera_rope_axes_dim,
-                self.config.rope_theta,
-            )?;
-            Some((cam_img_rope, cam_kb_rope))
+            global_frame_counter: input.global_frame_counter,
+            has_cam,
+            cam_offset,
+        };
+        let (img_rope, cam_ropes) = if let Some((ck, r_img, r_cam)) = self.cached_ropes.as_ref()
+            && ck == &rope_key
+        {
+            (r_img.clone(), r_cam.clone())
         } else {
-            None
+            let r_img = build_hy_nomas_3d_rope(
+                ctx,
+                t_lat,
+                h_lat,
+                w_lat,
+                input.global_frame_counter,
+                self.config.rope_axes_dim,
+                self.config.rope_theta,
+            )?;
+            let r_cam = if has_cam {
+                let cam_img_rope = build_camera_img_rope(
+                    ctx,
+                    t_lat,
+                    hw,
+                    cam_offset,
+                    self.config.camera_rope_axes_dim,
+                    self.config.rope_theta,
+                )?;
+                let cam_kb_rope = build_camera_temporal_rope(
+                    ctx,
+                    t_lat,
+                    cam_offset,
+                    self.config.camera_rope_axes_dim,
+                    self.config.rope_theta,
+                )?;
+                Some((cam_img_rope, cam_kb_rope))
+            } else {
+                None
+            };
+            self.cached_ropes = Some((rope_key, r_img.clone(), r_cam.clone()));
+            (r_img, r_cam)
         };
 
         // 3. Stream all 54 paired (MMDoubleStreamBlock + ActionModule) blocks.
@@ -908,7 +943,29 @@ impl HyNomasDiT {
             });
         let kv_gen_lo = (kv_gen & 0xFFFF_FFFF) as usize;
         let kv_gen_hi = (kv_gen >> 32) as usize;
-        let lora_fp = ctx.loras().fingerprint() as usize;
+        let lora_fp = ctx.loras().fingerprint();
+        let attn_fp = {
+            const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+            const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+            let repr = format!("{:?}", ctx.attn_policy());
+            let mut h = FNV_OFFSET;
+            for &b in repr.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        };
+        let r_img_cos = img_rope.cos().storage_va_fingerprint();
+        let r_img_sin = img_rope.sin().storage_va_fingerprint();
+        let (r_ci_cos, r_ci_sin, r_ck_cos, r_ck_sin) = match cam_ropes.as_ref() {
+            Some((ci, ck)) => (
+                ci.cos().storage_va_fingerprint(),
+                ci.sin().storage_va_fingerprint(),
+                ck.cos().storage_va_fingerprint(),
+                ck.sin().storage_va_fingerprint(),
+            ),
+            None => (0, 0, 0, 0),
+        };
         let geom_hash = geometry_hash(&[
             b,
             t_lat,
@@ -920,7 +977,23 @@ impl HyNomasDiT {
             input.global_frame_counter,
             kv_gen_lo,
             kv_gen_hi,
-            lora_fp,
+            ctx.loras().len(),
+            (lora_fp & 0xffff_ffff) as usize,
+            (lora_fp >> 32) as usize,
+            (attn_fp & 0xffff_ffff) as usize,
+            (attn_fp >> 32) as usize,
+            (r_img_cos & 0xffff_ffff) as usize,
+            (r_img_cos >> 32) as usize,
+            (r_img_sin & 0xffff_ffff) as usize,
+            (r_img_sin >> 32) as usize,
+            (r_ci_cos & 0xffff_ffff) as usize,
+            (r_ci_cos >> 32) as usize,
+            (r_ci_sin & 0xffff_ffff) as usize,
+            (r_ci_sin >> 32) as usize,
+            (r_ck_cos & 0xffff_ffff) as usize,
+            (r_ck_cos >> 32) as usize,
+            (r_ck_sin & 0xffff_ffff) as usize,
+            (r_ck_sin >> 32) as usize,
         ]);
 
         let active_graph = if can_graph { graph } else { None };

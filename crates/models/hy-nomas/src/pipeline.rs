@@ -308,7 +308,7 @@ impl HyNomasPipeline {
     /// `StepGraph`s only when the policy actually changes.
     pub fn set_attention_policy(&mut self, policy: AttentionPolicy) {
         if self.attention_policy != policy {
-            self.graph.invalidate_all();
+            self.graph.clear_and_destroy(&self.engine);
             self.attention_policy = policy;
         }
     }
@@ -321,7 +321,7 @@ impl HyNomasPipeline {
     /// Replace or clear the active runtime [`LoraSet`] on this pipeline, invalidating any
     /// captured CUDA graphs so hot-swapped LoRA adapters take effect immediately.
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
-        self.graph.invalidate_all();
+        self.graph.clear_and_destroy(&self.engine);
         self.loras = loras;
     }
 
@@ -389,7 +389,8 @@ impl HyNomasPipeline {
 
     /// Release ephemeral scratch / CUDA graph state when demoting to host RAM.
     pub fn release_gpu_ephemera(&mut self) {
-        self.graph.invalidate_all();
+        self.graph.clear_and_destroy(&self.engine);
+        self.dit.clear_cached_ropes();
     }
 
     fn make_ctx(&self) -> Result<StepCtx> {

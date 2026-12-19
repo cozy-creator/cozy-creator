@@ -4295,11 +4295,13 @@ impl<B> StreamedBlocks<B> {
             }
             let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
             let current_scratch_gen = cs.engine.graph_scratch_generation();
+            let cur_arena_id = ctx.scratch().arena_id();
+            let cur_base_ptr = ctx.sync_scratch_base_device_ptr();
             // Only activate multi-block `varena-ahead` once all blocks are captured for the active
-            // `(geometry_hash, current_scratch_gen)` (so Step-0 scratch high-water is stable and
-            // cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled and any active LoRA
-            // has already baked its CoW overlays. During Step-0 warmup/baking and Step-1 capture,
-            // use safe best-effort single-block `try_prefetch_group_pin` instead.
+            // `(geometry_hash, current_scratch_gen, cur_arena_id, cur_base_ptr)` (so Step-0 scratch
+            // high-water is stable and cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled
+            // and any active LoRA has already baked its CoW overlays. During Step-0 warmup/baking and
+            // Step-1 capture, use safe best-effort single-block `try_prefetch_group_pin` instead.
             let all_captured_before = graphs_enabled
                 && (0..self.blocks.len()).all(|i| {
                     let gid = block_id_offset + i;
@@ -4307,6 +4309,8 @@ impl<B> StreamedBlocks<B> {
                         g.state_of(gid, phase_id) == Some(GraphState::Captured)
                             && g.geometry_of(gid, phase_id) == Some(geometry_hash)
                             && g.scratch_gen_of(gid, phase_id) == Some(current_scratch_gen)
+                            && g.scratch_arena_id_of(gid, phase_id) == Some(cur_arena_id)
+                            && g.scratch_base_ptr_of(gid, phase_id) == Some(cur_base_ptr)
                     })
                 });
             let lora_bake_pending = lora_fp != 0 && cs.last_plan_lora_fp != lora_fp;
@@ -4427,11 +4431,15 @@ impl<B> StreamedBlocks<B> {
                 && graphs_enabled
             {
                 let post_scratch_gen = cs.engine.graph_scratch_generation();
+                let post_arena_id = ctx.scratch().arena_id();
+                let post_base_ptr = ctx.sync_scratch_base_device_ptr();
                 (0..self.blocks.len()).all(|i| {
                     let gid = block_id_offset + i;
                     g.state_of(gid, phase_id) == Some(GraphState::Captured)
                         && g.geometry_of(gid, phase_id) == Some(geometry_hash)
                         && g.scratch_gen_of(gid, phase_id) == Some(post_scratch_gen)
+                        && g.scratch_arena_id_of(gid, phase_id) == Some(post_arena_id)
+                        && g.scratch_base_ptr_of(gid, phase_id) == Some(post_base_ptr)
                 })
             } else {
                 true

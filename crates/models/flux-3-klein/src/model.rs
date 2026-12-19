@@ -625,15 +625,50 @@ impl Flux3StepLayout {
             .lora_epoch(self.lora_epoch)
             .scratch_gen(slots.epoch())
             .attention_policy_hash(self.attn_policy_hash);
-        if let Some(lat) = slots.get(SLOT_LATENT_BF16) {
-            builder = builder.push_io_sig(TensorSig::from_tensor(lat, 0));
+        // Hash every persistent tensor VA read/written inside StepGraph capture (including RoPE
+        // tables, text/reference conditioning slots, hidden streams, and modulation buffers) so a
+        // warm StepGraph can NEVER replay freed GPU pointers across invocations.
+        builder = builder.push_io_sig(TensorSig::from_tensor(self.rope_joint.cos(), 0));
+        builder = builder.push_io_sig(TensorSig::from_tensor(self.rope_joint.sin(), 0));
+        if let Some(ref rope_u) = self.rope_joint_uncond {
+            builder = builder.push_io_sig(TensorSig::from_tensor(rope_u.cos(), 0));
+            builder = builder.push_io_sig(TensorSig::from_tensor(rope_u.sin(), 0));
         }
-        if let Some(joint) = slots.get(if use_uncond_text && self.uncond_txt_tokens != self.txt_tokens {
+        let joint_slot = if use_uncond_text && self.uncond_txt_tokens != self.txt_tokens {
             SLOT_JOINT_HIDDEN_UNCOND
         } else {
             SLOT_JOINT_HIDDEN
-        }) {
-            builder = builder.push_io_sig(TensorSig::from_tensor(joint, 0));
+        };
+        for slot_name in [
+            SLOT_LATENT_BF16,
+            joint_slot,
+            SLOT_IMG_HIDDEN,
+            SLOT_TXT_HIDDEN,
+            SLOT_TEXT_EMBEDS,
+            SLOT_EARLY_MOD_IMG,
+            SLOT_EARLY_MOD_TXT,
+            SLOT_EARLY_MOD_REF,
+            SLOT_SINGLE_MOD_IMG,
+            SLOT_SINGLE_MOD_TXT,
+            SLOT_SINGLE_MOD_REF,
+        ] {
+            if let Some(t) = slots.get(slot_name) {
+                builder = builder.push_io_sig(TensorSig::from_tensor(t, 0));
+            }
+        }
+        if self.with_cfg {
+            for slot_name in [SLOT_TEXT_EMBEDS_UNCOND, SLOT_TXT_HIDDEN_UNCOND] {
+                if let Some(t) = slots.get(slot_name) {
+                    builder = builder.push_io_sig(TensorSig::from_tensor(t, 0));
+                }
+            }
+        }
+        if self.ref_tokens > 0 {
+            for slot_name in [SLOT_REF_LATENTS, SLOT_REF_HIDDEN] {
+                if let Some(t) = slots.get(slot_name) {
+                    builder = builder.push_io_sig(TensorSig::from_tensor(t, 0));
+                }
+            }
         }
         builder.build()
     }

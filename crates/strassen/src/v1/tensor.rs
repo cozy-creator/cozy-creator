@@ -961,6 +961,100 @@ impl Tensor {
         &self.storage
     }
 
+    /// Live CUDA device virtual address of element 0 of this tensor (`0` on CPU/Metal/Weight/Host
+    /// or unallocated scratch).
+    ///
+    /// Safe opaque `u64` address used strictly for graph-key VA fingerprinting and telemetry
+    /// (zero `unsafe`).
+    pub fn device_ptr(&self) -> u64 {
+        match &self.storage {
+            StorageRef::Persistent(handle) => {
+                #[cfg(feature = "cuda")]
+                if let Some(buf) = handle.cuda_buf() {
+                    return buf.ptr().wrapping_add(self.byte_offset as u64);
+                }
+                #[cfg(not(feature = "cuda"))]
+                let _ = handle;
+                0
+            }
+            StorageRef::Scratch { byte_offset, .. } => {
+                let base = self
+                    .epoch_tracker
+                    .as_ref()
+                    .map_or(0, |t| t.base_device_ptr());
+                if base == 0 {
+                    0
+                } else {
+                    base.wrapping_add((byte_offset + self.byte_offset) as u64)
+                }
+            }
+            StorageRef::Weight(_) | StorageRef::Host(_) => 0,
+        }
+    }
+
+    /// Deterministic 64-bit storage/VA identity fingerprint for CUDA Graph cache keying.
+    ///
+    /// Guarantees that:
+    /// - Cloning the same live persistent tensor (or taking an identical view) yields the EXACT
+    ///   same fingerprint (zero spurious graph recapture on warm reuse).
+    /// - Reallocating a fresh persistent tensor (even with identical shape/dtype, on CPU or CUDA,
+    ///   and even if the driver recycles the freed VA!) yields a DISTINCT fingerprint because it
+    ///   mixes both the global monotonic [`PersistentHandle::id`] and live [`Self::device_ptr`].
+    /// - Scratch tensors mix `(arena_id, base_device_ptr, effective_byte_offset)` while omitting
+    ///   the per-step `epoch` so identical bump offsets across steps replay cleanly.
+    pub fn storage_va_fingerprint(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        #[inline]
+        fn mix(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        }
+
+        let mut h = FNV_OFFSET;
+        match &self.storage {
+            StorageRef::Persistent(handle) => {
+                h = mix(h, &[1u8]);
+                h = mix(h, &handle.id().to_le_bytes());
+                h = mix(h, &self.device_ptr().to_le_bytes());
+                h = mix(h, &(self.byte_offset as u64).to_le_bytes());
+            }
+            StorageRef::Scratch {
+                arena_id,
+                byte_offset,
+                ..
+            } => {
+                let base_ptr = self
+                    .epoch_tracker
+                    .as_ref()
+                    .map_or(0, |t| t.base_device_ptr());
+                h = mix(h, &[2u8]);
+                h = mix(h, &arena_id.to_le_bytes());
+                h = mix(h, &base_ptr.to_le_bytes());
+                h = mix(h, &((byte_offset + self.byte_offset) as u64).to_le_bytes());
+            }
+            StorageRef::Weight(slice) => {
+                h = mix(h, &[3u8]);
+                h = mix(h, slice.group.as_bytes());
+                h = mix(h, &[0xff]);
+                h = mix(h, slice.key.as_bytes());
+                h = mix(
+                    h,
+                    &((slice.byte_offset + self.byte_offset) as u64).to_le_bytes(),
+                );
+            }
+            StorageRef::Host(buf) => {
+                h = mix(h, &[4u8]);
+                h = mix(h, &(Arc::as_ptr(buf) as usize as u64).to_le_bytes());
+                h = mix(h, &(self.byte_offset as u64).to_le_bytes());
+            }
+        }
+        h
+    }
+
     /// Returns `true` if this tensor's backing storage is still live.
     ///
     /// Always `true` for `Persistent`, `Weight`, and `Host` tensors; for `Scratch` tensors,

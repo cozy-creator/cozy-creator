@@ -404,8 +404,11 @@ impl std::fmt::Debug for DispatchRoute {
 /// Warm [`Runner`] adapter wrapping any [`ModelSession`] inside `ConstructionWarmCache`.
 ///
 /// Tracks `active_adapters` so runtime LoRA hot-swaps happen in-place on the warm session with
-/// zero base-weight reload.
+/// zero base-weight reload. Field declaration order is safety-critical: `step_ctx` drops BEFORE
+/// `session` (which owns `Engine`) so scratch slabs release while the CUDA context is live.
 pub struct WarmPluginRunner {
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    step_ctx: Option<strassen::ctx::StepCtx>,
     session: Box<dyn ModelSession>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
@@ -420,6 +423,7 @@ pub struct WarmPluginRunner {
 impl WarmPluginRunner {
     pub fn new(session: Box<dyn ModelSession>) -> Self {
         Self {
+            step_ctx: None,
             session,
             active_adapters: Vec::new(),
             active_loras: LoraSet::empty_arc(),
@@ -449,10 +453,12 @@ impl Runner for WarmPluginRunner {
     }
 
     fn release_scratch(&mut self) {
+        self.step_ctx = None;
         self.session.release_scratch();
     }
 
     fn demote(&mut self) {
+        self.step_ctx = None;
         self.session.demote();
     }
 
@@ -2139,10 +2145,24 @@ impl PluginHost {
                     run_ctx.writer_mut(),
                     Arc::clone(&cancel_token),
                 );
-                let step_ctx = strassen::ctx::StepCtx::with_engine(
-                    Arc::clone(&primary_engine),
-                    16 * 1024 * 1024,
-                )?;
+                let step_ctx = match lease.step_ctx.take() {
+                    Some(mut existing)
+                        if Arc::ptr_eq(existing.engine(), &primary_engine)
+                            && !existing.is_capturing()
+                            && !existing.scratch().is_frozen() =>
+                    {
+                        existing.set_cancel(Arc::clone(&cancel_token));
+                        existing.set_loras(Arc::clone(&lease.active_loras));
+                        existing.begin_step();
+                        existing
+                    }
+                    _ => strassen::ctx::StepCtx::with_engine(
+                        Arc::clone(&primary_engine),
+                        16 * 1024 * 1024,
+                    )?
+                    .with_cancel(Arc::clone(&cancel_token))
+                    .with_loras(Arc::clone(&lease.active_loras)),
+                };
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
                     Some(enc) => enc,
@@ -2178,18 +2198,34 @@ impl PluginHost {
                 let emitted_videos = plugin_ctx.take_emitted_videos();
                 let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
                 run_warnings = std::mem::take(&mut meta.warnings);
-                drop(plugin_ctx);
+                let returned_step_ctx = plugin_ctx.into_step_ctx();
+
+                let io_err = progress_sink.take_io_error();
+                let cancelled = cancel_token.load(Ordering::Acquire)
+                    || matches!(run_res, Err(ModelError::Cancelled));
+                // Return the clean `StepCtx` to `WarmPluginRunner` only on non-errored,
+                // non-cancelled completion so warm runs preserve exact ScratchArena VAs while
+                // any error/panic/sticky fault drops the poisoned context immediately.
+                if run_res.is_ok()
+                    && io_err.is_none()
+                    && !cancelled
+                    && Arc::ptr_eq(returned_step_ctx.engine(), &primary_engine)
+                    && !returned_step_ctx.is_capturing()
+                    && !returned_step_ctx.scratch().is_frozen()
+                {
+                    lease.step_ctx = Some(returned_step_ctx);
+                } else {
+                    drop(returned_step_ctx);
+                }
 
                 let mut peak_vram_bytes = meta.peak_vram_bytes;
                 if let Some((used, _)) = primary_engine.mem_info() {
                     peak_vram_bytes = peak_vram_bytes.max(used);
                 }
 
-                if let Some(io_err) = progress_sink.take_io_error() {
+                if let Some(io_err) = io_err {
                     Err(Error::Io(io_err))
-                } else if cancel_token.load(Ordering::Acquire)
-                    || matches!(run_res, Err(ModelError::Cancelled))
-                {
+                } else if cancelled {
                     Ok(AppOutputs::Cancelled { peak_vram_bytes })
                 } else {
                     match run_res {

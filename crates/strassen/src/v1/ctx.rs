@@ -108,6 +108,7 @@ pub const fn next_scratch_capacity_bytes(required_bytes: usize) -> usize {
 }
 
 static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PERSISTENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Checked round-up of `bytes` to the next multiple of [`SCRATCH_ALIGN`] (256 bytes).
 /// Returns `None` if rounding would overflow `usize`.
@@ -154,6 +155,7 @@ struct ScratchState {
 #[derive(Debug)]
 pub(crate) struct ScratchEpochTracker {
     arena_id: u64,
+    base_device_ptr: AtomicU64,
     state: Mutex<ScratchState>,
 }
 
@@ -161,6 +163,11 @@ impl ScratchEpochTracker {
     pub(crate) fn is_epoch_live(&self, epoch: u64) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.frames.iter().any(|f| f.epoch == epoch)
+    }
+
+    #[inline]
+    pub(crate) fn base_device_ptr(&self) -> u64 {
+        self.base_device_ptr.load(Ordering::Acquire)
     }
 }
 
@@ -205,6 +212,7 @@ impl ScratchArena {
         Self {
             inner: Arc::new(ScratchEpochTracker {
                 arena_id,
+                base_device_ptr: AtomicU64::new(0),
                 state: Mutex::new(state),
             }),
         }
@@ -214,6 +222,22 @@ impl ScratchArena {
     #[inline]
     pub fn arena_id(&self) -> u64 {
         self.inner.arena_id
+    }
+
+    /// Live CUDA device base virtual address of this arena's backing slab (`0` on CPU/unallocated).
+    #[inline]
+    pub fn base_device_ptr(&self) -> u64 {
+        self.inner.base_device_ptr.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_base_device_ptr(&self, ptr: u64) {
+        self.inner.base_device_ptr.store(ptr, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_base_device_ptr_for_test(&self, ptr: u64) {
+        self.set_base_device_ptr(ptr);
     }
 
     /// Reset the bump cursor to `0` for the next denoising step, invalidating all scratch
@@ -484,7 +508,6 @@ pub struct StepCtx {
     active_capture: Arc<Mutex<Option<ActiveCaptureState>>>,
     timeline_enabled: Arc<AtomicBool>,
     vram_budget_bytes: u64,
-    next_persistent_id: AtomicU64,
     /// Last observed [`Engine::scratch_slab_epoch`]; mismatch after
     /// [`Engine::release_ephemeral_buffers`] triggers transparent slab re-materialization.
     last_slab_epoch: AtomicU64,
@@ -500,6 +523,7 @@ impl Default for StepCtx {
 impl Drop for StepCtx {
     fn drop(&mut self) {
         self.engine.release_scratch_arena(self.scratch.arena_id());
+        self.scratch.set_base_device_ptr(0);
     }
 }
 
@@ -511,6 +535,7 @@ impl StepCtx {
         let cap = scratch.capacity_bytes();
         let slab_epoch = engine.scratch_slab_epoch();
         let _ = engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap);
+        scratch.set_base_device_ptr(engine.scratch_base_device_ptr(scratch.arena_id()));
         Self {
             engine,
             dist: None,
@@ -524,7 +549,6 @@ impl StepCtx {
             active_capture: Arc::new(Mutex::new(None)),
             timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
-            next_persistent_id: AtomicU64::new(1),
             last_slab_epoch: AtomicU64::new(slab_epoch),
             telemetry: Mutex::new(StepTelemetry {
                 scratch_capacity_bytes: cap,
@@ -540,6 +564,7 @@ impl StepCtx {
         let cap = scratch.capacity_bytes();
         let slab_epoch = engine.scratch_slab_epoch();
         engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap)?;
+        scratch.set_base_device_ptr(engine.scratch_base_device_ptr(scratch.arena_id()));
         let vram_budget_bytes = engine.vram_budget_bytes();
         Ok(Self {
             engine,
@@ -554,7 +579,6 @@ impl StepCtx {
             active_capture: Arc::new(Mutex::new(None)),
             timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes,
-            next_persistent_id: AtomicU64::new(1),
             last_slab_epoch: AtomicU64::new(slab_epoch),
             telemetry: Mutex::new(StepTelemetry {
                 scratch_capacity_bytes: cap,
@@ -668,9 +692,24 @@ impl StepCtx {
                 self.engine
                     .ensure_scratch_capacity(self.scratch.arena_id(), 0, cap)?;
             }
+            self.scratch
+                .set_base_device_ptr(self.engine.scratch_base_device_ptr(self.scratch.arena_id()));
             self.last_slab_epoch.store(current_epoch, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Synchronize [`ScratchArena::base_device_ptr`] from the live CUDA scratch slab VA on
+    /// CUDA engines, returning the active base device pointer (`0` on CPU/unallocated).
+    #[inline]
+    pub(crate) fn sync_scratch_base_device_ptr(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let ptr = self.engine.scratch_base_device_ptr(self.scratch.arena_id());
+            self.scratch.set_base_device_ptr(ptr);
+            return ptr;
+        }
+        self.scratch.base_device_ptr()
     }
 
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
@@ -705,7 +744,10 @@ impl StepCtx {
             .scratch
             .alloc_bytes_with_grow(byte_len, |arena_id, live_prefix, new_cap| {
                 self.engine
-                    .ensure_scratch_capacity(arena_id, live_prefix, new_cap)
+                    .ensure_scratch_capacity(arena_id, live_prefix, new_cap)?;
+                self.scratch
+                    .set_base_device_ptr(self.engine.scratch_base_device_ptr(arena_id));
+                Ok(())
             })?;
         Tensor::from_scratch(
             alloc.arena_id,
@@ -733,7 +775,7 @@ impl StepCtx {
         }
         let shape = shape.into_shape()?;
         let byte_len = shape.byte_len(dtype)?;
-        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.alloc_persistent_backing(byte_len)?;
         let handle = Arc::new(PersistentHandle::with_backing(id, byte_len, None, backing));
         Tensor::from_persistent(handle, shape, dtype)
@@ -1084,7 +1126,7 @@ impl StepCtx {
             )));
         }
         self.record_host_transfer();
-        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(data)?;
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
@@ -1109,7 +1151,7 @@ impl StepCtx {
             )));
         }
         self.record_host_transfer();
-        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(data)?;
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
@@ -1150,7 +1192,7 @@ impl StepCtx {
         }
         let bytes = encode_f32_to_bytes(data, DType::F32)?;
         self.record_host_transfer();
-        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
@@ -1179,7 +1221,7 @@ impl StepCtx {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         self.record_host_transfer();
-        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
@@ -1209,7 +1251,7 @@ impl StepCtx {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         self.record_host_transfer();
-        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
         let handle = Arc::new(PersistentHandle::with_backing(
             id,

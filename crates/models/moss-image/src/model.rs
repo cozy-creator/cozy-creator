@@ -216,18 +216,58 @@ pub fn moss_cfg_geometry_hash(
     geometry_hash(&dims)
 }
 
-/// Mix `StepCtx` scratch arena identity and active `LoraSet` into a MOSS geometry hash so
-/// cached `StepGraph`s never alias across arenas or LoRA sets.
-fn moss_effective_geometry_hash(base_geom: u64, ctx: &StepCtx) -> u64 {
+fn moss_attn_policy_fingerprint(ctx: &StepCtx) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let repr = format!("{:?}", ctx.attn_policy());
+    let mut h = FNV_OFFSET;
+    for &b in repr.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+/// Mix `StepCtx` scratch arena identity, active `LoraSet`, `AttentionPolicy`, and persistent
+/// tensor VA fingerprints into a MOSS geometry hash so cached `StepGraph`s never alias across
+/// arenas, LoRA sets, attention policies, or reallocated persistent buffers (RoPE, slots, ref KV).
+fn moss_effective_geometry_hash(base_geom: u64, ctx: &StepCtx, va_fps: &[u64]) -> u64 {
     let arena_id = ctx.scratch().arena_id();
-    geometry_hash(&[
+    let lora_fp = ctx.loras().fingerprint();
+    let attn_fp = moss_attn_policy_fingerprint(ctx);
+    let mut dims = Vec::with_capacity(9 + va_fps.len() * 2);
+    dims.extend_from_slice(&[
         (base_geom & 0xffff_ffff) as usize,
         (base_geom >> 32) as usize,
         (arena_id & 0xffff_ffff) as usize,
         (arena_id >> 32) as usize,
         ctx.loras().len(),
-        ctx.loras().fingerprint() as usize,
-    ])
+        (lora_fp & 0xffff_ffff) as usize,
+        (lora_fp >> 32) as usize,
+        (attn_fp & 0xffff_ffff) as usize,
+        (attn_fp >> 32) as usize,
+    ]);
+    for &fp in va_fps {
+        dims.push((fp & 0xffff_ffff) as usize);
+        dims.push((fp >> 32) as usize);
+    }
+    geometry_hash(&dims)
+}
+
+fn push_ref_kv_va_fps(dst: &mut Vec<u64>, ref_kv: Option<&MossRefKvCache>) {
+    if let Some(cache) = ref_kv {
+        dst.push(cache.k_layers.len() as u64);
+        if let (Some(k0), Some(v0)) = (cache.k_layers.first(), cache.v_layers.first()) {
+            dst.push(k0.storage_va_fingerprint());
+            dst.push(v0.storage_va_fingerprint());
+        }
+        if let (Some(kl), Some(vl)) = (cache.k_layers.last(), cache.v_layers.last()) {
+            dst.push(kl.storage_va_fingerprint());
+            dst.push(vl.storage_va_fingerprint());
+        }
+    } else {
+        dst.push(0);
+    }
 }
 
 // ============================================================================
@@ -852,6 +892,8 @@ pub const SLOT_JOINT_HIDDEN_COND: &str = "moss.joint_hidden_cond";
 pub const SLOT_TEXT_HIDDEN_UNCOND: &str = "moss.text_hidden_uncond";
 pub const SLOT_JOINT_HIDDEN_CFG_PACKED: &str = "moss.joint_hidden_cfg_packed";
 pub const SLOT_REF_LATENTS: &str = "moss.ref_latents";
+pub const SLOT_ROPE_CFG_PACKED_COS: &str = "moss.rope_cfg_packed_cos";
+pub const SLOT_ROPE_CFG_PACKED_SIN: &str = "moss.rope_cfg_packed_sin";
 
 fn require_slot(slots: &SlotPool, name: &str) -> strassen::Result<Tensor> {
     slots
@@ -967,8 +1009,21 @@ impl MossStepLayout {
                 ensure(SLOT_PRED_UNCOND, &[img_tokens, cfg.latent_channels])?;
 
                 let half = rope_cond.cos().dim(1)?;
-                let packed_cos = ctx.alloc_persistent([s_cond + s_uncond, half], DType::F32)?;
-                let packed_sin = ctx.alloc_persistent([s_cond + s_uncond, half], DType::F32)?;
+                let (packed_cos, cos_reused) = slots.allocate_or_reuse(
+                    ctx,
+                    SLOT_ROPE_CFG_PACKED_COS,
+                    &[s_cond + s_uncond, half],
+                    DType::F32,
+                )?;
+                let (packed_sin, sin_reused) = slots.allocate_or_reuse(
+                    ctx,
+                    SLOT_ROPE_CFG_PACKED_SIN,
+                    &[s_cond + s_uncond, half],
+                    DType::F32,
+                )?;
+                if !cos_reused || !sin_reused {
+                    any_reallocated = true;
+                }
                 let mut cos_c_dst = packed_cos.narrow(0, 0, s_cond)?;
                 let mut cos_u_dst = packed_cos.narrow(0, s_cond, s_uncond)?;
                 let mut sin_c_dst = packed_sin.narrow(0, 0, s_cond)?;
@@ -1198,6 +1253,11 @@ impl MOSSImageTransformer {
             })
         })?;
 
+        let mut ref_va_fps = vec![
+            ref_rope.cos().storage_va_fingerprint(),
+            ref_rope.sin().storage_va_fingerprint(),
+        ];
+        push_ref_kv_va_fps(&mut ref_va_fps, Some(cache));
         let geom = moss_effective_geometry_hash(
             moss_step_geometry_hash(
                 MossForwardMode::RefKvPrecompute,
@@ -1209,6 +1269,7 @@ impl MOSSImageTransformer {
                 &[],
             ),
             ctx,
+            &ref_va_fps,
         );
 
         let k_layers = &mut cache.k_layers;
@@ -1301,19 +1362,6 @@ impl MOSSImageTransformer {
         };
         let ref_kv_len = ref_kv.map_or(0, |c| c.ref_tokens);
 
-        let geom = moss_effective_geometry_hash(
-            moss_step_geometry_hash(
-                MossForwardMode::Denoise,
-                img_tokens,
-                txt_tokens,
-                ref_kv_len,
-                d,
-                is_uncond,
-                &self.config.uncond_skip_layers,
-            ),
-            ctx,
-        );
-
         let mut t_sin = require_slot(slots, SLOT_T_SIN)?;
         let mut mod_block = require_slot(slots, SLOT_MOD_BLOCK)?;
         let mut mod_head = require_slot(slots, SLOT_MOD_HEAD)?;
@@ -1336,6 +1384,28 @@ impl MOSSImageTransformer {
                 require_slot(slots, SLOT_PRED_OUT)?,
             )
         };
+
+        let mut va_fps = vec![
+            slots.epoch(),
+            joint_hidden.storage_va_fingerprint(),
+            mod_block.storage_va_fingerprint(),
+            rope.cos().storage_va_fingerprint(),
+            rope.sin().storage_va_fingerprint(),
+        ];
+        push_ref_kv_va_fps(&mut va_fps, ref_kv);
+        let geom = moss_effective_geometry_hash(
+            moss_step_geometry_hash(
+                MossForwardMode::Denoise,
+                img_tokens,
+                txt_tokens,
+                ref_kv_len,
+                d,
+                is_uncond,
+                &self.config.uncond_skip_layers,
+            ),
+            ctx,
+            &va_fps,
+        );
 
         ctx.begin_step();
 
@@ -1484,6 +1554,36 @@ impl MOSSImageTransformer {
         let s_uncond = img_tokens + uncond_txt_tokens;
         let same_seq_and_rope = cond_txt_tokens == uncond_txt_tokens;
         let ref_kv_len = ref_kv.map_or(0, |c| c.ref_tokens);
+        let mut t_sin = require_slot(slots, SLOT_T_SIN)?;
+        let mut mod_block = require_slot(slots, SLOT_MOD_BLOCK)?;
+        let mut mod_head = require_slot(slots, SLOT_MOD_HEAD)?;
+        let mut latent_x = require_slot(slots, SLOT_LATENT_X)?;
+        let text_cond = require_slot(slots, SLOT_TEXT_HIDDEN_COND)?;
+        let text_uncond = require_slot(slots, SLOT_TEXT_HIDDEN_UNCOND)?;
+        let mut joint_packed = require_slot(slots, SLOT_JOINT_HIDDEN_CFG_PACKED)?;
+        let mut pred_cond = require_slot(slots, SLOT_PRED_OUT)?;
+        let mut pred_uncond = require_slot(slots, SLOT_PRED_UNCOND)?;
+
+        let rope_cond_ref = &layout.rope_cond;
+        let rope_uncond_ref = layout.rope_uncond.as_ref().expect("checked has_cfg");
+        let mut va_fps = vec![
+            slots.epoch(),
+            joint_packed.storage_va_fingerprint(),
+            mod_block.storage_va_fingerprint(),
+            rope_cond_ref.cos().storage_va_fingerprint(),
+            rope_cond_ref.sin().storage_va_fingerprint(),
+            rope_uncond_ref.cos().storage_va_fingerprint(),
+            rope_uncond_ref.sin().storage_va_fingerprint(),
+            layout
+                .rope_cfg_packed
+                .as_ref()
+                .map_or(0, |r| r.cos().storage_va_fingerprint()),
+            layout
+                .rope_cfg_packed
+                .as_ref()
+                .map_or(0, |r| r.sin().storage_va_fingerprint()),
+        ];
+        push_ref_kv_va_fps(&mut va_fps, ref_kv);
         let geom_cfg = moss_effective_geometry_hash(
             moss_cfg_geometry_hash(
                 img_tokens,
@@ -1494,17 +1594,8 @@ impl MOSSImageTransformer {
                 &self.config.uncond_skip_layers,
             ),
             ctx,
+            &va_fps,
         );
-
-        let mut t_sin = require_slot(slots, SLOT_T_SIN)?;
-        let mut mod_block = require_slot(slots, SLOT_MOD_BLOCK)?;
-        let mut mod_head = require_slot(slots, SLOT_MOD_HEAD)?;
-        let mut latent_x = require_slot(slots, SLOT_LATENT_X)?;
-        let text_cond = require_slot(slots, SLOT_TEXT_HIDDEN_COND)?;
-        let text_uncond = require_slot(slots, SLOT_TEXT_HIDDEN_UNCOND)?;
-        let mut joint_packed = require_slot(slots, SLOT_JOINT_HIDDEN_CFG_PACKED)?;
-        let mut pred_cond = require_slot(slots, SLOT_PRED_OUT)?;
-        let mut pred_uncond = require_slot(slots, SLOT_PRED_UNCOND)?;
 
         ctx.begin_step();
 
