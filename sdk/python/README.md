@@ -11,39 +11,58 @@ By default `CozyClient()` discovers the running Calcifer daemon in order:
 2. `$COZY_API_URL` / `$COZY_API_TOKEN` environment variables
 3. `$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder` (Linux) or `~/.cozy/run/calcifer.lock.holder` (or `$COZY_HOME/run/calcifer.lock.holder`)
 
-TensorHub discovery endpoints (`guide()`, `discover()`, `routing()`) default to `$COZY_HUB_URL`
-or `https://tensorhub.com` and never forward the local Calcifer bearer token. Regular runs and
-prompt rewrites run inside a Cozy project (`project=...`, `$COZY_PROJECT`, `project_dir=...`, or
-the most recent project returned by `GET /v1/projects`).
-
-## Quickstart
+## Quickstart (RAII `ScopedArtifact`, `join_all`, `memo`, `ask_json`, Typed Models)
 
 ```python
 import cozy
 
-# Canonical package syntax: `package/function` (first-party) or `org/package/function` (third-party)
-draft = cozy.run(
-    "qwen-image-2/image",
-    prompt="Editorial studio portrait in golden hour rim light",
-    stays=True,  # keeps output on the worker GPU for zero-round-trip chaining
+client = cozy.CozyClient()
+
+# Memoize prompt rewriting for FLUX.3 Klein
+prompt = client.memo(
+    "portrait:rewrite",
+    lambda: client.rewrite(
+        "Editorial studio portrait in golden hour rim light",
+        tool=cozy.models.FLUX_3_KLEIN_IMAGE,
+        mode="expand",
+        aspect_ratio="16:9",
+    ).prompt,
 )
 
-verdict = cozy.run(
-    "qwen4/ask",
-    image=draft.artifact,
-    prompt="Does this portrait have clean framing and natural lighting?",
-    schema={
-        "type": "object",
-        "required": ["passed", "score"],
-        "properties": {"passed": {"type": "boolean"}, "score": {"type": "number"}},
-    },
+# `with` (or `async with`) releases un-persisted intermediate artifacts early on scope exit
+# (host always owns final cleanup on crashes, cancels, or traps).
+with client.models.flux_3_klein.image(
+    {"instructions": prompt, "aspect_ratio": "16:9", "megapixels": 2}
+).artifact as draft:
+    verdict = client.ask_json(
+        "Does this portrait have clean framing and natural lighting?",
+        images=[draft],
+        schema={
+            "type": "object",
+            "required": ["passed", "score"],
+            "properties": {"passed": {"type": "boolean"}, "score": {"type": "number"}},
+        },
+    )
+    if isinstance(verdict, dict) and verdict.get("passed"):
+        with client.models.upscale_models.upscale_image(
+            {"image": draft, "resolution": "2160p"}
+        ).artifact as final:
+            final.download(dest="hero_shot.png")
+```
+
+## Detached Sandboxed `.wasm` Workflows (`/v1/workflows`)
+
+```python
+launched = client.workflows.launch(
+    "target/wasm32-wasip2/release/hero_shot_workflow.wasm",
+    params={"concept": "Editorial studio portrait"},
 )
-print(verdict.json)
-cozy.release(draft.artifact)
+final_state = client.workflows.watch(launched.id)
+client.workflows.download_output(final_state.id, "hero_shot", dest="hero_shot.png")
 ```
 
 ## Running Tests
 
 ```bash
-python3 -m unittest discover -s sdk/python/tests -v
+pytest sdk/python/tests
 ```

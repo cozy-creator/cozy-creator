@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeAlias
+from types import TracebackType
+from typing import Literal, TypeAlias
 
 from .errors import CozyError
 
@@ -87,7 +89,7 @@ def _is_passthrough_target(raw: str) -> bool:
         return True
     if raw in (".", "..", "~"):
         return True
-    if raw.endswith((".py", ".wasm")) or ".wasm/" in raw:
+    if raw.endswith(".wasm") or ".wasm/" in raw:
         return True
     return False
 
@@ -177,11 +179,12 @@ def normalize_target(target: str) -> str:
 
 @dataclass(frozen=True)
 class ArtifactRef:
-    """Reference to an output artifact that can be chained across runs with zero round-trips.
+    """Detached reference to an output artifact that can be chained across runs with zero round-trips.
 
     Wire representations:
     - `artifact:sha256:<hex>` (content-addressed remote artifact)
     - `run:<run_id>/<output>` or `run:<run_id>/<output>/<index>` (run-scoped output reference)
+    - `attempt:<req>/<kind>/<idx>` (attempt-scoped artifact reference)
     - `sha256:<hex>` (uploaded file digest)
     """
 
@@ -195,7 +198,6 @@ class ArtifactRef:
     lease_expires_at_ms: int | None = None
     media_type: str | None = None
     machine: str | None = None
-    stays: bool = False
     url: str | None = None
     length: int | None = None
     width: int | None = None
@@ -215,7 +217,6 @@ class ArtifactRef:
         lease_expires_at_ms: int | None = None,
         media_type: str | None = None,
         machine: str | None = None,
-        stays: bool = True,
         url: str | None = None,
         length: int | None = None,
         width: int | None = None,
@@ -243,7 +244,6 @@ class ArtifactRef:
             lease_expires_at_ms=lease_expires_at_ms,
             media_type=media_type,
             machine=machine,
-            stays=stays,
             url=url,
             length=length,
             width=width,
@@ -263,7 +263,6 @@ class ArtifactRef:
         lease_expires_at_ms: int | None = None,
         media_type: str | None = None,
         machine: str | None = None,
-        stays: bool = True,
         url: str | None = None,
         length: int | None = None,
         width: int | None = None,
@@ -282,7 +281,6 @@ class ArtifactRef:
             lease_expires_at_ms=lease_expires_at_ms,
             media_type=media_type,
             machine=machine,
-            stays=stays,
             url=url,
             length=length,
             width=width,
@@ -294,27 +292,29 @@ class ArtifactRef:
     def parse(cls, raw: str) -> ArtifactRef:
         text = raw.strip()
         if text.startswith("artifact:sha256:"):
-            return cls(ref=text, sha256=text.removeprefix("artifact:"), stays=True)
+            return cls(ref=text, sha256=text.removeprefix("artifact:"))
         if text.startswith("sha256:"):
-            return cls(ref=text, sha256=text, stays=False)
+            return cls(ref=text, sha256=text)
+        if text.startswith("attempt:") and len(text) > len("attempt:"):
+            return cls(ref=text)
         if text.startswith("run:"):
             rest = text.removeprefix("run:")
             parts = rest.split("/")
             if len(parts) == 2 and parts[0] and parts[1]:
-                return cls(ref=text, run_id=parts[0], output=parts[1], index=0, stays=True)
+                return cls(ref=text, run_id=parts[0], output=parts[1], index=0, run_ref=text)
             if len(parts) == 3 and parts[0] and parts[1] and parts[2].isdigit():
                 return cls(
                     ref=text,
                     run_id=parts[0],
                     output=parts[1],
                     index=int(parts[2]),
-                    stays=True,
+                    run_ref=text,
                 )
         raise CozyError(
             f"Invalid artifact reference: {raw!r}.",
             kind="usage",
             code="artifact_ref_invalid",
-            remedy="Use `artifact:sha256:<hex>`, `run:<run_id>/<output>`, or `sha256:<hex>`.",
+            remedy="Use `artifact:sha256:<hex>`, `run:<run_id>/<output>`, `attempt:<id>/<kind>/<idx>`, or `sha256:<hex>`.",
         )
 
     def to_wire(self) -> str:
@@ -322,6 +322,156 @@ class ArtifactRef:
 
     def __str__(self) -> str:
         return self.ref
+
+
+DownloadFn: TypeAlias = Callable[[str, str, int, Path | None], bytes]
+ArtifactReleaseFn: TypeAlias = Callable[[ArtifactRef], None]
+
+
+class ScopedArtifact:
+    """RAII context-manager handle (`with` / `async with`) to a Cozy artifact.
+
+    Host-owned lifecycle invariant (`cr-405` / Codex #28):
+    Exiting a `with` / `async with` block is a best-effort early-release optimization
+    that frees remote worker leases immediately unless `.persist()` or `.take_handle()`
+    was called. The Cozy host (Engine / Calcifer) always owns final cleanup on crashes,
+    cancellations, timeouts, or traps.
+    """
+
+    def __init__(
+        self,
+        ref: ArtifactRef,
+        *,
+        download_fn: DownloadFn | None = None,
+        release_fn: ArtifactReleaseFn | None = None,
+    ) -> None:
+        self._ref = ref
+        self._download_fn = download_fn
+        self._release_fn = release_fn
+        self._persisted = False
+        self._disposed = False
+
+    @property
+    def ref(self) -> ArtifactRef:
+        return self._ref
+
+    @property
+    def id(self) -> str:
+        return self._ref.ref
+
+    @property
+    def media_type(self) -> str | None:
+        return self._ref.media_type
+
+    @property
+    def run_id(self) -> str | None:
+        return self._ref.run_id
+
+    @property
+    def output(self) -> str | None:
+        return self._ref.output
+
+    @property
+    def index(self) -> int:
+        return self._ref.index
+
+    @property
+    def sha256(self) -> str | None:
+        return self._ref.sha256
+
+    @property
+    def lease_id(self) -> str | None:
+        return self._ref.lease_id
+
+    @property
+    def machine(self) -> str | None:
+        return self._ref.machine
+
+    @property
+    def url(self) -> str | None:
+        return self._ref.url
+
+    @property
+    def is_persisted(self) -> bool:
+        return self._persisted
+
+    @property
+    def is_disposed(self) -> bool:
+        return self._disposed
+
+    def persist(self) -> ScopedArtifact:
+        """Mark this artifact persisted so exiting the context manager does NOT release it early."""
+        self._persisted = True
+        return self
+
+    def take_handle(self) -> ArtifactRef:
+        """Detach and return the underlying `ArtifactRef` without triggering early release."""
+        self._persisted = True
+        return self._ref
+
+    def to_wire(self) -> str:
+        return self._ref.to_wire()
+
+    def __str__(self) -> str:
+        return self._ref.ref
+
+    def __repr__(self) -> str:
+        return f"ScopedArtifact(id={self._ref.ref!r}, persisted={self._persisted!r})"
+
+    def download(self, dest: str | Path | None = None) -> bytes:
+        """Download this artifact's bytes (optionally saving directly to `dest`)."""
+        if self._download_fn is None or self._ref.run_id is None or self._ref.output is None:
+            raise CozyError(
+                "ScopedArtifact is not attached to a downloadable run output.",
+                kind="usage",
+                code="client_detached",
+            )
+        target_path = Path(dest) if dest is not None else None
+        return self._download_fn(self._ref.run_id, self._ref.output, self._ref.index, target_path)
+
+    def close(self) -> None:
+        """Best-effort early release if not persisted (idempotent; never raises)."""
+        if self._disposed:
+            return
+        self._disposed = True
+        if self._persisted or self._release_fn is None:
+            return
+        try:
+            self._release_fn(self._ref)
+        except Exception:
+            # Early-release optimization only; host owns final cleanup.
+            pass
+
+    def __enter__(self) -> ScopedArtifact:
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    async def __aenter__(self) -> ScopedArtifact:
+        return self
+
+    async def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        await asyncio.to_thread(self.close)
+
+
+@dataclass(frozen=True)
+class CallSpec:
+    """Specification for one tool call in `CozyClient.call_batch`."""
+
+    target: str
+    inputs: Mapping[str, object] | None = None
+    memo_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -452,7 +602,6 @@ class OutputItem:
     height: int | None = None
     duration_ms: int | None = None
     export_error: str | None = None
-    stays: bool = False
     artifact: str | None = None
     run_ref: str | None = None
     lease_id: str | None = None
@@ -475,7 +624,6 @@ class OutputItem:
             height=_as_opt_int(data.get("height")),
             duration_ms=_as_opt_int(data.get("duration_ms")),
             export_error=_as_opt_str(data.get("export_error")),
-            stays=_as_bool(data.get("stays")),
             artifact=_as_opt_str(data.get("artifact")),
             run_ref=_as_opt_str(data.get("run_ref")),
             lease_id=_as_opt_str(data.get("lease_id")),
@@ -504,7 +652,6 @@ class OutputItem:
                 lease_expires_at_ms=self.lease_expires_at_ms,
                 media_type=self.media_type or None,
                 machine=machine,
-                stays=self.stays,
                 url=self.url,
                 length=self.length,
                 width=self.width,
@@ -522,7 +669,6 @@ class OutputItem:
                 lease_expires_at_ms=self.lease_expires_at_ms,
                 media_type=self.media_type or None,
                 machine=machine,
-                stays=self.stays,
                 url=self.url,
                 length=self.length,
                 width=self.width,
@@ -540,7 +686,6 @@ class OutputItem:
                 lease_expires_at_ms=self.lease_expires_at_ms,
                 media_type=self.media_type or None,
                 machine=machine,
-                stays=self.stays,
                 url=self.url,
                 length=self.length,
                 width=self.width,
@@ -555,7 +700,6 @@ class OutputItem:
             lease_expires_at_ms=self.lease_expires_at_ms,
             media_type=self.media_type or None,
             machine=machine,
-            stays=self.stays,
             url=self.url,
             length=self.length,
             width=self.width,
@@ -737,12 +881,9 @@ def extract_structured_json(
     return None
 
 
-DownloadFn: TypeAlias = Callable[[str, str, int, Path | None], bytes]
-
-
-@dataclass(frozen=True)
+@dataclass
 class RunResult:
-    """Ergonomic wrapper returned by `CozyClient.run(...)`."""
+    """Ergonomic RAII context-manager wrapper returned by `CozyClient.run(...)`."""
 
     run: RunRecord
     notes: tuple[RunNote, ...] = ()
@@ -753,6 +894,10 @@ class RunResult:
     _parsed_json: JsonValue = None
     _has_parsed_json: bool = False
     _download_fn: DownloadFn | None = field(default=None, repr=False, compare=False)
+    _release_fn: ArtifactReleaseFn | None = field(default=None, repr=False, compare=False)
+    _scoped_cache: tuple[ScopedArtifact, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def id(self) -> str:
@@ -785,23 +930,33 @@ class RunResult:
         return self.run.output
 
     @property
-    def artifacts(self) -> tuple[ArtifactRef, ...]:
-        return tuple(item.to_artifact_ref(self.run.id, self.run.machine) for item in self.run.output)
+    def artifacts(self) -> tuple[ScopedArtifact, ...]:
+        if self._scoped_cache is None:
+            self._scoped_cache = tuple(
+                ScopedArtifact(
+                    item.to_artifact_ref(self.run.id, self.run.machine),
+                    download_fn=self._download_fn,
+                    release_fn=self._release_fn,
+                )
+                for item in self.run.output
+            )
+        return self._scoped_cache
 
     @property
-    def artifact(self) -> ArtifactRef:
-        if not self.run.output:
+    def artifact(self) -> ScopedArtifact:
+        arts = self.artifacts
+        if not arts:
             raise CozyError(
                 f"Run {self.run.id!r} produced no output artifacts.",
                 kind="not_found",
                 code="output_not_found",
             )
-        return self.run.output[0].to_artifact_ref(self.run.id, self.run.machine)
+        return arts[0]
 
-    def output(self, name: str, *, index: int = 0) -> ArtifactRef:
-        for item in self.run.output:
-            if item.name == name and item.index == index:
-                return item.to_artifact_ref(self.run.id, self.run.machine)
+    def output(self, name: str, *, index: int = 0) -> ScopedArtifact:
+        for art in self.artifacts:
+            if art.output == name and art.index == index:
+                return art
         raise CozyError(
             f"Run {self.run.id!r} has no output {name!r} at index {index}.",
             kind="not_found",
@@ -828,6 +983,33 @@ class RunResult:
             index = self.run.output[0].index
         target_path = Path(dest) if dest is not None else None
         return self._download_fn(self.run.id, output_name, index, target_path)
+
+    def close(self) -> None:
+        """Release all un-persisted `ScopedArtifact` handles produced by this run."""
+        for art in self.artifacts:
+            art.close()
+
+    def __enter__(self) -> RunResult:
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    async def __aenter__(self) -> RunResult:
+        return self
+
+    async def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        await asyncio.to_thread(self.close)
 
 
 @dataclass(frozen=True)
@@ -1087,42 +1269,6 @@ class DiscoverResult:
 
 
 @dataclass(frozen=True)
-class ReleasedLease:
-    """One released remote artifact lease (`api::calcifer::ReleasedLease`)."""
-
-    lease_id: str
-    machine: str
-    artifact: str | None = None
-
-    @classmethod
-    def from_wire(cls, data: JsonObject) -> ReleasedLease:
-        return cls(
-            lease_id=_as_str(data.get("lease_id")),
-            machine=_as_str(data.get("machine")),
-            artifact=_as_opt_str(data.get("artifact")),
-        )
-
-
-@dataclass(frozen=True)
-class ReleaseResult:
-    """Response to `POST /v1/artifacts/release` (`api::calcifer::ReleasedArtifact`)."""
-
-    ref: str
-    released: tuple[ReleasedLease, ...] = ()
-    raw: JsonObject = field(default_factory=dict)
-
-    @classmethod
-    def from_wire(cls, ref: str, data: JsonObject) -> ReleaseResult:
-        raw_leases = data.get("released")
-        leases: list[ReleasedLease] = []
-        if isinstance(raw_leases, list):
-            for entry in raw_leases:
-                if isinstance(entry, dict):
-                    leases.append(ReleasedLease.from_wire(_as_dict(entry)))
-        return cls(ref=ref, released=tuple(leases), raw=dict(data))
-
-
-@dataclass(frozen=True)
 class PrefetchResult:
     """Response to `PUT /v1/upcoming` (`api::calcifer::Prefetched`)."""
 
@@ -1135,5 +1281,127 @@ class PrefetchResult:
         return cls(
             machine=_as_str(data.get("machine")),
             queued=tuple(_as_str_list(data.get("queued"))),
+            raw=dict(data),
+        )
+
+
+WorkflowStatus: TypeAlias = Literal["running", "succeeded", "failed", "canceled", "unknown"]
+
+
+def _as_workflow_status(value: object) -> WorkflowStatus:
+    if value == "running":
+        return "running"
+    if value == "succeeded":
+        return "succeeded"
+    if value == "failed":
+        return "failed"
+    if value == "canceled":
+        return "canceled"
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class WorkflowOutput:
+    """One named output emitted by a detached `.wasm` workflow."""
+
+    name: str
+    artifact_ref: str
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> WorkflowOutput:
+        return cls(
+            name=_as_str(data.get("name")),
+            artifact_ref=_as_str(data.get("artifact_ref")),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowState:
+    """Snapshot of a detached `.wasm` workflow (`POST`/`GET`/`DELETE /v1/workflows[/{id}]`)."""
+
+    id: str
+    status: WorkflowStatus
+    wasm_sha256: str
+    started_at_ms: int
+    name: str = ""
+    finished_at_ms: int | None = None
+    result: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    outputs: tuple[WorkflowOutput, ...] = ()
+    child_runs: tuple[str, ...] = ()
+    fuel_consumed: int = 0
+    machine: str | None = None
+    raw: JsonObject = field(default_factory=dict)
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in ("succeeded", "failed", "canceled")
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> WorkflowState:
+        raw_outputs = data.get("outputs")
+        outputs: list[WorkflowOutput] = []
+        if isinstance(raw_outputs, list):
+            for entry in raw_outputs:
+                if isinstance(entry, dict):
+                    outputs.append(WorkflowOutput.from_wire(_as_dict(entry)))
+        return cls(
+            id=_as_str(data.get("id")),
+            name=_as_str(data.get("name")),
+            status=_as_workflow_status(data.get("status")),
+            wasm_sha256=_as_str(data.get("wasm_sha256")),
+            started_at_ms=_as_int(data.get("started_at_ms")),
+            finished_at_ms=_as_opt_int(data.get("finished_at_ms")),
+            result=_as_opt_str(data.get("result")),
+            error_code=_as_opt_str(data.get("error_code")),
+            error_message=_as_opt_str(data.get("error_message")),
+            outputs=tuple(outputs),
+            child_runs=tuple(_as_str_list(data.get("child_runs"))),
+            fuel_consumed=_as_int(data.get("fuel_consumed")),
+            machine=_as_opt_str(data.get("machine")),
+            raw=dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowEvent:
+    """One RAM-only SSE event from `GET /v1/workflows/{id}` (`Accept: text/event-stream`)."""
+
+    seq: int
+    at_ms: int
+    event: str
+    state: WorkflowState | None = None
+    level: str | None = None
+    message: str | None = None
+    stage: str | None = None
+    fraction: float | None = None
+    detail: str | None = None
+    target: str | None = None
+    run_id: str | None = None
+    status: str | None = None
+    name: str | None = None
+    artifact_ref: str | None = None
+    raw: JsonObject = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, data: JsonObject) -> WorkflowEvent:
+        raw_state = data.get("state")
+        state = WorkflowState.from_wire(_as_dict(raw_state)) if isinstance(raw_state, dict) else None
+        return cls(
+            seq=_as_int(data.get("seq")),
+            at_ms=_as_int(data.get("at_ms")),
+            event=_as_str(data.get("event"), "unknown"),
+            state=state,
+            level=_as_opt_str(data.get("level")),
+            message=_as_opt_str(data.get("message")),
+            stage=_as_opt_str(data.get("stage")),
+            fraction=_as_opt_float(data.get("fraction")),
+            detail=_as_opt_str(data.get("detail")),
+            target=_as_opt_str(data.get("target")),
+            run_id=_as_opt_str(data.get("run_id")),
+            status=_as_opt_str(data.get("status")),
+            name=_as_opt_str(data.get("name")),
+            artifact_ref=_as_opt_str(data.get("artifact_ref")),
             raw=dict(data),
         )

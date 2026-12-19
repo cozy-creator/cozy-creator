@@ -1,23 +1,19 @@
 /**
- * Hero-shot workflow example using @cozy-creator/sdk (zero runtime dependencies).
+ * Hero-shot workflow example using @cozy-creator/sdk (zero runtime dependencies, `cr-405`).
  *
  * Demonstrates:
- * 1. Prefetching downstream packages (`PUT /v1/upcoming`)
- * 2. Prompt rewriting (`POST /v1/projects/{id}/rewrite`)
- * 3. Generating drafts with `stays: true` (zero-round-trip remote ArtifactRef chaining)
- * 4. Structured-JSON VLM judging (`qwen4/ask` with `schema`) in a retry loop
- * 5. Face refinement (`face-identity/refine_faces`) + final upscaling (`upscale-models/upscale_image`)
- * 6. Releasing intermediate remote artifacts cleanly
+ * 1. Prefetching downstream models (`PUT /v1/upcoming`)
+ * 2. Memoizing prompt rewriting (`memo` + `POST /v1/projects/{id}/rewrite`)
+ * 3. Parallel candidate fan-out with `joinAll` + typed `models().flux_3_klein.image(...)`
+ * 4. Structured-JSON VLM judging (`askJson<JudgeVerdict>`)
+ * 5. Automatic RAII cleanup via `ScopedArtifact` + `await using` (host owns final cleanup)
+ * 6. Optional face refinement (`face-identity/refine_faces`) + 4K upscale (`upscale-models/upscale_image`)
  */
 
 import {
-  ArtifactRef,
+  CozyClient,
   MODEL_TARGETS,
   fromFile,
-  prefetch,
-  release,
-  rewrite,
-  runModel,
   type FaceIdentityRefineFacesRequest,
   type JsonObject,
 } from "../src/index.ts";
@@ -42,98 +38,87 @@ export async function generateHeroShot(options: {
   concept: string;
   referenceFacePath?: string;
   outputPath?: string;
-  maxAttempts?: number;
+  candidates?: number;
   project?: string;
+  client?: CozyClient;
 }): Promise<string> {
+  const client = options.client ?? new CozyClient({ project: options.project });
   const outputPath = options.outputPath ?? "hero_shot.png";
-  const maxAttempts = options.maxAttempts ?? 3;
+  const candidateCount = Math.max(1, Math.min(8, options.candidates ?? 3));
 
-  await prefetch([
-    MODEL_TARGETS.qwen_image_2.image,
+  await client.prefetch([
+    MODEL_TARGETS.flux_3_klein.image,
     MODEL_TARGETS.qwen4.ask,
     MODEL_TARGETS.face_identity.refine_faces,
     MODEL_TARGETS.upscale_models.upscale_image,
   ]);
 
-  const rewritten = await rewrite(options.concept, {
-    tool: MODEL_TARGETS.qwen_image_2.image,
-    mode: "expand",
-    aspectRatio: "16:9",
-    project: options.project,
+  const prompt = await client.memo(`hero-shot:rewrite:${options.concept.slice(0, 64)}`, async () => {
+    const rewritten = await client.rewrite(options.concept, {
+      tool: MODEL_TARGETS.flux_3_klein.image,
+      mode: "expand",
+      aspectRatio: "16:9",
+      project: options.project,
+    });
+    return rewritten.prompt;
   });
 
-  let prompt = rewritten.prompt;
-  const remoteArtifacts: ArtifactRef[] = [];
-
-  try {
-    let accepted: ArtifactRef | undefined;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const draft = await runModel(MODEL_TARGETS.qwen_image_2.image, {
-        input: {
+  // Parallel candidate generation via `joinAll`.
+  const draftRuns = await client.joinAll(
+    Array.from({ length: candidateCount }, (_, idx) => () =>
+      client.models.flux_3_klein.image(
+        {
           instructions: prompt,
           aspect_ratio: "16:9",
-          seed: 1000 + attempt,
+          megapixels: 2,
+          seed: 1001 + idx,
         },
-        stays: true,
-        project: options.project,
-      });
-      const draftRef = draft.artifact;
-      remoteArtifacts.push(draftRef);
+        { project: options.project },
+      ),
+    ),
+  );
 
-      const verdictRun = await runModel<typeof MODEL_TARGETS.qwen4.ask, JudgeVerdict>(
-        MODEL_TARGETS.qwen4.ask,
-        {
-          input: {
-            images: [draftRef],
-            prompt: `Grade this hero shot against the creative brief: ${JSON.stringify(options.concept)}. Check framing, lighting, and anatomical fidelity.`,
-          },
-          schema: JUDGE_SCHEMA,
-          project: options.project,
-        },
-      );
+  // Score each candidate and keep only the highest-scoring draft; losing drafts are released
+  // automatically via `await using` when each iteration exits.
+  let bestScore = -1;
+  let winningRef = draftRuns[0]?.artifact.takeHandle();
 
-      const verdict = verdictRun.json;
-      if (verdict.passed) {
-        accepted = draftRef;
-        break;
-      }
-
-      await release(draftRef);
-      const idx = remoteArtifacts.indexOf(draftRef);
-      if (idx >= 0) {
-        remoteArtifacts.splice(idx, 1);
-      }
-      if (verdict.feedback.trim().length > 0) {
-        prompt = `${rewritten.prompt} Fix: ${verdict.feedback.trim()}`;
-      }
-    }
-
-    if (!accepted) {
-      throw new Error(`Hero shot did not pass quality gate after ${maxAttempts} attempts.`);
-    }
-
-    const refineInput: FaceIdentityRefineFacesRequest = { image: accepted };
-    if (options.referenceFacePath) {
-      refineInput.references = [fromFile(options.referenceFacePath)];
-    }
-    const refined = await runModel(MODEL_TARGETS.face_identity.refine_faces, {
-      input: refineInput,
-      stays: true,
+  for (const run of draftRuns) {
+    await using draft = run.artifact;
+    const verdict = await client.askJson<JudgeVerdict>({
+      prompt: `Grade this hero shot against brief ${JSON.stringify(options.concept)}. Check framing, lighting, and anatomy.`,
+      images: [draft],
+      schema: JUDGE_SCHEMA,
       project: options.project,
     });
-    const refinedRef = refined.artifact;
-    remoteArtifacts.push(refinedRef);
-
-    const final = await runModel(MODEL_TARGETS.upscale_models.upscale_image, {
-      input: { image: refinedRef, resolution: "2160p" },
-      project: options.project,
-    });
-    await final.download({ dest: outputPath });
-    return outputPath;
-  } finally {
-    for (const ref of remoteArtifacts) {
-      await release(ref);
+    if (verdict.score > bestScore) {
+      bestScore = verdict.score;
+      winningRef = draft.takeHandle();
     }
   }
+
+  if (!winningRef) {
+    throw new Error("Hero shot workflow produced no candidate images.");
+  }
+
+  let preUpscaleInput = winningRef;
+  if (options.referenceFacePath) {
+    const refineInput: FaceIdentityRefineFacesRequest = {
+      image: winningRef,
+      references: [fromFile(options.referenceFacePath)],
+    };
+    await using refined = (
+      await client.models.face_identity.refine_faces(refineInput, {
+        project: options.project,
+      })
+    ).artifact;
+    preUpscaleInput = refined.takeHandle();
+  }
+
+  await using finalRun = await client.models.upscale_models.upscale_image(
+    { image: preUpscaleInput, resolution: "2160p" },
+    { project: options.project },
+  );
+  await finalRun.download({ dest: outputPath });
+  return outputPath;
 }

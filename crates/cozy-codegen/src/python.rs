@@ -7,7 +7,7 @@ use cozy_plugin_spec::{EntrypointSpec, ModelSpec};
 
 use crate::naming::{
     canonical_target, request_type_name, short_package_id, sorted_entrypoints, sorted_specs,
-    target_const_name, to_pascal_case,
+    target_const_name, to_pascal_case, to_snake_case,
 };
 use crate::schema::{LiteralVal, ObjectField, TypeExpr, resolve_field_type};
 
@@ -22,6 +22,7 @@ pub(crate) fn generate(specs: &[&'static ModelSpec]) -> Result<String, String> {
 
     for core in [
         "ALL_TARGETS",
+        "CozyModels",
         "MODEL_SPECS",
         "MediaInput",
         "ModelOutputKind",
@@ -31,6 +32,7 @@ pub(crate) fn generate(specs: &[&'static ModelSpec]) -> Result<String, String> {
         "PromptInput",
         "PromptObject",
         "PromptReference",
+        "create_models",
     ] {
         exports.insert(core.to_owned());
     }
@@ -44,11 +46,15 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final, Literal, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict
 
-from .types import ArtifactRef, JsonValue
+from .types import ArtifactRef, JsonObject, JsonValue, ScopedArtifact
 
-MediaInput: TypeAlias = ArtifactRef | Path | os.PathLike[str] | str
+if TYPE_CHECKING:
+    from .client import CozyClient, EventCallback
+    from .types import RunResult
+
+MediaInput: TypeAlias = ScopedArtifact | ArtifactRef | Path | os.PathLike[str] | str
 ModelOutputKind: TypeAlias = Literal["image", "video", "audio", "text", "multi"]
 ModelRuntimeKind: TypeAlias = Literal["strassen", "native_llm"]
 
@@ -176,7 +182,27 @@ class ModelSpecMeta(TypedDict):
         }
     }
 
-    // 6. Explicit sorted __all__
+    // 6. Per-model typed endpoint helper classes and CozyModels namespace
+    for spec in &ordered_specs {
+        emit_model_client_class(&mut out, &mut exports, spec);
+    }
+
+    out.push_str("class CozyModels:\n");
+    out.push_str("    \"\"\"Typed endpoint helpers for every built-in Cozy model.\"\"\"\n\n");
+    out.push_str("    def __init__(self, client: CozyClient) -> None:\n");
+    for spec in &ordered_specs {
+        let pkg = short_package_id(spec);
+        let attr = to_snake_case(pkg);
+        let cls = format!("{}Models", to_pascal_case(pkg));
+        let _ = writeln!(out, "        self.{attr}: Final[{cls}] = {cls}(client)");
+    }
+    out.push_str("\n\n");
+
+    out.push_str("def create_models(client: CozyClient) -> CozyModels:\n");
+    out.push_str("    \"\"\"Bind typed model endpoint helpers to a `CozyClient` instance.\"\"\"\n");
+    out.push_str("    return CozyModels(client)\n\n\n");
+
+    // 7. Explicit sorted __all__
     out.push_str("__all__: list[str] = [\n");
     for name in &exports {
         let _ = writeln!(out, "    {},", py_str(name));
@@ -184,6 +210,68 @@ class ModelSpecMeta(TypedDict):
     out.push_str("]\n");
 
     Ok(out)
+}
+
+fn emit_model_client_class(out: &mut String, exports: &mut BTreeSet<String>, spec: &ModelSpec) {
+    let pkg = short_package_id(spec);
+    let cls = format!("{}Models", to_pascal_case(pkg));
+    exports.insert(cls.clone());
+    let _ = writeln!(out, "class {cls}:");
+    let _ = writeln!(
+        out,
+        "    {}",
+        py_docstring(&format!("Typed endpoint helpers for `{}`.", spec.id)),
+    );
+    out.push('\n');
+    out.push_str("    def __init__(self, client: CozyClient) -> None:\n");
+    out.push_str("        self._client = client\n");
+
+    for ep in sorted_entrypoints(spec) {
+        let method = to_snake_case(ep.name);
+        let req_ty = request_type_name(spec, ep);
+        let const_name = target_const_name(spec, ep);
+        let has_required = ep.fields.iter().any(|f| f.required);
+        let req_param = if has_required {
+            format!("request: {req_ty},")
+        } else {
+            format!("request: {req_ty} | None = None,")
+        };
+        let target = canonical_target(spec, ep);
+        out.push('\n');
+        let _ = writeln!(out, "    def {method}(");
+        out.push_str("        self,\n");
+        let _ = writeln!(out, "        {req_param}");
+        out.push_str("        *,\n");
+        out.push_str("        project: str | None = None,\n");
+        out.push_str("        on: str | Sequence[str] | None = None,\n");
+        out.push_str("        hub: str | None = None,\n");
+        out.push_str("        schema: JsonObject | None = None,\n");
+        out.push_str("        loras: Sequence[str] | None = None,\n");
+        out.push_str("        gpus: int | None = None,\n");
+        out.push_str("        lane: str | None = None,\n");
+        out.push_str("        idempotency_key: str | None = None,\n");
+        out.push_str("        wait: bool = True,\n");
+        out.push_str("        on_event: EventCallback | None = None,\n");
+        out.push_str("        timeout: float | None = None,\n");
+        out.push_str("    ) -> RunResult:\n");
+        let _ = writeln!(out, "        {}", py_docstring(&format!("Invoke `{target}`.")));
+        out.push_str("        return self._client.run(\n");
+        let _ = writeln!(out, "            {const_name},");
+        out.push_str("            request,\n");
+        out.push_str("            project=project,\n");
+        out.push_str("            on=on,\n");
+        out.push_str("            hub=hub,\n");
+        out.push_str("            schema=schema,\n");
+        out.push_str("            loras=loras,\n");
+        out.push_str("            gpus=gpus,\n");
+        out.push_str("            lane=lane,\n");
+        out.push_str("            idempotency_key=idempotency_key,\n");
+        out.push_str("            wait=wait,\n");
+        out.push_str("            on_event=on_event,\n");
+        out.push_str("            timeout=timeout,\n");
+        out.push_str("        )\n");
+    }
+    out.push_str("\n\n");
 }
 
 fn emit_request_typed_dict(

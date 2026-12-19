@@ -6,11 +6,15 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final, Literal, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict
 
-from .types import ArtifactRef, JsonValue
+from .types import ArtifactRef, JsonObject, JsonValue, ScopedArtifact
 
-MediaInput: TypeAlias = ArtifactRef | Path | os.PathLike[str] | str
+if TYPE_CHECKING:
+    from .client import CozyClient, EventCallback
+    from .types import RunResult
+
+MediaInput: TypeAlias = ScopedArtifact | ArtifactRef | Path | os.PathLike[str] | str
 ModelOutputKind: TypeAlias = Literal["image", "video", "audio", "text", "multi"]
 ModelRuntimeKind: TypeAlias = Literal["strassen", "native_llm"]
 
@@ -2926,6 +2930,3335 @@ class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
     resolution: Literal["1080p", "1440p", "2160p"]
 
 
+class AnimaModels:
+    """Typed endpoint helpers for `_/anima`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: AnimaGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `anima/generate`."""
+        return self._client.run(
+            ANIMA_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: AnimaImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `anima/image`."""
+        return self._client.run(
+            ANIMA_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: AnimaQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `anima/quantize`."""
+        return self._client.run(
+            ANIMA_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class BirefnetModels:
+    """Typed endpoint helpers for `_/birefnet`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def remove_background(
+        self,
+        request: BirefnetRemoveBackgroundRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `birefnet/remove_background`."""
+        return self._client.run(
+            BIREFNET_REMOVE_BACKGROUND,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class FaceIdentityModels:
+    """Typed endpoint helpers for `_/face-identity`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def extract_faces(
+        self,
+        request: FaceIdentityExtractFacesRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `face-identity/extract_faces`."""
+        return self._client.run(
+            FACE_IDENTITY_EXTRACT_FACES,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def refine_faces(
+        self,
+        request: FaceIdentityRefineFacesRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `face-identity/refine_faces`."""
+        return self._client.run(
+            FACE_IDENTITY_REFINE_FACES,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def swap_face(
+        self,
+        request: FaceIdentitySwapFaceRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `face-identity/swap_face`."""
+        return self._client.run(
+            FACE_IDENTITY_SWAP_FACE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Fibo2Models:
+    """Typed endpoint helpers for `_/fibo-2`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Fibo2GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `fibo-2/generate`."""
+        return self._client.run(
+            FIBO_2_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: Fibo2GenerateTurboRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `fibo-2/generate_turbo`."""
+        return self._client.run(
+            FIBO_2_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Fibo2ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `fibo-2/image`."""
+        return self._client.run(
+            FIBO_2_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Fibo2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `fibo-2/quantize`."""
+        return self._client.run(
+            FIBO_2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Flux2Models:
+    """Typed endpoint helpers for `_/flux-2`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Flux2GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux-2/generate`."""
+        return self._client.run(
+            FLUX_2_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: Flux2GenerateTurboRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux-2/generate_turbo`."""
+        return self._client.run(
+            FLUX_2_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Flux2ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux-2/image`."""
+        return self._client.run(
+            FLUX_2_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Flux2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux-2/quantize`."""
+        return self._client.run(
+            FLUX_2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: Flux2UpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux-2/upscale`."""
+        return self._client.run(
+            FLUX_2_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Flux3KleinModels:
+    """Typed endpoint helpers for `_/flux.3-klein`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Flux3KleinGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux.3-klein/generate`."""
+        return self._client.run(
+            FLUX_3_KLEIN_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: Flux3KleinGenerateTurboRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux.3-klein/generate_turbo`."""
+        return self._client.run(
+            FLUX_3_KLEIN_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Flux3KleinImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux.3-klein/image`."""
+        return self._client.run(
+            FLUX_3_KLEIN_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Flux3KleinQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux.3-klein/quantize`."""
+        return self._client.run(
+            FLUX_3_KLEIN_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: Flux3KleinUpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `flux.3-klein/upscale`."""
+        return self._client.run(
+            FLUX_3_KLEIN_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class HidreamO1Models:
+    """Typed endpoint helpers for `_/hidream-o1`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: HidreamO1GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hidream-o1/generate`."""
+        return self._client.run(
+            HIDREAM_O1_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: HidreamO1GenerateTurboRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hidream-o1/generate_turbo`."""
+        return self._client.run(
+            HIDREAM_O1_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: HidreamO1QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hidream-o1/quantize`."""
+        return self._client.run(
+            HIDREAM_O1_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class HunyuanImage3Models:
+    """Typed endpoint helpers for `_/hunyuan-image-3`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: HunyuanImage3GenerateRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hunyuan-image-3/generate`."""
+        return self._client.run(
+            HUNYUAN_IMAGE_3_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: HunyuanImage3GenerateTurboRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hunyuan-image-3/generate_turbo`."""
+        return self._client.run(
+            HUNYUAN_IMAGE_3_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: HunyuanImage3ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hunyuan-image-3/image`."""
+        return self._client.run(
+            HUNYUAN_IMAGE_3_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: HunyuanImage3QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hunyuan-image-3/quantize`."""
+        return self._client.run(
+            HUNYUAN_IMAGE_3_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def think(
+        self,
+        request: HunyuanImage3ThinkRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hunyuan-image-3/think`."""
+        return self._client.run(
+            HUNYUAN_IMAGE_3_THINK,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class HyNomasModels:
+    """Typed endpoint helpers for `_/hy-nomas`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: HyNomasGenerateRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hy-nomas/generate`."""
+        return self._client.run(
+            HY_NOMAS_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: HyNomasQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `hy-nomas/quantize`."""
+        return self._client.run(
+            HY_NOMAS_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ideogram46Models:
+    """Typed endpoint helpers for `_/ideogram-4-6`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ideogram46GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/generate`."""
+        return self._client.run(
+            IDEOGRAM_4_6_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Ideogram46ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/image`."""
+        return self._client.run(
+            IDEOGRAM_4_6_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Ideogram46QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/quantize`."""
+        return self._client.run(
+            IDEOGRAM_4_6_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Kandinsky6Models:
+    """Typed endpoint helpers for `_/kandinsky-6`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Kandinsky6GenerateRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `kandinsky-6/generate`."""
+        return self._client.run(
+            KANDINSKY_6_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Kandinsky6QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `kandinsky-6/quantize`."""
+        return self._client.run(
+            KANDINSKY_6_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: Kandinsky6UpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `kandinsky-6/upscale`."""
+        return self._client.run(
+            KANDINSKY_6_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Krea2Models:
+    """Typed endpoint helpers for `_/krea-2`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Krea2GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `krea-2/generate`."""
+        return self._client.run(
+            KREA_2_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: Krea2GenerateTurboRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `krea-2/generate_turbo`."""
+        return self._client.run(
+            KREA_2_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Krea2ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `krea-2/image`."""
+        return self._client.run(
+            KREA_2_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Krea2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `krea-2/quantize`."""
+        return self._client.run(
+            KREA_2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ltx25Models:
+    """Typed endpoint helpers for `_/ltx-2.5`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ltx25GenerateRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ltx-2.5/generate`."""
+        return self._client.run(
+            LTX_2_5_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Ltx25QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ltx-2.5/quantize`."""
+        return self._client.run(
+            LTX_2_5_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def retake(
+        self,
+        request: Ltx25RetakeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ltx-2.5/retake`."""
+        return self._client.run(
+            LTX_2_5_RETAKE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class MinimaxH3Models:
+    """Typed endpoint helpers for `_/minimax-h3`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def edit(
+        self,
+        request: MinimaxH3EditRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/edit`."""
+        return self._client.run(
+            MINIMAX_H3_EDIT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def fl2va_segment(
+        self,
+        request: MinimaxH3Fl2vaSegmentRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/fl2va_segment`."""
+        return self._client.run(
+            MINIMAX_H3_FL2VA_SEGMENT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate(
+        self,
+        request: MinimaxH3GenerateRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/generate`."""
+        return self._client.run(
+            MINIMAX_H3_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: MinimaxH3QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/quantize`."""
+        return self._client.run(
+            MINIMAX_H3_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def ref2va_segment(
+        self,
+        request: MinimaxH3Ref2vaSegmentRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/ref2va_segment`."""
+        return self._client.run(
+            MINIMAX_H3_REF2VA_SEGMENT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def regenerate_shot(
+        self,
+        request: MinimaxH3RegenerateShotRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/regenerate_shot`."""
+        return self._client.run(
+            MINIMAX_H3_REGENERATE_SHOT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def retake(
+        self,
+        request: MinimaxH3RetakeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/retake`."""
+        return self._client.run(
+            MINIMAX_H3_RETAKE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: MinimaxH3UpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3/upscale`."""
+        return self._client.run(
+            MINIMAX_H3_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class MinimaxH3ImageModels:
+    """Typed endpoint helpers for `_/minimax-h3-image`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: MinimaxH3ImageGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3-image/generate`."""
+        return self._client.run(
+            MINIMAX_H3_IMAGE_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: MinimaxH3ImageQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `minimax-h3-image/quantize`."""
+        return self._client.run(
+            MINIMAX_H3_IMAGE_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class MossImageModels:
+    """Typed endpoint helpers for `_/moss-image`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def control(
+        self,
+        request: MossImageControlRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/control`."""
+        return self._client.run(
+            MOSS_IMAGE_CONTROL,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def edit(
+        self,
+        request: MossImageEditRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/edit`."""
+        return self._client.run(
+            MOSS_IMAGE_EDIT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate(
+        self,
+        request: MossImageGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/generate`."""
+        return self._client.run(
+            MOSS_IMAGE_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: MossImageImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/image`."""
+        return self._client.run(
+            MOSS_IMAGE_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image_to_image(
+        self,
+        request: MossImageImageToImageRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/image_to_image`."""
+        return self._client.run(
+            MOSS_IMAGE_IMAGE_TO_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: MossImageQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/quantize`."""
+        return self._client.run(
+            MOSS_IMAGE_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def text_to_image(
+        self,
+        request: MossImageTextToImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/text_to_image`."""
+        return self._client.run(
+            MOSS_IMAGE_TEXT_TO_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: MossImageUpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `moss-image/upscale`."""
+        return self._client.run(
+            MOSS_IMAGE_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class OrbitModels:
+    """Typed endpoint helpers for `_/orbit`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def orbit(
+        self,
+        request: OrbitOrbitRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `orbit/orbit`."""
+        return self._client.run(
+            ORBIT_ORBIT,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class PH3ImageModels:
+    """Typed endpoint helpers for `_/p-h3-image`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: PH3ImageGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `p-h3-image/generate`."""
+        return self._client.run(
+            P_H3_IMAGE_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: PH3ImageQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `p-h3-image/quantize`."""
+        return self._client.run(
+            P_H3_IMAGE_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: PH3ImageUpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `p-h3-image/upscale`."""
+        return self._client.run(
+            P_H3_IMAGE_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class QwenImage2Models:
+    """Typed endpoint helpers for `_/qwen-image-2`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: QwenImage2GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen-image-2/generate`."""
+        return self._client.run(
+            QWEN_IMAGE_2_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def generate_turbo(
+        self,
+        request: QwenImage2GenerateTurboRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen-image-2/generate_turbo`."""
+        return self._client.run(
+            QWEN_IMAGE_2_GENERATE_TURBO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: QwenImage2ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen-image-2/image`."""
+        return self._client.run(
+            QWEN_IMAGE_2_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: QwenImage2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen-image-2/quantize`."""
+        return self._client.run(
+            QWEN_IMAGE_2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: QwenImage2UpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen-image-2/upscale`."""
+        return self._client.run(
+            QWEN_IMAGE_2_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Qwen3Models:
+    """Typed endpoint helpers for `_/qwen3`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def ask(
+        self,
+        request: Qwen3AskRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3/ask`."""
+        return self._client.run(
+            QWEN3_ASK,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def caption(
+        self,
+        request: Qwen3CaptionRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3/caption`."""
+        return self._client.run(
+            QWEN3_CAPTION,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Qwen3QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3/quantize`."""
+        return self._client.run(
+            QWEN3_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def write(
+        self,
+        request: Qwen3WriteRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3/write`."""
+        return self._client.run(
+            QWEN3_WRITE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Qwen35Models:
+    """Typed endpoint helpers for `_/qwen3.5`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def ask(
+        self,
+        request: Qwen35AskRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.5/ask`."""
+        return self._client.run(
+            QWEN3_5_ASK,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def caption(
+        self,
+        request: Qwen35CaptionRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.5/caption`."""
+        return self._client.run(
+            QWEN3_5_CAPTION,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Qwen35QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.5/quantize`."""
+        return self._client.run(
+            QWEN3_5_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def write(
+        self,
+        request: Qwen35WriteRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.5/write`."""
+        return self._client.run(
+            QWEN3_5_WRITE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Qwen36Models:
+    """Typed endpoint helpers for `_/qwen3.6`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def ask(
+        self,
+        request: Qwen36AskRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.6/ask`."""
+        return self._client.run(
+            QWEN3_6_ASK,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def caption(
+        self,
+        request: Qwen36CaptionRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.6/caption`."""
+        return self._client.run(
+            QWEN3_6_CAPTION,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Qwen36QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.6/quantize`."""
+        return self._client.run(
+            QWEN3_6_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def write(
+        self,
+        request: Qwen36WriteRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen3.6/write`."""
+        return self._client.run(
+            QWEN3_6_WRITE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Qwen4Models:
+    """Typed endpoint helpers for `_/qwen4`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def ask(
+        self,
+        request: Qwen4AskRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen4/ask`."""
+        return self._client.run(
+            QWEN4_ASK,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def caption(
+        self,
+        request: Qwen4CaptionRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen4/caption`."""
+        return self._client.run(
+            QWEN4_CAPTION,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Qwen4QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen4/quantize`."""
+        return self._client.run(
+            QWEN4_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def write(
+        self,
+        request: Qwen4WriteRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `qwen4/write`."""
+        return self._client.run(
+            QWEN4_WRITE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class RelayvsrModels:
+    """Typed endpoint helpers for `_/relayvsr`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def upscale(
+        self,
+        request: RelayvsrUpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `relayvsr/upscale`."""
+        return self._client.run(
+            RELAYVSR_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Rmbg3Models:
+    """Typed endpoint helpers for `_/rmbg-3`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def remove_background(
+        self,
+        request: Rmbg3RemoveBackgroundRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `rmbg-3/remove_background`."""
+        return self._client.run(
+            RMBG_3_REMOVE_BACKGROUND,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class SdxlModels:
+    """Typed endpoint helpers for `_/sdxl`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: SdxlGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `sdxl/generate`."""
+        return self._client.run(
+            SDXL_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: SdxlImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `sdxl/image`."""
+        return self._client.run(
+            SDXL_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: SdxlQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `sdxl/quantize`."""
+        return self._client.run(
+            SDXL_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale(
+        self,
+        request: SdxlUpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `sdxl/upscale`."""
+        return self._client.run(
+            SDXL_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class UpscaleModelsModels:
+    """Typed endpoint helpers for `_/upscale-models`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def upscale_image(
+        self,
+        request: UpscaleModelsUpscaleImageRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `upscale-models/upscale_image`."""
+        return self._client.run(
+            UPSCALE_MODELS_UPSCALE_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class CozyModels:
+    """Typed endpoint helpers for every built-in Cozy model."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self.anima: Final[AnimaModels] = AnimaModels(client)
+        self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
+        self.face_identity: Final[FaceIdentityModels] = FaceIdentityModels(client)
+        self.fibo_2: Final[Fibo2Models] = Fibo2Models(client)
+        self.flux_2: Final[Flux2Models] = Flux2Models(client)
+        self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
+        self.hidream_o1: Final[HidreamO1Models] = HidreamO1Models(client)
+        self.hunyuan_image_3: Final[HunyuanImage3Models] = HunyuanImage3Models(client)
+        self.hy_nomas: Final[HyNomasModels] = HyNomasModels(client)
+        self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
+        self.kandinsky_6: Final[Kandinsky6Models] = Kandinsky6Models(client)
+        self.krea_2: Final[Krea2Models] = Krea2Models(client)
+        self.ltx_2_5: Final[Ltx25Models] = Ltx25Models(client)
+        self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
+        self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
+        self.moss_image: Final[MossImageModels] = MossImageModels(client)
+        self.orbit: Final[OrbitModels] = OrbitModels(client)
+        self.p_h3_image: Final[PH3ImageModels] = PH3ImageModels(client)
+        self.qwen_image_2: Final[QwenImage2Models] = QwenImage2Models(client)
+        self.qwen3: Final[Qwen3Models] = Qwen3Models(client)
+        self.qwen3_5: Final[Qwen35Models] = Qwen35Models(client)
+        self.qwen3_6: Final[Qwen36Models] = Qwen36Models(client)
+        self.qwen4: Final[Qwen4Models] = Qwen4Models(client)
+        self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
+        self.rmbg_3: Final[Rmbg3Models] = Rmbg3Models(client)
+        self.sdxl: Final[SdxlModels] = SdxlModels(client)
+        self.upscale_models: Final[UpscaleModelsModels] = UpscaleModelsModels(client)
+
+
+def create_models(client: CozyClient) -> CozyModels:
+    """Bind typed model endpoint helpers to a `CozyClient` instance."""
+    return CozyModels(client)
+
+
 __all__: list[str] = [
     "ALL_TARGETS",
     "ANIMA_GENERATE",
@@ -2935,9 +6268,12 @@ __all__: list[str] = [
     "AnimaGenerateRequest",
     "AnimaImageControlItem",
     "AnimaImageRequest",
+    "AnimaModels",
     "AnimaQuantizeRequest",
     "BIREFNET_REMOVE_BACKGROUND",
+    "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
+    "CozyModels",
     "FACE_IDENTITY_EXTRACT_FACES",
     "FACE_IDENTITY_REFINE_FACES",
     "FACE_IDENTITY_SWAP_FACE",
@@ -2956,6 +6292,7 @@ __all__: list[str] = [
     "FLUX_3_KLEIN_QUANTIZE",
     "FLUX_3_KLEIN_UPSCALE",
     "FaceIdentityExtractFacesRequest",
+    "FaceIdentityModels",
     "FaceIdentityRefineFacesRequest",
     "FaceIdentitySwapFaceRequest",
     "Fibo2GenerateEditFrame",
@@ -2964,6 +6301,7 @@ __all__: list[str] = [
     "Fibo2GenerateTurboRequest",
     "Fibo2ImageEditFrame",
     "Fibo2ImageRequest",
+    "Fibo2Models",
     "Fibo2QuantizeRequest",
     "Flux2GenerateEditFrame",
     "Flux2GenerateRequest",
@@ -2971,6 +6309,7 @@ __all__: list[str] = [
     "Flux2GenerateTurboRequest",
     "Flux2ImageEditFrame",
     "Flux2ImageRequest",
+    "Flux2Models",
     "Flux2QuantizeRequest",
     "Flux2UpscaleRequest",
     "Flux3KleinGenerateRegionsItem",
@@ -2979,6 +6318,7 @@ __all__: list[str] = [
     "Flux3KleinGenerateTurboRequest",
     "Flux3KleinImageRegionsItem",
     "Flux3KleinImageRequest",
+    "Flux3KleinModels",
     "Flux3KleinQuantizeRequest",
     "Flux3KleinUpscaleRequest",
     "HIDREAM_O1_GENERATE",
@@ -2995,17 +6335,20 @@ __all__: list[str] = [
     "HidreamO1GenerateRequest",
     "HidreamO1GenerateTurboPicturesItem",
     "HidreamO1GenerateTurboRequest",
+    "HidreamO1Models",
     "HidreamO1QuantizeRequest",
     "HunyuanImage3GeneratePicturesItem",
     "HunyuanImage3GenerateRequest",
     "HunyuanImage3GenerateTurboPicturesItem",
     "HunyuanImage3GenerateTurboRequest",
     "HunyuanImage3ImageRequest",
+    "HunyuanImage3Models",
     "HunyuanImage3QuantizeRequest",
     "HunyuanImage3ThinkRequest",
     "HyNomasGenerateCameraExtrinsicsItem",
     "HyNomasGenerateCameraWasd",
     "HyNomasGenerateRequest",
+    "HyNomasModels",
     "HyNomasQuantizeRequest",
     "IDEOGRAM_4_6_GENERATE",
     "IDEOGRAM_4_6_IMAGE",
@@ -3014,6 +6357,7 @@ __all__: list[str] = [
     "Ideogram46GenerateRequest",
     "Ideogram46ImageEditFrame",
     "Ideogram46ImageRequest",
+    "Ideogram46Models",
     "Ideogram46QuantizeRequest",
     "KANDINSKY_6_GENERATE",
     "KANDINSKY_6_QUANTIZE",
@@ -3023,6 +6367,7 @@ __all__: list[str] = [
     "KREA_2_IMAGE",
     "KREA_2_QUANTIZE",
     "Kandinsky6GenerateRequest",
+    "Kandinsky6Models",
     "Kandinsky6QuantizeRequest",
     "Kandinsky6UpscaleRequest",
     "Krea2GenerateControlItem",
@@ -3031,12 +6376,14 @@ __all__: list[str] = [
     "Krea2GenerateTurboRequest",
     "Krea2ImageControlItem",
     "Krea2ImageRequest",
+    "Krea2Models",
     "Krea2QuantizeRequest",
     "LTX_2_5_GENERATE",
     "LTX_2_5_QUANTIZE",
     "LTX_2_5_RETAKE",
     "Ltx25GeneratePickup",
     "Ltx25GenerateRequest",
+    "Ltx25Models",
     "Ltx25QuantizeRequest",
     "Ltx25RetakeRequest",
     "MINIMAX_H3_EDIT",
@@ -3068,7 +6415,9 @@ __all__: list[str] = [
     "MinimaxH3GenerateRequest",
     "MinimaxH3ImageGenerateEditFrame",
     "MinimaxH3ImageGenerateRequest",
+    "MinimaxH3ImageModels",
     "MinimaxH3ImageQuantizeRequest",
+    "MinimaxH3Models",
     "MinimaxH3QuantizeRequest",
     "MinimaxH3Ref2vaSegmentAssetsItem",
     "MinimaxH3Ref2vaSegmentHeld",
@@ -3098,15 +6447,18 @@ __all__: list[str] = [
     "MossImageImageRegionsItem",
     "MossImageImageRequest",
     "MossImageImageToImageRequest",
+    "MossImageModels",
     "MossImageQuantizeRequest",
     "MossImageTextToImageControlItem",
     "MossImageTextToImageRegionsItem",
     "MossImageTextToImageRequest",
     "MossImageUpscaleRequest",
     "ORBIT_ORBIT",
+    "OrbitModels",
     "OrbitOrbitRequest",
     "PH3ImageGenerateEditFrame",
     "PH3ImageGenerateRequest",
+    "PH3ImageModels",
     "PH3ImageQuantizeRequest",
     "PH3ImageUpscaleRequest",
     "P_H3_IMAGE_GENERATE",
@@ -3140,23 +6492,27 @@ __all__: list[str] = [
     "Qwen35AskRequest",
     "Qwen35CaptionPromptsItem",
     "Qwen35CaptionRequest",
+    "Qwen35Models",
     "Qwen35QuantizeRequest",
     "Qwen35WriteRequest",
     "Qwen36AskPromptsItem",
     "Qwen36AskRequest",
     "Qwen36CaptionPromptsItem",
     "Qwen36CaptionRequest",
+    "Qwen36Models",
     "Qwen36QuantizeRequest",
     "Qwen36WriteRequest",
     "Qwen3AskPromptsItem",
     "Qwen3AskRequest",
     "Qwen3CaptionRequest",
+    "Qwen3Models",
     "Qwen3QuantizeRequest",
     "Qwen3WriteRequest",
     "Qwen4AskPromptsItem",
     "Qwen4AskRequest",
     "Qwen4CaptionPromptsItem",
     "Qwen4CaptionRequest",
+    "Qwen4Models",
     "Qwen4QuantizeRequest",
     "Qwen4WriteRequest",
     "QwenImage2GenerateEditFrame",
@@ -3165,11 +6521,14 @@ __all__: list[str] = [
     "QwenImage2GenerateTurboRequest",
     "QwenImage2ImageEditFrame",
     "QwenImage2ImageRequest",
+    "QwenImage2Models",
     "QwenImage2QuantizeRequest",
     "QwenImage2UpscaleRequest",
     "RELAYVSR_UPSCALE",
     "RMBG_3_REMOVE_BACKGROUND",
+    "RelayvsrModels",
     "RelayvsrUpscaleRequest",
+    "Rmbg3Models",
     "Rmbg3RemoveBackgroundRequest",
     "SDXL_GENERATE",
     "SDXL_IMAGE",
@@ -3181,8 +6540,11 @@ __all__: list[str] = [
     "SdxlImageControlItem",
     "SdxlImageEditFrame",
     "SdxlImageRequest",
+    "SdxlModels",
     "SdxlQuantizeRequest",
     "SdxlUpscaleRequest",
     "UPSCALE_MODELS_UPSCALE_IMAGE",
+    "UpscaleModelsModels",
     "UpscaleModelsUpscaleImageRequest",
+    "create_models",
 ]
