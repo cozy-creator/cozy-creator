@@ -7,8 +7,8 @@
 //!   (`FlowMatchEuler`, `FlowMatchShift`, `Euler`, `DpmPlusPlus2M`, `UniPc`), compile-time-safe
 //!   named [`diffusion::CfgArgs`] + F32/BF16 [`diffusion::cfg_blend_f32_or_bf16`], and exact
 //!   F32-preserving [`diffusion::img2img_init`].
-//! - [`plan`]: 3-stage model-independent memory planning (`cr-415`): [`plan::DryRunTape`] with
-//!   declared [`plan::DynamicBound`]s -> [`plan::DevicePrepPlan`] -> runtime [`plan::StepVerifier`].
+//! - [`plan`]: Model-independent memory planning (`cr-415`): [`plan::DryRunTape`] with
+//!   declared [`plan::DynamicBound`]s -> [`plan::DevicePrepPlan`].
 //! - [`graph_cache`]: Complete structural [`graph_cache::GraphKey`] and bounded-LRU RAII
 //!   [`graph_cache::GraphCache`] (`cr-416`) whose owner handles immediately release slots on drop.
 

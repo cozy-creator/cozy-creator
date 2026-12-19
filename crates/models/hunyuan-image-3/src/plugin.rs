@@ -29,7 +29,7 @@ use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
+use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::internal::tokenizer::Tokenizer;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
@@ -822,7 +822,7 @@ pub fn build_hunyuan_graph_key(
 }
 
 // ============================================================================
-// Warm ModelSession (Resident 83B MoE Pipeline + GraphCache)
+// Warm ModelSession (Resident 83B MoE Pipeline)
 // ============================================================================
 
 /// Resident warm GPU/CPU session for `Hunyuan-Image-3`.
@@ -832,7 +832,6 @@ pub fn build_hunyuan_graph_key(
 pub struct HunyuanImage3Session {
     pub pipeline: HunyuanImage3Pipeline,
     pub dit_lane: strassen::QuantLane,
-    pub graph_cache: GraphCache<()>,
     pub lora_epoch: u64,
     pub instance_id: u64,
     pub engine: Arc<Engine>,
@@ -847,7 +846,6 @@ impl HunyuanImage3Session {
         Self {
             pipeline,
             dit_lane,
-            graph_cache: GraphCache::new(16),
             lora_epoch: 0,
             instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             engine,

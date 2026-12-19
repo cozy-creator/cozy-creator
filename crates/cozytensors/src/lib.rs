@@ -13,7 +13,6 @@ pub mod err;
 pub mod exec_layout;
 pub mod format;
 pub mod home;
-pub mod host_budget;
 pub mod sha256;
 pub mod store;
 
@@ -31,9 +30,5 @@ pub use format::{
     Header, Location, Metadata, Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline,
     Provenance, Release, ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor,
     Tree, Value,
-};
-pub use host_budget::{
-    HostBudgetDenied, HostBudgetSnapshot, HostCreditBreakdown, HostCreditKind, HostCreditLease,
-    HostMemoryBudget, HostMemoryLimits,
 };
 pub use store::{Checkpoint, ReadOnlyStore, Selection};

@@ -18,7 +18,7 @@ pub enum ModelError {
     #[error("weight loading error: {0}")]
     Weights(String),
     #[error("memory plan verification failed: {0}")]
-    PlanVerification(#[from] strassen::plan::PlanVerificationError),
+    PlanVerification(String),
     #[error("parity oracle mismatch: {0}")]
     OracleMismatch(String),
     #[error("execution cancelled")]

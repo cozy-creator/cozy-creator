@@ -1,5 +1,4 @@
-//! 3-stage model-independent memory planning, device admission, and runtime step verification
-//! (`cr-415`, Owner decision 2026-12-18 D1).
+//! Model-independent memory planning and device admission (`cr-415`, Owner decision 2026-12-18 D1).
 //!
 //! Strictly `#![forbid(unsafe_code)]` with ZERO hardcoded model names:
 //! 1. **Stage 1 (`DryRunTape`)**: Records ordered [`TapeOp`]s with shapes, dtypes, alias groups,
@@ -13,9 +12,6 @@
 //!    collective buffers. Offline quotes surface explicit [`PlanUnknown`]s; device admission
 //!    refuses unknown or zero capacity, distinguishes busy vs impossible requests, and reserves
 //!    all ranks atomically (never subtracting stored weights from streamed peaks).
-//! 3. **Stage 3 (`StepVerifier`)**: Fingerprints each real step's executed op sequence and tracks
-//!    measured peak bytes against the recorded tape, returning explicit [`PlanVerificationError`]
-//!    on any divergence or overrun (never silently replanning).
 
 #![forbid(unsafe_code)]
 
@@ -686,173 +682,6 @@ impl DevicePrepPlan {
     }
 }
 
-/// One executed operation observed at runtime by Stage 3 [`StepVerifier`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecutedOp {
-    pub op_name: String,
-    pub input_shapes: Vec<Vec<usize>>,
-    pub output_shapes: Vec<Vec<usize>>,
-    pub dtype: DType,
-    pub alias_group: Option<u64>,
-}
-
-impl ExecutedOp {
-    pub fn from_tape_op(op: &TapeOp) -> Self {
-        Self {
-            op_name: op.op_name.clone(),
-            input_shapes: op.input_shapes.clone(),
-            output_shapes: op.output_shapes.clone(),
-            dtype: op.dtype,
-            alias_group: op.alias_group,
-        }
-    }
-}
-
-/// Explicit Stage 3 runtime verification failure (`cr-415` — never silently replans!).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum PlanVerificationError {
-    #[error(
-        "step {step} op sequence mismatch against DryRunTape: expected {expected_ops} ops (fp=0x{expected_fingerprint:016x}), executed {actual_ops} ops (fp=0x{actual_fingerprint:016x}){}",
-        first_divergence.as_deref().map_or(String::new(), |d| format!(" ({d})"))
-    )]
-    OpSequenceMismatch {
-        step: usize,
-        expected_fingerprint: u64,
-        actual_fingerprint: u64,
-        expected_ops: usize,
-        actual_ops: usize,
-        first_divergence: Option<String>,
-    },
-    #[error(
-        "step {step} measured peak bytes ({measured_peak_bytes} B) exceeded planned peak ({planned_peak_bytes} B)"
-    )]
-    PeakBytesExceeded {
-        step: usize,
-        planned_peak_bytes: u64,
-        measured_peak_bytes: u64,
-    },
-}
-
-/// Passed verification summary for one executed denoising step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepVerificationReport {
-    pub step: usize,
-    pub op_count: usize,
-    pub fingerprint: u64,
-    pub planned_peak_bytes: u64,
-    pub measured_peak_bytes: u64,
-}
-
-/// Stage 3 runtime verifier checking each real step's executed op sequence and measured peak
-/// bytes against the Stage 1 [`DryRunTape`] and Stage 2 [`DevicePrepPlan`].
-#[derive(Debug, Clone)]
-pub struct StepVerifier {
-    planned_ops: Vec<ExecutedOp>,
-    expected_fingerprint: u64,
-    planned_peak_bytes: u64,
-    active_step: usize,
-    executed_ops: Vec<ExecutedOp>,
-    measured_peak_bytes: u64,
-}
-
-impl StepVerifier {
-    /// Construct a verifier bound to `plan` and `tape` for `rank`.
-    pub fn new(plan: &DevicePrepPlan, tape: &DryRunTape, rank: usize) -> Self {
-        let planned_peak_bytes = plan
-            .per_rank_total_bytes
-            .get(rank)
-            .copied()
-            .unwrap_or_else(|| plan.max_rank_peak_bytes());
-        Self {
-            planned_ops: tape.ops.iter().map(ExecutedOp::from_tape_op).collect(),
-            expected_fingerprint: plan.op_sequence_fingerprint,
-            planned_peak_bytes,
-            active_step: 0,
-            executed_ops: Vec::with_capacity(tape.ops.len()),
-            measured_peak_bytes: 0,
-        }
-    }
-
-    /// Begin recording a fresh execution step.
-    pub fn begin_step(&mut self, step: usize) {
-        self.active_step = step;
-        self.executed_ops.clear();
-        self.measured_peak_bytes = 0;
-    }
-
-    /// Record one executed op during the active step.
-    pub fn record_op(&mut self, op: ExecutedOp) {
-        self.executed_ops.push(op);
-    }
-
-    /// Observe live allocated bytes during the active step.
-    pub fn observe_live_bytes(&mut self, live_bytes: u64) {
-        self.measured_peak_bytes = self.measured_peak_bytes.max(live_bytes);
-    }
-
-    /// Verify the completed step against the tape & planned peak. Never silently replans!
-    pub fn verify_step(&self) -> std::result::Result<StepVerificationReport, PlanVerificationError> {
-        let mut actual_fp = FNV_OFFSET_BASIS;
-        for op in &self.executed_ops {
-            actual_fp = hash_op_structural(
-                actual_fp,
-                &op.op_name,
-                &op.input_shapes,
-                &op.output_shapes,
-                op.dtype,
-                op.alias_group,
-            );
-        }
-
-        if actual_fp != self.expected_fingerprint || self.executed_ops.len() != self.planned_ops.len()
-        {
-            let first_divergence = self
-                .planned_ops
-                .iter()
-                .zip(self.executed_ops.iter())
-                .enumerate()
-                .find(|(_, (p, a))| p != a)
-                .map(|(i, (p, a))| {
-                    format!(
-                        "first divergence at op[{i}]: planned `{}` {:?} vs actual `{}` {:?}",
-                        p.op_name, p.output_shapes, a.op_name, a.output_shapes
-                    )
-                })
-                .or_else(|| {
-                    Some(format!(
-                        "op count diverged: planned {} vs actual {}",
-                        self.planned_ops.len(),
-                        self.executed_ops.len()
-                    ))
-                });
-            return Err(PlanVerificationError::OpSequenceMismatch {
-                step: self.active_step,
-                expected_fingerprint: self.expected_fingerprint,
-                actual_fingerprint: actual_fp,
-                expected_ops: self.planned_ops.len(),
-                actual_ops: self.executed_ops.len(),
-                first_divergence,
-            });
-        }
-
-        if self.measured_peak_bytes > self.planned_peak_bytes {
-            return Err(PlanVerificationError::PeakBytesExceeded {
-                step: self.active_step,
-                planned_peak_bytes: self.planned_peak_bytes,
-                measured_peak_bytes: self.measured_peak_bytes,
-            });
-        }
-
-        Ok(StepVerificationReport {
-            step: self.active_step,
-            op_count: self.executed_ops.len(),
-            fingerprint: actual_fp,
-            planned_peak_bytes: self.planned_peak_bytes,
-            measured_peak_bytes: self.measured_peak_bytes,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,63 +727,6 @@ mod tests {
             bounded_plan.max_rank_peak_bytes(),
             naive_plan.max_rank_peak_bytes()
         );
-    }
-
-    #[test]
-    fn step_verifier_catches_op_sequence_mismatch_and_peak_bytes_overrun() {
-        let mut tape = DryRunTape::new("dit-step");
-        tape.record_op(
-            TapeOp::new("qkv_proj", vec![vec![1, 1024, 1536]], vec![vec![1, 1024, 4608]], DType::Bf16)
-                .with_release_after(1),
-        );
-        tape.record_op(
-            TapeOp::new("sdpa", vec![vec![1, 1024, 4608]], vec![vec![1, 1024, 1536]], DType::Bf16)
-                .with_vendor_plan("sdpa_flash_bf16")
-                .with_release_after(1),
-        );
-
-        let resolver = MapWorkspaceResolver::new().with_plan("sdpa_flash_bf16", 16 * 1024 * 1024);
-        let plan = DevicePrepPlan::prepare(&tape, &resolver, 1);
-        let mut verifier = StepVerifier::new(&plan, &tape, 0);
-
-        // Green path: matching op sequence and live peak <= planned peak.
-        verifier.begin_step(0);
-        for op in &tape.ops {
-            verifier.record_op(ExecutedOp::from_tape_op(op));
-        }
-        verifier.observe_live_bytes(plan.max_rank_peak_bytes());
-        let ok = verifier.verify_step().expect("matching step must pass");
-        assert_eq!(ok.step, 0);
-        assert_eq!(ok.op_count, 2);
-
-        // Red path 1: op sequence diverges at step 4 (e.g., dense -> sparse op change not in tape).
-        verifier.begin_step(4);
-        verifier.record_op(ExecutedOp::from_tape_op(&tape.ops[0]));
-        verifier.record_op(ExecutedOp {
-            op_name: "sdpa_sparse_unplanned".to_owned(),
-            input_shapes: vec![vec![1, 1024, 4608]],
-            output_shapes: vec![vec![1, 1024, 1536]],
-            dtype: DType::Bf16,
-            alias_group: None,
-        });
-        verifier.observe_live_bytes(plan.max_rank_peak_bytes());
-        let err = verifier.verify_step().unwrap_err();
-        assert!(matches!(
-            err,
-            PlanVerificationError::OpSequenceMismatch { step: 4, .. }
-        ));
-
-        // Red path 2: matching op sequence, but measured peak exceeds planned peak!
-        verifier.begin_step(5);
-        for op in &tape.ops {
-            verifier.record_op(ExecutedOp::from_tape_op(op));
-        }
-        verifier.observe_live_bytes(plan.max_rank_peak_bytes() + 4096);
-        let err = verifier.verify_step().unwrap_err();
-        assert!(matches!(
-            err,
-            PlanVerificationError::PeakBytesExceeded { step: 5, .. }
-        ));
     }
 
     #[test]

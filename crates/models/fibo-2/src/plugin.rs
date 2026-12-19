@@ -12,7 +12,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use cozy_model_catalog::models::fibo_2::{
     GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
@@ -30,8 +30,6 @@ use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, GraphOwner, TensorSig};
-use strassen::tensor::DType;
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
 #[cfg(feature = "cuda")]
@@ -75,8 +73,6 @@ use crate::pipeline::{
     Fibo2DenoiseConditioning, Fibo2DenoiseHooks, Fibo2GenerateParams, Fibo2Pipeline,
     Fibo2TextBundles, fibo2_hires_base_size,
 };
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
@@ -1136,18 +1132,6 @@ fn to_encode_rgb(img: &RgbImage) -> Result<TextEncodeRgbImage> {
     TextEncodeRgbImage::validated(img.width as u32, img.height as u32, img.data.clone())
 }
 
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
 // ============================================================================
 // Warm `ModelSession` + `ModelPlugin`
 // ============================================================================
@@ -1155,34 +1139,24 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
 /// Warm GPU/CPU session for Bria Fibo 2.0 (Dev & Edit Turbo) and RMBG 3.0.
 ///
 /// Field declaration order is safety-critical: `pipeline` (which owns the LRU `StepGraph` cache,
-/// fixed-VA persistent FP32 latents/staging buffers, and reusable `StepCtx`), `graph_cache`, and
-/// `slots` MUST drop BEFORE `engine`.
+/// fixed-VA persistent FP32 latents/staging buffers, and reusable `StepCtx`) and `slots` MUST
+/// drop BEFORE `engine`.
 pub struct Fibo2Session {
     pipeline: Fibo2Pipeline,
-    graph_owner: GraphOwner<()>,
-    graph_cache: GraphCache<()>,
     slots: SlotPool,
     bundle_cache: Fibo2BundleCache,
     loras: Arc<LoraSet>,
-    lora_epoch: u64,
-    instance_id: u64,
     engine: Arc<Engine>,
 }
 
 impl Fibo2Session {
     /// Construct a warm Fibo 2.0 session from an already-constructed [`Fibo2Pipeline`].
     pub fn from_pipeline(engine: Arc<Engine>, pipeline: Fibo2Pipeline) -> Self {
-        let graph_cache = GraphCache::new(16);
-        let graph_owner = graph_cache.create_owner();
         Self {
             pipeline,
-            graph_owner,
-            graph_cache,
             slots: SlotPool::new(),
             bundle_cache: Fibo2BundleCache::default(),
             loras: LoraSet::empty_arc(),
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             engine,
         }
     }
@@ -1236,10 +1210,8 @@ impl ModelSession for Fibo2Session {
             return Ok(());
         }
         self.loras = Arc::clone(&loras);
-        self.lora_epoch = self.lora_epoch.wrapping_add(1);
         self.pipeline
             .set_loras((!loras.is_empty()).then_some(loras));
-        self.graph_cache.clear();
         Ok(())
     }
 
@@ -1248,7 +1220,6 @@ impl ModelSession for Fibo2Session {
         self.pipeline.clear_graph_cache();
         self.pipeline.detach_shared_vae();
         self.slots.clear();
-        self.graph_cache.clear();
         self.engine.release_ephemeral_buffers();
     }
 
@@ -1352,7 +1323,7 @@ impl Fibo2Plugin {
             ctx.set_local_session(loaded);
         }
 
-        let (cap_feat_dim, patch_c, dit_dominant_lane, instance_id) = {
+        let (cap_feat_dim, patch_c, dit_dominant_lane) = {
             let weights = ctx.weights().clone();
             let sess = ctx
                 .session_mut()
@@ -1366,7 +1337,6 @@ impl Fibo2Plugin {
                 cfg.cap_feat_dim,
                 cfg.patch_channels(),
                 sess.pipeline.transformer().dominant_lane,
-                sess.instance_id,
             )
         };
         let layer_dim = cap_feat_dim / 3;
@@ -1389,9 +1359,8 @@ impl Fibo2Plugin {
         if let Some(backend) = ctx.attention_backend() {
             attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
         }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
         let ctx_loras = Arc::clone(ctx.loras());
-        let lora_epoch = {
+        {
             let sess = ctx
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
@@ -1402,8 +1371,7 @@ impl Fibo2Plugin {
             {
                 sess.set_loras(ctx_loras)?;
             }
-            sess.lora_epoch
-        };
+        }
         engine.set_planned_denoise_steps(Some(req.steps.max(1)));
 
         // 1. Decode input edit images & optional binary mask.
@@ -1608,38 +1576,6 @@ impl Fibo2Plugin {
         };
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
-        }
-
-        // Track structural GraphKey on `Fibo2Session::graph_cache`.
-        let regime_tag = if req.rmbg3_mode.is_some() {
-            "fibo2_rmbg3"
-        } else if use_hires {
-            "fibo2_hires"
-        } else if do_cfg {
-            "fibo2_cfg"
-        } else {
-            "fibo2_turbo"
-        };
-        let mut key_builder = GraphKey::builder(0, 0)
-            .model_instance_id(instance_id)
-            .regime(&ExecutionRegime::new(regime_tag))
-            .lora_epoch(lora_epoch)
-            .attention_policy_hash(attn_policy_hash);
-        if let Ok(sig) = TensorSig::from_contiguous(
-            &[1, effective_h as usize, effective_w as usize],
-            DType::Bf16,
-            0,
-        ) {
-            key_builder = key_builder.push_io_sig(sig);
-        }
-        let graph_key = key_builder.build();
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
-        {
-            let _ = sess
-                .graph_owner
-                .get_or_capture(graph_key, |_| Ok(((), ())), |_, _| Ok(()));
         }
 
         let cond = Fibo2DenoiseConditioning {

@@ -30,7 +30,6 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::{FlowMatchShift, TimestepSchedule, img2img_init};
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
-use strassen::graph_cache::GraphCache;
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
@@ -45,7 +44,7 @@ use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::{
-    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStep, DenoiseStepOutput,
+    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput,
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     SlotPool, TapSample, TextEncodeRequest, WeightSlots,
 };
@@ -893,7 +892,7 @@ fn consume_upscale_inputs(
 }
 
 // ============================================================================
-// Warm ModelSession (Resident DiT + SlotPool + GraphCache + Shared Flux2Vae)
+// Warm ModelSession (Resident DiT + SlotPool + Shared Flux2Vae)
 // ============================================================================
 
 /// Cache key for persistent 4D RoPE tables reused across warm `Flux3KleinSession` invocations.
@@ -912,7 +911,6 @@ pub struct Flux3RopeCacheKey {
 pub struct Flux3KleinSession {
     pub transformer: Flux3Transformer2DModel,
     pub step_graph: StepGraph,
-    pub graph_cache: GraphCache<()>,
     pub slots: SlotPool,
     pub rope_cache: Option<(Flux3RopeCacheKey, RopeTable)>,
     pub rope_uncond_cache: Option<(Flux3RopeCacheKey, RopeTable)>,
@@ -934,7 +932,6 @@ impl Flux3KleinSession {
         Self {
             transformer,
             step_graph: StepGraph::new(cuda_graphs),
-            graph_cache: GraphCache::new(16),
             slots: SlotPool::new(),
             rope_cache: None,
             rope_uncond_cache: None,
@@ -1395,7 +1392,7 @@ impl Flux3KleinPlugin {
         // 6. Reuse or build cached 4D interleaved RoPE tables on the warm session so warm runs
         //    with matching geometry keep the exact same GPU VAs (0-recapture Step-0 replay!).
         let uncond_txt_tokens = neg_pair.as_ref().map(|(s, _)| *s);
-        let (rope_joint, rope_joint_uncond, mut warm_slots, graph_cache) = {
+        let (rope_joint, rope_joint_uncond, mut warm_slots) = {
             let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
             let sess = sess_opt
                 .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
@@ -1422,12 +1419,7 @@ impl Flux3KleinPlugin {
                 )?),
                 None => None,
             };
-            (
-                r_joint,
-                r_uncond,
-                std::mem::take(&mut sess.slots),
-                sess.graph_cache.clone(),
-            )
+            (r_joint, r_uncond, std::mem::take(&mut sess.slots))
         };
 
         let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
@@ -1477,8 +1469,7 @@ impl Flux3KleinPlugin {
             preview_every: None,
             world_size: 1,
         })
-        .with_slots(warm_slots)
-        .with_graph_cache(&graph_cache);
+        .with_slots(warm_slots);
 
         let batch_result: Result<()> = (|| {
             for img_idx in 0..num_images {
@@ -1500,63 +1491,14 @@ impl Flux3KleinPlugin {
 
                 ctx.set_stage("denoising");
                 let _plan_guard = engine.denoise_plan_guard();
-                let flow_map = dit_cfg.flow_map;
                 let guidance = req.guidance_scale;
                 let loras_for_resume = Arc::clone(&effective_loras);
                 let use_graphs = self.use_graphs;
                 let last_step_completed = Cell::new(0usize);
 
-                let key_layout_ref = &layout;
-                let key_fn = {
-                    let img_tokens = key_layout_ref.img_tokens;
-                    let txt_tokens = key_layout_ref.txt_tokens;
-                    let ref_tokens = key_layout_ref.ref_tokens;
-                    let ref_count = key_layout_ref.ref_count;
-                    let with_cfg = key_layout_ref.with_cfg;
-                    move |step: &DenoiseStep| {
-                        let tag = if flow_map {
-                            "flow_map"
-                        } else if with_cfg {
-                            "base_cfg"
-                        } else {
-                            "base"
-                        };
-                        let mut segs = vec![
-                            strassen::graph_cache::RefSegmentMeta {
-                                role_tag: 1,
-                                token_len: img_tokens,
-                                start_offset: 0,
-                            },
-                            strassen::graph_cache::RefSegmentMeta {
-                                role_tag: 2,
-                                token_len: txt_tokens,
-                                start_offset: img_tokens,
-                            },
-                        ];
-                        if ref_tokens > 0 {
-                            segs.push(strassen::graph_cache::RefSegmentMeta {
-                                role_tag: 3u32.wrapping_add(ref_count as u32),
-                                token_len: ref_tokens,
-                                start_offset: img_tokens + txt_tokens,
-                            });
-                        }
-                        let regime =
-                            strassen::graph_cache::ExecutionRegime::new(tag).with_segments(segs);
-                        strassen::graph_cache::GraphKey::builder(0, 0)
-                            .model_instance_id(instance_id)
-                            .regime(&regime)
-                            .lora_epoch(lora_epoch)
-                            .scratch_gen(step.slot_pool_epoch)
-                            .attention_policy_hash(attn_policy_hash)
-                            .build()
-                    }
-                };
-
                 denoiser.run(
                     ctx,
                     &schedule,
-                    None,
-                    Some(key_fn),
                     |c| {
                         let eng = Arc::clone(c.engine());
                         eng.sync_compute()?;

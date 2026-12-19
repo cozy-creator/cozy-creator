@@ -12,7 +12,6 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::krea_2::{
     GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
@@ -33,7 +32,6 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
 use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
@@ -58,7 +56,7 @@ use strassen_media::resize::{
 };
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, DenoiseConfig,
-    DenoiseLoop, DenoiseStep, DenoiseStepOutput, ModelError, ModelPlugin, ModelSession,
+    DenoiseLoop, DenoiseStepOutput, ModelError, ModelPlugin, ModelSession,
     PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool, TapSample, TextEncodeRequest,
     TextEncodeRgbImage, WeightSlots,
 };
@@ -82,8 +80,6 @@ use crate::pipeline::{
     Krea2GenerateParams, Krea2Vae, krea_cfg_combine_tensor, pack_krea2_latents,
     unpack_krea2_latents,
 };
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
@@ -1816,18 +1812,6 @@ fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
     None
 }
 
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
 fn validate_text_embed_shape(
     shape: &[usize],
     expected_dim: usize,
@@ -2165,12 +2149,11 @@ struct Krea2RopeCacheKey {
 
 /// Warm GPU/CPU session for Krea 2 (Raw & Turbo).
 ///
-/// Field declaration order is safety-critical: `step_graph`, `graph_cache`, `slots`, and cached
+/// Field declaration order is safety-critical: `step_graph`, `slots`, and cached
 /// RoPE tables MUST drop BEFORE `transformer`, `vae`, and `engine` so captured `CUgraphExec`
 /// objects are destroyed before any persistent buffer VAs or CUDA contexts are freed.
 pub struct Krea2Session {
     step_graph: StepGraph,
-    graph_cache: GraphCache<()>,
     slots: SlotPool,
     rope_pos_cache: Option<(Krea2RopeCacheKey, RopeTable)>,
     rope_neg_cache: Option<(Krea2RopeCacheKey, RopeTable)>,
@@ -2179,8 +2162,6 @@ pub struct Krea2Session {
     primary_sha256: String,
     active_adapters: Vec<ActiveKrea2AdapterKey>,
     loras: Arc<LoraSet>,
-    lora_epoch: u64,
-    instance_id: u64,
     use_graphs: bool,
     engine: Arc<Engine>,
 }
@@ -2197,7 +2178,6 @@ impl Krea2Session {
         let cuda_graphs = use_graphs && engine.is_cuda();
         Self {
             step_graph: StepGraph::new(cuda_graphs),
-            graph_cache: GraphCache::new(16),
             slots: SlotPool::new(),
             rope_pos_cache: None,
             rope_neg_cache: None,
@@ -2206,8 +2186,6 @@ impl Krea2Session {
             primary_sha256: primary_sha256.into(),
             active_adapters: Vec::new(),
             loras: LoraSet::empty_arc(),
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             use_graphs,
             engine,
         }
@@ -2225,7 +2203,6 @@ impl Krea2Session {
         let _ = self.engine.sync_compute();
         self.step_graph.clear_and_destroy(&self.engine);
         self.step_graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
-        self.graph_cache.clear();
     }
 
     fn sync_adapters(&mut self, weights: &WeightSlots, req: &NormalizedKrea2Request) -> Result<()> {
@@ -2243,7 +2220,6 @@ impl Krea2Session {
                 load_krea2_adapters(&self.engine, dim, &adapter_slots)?;
             self.loras = lora_set;
             self.transformer.set_img_in_override(img_in_override)?;
-            self.lora_epoch = self.lora_epoch.wrapping_add(1);
             self.invalidate_graphs();
             self.active_adapters = requested_keys;
         }
@@ -2266,7 +2242,6 @@ impl ModelSession for Krea2Session {
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         self.loras = loras;
-        self.lora_epoch = self.lora_epoch.wrapping_add(1);
         self.invalidate_graphs();
         Ok(())
     }
@@ -2340,7 +2315,7 @@ impl Krea2Plugin {
         }
 
         // Hot-swap built-in control adapters + caller PEFT LoRAs on `Krea2Session`.
-        let (cfg, dit_dominant_lane, vae, stride, lora_epoch, instance_id, session_loras, adapter_count) = {
+        let (cfg, dit_dominant_lane, vae, stride, session_loras) = {
             let weights = ctx.weights().clone();
             let sess = ctx
                 .session_mut()
@@ -2359,10 +2334,7 @@ impl Krea2Plugin {
                 sess.transformer.dominant_lane,
                 vae,
                 sess.pixel_stride(),
-                sess.lora_epoch,
-                sess.instance_id,
                 Arc::clone(&sess.loras),
-                sess.active_adapters.len(),
             )
         };
 
@@ -2379,7 +2351,6 @@ impl Krea2Plugin {
         if let Some(backend) = ctx.attention_backend() {
             attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
         }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
         let effective_loras = if ctx.loras().is_empty() {
             session_loras
         } else {
@@ -2622,13 +2593,13 @@ impl Krea2Plugin {
             (fp, fn_opt, rp, rn, r_changed)
         };
 
-        // 6. Borrow persistent `SlotPool` & `GraphCache` from warm session.
-        let (mut warm_slots, graph_cache) = {
+        // 6. Borrow persistent `SlotPool` from warm session.
+        let mut warm_slots = {
             let sess = ctx
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
                 .expect("Krea2Session attached");
-            (std::mem::take(&mut sess.slots), sess.graph_cache.clone())
+            std::mem::take(&mut sess.slots)
         };
 
         let mut slots_changed = ropes_changed;
@@ -2721,8 +2692,7 @@ impl Krea2Plugin {
             preview_every: None,
             world_size: 1,
         })
-        .with_slots(warm_slots)
-        .with_graph_cache(&graph_cache);
+        .with_slots(warm_slots);
 
         let num_images = req.num_images.max(1);
         let media_format = match req.output_format {
@@ -2738,7 +2708,6 @@ impl Krea2Plugin {
         let ref_specs = encoded_cond.ref_specs;
         let isolate_after_refs = encoded_cond.isolate_after_refs;
         let after_refs_zero_timestep = encoded_cond.after_refs_zero_timestep;
-        let neg_seq_len = neg_pair.as_ref().map_or(0, |(s, _)| *s);
 
         let batch_result: Result<()> = (|| {
             for img_idx in 0..num_images {
@@ -2775,62 +2744,9 @@ impl Krea2Plugin {
                 let use_graphs = self.use_graphs;
                 let last_step_completed = Cell::new(0usize);
 
-                let ref_specs_key_tag: u64 = (adapter_count as u64)
-                    ^ ((control_mode.mode_id() as u64) << 16)
-                    ^ (u64::from(has_channel_control) << 24)
-                    ^ (u64::from(isolate_after_refs) << 25)
-                    ^ (u64::from(after_refs_zero_timestep) << 26);
-                let ref_tokens_total: usize =
-                    ref_specs.iter().map(|s| s.grid_h * s.grid_w).sum();
-                let key_fn = move |step: &DenoiseStep| {
-                    let tag = if use_cfg {
-                        "krea2_cfg"
-                    } else if req.turbo {
-                        "krea2_turbo"
-                    } else {
-                        "krea2_base"
-                    };
-                    let mut segs = vec![
-                        RefSegmentMeta {
-                            role_tag: 1,
-                            token_len: pos_seq,
-                            start_offset: 0,
-                        },
-                        RefSegmentMeta {
-                            role_tag: 2,
-                            token_len: img_tokens,
-                            start_offset: pos_seq,
-                        },
-                    ];
-                    if neg_seq_len > 0 {
-                        segs.push(RefSegmentMeta {
-                            role_tag: 3,
-                            token_len: neg_seq_len,
-                            start_offset: pos_seq + img_tokens,
-                        });
-                    }
-                    if ref_tokens_total > 0 {
-                        segs.push(RefSegmentMeta {
-                            role_tag: 4u32.wrapping_add(ref_specs_key_tag as u32),
-                            token_len: ref_tokens_total,
-                            start_offset: pos_seq + img_tokens + neg_seq_len,
-                        });
-                    }
-                    let regime = ExecutionRegime::new(tag).with_segments(segs);
-                    GraphKey::builder(0, 0)
-                        .model_instance_id(instance_id)
-                        .regime(&regime)
-                        .lora_epoch(lora_epoch)
-                        .scratch_gen(step.slot_pool_epoch)
-                        .attention_policy_hash(attn_policy_hash ^ ref_specs_key_tag)
-                        .build()
-                };
-
                 denoiser.run(
                     ctx,
                     &schedule,
-                    None,
-                    Some(key_fn),
                     |c| {
                         let eng = Arc::clone(c.engine());
                         eng.sync_compute()?;

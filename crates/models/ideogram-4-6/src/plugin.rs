@@ -12,7 +12,6 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::ideogram_4_6::{
     GenerateInput, GenerateInputFields, ImageInput, ImageInputFields, SPEC as IDEOGRAM46_SPEC,
@@ -29,7 +28,6 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
 use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
@@ -50,7 +48,7 @@ use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::fit::SizeRule;
 use strassen_media::image::RgbImage;
 use strassen_model::{
-    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStep, DenoiseStepOutput, ModelError,
+    BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
     ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool,
     TapSample, TextEncodeRequest, WeightSlots,
 };
@@ -74,8 +72,6 @@ use crate::pipeline::{
     ideogram46_gpu_euler_step_f32, ideogram46_tokens_to_flux2_bf16, resize_rgb8_bicubic,
 };
 use crate::snapback::{SnapbackParams, diff_snapback};
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
@@ -807,7 +803,7 @@ fn consume_image_inputs(
 }
 
 // ============================================================================
-// Warm ModelSession (Resident DiT + SlotPool + GraphCache + Shared Flux2Vae)
+// Warm ModelSession (Resident DiT + SlotPool + Shared Flux2Vae)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,14 +821,11 @@ struct Ideogram46RopeCacheKey {
 pub struct Ideogram46Session {
     pub transformer: Ideogram46Transformer,
     pub step_graph: StepGraph,
-    pub graph_cache: GraphCache<()>,
     pub slots: SlotPool,
     rope_cache: Option<(Ideogram46RopeCacheKey, RopeTable)>,
     pub shared_vae: Option<(Arc<Flux2Vae>, Option<Arc<Engine>>)>,
     pub vae_bn_stats: Ideogram46Flux2VaeBnStats,
     pub loras: Arc<LoraSet>,
-    pub lora_epoch: u64,
-    pub instance_id: u64,
     pub use_graphs: bool,
     pub engine: Arc<Engine>,
 }
@@ -847,14 +840,11 @@ impl Ideogram46Session {
         Self {
             transformer,
             step_graph: StepGraph::new(cuda_graphs),
-            graph_cache: GraphCache::new(16),
             slots: SlotPool::new(),
             rope_cache: None,
             shared_vae: None,
             vae_bn_stats: Ideogram46Flux2VaeBnStats::none(),
             loras: LoraSet::empty_arc(),
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             use_graphs,
             engine,
         }
@@ -933,7 +923,6 @@ impl ModelSession for Ideogram46Session {
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         let _ = self.engine.sync_compute();
         self.loras = loras;
-        self.lora_epoch = self.lora_epoch.wrapping_add(1);
         self.step_graph.clear_and_destroy(&self.engine);
         Ok(())
     }
@@ -1008,7 +997,7 @@ impl Ideogram46Plugin {
             ctx.set_local_session(loaded);
         }
 
-        let (dit_cfg, dit_dominant_lane, vae, vae_engine, bn_stats, lora_epoch, instance_id, session_loras) = {
+        let (dit_cfg, dit_dominant_lane, vae, vae_engine, bn_stats, session_loras) = {
             let weights = ctx.weights().clone();
             let sess = ctx
                 .session_mut()
@@ -1023,8 +1012,6 @@ impl Ideogram46Plugin {
                 vae,
                 vae_engine,
                 bn_stats,
-                sess.lora_epoch,
-                sess.instance_id,
                 Arc::clone(&sess.loras),
             )
         };
@@ -1134,7 +1121,6 @@ impl Ideogram46Plugin {
         if let Some(backend) = ctx.attention_backend() {
             attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
         }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
         let effective_loras = if ctx.loras().is_empty() {
             session_loras
         } else {
@@ -1247,13 +1233,13 @@ impl Ideogram46Plugin {
         let active_steps = schedule.steps();
         engine.set_planned_denoise_steps(Some(active_steps));
 
-        // 6. Borrow persistent SlotPool & GraphCache from warm session and prepare fixed-VA slots.
-        let (mut warm_slots, graph_cache) = {
+        // 6. Borrow persistent SlotPool from warm session and prepare fixed-VA slots.
+        let mut warm_slots = {
             let sess = ctx
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<Ideogram46Session>())
                 .expect("Ideogram46Session attached");
-            (std::mem::take(&mut sess.slots), sess.graph_cache.clone())
+            std::mem::take(&mut sess.slots)
         };
 
         let in_ch = dit_cfg.in_channels;
@@ -1437,8 +1423,7 @@ impl Ideogram46Plugin {
             preview_every: None,
             world_size: 1,
         })
-        .with_slots(warm_slots)
-        .with_graph_cache(&graph_cache);
+        .with_slots(warm_slots);
 
         let batch_result: Result<()> = (|| {
             for img_idx in 0..num_images {
@@ -1471,42 +1456,9 @@ impl Ideogram46Plugin {
                 let use_graphs = self.use_graphs;
                 let last_step_completed = Cell::new(0usize);
 
-                let ref_count = ref_grids.len();
-                let key_fn = move |step: &DenoiseStep| {
-                    let mut segs = vec![
-                        RefSegmentMeta {
-                            role_tag: 1,
-                            token_len: num_text,
-                            start_offset: 0,
-                        },
-                        RefSegmentMeta {
-                            role_tag: 2,
-                            token_len: num_img,
-                            start_offset: num_text + num_ref,
-                        },
-                    ];
-                    if num_ref > 0 {
-                        segs.push(RefSegmentMeta {
-                            role_tag: 3u32.wrapping_add(ref_count as u32),
-                            token_len: num_ref,
-                            start_offset: num_text,
-                        });
-                    }
-                    let regime = ExecutionRegime::new("ideogram_v4_6_cfg_free").with_segments(segs);
-                    GraphKey::builder(0, 0)
-                        .model_instance_id(instance_id)
-                        .regime(&regime)
-                        .lora_epoch(lora_epoch)
-                        .scratch_gen(step.slot_pool_epoch)
-                        .attention_policy_hash(attn_policy_hash)
-                        .build()
-                };
-
                 denoiser.run(
                     ctx,
                     &schedule,
-                    None,
-                    Some(key_fn),
                     |c| {
                         let eng = Arc::clone(c.engine());
                         eng.sync_compute()?;
@@ -2122,18 +2074,6 @@ fn ideogram46_timestep_schedule(timesteps_f32: &[f32]) -> strassen::Result<Times
 #[inline]
 fn ideogram46_step_delta(sigma_now: f64, sigma_next: f64) -> f32 {
     (sigma_now - sigma_next) as f32
-}
-
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
 }
 
 #[cfg(test)]

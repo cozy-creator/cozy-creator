@@ -67,12 +67,11 @@ pub mod prelude {
         TimestepSchedule, UniPc, cfg_blend_f32_or_bf16, img2img_init,
     };
     pub use crate::toolkit::graph_cache::{
-        ExecutionRegime, GraphCache, GraphKey as StructuralGraphKey, GraphOwner, RefSegmentMeta,
-        TensorSig,
+        ExecutionRegime, GraphKey as StructuralGraphKey, RefSegmentMeta, TensorSig,
     };
     pub use crate::toolkit::noise::Noise;
     pub use crate::toolkit::plan::{
-        DevicePrepPlan, DryRunTape, DynamicBound, StepVerifier, TapeOp, WorkspaceResolver,
+        DevicePrepPlan, DryRunTape, DynamicBound, TapeOp, WorkspaceResolver,
     };
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,

@@ -6,7 +6,7 @@
 //!   dependencies.
 //! - Every declared entrypoint (`generate`, `generate_turbo`, `image`, `upscale`) parses a
 //!   typed `#[derive(ModelInputs)]` contract flattening `cozy_model_catalog::models::flux_2::*`.
-//! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool`, `GraphCache`/`GraphKey`,
+//! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool`, `StepGraph`,
 //!   `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`), Gaussian `strassen::noise::Noise`,
 //!   `strassen_components::vae::Flux2Vae` (`SharedFlux2VaeHandle`), and `strassen_media`
 //!   (`EditFrame`, `preserve_unchanged_rgba8_masked`, `encode_image_rgba`).
@@ -19,7 +19,6 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::flux_2::{
     GenerateInput, GenerateTurboInput, ImageInput, SPEC as FLUX2_SPEC, UpscaleInput,
@@ -37,7 +36,6 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
@@ -62,7 +60,7 @@ use strassen_media::edit_preserve::{
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb};
 use strassen_model::{
-    ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStep,
+    ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundReferenceRecord, DenoiseConfig, DenoiseLoop,
     DenoiseStepOutput, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result, RunCtx, SlotPool, TextEncodeRequest, WeightSlots,
 };
@@ -88,8 +86,6 @@ const FLUX2_MAX_STEPS: i64 = 100;
 pub const FLUX2_DEV_SYSTEM_MESSAGE: &str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.";
 /// Seed XOR salt matching legacy FLUX.2 latent noise derivation.
 const FLUX2_NOISE_SEED_SALT: u64 = 0x464c_5558_3200_0001;
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Typed Wire Input Contracts (flattening cozy-model-catalog::models::flux_2)
@@ -1168,14 +1164,11 @@ struct Flux2RopeCacheKey {
 /// transformer weights MUST drop strictly before `engine`.
 pub struct Flux2Session {
     graph: StepGraph,
-    graph_cache: GraphCache<()>,
     slots: SlotPool,
     rope_cache: Option<(Flux2RopeCacheKey, RopeTable)>,
     transformer: Flux2Transformer,
     shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
     loras: Arc<LoraSet>,
-    lora_epoch: u64,
-    instance_id: u64,
     use_graphs: bool,
     engine: Arc<Engine>,
 }
@@ -1190,14 +1183,11 @@ impl Flux2Session {
         let use_graphs = engine.is_cuda();
         Self {
             graph: StepGraph::new(use_graphs),
-            graph_cache: GraphCache::new(8),
             slots: SlotPool::new(),
             rope_cache: None,
             transformer,
             shared_vae,
             loras: LoraSet::empty_arc(),
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             use_graphs,
             engine,
         }
@@ -1211,7 +1201,6 @@ impl Flux2Session {
     fn clear_graphs(&mut self) {
         let _ = self.engine.sync_compute();
         self.graph.clear_and_destroy(&self.engine);
-        self.graph_cache.clear();
     }
 }
 
@@ -1227,16 +1216,13 @@ impl ModelSession for Flux2Session {
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         let _ = self.engine.sync_compute();
         self.loras = loras;
-        self.lora_epoch = self.lora_epoch.wrapping_add(1);
         self.graph.clear_and_destroy(&self.engine);
-        self.graph_cache.clear();
         Ok(())
     }
 
     fn release_scratch(&mut self) {
         let _ = self.engine.sync_compute();
         self.graph.clear_and_destroy(&self.engine);
-        self.graph_cache.clear();
         self.slots.clear();
         self.rope_cache = None;
         self.engine.release_ephemeral_buffers();
@@ -1473,7 +1459,7 @@ impl Flux2Plugin {
             })
         }) || ctx.weights().has_slot("turbo_lora");
 
-        let (model_cfg, effective_variant_name, dit_dominant_lane, session_loras, session_lora_epoch, session_instance_id, use_graphs) = {
+        let (model_cfg, effective_variant_name, dit_dominant_lane, session_loras, use_graphs) = {
             let sess = Self::require_session_mut(ctx)?;
             let cfg = sess.transformer.config.clone();
             let vname = if cfg.variant == Flux2Variant::Custom {
@@ -1486,8 +1472,6 @@ impl Flux2Plugin {
                 vname,
                 sess.transformer.manifest.dominant_lane(),
                 Arc::clone(&sess.loras),
-                sess.lora_epoch,
-                sess.instance_id,
                 sess.use_graphs,
             )
         };
@@ -1568,7 +1552,6 @@ impl Flux2Plugin {
         if let Some(backend) = ctx.attention_backend() {
             attn_policy = attn_policy.with_validated_backend(backend, dit_engine.arch())?;
         }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
         let effective_loras = if ctx.loras().is_empty() {
             session_loras
         } else {
@@ -1682,7 +1665,7 @@ impl Flux2Plugin {
             head_dim: model_cfg.attention_head_dim as usize,
         };
 
-        let (layout, warm_slots, graph_cache) = {
+        let (layout, warm_slots) = {
             let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
             let sess = sess_opt
                 .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
@@ -1729,8 +1712,7 @@ impl Flux2Plugin {
                 step_ctx.upload_bf16_into(&mut ref_slot, &enc_refs.tokens_bf16)?;
             }
             let slots_taken = std::mem::take(&mut sess.slots);
-            let cache_taken = std::mem::replace(&mut sess.graph_cache, GraphCache::new(8));
-            (layout, slots_taken, cache_taken)
+            (layout, slots_taken)
         };
 
         dit_engine.set_planned_denoise_steps(Some(eff_steps.max(1)));
@@ -1753,9 +1735,7 @@ impl Flux2Plugin {
         let schedule = TimestepSchedule::from_sigmas(sigmas.clone())
             .map_err(|e| ModelError::InvalidInput(format!("invalid FLUX.2 schedule: {e}")))?;
 
-        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default())
-            .with_slots(warm_slots)
-            .with_graph_cache(&graph_cache);
+        let mut denoiser = DenoiseLoop::new(DenoiseConfig::default()).with_slots(warm_slots);
 
         let num_images = req.num_images.max(1);
         let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
@@ -1786,42 +1766,9 @@ impl Flux2Plugin {
                 let last_step_completed = Cell::new(0usize);
                 let mut v0_captured: Option<Vec<f32>> = None;
 
-                let key_fn = move |step: &DenoiseStep| {
-                    let tag = if eff_turbo { "turbo" } else { "base" };
-                    let mut segs = vec![
-                        RefSegmentMeta {
-                            role_tag: 1,
-                            token_len: txt_tokens,
-                            start_offset: 0,
-                        },
-                        RefSegmentMeta {
-                            role_tag: 2,
-                            token_len: img_tokens,
-                            start_offset: txt_tokens,
-                        },
-                    ];
-                    if ref_tokens > 0 {
-                        segs.push(RefSegmentMeta {
-                            role_tag: 3,
-                            token_len: ref_tokens,
-                            start_offset: txt_tokens + img_tokens,
-                        });
-                    }
-                    let regime = ExecutionRegime::new(tag).with_segments(segs);
-                    GraphKey::builder(0, 0)
-                        .model_instance_id(session_instance_id)
-                        .regime(&regime)
-                        .lora_epoch(session_lora_epoch)
-                        .scratch_gen(step.slot_pool_epoch)
-                        .attention_policy_hash(attn_policy_hash)
-                        .build()
-                };
-
                 denoiser.run(
                     ctx,
                     &schedule,
-                    None,
-                    Some(key_fn),
                     |c| {
                         let eng = Arc::clone(c.engine());
                         eng.sync_compute()?;
@@ -1913,14 +1860,13 @@ impl Flux2Plugin {
             Ok(())
         })();
 
-        // Always return fixed-VA `SlotPool` and `GraphCache` to `Flux2Session`!
+        // Always return fixed-VA `SlotPool` to `Flux2Session`!
         let reclaimed_slots = denoiser.into_slots();
         if let Some(sess) = ctx
             .session_mut()
             .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
         {
             sess.slots = reclaimed_slots;
-            sess.graph_cache = graph_cache;
         }
         batch_result?;
 
@@ -2087,18 +2033,6 @@ fn decode_staged_image_rgb(media: &PreparedReferenceMedia) -> Result<(u32, u32, 
         ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
     })?;
     Ok((w, h, rgb, digest))
-}
-
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
 }
 
 impl ModelPlugin for Flux2Plugin {

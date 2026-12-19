@@ -823,13 +823,11 @@ mod tests {
         Body, ClassRef, Component, Dtype, Encoding, GlobalScale, Location, Metadata, NibbleOrder,
         Part, ScaleLayout, Tensor,
     };
-    use cozytensors::host_budget::{HostCreditKind, HostMemoryBudget, HostMemoryLimits};
     use cozytensors::sha256::{hex, Sha256};
     use cozytensors::GgmlQuant;
 
     /// Streaming sink that verifies incremental window bytes into a running SHA-256 hash using
-    /// only ONE bounded staging slot (no full 72 MiB allocation in RAM!) and charges credits
-    /// against [`HostMemoryBudget`].
+    /// only ONE bounded staging slot (no full 72 MiB allocation in RAM!).
     struct BudgetedHashSink {
         staging: Vec<u8>,
         hasher: Sha256,
@@ -1058,8 +1056,8 @@ mod tests {
 
     /// `tfs-316` Red/Green — Live store recovery:
     /// Two concurrent read-only workers stream a >64 MiB logical group (72 MiB across two
-    /// `<= 64 MiB` chunks) window-by-window via `cozytensors::DirectReader` under a shared
-    /// `HostMemoryBudget`. Mid-stream, `StoreWriter` restarts, severe disk pressure is applied
+    /// `<= 64 MiB` chunks) window-by-window via `cozytensors::DirectReader`. Mid-stream,
+    /// `StoreWriter` restarts, severe disk pressure is applied
     /// BOTH during `Reconciling` AND after reconciliation completes.
     #[test]
     fn live_store_recovery_two_workers_stream_gt64mib_group_across_writer_restart_and_disk_pressure() {
@@ -1189,26 +1187,6 @@ mod tests {
         writer.register_lease(lease_b.clone()).unwrap();
         writer.register_lease(lease_dead).unwrap();
 
-        // Scheduler-issued aggregate host budget capping two concurrent workers' staging windows
-        // strictly at 32 MiB total (2 × 12 MiB = 24 MiB fits; a 3rd 12 MiB window would deny!).
-        let host_budget = HostMemoryBudget::new(HostMemoryLimits {
-            node_limit_bytes: 64 * MIB,
-            cgroup_limit_bytes: Some(36 * MIB),
-            safety_headroom_bytes: 4 * MIB, // effective cap = 32 MiB
-        });
-        let credit_a = host_budget
-            .try_acquire("worker-a", HostCreditKind::DirectStagingWindow, WINDOW_BYTES)
-            .unwrap();
-        let credit_b = host_budget
-            .try_acquire("worker-b", HostCreditKind::DirectStagingWindow, WINDOW_BYTES)
-            .unwrap();
-        assert!(
-            host_budget
-                .try_acquire("worker-c", HostCreditKind::DirectStagingWindow, WINDOW_BYTES)
-                .is_err(),
-            "3rd 12 MiB staging window must be denied under 32 MiB effective cgroup cap"
-        );
-
         // Two independent strictly read-only workers open the store via `cozytensors::ReadOnlyStore`.
         let ro_a = ReadOnlyStore::open(dir.path()).unwrap();
         let ro_b = ReadOnlyStore::open(dir.path()).unwrap();
@@ -1239,9 +1217,8 @@ mod tests {
                 ck_b.chunk_path(idx).map_err(|e| io::Error::other(e.to_string()))
             }, &mut sink_b)
             .unwrap();
-        host_budget.record_read_stats(&s_a1);
-        host_budget.record_read_stats(&s_b1);
-        assert_eq!(host_budget.snapshot().shared_page_cache_hit_bytes, 0);
+        assert_eq!(s_a1.bytes_from_disk, mid);
+        assert_eq!(s_b1.bytes_from_disk, mid);
 
         // Phase 2: CRASH / RESTART StoreWriter mid-stream with severe disk budget pressure (1 MiB cap)!
         drop(writer);
@@ -1303,8 +1280,8 @@ mod tests {
                 ck_b.chunk_path(idx).map_err(|e| io::Error::other(e.to_string()))
             }, &mut sink_b)
             .unwrap();
-        host_budget.record_read_stats(&s_a2);
-        host_budget.record_read_stats(&s_b2);
+        assert_eq!(s_a2.bytes_from_disk, GROUP_TOTAL_LEN - mid);
+        assert_eq!(s_b2.bytes_from_disk, GROUP_TOTAL_LEN - mid);
 
         assert_eq!(sink_a.bytes_received, GROUP_TOTAL_LEN);
         assert_eq!(sink_b.bytes_received, GROUP_TOTAL_LEN);
@@ -1313,12 +1290,7 @@ mod tests {
         assert_eq!(sink_a.finish_digest(), expected_digest);
         assert_eq!(sink_b.finish_digest(), expected_digest);
 
-        let host_snap = host_budget.snapshot();
-        assert!(host_snap.peak_allocated_bytes <= host_snap.effective_cap_bytes);
-        assert_eq!(host_snap.shared_page_cache_hit_bytes, 0);
-
         // Phase 5: Worker A exits & releases its lease; Worker B still holds its lease -> chunks STAY!
-        credit_a.release();
         restarted.release_lease(&lease_a.lease_id).unwrap();
         let mid_gc = restarted.gc(u64::MAX).unwrap();
         assert!(
@@ -1331,14 +1303,12 @@ mod tests {
         );
 
         // Phase 6: Last owner (Worker B) exits & releases its lease -> chunks & header ARE reclaimed!
-        credit_b.release();
         restarted.release_lease(&lease_b.lease_id).unwrap();
         let final_gc = restarted.gc(u64::MAX).unwrap();
         assert!(final_gc.evicted_blobs.contains(&chunk0_ref.sha256));
         assert!(final_gc.evicted_blobs.contains(&chunk1_ref.sha256));
         assert!(final_gc.evicted_blobs.contains(&header_ref.sha256));
         assert_eq!(restarted.budget_snapshot().unwrap().total_bytes(), 0);
-        assert_eq!(host_budget.snapshot().total_allocated_bytes, 0);
     }
 
     #[test]

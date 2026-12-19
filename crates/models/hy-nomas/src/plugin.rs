@@ -26,7 +26,7 @@ use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
+use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 use strassen::yield_gate::StepYieldGate;
@@ -533,7 +533,6 @@ pub struct HyNomasPluginSession {
     pub sessions: BoundedSessionPool<HyNomasSession>,
     pub pipeline: HyNomasPipeline,
     pub dit_lane: strassen::QuantLane,
-    pub graph_cache: GraphCache<()>,
     pub lora_epoch: u64,
     pub instance_id: u64,
     pub engine: Arc<Engine>,
@@ -549,7 +548,6 @@ impl HyNomasPluginSession {
             sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
             pipeline,
             dit_lane,
-            graph_cache: GraphCache::new(16),
             lora_epoch: 0,
             instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             engine,

@@ -57,7 +57,6 @@ mod tests {
     };
     use serde_json::json;
     use strassen::diffusion::TimestepSchedule;
-    use strassen::graph_cache::GraphKey;
     use strassen::noise::Noise;
     use strassen::{DType, StepYieldGate, YieldWaitOutcome};
 
@@ -159,8 +158,6 @@ mod tests {
             let stats = denoiser.run(
                 ctx,
                 &schedule,
-                None,
-                None::<fn(&DenoiseStep) -> GraphKey>,
                 |_c| Ok(64 * 1024 * 1024),
                 |_c| Ok(()),
                 |c, slots, step| {
@@ -177,15 +174,11 @@ mod tests {
                     let _ = latent_slot;
                     Ok(DenoiseStepOutput {
                         preview_latent: Some(preview_tensor),
-                        executed_ops: Vec::new(),
-                        observed_peak_bytes: None,
                     })
                 },
             )?;
             assert_eq!(stats.steps_completed, steps as usize);
             assert_eq!(stats.previews_emitted, steps as usize);
-            assert_eq!(stats.graph_captures, 0);
-            assert_eq!(stats.graph_replays, 0);
 
             Ok(ModelOutput::Image(ImageArtifact {
                 id: "dummy-0".to_owned(),
