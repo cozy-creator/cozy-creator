@@ -11,6 +11,7 @@
 // zero INT8 instructions (100% legal on `sm_103` B300), compiled WITHOUT `--use_fast_math`.
 
 #include "attention_common.cuh"
+#include "kernel_table.hpp"
 
 namespace strassen_attn {
 namespace {

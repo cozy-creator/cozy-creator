@@ -24,21 +24,88 @@ use std::{
 
 use platform::paths::Home;
 use serde::{Deserialize, Serialize};
+use strassen_kernels::catalog::{ARCH_SPECS, ArchSpec};
 
 /// Filename of the universal Apple Silicon Metal shader library bundled in macOS Strassen releases.
 pub const STRASSEN_APPLE_METALLIB: &str = "strassen_kernels_apple.metallib";
 
-include!(concat!(env!("OUT_DIR"), "/sidecars.rs"));
+#[derive(Clone, Copy)]
+enum ShipPlatform {
+    LinuxX86_64,
+    LinuxAarch64,
+    LinuxAny,
+    WindowsX86_64,
+    Any,
+}
+
+const fn ships_on(spec: &ArchSpec, platform: ShipPlatform) -> bool {
+    match platform {
+        ShipPlatform::LinuxX86_64 => spec.ship_linux_x86_64,
+        ShipPlatform::LinuxAarch64 => spec.ship_linux_aarch64,
+        ShipPlatform::LinuxAny => spec.ship_linux_x86_64 || spec.ship_linux_aarch64,
+        ShipPlatform::WindowsX86_64 => spec.ship_windows_x86_64,
+        ShipPlatform::Any => {
+            spec.ship_linux_x86_64 || spec.ship_linux_aarch64 || spec.ship_windows_x86_64
+        }
+    }
+}
+
+const fn count_sms(platform: ShipPlatform) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < ARCH_SPECS.len() {
+        if ships_on(&ARCH_SPECS[i], platform) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+const fn collect_sms<const N: usize>(platform: ShipPlatform) -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut out_i = 0;
+    let mut i = 0;
+    while i < ARCH_SPECS.len() {
+        if ships_on(&ARCH_SPECS[i], platform) {
+            out[out_i] = ARCH_SPECS[i].arch.as_str();
+            out_i += 1;
+        }
+        i += 1;
+    }
+    assert!(out_i == N);
+    out
+}
+
+const LINUX_X86_64_SMS: [&str; count_sms(ShipPlatform::LinuxX86_64)] =
+    collect_sms(ShipPlatform::LinuxX86_64);
+const LINUX_AARCH64_SMS: [&str; count_sms(ShipPlatform::LinuxAarch64)] =
+    collect_sms(ShipPlatform::LinuxAarch64);
+const LINUX_SMS: [&str; count_sms(ShipPlatform::LinuxAny)] = collect_sms(ShipPlatform::LinuxAny);
+const WINDOWS_SMS: [&str; count_sms(ShipPlatform::WindowsX86_64)] =
+    collect_sms(ShipPlatform::WindowsX86_64);
+const ALL_SHIPPED_SMS: [&str; count_sms(ShipPlatform::Any)] = collect_sms(ShipPlatform::Any);
 
 /// All architectures with published CUDA sidecars across supported platforms.
-pub const SUPPORTED_CUDA_SM_ARCHES: &[&str] = LINUX_SMS;
+pub const SUPPORTED_CUDA_SM_ARCHES: &[&str] = &ALL_SHIPPED_SMS;
 
-/// Published CUDA SM targets for `os` (`"linux"` or `"windows"`), generated from
-/// `crates/strassen/{linux,windows}-sm.txt`.
+/// Published CUDA SM targets for `os` (`"linux"` or `"windows"`), derived directly from
+/// [`strassen_kernels::catalog::ARCH_SPECS`].
 pub fn published_sms(os: &str) -> &'static [&'static str] {
     match os {
-        "linux" => LINUX_SMS,
-        "windows" => WINDOWS_SMS,
+        "linux" => &LINUX_SMS,
+        "windows" => &WINDOWS_SMS,
+        _ => &[],
+    }
+}
+
+/// Published CUDA SM targets for a concrete Rust target triple (`x86_64-unknown-linux-gnu`,
+/// `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), derived from [`ARCH_SPECS`].
+pub fn published_sms_for_target(target: &str) -> &'static [&'static str] {
+    match target {
+        "x86_64-unknown-linux-gnu" => &LINUX_X86_64_SMS,
+        "aarch64-unknown-linux-gnu" => &LINUX_AARCH64_SMS,
+        "x86_64-pc-windows-msvc" => &WINDOWS_SMS,
         _ => &[],
     }
 }

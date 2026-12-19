@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "export.h"
+#include "../ptx/mma_sm80.hpp"
 
 namespace block_quant_detail {
 
@@ -210,9 +211,7 @@ template <int kNumWarps>
 // IEEE-754 float32 -> FP8 E4M3fn (saturating finite, range [-448, 448], bias 7).
 [[nodiscard]] __device__ __forceinline__ uint8_t float_to_fp8_e4m3fn(float x) noexcept {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint16_t packed = 0;
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));
-    return static_cast<uint8_t>(packed & 0xffu);
+    return static_cast<uint8_t>(strassen::ptx::cvt_e4m3x2_f32(0.0f, x) & 0xffu);
 #else
     const uint32_t bits = __float_as_uint(x);
     const uint32_t sign = (bits >> 24) & 0x80u;
@@ -256,9 +255,7 @@ template <int kNumWarps>
 [[nodiscard]] __device__ __forceinline__ uint16_t float2_to_fp8_e4m3fn_x2(
     float lo, float hi) noexcept {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint16_t packed = 0;
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));
-    return packed;
+    return strassen::ptx::cvt_e4m3x2_f32(hi, lo);
 #else
     return static_cast<uint16_t>(float_to_fp8_e4m3fn(lo)) |
            (static_cast<uint16_t>(float_to_fp8_e4m3fn(hi)) << 8);

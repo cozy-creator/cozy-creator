@@ -28,8 +28,8 @@ pub use crate::kernels::abi::{
     FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d, FnStrassenNvfp4Gemm,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
-    FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION,
-    StrassenLoraBakeDelta,
+    FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
+    StrassenCudnnSdpaDesc, StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -6239,22 +6239,30 @@ impl Drop for StrassenKernelOps {
 }
 
 impl StrassenKernelOps {
-    /// Load `strassen_kernels_sm{arch}.{dll,so}` and verify all required `strassen_*_bf16` entrypoints exist.
-    pub fn load(path: &Path) -> Result<Self> {
-        let sidecar = Arc::new(KernelSidecarBundle::load(path)?);
+    /// Wrap an already-loaded [`KernelSidecarBundle`] without invoking `dlopen` again (`cr-403`).
+    pub fn from_bundle(sidecar: Arc<KernelSidecarBundle>) -> Result<Self> {
         let _ = sidecar.require_elementwise()?;
         register_loaded_cudnn_sidecar(&sidecar);
         Ok(Self { sidecar })
+    }
+
+    /// Load `strassen_kernels_sm{arch}.{dll,so}` and verify all required `strassen_*_bf16` entrypoints exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::from_bundle(Arc::new(KernelSidecarBundle::load(path)?))
     }
 
     /// Auto-discover and load the OS-appropriate sidecar for `arch` (exe directory,
     /// `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
     /// `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`).
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
-        let sidecar = Arc::new(KernelSidecarBundle::discover_and_load(arch)?);
-        let _ = sidecar.require_elementwise()?;
-        register_loaded_cudnn_sidecar(&sidecar);
-        Ok(Self { sidecar })
+        Self::from_bundle(Arc::new(KernelSidecarBundle::discover_and_load(arch)?))
+    }
+
+    /// Borrow the shared `Arc<KernelSidecarBundle>` so sibling ops tables (e.g.
+    /// [`StrassenConvVaeOps::from_bundle`]) reuse the single `dlopen` handle.
+    #[inline]
+    pub fn bundle(&self) -> &Arc<KernelSidecarBundle> {
+        &self.sidecar
     }
 
     /// Borrow the underlying dynamically loaded [`KernelSidecarBundle`].
@@ -7904,6 +7912,11 @@ impl StrassenKernelOps {
                 )
             };
         }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_nhwc_bf16 declined shape (CUresult 801)".into(),
+            ));
+        }
         check_cu("cudnn_conv2d_nhwc_bf16", rc)
     }
 
@@ -8044,6 +8057,11 @@ impl StrassenKernelOps {
                 };
             }
         }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_bf16 declined shape (CUresult 801)".into(),
+            ));
+        }
         check_cu("cudnn_conv2d_bf16", rc)
     }
 
@@ -8149,6 +8167,11 @@ impl StrassenKernelOps {
                     stream.raw(),
                 )
             };
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_nhwc_f16 declined shape (CUresult 801)".into(),
+            ));
         }
         check_cu("cudnn_conv2d_nhwc_f16", rc)
     }
@@ -8287,6 +8310,11 @@ impl StrassenKernelOps {
                     )
                 };
             }
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "cudnn_conv2d_f16 declined shape (CUresult 801)".into(),
+            ));
         }
         check_cu("cudnn_conv2d_f16", rc)
     }
@@ -14551,11 +14579,10 @@ impl Drop for StrassenConvVaeOps {
 }
 
 impl StrassenConvVaeOps {
-    /// Load `libstrassen_kernels_sm{arch}.so` and verify both `strassen_elementwise` and
-    /// `strassen_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
-    /// SDPA availability (outside CUDA Graph capture).
-    pub fn load(path: &Path) -> Result<Self> {
-        let sidecar = Arc::new(KernelSidecarBundle::load(path)?);
+    /// Wrap an already-loaded [`KernelSidecarBundle`] without invoking `dlopen` again (`cr-403`).
+    /// Verifies both `elementwise` and `conv_vae` symbol tables exist and eagerly probes runtime
+    /// `libcudnn.so.9` Conv2d and SDPA availability (outside CUDA Graph capture).
+    pub fn from_bundle(sidecar: Arc<KernelSidecarBundle>) -> Result<Self> {
         let _ = sidecar.require_elementwise()?;
         let _ = sidecar.require_conv_vae()?;
         register_loaded_cudnn_sidecar(&sidecar);
@@ -14577,20 +14604,16 @@ impl StrassenConvVaeOps {
         })
     }
 
+    /// Load `libstrassen_kernels_sm{arch}.so` and verify both `strassen_elementwise` and
+    /// `strassen_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
+    /// SDPA availability (outside CUDA Graph capture).
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::from_bundle(Arc::new(KernelSidecarBundle::load(path)?))
+    }
+
     /// Auto-discover and load the OS-appropriate Conv2d/VAE sidecar for `arch`.
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
-        let path = crate::kernels::discover_sidecar_path(arch).ok_or_else(|| {
-            let searched: Vec<String> = crate::kernels::sidecar_search_candidates(arch)
-                .into_iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            Error::Kernel(format!(
-                "could not locate {} (searched: {})",
-                arch.sidecar_filename(),
-                searched.join(", ")
-            ))
-        })?;
-        Self::load(&path)
+        Self::from_bundle(Arc::new(KernelSidecarBundle::discover_and_load(arch)?))
     }
 
     #[inline]
@@ -14957,6 +14980,58 @@ impl StrassenConvVaeOps {
             }
         }
 
+        self.conv2d_f16_im2col(
+            cublas,
+            x,
+            weight,
+            bias,
+            out,
+            batch,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            k_h,
+            k_w,
+            pad,
+            pad,
+            stride,
+            stride,
+            im2col_buf,
+            conv_out_buf,
+            cublas_ws,
+            stream,
+        )
+    }
+
+    /// Strip-tiled FP16 `im2col + cuBLASLt` NCHW Conv2d fallback supporting asymmetric
+    /// `(pad_h, pad_w)` and `(stride_h, stride_w)` (`dilation == (1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_f16_im2col(
+        &self,
+        cublas: &CublasLt,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let h_out = (h_in + 2 * pad_h - k_h) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - k_w) / stride_w + 1;
         let im2col_fn = self
             .cv()
             .im2col_nchw_strip_f16
@@ -15020,10 +15095,10 @@ impl StrassenConvVaeOps {
                     w_in as c_int,
                     k_h as c_int,
                     k_w as c_int,
-                    pad as c_int,
-                    pad as c_int,
-                    stride as c_int,
-                    stride as c_int,
+                    pad_h as c_int,
+                    pad_w as c_int,
+                    stride_h as c_int,
+                    stride_w as c_int,
                     h_start as c_int,
                     strip_h as c_int,
                     stream.raw(),
@@ -15245,6 +15320,58 @@ impl StrassenConvVaeOps {
             }
         }
 
+        self.conv2d_bf16_im2col(
+            cublas,
+            x,
+            weight,
+            bias,
+            out,
+            batch,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            k_h,
+            k_w,
+            pad,
+            pad,
+            stride,
+            stride,
+            im2col_buf,
+            conv_out_buf,
+            cublas_ws,
+            stream,
+        )
+    }
+
+    /// Strip-tiled BF16 `im2col + cuBLASLt` NCHW Conv2d fallback supporting asymmetric
+    /// `(pad_h, pad_w)` and `(stride_h, stride_w)` (`dilation == (1, 1)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_bf16_im2col(
+        &self,
+        cublas: &CublasLt,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let h_out = (h_in + 2 * pad_h - k_h) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - k_w) / stride_w + 1;
         let plan = plan_conv2d_im2col_fallback(
             batch,
             c_in,
@@ -15299,10 +15426,10 @@ impl StrassenConvVaeOps {
                     w_in as c_int,
                     k_h as c_int,
                     k_w as c_int,
-                    pad as c_int,
-                    pad as c_int,
-                    stride as c_int,
-                    stride as c_int,
+                    pad_h as c_int,
+                    pad_w as c_int,
+                    stride_h as c_int,
+                    stride_w as c_int,
                     h_start as c_int,
                     strip_h as c_int,
                     stream.raw(),
@@ -17852,7 +17979,7 @@ impl StrassenKernelOps {
     fn try_cudnn_sdpa_ex_impl(
         &self,
         is_f16: bool,
-        _device: CuDevice,
+        device: CuDevice,
         q: CuDevicePtr,
         k: CuDevicePtr,
         v: CuDevicePtr,
@@ -17874,7 +18001,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
-        _capturing: bool,
+        capturing: bool,
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<bool> {
@@ -17911,11 +18038,14 @@ impl StrassenKernelOps {
         ) {
             return Ok(false);
         }
-        let Some(sdpa_ex_fn) = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| if is_f16 { c.sdpa_f16_ex } else { c.sdpa_bf16_ex })
-        else {
+        let Some(cudnn) = self.sidecar.cudnn() else {
+            return Ok(false);
+        };
+        let Some(sdpa_ex_fn) = (if is_f16 {
+            cudnn.sdpa_f16_ex
+        } else {
+            cudnn.sdpa_bf16_ex
+        }) else {
             return Ok(false);
         };
 
@@ -17931,8 +18061,68 @@ impl StrassenKernelOps {
             None => (std::ptr::null(), 0, 0, 0, 0, 0),
         };
 
-        // SAFETY: All device pointers, strides, optional bias, workspace, and stream have been
-        // validated above and are live for the duration of the sidecar call.
+        const CUDA_ERROR_INVALID_VALUE: c_int = 1;
+        const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+
+        // Plan & query the exact workspace bytes for this complete SDPA descriptor (GQA,
+        // explicit batch/seq strides, causal, bias shape & dtype) before launching.
+        let desc = StrassenCudnnSdpaDesc {
+            dtype: if is_f16 {
+                StrassenCudnnSdpaDesc::DTYPE_F16
+            } else {
+                StrassenCudnnSdpaDesc::DTYPE_BF16
+            },
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            causal: i32::from(causal),
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            has_bias: i32::from(bias.is_some()),
+            bias_b,
+            bias_h,
+            bias_q,
+            bias_k,
+            bias_is_f32,
+        };
+        let mut needed_ws: usize = 0;
+        // SAFETY: `desc` and `needed_ws` are valid stack values for the duration of the call;
+        // `cudnn.sdpa_prepare_desc` performs zero GPU allocations and returns exact workspace bytes.
+        let prep_rc = unsafe { (cudnn.sdpa_prepare_desc)(&desc, &mut needed_ws) };
+        match prep_rc {
+            0 => {}
+            CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_INVALID_VALUE => return Ok(false),
+            _ => {
+                check_cu("cudnn_sdpa_prepare_desc", prep_rc)?;
+                unreachable!("check_cu returns Err for nonzero rc")
+            }
+        }
+
+        // Use caller's workspace when large enough; otherwise allocate an exact lane-scoped
+        // `varena::working` scratch buffer (never relying on an assumed 32 MiB cuBLAS buffer).
+        let stream_u64 = stream.raw() as u64;
+        let (ws_ptr, ws_bytes, temp_ws_ptr): (*mut c_void, usize, Option<u64>) =
+            if needed_ws <= workspace.bytes() {
+                (workspace.ptr() as *mut c_void, workspace.bytes(), None)
+            } else if capturing {
+                return Ok(false);
+            } else {
+                let ptr = varena::working::alloc(device, needed_ws, stream_u64, None)
+                    .map_err(varena_bridge::map_varena_err)?;
+                (ptr as *mut c_void, needed_ws, Some(ptr))
+            };
+
+        // SAFETY: All device pointers, strides, optional bias, exact-sized workspace, and stream
+        // have been validated above and are live for the duration of the sidecar call.
         let rc = unsafe {
             sdpa_ex_fn(
                 q as *const c_void,
@@ -17961,13 +18151,14 @@ impl StrassenKernelOps {
                 bias_q,
                 bias_k,
                 bias_is_f32,
-                workspace.ptr() as *mut c_void,
-                workspace.bytes(),
+                ws_ptr,
+                ws_bytes,
                 stream.raw(),
             )
         };
-        const CUDA_ERROR_INVALID_VALUE: c_int = 1;
-        const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+        if let Some(ptr) = temp_ws_ptr {
+            let _ = varena::working::free(device, ptr, stream_u64);
+        }
         match rc {
             0 => {
                 crate::v1::telemetry::inc_attn_cudnn9_gqa();

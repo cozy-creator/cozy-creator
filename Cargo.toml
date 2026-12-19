@@ -46,6 +46,7 @@ members = [
     "crates/strassen",
     "crates/strassen-components",
     "crates/strassen-kernels",
+    "crates/strassen-kernels/codegen",
     "crates/strassen-media",
     "crates/tensorfs",
     "crates/varena",

@@ -7,6 +7,7 @@ schema_version = 1
 [pins.cutlass]
 repo = "https://github.com/NVIDIA/cutlass"
 tag = "v4.9.0"
+commit = "0383f97e16189dd5872503395e2f9be7dcf26c3f"
 license = "BSD-3-Clause"
 used_by = [
     "csrc/custom/gemm_nvfp4_tcgen05.cu",
@@ -32,4 +33,13 @@ commit = "302e0e9"
 license = "Apache-2.0"
 used_by = [
     "csrc/custom/svdquant.cu",
+]
+
+[pins.cudnn_frontend]
+repo = "https://github.com/NVIDIA/cudnn-frontend"
+tag = "v1.35.1"
+commit = "9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef"
+license = "MIT"
+used_by = [
+    "csrc/shims/cudnn_fe.cpp",
 ]

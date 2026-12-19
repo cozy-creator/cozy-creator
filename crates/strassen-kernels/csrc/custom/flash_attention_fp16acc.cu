@@ -31,6 +31,8 @@
 #include <cstdint>
 
 #include "export.h"
+#include "kernel_table.hpp"
+#include "../ptx/mma_sm80.hpp"
 
 namespace strassen_fp16_sdpa {
 namespace {
@@ -64,31 +66,25 @@ constexpr float kQTargetMax = static_cast<float>(kQTargetMaxInt);
 }
 
 __device__ __forceinline__ void cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) noexcept {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr));
+    strassen::ptx::cp_async_cg_16(smem_addr, gmem_ptr);
 }
 
 __device__ __forceinline__ void cp_async_commit() noexcept {
-    asm volatile("cp.async.commit_group;\n" ::);
+    strassen::ptx::cp_async_commit_group();
 }
 
 __device__ __forceinline__ void cp_async_wait_all() noexcept {
-    asm volatile("cp.async.wait_group 0;\n" ::);
+    strassen::ptx::cp_async_wait_group<0>();
 }
 
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) noexcept {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4(r0, r1, r2, r3, smem_addr);
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) noexcept {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4_trans(r0, r1, r2, r3, smem_addr);
 }
 
 // Full-rate (419 TFLOP/s on RTX 5090 / 330 TFLOP/s on RTX 4090) FP16-accum Tensor Core MMA.
@@ -96,17 +92,11 @@ __device__ __forceinline__ void mma_m16n8k16_f16_f16(
     uint32_t& d0, uint32_t& d1,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) noexcept {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
-        : "+r"(d0), "+r"(d1)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k16_f16_f16(d0, d1, a0, a1, a2, a3, b0, b1);
 }
 
 [[nodiscard]] __device__ __forceinline__ float fast_exp2_f32(float x) noexcept {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return strassen::ptx::ex2_approx_ftz_f32(x);
 }
 
 [[nodiscard]] __device__ __forceinline__ float warp_reduce_max(float v) noexcept {

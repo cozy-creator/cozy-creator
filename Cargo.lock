@@ -135,6 +135,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.1",
+ "strassen-kernels",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
@@ -4636,10 +4637,15 @@ version = "0.29.0-dev"
 dependencies = [
  "libloading 0.9.0",
  "serde",
+ "strassen-kernels-codegen",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
+
+[[package]]
+name = "strassen-kernels-codegen"
+version = "0.1.0"
 
 [[package]]
 name = "strassen-media"
@@ -4808,6 +4814,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "strassen-kernels",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

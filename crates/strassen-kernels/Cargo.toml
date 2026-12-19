@@ -25,6 +25,9 @@ tracing.workspace = true
 
 libloading = { workspace = true, optional = true }
 
+[build-dependencies]
+strassen-kernels-codegen = { path = "codegen" }
+
 [dev-dependencies]
 tempfile.workspace = true
 

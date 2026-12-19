@@ -1,36 +1,336 @@
-//! What a header holds, as the lane rule's table reads it (`spec/selection.json`: kinds and their
-//! families). The Hub vendors the table byte for byte and picks a release's lane for a machine's
-//! hardware with it; here it names a commit's precision family and how GPUs are named.
-use std::{collections::BTreeMap, sync::LazyLock};
+//! What a header holds (tensor kinds and precision families) and CUDA SM hardware predicates
+//! derived directly from [`strassen_kernels::catalog::ARCH_SPECS`].
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+use strassen_kernels::catalog::{ARCH_SPECS, ArchSpec, SmArch};
 
 use crate::format::{Body, Dtype, Header};
 
-/// `spec/selection.json`, the parts read here. Unknown fields are ignored.
-#[derive(Deserialize)]
-struct Table {
-    kinds: Vec<Kind>,
-    families: BTreeMap<String, Family>,
+enum KindMatch {
+    Exact(&'static str),
+    Prefix(&'static str),
 }
 
-/// A kind (`kind` exactly, or any starting with `prefix`) and its family.
-#[derive(Deserialize)]
-struct Kind {
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    prefix: String,
-    family: String,
-}
+/// Canonical kind -> precision family mapping (rule 1).
+const KINDS: &[(KindMatch, &str)] = &[
+    (KindMatch::Exact("BF16"), "bf16"),
+    (KindMatch::Exact("F16"), "fp16"),
+    (KindMatch::Exact("F32"), "f32"),
+    (KindMatch::Prefix("int8."), "int8"),
+    (KindMatch::Prefix("fp8."), "fp8"),
+    (KindMatch::Exact("nvfp4"), "nvfp4"),
+    (KindMatch::Exact("mxfp4"), "mxfp4"),
+    (KindMatch::Prefix("int4."), "int4"),
+    (KindMatch::Exact("w4a8.convrot"), "w4a8"),
+    (KindMatch::Exact("svdq.nvfp4"), "svdq-nvfp4"),
+    (KindMatch::Exact("ggml.q8_0"), "q8_0"),
+    (KindMatch::Exact("ggml.q6_k"), "q6_k"),
+    (KindMatch::Exact("ggml.q5_k"), "q5_k"),
+    (KindMatch::Exact("ggml.q5_1"), "q5_k"),
+    (KindMatch::Exact("ggml.q5_0"), "q5_k"),
+    (KindMatch::Exact("ggml.q4_k"), "q4_k"),
+    (KindMatch::Exact("ggml.q4_1"), "q4_k"),
+    (KindMatch::Exact("ggml.q4_0"), "q4_k"),
+    (KindMatch::Exact("ggml.q3_k"), "q4_k"),
+    (KindMatch::Exact("ggml.q2_k"), "q4_k"),
+    (KindMatch::Exact("ggml.q2_0"), "q4_k"),
+    (KindMatch::Exact("ggml.q1_0"), "q4_k"),
+    (KindMatch::Exact("ggml.mxfp4"), "ggml-fp4"),
+    (KindMatch::Exact("ggml.nvfp4"), "ggml-fp4"),
+];
 
-#[derive(Deserialize)]
-struct Family {
+struct FamilySpec {
+    name: &'static str,
     bits: u32,
+    needs: Option<&'static str>,
+    compute: Option<(Option<&'static str>, u32)>,
+    rank: Option<&'static str>,
 }
 
-static TABLE: LazyLock<Table> =
-    LazyLock::new(|| serde_json::from_str(include_str!("../spec/selection.json")).expect("spec/selection.json is the rule's table"));
+/// Canonical precision family table (rule 1): single source of truth for both TensorFS
+/// `Profile::of` / `cuda_supports_family` and the emitted Hub `spec/selection.json`.
+const FAMILY_SPECS: &[FamilySpec] = &[
+    FamilySpec { name: "bf16", bits: 16, needs: None, compute: None, rank: None },
+    FamilySpec { name: "fp16", bits: 16, needs: None, compute: None, rank: None },
+    FamilySpec { name: "f32", bits: 16, needs: None, compute: None, rank: Some("after") },
+    FamilySpec { name: "int8", bits: 8, needs: Some("int8"), compute: Some((None, 8)), rank: None },
+    FamilySpec { name: "fp8", bits: 8, needs: Some("mma"), compute: Some((Some("fp8"), 8)), rank: None },
+    FamilySpec { name: "nvfp4", bits: 4, needs: Some("mma"), compute: Some((Some("fp4"), 4)), rank: None },
+    FamilySpec { name: "mxfp4", bits: 4, needs: Some("mma"), compute: Some((Some("fp4"), 4)), rank: Some("nvfp4") },
+    FamilySpec { name: "int4", bits: 4, needs: Some("mma"), compute: None, rank: Some("nvfp4") },
+    FamilySpec { name: "w4a8", bits: 4, needs: Some("int8"), compute: Some((None, 8)), rank: None },
+    FamilySpec { name: "svdq-nvfp4", bits: 4, needs: Some("mma"), compute: Some((Some("fp4"), 4)), rank: None },
+    FamilySpec { name: "q8_0", bits: 8, needs: None, compute: Some((None, 8)), rank: None },
+    FamilySpec { name: "q6_k", bits: 6, needs: None, compute: Some((None, 8)), rank: Some("q8_0") },
+    FamilySpec { name: "q5_k", bits: 5, needs: None, compute: Some((None, 8)), rank: Some("q4_k") },
+    FamilySpec { name: "q4_k", bits: 4, needs: None, compute: Some((None, 8)), rank: None },
+    FamilySpec { name: "ggml-fp4", bits: 4, needs: None, compute: Some((None, 8)), rank: Some("q4_k") },
+];
+
+struct OrderSpec {
+    bits: Option<u32>,
+    decode: bool,
+    when: Option<&'static str>,
+    lanes: &'static [&'static str],
+}
+
+const SELECTION_ORDER: &[OrderSpec] = &[
+    OrderSpec { bits: Some(4), decode: true, when: None, lanes: &["q4_k", "nvfp4", "svdq-nvfp4", "w4a8", "q8_0", "int8", "fp8"] },
+    OrderSpec { bits: Some(4), decode: false, when: Some("fp4"), lanes: &["svdq-nvfp4", "nvfp4", "w4a8", "q4_k", "q8_0", "int8", "fp8"] },
+    OrderSpec { bits: Some(4), decode: false, when: None, lanes: &["w4a8", "nvfp4", "svdq-nvfp4", "q4_k", "q8_0", "int8", "fp8"] },
+    OrderSpec { bits: Some(8), decode: false, when: None, lanes: &["q8_0", "int8", "fp8"] },
+    OrderSpec { bits: Some(16), decode: false, when: None, lanes: &[] },
+];
+
+const SELECTION_PLAIN: &[OrderSpec] = &[
+    OrderSpec { bits: None, decode: false, when: Some("bf16"), lanes: &["bf16", "fp16"] },
+    OrderSpec { bits: None, decode: false, when: None, lanes: &["fp16", "bf16"] },
+];
+
+/// Canonical sorted encoding schemes published in `spec/selection.json`, grouped for readability.
+const SELECTION_SCHEME_ROWS: &[&[&str]] = &[
+    &["awq.int4", "bnb.fp4", "bnb.int8", "bnb.nf4", "comfy.asym_w4a8_int8", "comfy.w6a8_int8"],
+    &["ct.int1", "ct.int2", "ct.int3", "ct.int4", "ct.int5", "ct.int6", "ct.int7", "ct.int8"],
+    &["fp8.blockwise", "fp8.columnwise", "fp8.rowwise", "fp8.tensorwise"],
+    &["ggml.mxfp4", "ggml.nvfp4", "ggml.q1_0", "ggml.q2_0", "ggml.q2_k", "ggml.q3_k", "ggml.q4_0", "ggml.q4_1"],
+    &["ggml.q4_k", "ggml.q5_0", "ggml.q5_1", "ggml.q5_k", "ggml.q6_k", "ggml.q8_0"],
+    &["gptq.int2", "gptq.int3", "gptq.int4", "gptq.int8"],
+    &["int4.convrot", "int8.columnwise", "int8.convrot", "int8.rowwise", "int8.tensorwise"],
+    &["mxfp4", "mxfp8", "nvfp4", "svdq.nvfp4", "w4a8.convrot"],
+];
+
+/// Parses a CUDA compute capability string (`"8.0"`, `"8.9"`, `"10.3a"`, `"sm90"`, `"sm_120"`)
+/// into its numeric SM code (`major * 10 + minor`), returning `None` for non-CUDA identifiers.
+fn parse_cuda_sm_code(compute_cap: &str) -> Option<u32> {
+    let trimmed = compute_cap.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.starts_with("apple") {
+        return None;
+    }
+    if let Some((maj_raw, min_raw)) = trimmed.split_once('.') {
+        if maj_raw.is_empty() || !maj_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let digit_len = min_raw.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            return None;
+        }
+        let suffix = &min_raw[digit_len..];
+        if suffix.len() > 1
+            || (!suffix.is_empty() && !suffix.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return None;
+        }
+        let major: u32 = maj_raw.parse().ok()?;
+        let minor: u32 = min_raw[..digit_len].parse().ok()?;
+        if major == 0 || minor > 9 {
+            return None;
+        }
+        return major.checked_mul(10)?.checked_add(minor);
+    }
+    let rest = trimmed
+        .strip_prefix("sm_")
+        .or_else(|| trimmed.strip_prefix("sm"))
+        .unwrap_or(&trimmed);
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(2..=3).contains(&digit_len) {
+        return None;
+    }
+    let suffix = &rest[digit_len..];
+    if suffix.len() > 1 || (!suffix.is_empty() && !suffix.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+    rest[..digit_len].parse().ok()
+}
+
+/// Looks up the declarative [`ArchSpec`] in [`ARCH_SPECS`] for a CUDA compute capability string.
+pub fn cuda_arch_spec(compute_cap: &str) -> Option<&'static ArchSpec> {
+    let code = parse_cuda_sm_code(compute_cap)?;
+    SmArch::from_sm_code(code).map(SmArch::spec)
+}
+
+/// Returns `true` if `compute_cap` is a supported CUDA SM80+ MMA target in [`ARCH_SPECS`].
+pub fn cuda_supports_mma(compute_cap: &str) -> bool {
+    cuda_arch_spec(compute_cap).is_some()
+}
+
+/// Returns `true` if `compute_cap` has hardware INT8 Tensor Cores in [`ARCH_SPECS`]
+/// (`sm_80..sm_121`, excluding B300 `sm_103`).
+pub fn cuda_supports_int8(compute_cap: &str) -> bool {
+    cuda_arch_spec(compute_cap).is_some_and(|spec| spec.has_int8_tc)
+}
+
+/// Returns `true` if `compute_cap` has hardware FP8 Tensor Cores in [`ARCH_SPECS`] (`sm_89+`).
+pub fn cuda_supports_fp8(compute_cap: &str) -> bool {
+    cuda_arch_spec(compute_cap).is_some_and(|spec| spec.has_fp8_tc)
+}
+
+/// Returns `true` if `compute_cap` has hardware NVFP4 Tensor Cores in [`ARCH_SPECS`] (`sm_100+`).
+pub fn cuda_supports_fp4(compute_cap: &str) -> bool {
+    cuda_arch_spec(compute_cap).is_some_and(|spec| spec.has_nvfp4_tc)
+}
+
+/// Returns `true` if `compute_cap` supports native BF16 execution in [`ARCH_SPECS`] (`sm_80+`).
+pub fn cuda_supports_bf16(compute_cap: &str) -> bool {
+    cuda_arch_spec(compute_cap).is_some_and(|spec| spec.sm_code >= 80)
+}
+
+/// Returns `true` if a CUDA GPU with `compute_cap` can execute `family` according to [`ARCH_SPECS`].
+pub fn cuda_supports_family(family: &str, compute_cap: &str) -> bool {
+    let Some(spec) = FAMILY_SPECS.iter().find(|f| f.name == family) else {
+        return false;
+    };
+    match spec.needs {
+        Some("int8") => cuda_supports_int8(compute_cap),
+        Some("mma") => cuda_supports_mma(compute_cap),
+        Some("fp8") => cuda_supports_fp8(compute_cap),
+        Some("fp4") => cuda_supports_fp4(compute_cap),
+        Some("bf16") => cuda_supports_bf16(compute_cap),
+        None => true,
+        Some(_) => false,
+    }
+}
+
+/// All CUDA SM specs declared in [`ARCH_SPECS`].
+pub const fn cuda_arch_specs() -> &'static [ArchSpec] {
+    &ARCH_SPECS
+}
+
+fn format_sm_cc(sm_code: u32) -> String {
+    format!("{}.{}", sm_code / 10, sm_code % 10)
+}
+
+fn derive_cuda_feature_from_arch_specs(pred: impl Fn(&ArchSpec) -> bool) -> (String, Vec<String>) {
+    let mut codes: Vec<(u32, bool)> = ARCH_SPECS.iter().map(|s| (s.sm_code, pred(s))).collect();
+    codes.sort_by_key(|&(code, _)| code);
+    let min_sm = codes
+        .iter()
+        .find_map(|&(code, supported)| supported.then_some(code))
+        .expect("ARCH_SPECS must contain at least one SM supporting each selection feature");
+    let except = codes
+        .into_iter()
+        .filter(|&(code, supported)| code >= min_sm && !supported)
+        .map(|(code, _)| format_sm_cc(code))
+        .collect();
+    (format_sm_cc(min_sm), except)
+}
+
+fn write_cuda_feature(
+    out: &mut String,
+    name: &str,
+    min: &str,
+    except: &[String],
+    unread: bool,
+    cpu: bool,
+    comma: bool,
+) {
+    let mut parts = vec![format!("\"min\": \"{min}\"")];
+    if !except.is_empty() {
+        let ex: Vec<String> = except.iter().map(|e| format!("\"{e}\"")).collect();
+        parts.push(format!("\"except\": [{}]", ex.join(", ")));
+    }
+    if unread {
+        parts.push("\"unread\": true".to_string());
+    }
+    if cpu {
+        parts.push("\"cpu\": true".to_string());
+    }
+    let sep = if comma { "," } else { "" };
+    writeln!(out, "  \"{name}\": {{{}}}{sep}", parts.join(", ")).unwrap();
+}
+
+/// Deterministically emit `crates/tensorfs/spec/selection.json` from [`ARCH_SPECS`] and the
+/// canonical `KINDS` / `FAMILY_SPECS` tables so [`ARCH_SPECS`] remains the single source of truth
+/// while TensorHub's `scripts/selection.sh` continues vendoring `spec/selection.json` byte for byte.
+pub fn render_selection_json() -> String {
+    let (mma_min, mma_except) = derive_cuda_feature_from_arch_specs(|s| s.sm_code >= 80);
+    let (int8_min, int8_except) = derive_cuda_feature_from_arch_specs(|s| s.has_int8_tc);
+    let (fp8_min, fp8_except) = derive_cuda_feature_from_arch_specs(|s| s.has_fp8_tc);
+    let (fp4_min, fp4_except) = derive_cuda_feature_from_arch_specs(|s| s.has_nvfp4_tc);
+    let (bf16_min, bf16_except) = derive_cuda_feature_from_arch_specs(|s| s.sm_code >= 80);
+
+    let mut out = String::with_capacity(4096);
+    writeln!(out, "{{").unwrap();
+    writeln!(out, " \"rule\": 1,").unwrap();
+    writeln!(out, " \"features\": {{").unwrap();
+    write_cuda_feature(&mut out, "mma", &mma_min, &mma_except, false, false, true);
+    write_cuda_feature(&mut out, "int8", &int8_min, &int8_except, false, false, true);
+    write_cuda_feature(&mut out, "fp8", &fp8_min, &fp8_except, false, false, true);
+    write_cuda_feature(&mut out, "fp4", &fp4_min, &fp4_except, false, false, true);
+    write_cuda_feature(&mut out, "bf16", &bf16_min, &bf16_except, true, true, true);
+    writeln!(out, "  \"apple\": {{\"prefix\": \"apple\"}}").unwrap();
+    writeln!(out, " }},").unwrap();
+
+    writeln!(out, " \"kinds\": [").unwrap();
+    for (idx, (matcher, fam)) in KINDS.iter().enumerate() {
+        let comma = if idx + 1 < KINDS.len() { "," } else { "" };
+        match matcher {
+            KindMatch::Exact(k) => {
+                writeln!(out, "  {{\"kind\": \"{k}\", \"family\": \"{fam}\"}}{comma}").unwrap();
+            }
+            KindMatch::Prefix(p) => {
+                writeln!(out, "  {{\"prefix\": \"{p}\", \"family\": \"{fam}\"}}{comma}").unwrap();
+            }
+        }
+    }
+    writeln!(out, " ],").unwrap();
+
+    writeln!(out, " \"families\": {{").unwrap();
+    for (idx, f) in FAMILY_SPECS.iter().enumerate() {
+        let comma = if idx + 1 < FAMILY_SPECS.len() { "," } else { "" };
+        let mut parts = vec![format!("\"bits\": {}", f.bits)];
+        if let Some(needs) = f.needs {
+            parts.push(format!("\"needs\": \"{needs}\""));
+        }
+        if let Some((when, width)) = f.compute {
+            let entry = match when {
+                Some(w) => format!("{{\"when\": \"{w}\", \"width\": {width}}}"),
+                None => format!("{{\"width\": {width}}}"),
+            };
+            parts.push(format!("\"compute\": [{entry}]"));
+        }
+        if let Some(rank) = f.rank {
+            parts.push(format!("\"rank\": \"{rank}\""));
+        }
+        writeln!(out, "  \"{}\": {{{}}}{comma}", f.name, parts.join(", ")).unwrap();
+    }
+    writeln!(out, " }},").unwrap();
+
+    let emit_order_rows = |out: &mut String, key: &str, rows: &[OrderSpec]| {
+        writeln!(out, " \"{key}\": [").unwrap();
+        for (idx, row) in rows.iter().enumerate() {
+            let comma = if idx + 1 < rows.len() { "," } else { "" };
+            let mut parts = Vec::new();
+            if let Some(b) = row.bits {
+                parts.push(format!("\"bits\": {b}"));
+            }
+            if row.decode {
+                parts.push("\"decode\": true".to_string());
+            }
+            if let Some(w) = row.when {
+                parts.push(format!("\"when\": \"{w}\""));
+            }
+            let lanes: Vec<String> = row.lanes.iter().map(|l| format!("\"{l}\"")).collect();
+            parts.push(format!("\"lanes\": [{}]", lanes.join(", ")));
+            writeln!(out, "  {{{}}}{comma}", parts.join(", ")).unwrap();
+        }
+        writeln!(out, " ],").unwrap();
+    };
+    emit_order_rows(&mut out, "order", SELECTION_ORDER);
+    emit_order_rows(&mut out, "plain", SELECTION_PLAIN);
+
+    writeln!(out, " \"schemes\": [").unwrap();
+    for (idx, row) in SELECTION_SCHEME_ROWS.iter().enumerate() {
+        let comma = if idx + 1 < SELECTION_SCHEME_ROWS.len() { "," } else { "" };
+        let quoted: Vec<String> = row.iter().map(|s| format!("\"{s}\"")).collect();
+        writeln!(out, "  {}{comma}", quoted.join(", ")).unwrap();
+    }
+    writeln!(out, " ]").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
 
 /// GPUs by name: `sm90`, `sm86+sm89`, `apple9`, or `no GPU`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -109,15 +409,24 @@ impl Profile {
     }
 }
 
-/// A family's weight width (16, 8, 6, 5 or 4; the table's `families`), 0 for one it does not name.
+/// A family's weight width (16, 8, 6, 5 or 4; the table's `FAMILY_SPECS`), 0 for one it does not name.
 pub fn bits(family: &str) -> u32 {
-    TABLE.families.get(family).map_or(0, |f| f.bits)
+    FAMILY_SPECS
+        .iter()
+        .find_map(|spec| (spec.name == family).then_some(spec.bits))
+        .unwrap_or(0)
 }
 
-/// A kind's family and width (the table's `kinds`); `("", 0)` outside it.
+/// A kind's family and width (the table's `KINDS`); `("", 0)` outside it.
 fn family(kind: &str) -> (&'static str, u32) {
-    let found = TABLE.kinds.iter().find(|k| !k.kind.is_empty() && k.kind == kind || !k.prefix.is_empty() && kind.starts_with(&k.prefix));
-    found.map_or(("", 0), |k| (k.family.as_str(), TABLE.families.get(&k.family).map_or(0, |f| f.bits)))
+    let found = KINDS.iter().find_map(|(matcher, fam)| {
+        let matched = match matcher {
+            KindMatch::Exact(name) => *name == kind,
+            KindMatch::Prefix(prefix) => kind.starts_with(prefix),
+        };
+        matched.then_some(*fam)
+    });
+    found.map_or(("", 0), |fam| (fam, bits(fam)))
 }
 
 #[cfg(test)]
@@ -125,7 +434,11 @@ mod tests {
     use crate::format::{Body, Component, Dtype, Header, Location, ObjectRef, Part, Tensor};
     use crate::format::decode::ggml::Type as GgmlType;
 
-    use super::{Profile, bits, family, is_cpu_resident_tensor};
+    use super::{
+        Profile, bits, cuda_arch_specs, cuda_supports_bf16, cuda_supports_family,
+        cuda_supports_fp4, cuda_supports_fp8, cuda_supports_int8, cuda_supports_mma, family,
+        is_cpu_resident_tensor, render_selection_json,
+    };
 
     fn chunk() -> ObjectRef {
         ObjectRef { sha256: "0".repeat(64), length: 1 << 20 }
@@ -179,33 +492,84 @@ mod tests {
 
     #[test]
     fn selection_rule_1_maps_all_ggml_schemes_and_families() {
-        let raw: serde_json::Value =
-            serde_json::from_str(include_str!("../spec/selection.json")).expect("valid selection.json");
-        assert_eq!(raw["rule"], 1);
-        for kind in raw["kinds"].as_array().expect("kinds array") {
-            assert!(
-                kind.get("since").is_none(),
-                "selection.json rule 1 must not carry stale `since` fields (xs-250): {kind}"
-            );
-        }
-
+        assert_eq!(bits("bf16"), 16);
+        assert_eq!(bits("fp16"), 16);
+        assert_eq!(bits("f32"), 16);
+        assert_eq!(bits("int8"), 8);
+        assert_eq!(bits("fp8"), 8);
+        assert_eq!(bits("nvfp4"), 4);
+        assert_eq!(bits("mxfp4"), 4);
+        assert_eq!(bits("int4"), 4);
+        assert_eq!(bits("w4a8"), 4);
+        assert_eq!(bits("svdq-nvfp4"), 4);
         assert_eq!(bits("q8_0"), 8);
         assert_eq!(bits("q6_k"), 6);
         assert_eq!(bits("q5_k"), 5);
         assert_eq!(bits("q4_k"), 4);
         assert_eq!(bits("ggml-fp4"), 4);
+        assert_eq!(bits("unknown"), 0);
 
-        let ggml_schemes: Vec<&str> = raw["schemes"]
-            .as_array()
-            .expect("schemes array")
-            .iter()
-            .filter_map(|v| v.as_str())
-            .filter(|s| s.starts_with("ggml."))
-            .collect();
+        let ggml_schemes = [
+            "ggml.mxfp4", "ggml.nvfp4", "ggml.q1_0", "ggml.q2_0", "ggml.q2_k", "ggml.q3_k",
+            "ggml.q4_0", "ggml.q4_1", "ggml.q4_k", "ggml.q5_0", "ggml.q5_1", "ggml.q5_k",
+            "ggml.q6_k", "ggml.q8_0",
+        ];
         assert_eq!(ggml_schemes.len(), 14);
         for scheme in ggml_schemes {
             let (fam, width) = family(scheme);
-            assert!(!fam.is_empty() && width > 0, "{scheme} must map to a family in selection.json");
+            assert!(!fam.is_empty() && width > 0, "{scheme} must map to a precision family");
+        }
+    }
+
+    #[test]
+    fn cuda_sm_predicates_derive_from_arch_specs() {
+        assert_eq!(cuda_arch_specs().len(), 8);
+
+        // Ampere 8.0 / 8.6: MMA + INT8 + BF16, no FP8/FP4.
+        for cap in ["8.0", "8.6", "sm80", "sm_86"] {
+            assert!(cuda_supports_mma(cap), "{cap}");
+            assert!(cuda_supports_int8(cap), "{cap}");
+            assert!(cuda_supports_bf16(cap), "{cap}");
+            assert!(!cuda_supports_fp8(cap), "{cap}");
+            assert!(!cuda_supports_fp4(cap), "{cap}");
+            assert!(cuda_supports_family("int8", cap), "{cap}");
+            assert!(cuda_supports_family("w4a8", cap), "{cap}");
+        }
+
+        // Ada 8.9 & Hopper 9.0: MMA + INT8 + FP8, no FP4.
+        for cap in ["8.9", "9.0", "9.0a"] {
+            assert!(cuda_supports_mma(cap), "{cap}");
+            assert!(cuda_supports_int8(cap), "{cap}");
+            assert!(cuda_supports_fp8(cap), "{cap}");
+            assert!(!cuda_supports_fp4(cap), "{cap}");
+        }
+
+        // Blackwell B200 10.0 & consumer 12.0/12.1: MMA + INT8 + FP8 + FP4.
+        for cap in ["10.0", "10.0a", "12.0", "12.1"] {
+            assert!(cuda_supports_mma(cap), "{cap}");
+            assert!(cuda_supports_int8(cap), "{cap}");
+            assert!(cuda_supports_fp8(cap), "{cap}");
+            assert!(cuda_supports_fp4(cap), "{cap}");
+        }
+
+        // Blackwell B300 10.3: lacks INT8 Tensor Cores, has FP8 + FP4.
+        for cap in ["10.3", "10.3a", "sm103"] {
+            assert!(cuda_supports_mma(cap), "{cap}");
+            assert!(!cuda_supports_int8(cap), "{cap}");
+            assert!(cuda_supports_fp8(cap), "{cap}");
+            assert!(cuda_supports_fp4(cap), "{cap}");
+            assert!(!cuda_supports_family("int8", cap), "{cap}");
+            assert!(!cuda_supports_family("w4a8", cap), "{cap}");
+            assert!(cuda_supports_family("fp8", cap), "{cap}");
+            assert!(cuda_supports_family("nvfp4", cap), "{cap}");
+        }
+
+        // Non-CUDA or pre-SM80 targets.
+        for cap in ["apple9", "", "7.5"] {
+            assert!(!cuda_supports_mma(cap), "{cap}");
+            assert!(!cuda_supports_int8(cap), "{cap}");
+            assert!(!cuda_supports_fp8(cap), "{cap}");
+            assert!(!cuda_supports_fp4(cap), "{cap}");
         }
     }
 
@@ -284,5 +648,23 @@ mod tests {
         assert_eq!(profile.bits, 4);
         assert_eq!(profile.gpu_bytes, expected_gpu);
         assert_eq!(profile.bytes, expected_gpu + expected_ple);
+    }
+
+    #[test]
+    fn committed_selection_json_matches_arch_specs_byte_for_byte() {
+        let generated = render_selection_json();
+        let committed = include_str!("../spec/selection.json");
+        assert_eq!(
+            committed, generated,
+            "crates/tensorfs/spec/selection.json drifted from ARCH_SPECS / precision.rs; regenerate with render_selection_json()"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&generated).expect("generated selection.json must be valid JSON");
+        assert_eq!(parsed["rule"], 1);
+        assert_eq!(parsed["features"]["mma"]["min"], "8.0");
+        assert_eq!(parsed["features"]["int8"]["min"], "8.0");
+        assert_eq!(parsed["features"]["int8"]["except"], serde_json::json!(["10.3"]));
+        assert_eq!(parsed["features"]["fp8"]["min"], "8.9");
+        assert_eq!(parsed["features"]["fp4"]["min"], "10.0");
     }
 }

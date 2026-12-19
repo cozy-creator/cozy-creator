@@ -136,6 +136,8 @@ jobs:
         run: scripts/memory-safety.sh
       - if: steps.scope.outputs.run == 'true'
         run: scripts/ci/check-no-raw-cuda-alloc.sh
+      - if: steps.scope.outputs.run == 'true'
+        run: scripts/check-ptx-isolation.sh
       # cl-1063: Linux sends a parent-death signal when the thread that forked the child ends, not the process. Only
       # platform::process::die_with_parent (linux.rs, called in a single-threaded fork) arms one.
       - if: steps.scope.outputs.run == 'true'

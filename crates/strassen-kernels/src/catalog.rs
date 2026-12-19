@@ -12,7 +12,7 @@
 //!   `gemm_fp8_gated_residual_tma.cu`), `w4a8.convrot` (`gemm_w4a8_mma.cu`), `svdq.nvfp4`
 //!   (`svdquant.cu`), `nvfp4` (`gemm_nvfp4.cu`, `gemm_nvfp4_tcgen05.cu`), MoE grouped GEMM
 //!   (`moe.cu`), and fused activation-quantization prologues (`gemm_int8.h`).
-//! - Attention (`csrc/shims/cudnn.cu`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
+//! - Attention (`csrc/shims/cudnn_fe.cpp`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
 //!   (`flash_attention.cu`, `flash_attention_fp16acc.cu`), `mma.sync` INT8 dense & block-sparse
 //!   (`attention_int8_mma.cu`), Hopper `sm_90a` WGMMA INT8+FP8 (`attention_int8_fp8_wgmma.cu`),
 //!   Blackwell `sm_100a`/`sm_103a` `tcgen05` FP8 (`attention_fp8_tcgen05.cu`), and 3D window /
@@ -36,7 +36,7 @@ pub const TARGET_BUNDLE_FOOTPRINT_MAX_MIB: u64 = 250;
 pub const TARGET_PER_SM_SIDECAR_MIN_MIB: u64 = 40;
 pub const TARGET_PER_SM_SIDECAR_MAX_MIB: u64 = 60;
 
-/// Supported NVIDIA SM target families compiled by `crates/strassen-kernels/scripts/build_sidecar.{sh,ps1}`.
+/// Supported NVIDIA SM target families compiled by `crates/strassen-kernels/CMakeLists.txt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SmArch {
@@ -116,6 +116,10 @@ pub struct ArchSpec {
     pub has_tcgen05: bool,
 
     // Linear / Quantization strategies
+    /// Ordered preference list for `--lane auto` (`SmArch::preferred_auto_lane`), eliminating
+    /// any contradiction between hardware peak lane and runtime auto-lane fallback.
+    pub auto_lane_priority: &'static [QuantLane],
+    /// Top-throughput hardware quantization lane for `strassen::ops::recommended_quant_lane`.
     pub default_quant_lane: QuantLane,
     pub prefers_tma_int8: bool,
     pub int8_gemm_strategy: Int8GemmStrategy,
@@ -141,52 +145,10 @@ pub struct ArchSpec {
 impl ArchSpec {
     /// Canonical required C-ABI symbols exported by the per-SM sidecar library for `(self, is_windows)`.
     ///
-    /// Mirrors `.github/workflows/strassen-publish.yaml` (`nm` on Linux, `dumpbin /EXPORTS` on Windows).
+    /// Derived directly from `crates/strassen-kernels/kernels.toml` predicates (`cr-403`),
+    /// matching the generated `required_symbols.cmake` verified by CI.
     pub fn required_sidecar_symbols(self, is_windows: bool) -> Vec<&'static str> {
-        let mut syms = vec![
-            "quantize_int8_hadamard",
-            "quantize_fp8_rowwise",
-            "gemv_int8_hadamard",
-            "window_attention_3d",
-            "neighborhood_attention_3d",
-            "ck_adaln_layer_norm_bf16",
-            "ck_adaln_rms_norm_bf16",
-            "group_norm_silu_pad3d_workspace_bytes",
-            "group_norm_stats_3d",
-            "group_norm_silu_pad3d",
-            "ck_conv3d_fp16",
-        ];
-        if self.has_int8_tc {
-            syms.extend_from_slice(&[
-                "gemm_int8_mma",
-                "ck_gemm_int8_mma",
-                "gemm_w4a8_mma",
-                "conv3d_int8_mma",
-                "block_sparse_attention_workspace_bytes",
-                "block_sparse_attention_int8_mma",
-                "attention_int8_mma",
-                "ck_block_sparse_attention_int8_mma",
-                "ck_attention_int8_mma",
-            ]);
-        }
-        if !is_windows && self.prefers_tma_int8 {
-            syms.push("gemm_int8_tma");
-        }
-        if matches!(
-            self.fp8_gemm_strategy,
-            Fp8GemmStrategy::WgmmaHybridCublasLt { .. }
-                | Fp8GemmStrategy::Tcgen05
-                | Fp8GemmStrategy::MmaSyncSm120
-        ) {
-            syms.push("gemm_fp8_tma");
-        }
-        if self.has_nvfp4_tc {
-            syms.push("gemm_nvfp4");
-        }
-        if matches!(self.nvfp4_strategy, Nvfp4Strategy::MmaSyncBlockScaled) {
-            syms.extend_from_slice(&["svdquant_quantize", "svdquant_gemm"]);
-        }
-        syms
+        crate::abi::required_sidecar_symbols_for(self.arch, is_windows)
     }
 }
 
@@ -204,6 +166,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: false,
         has_wgmma: false,
         has_tcgen05: false,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::Int8ConvRot,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
@@ -227,6 +190,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: false,
         has_wgmma: false,
         has_tcgen05: false,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::Int8ConvRot,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
@@ -250,6 +214,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: false,
         has_wgmma: false,
         has_tcgen05: false,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::Int8ConvRot,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
@@ -273,6 +238,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: false,
         has_wgmma: true,
         has_tcgen05: false,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::Fp8Rowwise,
         prefers_tma_int8: true,
         int8_gemm_strategy: Int8GemmStrategy::TmaWgmma,
@@ -299,6 +265,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: true,
         has_wgmma: false,
         has_tcgen05: true,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::Fp8Rowwise,
         prefers_tma_int8: true,
         int8_gemm_strategy: Int8GemmStrategy::TmaTcgen05,
@@ -322,6 +289,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: true,
         has_wgmma: false,
         has_tcgen05: true,
+        auto_lane_priority: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
         default_quant_lane: QuantLane::Fp8Rowwise,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::Unsupported,
@@ -345,6 +313,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: true,
         has_wgmma: false,
         has_tcgen05: false,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::SvdqNvfp4,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
@@ -368,6 +337,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_nvfp4_tc: true,
         has_wgmma: false,
         has_tcgen05: false,
+        auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
         default_quant_lane: QuantLane::SvdqNvfp4,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
@@ -414,6 +384,22 @@ const _: () = {
             ));
         }
         assert!(!(spec.has_wgmma && spec.has_tcgen05));
+        assert!(!spec.auto_lane_priority.is_empty());
+        assert!(matches!(
+            spec.auto_lane_priority[spec.auto_lane_priority.len() - 1],
+            QuantLane::Bf16
+        ));
+        let mut j = 0;
+        while j < spec.auto_lane_priority.len() {
+            let lane = spec.auto_lane_priority[j];
+            if !spec.has_int8_tc {
+                assert!(!matches!(lane, QuantLane::Int8ConvRot));
+            }
+            if !spec.has_fp8_tc {
+                assert!(!matches!(lane, QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise));
+            }
+            j += 1;
+        }
         i += 1;
     }
 };
@@ -524,21 +510,21 @@ impl SmArch {
         self.spec().has_int8_tc
     }
 
-    /// Preferred default quantization lane for `--lane auto` on this GPU architecture.
-    ///
-    /// - `sm_103` (B300) lacks hardware INT8 Tensor Cores and uses `tcgen05` FP8 rowwise.
-    /// - `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`/`sm_121` use `int8.convrot` when
-    ///   INT8 kernels are available, otherwise dense `bf16`.
+    /// Preferred default quantization lane for `--lane auto` on this GPU architecture,
+    /// reading directly from [`ArchSpec::auto_lane_priority`] (zero contradiction with `ARCH_SPECS`).
     #[inline]
     pub const fn preferred_auto_lane(self, int8_available: bool) -> QuantLane {
-        let spec = self.spec();
-        if !spec.has_int8_tc {
-            spec.default_quant_lane
-        } else if int8_available {
-            QuantLane::Int8ConvRot
-        } else {
-            QuantLane::Bf16
+        let priority = self.spec().auto_lane_priority;
+        let mut i = 0;
+        while i < priority.len() {
+            let lane = priority[i];
+            match lane {
+                QuantLane::Int8ConvRot if !int8_available => {}
+                _ => return lane,
+            }
+            i += 1;
         }
+        QuantLane::Bf16
     }
 
     /// Canonical per-SM C-ABI sidecar shared library file name for an explicit target OS
@@ -1159,7 +1145,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
     KernelDescriptor {
         id: "attention_cudnn",
         category: KernelCategory::Attention,
-        csrc_files: &["csrc/shims/cudnn.cu", "csrc/custom/flash_attention.cu"],
+        csrc_files: &["csrc/shims/cudnn_fe.cpp", "csrc/custom/flash_attention.cu"],
         entrypoints: &["cudnn_sdpa_bf16", "flash_attention_d128"],
         supported_arches: ALL_ARCHES,
         lanes: &[
@@ -1859,13 +1845,16 @@ mod tests {
             assert!(win_syms.contains(&"ck_adaln_rms_norm_bf16"));
             assert!(linux_syms.contains(&"group_norm_silu_pad3d"));
             assert!(win_syms.contains(&"group_norm_silu_pad3d"));
-            assert!(linux_syms.contains(&"ck_conv3d_fp16"));
-            assert!(win_syms.contains(&"ck_conv3d_fp16"));
+            // cr-403 / audit-kernels.md: 0-caller dead kernels are omitted from required symbols.
+            assert!(!linux_syms.contains(&"ck_conv3d_fp16"));
+            assert!(!win_syms.contains(&"ck_conv3d_fp16"));
+            assert!(!linux_syms.contains(&"ck_gemm_int8_mma"));
+            assert!(!win_syms.contains(&"ck_gemm_int8_mma"));
+            assert!(!linux_syms.contains(&"gemm_nvfp4_tcgen05"));
+            assert!(!linux_syms.contains(&"flux2_vae_unpatchify_bf16"));
 
             if spec.has_int8_tc {
                 assert!(linux_syms.contains(&"gemm_int8_mma"));
-                assert!(linux_syms.contains(&"ck_gemm_int8_mma"));
-                assert!(win_syms.contains(&"ck_gemm_int8_mma"));
                 assert!(linux_syms.contains(&"block_sparse_attention_int8_mma"));
                 assert!(linux_syms.contains(&"attention_int8_mma"));
                 assert!(linux_syms.contains(&"ck_block_sparse_attention_int8_mma"));
@@ -1877,8 +1866,6 @@ mod tests {
                 assert!(win_syms.contains(&"ck_attention_int8_mma"));
             } else {
                 assert!(!linux_syms.contains(&"gemm_int8_mma"));
-                assert!(!linux_syms.contains(&"ck_gemm_int8_mma"));
-                assert!(!win_syms.contains(&"ck_gemm_int8_mma"));
                 assert!(!linux_syms.contains(&"gemm_w4a8_mma"));
                 assert!(!linux_syms.contains(&"conv3d_int8_mma"));
                 assert!(!linux_syms.contains(&"block_sparse_attention_int8_mma"));
@@ -1921,15 +1908,24 @@ mod tests {
             }
         }
 
-        // The publish workflow and installer consume these exact lists.
-        let expected = |csv: &str| csv.trim().split(',')
-            .map(|s| s.parse::<u32>().unwrap()).collect::<Vec<_>>();
-        let shipped = |ship: fn(&ArchSpec) -> bool| ARCH_SPECS.iter()
-            .filter(|s| ship(s)).map(|s| s.sm_code).collect::<Vec<_>>();
-        let linux = expected(include_str!("../linux-sm.txt"));
-        assert_eq!(shipped(|s| s.ship_linux_x86_64), linux);
-        assert_eq!(shipped(|s| s.ship_linux_aarch64), linux);
-        assert_eq!(shipped(|s| s.ship_windows_x86_64), expected(include_str!("../windows-sm.txt")));
+        // cr-403: `ARCH_SPECS` is the single source of truth for shipped SM matrices
+        // (retiring duplicated `linux-sm.txt` / `windows-sm.txt` files).
+        let shipped = |ship: fn(&ArchSpec) -> bool| {
+            ARCH_SPECS
+                .iter()
+                .filter(|s| ship(s))
+                .map(|s| s.sm_code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shipped(|s| s.ship_linux_x86_64),
+            vec![80, 86, 89, 90, 100, 103, 120, 121]
+        );
+        assert_eq!(
+            shipped(|s| s.ship_linux_aarch64),
+            vec![80, 86, 89, 90, 100, 103, 120, 121]
+        );
+        assert_eq!(shipped(|s| s.ship_windows_x86_64), vec![86, 89, 120]);
     }
 
     #[test]

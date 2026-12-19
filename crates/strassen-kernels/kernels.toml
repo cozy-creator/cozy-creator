@@ -1,0 +1,5893 @@
+# Single-source-of-truth C-ABI kernel specification for `crates/strassen-kernels/` (`cr-403`).
+#
+# Consumed by:
+# - `crates/strassen-kernels/build.rs` -> `$OUT_DIR/abi_generated.rs`
+# - `crates/strassen-kernels/codegen` CLI -> `kernel_table.hpp`, `kernel_table.cu`, `required_symbols.cmake`
+#
+# 0-caller dead slots kept for backwards compatibility (omitted from `required_symbol`):
+# - `gemm_nvfp4_tcgen05*` (dropped in cr-389)
+# - `ck_gemm_int8_mma`
+# - `ck_conv3d_fp16`
+# - `flux2_vae_unpatchify_bf16`
+
+schema_version = 1
+abi_version = 3
+
+# ============================================================================
+# C-ABI parameter structs
+# ============================================================================
+
+[[struct]]
+name = "CozyInt8Prologue"
+c_name = "cozy_int8::Prologue"
+default = true
+fields = [
+    ["scale", "*const c_void", "std::ptr::null()"],
+    ["shift", "*const c_void", "std::ptr::null()"],
+    ["scale_stride", "i64", "0"],
+    ["shift_stride", "i64", "0"],
+    ["rows_per_entry", "c_int", "1"],
+    ["norm", "c_int", "0"],
+    ["eps", "f32", "0.0"],
+    ["activation", "c_int", "0"],
+    ["up", "*const c_void", "std::ptr::null()"],
+]
+consts = [
+    ["NORM_NONE", "c_int", 0],
+    ["NORM_LAYER", "c_int", 1],
+    ["NORM_RMS", "c_int", 2],
+    ["ACT_NONE", "c_int", 0],
+    ["ACT_GELU", "c_int", 1],
+    ["ACT_GELU_TANH", "c_int", 2],
+    ["ACT_SITU", "c_int", 3],
+    ["ACT_SWIGLU", "c_int", 4],
+]
+
+[[struct]]
+name = "StrassenLoraBakeDelta"
+c_name = "StrassenLoraBakeDelta"
+default = true
+fields = [
+    ["up", "*const f32", "std::ptr::null()"],
+    ["down", "*const f32", "std::ptr::null()"],
+    ["rank", "i32", "0"],
+    ["alpha", "f32", "1.0"],
+    ["lokr_w1", "*const f32", "std::ptr::null()"],
+    ["lokr_w2", "*const f32", "std::ptr::null()"],
+    ["lokr_row_idx", "*const i32", "std::ptr::null()"],
+    ["lokr_w1_rows", "i32", "0"],
+    ["lokr_w1_cols", "i32", "0"],
+    ["lokr_w2_rows", "i32", "0"],
+    ["lokr_w2_cols", "i32", "0"],
+    ["lokr_scale", "f32", "1.0"],
+    ["dense_delta", "*const c_void", "std::ptr::null()"],
+    ["dense_delta_is_bf16", "i32", "0"],
+    ["dense_scale", "f32", "1.0"],
+    ["row_gain", "*const f32", "std::ptr::null()"],
+    ["rounding_mode", "i32", "Self::ROUND_FEEDBACK"],
+    ["grid_mode", "i32", "Self::GRID_REFIT"],
+    ["seed", "u32", "0"],
+]
+consts = [
+    ["ROUND_NEAREST", "i32", 0],
+    ["ROUND_FEEDBACK", "i32", 1],
+    ["ROUND_STOCHASTIC", "i32", 2],
+    ["GRID_REFIT", "i32", 0],
+    ["GRID_KEEP", "i32", 1],
+]
+
+[[struct]]
+name = "StrassenAttnDesc"
+c_name = "StrassenAttnDesc"
+default = false
+fields = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["lse_out", "*mut f32"],
+    ["prev_k_mean", "*const f32"],
+    ["next_k_mean", "*mut f32"],
+    ["batch", "i32"],
+    ["heads", "i32"],
+    ["seq_q", "i32"],
+    ["seq_k", "i32"],
+    ["head_dim", "i32"],
+    ["mode", "i32"],
+    ["q_start_row", "i32"],
+    ["sink_q_tokens", "i32"],
+    ["sink_k_tokens", "i32"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["tau", "f32"],
+]
+consts = [
+    ["MODE_INT8_DENSE", "i32", 0],
+    ["MODE_SOL_INT8", "i32", 1],
+    ["MODE_SAGE2_FP8", "i32", 2],
+    ["MODE_SOL_WGMMA", "i32", 3],
+    ["MODE_FP8_DENSE", "i32", 4],
+    ["MODE_SOL_FP8", "i32", 5],
+]
+
+[[struct]]
+name = "StrassenCudnnSdpaDesc"
+c_name = "StrassenCudnnSdpaDesc"
+default = true
+fields = [
+    ["dtype", "i32", "Self::DTYPE_BF16"],
+    ["batch", "i32", "0"],
+    ["h_q", "i32", "0"],
+    ["h_kv", "i32", "0"],
+    ["seq_q", "i32", "0"],
+    ["seq_k", "i32", "0"],
+    ["head_dim", "i32", "0"],
+    ["causal", "i32", "0"],
+    ["q_batch_stride", "i64", "-1"],
+    ["q_seq_stride", "i64", "0"],
+    ["k_batch_stride", "i64", "-1"],
+    ["k_seq_stride", "i64", "0"],
+    ["v_batch_stride", "i64", "-1"],
+    ["v_seq_stride", "i64", "0"],
+    ["o_batch_stride", "i64", "-1"],
+    ["o_seq_stride", "i64", "0"],
+    ["has_bias", "i32", "0"],
+    ["bias_b", "i32", "0"],
+    ["bias_h", "i32", "0"],
+    ["bias_q", "i32", "0"],
+    ["bias_k", "i32", "0"],
+    ["bias_is_f32", "i32", "0"],
+]
+consts = [
+    ["DTYPE_F16", "i32", 2],
+    ["DTYPE_BF16", "i32", 9],
+]
+
+# ============================================================================
+# Kernel table entries (215 C-ABI slots in alphabetical order)
+# ============================================================================
+
+[[kernel]]
+name = "adaln_layer_norm_bf16"
+fn_type = "FnStrassenFusedAdalnLayerNormBf16"
+unit = "custom/adaln.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["x", "*const c_void"],
+    ["weight_opt", "*const c_void"],
+    ["bias_opt", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_mod", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "adaln_layer_norm_f16"
+fn_type = "FnStrassenFusedAdalnLayerNormBf16"
+unit = "custom/adaln.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["x", "*const c_void"],
+    ["weight_opt", "*const c_void"],
+    ["bias_opt", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_mod", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "adaln_rms_norm_bf16"
+fn_type = "FnStrassenFusedAdalnRmsNormBf16"
+unit = "custom/adaln.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["x", "*const c_void"],
+    ["weight_opt", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_mod", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "adaln_rms_norm_f16"
+fn_type = "FnStrassenFusedAdalnRmsNormBf16"
+unit = "custom/adaln.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["x", "*const c_void"],
+    ["weight_opt", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_mod", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bf16"
+fn_type = "FnStrassenAddResidualBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["dst", "*mut c_void"],
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bias_bf16"
+fn_type = "FnStrassenAddBiasBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y", "*mut c_void"],
+    ["bias", "*const c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bias_f16"
+fn_type = "FnStrassenAddBiasBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y", "*mut c_void"],
+    ["bias", "*const c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bias_f32"
+fn_type = "FnStrassenAddBiasF32"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y", "*mut f32"],
+    ["bias", "*const f32"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bias_nchw_bf16"
+fn_type = "FnStrassenAddNchwBiasBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y", "*mut c_void"],
+    ["bias", "*const c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bias_nchw_f16"
+fn_type = "FnStrassenAddNchwBiasBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y", "*mut c_void"],
+    ["bias", "*const c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_bias_nchw_f32"
+fn_type = "FnStrassenAddNchwBiasF32"
+unit = "custom/elementwise.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y", "*mut f32"],
+    ["bias", "*const f32"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["spatial", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_f16"
+fn_type = "FnStrassenAddResidualBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["dst", "*mut c_void"],
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_f32"
+fn_type = "FnStrassenAddF32Inplace"
+unit = "custom/elementwise.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut f32"],
+    ["y", "*const f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_scale_shift_table_bf16"
+fn_type = "FnStrassenAddTableModBf16"
+unit = "custom/adaln.cu"
+group = "ltx_ops"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["temb", "*const c_void"],
+    ["table", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["frames", "i64"],
+    ["num_params", "c_int"],
+    ["dim", "c_int"],
+    ["broadcast_temb", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "add_timestep_embedding_bf16"
+fn_type = "FnStrassenBroadcastTimeEmbAddBf16"
+unit = "custom/sampling.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["temb", "*const c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "attention_forward"
+fn_type = "FnStrassenAttnFwd"
+unit = "custom/attention_int8_mma.cu"
+group = "attn_sol"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+head_dims = [64, 128, 256]
+optional = false
+ret = "CuResult"
+args = [
+    ["desc", "*const StrassenAttnDesc"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "attention_head_gate_bf16"
+fn_type = "FnStrassenAttnHeadGateBf16"
+unit = "custom/residual.cu"
+group = "ltx_ops"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["attn_out", "*mut c_void"],
+    ["gate_logits", "*const c_void"],
+    ["tokens", "i64"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "attention_head_gate_f16"
+fn_type = "FnStrassenAttnHeadGateBf16"
+unit = "custom/residual.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["attn_out", "*mut c_void"],
+    ["gate_logits", "*const c_void"],
+    ["tokens", "i64"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "attention_int8_mma"
+fn_type = "FnStrassenAttnInt8DenseBf16"
+unit = "custom/attention_int8_mma.cu"
+group = "attn_sol"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+head_dims = [64, 128, 256]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["lse_out", "*mut f32"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["reserved_int8_pv", "c_int"],
+    ["prev_k_mean", "*const f32"],
+    ["next_k_mean", "*mut f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "attention_workspace_bytes"
+fn_type = "FnStrassenAttnWorkspaceBytes"
+unit = "custom/attention_int8_mma.cu"
+group = "attn_sol"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["desc", "*const StrassenAttnDesc"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "batch_norm_eval_bf16"
+fn_type = "FnStrassenBatchNormEvalNchw"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["running_mean", "*const f32"],
+    ["running_var", "*const f32"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["eps", "f32"],
+    ["abs_var", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "batch_norm_eval_f16"
+fn_type = "FnStrassenBatchNormEvalNchw"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["running_mean", "*const f32"],
+    ["running_var", "*const f32"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["eps", "f32"],
+    ["abs_var", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "batch_norm_eval_f32"
+fn_type = "FnStrassenBatchNormEvalNchw"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["running_mean", "*const f32"],
+    ["running_var", "*const f32"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["eps", "f32"],
+    ["abs_var", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "block_sparse_attention_int8_mma"
+fn_type = "FnStrassenAttnSolBf16"
+unit = "custom/attention_int8_mma.cu"
+group = "attn_sol"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+head_dims = [128]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["lse_out", "*mut f32"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["tau", "f32"],
+    ["sink_q_tokens", "c_int"],
+    ["sink_k_tokens", "c_int"],
+    ["reserved_int8_pv", "c_int"],
+    ["prev_k_mean", "*const f32"],
+    ["next_k_mean", "*mut f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "block_sparse_attention_workspace_bytes"
+fn_type = "FnStrassenAttnSolWorkspaceBytes"
+unit = "custom/attention_int8_mma.cu"
+group = "attn_sol"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["sparse_mode", "c_int"],
+    ["reserved_int8_pv", "c_int"],
+    ["return_lse", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "cast"
+fn_type = "FnStrassenCastDtype"
+unit = "custom/layout.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["count", "i64"],
+    ["src_dtype", "c_int"],
+    ["dst_dtype", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "causal_pad3d"
+fn_type = "FnStrassenCausalPad3dBf16F32"
+unit = "custom/conv3d.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["n", "c_int"],
+    ["c", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_l", "c_int"],
+    ["pad_r", "c_int"],
+    ["pad_t", "c_int"],
+    ["pad_b", "c_int"],
+    ["is_fp32", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cfg_blend_bf16"
+fn_type = "FnStrassenCfgBlendBf16"
+unit = "custom/sampling.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["uncond", "*const c_void"],
+    ["cond", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["guidance", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ck_adaln_layer_norm_bf16"
+fn_type = "FnStrassenCkAdalnBf16"
+unit = "shims/comfy_kitchen.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = true
+guard = "COMFY_KITCHEN_ADALN"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["n_rows", "i64"],
+    ["dim", "i64"],
+    ["scale_group", "i64"],
+    ["shift_group", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ck_adaln_rms_norm_bf16"
+fn_type = "FnStrassenCkAdalnBf16"
+unit = "shims/comfy_kitchen.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = true
+guard = "COMFY_KITCHEN_ADALN"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["n_rows", "i64"],
+    ["dim", "i64"],
+    ["scale_group", "i64"],
+    ["shift_group", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ck_attention_int8_mma"
+fn_type = "FnStrassenComfyKitchenSageInt8Bf16"
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+head_dims = [64, 128, 256]
+optional = true
+guard = "COMFY_KITCHEN_SAGE_SOL"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["kv_heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_start_row", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ck_attention_int8_workspace_bytes"
+fn_type = "FnStrassenComfyKitchenSageWorkspaceBytes"
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+head_dims = [64, 128, 256]
+optional = true
+guard = "COMFY_KITCHEN_SAGE_SOL"
+ret = "CuResult"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["kv_heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "ck_conv3d_fp16"
+fn_type = "FnStrassenCkCutlassConv3dFp16"
+unit = "shims/comfy_kitchen.cu"
+group = "quant"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = true
+guard = "COMFY_KITCHEN_CUTLASS_CONV3D"
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["resid", "*const c_void"],
+    ["resid_full", "c_int"],
+    ["out", "*mut c_void"],
+    ["n", "c_int"],
+    ["d", "c_int"],
+    ["h", "c_int"],
+    ["w_in", "c_int"],
+    ["c", "c_int"],
+    ["k", "c_int"],
+    ["t", "c_int"],
+    ["r", "c_int"],
+    ["s", "c_int"],
+    ["z", "c_int"],
+    ["p", "c_int"],
+    ["q", "c_int"],
+    ["sd", "c_int"],
+    ["sh", "c_int"],
+    ["sw", "c_int"],
+    ["config", "c_int"],
+    ["xs_w", "c_int"],
+    ["xs_h", "c_int"],
+    ["xs_d", "c_int"],
+    ["xs_n", "c_int"],
+    ["os_w", "c_int"],
+    ["os_h", "c_int"],
+    ["os_d", "c_int"],
+    ["os_n", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ck_gemm_int8_mma"
+fn_type = "FnStrassenCkInt8Gemm"
+unit = "shims/comfy_kitchen.cu"
+group = "quant"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = true
+guard = "COMFY_KITCHEN_CUTLASS_INT8"
+ret = "CuResult"
+args = [
+    ["q", "*const i8"],
+    ["w", "*const i8"],
+    ["scales", "*const f32"],
+    ["w_scale", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["ldo", "i64"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["config", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "clamp_bf16"
+fn_type = "FnStrassenClampBf16Inplace"
+unit = "custom/elementwise.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["min_val", "f32"],
+    ["max_val", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "clamp_f16"
+fn_type = "FnStrassenClampBf16Inplace"
+unit = "custom/elementwise.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["min_val", "f32"],
+    ["max_val", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "clamp_f32"
+fn_type = "FnStrassenClampF32Inplace"
+unit = "custom/elementwise.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut f32"],
+    ["min_val", "f32"],
+    ["max_val", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "col2im_1d_f32"
+fn_type = "FnStrassenCol2Im1dF32"
+unit = "custom/conv1d.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["col", "*const f32"],
+    ["bias", "*const f32"],
+    ["out", "*mut f32"],
+    ["c_out", "c_int"],
+    ["l_in", "c_int"],
+    ["l_out", "c_int"],
+    ["batch_idx", "c_int"],
+    ["c_out_start", "c_int"],
+    ["cout_g", "c_int"],
+    ["kernel", "c_int"],
+    ["stride", "c_int"],
+    ["padding", "c_int"],
+    ["dilation", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "concat_channels_bf16"
+fn_type = "FnStrassenChannelConcatBf16"
+unit = "custom/layout.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_a", "c_int"],
+    ["c_b", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv1d_depthwise_f32"
+fn_type = "FnStrassenConv1dDepthwiseF32"
+unit = "custom/conv1d.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["out", "*mut f32"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["l_in", "c_int"],
+    ["kernel", "c_int"],
+    ["stride", "c_int"],
+    ["pad_left", "c_int"],
+    ["pad_right", "c_int"],
+    ["dilation", "c_int"],
+    ["pad_mode", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv1d_f32"
+fn_type = "FnStrassenConv1dF32"
+unit = "custom/conv1d.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["out", "*mut f32"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["l_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kernel", "c_int"],
+    ["stride", "c_int"],
+    ["pad_left", "c_int"],
+    ["pad_right", "c_int"],
+    ["dilation", "c_int"],
+    ["groups", "c_int"],
+    ["pad_mode", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv2d_depthwise_bf16"
+fn_type = "FnStrassenDepthwiseConv2d"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["dil_h", "c_int"],
+    ["dil_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv2d_depthwise_f16"
+fn_type = "FnStrassenDepthwiseConv2d"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["dil_h", "c_int"],
+    ["dil_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv2d_depthwise_f32"
+fn_type = "FnStrassenDepthwiseConv2d"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["dil_h", "c_int"],
+    ["dil_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv3d_bf16"
+fn_type = "FnStrassenConv3dBf16"
+unit = "custom/conv3d.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv3d_f16"
+fn_type = "FnStrassenConv3dBf16"
+unit = "custom/conv3d.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv3d_f32"
+fn_type = "FnStrassenConv3dF32"
+unit = "custom/conv3d.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["out", "*mut f32"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv3d_int8_mma"
+fn_type = "FnStrassenConv8"
+unit = "custom/conv3d_int8_mma.cu"
+group = "quant"
+precision = "fast_math"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = true
+guard = "CONV3D_INT8_MMA"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const i8"],
+    ["xs", "*const f32"],
+    ["w", "*const i8"],
+    ["ws", "*const f32"],
+    ["bias", "*const f32"],
+    ["res", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["n", "c_int"],
+    ["d", "c_int"],
+    ["h", "c_int"],
+    ["wd", "c_int"],
+    ["c", "c_int"],
+    ["k", "c_int"],
+    ["t", "c_int"],
+    ["r", "c_int"],
+    ["s", "c_int"],
+    ["pt", "c_int"],
+    ["pr", "c_int"],
+    ["ps", "c_int"],
+    ["z", "c_int"],
+    ["p", "c_int"],
+    ["q", "c_int"],
+    ["ws_tap", "bool"],
+    ["half", "bool"],
+    ["config", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "conv_transpose1d_f32"
+fn_type = "FnStrassenConvTranspose1dF32"
+unit = "custom/conv1d.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const f32"],
+    ["bias", "*const f32"],
+    ["out", "*mut f32"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["l_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kernel", "c_int"],
+    ["stride", "c_int"],
+    ["padding", "c_int"],
+    ["output_padding", "c_int"],
+    ["dilation", "c_int"],
+    ["groups", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "copy_strided"
+fn_type = "FnStrassenCopyStrided"
+unit = "custom/layout.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["ndim", "c_int"],
+    ["shape", "*const i64"],
+    ["strides", "*const i64"],
+    ["elem_bytes", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_available"
+fn_type = "FnStrassenCudnnAvailable"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "c_int"
+args = []
+
+[[kernel]]
+name = "cudnn_conv2d_bf16_ex"
+fn_type = "FnStrassenCudnnConv2dBf16Ex"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["nhwc_scratch", "*mut c_void"],
+    ["nhwc_scratch_bytes", "usize"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_bf16"
+fn_type = "FnStrassenCudnnConv2dBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_f16_ex"
+fn_type = "FnStrassenCudnnConv2dBf16Ex"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["nhwc_scratch", "*mut c_void"],
+    ["nhwc_scratch_bytes", "usize"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_f16"
+fn_type = "FnStrassenCudnnConv2dBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_f16_workspace_bytes"
+fn_type = "FnStrassenCudnnConv2dWorkspaceBytes"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "i64"
+args = [
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["is_nhwc", "c_int"],
+    ["out_nhwc_scratch_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_nhwc_bf16"
+fn_type = "FnStrassenCudnnConv2dBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_nhwc_f16"
+fn_type = "FnStrassenCudnnConv2dBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_nhwc_prepare"
+fn_type = "FnStrassenCudnnConv2dPrepare"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_prepare"
+fn_type = "FnStrassenCudnnConv2dPrepare"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_conv2d_workspace_bytes"
+fn_type = "FnStrassenCudnnConv2dWorkspaceBytes"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "i64"
+args = [
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["is_nhwc", "c_int"],
+    ["out_nhwc_scratch_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_bf16_ex"
+fn_type = "FnStrassenCudnnConv3dEx"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["ndhwc_scratch", "*mut c_void"],
+    ["ndhwc_scratch_bytes", "usize"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_f16_ex"
+fn_type = "FnStrassenCudnnConv3dEx"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["ndhwc_scratch", "*mut c_void"],
+    ["ndhwc_scratch_bytes", "usize"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_f32_ex"
+fn_type = "FnStrassenCudnnConv3dEx"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["w", "*const c_void"],
+    ["y", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["ndhwc_scratch", "*mut c_void"],
+    ["ndhwc_scratch_bytes", "usize"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_ndhwc_bf16"
+fn_type = "FnStrassenCudnnConv3dNdhwc"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x_ndhwc", "*const c_void"],
+    ["w_ndhwc", "*const c_void"],
+    ["y_ndhwc", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_ndhwc_f16"
+fn_type = "FnStrassenCudnnConv3dNdhwc"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x_ndhwc", "*const c_void"],
+    ["w_ndhwc", "*const c_void"],
+    ["y_ndhwc", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_ndhwc_f32"
+fn_type = "FnStrassenCudnnConv3dNdhwc"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x_ndhwc", "*const c_void"],
+    ["w_ndhwc", "*const c_void"],
+    ["y_ndhwc", "*mut c_void"],
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_conv3d_workspace_bytes"
+fn_type = "FnStrassenCudnnConv3dWorkspaceBytes"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "i64"
+args = [
+    ["n", "c_int"],
+    ["c_in", "c_int"],
+    ["d_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["c_out", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["stride_t", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["pad_t_left", "c_int"],
+    ["pad_t_right", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["dilation_t", "c_int"],
+    ["dilation_h", "c_int"],
+    ["dilation_w", "c_int"],
+    ["is_f32", "c_int"],
+    ["is_ndhwc", "c_int"],
+    ["out_ndhwc_scratch_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "cudnn_release_scratch"
+fn_type = "FnStrassenCudnnReleaseScratch"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["device", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_scratch_generation"
+fn_type = "FnStrassenCudnnScratchGeneration"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "u64"
+args = [
+    ["device", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_available"
+fn_type = "FnStrassenCudnnAvailable"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "c_int"
+args = []
+
+[[kernel]]
+name = "cudnn_sdpa_bf16_ex"
+fn_type = "FnStrassenCudnnSdpaBf16Ex"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["h_q", "c_int"],
+    ["h_kv", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_batch_stride", "i64"],
+    ["q_seq_stride", "i64"],
+    ["k_batch_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_batch_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_batch_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["causal", "c_int"],
+    ["bias", "*const c_void"],
+    ["bias_b", "c_int"],
+    ["bias_h", "c_int"],
+    ["bias_q", "c_int"],
+    ["bias_k", "c_int"],
+    ["bias_is_f32", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_bf16"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_causal_bf16"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_causal_f16"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_causal_prepare"
+fn_type = "FnStrassenCudnnSdpaPrepare"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_f16_ex"
+fn_type = "FnStrassenCudnnSdpaBf16Ex"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["h_q", "c_int"],
+    ["h_kv", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_batch_stride", "i64"],
+    ["q_seq_stride", "i64"],
+    ["k_batch_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_batch_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_batch_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["causal", "c_int"],
+    ["bias", "*const c_void"],
+    ["bias_b", "c_int"],
+    ["bias_h", "c_int"],
+    ["bias_q", "c_int"],
+    ["bias_k", "c_int"],
+    ["bias_is_f32", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_f16"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_f16_workspace_bytes"
+fn_type = "FnStrassenCudnnSdpaWorkspaceBytes"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "i64"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["causal", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_prepare"
+fn_type = "FnStrassenCudnnSdpaPrepare"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_prepare_desc"
+fn_type = "FnStrassenCudnnSdpaPrepareDesc"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["desc", "*const StrassenCudnnSdpaDesc"],
+    ["out_workspace_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_workspace_bytes"
+fn_type = "FnStrassenCudnnSdpaWorkspaceBytes"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "i64"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["causal", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_set_external_workspace"
+fn_type = "FnStrassenCudnnSetExternalWorkspace"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["device", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["conv_scratch", "*mut c_void"],
+    ["conv_scratch_bytes", "usize"],
+]
+
+[[kernel]]
+name = "dat2_aim_gate_f32"
+fn_type = "FnStrassenAimGateFuseF32"
+unit = "custom/dat2.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["attened_blc", "*const c_void"],
+    ["conv_nchw", "*const c_void"],
+    ["c_map", "*const c_void"],
+    ["s_map", "*const c_void"],
+    ["out_blc", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["swapped", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "deformable_im2col_bf16"
+fn_type = "FnStrassenDeformIm2Col"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["input", "*const c_void"],
+    ["offset", "*const c_void"],
+    ["mask", "*const c_void"],
+    ["col", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["dil_h", "c_int"],
+    ["dil_w", "c_int"],
+    ["offset_groups", "c_int"],
+    ["h_out", "c_int"],
+    ["w_out", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "deformable_im2col_f32"
+fn_type = "FnStrassenDeformIm2Col"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["input", "*const c_void"],
+    ["offset", "*const c_void"],
+    ["mask", "*const c_void"],
+    ["col", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["dil_h", "c_int"],
+    ["dil_w", "c_int"],
+    ["offset_groups", "c_int"],
+    ["h_out", "c_int"],
+    ["w_out", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "euler_step_bf16"
+fn_type = "FnStrassenEulerStepBf16"
+unit = "custom/sampling.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["pred", "*const c_void"],
+    ["dt", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flash_attention_bf16"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "custom/flash_attention.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flash_attention_d128"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "custom/flash_attention.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["head_dim_128"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flash_attention_d512_bf16"
+fn_type = "FnStrassenFlashSdpaHd512Bf16"
+unit = "custom/flash_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16", "head_dim_512"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flash_attention_d512_f16"
+fn_type = "FnStrassenFlashSdpaHd512Bf16"
+unit = "custom/flash_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16", "head_dim_512"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flash_attention_f16"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "custom/flash_attention.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flash_attention_fp16acc"
+fn_type = "FnStrassenFlashSdpaBf16"
+unit = "custom/flash_attention_fp16acc.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "flux2_vae_unpatchify_bf16"
+fn_type = "FnStrassenFlux2UnpatchifyBnBf16"
+unit = "custom/flux2_vae.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["tokens_bf16", "*const c_void"],
+    ["running_mean_f32", "*const f32"],
+    ["running_var_f32", "*const f32"],
+    ["out_nchw_bf16", "*mut c_void"],
+    ["rows", "c_int"],
+    ["cols", "c_int"],
+    ["z_channels", "c_int"],
+    ["bn_eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gated_residual_bf16"
+fn_type = "FnStrassenFusedGateResidualBf16"
+unit = "custom/residual.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gated_residual_f16"
+fn_type = "FnStrassenFusedGateResidualBf16"
+unit = "custom/residual.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gather_rows_bf16"
+fn_type = "FnStrassenGatherRowsBf16"
+unit = "custom/elementwise.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["indices", "*const i32"],
+    ["out", "*mut c_void"],
+    ["num_out_rows", "i64"],
+    ["cols", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "geglu_bf16"
+fn_type = "FnStrassenGegluBf16"
+unit = "custom/activation.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["proj", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["inner_dim", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gelu_tanh_bf16"
+fn_type = "FnStrassenGeluTanhBf16"
+unit = "custom/activation.cu"
+group = "ltx_ops"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_fp8_gated_residual_tma"
+fn_type = "FnStrassenCutlassFp8GemmEvtResGateSm120"
+unit = "custom/gemm_fp8_gated_residual_tma.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["fp8_e4m3"]
+optional = true
+guard = "GEMM_FP8_GATED_RESIDUAL_TMA"
+ret = "CuResult"
+args = [
+    ["a_fp8", "*const c_void"],
+    ["b_fp8", "*const c_void"],
+    ["scale_a", "*const f32"],
+    ["scale_b", "*const f32"],
+    ["bias", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["residual", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["ldr", "i64"],
+    ["ldo", "i64"],
+    ["out_half", "bool"],
+    ["tanh_gate", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["sms", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_fp8_gated_residual_tma_workspace_bytes"
+fn_type = "FnStrassenCutlassFp8GemmEvtWorkspaceBytes"
+unit = "custom/gemm_fp8_gated_residual_tma.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["fp8_e4m3"]
+optional = true
+guard = "GEMM_FP8_GATED_RESIDUAL_TMA"
+ret = "CuResult"
+args = [
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["out_half", "bool"],
+    ["has_residual", "bool"],
+    ["tanh_gate", "bool"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "gemm_fp8_tma"
+fn_type = "FnStrassenFp8Gemm"
+unit = "adapted/gemm_fp8_tma.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["fp8_e4m3"]
+optional = true
+guard = "GEMM_FP8_TMA"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["w", "*const c_void"],
+    ["scales", "*const f32"],
+    ["w_scale", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["ldo", "i64"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["sms", "c_int"],
+    ["config", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_int8_mma"
+fn_type = "FnCozyInt8MmaSyncGemm"
+unit = "adapted/gemm_int8_mma.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = true
+guard = "GEMM_INT8_MMA"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const i8"],
+    ["w", "*const i8"],
+    ["scales", "*const f32"],
+    ["w_scale", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["ldo", "i64"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["sms", "c_int"],
+    ["config", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_int8_tma"
+fn_type = "FnStrassenInt8TmaGemm"
+unit = "adapted/gemm_int8_tma.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm90", "sm100"]
+os = ["linux"]
+domain = ["int8"]
+optional = true
+guard = "GEMM_INT8_TMA"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const i8"],
+    ["w", "*const i8"],
+    ["scales", "*const f32"],
+    ["w_scale", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["ldo", "i64"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["sms", "c_int"],
+    ["config", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_nvfp4"
+fn_type = "FnStrassenNvfp4Gemm"
+unit = "custom/gemm_nvfp4.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["x_half", "bool"],
+    ["w", "*const u8"],
+    ["w_scale", "*const u8"],
+    ["w_scale_2", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_nvfp4_tcgen05_available"
+fn_type = "FnStrassenNvfp4Sm100Available"
+unit = "custom/gemm_nvfp4_tcgen05.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm100", "sm103"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+ret = "c_int"
+args = []
+
+[[kernel]]
+name = "gemm_nvfp4_tcgen05"
+fn_type = "FnStrassenNvfp4Sm100Gemm"
+unit = "custom/gemm_nvfp4_tcgen05.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm100", "sm103"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["x_half", "bool"],
+    ["w", "*const u8"],
+    ["w_scale", "*const u8"],
+    ["w_scale_2", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["out_half", "bool"],
+    ["w_scale_preswizzled", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_nvfp4_tcgen05_swizzled_scale_bytes"
+fn_type = "FnStrassenNvfp4Sm100SwizzledScaleBytes"
+unit = "custom/gemm_nvfp4_tcgen05.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm100", "sm103"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+ret = "CuResult"
+args = [
+    ["rows", "c_int"],
+    ["k", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "gemm_nvfp4_tcgen05_swizzle_scales"
+fn_type = "FnStrassenNvfp4Sm100SwizzleScales"
+unit = "custom/gemm_nvfp4_tcgen05.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm100", "sm103"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_linear", "*const u8"],
+    ["dst_swizzled", "*mut u8"],
+    ["rows", "c_int"],
+    ["k", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemm_nvfp4_tcgen05_workspace_bytes"
+fn_type = "FnStrassenNvfp4Sm100WorkspaceBytes"
+unit = "custom/gemm_nvfp4_tcgen05.cu"
+group = "quant"
+precision = "cutlass"
+sm = ["sm100", "sm103"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+ret = "CuResult"
+args = [
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "gemm_w4a8_mma"
+fn_type = "FnStrassenW4A8Gemm"
+unit = "custom/gemm_w4a8_mma.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["w4a8_group16"]
+optional = true
+guard = "GEMM_W4A8_MMA"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const i8"],
+    ["w", "*const u8"],
+    ["s", "*const u8"],
+    ["codebook", "*const f32"],
+    ["scales", "*const f32"],
+    ["w_scale", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["config", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "gemv_int8_hadamard"
+fn_type = "FnCozyInt8Gemv"
+unit = "custom/quantize_activations.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["x_half", "bool"],
+    ["w", "*const i8"],
+    ["w_scale", "*const f32"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["sms", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "global_avg_pool2d_bf16"
+fn_type = "FnStrassenAdaptiveAvgPool2d1x1"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "global_avg_pool2d_f16"
+fn_type = "FnStrassenAdaptiveAvgPool2d1x1"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "global_avg_pool2d_f32"
+fn_type = "FnStrassenAdaptiveAvgPool2d1x1"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "group_norm_bf16"
+fn_type = "FnStrassenGroupNormBf16"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["groups", "c_int"],
+    ["eps", "f32"],
+    ["apply_silu", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "group_norm_f16"
+fn_type = "FnStrassenGroupNormBf16"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["groups", "c_int"],
+    ["eps", "f32"],
+    ["apply_silu", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "group_norm_silu_pad3d"
+fn_type = "FnStrassenCkGroupNormPad3d"
+unit = "shims/comfy_kitchen.cu"
+group = "quant"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = true
+guard = "COMFY_KITCHEN_GROUP_NORM_PAD3D"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["gamma", "*const c_void"],
+    ["beta", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stats_in", "*const c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["groups", "c_int"],
+    ["eps", "f32"],
+    ["pad_left", "c_int"],
+    ["pad_right", "c_int"],
+    ["pad_top", "c_int"],
+    ["pad_bottom", "c_int"],
+    ["pad_front", "c_int"],
+    ["silu", "c_int"],
+    ["zero_pad", "c_int"],
+    ["row_stride", "i64"],
+    ["dtype_code", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "group_norm_silu_pad3d_workspace_bytes"
+fn_type = "FnStrassenCkGroupNormPad3dWorkspaceBytes"
+unit = "shims/comfy_kitchen.cu"
+group = "quant"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = true
+guard = "COMFY_KITCHEN_GROUP_NORM_PAD3D"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["groups", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "group_norm_silu_quantize_int8"
+fn_type = "FnStrassenConv8Quant"
+unit = "custom/conv3d_int8_mma.cu"
+group = "quant"
+precision = "fast_math"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = true
+guard = "CONV3D_INT8_MMA"
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["a", "*const f32"],
+    ["b", "*const f32"],
+    ["q", "*mut i8"],
+    ["qs", "*mut f32"],
+    ["voxels", "i64"],
+    ["per_n", "i64"],
+    ["silu", "bool"],
+    ["half", "bool"],
+    ["sms", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "group_norm_stats_3d"
+fn_type = "FnStrassenCkGroupNormStats3d"
+unit = "shims/comfy_kitchen.cu"
+group = "quant"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = true
+guard = "COMFY_KITCHEN_GROUP_NORM_PAD3D"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["stats", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["t_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["groups", "c_int"],
+    ["eps", "f32"],
+    ["row_stride", "i64"],
+    ["dtype_code", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "im2col_1d_f32"
+fn_type = "FnStrassenIm2Col1dF32"
+unit = "custom/conv1d.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["col", "*mut f32"],
+    ["c_in", "c_int"],
+    ["l_in", "c_int"],
+    ["batch_idx", "c_int"],
+    ["c_in_start", "c_int"],
+    ["cin_g", "c_int"],
+    ["ox_start", "c_int"],
+    ["l_tile", "c_int"],
+    ["kernel", "c_int"],
+    ["stride", "c_int"],
+    ["pad_left", "c_int"],
+    ["dilation", "c_int"],
+    ["pad_mode", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "im2col_bf16"
+fn_type = "FnStrassenIm2ColNchwStripBf16"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["col", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "im2col_f16"
+fn_type = "FnStrassenIm2ColNchwStripBf16"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["col", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "im2col_f32"
+fn_type = "FnStrassenIm2ColNchwStripF32"
+unit = "custom/conv2d.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["col", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_in", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["k_h", "c_int"],
+    ["k_w", "c_int"],
+    ["pad_h", "c_int"],
+    ["pad_w", "c_int"],
+    ["stride_h", "c_int"],
+    ["stride_w", "c_int"],
+    ["dil_h", "c_int"],
+    ["dil_w", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "interpolate_bicubic_bf16"
+fn_type = "FnStrassenBilinearInterpolateNchw"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["in_h", "c_int"],
+    ["in_w", "c_int"],
+    ["out_h", "c_int"],
+    ["out_w", "c_int"],
+    ["align_corners", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "interpolate_bicubic_f16"
+fn_type = "FnStrassenBilinearInterpolateNchw"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["in_h", "c_int"],
+    ["in_w", "c_int"],
+    ["out_h", "c_int"],
+    ["out_w", "c_int"],
+    ["align_corners", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "interpolate_bicubic_f32"
+fn_type = "FnStrassenBilinearInterpolateNchw"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["in_h", "c_int"],
+    ["in_w", "c_int"],
+    ["out_h", "c_int"],
+    ["out_w", "c_int"],
+    ["align_corners", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "interpolate_bilinear_bf16"
+fn_type = "FnStrassenBilinearInterpolateNchw"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["in_h", "c_int"],
+    ["in_w", "c_int"],
+    ["out_h", "c_int"],
+    ["out_w", "c_int"],
+    ["align_corners", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "interpolate_bilinear_f16"
+fn_type = "FnStrassenBilinearInterpolateNchw"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["in_h", "c_int"],
+    ["in_w", "c_int"],
+    ["out_h", "c_int"],
+    ["out_w", "c_int"],
+    ["align_corners", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "interpolate_bilinear_f32"
+fn_type = "FnStrassenBilinearInterpolateNchw"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["in_h", "c_int"],
+    ["in_w", "c_int"],
+    ["out_h", "c_int"],
+    ["out_w", "c_int"],
+    ["align_corners", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "l2_normalize_f32"
+fn_type = "FnStrassenL2NormalizeRowsF32"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "layer_norm_bf16"
+fn_type = "FnStrassenLayerNormAffineBf16"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "layer_norm_f16"
+fn_type = "FnStrassenLayerNormAffineBf16"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "layer_norm_f32"
+fn_type = "FnStrassenLayerNormAffineF32"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "layer_scale_residual_bf16_f32"
+fn_type = "FnStrassenLayerScaleResidualBf16F32"
+unit = "custom/residual.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16", "f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["y", "*const c_void"],
+    ["scale", "*const f32"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["act_is_fp32", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "layer_scale_residual_f16_f32"
+fn_type = "FnStrassenLayerScaleResidualF16F32"
+unit = "custom/residual.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16", "f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["y", "*const c_void"],
+    ["scale", "*const f32"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "lokr_expand_chunk"
+fn_type = "FnStrassenLokrExpandChunk"
+unit = "custom/lora_bake.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["w1", "*const f32"],
+    ["w2", "*const f32"],
+    ["row_indices", "*const i32"],
+    ["out", "*mut c_void"],
+    ["out_is_bf16", "i32"],
+    ["accumulate", "i32"],
+    ["row_start", "i32"],
+    ["chunk_rows", "i32"],
+    ["w1_rows", "i32"],
+    ["w1_cols", "i32"],
+    ["w2_rows", "i32"],
+    ["w2_cols", "i32"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "lora_bake_fp8_rowwise"
+fn_type = "FnStrassenLoraBakeFp8Rowwise"
+unit = "custom/lora_bake.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["fp8_e4m3"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_weight", "*const u8"],
+    ["src_scale", "*const f32"],
+    ["dst_weight", "*mut u8"],
+    ["dst_scale", "*mut f32"],
+    ["rows", "i32"],
+    ["cols", "i32"],
+    ["delta", "*const StrassenLoraBakeDelta"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "lora_bake_int8_hadamard"
+fn_type = "FnStrassenLoraBakeInt8Convrot"
+unit = "custom/lora_bake.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_weight", "*const i8"],
+    ["src_scale", "*const f32"],
+    ["dst_weight", "*mut i8"],
+    ["dst_scale", "*mut f32"],
+    ["rows", "i32"],
+    ["cols", "i32"],
+    ["delta", "*const StrassenLoraBakeDelta"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "lora_bake_nvfp4"
+fn_type = "FnStrassenLoraBakeNvfp4"
+unit = "custom/lora_bake.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_weight", "*const u8"],
+    ["src_scale", "*const u8"],
+    ["src_scale_2", "*const f32"],
+    ["dst_weight", "*mut u8"],
+    ["dst_scale", "*mut u8"],
+    ["dst_scale_2", "*mut f32"],
+    ["global_amax_scratch", "*mut f32"],
+    ["rows", "i32"],
+    ["cols", "i32"],
+    ["delta", "*const StrassenLoraBakeDelta"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "modulate_bf16"
+fn_type = "FnStrassenAffineModulateBf16"
+unit = "custom/adaln.cu"
+group = "ltx_ops"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["rows_per_frame", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "modulate_f16"
+fn_type = "FnStrassenAffineModulateBf16"
+unit = "custom/adaln.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["rows_per_frame", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "moe_combine"
+fn_type = "FnStrassenMoeCombineBf16"
+unit = "custom/moe.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["expert_out", "*const c_void"],
+    ["tok_pos", "*const i32"],
+    ["tok_weight", "*const f32"],
+    ["out", "*mut c_void"],
+    ["num_tokens", "i64"],
+    ["top_k", "c_int"],
+    ["cols", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "moe_grouped_gemm"
+fn_type = "FnStrassenMoeGroupedGemmBf16"
+unit = "custom/moe.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x_sorted", "*const c_void"],
+    ["weights_stacked", "*const c_void"],
+    ["weight_ptrs", "*const *const c_void"],
+    ["biases_stacked", "*const c_void"],
+    ["bias_ptrs", "*const *const c_void"],
+    ["expert_offsets", "*const i32"],
+    ["y_sorted", "*mut c_void"],
+    ["num_experts", "c_int"],
+    ["total_tokens", "c_int"],
+    ["n_out", "c_int"],
+    ["k_in", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "moe_grouped_gemm_swiglu"
+fn_type = "FnStrassenMoeGroupedGemmSwigluBf16"
+unit = "custom/moe.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x_sorted", "*const c_void"],
+    ["weights_stacked", "*const c_void"],
+    ["weight_ptrs", "*const *const c_void"],
+    ["biases_stacked", "*const c_void"],
+    ["bias_ptrs", "*const *const c_void"],
+    ["expert_offsets", "*const i32"],
+    ["y_sorted", "*mut c_void"],
+    ["num_experts", "c_int"],
+    ["total_tokens", "c_int"],
+    ["inter_dim", "c_int"],
+    ["k_in", "c_int"],
+    ["gate_first", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "moe_permute"
+fn_type = "FnStrassenMoePermuteIndicesI32"
+unit = "custom/moe.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["topk_indices", "*const i32"],
+    ["topk_weights", "*const f32"],
+    ["expert_counts", "*const i32"],
+    ["expert_offsets", "*mut i32"],
+    ["sorted_token_indices", "*mut i32"],
+    ["sorted_weights", "*mut f32"],
+    ["inv_pos", "*mut i32"],
+    ["num_tokens", "c_int"],
+    ["num_experts", "c_int"],
+    ["top_k", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "moe_topk_softmax"
+fn_type = "FnStrassenMoeRouteTopkF32"
+unit = "custom/moe.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["logits", "*const f32"],
+    ["topk_indices", "*mut i32"],
+    ["topk_weights", "*mut f32"],
+    ["expert_counts", "*mut i32"],
+    ["num_tokens", "c_int"],
+    ["num_experts", "c_int"],
+    ["top_k", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "mul_bf16"
+fn_type = "FnStrassenMul"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "mul_f16"
+fn_type = "FnStrassenMul"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "mul_f32"
+fn_type = "FnStrassenMul"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nchw_to_nhwc_bf16"
+fn_type = "FnStrassenLayoutPermuteBf16"
+unit = "custom/layout.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nchw_to_rgb8_bf16"
+fn_type = "FnStrassenNchwToRgb8"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nchw_to_rgb8_f16"
+fn_type = "FnStrassenNchwToRgb8"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nchw_to_rgb8_f32"
+fn_type = "FnStrassenNchwToRgb8"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ncl_to_nlc_f32"
+fn_type = "FnStrassenTransposePack1dF32"
+unit = "custom/layout.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["x_t", "*mut f32"],
+    ["c_in", "c_int"],
+    ["l_in", "c_int"],
+    ["batch_idx", "c_int"],
+    ["c_in_start", "c_int"],
+    ["cin_g", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "neighborhood_attention_3d"
+fn_type = "FnStrassenNa3d"
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+head_dims = [16, 32, 48, 64, 128]
+optional = true
+guard = "COMFY_KITCHEN_NA3D"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["t_size", "c_int"],
+    ["h_size", "c_int"],
+    ["w_size", "c_int"],
+    ["num_heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["kt", "c_int"],
+    ["kh", "c_int"],
+    ["kw", "c_int"],
+    ["causal_t", "c_int"],
+    ["causal_h", "c_int"],
+    ["causal_w", "c_int"],
+    ["scale", "f32"],
+    ["dtype_code", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nhwc_to_nchw_add_bias_bf16"
+fn_type = "FnStrassenBiasNhwcToNchwStripBf16"
+unit = "custom/layout.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_nhwc", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["dst_nchw", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_out", "c_int"],
+    ["h_out", "c_int"],
+    ["w_out", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nhwc_to_nchw_add_bias_f16"
+fn_type = "FnStrassenBiasNhwcToNchwStripBf16"
+unit = "custom/layout.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_nhwc", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["dst_nchw", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_out", "c_int"],
+    ["h_out", "c_int"],
+    ["w_out", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nhwc_to_nchw_add_bias_f32"
+fn_type = "FnStrassenBiasNhwcToNchwStripF32"
+unit = "custom/layout.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src_nhwc", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["dst_nchw", "*mut c_void"],
+    ["batch", "c_int"],
+    ["c_out", "c_int"],
+    ["h_out", "c_int"],
+    ["w_out", "c_int"],
+    ["h_out_start", "c_int"],
+    ["strip_h", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nhwc_to_nchw_bf16"
+fn_type = "FnStrassenLayoutPermuteBf16"
+unit = "custom/layout.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "nlc_to_ncl_add_bias_f32"
+fn_type = "FnStrassenTransposeAddBias1dF32"
+unit = "custom/layout.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["y_t", "*const f32"],
+    ["bias", "*const f32"],
+    ["out", "*mut f32"],
+    ["c_out", "c_int"],
+    ["l_out", "c_int"],
+    ["batch_idx", "c_int"],
+    ["c_out_start", "c_int"],
+    ["cout_g", "c_int"],
+    ["ox_start", "c_int"],
+    ["l_tile", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "pad_replicate_1d"
+fn_type = "FnStrassenPad1dReplicate"
+unit = "custom/layout.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["l_in", "c_int"],
+    ["pad_left", "c_int"],
+    ["pad_right", "c_int"],
+    ["elem_bytes", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "qk_norm_rope_bf16"
+fn_type = "FnStrassenFusedQkRmsNormRopeBf16"
+unit = "custom/rope.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*mut c_void"],
+    ["k", "*mut c_void"],
+    ["q_weight", "*const c_void"],
+    ["k_weight", "*const c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["rotary_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["interleaved", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "qk_norm_rope_split_per_head_bf16"
+fn_type = "FnStrassenFusedRmsNormRopeSplitPerHeadBf16"
+unit = "custom/rope.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*mut c_void"],
+    ["k", "*mut c_void"],
+    ["q_weight", "*const c_void"],
+    ["k_weight", "*const c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "qk_rms_norm_bf16"
+fn_type = "FnStrassenQkRmsNormBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["tokens", "i64"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["token_stride", "i64"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "qkv_norm_rope_bf16"
+fn_type = "FnStrassenFusedQkvNormRopeBf16"
+unit = "custom/qkv_norm_rope_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["qkv", "*const c_void"],
+    ["q_norm_w", "*const c_void"],
+    ["k_norm_w", "*const c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["q_out", "*mut c_void"],
+    ["k_out", "*mut c_void"],
+    ["v_out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads_q", "c_int"],
+    ["heads_kv", "c_int"],
+    ["head_dim", "c_int"],
+    ["rotary_dim", "c_int"],
+    ["qkv_seq_stride", "i64"],
+    ["norm_mode", "c_int"],
+    ["interleaved", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "qkv_norm_rope_quantize_int8"
+fn_type = "FnStrassenFusedQkvNormRopeQuantInt8"
+unit = "custom/qkv_norm_rope_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = false
+ret = "CuResult"
+args = [
+    ["qkv", "*const c_void"],
+    ["q_norm_w", "*const c_void"],
+    ["k_norm_w", "*const c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["k_mean", "*const f32"],
+    ["q_i8_out", "*mut i8"],
+    ["q_scale_out", "*mut f32"],
+    ["k_i8_out", "*mut i8"],
+    ["k_scale_out", "*mut f32"],
+    ["v_out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads_q", "c_int"],
+    ["heads_kv", "c_int"],
+    ["head_dim", "c_int"],
+    ["rotary_dim", "c_int"],
+    ["qkv_seq_stride", "i64"],
+    ["norm_mode", "c_int"],
+    ["interleaved", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "qkv_norm_rope_quantize_workspace_bytes"
+fn_type = "FnStrassenFusedBlocksWorkspaceBytes"
+unit = "custom/qkv_norm_rope_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["op_kind", "c_int"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads_q", "c_int"],
+    ["heads_kv", "c_int"],
+    ["head_dim", "c_int"],
+    ["cols", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
+name = "quantize_fp8_rowwise"
+fn_type = "FnCozyFp8Quantize"
+unit = "custom/quantize_activations.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["fp8_e4m3"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["x_half", "bool"],
+    ["q", "*mut c_void"],
+    ["scales", "*mut f32"],
+    ["m", "c_int"],
+    ["k", "c_int"],
+    ["prologue", "*const CozyInt8Prologue"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "quantize_int8_hadamard"
+fn_type = "FnCozyInt8RotateQuantize"
+unit = "custom/quantize_activations.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["x_half", "bool"],
+    ["q", "*mut i8"],
+    ["scales", "*mut f32"],
+    ["m", "c_int"],
+    ["k", "c_int"],
+    ["prologue", "*const CozyInt8Prologue"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "resample_1d_sinc_f32"
+fn_type = "FnStrassenKaiserSincResample1dF32"
+unit = "custom/resample.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["filter", "*const f32"],
+    ["out", "*mut f32"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["l_in", "c_int"],
+    ["filter_len", "c_int"],
+    ["ratio", "c_int"],
+    ["upsample", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "residual_rms_norm_adaln_bf16"
+fn_type = "FnStrassenFusedResidualRmsNormAdalnBf16"
+unit = "custom/residual_rms_norm_adaln_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["updated_res_out", "*mut c_void"],
+    ["out", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["rows_per_mod", "i64"],
+    ["gate_mode", "c_int"],
+    ["zero_center", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "residual_rms_norm_adaln_quantize_fp8"
+fn_type = "FnStrassenFusedResidualRmsNormAdalnFp8"
+unit = "custom/residual_rms_norm_adaln_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["fp8_e4m3"]
+optional = false
+ret = "CuResult"
+args = [
+    ["updated_res_out", "*mut c_void"],
+    ["fp8_out", "*mut c_void"],
+    ["row_scales_out", "*mut f32"],
+    ["bf16_out_opt", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["rows_per_mod", "i64"],
+    ["gate_mode", "c_int"],
+    ["zero_center", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_bf16"
+fn_type = "FnStrassenRmsNormBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_f16"
+fn_type = "FnStrassenRmsNormBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_f32"
+fn_type = "FnStrassenRmsNormFp32"
+unit = "custom/norm.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const f32"],
+    ["out", "*mut f32"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_zero_centered_bf16"
+fn_type = "FnStrassenZeroCenterRmsNormBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_zero_centered_f16"
+fn_type = "FnStrassenZeroCenterRmsNormBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_zero_centered_f32"
+fn_type = "FnStrassenZeroCenterRmsNormF32"
+unit = "custom/norm.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const f32"],
+    ["out", "*mut f32"],
+    ["rows", "i64"],
+    ["dim", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rope_4d_bf16"
+fn_type = "FnStrassenRope4dBf16"
+unit = "custom/rope.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*mut c_void"],
+    ["k", "*mut c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["interleaved", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rope_nd"
+fn_type = "FnStrassenVitRopeNdF32Bf16"
+unit = "custom/rope.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*mut c_void"],
+    ["k", "*mut c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["num_suffix_tokens", "c_int"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["rot_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["interleaved", "c_int"],
+    ["is_fp32", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rope_split_per_head_bf16"
+fn_type = "FnStrassenRopeSplitPerHeadBf16"
+unit = "custom/rope.cu"
+group = "ltx_ops"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["q", "*mut c_void"],
+    ["k", "*mut c_void"],
+    ["cos_table", "*const f32"],
+    ["sin_table", "*const f32"],
+    ["batch", "c_int"],
+    ["seq", "c_int"],
+    ["heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "scale_bf16"
+fn_type = "FnStrassenScaleBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["scale", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "scaled_softmax_f32"
+fn_type = "FnStrassenScaleSoftmaxRowsF32"
+unit = "custom/norm.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut c_void"],
+    ["scales", "*const f32"],
+    ["batch", "c_int"],
+    ["num_heads", "c_int"],
+    ["rows_per_head", "c_int"],
+    ["cols", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "scale_f16"
+fn_type = "FnStrassenScaleBf16"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["scale", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "scale_f32"
+fn_type = "FnStrassenScaleF32Inplace"
+unit = "custom/elementwise.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*mut f32"],
+    ["scale", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "sigmoid_gate_bf16"
+fn_type = "FnStrassenSigmoidMulBf16"
+unit = "custom/activation.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "silu_bf16"
+fn_type = "FnStrassenSiluBf16"
+unit = "custom/activation.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "silu_f16"
+fn_type = "FnStrassenSiluBf16"
+unit = "custom/activation.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "silu_f32"
+fn_type = "FnStrassenSiluF32"
+unit = "custom/activation.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["out", "*mut f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "situ_bf16"
+fn_type = "FnStrassenSituBf16"
+unit = "custom/activation.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["gate_up", "*const c_void"],
+    ["up", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["inner_dim", "c_int"],
+    ["in_row_stride", "i64"],
+    ["out_row_stride", "i64"],
+    ["gate_first", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "snake_beta_f32"
+fn_type = "FnStrassenSnakeBetaF32"
+unit = "custom/activation.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["alpha", "*const f32"],
+    ["beta", "*const f32"],
+    ["out", "*mut f32"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["length", "i64"],
+    ["alpha_logscale", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "snake_f32"
+fn_type = "FnStrassenSnake1dF32"
+unit = "custom/activation.cu"
+group = "audio_f32"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["alpha", "*const f32"],
+    ["out", "*mut f32"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["length", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "softmax_bf16"
+fn_type = "FnStrassenRowSoftmaxBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["data", "*mut c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "softmax_f16"
+fn_type = "FnStrassenRowSoftmaxBf16"
+unit = "custom/norm.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["data", "*mut c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "spatial_gate_bf16"
+fn_type = "FnStrassenMulSpatialGateNchw"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "spatial_gate_f16"
+fn_type = "FnStrassenMulSpatialGateNchw"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "spatial_gate_f32"
+fn_type = "FnStrassenMulSpatialGateNchw"
+unit = "custom/elementwise.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["hw", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "svdquant_gemm"
+fn_type = "FnCozySvdqGemm"
+unit = "custom/svdquant.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = true
+guard = "SVDQUANT"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["act", "*const c_void"],
+    ["ascales", "*const c_void"],
+    ["w", "*const c_void"],
+    ["wscales", "*const c_void"],
+    ["gx", "*const f32"],
+    ["gw", "*const f32"],
+    ["c", "*const f32"],
+    ["la", "*const c_void"],
+    ["up", "*const c_void"],
+    ["bias", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["out_half", "bool"],
+    ["m", "c_int"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["r", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "svdquant_quantize"
+fn_type = "FnCozySvdqQuantize"
+unit = "custom/svdquant.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["nvfp4_e2m1"]
+optional = true
+guard = "SVDQUANT"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const c_void"],
+    ["x_half", "bool"],
+    ["p", "*const f32"],
+    ["g", "*const f32"],
+    ["down", "*const c_void"],
+    ["act", "*mut c_void"],
+    ["ascales", "*mut c_void"],
+    ["la", "*mut c_void"],
+    ["m", "c_int"],
+    ["k", "c_int"],
+    ["r", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "swiglu_bf16"
+fn_type = "FnStrassenSiluMulBf16"
+unit = "custom/activation.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["gate_up", "*const c_void"],
+    ["up", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["rows", "i64"],
+    ["inner_dim", "c_int"],
+    ["in_row_stride", "i64"],
+    ["out_row_stride", "i64"],
+    ["gate_first", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "tanh_gated_residual_bf16"
+fn_type = "FnStrassenFusedTanhGateResidualBf16"
+unit = "custom/residual.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "tanh_gated_residual_f16"
+fn_type = "FnStrassenFusedTanhGateResidualBf16"
+unit = "custom/residual.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["out", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "unary_activation_bf16"
+fn_type = "FnStrassenUnary"
+unit = "custom/activation.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["op", "c_int"],
+    ["param", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "unary_activation_f16"
+fn_type = "FnStrassenUnary"
+unit = "custom/activation.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["op", "c_int"],
+    ["param", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "unary_activation_f32"
+fn_type = "FnStrassenUnary"
+unit = "custom/activation.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["op", "c_int"],
+    ["param", "f32"],
+    ["count", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "upsample_nearest_2x_bf16"
+fn_type = "FnStrassenUpsampleNearest2xBf16"
+unit = "custom/resample.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["channels", "c_int"],
+    ["h_in", "c_int"],
+    ["w_in", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "w4a8_unpack"
+fn_type = "FnStrassenW4A8Unpack"
+unit = "custom/gemm_w4a8_mma.cu"
+group = "quant"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["w4a8_group16"]
+optional = true
+guard = "GEMM_W4A8_MMA"
+ret = "CuResult"
+args = [
+    ["w", "*const u8"],
+    ["s", "*const u8"],
+    ["codebook", "*const f32"],
+    ["out", "*mut i8"],
+    ["n", "c_int"],
+    ["k", "c_int"],
+    ["sms", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_attention_3d"
+fn_type = "FnStrassenWindowAttentionNa3d"
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+head_dims = [16, 32, 48, 64, 128]
+optional = true
+guard = "COMFY_KITCHEN_NA3D"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["batch", "c_int"],
+    ["tq", "c_int"],
+    ["tk", "c_int"],
+    ["h_size", "c_int"],
+    ["w_size", "c_int"],
+    ["num_heads", "c_int"],
+    ["kv_heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["kh", "*const c_int"],
+    ["kw", "*const c_int"],
+    ["n_windows", "c_int"],
+    ["temporal_window", "c_int"],
+    ["clamp", "c_int"],
+    ["scale", "f32"],
+    ["dtype_code", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_attention_bf16"
+fn_type = "FnStrassenWindowAttn"
+unit = "custom/window_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["qkv", "*const c_void"],
+    ["rpb_table", "*const f32"],
+    ["out", "*mut c_void"],
+    ["b_win", "c_int"],
+    ["num_heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["h_sp", "c_int"],
+    ["w_sp", "c_int"],
+    ["hp", "c_int"],
+    ["wp", "c_int"],
+    ["shift_h", "c_int"],
+    ["shift_w", "c_int"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_attention_f32"
+fn_type = "FnStrassenWindowAttn"
+unit = "custom/window_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["qkv", "*const c_void"],
+    ["rpb_table", "*const f32"],
+    ["out", "*mut c_void"],
+    ["b_win", "c_int"],
+    ["num_heads", "c_int"],
+    ["head_dim", "c_int"],
+    ["h_sp", "c_int"],
+    ["w_sp", "c_int"],
+    ["hp", "c_int"],
+    ["wp", "c_int"],
+    ["shift_h", "c_int"],
+    ["shift_w", "c_int"],
+    ["scale", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_partition_bf16"
+fn_type = "FnStrassenWindowPartitionShift"
+unit = "custom/window_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["h", "c_int"],
+    ["w", "c_int"],
+    ["hp", "c_int"],
+    ["wp", "c_int"],
+    ["c", "c_int"],
+    ["h_sp", "c_int"],
+    ["w_sp", "c_int"],
+    ["shift_h", "c_int"],
+    ["shift_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_partition_f32"
+fn_type = "FnStrassenWindowPartitionShift"
+unit = "custom/window_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["h", "c_int"],
+    ["w", "c_int"],
+    ["hp", "c_int"],
+    ["wp", "c_int"],
+    ["c", "c_int"],
+    ["h_sp", "c_int"],
+    ["w_sp", "c_int"],
+    ["shift_h", "c_int"],
+    ["shift_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_reverse_bf16"
+fn_type = "FnStrassenWindowPartitionShift"
+unit = "custom/window_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["h", "c_int"],
+    ["w", "c_int"],
+    ["hp", "c_int"],
+    ["wp", "c_int"],
+    ["c", "c_int"],
+    ["h_sp", "c_int"],
+    ["w_sp", "c_int"],
+    ["shift_h", "c_int"],
+    ["shift_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "window_reverse_f32"
+fn_type = "FnStrassenWindowPartitionShift"
+unit = "custom/window_attention.cu"
+group = "conv_vae"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32"]
+optional = false
+ret = "CuResult"
+args = [
+    ["src", "*const c_void"],
+    ["dst", "*mut c_void"],
+    ["batch", "c_int"],
+    ["h", "c_int"],
+    ["w", "c_int"],
+    ["hp", "c_int"],
+    ["wp", "c_int"],
+    ["c", "c_int"],
+    ["h_sp", "c_int"],
+    ["w_sp", "c_int"],
+    ["shift_h", "c_int"],
+    ["shift_w", "c_int"],
+    ["stream", "CuStream"],
+]
+
+# ============================================================================
+# Internal required symbols (called intra-sidecar, not RawKernelTable slots)
+# ============================================================================
+
+[[kernel]]
+name = "ck_block_sparse_attention_int8_mma"
+table_slot = false
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16", "int8"]
+head_dims = [128]
+optional = true
+guard = "COMFY_KITCHEN_SAGE_SOL"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_start_row", "c_int"],
+    ["sink_q_tokens", "c_int"],
+    ["sink_k_tokens", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["tau", "f32"],
+    ["stream", "CuStream"],
+]
+
+# ============================================================================
+# Rust sub-bundle projections (backwards-compatible accessors on KernelSidecarBundle)
+# ============================================================================
+
+[[bundle]]
+name = "StrassenLtxOpsBundle"
+all_optional = false
+fields = [
+    ["add_table_mod_bf16", "add_scale_shift_table_bf16", true],
+    ["affine_modulate_bf16", "modulate_bf16", true],
+    ["rope_split_per_head_bf16", "rope_split_per_head_bf16", true],
+    ["attn_head_gate_bf16", "attention_head_gate_bf16", true],
+    ["gelu_tanh_bf16", "gelu_tanh_bf16", true],
+]
+
+[[bundle]]
+name = "StrassenConvVaeBundle"
+all_optional = false
+fields = [
+    ["group_norm_bf16", "group_norm_bf16", true],
+    ["im2col_nchw_strip_bf16", "im2col_bf16", true],
+    ["bias_nhwc_to_nchw_strip_bf16", "nhwc_to_nchw_add_bias_bf16", true],
+    ["nchw_to_nhwc_bf16", "nchw_to_nhwc_bf16", true],
+    ["nhwc_to_nchw_bf16", "nhwc_to_nchw_bf16", true],
+    ["add_bias_bf16", "add_bias_bf16", true],
+    ["add_nchw_bias_bf16", "add_bias_nchw_bf16", false],
+    ["layer_norm_affine_bf16", "layer_norm_bf16", true],
+    ["geglu_bf16", "geglu_bf16", true],
+    ["broadcast_time_emb_add_bf16", "add_timestep_embedding_bf16", true],
+    ["upsample_nearest_2x_bf16", "upsample_nearest_2x_bf16", true],
+    ["channel_concat_bf16", "concat_channels_bf16", true],
+    ["add_residual_bf16", "add_bf16", true],
+    ["scale_bf16", "scale_bf16", true],
+    ["cfg_blend_bf16", "cfg_blend_bf16", true],
+    ["flash_sdpa_hd512_bf16", "flash_attention_d512_bf16", true],
+    ["flux2_unpatchify_bn_bf16", "flux2_vae_unpatchify_bf16", true],
+    ["add_bias_f32", "add_bias_f32", false],
+    ["layer_norm_affine_f32", "layer_norm_f32", false],
+    ["im2col_nchw_strip_f32", "im2col_f32", false],
+    ["bias_nhwc_to_nchw_strip_f32", "nhwc_to_nchw_add_bias_f32", false],
+    ["depthwise_conv2d_bf16", "conv2d_depthwise_bf16", false],
+    ["depthwise_conv2d_f32", "conv2d_depthwise_f32", false],
+    ["deform_im2col_bf16", "deformable_im2col_bf16", false],
+    ["deform_im2col_f32", "deformable_im2col_f32", false],
+    ["window_attn_bf16", "window_attention_bf16", false],
+    ["window_attn_f32", "window_attention_f32", false],
+    ["window_partition_shift_bf16", "window_partition_bf16", false],
+    ["window_partition_shift_f32", "window_partition_f32", false],
+    ["window_unpartition_unshift_bf16", "window_reverse_bf16", false],
+    ["window_unpartition_unshift_f32", "window_reverse_f32", false],
+    ["unary_bf16", "unary_activation_bf16", false],
+    ["unary_f32", "unary_activation_f32", false],
+    ["batch_norm_eval_nchw_bf16", "batch_norm_eval_bf16", false],
+    ["batch_norm_eval_nchw_f32", "batch_norm_eval_f32", false],
+    ["bilinear_interpolate_nchw_bf16", "interpolate_bilinear_bf16", false],
+    ["bilinear_interpolate_nchw_f32", "interpolate_bilinear_f32", false],
+    ["bicubic_interpolate_nchw_bf16", "interpolate_bicubic_bf16", false],
+    ["bicubic_interpolate_nchw_f32", "interpolate_bicubic_f32", false],
+    ["nchw_to_rgb8_bf16", "nchw_to_rgb8_bf16", false],
+    ["nchw_to_rgb8_f32", "nchw_to_rgb8_f32", false],
+    ["mul_spatial_gate_nchw_bf16", "spatial_gate_bf16", false],
+    ["mul_spatial_gate_nchw_f32", "spatial_gate_f32", false],
+    ["adaptive_avg_pool2d_1x1_bf16", "global_avg_pool2d_bf16", false],
+    ["adaptive_avg_pool2d_1x1_f32", "global_avg_pool2d_f32", false],
+    ["mul_bf16", "mul_bf16", false],
+    ["mul_f32", "mul_f32", false],
+    ["l2_normalize_rows_f32", "l2_normalize_f32", false],
+    ["scale_softmax_rows_f32", "scaled_softmax_f32", false],
+    ["aim_gate_fuse_f32", "dat2_aim_gate_f32", false],
+    ["group_norm_f16", "group_norm_f16", false],
+    ["im2col_nchw_strip_f16", "im2col_f16", false],
+    ["bias_nhwc_to_nchw_strip_f16", "nhwc_to_nchw_add_bias_f16", false],
+    ["add_bias_f16", "add_bias_f16", false],
+    ["add_nchw_bias_f16", "add_bias_nchw_f16", false],
+    ["layer_norm_affine_f16", "layer_norm_f16", false],
+    ["add_residual_f16", "add_f16", false],
+    ["scale_f16", "scale_f16", false],
+    ["flash_sdpa_hd512_f16", "flash_attention_d512_f16", false],
+    ["depthwise_conv2d_f16", "conv2d_depthwise_f16", false],
+    ["unary_f16", "unary_activation_f16", false],
+    ["batch_norm_eval_nchw_f16", "batch_norm_eval_f16", false],
+    ["bilinear_interpolate_nchw_f16", "interpolate_bilinear_f16", false],
+    ["bicubic_interpolate_nchw_f16", "interpolate_bicubic_f16", false],
+    ["nchw_to_rgb8_f16", "nchw_to_rgb8_f16", false],
+    ["mul_spatial_gate_nchw_f16", "spatial_gate_f16", false],
+    ["adaptive_avg_pool2d_1x1_f16", "global_avg_pool2d_f16", false],
+    ["mul_f16", "mul_f16", false],
+]
+
+[[bundle]]
+name = "StrassenElementwiseBundle"
+all_optional = false
+fields = [
+    ["rms_norm_bf16", "rms_norm_bf16", true],
+    ["qk_rms_norm_bf16", "qk_rms_norm_bf16", true],
+    ["silu_bf16", "silu_bf16", true],
+    ["silu_mul_bf16", "swiglu_bf16", true],
+    ["rope_4d_bf16", "rope_4d_bf16", true],
+    ["flash_sdpa_bf16", "flash_attention_d128", true],
+    ["flash_sdpa_bf16_scalar", "flash_attention_bf16", false],
+    ["flash_sdpa_bf16_fp16acc", "flash_attention_fp16acc", false],
+    ["euler_step_bf16", "euler_step_bf16", true],
+    ["add_bias_bf16", "add_bias_bf16", false],
+    ["fused_adaln_rmsnorm_bf16", "adaln_rms_norm_bf16", false],
+    ["fused_adaln_layernorm_bf16", "adaln_layer_norm_bf16", false],
+    ["ck_adaln_bf16", "ck_adaln_layer_norm_bf16", false],
+    ["ck_rms_adaln_bf16", "ck_adaln_rms_norm_bf16", false],
+    ["fused_gate_residual_bf16", "gated_residual_bf16", false],
+    ["fused_tanh_gate_residual_bf16", "tanh_gated_residual_bf16", false],
+    ["fused_qk_rmsnorm_rope_bf16", "qk_norm_rope_bf16", false],
+    ["fused_rmsnorm_rope_split_per_head_bf16", "qk_norm_rope_split_per_head_bf16", false],
+    ["clamp_bf16_inplace", "clamp_bf16", false],
+    ["zero_center_rms_norm_bf16", "rms_norm_zero_centered_bf16", false],
+    ["situ_bf16", "situ_bf16", false],
+    ["sigmoid_mul_bf16", "sigmoid_gate_bf16", false],
+    ["row_softmax_bf16", "softmax_bf16", false],
+    ["gather_rows_bf16", "gather_rows_bf16", false],
+    ["moe_combine_bf16", "moe_combine", false],
+    ["moe_route_topk_f32", "moe_topk_softmax", false],
+    ["moe_permute_indices_i32", "moe_permute", false],
+    ["moe_grouped_gemm_bf16", "moe_grouped_gemm", false],
+    ["moe_grouped_gemm_swiglu_bf16", "moe_grouped_gemm_swiglu", false],
+    ["fused_blocks_workspace_bytes", "qkv_norm_rope_quantize_workspace_bytes", false],
+    ["fused_qkv_norm_rope_bf16", "qkv_norm_rope_bf16", false],
+    ["fused_qkv_norm_rope_quant_int8", "qkv_norm_rope_quantize_int8", false],
+    ["fused_residual_rmsnorm_adaln_bf16", "residual_rms_norm_adaln_bf16", false],
+    ["fused_residual_rmsnorm_adaln_fp8", "residual_rms_norm_adaln_quantize_fp8", false],
+    ["rms_norm_f16", "rms_norm_f16", false],
+    ["silu_f16", "silu_f16", false],
+    ["flash_sdpa_f16_scalar", "flash_attention_f16", false],
+    ["add_bias_f16", "add_bias_f16", false],
+    ["affine_modulate_f16", "modulate_f16", false],
+    ["attn_head_gate_f16", "attention_head_gate_f16", false],
+    ["fused_adaln_rmsnorm_f16", "adaln_rms_norm_f16", false],
+    ["fused_adaln_layernorm_f16", "adaln_layer_norm_f16", false],
+    ["fused_gate_residual_f16", "gated_residual_f16", false],
+    ["fused_tanh_gate_residual_f16", "tanh_gated_residual_f16", false],
+    ["clamp_f16_inplace", "clamp_f16", false],
+    ["zero_center_rms_norm_f16", "rms_norm_zero_centered_f16", false],
+    ["row_softmax_f16", "softmax_f16", false],
+]
+
+[[bundle]]
+name = "StrassenCudnnBundle"
+all_optional = false
+fields = [
+    ["sdpa_available", "cudnn_sdpa_available", true],
+    ["sdpa_prepare", "cudnn_sdpa_prepare", true],
+    ["sdpa_prepare_desc", "cudnn_sdpa_prepare_desc", true],
+    ["sdpa_bf16", "cudnn_sdpa_bf16", true],
+    ["sdpa_causal_prepare", "cudnn_sdpa_causal_prepare", false],
+    ["sdpa_causal_bf16", "cudnn_sdpa_causal_bf16", false],
+    ["sdpa_bf16_ex", "cudnn_sdpa_bf16_ex", false],
+    ["scratch_generation", "cudnn_scratch_generation", false],
+    ["release_scratch", "cudnn_release_scratch", false],
+    ["set_external_workspace", "cudnn_set_external_workspace", false],
+    ["sdpa_workspace_bytes", "cudnn_sdpa_workspace_bytes", false],
+    ["conv2d_workspace_bytes", "cudnn_conv2d_workspace_bytes", false],
+    ["conv2d_available", "cudnn_conv2d_available", false],
+    ["conv2d_prepare", "cudnn_conv2d_prepare", false],
+    ["conv2d_bf16", "cudnn_conv2d_bf16", false],
+    ["conv2d_bf16_ex", "cudnn_conv2d_bf16_ex", false],
+    ["conv2d_nhwc_prepare", "cudnn_conv2d_nhwc_prepare", false],
+    ["conv2d_nhwc_bf16", "cudnn_conv2d_nhwc_bf16", false],
+    ["conv3d_workspace_bytes", "cudnn_conv3d_workspace_bytes", false],
+    ["conv3d_ndhwc_bf16", "cudnn_conv3d_ndhwc_bf16", false],
+    ["conv3d_ndhwc_f32", "cudnn_conv3d_ndhwc_f32", false],
+    ["conv3d_bf16_ex", "cudnn_conv3d_bf16_ex", false],
+    ["conv3d_f32_ex", "cudnn_conv3d_f32_ex", false],
+    ["sdpa_f16", "cudnn_sdpa_f16", false],
+    ["sdpa_causal_f16", "cudnn_sdpa_causal_f16", false],
+    ["sdpa_f16_ex", "cudnn_sdpa_f16_ex", false],
+    ["sdpa_f16_workspace_bytes", "cudnn_sdpa_f16_workspace_bytes", false],
+    ["conv2d_f16_workspace_bytes", "cudnn_conv2d_f16_workspace_bytes", false],
+    ["conv2d_f16", "cudnn_conv2d_f16", false],
+    ["conv2d_f16_ex", "cudnn_conv2d_f16_ex", false],
+    ["conv2d_nhwc_f16", "cudnn_conv2d_nhwc_f16", false],
+    ["conv3d_ndhwc_f16", "cudnn_conv3d_ndhwc_f16", false],
+    ["conv3d_f16_ex", "cudnn_conv3d_f16_ex", false],
+]
+
+[[bundle]]
+name = "StrassenQuantOpsBundle"
+all_optional = true
+fields = [
+    ["int8_rotate_quantize", "quantize_int8_hadamard", false],
+    ["int8_rotate_quantize_prologue", "quantize_int8_hadamard", false],
+    ["int8_mma_sync_gemm", "gemm_int8_mma", false],
+    ["int8_tma_gemm", "gemm_int8_tma", false],
+    ["int8_gemv", "gemv_int8_hadamard", false],
+    ["fp8_quantize", "quantize_fp8_rowwise", false],
+    ["fp8_gemm", "gemm_fp8_tma", false],
+    ["cutlass_fp8_gemm_evt_workspace_bytes", "gemm_fp8_gated_residual_tma_workspace_bytes", false],
+    ["cutlass_fp8_gemm_evt_res_gate_sm120", "gemm_fp8_gated_residual_tma", false],
+    ["svdq_quantize", "svdquant_quantize", false],
+    ["svdq_gemm", "svdquant_gemm", false],
+    ["w4a8_gemm", "gemm_w4a8_mma", false],
+    ["w4a8_unpack", "w4a8_unpack", false],
+    ["nvfp4_gemm", "gemm_nvfp4", false],
+    ["nvfp4_sm100_available", "gemm_nvfp4_tcgen05_available", false],
+    ["nvfp4_sm100_workspace_bytes", "gemm_nvfp4_tcgen05_workspace_bytes", false],
+    ["nvfp4_sm100_swizzled_scale_bytes", "gemm_nvfp4_tcgen05_swizzled_scale_bytes", false],
+    ["nvfp4_sm100_swizzle_scales", "gemm_nvfp4_tcgen05_swizzle_scales", false],
+    ["nvfp4_sm100_gemm", "gemm_nvfp4_tcgen05", false],
+    ["lora_bake_fp8_rowwise", "lora_bake_fp8_rowwise", false],
+    ["lora_bake_int8_convrot", "lora_bake_int8_hadamard", false],
+    ["lora_bake_nvfp4", "lora_bake_nvfp4", false],
+    ["lokr_expand_chunk", "lokr_expand_chunk", false],
+    ["conv8", "conv3d_int8_mma", false],
+    ["conv8_quant", "group_norm_silu_quantize_int8", false],
+    ["ck_int8_gemm", "ck_gemm_int8_mma", false],
+    ["ck_group_norm_pad3d_workspace_bytes", "group_norm_silu_pad3d_workspace_bytes", false],
+    ["ck_group_norm_stats3d", "group_norm_stats_3d", false],
+    ["ck_group_norm_pad3d", "group_norm_silu_pad3d", false],
+    ["ck_cutlass_conv3d_fp16", "ck_conv3d_fp16", false],
+]
+
+[[bundle]]
+name = "StrassenAttnSolBundle"
+all_optional = true
+fields = [
+    ["attn_workspace_bytes", "attention_workspace_bytes", false],
+    ["attn_fwd", "attention_forward", false],
+    ["workspace_bytes", "block_sparse_attention_workspace_bytes", false],
+    ["int8_dense_bf16", "attention_int8_mma", false],
+    ["sol_bf16", "block_sparse_attention_int8_mma", false],
+    ["na3d", "neighborhood_attention_3d", false],
+    ["window_attention_na3d", "window_attention_3d", false],
+    ["ck_sage_workspace_bytes", "ck_attention_int8_workspace_bytes", false],
+    ["ck_sage_int8_bf16", "ck_attention_int8_mma", false],
+]
+
+[[bundle]]
+name = "StrassenVae3dBundle"
+all_optional = false
+fields = [
+    ["causal_pad3d_bf16_f32", "causal_pad3d", true],
+    ["rmsnorm_fp32", "rms_norm_f32", true],
+    ["layerscale_residual_bf16_f32", "layer_scale_residual_bf16_f32", true],
+    ["vit_rope_nd_f32_bf16", "rope_nd", true],
+    ["cast_dtype", "cast", false],
+    ["copy_strided", "copy_strided", false],
+    ["conv3d_f32", "conv3d_f32", false],
+    ["conv3d_bf16", "conv3d_bf16", false],
+    ["conv3d_f16", "conv3d_f16", false],
+    ["layerscale_residual_f16_f32", "layer_scale_residual_f16_f32", false],
+    ["zero_center_rms_norm_f32", "rms_norm_zero_centered_f32", false],
+]
+
+[[bundle]]
+name = "StrassenAudioF32Bundle"
+all_optional = false
+fields = [
+    ["snake1d_f32", "snake_f32", true],
+    ["snake_beta_f32", "snake_beta_f32", true],
+    ["conv1d_f32", "conv1d_f32", true],
+    ["conv_transpose1d_f32", "conv_transpose1d_f32", true],
+    ["add_f32_inplace", "add_f32", false],
+    ["scale_f32_inplace", "scale_f32", false],
+    ["clamp_f32_inplace", "clamp_f32", false],
+    ["silu_f32", "silu_f32", false],
+    ["pad_1d_replicate", "pad_replicate_1d", false],
+    ["kaiser_sinc_resample1d_f32", "resample_1d_sinc_f32", false],
+    ["im2col_1d_f32", "im2col_1d_f32", false],
+    ["transpose_add_bias_1d_f32", "nlc_to_ncl_add_bias_f32", false],
+    ["transpose_pack_1d_f32", "ncl_to_nlc_f32", false],
+    ["col2im_1d_f32", "col2im_1d_f32", false],
+    ["conv1d_depthwise_f32", "conv1d_depthwise_f32", false],
+    ["add_bias_f32", "add_bias_f32", false],
+    ["add_nchw_bias_f32", "add_bias_nchw_f32", false],
+]
+

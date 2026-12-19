@@ -17,7 +17,7 @@ pub mod catalog;
 pub mod plan_cache;
 pub mod telemetry;
 
-pub use abi::SIDECAR_ABI_VERSION;
+pub use abi::{SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH};
 #[cfg(feature = "cuda")]
 pub use abi::probe_sidecar_abi_version;
 pub use catalog::{

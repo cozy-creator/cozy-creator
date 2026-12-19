@@ -18,6 +18,7 @@
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/gemm_sm80.cu`).
 // Adapted from Comfy-Org/comfy-kitchen v0.2.37 (`cutlass_gemm_int8.cu`) + vLLM sm89 tile (Apache-2.0).
 #include "export.h"
+#include "kernel_table.hpp"
 #include "gemm_int8.h"
 
 namespace cozy_int8::mma_sync {

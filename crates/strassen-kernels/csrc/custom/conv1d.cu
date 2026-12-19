@@ -3,6 +3,7 @@
 // Compiled WITHOUT `--use_fast_math` (exact IEEE-754 float32 reductions).
 
 #include "cuda_common.cuh"
+#include "kernel_table.hpp"
 
 using namespace strassen_kernels_detail;
 

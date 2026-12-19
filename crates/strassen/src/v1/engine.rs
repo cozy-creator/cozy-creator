@@ -1725,14 +1725,12 @@ impl Engine {
             .as_deref()
             .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() });
         let cublas = CublasLt::load_with_sidecar_dir(sidecar_dir)?;
-        let ops = match &config.sidecar_path {
-            Some(path) => StrassenKernelOps::load(path)?,
-            None => StrassenKernelOps::discover_and_load(arch)?,
-        };
-        let conv_vae_ops = match &config.sidecar_path {
-            Some(path) => StrassenConvVaeOps::load(path).ok(),
-            None => StrassenConvVaeOps::discover_and_load(arch).ok(),
-        };
+        let sidecar = Arc::new(match &config.sidecar_path {
+            Some(path) => crate::kernels::abi::KernelSidecarBundle::load(path)?,
+            None => crate::kernels::abi::KernelSidecarBundle::discover_and_load(arch)?,
+        });
+        let ops = StrassenKernelOps::from_bundle(Arc::clone(&sidecar))?;
+        let conv_vae_ops = StrassenConvVaeOps::from_bundle(sidecar).ok();
 
         // CUTLASS 2.x LeanStreamK 128x256 INT8 GEMM (`gemm_sm80.cu` config 5) needs
         // `~2 * sm_count * 128 KiB` of partial-reduction + barrier scratch (~44 MiB on

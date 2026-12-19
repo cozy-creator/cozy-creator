@@ -16,6 +16,7 @@
 
 #include "attention_common.cuh"
 #include "attention.h"
+#include "kernel_table.hpp"
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
 extern "C" int ck_block_sparse_attention_workspace_bytes(
@@ -25,56 +26,6 @@ extern "C" int ck_block_sparse_attention_workspace_bytes(
     int seq_k,
     int head_dim,
     size_t* out_bytes);
-extern "C" int ck_block_sparse_attention_int8_mma(
-    const void* q,
-    const void* k,
-    const void* v,
-    void* out,
-    void* workspace,
-    size_t workspace_bytes,
-    int batch,
-    int heads,
-    int seq_q,
-    int seq_k,
-    int head_dim,
-    int q_start_row,
-    int sink_q_tokens,
-    int sink_k_tokens,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride,
-    int64_t v_seq_stride,
-    int64_t o_seq_stride,
-    float scale,
-    float tau,
-    cudaStream_t stream);
-extern "C" int ck_attention_int8_workspace_bytes(
-    int batch,
-    int heads,
-    int kv_heads,
-    int seq_q,
-    int seq_k,
-    int head_dim,
-    size_t* out_bytes);
-extern "C" int ck_attention_int8_mma(
-    const void* q,
-    const void* k,
-    const void* v,
-    void* out,
-    void* workspace,
-    size_t workspace_bytes,
-    int batch,
-    int heads,
-    int kv_heads,
-    int seq_q,
-    int seq_k,
-    int head_dim,
-    int q_start_row,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride,
-    int64_t v_seq_stride,
-    int64_t o_seq_stride,
-    float scale,
-    cudaStream_t stream);
 #endif
 
 namespace strassen_attn {

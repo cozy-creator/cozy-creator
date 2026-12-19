@@ -48,6 +48,8 @@
 #include <cstdlib>
 
 #include "export.h"
+#include "kernel_table.hpp"
+#include "../ptx/mma_sm80.hpp"
 
 #if defined(__CUDA_ARCH__) &&                                                      \
     ((__CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)) ||             \
@@ -240,23 +242,7 @@ __device__ __forceinline__ uint32_t e2m1_code_sw(float q) {
 // byte-merge into zero-overhead F2FP hardware instructions.
 __device__ __forceinline__ uint32_t pack_e2m1_x8(const float* v) {
 #if defined(STRASSEN_NVFP4_SM120_HW_PTX)
-    uint32_t bits;
-    asm volatile(
-        "{\n"
-        ".reg .b8 byte0;\n"
-        ".reg .b8 byte1;\n"
-        ".reg .b8 byte2;\n"
-        ".reg .b8 byte3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n"
-        "mov.b32 %0, {byte0, byte1, byte2, byte3};\n"
-        "}"
-        : "=r"(bits)
-        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
-          "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-    return bits;
+    return strassen::ptx::cvt_e2m1x8_f32(v);
 #else
     return e2m1_code_sw(v[0]) | (e2m1_code_sw(v[1]) << 4u) |
            (e2m1_code_sw(v[2]) << 8u) | (e2m1_code_sw(v[3]) << 12u) |
@@ -276,15 +262,10 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(
     uint32_t sa,
     uint32_t sb) {
 #if defined(STRASSEN_NVFP4_SM120_HW_PTX)
-    asm volatile(
-        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1."
-        "e2m1.f32.ue4m3 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, "
-        "{%13}, {%14,%15};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w),
-          "r"(b0), "r"(b1),
-          "r"(sa), "n"(0), "h"(static_cast<short>(IdA)),
-          "r"(sb), "n"(0), "h"(static_cast<short>(IdB)));
+    strassen::ptx::mma_m16n8k64_e2m1_nvfp4_f32(
+        d, a.x, a.y, a.z, a.w, b0, b1,
+        sa, static_cast<short>(IdA),
+        sb, static_cast<short>(IdB));
 #else
     // Exact warp-shuffle emulation for builds without `sm_120a`/`sm_121a` feature flag
     // (guarantees correct results even if invoked on a mis-flagged build).
@@ -727,17 +708,9 @@ __device__ __forceinline__ void mma_m16n8k16_f32(
     uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (MmaHalf) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        strassen::ptx::mma_m16n8k16_f16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
     } else {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        strassen::ptx::mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
     }
 #else
     (void)d0; (void)d1; (void)d2; (void)d3;

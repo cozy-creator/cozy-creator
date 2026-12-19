@@ -3,6 +3,8 @@
 // Compiled WITHOUT `--use_fast_math` (exact IEEE-754 float32 reductions).
 
 #include "cuda_common.cuh"
+#include "kernel_table.hpp"
+#include "../ptx/mma_sm80.hpp"
 
 using namespace strassen_kernels_detail;
 
@@ -169,42 +171,32 @@ __device__ __forceinline__ int fa_swiz_idx(int row, int col) {
 }
 
 __device__ __forceinline__ void fa_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr));
+    strassen::ptx::cp_async_cg_16(smem_addr, gmem_ptr);
 }
 
 __device__ __forceinline__ void fa_cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::);
+    strassen::ptx::cp_async_commit_group();
 }
 
 __device__ __forceinline__ void fa_cp_async_wait_all() {
-    asm volatile("cp.async.wait_group 0;\n" ::);
+    strassen::ptx::cp_async_wait_group<0>();
 }
 
 __device__ __forceinline__ void fa_ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4(r0, r1, r2, r3, smem_addr);
 }
 
 __device__ __forceinline__ void fa_ldmatrix_x4_trans(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4_trans(r0, r1, r2, r3, smem_addr);
 }
 
 __device__ __forceinline__ void fa_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 
 __device__ __forceinline__ uint32_t fa_pack_bf16x2(float lo, float hi) {
@@ -215,10 +207,8 @@ __device__ __forceinline__ uint32_t fa_pack_bf16x2(float lo, float hi) {
 __device__ __forceinline__ float fa_fast_exp(float x) {
     // Hardware SFU EX2.APPROX.FTZ.F32: max relative error < 5e-7 (~16,000x finer than BF16),
     // matching FlashAttention-2's exact softmax throughput.
-    float y;
     const float scaled = x * 1.4426950408889634074f;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(scaled));
-    return y;
+    return strassen::ptx::ex2_approx_ftz_f32(scaled);
 }
 
 __device__ __forceinline__ void fa_cp_async_tile_64x128(

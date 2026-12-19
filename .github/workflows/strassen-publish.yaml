@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Strassen release tag (strassen-v* or strassen-rc-*, e.g. strassen-v0.29.0) or 'dry-run' for artifacts only"
+        description: "Strassen release tag (strassen-v* or strassen-rc-*, e.g. strassen-v0.29.0), 'dry-run' (all artifacts), or 'dry-run-sidecars' (CUDA sidecars only)"
         required: true
         default: dry-run
         type: string
@@ -61,12 +61,14 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       publishing: ${{ steps.resolve.outputs.publishing }}
+      sidecars_only: ${{ steps.resolve.outputs.sidecars_only }}
       version: ${{ steps.resolve.outputs.version }}
       sm_arches: ${{ steps.resolve.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
       llama_cuda_arches: ${{ steps.resolve.outputs.llama_cuda_arches }}
       llama_cuda_arches_slug: ${{ steps.resolve.outputs.llama_cuda_arches_slug }}
       kernel_pins_hash: ${{ steps.resolve.outputs.kernel_pins_hash }}
+      cudnn_frontend_ref: ${{ steps.resolve.outputs.cudnn_frontend_ref }}
       linux_sidecar_matrix: ${{ steps.resolve.outputs.linux_sidecar_matrix }}
       windows_sms: ${{ steps.resolve.outputs.windows_sms }}
       windows_sidecar_matrix: ${{ steps.resolve.outputs.windows_sidecar_matrix }}
@@ -101,11 +103,15 @@ jobs:
           INPUT_REUSE_SIDECARS_FROM: ${{ inputs.reuse_sidecars_from }}
         run: |
           set -euo pipefail
+          sidecars_only="false"
           if [ "$EVENT_NAME" = "push" ]; then
             tag="$REF_NAME"
             reuse_sidecars_from=""
           else
-            if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
+            if [ "$INPUT_TAG" = "dry-run-sidecars" ]; then
+              tag=""
+              sidecars_only="true"
+            elif [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
               tag="$INPUT_TAG"
             else
               tag=""
@@ -164,9 +170,50 @@ jobs:
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
           version="${tag:-${ws_version}+g${sha8}}"
-          supported="$(tr -d '[:space:]' < crates/strassen-kernels/linux-sm.txt)"
+          supported="$(python3 - <<'PY'
+          import pathlib, re
+          src = pathlib.Path("crates/strassen-kernels/src/catalog.rs").read_text()
+          start = src.index("pub const ARCH_SPECS:")
+          body = src[start : src.index("];", start)]
+          sms = []
+          for blk in body.split("ArchSpec {")[1:]:
+              code = re.search(r"sm_code:\s*(\d+)", blk)
+              ship = re.search(r"ship_linux_x86_64:\s*(true|false)", blk)
+              if code and ship and ship.group(1) == "true":
+                  sms.append(code.group(1))
+          assert sms, "no Linux SMs parsed from ARCH_SPECS"
+          print(",".join(sms))
+          PY
+          )"
           arches="${INPUT_SM_ARCHES:-$supported}"
-          windows_sms="$(tr -d '[:space:]' < crates/strassen-kernels/windows-sm.txt)"
+          windows_sms="$(python3 - <<'PY'
+          import pathlib, re
+          src = pathlib.Path("crates/strassen-kernels/src/catalog.rs").read_text()
+          start = src.index("pub const ARCH_SPECS:")
+          body = src[start : src.index("];", start)]
+          sms = []
+          for blk in body.split("ArchSpec {")[1:]:
+              code = re.search(r"sm_code:\s*(\d+)", blk)
+              ship = re.search(r"ship_windows_x86_64:\s*(true|false)", blk)
+              if code and ship and ship.group(1) == "true":
+                  sms.append(code.group(1))
+          assert sms, "no Windows SMs parsed from ARCH_SPECS"
+          print(",".join(sms))
+          PY
+          )"
+          cudnn_frontend_ref="$(python3 - <<'PY'
+          import pathlib, re, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/strassen-kernels/UPSTREAM-PINS.toml").read_text())["pins"]
+          wf = pathlib.Path(".github/workflows/strassen-publish.yaml").read_text()
+          for key, repo in (("cutlass", "NVIDIA/cutlass"), ("comfy_kitchen", "Comfy-Org/comfy-kitchen"), ("cudnn_frontend", "NVIDIA/cudnn-frontend")):
+              sha = doc[key].get("commit", "")
+              assert re.fullmatch(r"[0-9a-f]{40}", sha), f"pins.{key}.commit must be a 40-hex SHA in UPSTREAM-PINS.toml (got {sha!r})"
+              if key != "cudnn_frontend":
+                  refs = re.findall(rf"repository:\s*{re.escape(repo)}\s*\n\s*ref:\s*([0-9a-f]{{40}})", wf)
+                  assert refs and all(r == sha for r in refs), f"{repo} ref mismatch vs UPSTREAM-PINS.toml: workflow={refs} pin={sha}"
+          print(doc["cudnn_frontend"]["commit"])
+          PY
+          )"
           echo "windows_sms=$windows_sms" >> "$GITHUB_OUTPUT"
           IFS=',' read -r -a requested <<< "$arches"
           for sm in "${requested[@]}"; do
@@ -205,18 +252,18 @@ jobs:
           llama_cuda_arches="$(IFS=';'; echo "${cuda_arch_list[*]}")"
           llama_cuda_arches_slug="${llama_cuda_arches//;/_}"
 
-          # Hash pinned external kernel refs and CUDA container image so all parallel per-SM sidecar shards share one cache key (xs-259, CI-12).
-          kernel_pins_hash="$(awk '
+          # Hash pinned external kernel refs, UPSTREAM-PINS.toml, and CUDA container image so all parallel per-SM sidecar shards share one cache key (xs-259, CI-12).
+          kernel_pins_hash="$({ awk '
             /^[[:space:]]*image:[[:space:]]*nvidia\/cuda:/ {
               img = $2; gsub(/["\047]/, "", img); print "cuda_image=" img; next
             }
-            /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+            /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen|NVIDIA\/cudnn-frontend)([[:space:]]*(#.*)?)?$/ {
               repo = $2; next
             }
             repo != "" && /^[[:space:]]*ref:[[:space:]]*/ {
               ref = $2; gsub(/["\047]/, "", ref); print repo "=" ref; repo = ""
             }
-          ' .github/workflows/strassen-publish.yaml | LC_ALL=C sort -u | sha256sum | cut -c1-16)"
+          ' .github/workflows/strassen-publish.yaml | LC_ALL=C sort -u; cat crates/strassen-kernels/UPSTREAM-PINS.toml; } | sha256sum | cut -c1-16)"
 
           linux_sidecar_matrix="$(python3 -c '
           import json, sys
@@ -233,12 +280,14 @@ jobs:
           {
             echo "tag=$tag"
             echo "publishing=$publishing"
+            echo "sidecars_only=$sidecars_only"
             echo "version=$version"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
             echo "llama_cuda_arches=$llama_cuda_arches"
             echo "llama_cuda_arches_slug=$llama_cuda_arches_slug"
             echo "kernel_pins_hash=$kernel_pins_hash"
+            echo "cudnn_frontend_ref=$cudnn_frontend_ref"
             echo "linux_sidecar_matrix=$linux_sidecar_matrix"
             echo "windows_sidecar_matrix=$windows_sidecar_matrix"
             echo "reuse_sidecars_from=$reuse_sidecars_from"
@@ -285,13 +334,17 @@ jobs:
           git fetch --no-tags --depth=1 origin "+refs/tags/$REUSE_TAG:refs/tags/$REUSE_TAG"
           drift="$(git diff --name-only "$REUSE_TAG"..HEAD -- \
             crates/strassen-kernels/csrc/ \
-            crates/strassen-kernels/scripts/build_sidecar.sh \
-            crates/strassen-kernels/scripts/build_sidecar.ps1 \
-            crates/strassen-kernels/linux-sm.txt \
-            crates/strassen-kernels/windows-sm.txt)"
+            crates/strassen-kernels/src/abi.rs \
+            crates/strassen-kernels/src/catalog.rs \
+            crates/strassen-kernels/kernels.toml \
+            crates/strassen-kernels/codegen/ \
+            crates/strassen-kernels/CMakeLists.txt \
+            crates/strassen-kernels/CMakePresets.json \
+            crates/strassen-kernels/cmake/ \
+            crates/strassen-kernels/UPSTREAM-PINS.toml)"
 
           # Also detect bumps to pinned external kernel repositories (NVIDIA/cutlass,
-          # Comfy-Org/comfy-kitchen) or the CUDA container image without false-positiving on unrelated workflow edits (CI-12).
+          # Comfy-Org/comfy-kitchen, NVIDIA/cudnn-frontend) or the CUDA container image without false-positiving on unrelated workflow edits (CI-12).
           extract_kernel_pins() {
             awk '
               /^[[:space:]]*image:[[:space:]]*nvidia\/cuda:/ {
@@ -300,7 +353,7 @@ jobs:
                 print "cuda_image=" img
                 next
               }
-              /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+              /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen|NVIDIA\/cudnn-frontend)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
               }
@@ -316,8 +369,9 @@ jobs:
           old_pins="$(git show "$REUSE_TAG":.github/workflows/strassen-publish.yaml | extract_kernel_pins)"
           if ! printf '%s\n' "$head_pins" | grep -q '^cuda_image=' || \
              ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
-             ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
-            echo "::error::failed to extract pinned CUDA image and NVIDIA/cutlass, Comfy-Org/comfy-kitchen refs from .github/workflows/strassen-publish.yaml"
+             ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen=' || \
+             ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cudnn-frontend='; then
+            echo "::error::failed to extract pinned CUDA image and NVIDIA/cutlass, Comfy-Org/comfy-kitchen, NVIDIA/cudnn-frontend refs from .github/workflows/strassen-publish.yaml"
             exit 1
           fi
           if [ "$old_pins" != "$head_pins" ]; then
@@ -344,6 +398,7 @@ jobs:
   build-llama-linux:
     name: llama (${{ matrix.name }})
     needs: [plan]
+    if: ${{ needs.plan.outputs.sidecars_only != 'true' }}
     runs-on: ${{ matrix.runner }}
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
@@ -615,7 +670,7 @@ jobs:
   build-native-linux:
     name: native (${{ matrix.name }})
     needs: [plan, build-llama-linux]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-llama-linux.result == 'success' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.sidecars_only != 'true' && needs.build-llama-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -795,6 +850,7 @@ jobs:
   build-native-desktop:
     name: native (${{ matrix.name }})
     needs: [plan]
+    if: ${{ needs.plan.outputs.sidecars_only != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 90 }}
     permissions:
@@ -860,6 +916,10 @@ jobs:
           # Always fetch cuda_cudart + libcublas so cublasLt64_13.dll, cublas64_13.dll, and
           # cudart64_13.dll are bundled into strassen-runtime-x86_64-pc-windows-msvc.zip for
           # consumer Windows hosts that only have the NVIDIA display driver (nvcuda.dll).
+          # Note (`cr-412`): `cuda_nvrtc` (~100 MiB) is intentionally omitted. `cudnn-frontend`
+          # v1.35.1 includes `<nvrtc.h>` for its unused experimental OSS engine; `CMakeLists.txt`
+          # falls back to `csrc/shims/nvrtc_stub/nvrtc.h` when the toolkit lacks `nvrtc.h`, and
+          # hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy link symbols with zero nvrtc linkage.
           $Archives = @(
             @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
             @{ Path = "libcublas/windows-x86_64/libcublas-windows-x86_64-13.3.0.5-archive.zip"; Sha256 = "438a88f07af3721eda15ed1f4d2b957ea810e29061b2a6292837f35520dbd212" }
@@ -1348,14 +1408,34 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen)
+      - name: Install CMake, Ninja, binutils, and Rust toolchain for codegen
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache curl ca-certificates xz-utils binutils
+          rm -rf /var/lib/apt/lists/*
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, cuDNN 9 headers)
         id: kernel-repos-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             third_party/cutlass
             third_party/comfy-kitchen
-          key: kernel-repos-Linux-${{ needs.plan.outputs.kernel_pins_hash }}
+            third_party/cudnn-frontend
+            third_party/cudnn-include
+          key: kernel-repos-${{ matrix.arch_slug }}-${{ needs.plan.outputs.kernel_pins_hash }}
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
         if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
@@ -1377,7 +1457,49 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Build per-SM Linux CUDA sidecar
+      - name: Checkout pinned NVIDIA cudnn-frontend (from UPSTREAM-PINS.toml)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cudnn-frontend
+          ref: ${{ needs.plan.outputs.cudnn_frontend_ref }}
+          path: third_party/cudnn-frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch SHA-256 verified cuDNN 9.29.0 headers only (zero libcudnn linkage)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+        run: |
+          set -euo pipefail
+          cudnn_base="https://developer.download.nvidia.com/compute/cudnn/redist"
+          case "$ARCH_SLUG" in
+            linux-x86_64)
+              cudnn_rel="cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz"
+              expected_sha="2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6"
+              ;;
+            linux-aarch64)
+              cudnn_rel="cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz"
+              expected_sha="1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518"
+              ;;
+            *)
+              echo "::error::unsupported ARCH_SLUG '$ARCH_SLUG'"
+              exit 1
+              ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors -o "$tmp/cudnn.tar.xz" "$cudnn_base/$cudnn_rel"
+          echo "$expected_sha  $tmp/cudnn.tar.xz" | sha256sum --check --strict -
+          tar -xJf "$tmp/cudnn.tar.xz" -C "$tmp" --wildcards '*/include/*'
+          rm -rf third_party/cudnn-include
+          mkdir -p third_party/cudnn-include
+          cp "$tmp"/cudnn-*/include/*.h third_party/cudnn-include/
+          test -f third_party/cudnn-include/cudnn.h
+
+      - name: Build per-SM Linux CUDA sidecar (CMake + Ninja + POST_BUILD verify_sidecar)
         shell: bash
         env:
           SM: ${{ matrix.sm }}
@@ -1386,81 +1508,24 @@ jobs:
         run: |
           set -euo pipefail
           nvcc --version
+          cmake --version
+          ninja --version
+          repo_root="$PWD"
           mkdir -p dist
 
-          # Builds full per-SM CUDA sidecar from crates/strassen-kernels/ + CUTLASS + comfy-kitchen v0.2.44.
-          # Invoke via `bash` in case actions/checkout REST fallback drops +x.
           out="dist/libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so"
-          bash ./crates/strassen-kernels/scripts/build_sidecar.sh \
-            --arch "sm${SM}" \
-            --out "$out" \
-            --cutlass-dir "$PWD/third_party/cutlass" \
-            --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
-          chmod 0755 "$out"
-
-          # Verify single public `kernel_table` export and compiled internal symbols.
-          # Use temp files rather than `printf ... | grep -q` to avoid SIGPIPE under `set -o pipefail`.
-          exported_syms_file="$(mktemp)"
-          internal_syms_file="$(mktemp)"
-          trap 'rm -f "$exported_syms_file" "$internal_syms_file"' EXIT
-          nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }' > "$exported_syms_file"
-          if ! grep -Fxq "kernel_table" "$exported_syms_file"; then
-            echo "::error::$out is missing sole public C-ABI export 'kernel_table' for sm${SM}"
-            exit 1
-          fi
-          nm --defined-only "$out" | awk '($2 == "T" || $2 == "t") { print $3 }' > "$internal_syms_file"
-          required_syms=(
-            kernel_table
-            quantize_int8_hadamard
-            quantize_fp8_rowwise
-            gemv_int8_hadamard
-            window_attention_3d
-            neighborhood_attention_3d
-            ck_adaln_layer_norm_bf16
-            ck_adaln_rms_norm_bf16
-            group_norm_silu_pad3d_workspace_bytes
-            group_norm_stats_3d
-            group_norm_silu_pad3d
-            ck_conv3d_fp16
+          (
+            cd crates/strassen-kernels
+            cmake --preset "sm${SM}" \
+              -DCUTLASS_DIR="$repo_root/third_party/cutlass" \
+              -DCOMFY_KITCHEN_DIR="$repo_root/third_party/comfy-kitchen" \
+              -DCUDNN_FRONTEND_DIR="$repo_root/third_party/cudnn-frontend" \
+              -DCUDNN_INCLUDE_DIR="$repo_root/third_party/cudnn-include"
+            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}" -- -k 0
           )
-          if [ "$SM" != "103" ]; then
-            required_syms+=(
-              gemm_int8_mma
-              ck_gemm_int8_mma
-              gemm_w4a8_mma
-              conv3d_int8_mma
-              block_sparse_attention_workspace_bytes
-              block_sparse_attention_int8_mma
-              attention_int8_mma
-              ck_block_sparse_attention_int8_mma
-              ck_attention_int8_mma
-            )
-          fi
-          case "$SM" in
-            90|100) required_syms+=(gemm_int8_tma) ;;
-          esac
-          case "$SM" in
-            90|100|103|120|121) required_syms+=(gemm_fp8_tma) ;;
-          esac
-          case "$SM" in
-            100|103|120|121) required_syms+=(gemm_nvfp4) ;;
-          esac
-          case "$SM" in
-            120|121) required_syms+=(svdquant_quantize svdquant_gemm) ;;
-          esac
-          for sym in "${required_syms[@]}"; do
-            if ! grep -Fxq "$sym" "$internal_syms_file"; then
-              echo "::error::$out is missing expected compiled symbol '$sym' for sm${SM}"
-              exit 1
-            fi
-          done
-
-          # Verify zero Python / PyTorch linkage.
+          cp "crates/strassen-kernels/build/sm${SM}/libstrassen_kernels_sm${SM}.so" "$out"
+          chmod 0755 "$out"
           ldd "$out" || true
-          if ldd "$out" 2>/dev/null | grep -iE 'libpython|libtorch'; then
-            echo "::error::$out unexpectedly links Python or PyTorch"
-            exit 1
-          fi
 
           (cd dist && sha256sum "libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so" > "libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so.sha256")
 
@@ -1576,13 +1641,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen)
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, cuDNN 9 headers)
         id: kernel-repos-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             third_party/cutlass
             third_party/comfy-kitchen
+            third_party/cudnn-frontend
+            third_party/cudnn-include
           key: kernel-repos-Windows-${{ needs.plan.outputs.kernel_pins_hash }}
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
@@ -1605,6 +1672,39 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout pinned NVIDIA cudnn-frontend (from UPSTREAM-PINS.toml)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cudnn-frontend
+          ref: ${{ needs.plan.outputs.cudnn_frontend_ref }}
+          path: third_party/cudnn-frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch SHA-256 verified cuDNN 9.29.0 headers only (zero cudnn64_9.lib linkage)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $CudnnUrl = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
+          $CudnnSha256 = "45ef0ef560be027d3d3febacf6c1025a055766ff029f585bdd80481ec6078e3a"
+          $CudnnZip = Join-Path $env:RUNNER_TEMP "cudnn-headers.zip"
+          $StageDir = Join-Path $env:RUNNER_TEMP "cudnn-headers-stage"
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $CudnnZip $CudnnUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $CudnnUrl" }
+          $Actual = (Get-FileHash -Path $CudnnZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($Actual -ne $CudnnSha256) { throw "SHA-256 mismatch for cuDNN: got $Actual expected $CudnnSha256" }
+          if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+          Expand-Archive -Path $CudnnZip -DestinationPath $StageDir -Force
+          $IncludeSrc = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "include" }
+          $IncludeDst = Join-Path $PWD "third_party\cudnn-include"
+          if (Test-Path $IncludeDst) { Remove-Item -Recurse -Force $IncludeDst }
+          New-Item -ItemType Directory -Force -Path $IncludeDst | Out-Null
+          Copy-Item -Path (Join-Path $IncludeSrc "*.h") -Destination $IncludeDst -Force
+          if (-not (Test-Path (Join-Path $IncludeDst "cudnn.h"))) { throw "cudnn.h missing after extraction" }
+          Remove-Item -Recurse -Force $StageDir, $CudnnZip -ErrorAction SilentlyContinue
+
       - name: Install CUDA 13.2 redistrib toolchain (SHA-256 verified)
         shell: pwsh
         run: |
@@ -1612,6 +1712,10 @@ jobs:
           $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-13.2"
           New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
           $Base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          # Note (`cr-412`): `cuda_nvrtc` (~100 MiB) is intentionally omitted. `cudnn-frontend`
+          # v1.35.1 includes `<nvrtc.h>` for its unused experimental OSS engine; `CMakeLists.txt`
+          # falls back to `csrc/shims/nvrtc_stub/nvrtc.h` when the toolkit lacks `nvrtc.h`, and
+          # hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy link symbols with zero nvrtc linkage.
           $Archives = @(
             @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
             @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
@@ -1646,12 +1750,17 @@ jobs:
           $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build per-SM Windows CUDA sidecar
+      - name: Build per-SM Windows CUDA sidecar (CMake + Ninja + POST_BUILD verify_sidecar)
         shell: pwsh
         env:
           SM: ${{ matrix.sm }}
         run: |
           $ErrorActionPreference = "Stop"
+          # Ensure Ninja is available for CMakePresets.json.
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install ninja" }
+          }
           # Load Visual Studio x64 MSVC toolchain environment without external actions.
           $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -1668,32 +1777,37 @@ jobs:
 
           nvcc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --version
+          ninja --version
 
           $Sm = $env:SM
-          $DistDir = Join-Path $PWD "dist"
+          $RepoRoot = $PWD.Path
+          $DistDir = Join-Path $RepoRoot "dist"
           New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-          # Builds full per-SM Windows CUDA sidecar from crates/strassen-kernels/ + CUTLASS + comfy-kitchen v0.2.44.
-          $CutlassDir = Join-Path $PWD "third_party\cutlass"
-          $ComfyKitchenDir = Join-Path $PWD "third_party\comfy-kitchen"
+          $CutlassDir = Join-Path $RepoRoot "third_party\cutlass"
+          $ComfyKitchenDir = Join-Path $RepoRoot "third_party\comfy-kitchen"
+          $CudnnFrontendDir = Join-Path $RepoRoot "third_party\cudnn-frontend"
+          $CudnnIncludeDir = Join-Path $RepoRoot "third_party\cudnn-include"
           $IndivName = "strassen_kernels_sm$Sm-windows-x86_64.dll"
           $OutDll = Join-Path $DistDir $IndivName
-          & .\crates\strassen-kernels\scripts\build_sidecar.ps1 `
-            -Arch "sm$Sm" `
-            -Out $OutDll `
-            -CutlassDir $CutlassDir `
-            -ComfyKitchenDir $ComfyKitchenDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Verify sole public `kernel_table` export from the DLL (`xs-257` Rule 7).
-          $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
-          if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
-          if ($ExportsText -notmatch "(?m)\bkernel_table\b") {
-            throw "$OutDll is missing sole public C-ABI export 'kernel_table' for sm$Sm"
+          Push-Location (Join-Path $RepoRoot "crates\strassen-kernels")
+          try {
+            cmake --preset "sm$Sm-win" `
+              "-DCUTLASS_DIR=$CutlassDir" `
+              "-DCOMFY_KITCHEN_DIR=$ComfyKitchenDir" `
+              "-DCUDNN_FRONTEND_DIR=$CudnnFrontendDir" `
+              "-DCUDNN_INCLUDE_DIR=$CudnnIncludeDir"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build --preset "sm$Sm-win" -- -k 0
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
           }
 
-          # Remove MSVC import/export artifacts (.lib/.exp) emitted by `nvcc --shared`.
-          Get-ChildItem -Path $DistDir -Include *.lib, *.exp -File -Recurse | Remove-Item -Force
+          $BuiltDll = Join-Path $RepoRoot "crates\strassen-kernels\build\sm$Sm\strassen_kernels_sm$Sm.dll"
+          Copy-Item -Path $BuiltDll -Destination $OutDll -Force
 
           $Hash = (Get-FileHash -Path $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$OutDll.sha256", "$Hash  $IndivName`n", [System.Text.UTF8Encoding]::new($false))
@@ -1887,7 +2001,7 @@ jobs:
   publish:
     name: checksums & release
     needs: [plan, build-native-linux, build-native-desktop, package-sidecars-linux, package-sidecars-windows, reuse-sidecars]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-native-linux.result == 'success' && needs.build-native-desktop.result == 'success' && ((needs.package-sidecars-linux.result == 'success' && needs.package-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.package-sidecars-linux.result == 'skipped' && needs.package-sidecars-windows.result == 'skipped')) }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.sidecars_only != 'true' && needs.build-native-linux.result == 'success' && needs.build-native-desktop.result == 'success' && ((needs.package-sidecars-linux.result == 'success' && needs.package-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.package-sidecars-linux.result == 'skipped' && needs.package-sidecars-windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

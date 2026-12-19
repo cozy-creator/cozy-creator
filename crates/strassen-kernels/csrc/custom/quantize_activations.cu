@@ -12,7 +12,9 @@
 // the lane: one shuffle per value per digit, and no barrier until the row maximum.
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/rotate.cu`).
 #include "export.h"
+#include "kernel_table.hpp"
 #include "gemm_int8.h"
+#include "../ptx/wgmma_sm90.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -294,7 +296,7 @@ __global__ void __launch_bounds__(1024) quantize_activations_kernel(
     const T* __restrict__ x, void* __restrict__ q, float* __restrict__ scales, int M, int K,
     const Prologue prologue) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    strassen::ptx::griddepcontrol_launch_dependents();
 #endif
     __shared__ float partial[kPrologue ? 96 : 32];
     const int tiles = blockDim.x >> 5, tile = threadIdx.x >> 5, lane = threadIdx.x & 31;

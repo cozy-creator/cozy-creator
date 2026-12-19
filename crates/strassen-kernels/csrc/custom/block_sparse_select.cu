@@ -12,6 +12,7 @@
 // - Compiled WITHOUT `--use_fast_math` for exact IEEE-754 `mu + tau * sqrtf(var)`.
 
 #include "attention_common.cuh"
+#include "kernel_table.hpp"
 
 namespace strassen_attn {
 namespace {

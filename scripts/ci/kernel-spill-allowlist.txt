@@ -9,3 +9,17 @@
 #   spill loads across sm_86, sm_89, sm_90, sm_100, and sm_120.
 # - Only explicitly justified legacy/cold fallback kernels may be listed here
 #   with a comment referencing the owning issue/reason.
+# - Entries of the form `<regex>=<max_bytes>` enforce an upper spill ceiling in
+#   `crates/strassen-kernels/cmake/check_ptxas_spills.cmake` so pre-existing
+#   spills can never regress while being tracked down to 0B (`cr-414`).
+
+# Pre-existing rc/0.29.0 internal attention helpers (`csrc/custom/{attention_quantize,block_sparse_select,block_sparse_merge}.cu`),
+# exposed when `cr-403` turned on mandatory per-TU spill enforcement in CI. Tracked for 0B optimization under `cr-414`.
+quantize_q_int8_kernel=8
+block_sparse_select_kernel=8
+block_sparse_merge_pooled_kernel=500
+block_sparse_merge_kernel=464
+attention_int8_mma_kernel=588
+quantize_activations_kernel=384
+svdquant_gemm_kernel=24
+attention_fp8_tcgen05_kernel=84

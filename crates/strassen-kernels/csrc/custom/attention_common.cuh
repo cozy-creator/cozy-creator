@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "../ptx/mma_sm80.hpp"
+
 namespace strassen_attn {
 
 constexpr int kWarpSize = 32;
@@ -182,17 +184,13 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
 }
 
 __device__ __forceinline__ float fast_exp2_f32(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return strassen::ptx::ex2_approx_ftz_f32(x);
 }
 
 // IEEE-754 float32 -> FP8 E4M3fn (saturating finite, range [-448, 448], bias 7).
 __device__ __forceinline__ uint8_t float_to_fp8_e4m3fn(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint16_t packed = 0;
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));
-    return static_cast<uint8_t>(packed & 0xffu);
+    return static_cast<uint8_t>(strassen::ptx::cvt_e4m3x2_f32(0.0f, x) & 0xffu);
 #else
     const uint32_t bits = __float_as_uint(x);
     const uint32_t sign = (bits >> 24) & 0x80u;
@@ -236,9 +234,7 @@ __device__ __forceinline__ uint8_t float_to_fp8_e4m3fn(float x) {
 // Pack two float32 values into two FP8 E4M3fn bytes (lo in bits [0..7], hi in bits [8..15]).
 __device__ __forceinline__ uint16_t float2_to_fp8_e4m3fn_x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint16_t packed = 0;
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));
-    return packed;
+    return strassen::ptx::cvt_e4m3x2_f32(hi, lo);
 #else
     return static_cast<uint16_t>(float_to_fp8_e4m3fn(lo)) |
            (static_cast<uint16_t>(float_to_fp8_e4m3fn(hi)) << 8);
@@ -313,44 +309,33 @@ __device__ __forceinline__ uint32_t smem_u32addr(const void* smem_ptr) {
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
-    const uint32_t dst = smem_u32addr(smem_dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem_src));
+    strassen::ptx::cp_async_cg_16(smem_u32addr(smem_dst), gmem_src);
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::);
+    strassen::ptx::cp_async_commit_group();
 }
 
 template <int kWaitGroups>
 __device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(kWaitGroups));
+    strassen::ptx::cp_async_wait_group<kWaitGroups>();
 }
 
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4(r0, r1, r2, r3, smem_addr);
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr));
+    strassen::ptx::ldmatrix_m8n8_x4_trans(r0, r1, r2, r3, smem_addr);
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16_f32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 
 #if __CUDA_ARCH__ != 1030
@@ -359,22 +344,14 @@ __device__ __forceinline__ void mma_m16n8k32_s8_s8_s32(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k32_s8_s8_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 
 __device__ __forceinline__ void mma_m16n8k32_u8_s8_s32(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    strassen::ptx::mma_m16n8k32_u8_s8_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 
 #endif  // __CUDA_ARCH__ != 1030

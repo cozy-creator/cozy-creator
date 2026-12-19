@@ -3,6 +3,7 @@
 // raw device pointers. `config` names a tile shape the Python side picks by tensor-core family (`accel.fusion._conv8`).
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/conv/conv8.cu`).
 #include "export.h"
+#include "kernel_table.hpp"
 #include "conv3d_int8_mma.cuh"
 
 namespace {

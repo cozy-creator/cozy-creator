@@ -79,6 +79,8 @@ inline CUresult encode_tiled(
 #include <type_traits>
 
 #include "export.h"
+#include "kernel_table.hpp"
+#include "../ptx/wgmma_sm90.hpp"
 
 namespace strassen_evt_sm120 {
 namespace {
@@ -145,7 +147,7 @@ __global__ void stage_gemm_evt_params_kernel(
     __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
-        asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+        strassen::ptx::fence_proxy_tensormap_release_gpu();
     }
 #endif
 }
@@ -160,8 +162,7 @@ void strassen_evt_msvc_tma_kernel(const typename Kernel::Params* __restrict__ pa
     for (size_t off = static_cast<size_t>(threadIdx.x) * 128u; off < kParamsAligned;
          off += static_cast<size_t>(blockDim.x) * 128u) {
         const uint64_t addr = reinterpret_cast<uint64_t>(base_bytes + off);
-        asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;"
-                     :: "l"(addr) : "memory");
+        strassen::ptx::fence_proxy_tensormap_acquire_gpu_128(addr);
     }
     __syncthreads();
 #endif
