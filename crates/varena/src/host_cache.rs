@@ -97,7 +97,7 @@ pub fn live_host_admission_allows(bytes: usize) -> bool {
 /// Atomic byte-budget tracker for pinned host memory.
 #[derive(Debug)]
 pub struct PinnedHostBudget {
-    limit_bytes: usize,
+    limit_bytes: AtomicUsize,
     used_bytes: AtomicUsize,
 }
 
@@ -129,14 +129,24 @@ impl PinnedHostBudget {
     /// Create a budget with an explicit byte limit.
     pub fn with_limit(limit_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
-            limit_bytes,
+            limit_bytes: AtomicUsize::new(limit_bytes),
             used_bytes: AtomicUsize::new(0),
         })
     }
 
     #[inline]
     pub fn limit_bytes(&self) -> usize {
-        self.limit_bytes
+        self.limit_bytes.load(Ordering::Acquire)
+    }
+
+    /// Dynamically update the pinned host-RAM byte ceiling (for example, to enforce
+    /// Engine scheduler `host_ram_credit_bytes` ceilings per worker).
+    ///
+    /// Lowering the ceiling below current `used_bytes()` leaves existing reservations intact
+    /// while blocking new non-zero reservations until `used_bytes()` drops below the new ceiling.
+    #[inline]
+    pub fn set_limit_bytes(&self, limit: usize) {
+        self.limit_bytes.store(limit, Ordering::Release);
     }
 
     #[inline]
@@ -146,7 +156,7 @@ impl PinnedHostBudget {
 
     #[inline]
     pub fn remaining_bytes(&self) -> usize {
-        self.limit_bytes.saturating_sub(self.used_bytes())
+        self.limit_bytes().saturating_sub(self.used_bytes())
     }
 
     /// Atomically reserve `bytes` if `used + bytes <= limit`.
@@ -161,7 +171,7 @@ impl PinnedHostBudget {
             .used_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let next = cur.checked_add(bytes)?;
-                (next <= self.limit_bytes).then_some(next)
+                (next <= self.limit_bytes.load(Ordering::Acquire)).then_some(next)
             })
             .is_ok();
         ok.then(|| PinnedHostReservation {
@@ -206,9 +216,57 @@ impl PinnedHostBudget {
 pub fn global_pinned_host_budget() -> &'static Arc<PinnedHostBudget> {
     static BUDGET: OnceLock<Arc<PinnedHostBudget>> = OnceLock::new();
     BUDGET.get_or_init(|| {
-        let env_override = std::env::var("COZY_PINNED_HOST_BUDGET_MIB").ok();
-        let limit =
-            compute_host_cache_limit_bytes(detect_total_host_ram_bytes(), env_override.as_deref());
+        let limit = compute_host_cache_limit_bytes(detect_total_host_ram_bytes(), None);
         PinnedHostBudget::with_limit(limit)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn set_limit_bytes_enforces_updated_ceilings() {
+        let budget = PinnedHostBudget::with_limit(8 * MIB);
+        assert_eq!(budget.limit_bytes(), 8 * MIB);
+        assert_eq!(budget.remaining_bytes(), 8 * MIB);
+
+        let r1 = budget.try_reserve(4 * MIB).expect("4 MiB fits in 8 MiB");
+        let r2 = budget.try_reserve(3 * MIB).expect("7 MiB fits in 8 MiB");
+        assert_eq!(budget.used_bytes(), 7 * MIB);
+        assert_eq!(budget.remaining_bytes(), MIB);
+
+        // Lower ceiling below current usage: remaining saturates to 0 and new reservations fail.
+        budget.set_limit_bytes(5 * MIB);
+        assert_eq!(budget.limit_bytes(), 5 * MIB);
+        assert_eq!(budget.remaining_bytes(), 0);
+        assert!(budget.try_reserve(1).is_none());
+
+        // Dropping r1 leaves 3 MiB used -> 2 MiB available under updated 5 MiB ceiling.
+        drop(r1);
+        assert_eq!(budget.used_bytes(), 3 * MIB);
+        assert_eq!(budget.remaining_bytes(), 2 * MIB);
+        assert!(budget.try_reserve(3 * MIB).is_none());
+        let r3 = budget.try_reserve(2 * MIB).expect("5 MiB fits in updated 5 MiB");
+        assert_eq!(budget.used_bytes(), 5 * MIB);
+        assert!(budget.try_reserve(1).is_none());
+
+        // Raising ceiling immediately opens headroom for larger reservations.
+        budget.set_limit_bytes(10 * MIB);
+        assert_eq!(budget.limit_bytes(), 10 * MIB);
+        assert_eq!(budget.remaining_bytes(), 5 * MIB);
+        let r4 = budget.try_reserve(5 * MIB).expect("10 MiB fits in raised 10 MiB");
+        assert_eq!(budget.used_bytes(), 10 * MIB);
+        assert!(budget.try_reserve(1).is_none());
+
+        // Zero ceiling blocks any non-zero reservation while permitting zero-byte reservations.
+        drop((r2, r3, r4));
+        budget.set_limit_bytes(0);
+        assert_eq!(budget.used_bytes(), 0);
+        assert!(budget.try_reserve(1).is_none());
+        let r0 = budget.try_reserve(0).expect("zero-byte reservation succeeds at 0 limit");
+        assert_eq!(r0.bytes(), 0);
+    }
 }

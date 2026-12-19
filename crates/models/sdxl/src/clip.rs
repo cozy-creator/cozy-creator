@@ -2053,7 +2053,7 @@ mod tests {
     #[test]
     fn clip_bpe_tokenizer_matches_transformers_golden_ids_for_punct_digits_contractions_and_tags() {
         let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../e2e/cpu/tiny/assets/sdxl");
+            .join("tests/fixtures");
         let vocab_bytes = std::fs::read(assets_dir.join("clip_vocab.json"))
             .expect("real OpenAI CLIP vocab fixture must exist");
         let merges_bytes = std::fs::read(assets_dir.join("clip_merges.txt"))
