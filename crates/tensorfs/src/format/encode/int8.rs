@@ -1,25 +1,9 @@
-use super::{Input, encoding, part};
+use super::{Input, part};
 use crate::format::{Dtype, Encoding, Error, Result};
 
 /// Production Runtime's deterministic rowwise H256/16 quantizer. The revision is
 /// provenance, not an extra encoding parameter: decoders only need the rotation.
 pub const CONVROT_STRATEGY: &str = "int8-convrot256/1";
-
-impl Encoding {
-    pub fn int8_tensorwise() -> Encoding {
-        encoding("int8.tensorwise", &[])
-    }
-    pub fn int8_rowwise() -> Encoding {
-        encoding("int8.rowwise", &[])
-    }
-    pub fn int8_convrot(rotation_size: u64) -> Encoding {
-        let p = [
-            ("rotation", "kron_regular_h4".into()),
-            ("rotation_size", rotation_size.into()),
-        ];
-        encoding("int8.convrot", &p)
-    }
-}
 
 pub(super) fn convrot_measured(input: &Input) -> Result<super::Quantized> {
     let fail = |detail: &str| Error::Encode(format!("int8.convrot: {detail}"));

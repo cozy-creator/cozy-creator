@@ -134,6 +134,20 @@ impl Error {
     }
 }
 
+impl From<cozytensors::store::Error> for Error {
+    fn from(err: cozytensors::store::Error) -> Self {
+        match err {
+            cozytensors::store::Error::Io { op, path, source } => fail(op, path)(source),
+            cozytensors::store::Error::Absent(sha) => Error::Absent(sha),
+            cozytensors::store::Error::Mismatch { expected, got } => {
+                Error::Mismatch { expected, got }
+            }
+            cozytensors::store::Error::Invalid { path, why } => Error::Invalid { path, why },
+            cozytensors::store::Error::Format(err) => Error::Format(err),
+        }
+    }
+}
+
 /// A result that fails with a store `Error`.
 pub type Result<T> = std::result::Result<T, Error>;
 

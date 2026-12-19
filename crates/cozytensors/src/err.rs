@@ -218,19 +218,50 @@ pub fn refuse<T>(code: Code, detail: impl Into<String>) -> Result<T> {
     })
 }
 
+/// Whether `error` indicates an exhausted file-descriptor table (`EMFILE` / `ENFILE`).
+fn fd_table_full(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Whether `error` indicates disk space or quota exhaustion (`ENOSPC` / `EDQUOT`).
+fn quota_or_space(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// An I/O failure, classified: out of space and denied access need a change outside before a
 /// retry, so they are named apart from other failures (tfs-064).
 pub fn classify_io(what: impl AsRef<str>, e: impl Into<std::io::Error>) -> Refusal {
     let e = e.into();
     // A full descriptor table is the process's shortage, not the Store's: every open in
     // the Store says so the same way, and a transfer treats it as backpressure.
-    if crate::descriptors::exhausted(&e) {
+    if fd_table_full(&e) {
         return Refusal {
             code: Code::FD_HEADROOM,
             detail: format!("{}: no file descriptor ({e})", what.as_ref()),
         };
     }
-    if platform::durable::quota_or_space(&e) {
+    if quota_or_space(&e) {
         return Refusal {
             code: Code::CAPACITY_EXHAUSTED,
             detail: format!("{}: the filesystem is full ({e})", what.as_ref()),

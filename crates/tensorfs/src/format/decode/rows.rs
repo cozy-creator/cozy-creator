@@ -77,28 +77,35 @@ impl Rows {
     }
 }
 
-impl Tensor {
-    /// Its rows, or None where it does not cut: a scalar, an empty tensor, or a part its scheme
-    /// does not declare.
-    pub fn rows(&self) -> Result<Option<Rows>> {
-        match &self.body {
-            Body::Data(at) => {
-                let Some(&count) = self.shape.first().filter(|n| **n > 0) else { return Ok(None) };
-                Ok(per_row(at.length, count).map(|cut| Rows {
-                    count,
-                    tile: 1,
-                    parts: vec![RowPart { role: String::new(), length: at.length, cut }],
-                }))
-            }
-            Body::Encoded { encoding, parts } => {
-                let parts: Vec<PartMetadata> = parts.iter().map(|p| PartMetadata {
+/// A tensor's rows, or `None` where it does not cut: a scalar, an empty tensor, or a part its
+/// scheme does not declare.
+pub fn tensor_rows(tensor: &Tensor) -> Result<Option<Rows>> {
+    match &tensor.body {
+        Body::Data(at) => {
+            let Some(&count) = tensor.shape.first().filter(|n| **n > 0) else {
+                return Ok(None);
+            };
+            Ok(per_row(at.length, count).map(|cut| Rows {
+                count,
+                tile: 1,
+                parts: vec![RowPart {
+                    role: String::new(),
+                    length: at.length,
+                    cut,
+                }],
+            }))
+        }
+        Body::Encoded { encoding, parts } => {
+            let parts: Vec<PartMetadata> = parts
+                .iter()
+                .map(|p| PartMetadata {
                     role: &p.role,
                     dtype: &p.dtype,
                     shape: &p.shape,
                     len: usize::try_from(p.length).unwrap_or(usize::MAX),
-                }).collect();
-                rows(&self.dtype, &self.shape, encoding, &parts)
-            }
+                })
+                .collect();
+            rows(&tensor.dtype, &tensor.shape, encoding, &parts)
         }
     }
 }

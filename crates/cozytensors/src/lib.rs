@@ -1,0 +1,28 @@
+//! `cozytensors`: read-only, zero-network, zero-async runtime format, canonical [`ExecLayout`]
+//! validator, CAS checkpoint reader, and [`DirectReader`] (`tfs-315`).
+//!
+//! Intentionally contains ZERO HTTP (`reqwest`/`rustls`), ZERO async (`tokio`), ZERO quantizers
+//! (`faer`/`rayon`/`pulp`), and ZERO unsafe code (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+
+pub mod direct;
+pub mod err;
+pub mod exec_layout;
+pub mod format;
+pub mod home;
+pub mod sha256;
+pub mod store;
+
+pub use direct::{
+    DeviceTransferSink, DirectPlan, DirectReadStats, DirectReader, DirectReaderConfig, DirectSpan,
+    HostSliceSink, InlinePatch, StagingSlot, ALIGN_4K, MAX_INLINE_PATCH_BYTES,
+};
+pub use exec_layout::ExecLayout;
+pub use format::{
+    Body, ClassRef, Component, Config, ConfigValue, Dtype, Encoding, GlobalScale, Header, Location,
+    Metadata, Model, NibbleOrder, ObjectRef, Part, Pipeline, Provenance, Release,
+    ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor, Tree, Value,
+};
+pub use store::{Checkpoint, ReadOnlyStore, Selection};

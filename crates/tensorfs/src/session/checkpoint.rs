@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use crate::failure::{fail, Kind, Result};
 use crate::format::{self, Body, ObjectRef, PartBytes};
-use crate::io::{Dst, ReadOpts, Target};
 use crate::store::retention::Hold;
 use crate::store::{Checkpoint as Stored, Store};
 
@@ -471,31 +470,6 @@ impl Checkpoint {
             .await
     }
 
-    /// # Safety
-    /// Targets must satisfy the existing engine's exclusive destination/lifetime contract.
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_into_raw(
-        &self,
-        targets: &[Target<'_>],
-        opts: &ReadOpts,
-    ) -> Result<crate::io::ReadStats> {
-        // SAFETY: the caller's contract is `read_into`'s own (above).
-        Ok(unsafe { self.data.raw.read_into(targets, opts) }?)
-    }
-
-    /// # Safety
-    /// Targets must satisfy the engine's exclusive destination/lifetime contract.
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_into_store_with(
-        &self,
-        targets: &[Target<'_>],
-        opts: &ReadOpts,
-        destination: Option<&dyn crate::io::FillDestination>,
-    ) -> crate::store::Result<crate::io::ReadStats> {
-        // SAFETY: the caller's contract is `read_into_with`'s own.
-        unsafe { self.data.raw.read_into_with(targets, opts, destination) }
-    }
-
     pub(super) fn export_cozytensors(&self, dir: &Path) -> Result<Vec<String>> {
         let repo = self.export_paths()?;
         let repo_objects = match &self.data.tree {
@@ -553,37 +527,6 @@ impl Checkpoint {
         crate::verification::verify(&self.data.raw, objects)
     }
 
-    /// The stored spans of the parts `regions` names (`component/key`, or `component/key#role`
-    /// for one part), in header order: what placement copies.
-    pub fn spans(&self, regions: &[Vec<String>]) -> Result<Vec<crate::io::Span>> {
-        Ok(crate::io::view::plan(self.header(), regions)?.0)
-    }
-
-    /// The stored dtype and shape of the part `component/key#role` (`#value`: plain data).
-    pub fn stored_part(&self, name: &str) -> Option<crate::io::StoredPart> {
-        crate::io::view::part(self.header(), name)
-    }
-
-    /// This checkpoint's chunks as a read-engine source. A read fetches the chunks it needs
-    /// and lacks on the process runtime, so call it from outside an async context.
-    pub fn source(&self, direct_io: bool) -> crate::io::source::Source {
-        crate::io::source::Source::checkpoint(&self.view(), direct_io, self.clone())
-    }
-
-    /// Locally available immutable parts only, with no remote fetch or credential callback.
-    /// A native prefetch worker can keep this source without calling back into its frontend.
-    pub fn local_source(&self, direct_io: bool) -> crate::io::source::Source {
-        crate::io::source::Source::checkpoint(
-            &crate::io::view::View::from(&self.data.raw), direct_io, self.clone(),
-        )
-    }
-
-    fn view(&self) -> crate::io::view::View {
-        let checkpoint = self.clone();
-        crate::io::view::View::from(&self.data.raw).with_fetch(move |objects| {
-            checkpoint.fetch_exact_blocking(objects)
-        })
-    }
 }
 
 /// A tensor as stored: a plain tensor's data, or an encoded tensor's logical dtype and shape,
@@ -738,31 +681,18 @@ impl Component {
         self.read_part(key, role, options.offset, out)
     }
 
-    /// This safe borrow is held until the existing synchronous engine returns.
-    #[allow(unsafe_code)]
+    /// Read a byte range of a stored part, fetching the part on miss when remote.
     fn read_part(&self, key: &str, role: &str, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let target = Target {
-            component: &self.name,
-            key,
-            role,
-            offset,
-            dst: Dst::Host {
-                ptr: buf.as_mut_ptr(),
-                len: buf.len(),
-            },
-        };
         let end = offset.checked_add(buf.len() as u64).ok_or_else(|| crate::Failure {
             kind: Kind::Invalid, detail: "tensor read range overflow".into(),
         })?;
         self.data.read_or_fetch(
-            // SAFETY: the target borrows buf exclusively until both synchronous
-            // attempts finish. Each read validates the entire range before I/O.
-            || unsafe { self.data.raw.read_into(std::slice::from_ref(&target), &ReadOpts::default()) },
+            || self.data.raw.read_part_range(&self.name, key, role, offset, buf),
             || Selection::Part {
                 component: self.name.clone(), key: key.to_owned(), role: Some(role.to_owned()),
                 range: Some(offset..end),
             },
-        ).map(drop)
+        )
     }
 
     pub fn assets(&self) -> &BTreeMap<String, ObjectRef> {

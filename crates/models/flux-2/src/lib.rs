@@ -2093,6 +2093,7 @@ mod tests {
                         params.insert("block_size".into(), Value::Int(16));
                         params.insert("global_scale".into(), Value::Str("multiply".into()));
                         params.insert("nibble_order".into(), Value::Str("low_first".into()));
+                        params.insert("scale_layout".into(), Value::Str("row_major".into()));
                         TfTensor {
                             key: exp.key,
                             dtype: Dtype::BF16,

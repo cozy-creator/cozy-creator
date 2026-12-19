@@ -3,43 +3,7 @@
 
 use super::{Ctx, Shape};
 use crate::format::Result;
-
-/// How row blocks' scales are stored; the param values of `scale_layout`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScaleLayout {
-    /// `[lead…, W]`: element `i·W + b`.
-    RowMajor,
-    /// `[W, R]`: element `b·R + i` (GPTQ's and AWQ's `[K/g, N]`).
-    Transposed,
-    /// cuBLAS's tiles of 128 rows × 4 blocks, zero-padded, each matrix `[N, C]` of a stack on its own:
-    /// `[…stack, 128·⌈N/128⌉, 4·⌈W/4⌉]` (ComfyUI). `at` takes one matrix's rows.
-    Cublas128x4,
-}
-
-impl ScaleLayout {
-    /// The rows one stored run of scales holds, for a read of some rows (tfs-303): each row's own
-    /// run where they are stored row by row. None where no run of rows is contiguous, and where
-    /// none is declared yet: `cublas_128x4` interleaves rows inside its tiles, and says its tile
-    /// here with the first checkpoint that stores one.
-    pub(crate) fn row_tile(self) -> Option<u64> {
-        match self {
-            ScaleLayout::RowMajor => Some(1),
-            ScaleLayout::Transposed | ScaleLayout::Cublas128x4 => None,
-        }
-    }
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            ScaleLayout::RowMajor => "row_major",
-            ScaleLayout::Transposed => "transposed",
-            ScaleLayout::Cublas128x4 => "cublas_128x4",
-        }
-    }
-    pub(crate) fn parse(name: &str) -> Option<ScaleLayout> {
-        [Self::RowMajor, Self::Transposed, Self::Cublas128x4]
-            .into_iter()
-            .find(|l| l.name() == name)
-    }
-}
+pub use cozytensors::format::ScaleLayout;
 
 /// Where element `(i, j)` finds its scale `s(i, j)`.
 #[derive(Debug, Clone)]

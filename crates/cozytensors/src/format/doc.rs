@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::layout::ALIGN;
-use super::{cbor, invalid, Config, Dtype, Error, Result, Value};
+use super::{cbor, invalid, Config, Dtype, Error, Result, Value, ALIGN};
 
 /// Free-form metadata, and a scheme's params.
 pub type Metadata = BTreeMap<String, Value>;
@@ -139,7 +138,7 @@ impl ClassRef {
     }
 
     /// Refuses an empty library with a name or version.
-    pub(crate) fn check(&self, what: &str) -> Result<()> {
+    pub fn check(&self, what: &str) -> Result<()> {
         if self.is_unknown() && (!self.version.is_empty() || !self.name.is_empty()) {
             return invalid(format!("{what}: a class with a name or version names its library"));
         }
@@ -201,7 +200,7 @@ pub enum Body {
 
 impl Tensor {
     /// An encoded tensor's part by role.
-    pub(crate) fn part(&self, role: &str) -> Option<&Part> {
+    pub fn part(&self, role: &str) -> Option<&Part> {
         match &self.body {
             Body::Encoded { parts, .. } => parts.iter().find(|p| p.role == role),
             Body::Data(_) => None,
@@ -249,12 +248,153 @@ impl Part {
     }
 }
 
+/// How row blocks' scales are stored; the param values of `scale_layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScaleLayout {
+    /// `[lead…, W]`: element `i·W + b`.
+    RowMajor,
+    /// `[W, R]`: element `b·R + i` (GPTQ's and AWQ's `[K/g, N]`).
+    Transposed,
+    /// cuBLAS's tiles of 128 rows × 4 blocks, zero-padded, each matrix `[N, C]` of a stack on its own:
+    /// `[…stack, 128·⌈N/128⌉, 4·⌈W/4⌉]` (ComfyUI). `at` takes one matrix's rows.
+    Cublas128x4,
+}
+
+impl ScaleLayout {
+    /// The rows one stored run of scales holds, for a read of some rows (tfs-303): each row's own
+    /// run where they are stored row by row.
+    pub fn row_tile(self) -> Option<u64> {
+        match self {
+            ScaleLayout::RowMajor => Some(1),
+            ScaleLayout::Transposed | ScaleLayout::Cublas128x4 => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ScaleLayout::RowMajor => "row_major",
+            ScaleLayout::Transposed => "transposed",
+            ScaleLayout::Cublas128x4 => "cublas_128x4",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<ScaleLayout> {
+        [Self::RowMajor, Self::Transposed, Self::Cublas128x4]
+            .into_iter()
+            .find(|l| l.name() == name)
+    }
+}
+
+/// Which nibble of a byte holds an F4 pair's even element: ModelOpt's low, ComfyUI's high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NibbleOrder {
+    LowFirst,
+    HighFirst,
+}
+
+impl NibbleOrder {
+    pub fn name(self) -> &'static str {
+        match self {
+            NibbleOrder::LowFirst => "low_first",
+            NibbleOrder::HighFirst => "high_first",
+        }
+    }
+}
+
+/// How nvfp4's global scales, `scale_2` and `input_scale`, apply: multiplied (ModelOpt,
+/// ComfyUI) or divided, being reciprocals (compressed-tensors' `weight_global_scale` and
+/// `input_global_scale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalScale {
+    Multiply,
+    Divide,
+}
+
+impl GlobalScale {
+    pub fn name(self) -> &'static str {
+        match self {
+            GlobalScale::Multiply => "multiply",
+            GlobalScale::Divide => "divide",
+        }
+    }
+}
+
 /// A scheme name from the spec's registry and its explicit params.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Encoding {
     pub scheme: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: Metadata,
+}
+
+impl Encoding {
+    fn of(scheme: &str, params: &[(&str, Value)]) -> Encoding {
+        Encoding {
+            scheme: scheme.into(),
+            params: params.iter().map(|(k, v)| ((*k).into(), v.clone())).collect(),
+        }
+    }
+
+    /// One scale for the tensor, its part stored as the producer wrote it (`F32`, `BF16` or `F16`).
+    pub fn fp8_tensorwise() -> Encoding {
+        Self::of("fp8.tensorwise", &[])
+    }
+
+    /// A scale per row.
+    pub fn fp8_rowwise() -> Encoding {
+        Self::of("fp8.rowwise", &[])
+    }
+
+    pub fn int8_tensorwise() -> Encoding {
+        Self::of("int8.tensorwise", &[])
+    }
+
+    pub fn int8_rowwise() -> Encoding {
+        Self::of("int8.rowwise", &[])
+    }
+
+    pub fn int8_convrot(rotation_size: u64) -> Encoding {
+        Self::of(
+            "int8.convrot",
+            &[
+                ("rotation", "kron_regular_h4".into()),
+                ("rotation_size", rotation_size.into()),
+            ],
+        )
+    }
+
+    pub fn w4a8_convrot(rotation_size: u64) -> Encoding {
+        Self::of(
+            "w4a8.convrot",
+            &[
+                ("group_size", 16u64.into()),
+                ("rotation", "kron_regular_h4".into()),
+                ("rotation_size", rotation_size.into()),
+            ],
+        )
+    }
+
+    pub fn nvfp4(global: GlobalScale, nibbles: NibbleOrder, layout: ScaleLayout) -> Encoding {
+        Self::of(
+            "nvfp4",
+            &[
+                ("block_size", 16u64.into()),
+                ("global_scale", global.name().into()),
+                ("nibble_order", nibbles.name().into()),
+                ("scale_layout", layout.name().into()),
+            ],
+        )
+    }
+
+    pub fn mxfp8(scale_layout: ScaleLayout) -> Encoding {
+        Self::of(
+            "mxfp8",
+            &[
+                ("block_size", 32u64.into()),
+                ("scale_layout", scale_layout.name().into()),
+            ],
+        )
+    }
 }
 
 /// `nvfp4 {block_size: 16, global_scale: "multiply", ...}`: params in key order.
@@ -396,7 +536,7 @@ impl Header {
     }
 
     /// The distinct encodings, in order of first citation by the tensors (the header's table).
-    pub(crate) fn encodings(&self) -> Vec<&Encoding> {
+    pub fn encodings(&self) -> Vec<&Encoding> {
         let mut out: Vec<&Encoding> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (_, t) in self.tensors() {
@@ -419,7 +559,7 @@ impl Header {
     }
 
     /// Where a tensor is in construction order: (its component's index, its index there).
-    pub(crate) fn position(&self, component: &str, key: &str) -> Option<(usize, usize)> {
+    pub fn position(&self, component: &str, key: &str) -> Option<(usize, usize)> {
         let (ci, keys) = self.index.get(component)?;
         Some((*ci, *keys.get(key)?))
     }

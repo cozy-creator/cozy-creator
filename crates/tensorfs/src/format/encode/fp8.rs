@@ -1,19 +1,8 @@
-use super::{Input, QuantizationStats, Quantized, elem, encoding, part};
+use super::{Input, QuantizationStats, Quantized, elem, part};
 use crate::format::{Dtype, Encoding, Error, Result};
 
 /// Runtime's F32 row scale, floor 1e-12, saturating E4M3 round-to-nearest-even.
 pub const FP8_ROWWISE_STRATEGY: &str = "fp8-rowwise-rne/1";
-
-impl Encoding {
-    /// One scale for the tensor, its part stored as the producer wrote it (`F32`, `BF16` or `F16`).
-    pub fn fp8_tensorwise() -> Encoding {
-        encoding("fp8.tensorwise", &[])
-    }
-    /// A scale per row.
-    pub fn fp8_rowwise() -> Encoding {
-        encoding("fp8.rowwise", &[])
-    }
-}
 
 /// Complete rows; input, output, and the caller's I/O window are the only large buffers.
 pub(super) fn rowwise_measured(input: &Input) -> Result<Quantized> {

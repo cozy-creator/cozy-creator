@@ -6,10 +6,11 @@
 #![deny(unsafe_code, clippy::undocumented_unsafe_blocks)]
 
 /// File descriptor headroom: how many a process may hold open, and what's left.
+#[cfg(feature = "net")]
 pub(crate) mod descriptors;
 /// Derived weights (merged LoRAs) in the OS's temporary storage, under a cap (cl-1318).
 pub mod derived;
-pub mod err;
+pub use cozytensors::{err, home, sha256, ExecLayout};
 pub mod failure;
 pub use failure::{Failure, Kind, Result};
 pub mod format;
@@ -18,15 +19,10 @@ pub use format::{
 };
 /// Bidirectional GGUF ↔ HuggingFace tensor-name maps (`import/gguf_names.json`).
 pub mod gguf_names;
-pub mod home;
-/// The read engine: byte ranges of files into host destinations, with a pluggable
-/// [`io::FillDestination`] hook for device backends.
-pub mod io;
 /// A header's precision family, by the lane rule's table (spec §7).
 pub mod precision;
 /// Pure-CPU lossless checkpoint repacking into block-scoped 64 MiB aligned slabs.
 pub mod repack;
-pub mod sha256;
 pub mod store;
 pub use store::Selection;
 /// Side-file precomputed table verification, atomic index writing, and savings inspection (`cozy.tables/1`).

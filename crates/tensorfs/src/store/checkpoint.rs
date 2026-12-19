@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -16,54 +15,13 @@ use super::retention::{self, Hold};
 use super::{fail, invalid, Error, Result, Store};
 use crate::format::{
     self, decode, is_header, tensor_key_matches_pattern, Body, Component, Header, Location,
-    ObjectRef, PartBytes, Pipeline, TableEntry, TableIndex, Tensor, Tree, Value as FormatValue,
-    CHUNKS_DIR, TABLE_INDEX_PATH,
+    ObjectRef, PartBytes, Pipeline, TableEntry, TableIndex, Tensor, Tree, CHUNKS_DIR,
+    TABLE_INDEX_PATH,
 };
-use crate::io::{Copy, Dst, ReadOpts, Src};
-use crate::sha256::{hex as sha256_hex, Sha256};
+
+pub use cozytensors::store::Selection;
 
 type ChunkIndex = Arc<BTreeMap<String, (u64, usize)>>;
-
-/// What to fetch or check: everything, some components, filtered tensors of a component,
-/// repository side-files, explicit tensors, one part's range, or assets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Selection {
-    #[default]
-    All,
-    /// Legacy names. Includes automatically inferred companion components.
-    Components(Vec<String>),
-    /// All and only these declared components, including explicit tokenizers and processors.
-    ExactComponents(Vec<String>),
-    /// Only the header. No payload is required.
-    MetadataOnly,
-    /// Select a component's tensors via optional include patterns and exclude patterns
-    /// (matched by [`crate::format::tensor_key_matches_pattern`]), plus optional assets.
-    ComponentFilter {
-        component: String,
-        include: Option<Vec<String>>,
-        exclude: Vec<String>,
-        include_assets: bool,
-    },
-    /// Select specific repository side-files from the commit [`Tree`] (e.g. `tables/index.json`
-    /// and precomputed side-file tables).
-    RepoFiles {
-        paths: Vec<String>,
-    },
-    Tensors {
-        component: String,
-        keys: Vec<String>,
-    },
-    Part {
-        component: String,
-        key: String,
-        role: Option<String>,
-        range: Option<Range<u64>>,
-    },
-    Assets {
-        component: String,
-        names: Option<Vec<String>>,
-    },
-}
 
 /// Fetches missing components or objects for a [`Checkpoint`] on demand when a local store read
 /// encounters [`Error::Absent`] (`ResidencyPolicy::ReadThrough`).
@@ -681,11 +639,6 @@ impl Checkpoint {
         &self.header
     }
 
-    /// The header, shared rather than copied.
-    pub(crate) fn shared_header(&self) -> Arc<Header> {
-        self.header.clone()
-    }
-
     /// Each chunk's length and index by digest.
     pub(crate) fn chunk_index(&self) -> Arc<BTreeMap<String, (u64, usize)>> {
         self.chunk_index
@@ -875,32 +828,90 @@ impl Checkpoint {
         self.read_targets_host(&mut [(at, buf)])
     }
 
-    /// Reads multiple `(location, buffer)` host targets in one batched engine call:
-    /// each referenced chunk file is opened once, spans are sorted in chunk/offset order
-    /// and coalesced so `MERGE_GAP` and `O_DIRECT` work across targets.
-    pub fn read_targets_host(&self, targets: &mut [(&Location, &mut [u8])]) -> Result<()> {
-        self.read_targets_host_with(targets, &ReadOpts::default()).map(drop)
+    /// Read `buf.len()` bytes starting at byte `offset` within `component/key`'s stored part
+    /// (`role == ""` for plain `Body::Data`, or the encoded part role).
+    #[cfg(feature = "net")]
+    pub(crate) fn read_part_range(
+        &self,
+        component: &str,
+        key: &str,
+        role: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let tensor = self.tensor(component, key)?;
+        let loc = match (&tensor.body, role) {
+            (Body::Data(at), "") => *at,
+            (Body::Data(_), _) => {
+                return Err(format::Error::Invalid(format!(
+                    "{component}/{key} is plain, has no part {role:?}"
+                ))
+                .into());
+            }
+            (Body::Encoded { .. }, "") => {
+                return Err(format::Error::Invalid(format!(
+                    "{component}/{key} is encoded; name a part role"
+                ))
+                .into());
+            }
+            (Body::Encoded { .. }, r) => tensor
+                .part(r)
+                .ok_or_else(|| {
+                    format::Error::Invalid(format!("{component}/{key} has no part {r:?}"))
+                })?
+                .at(),
+        };
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| format::Error::Invalid("tensor read range overflow".into()))?;
+        if end > loc.length {
+            return Err(format::Error::Invalid(format!(
+                "{component}/{key}: range {offset}..{end} exceeds length {}",
+                loc.length
+            ))
+            .into());
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        self.check_location(&loc)?;
+        let mut skip = offset;
+        let mut rest: &mut [u8] = buf;
+        for span in self.header.spans(&loc) {
+            if rest.is_empty() {
+                break;
+            }
+            if skip >= span.length {
+                skip -= span.length;
+                continue;
+            }
+            let take = ((span.length - skip) as usize).min(rest.len());
+            let (head, tail) = rest.split_at_mut(take);
+            let file = self.chunk_for_component(span.chunk, Some(component))?;
+            cozytensors::direct::read_file_exact_at(&file, head, span.start + skip)
+                .map_err(|e| fail("read", self.chunk_path(span.chunk))(e))?;
+            skip = 0;
+            rest = tail;
+        }
+        Ok(())
     }
 
-    /// Like [`Checkpoint::read_targets_host`], with explicit [`ReadOpts`].
-    pub fn read_targets_host_with(
-        &self,
-        targets: &mut [(&Location, &mut [u8])],
-        opts: &ReadOpts,
-    ) -> Result<crate::io::ReadStats> {
-        self.read_targets_host_for_component(targets, opts, None)
+    /// Reads multiple `(location, buffer)` host targets in one batched call:
+    /// each referenced chunk file is opened once and spans are read in chunk/offset order
+    /// via safe positioned `pread` (`cozytensors::direct::read_file_exact_at`).
+    pub fn read_targets_host(&self, targets: &mut [(&Location, &mut [u8])]) -> Result<()> {
+        self.read_targets_host_for_component(targets, None)
     }
 
     fn read_targets_host_for_component(
         &self,
         targets: &mut [(&Location, &mut [u8])],
-        opts: &ReadOpts,
         component_hint: Option<&str>,
-    ) -> Result<crate::io::ReadStats> {
+    ) -> Result<()> {
         if targets.is_empty() {
-            return Ok(crate::io::ReadStats::default());
+            return Ok(());
         }
-        let mut spans: Vec<(usize, u64, Dst)> = Vec::with_capacity(targets.len());
+        let mut spans: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(targets.len());
         for (at, buf) in targets.iter_mut() {
             if buf.len() as u64 != at.length {
                 return Err(format::Error::Invalid(format!(
@@ -919,34 +930,26 @@ impl Checkpoint {
             for s in loc_spans {
                 let len = s.length as usize;
                 let (head, tail) = rest.split_at_mut(len);
-                spans.push((s.chunk, s.start, Dst::host(head)));
+                spans.push((s.chunk, s.start, head));
                 rest = tail;
             }
         }
         if spans.is_empty() {
-            return Ok(crate::io::ReadStats::default());
+            return Ok(());
         }
-        spans.sort_by_key(|&(chunk, start, _)| (chunk, start));
+        spans.sort_by_key(|(chunk, start, _)| (*chunk, *start));
         let mut files = BTreeMap::new();
-        for &(chunk, ..) in &spans {
-            if let std::collections::btree_map::Entry::Vacant(e) = files.entry(chunk) {
-                e.insert(self.chunk_for_component(chunk, component_hint)?);
-            }
+        for (chunk, start, dst) in spans {
+            let file = match files.entry(chunk) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(self.chunk_for_component(chunk, component_hint)?)
+                }
+            };
+            cozytensors::direct::read_file_exact_at(file, dst, start)
+                .map_err(|e| fail("read", self.chunk_path(chunk))(e))?;
         }
-        let copies: Vec<Copy> = spans
-            .iter()
-            .map(|&(chunk, offset, dst)| Copy { src: Src::File(&files[&chunk], offset), dst })
-            .collect();
-        // SAFETY: every destination comes from a distinct disjoint `&mut [u8]` slice in `targets`,
-        // borrowed exclusively for the duration of this synchronous read. Do NOT run
-        // `io::coalesce` here: callers pass arbitrary separate allocations whose addresses might
-        // happen to be adjacent, and coalescing them into one slice would be UB. `io::host::fill`
-        // already merges neighbouring file reads via `MERGE_GAP` while writing each destination
-        // slice separately.
-        #[allow(unsafe_code)]
-        unsafe { crate::io::read(&copies, opts) }.map_err(|e| {
-            fail("read", self.chunk_path(spans[e.copy].0))(e.source)
-        })
+        Ok(())
     }
 
     fn check_location(&self, at: &Location) -> Result<()> {
@@ -978,12 +981,8 @@ impl Checkpoint {
         let tensor = self.tensor(component, key)?;
         let raw = |at: &Location| {
             let mut buf = vec![0; at.length as usize];
-            self.read_targets_host_for_component(
-                &mut [(at, &mut buf)],
-                &ReadOpts::default(),
-                Some(component),
-            )
-            .map(|_| buf)
+            self.read_targets_host_for_component(&mut [(at, &mut buf)], Some(component))
+                .map(|_| buf)
         };
         match &tensor.body {
             Body::Data(at) => raw(at),
@@ -1094,120 +1093,11 @@ fn folder_file(dir: &Path, object: &ObjectRef) -> Result<Option<File>> {
 /// Compute a deterministic SHA-256 fingerprint over the sorted weighted tensors of `component`
 /// in `checkpoint` ONLY — strictly excluding tokenizer/processor/chat-template assets,
 /// `component.config`, `component.class`, and checkpoint header metadata.
-///
-/// Hashes each sorted tensor's `(tensor_key, dtype, shape, encoding_if_any, spans)` where every
-/// span identifies `(chunk_sha256, span_start, span_length)` rather than numeric chunk index so
-/// two checkpoints with identical weights and different companion components or metadata assets
-/// always map to the same 64-char hex digest.
 pub fn component_weights_fingerprint(checkpoint: &Checkpoint, component: &str) -> Result<String> {
-    fn feed_str(h: &mut Sha256, s: &str) {
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-    }
-
-    fn feed_shape(h: &mut Sha256, shape: &[u64]) {
-        h.update(&(shape.len() as u64).to_le_bytes());
-        for &d in shape {
-            h.update(&d.to_le_bytes());
-        }
-    }
-
-    fn feed_value(h: &mut Sha256, val: &FormatValue) {
-        match val {
-            FormatValue::Bool(b) => {
-                h.update(b"B");
-                h.update(&[u8::from(*b)]);
-            }
-            FormatValue::Int(i) => {
-                h.update(b"I");
-                h.update(&i.to_le_bytes());
-            }
-            FormatValue::Str(s) => {
-                h.update(b"S");
-                feed_str(h, s);
-            }
-            FormatValue::List(items) => {
-                h.update(b"L");
-                h.update(&(items.len() as u64).to_le_bytes());
-                for item in items {
-                    feed_value(h, item);
-                }
-            }
-            FormatValue::Map(map) => {
-                h.update(b"M");
-                h.update(&(map.len() as u64).to_le_bytes());
-                for (k, v) in map {
-                    feed_str(h, k);
-                    feed_value(h, v);
-                }
-            }
-        }
-    }
-
-    fn feed_location(h: &mut Sha256, header: &Header, loc: &Location) -> Result<()> {
-        let spans = header.spans(loc);
-        h.update(&(spans.len() as u64).to_le_bytes());
-        for span in spans {
-            let chunk = header.chunks.get(span.chunk).ok_or_else(|| {
-                format::Error::Invalid(format!(
-                    "tensor span references out-of-range chunk {}",
-                    span.chunk
-                ))
-            })?;
-            feed_str(h, &chunk.sha256);
-            h.update(&span.start.to_le_bytes());
-            h.update(&span.length.to_le_bytes());
-        }
-        Ok(())
-    }
-
-    let comp = checkpoint.component(component)?;
-    if comp.tensors.is_empty() {
-        return Err(format::Error::Invalid(format!(
-            "component {component:?} has no weight tensors"
-        ))
-        .into());
-    }
-    let header = checkpoint.header();
-
-    let mut sorted_tensors: Vec<&Tensor> = comp.tensors.iter().collect();
-    sorted_tensors.sort_by(|a, b| a.key.cmp(&b.key));
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"tensorfs-component-weights-v1\0");
-    hasher.update(&(sorted_tensors.len() as u64).to_le_bytes());
-
-    for tensor in sorted_tensors {
-        feed_str(&mut hasher, &tensor.key);
-        feed_str(&mut hasher, tensor.dtype.name());
-        feed_shape(&mut hasher, &tensor.shape);
-        match &tensor.body {
-            Body::Data(loc) => {
-                hasher.update(b"D");
-                feed_location(&mut hasher, header, loc)?;
-            }
-            Body::Encoded { encoding, parts } => {
-                hasher.update(b"E");
-                feed_str(&mut hasher, &encoding.scheme);
-                hasher.update(&(encoding.params.len() as u64).to_le_bytes());
-                for (k, v) in &encoding.params {
-                    feed_str(&mut hasher, k);
-                    feed_value(&mut hasher, v);
-                }
-                let mut sorted_parts: Vec<&_> = parts.iter().collect();
-                sorted_parts.sort_by(|a, b| a.role.cmp(&b.role));
-                hasher.update(&(sorted_parts.len() as u64).to_le_bytes());
-                for part in sorted_parts {
-                    feed_str(&mut hasher, &part.role);
-                    feed_str(&mut hasher, part.dtype.name());
-                    feed_shape(&mut hasher, &part.shape);
-                    feed_location(&mut hasher, header, &part.at())?;
-                }
-            }
-        }
-    }
-
-    Ok(sha256_hex(&hasher.finish()))
+    Ok(cozytensors::store::component_weights_fingerprint_header(
+        checkpoint.header(),
+        component,
+    )?)
 }
 
 /// Whether a weightless checkpoint component holds companion tokenizer/processor/scheduler
@@ -1508,6 +1398,7 @@ pub fn wanted_filtered(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::Value as FormatValue;
     use crate::format::{ClassRef, Dtype, Tensor};
     use std::io::Write;
 

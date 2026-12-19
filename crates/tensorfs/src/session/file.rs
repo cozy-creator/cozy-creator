@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::failure::{Failure, Kind, Result};
 use crate::format::ObjectRef;
-use crate::io::{Copy, Dst, ReadOpts, Src};
 
 use super::Checkpoint;
 
@@ -60,8 +59,7 @@ impl CheckpointFile {
         self.len == 0
     }
 
-    /// Up to `buf.len()` bytes from `at`, through the read engine; 0 at or past the end.
-    #[allow(unsafe_code)]
+    /// Up to `buf.len()` bytes from `at`, using safe positioned reads; 0 at or past the end.
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> Result<usize> {
         let end = self.len.min(at.saturating_add(buf.len() as u64));
         if at >= end {
@@ -77,24 +75,17 @@ impl CheckpointFile {
             .cloned()
             .collect();
         self.open(wanted.iter().map(|(_, o)| o))?;
-        let mut dst =
-            |from: u64, to: u64| Dst::host(&mut buf[(from - at) as usize..(to - at) as usize]);
-        let mut copies = Vec::new();
         let mut pos = at;
         if pos < self.header.len() as u64 {
             let to = end.min(self.header.len() as u64);
-            copies.push(Copy {
-                src: Src::Host(self.header[pos as usize..].as_ptr()),
-                dst: dst(pos, to),
-            });
+            let len = (to - pos) as usize;
+            buf[(pos - at) as usize..(to - at) as usize]
+                .copy_from_slice(&self.header[pos as usize..pos as usize + len]);
             pos = to;
         }
         for (start, object) in &wanted {
             if pos < *start {
-                copies.push(Copy {
-                    src: Src::Zero,
-                    dst: dst(pos, *start),
-                });
+                buf[(pos - at) as usize..(*start - at) as usize].fill(0);
                 pos = *start;
             }
             let to = end.min(start + object.length);
@@ -104,25 +95,13 @@ impl CheckpointFile {
                 .find(|(o, _)| o == object)
                 .expect("opened above")
                 .1;
-            copies.push(Copy {
-                src: opened.at(pos - start),
-                dst: dst(pos, to),
-            });
+            let dst = &mut buf[(pos - at) as usize..(to - at) as usize];
+            cozytensors::direct::read_file_exact_at(&opened.0, dst, pos - start)?;
             pos = to;
         }
         if pos < end {
-            copies.push(Copy {
-                src: Src::Zero,
-                dst: dst(pos, end),
-            });
+            buf[(pos - at) as usize..(end - at) as usize].fill(0);
         }
-        let opts = ReadOpts {
-            direct: false,
-            ..ReadOpts::default()
-        };
-        // SAFETY: the destinations are disjoint ranges of `buf`; header bytes, mappings and files
-        // stay alive in `self` until the read returns.
-        unsafe { crate::io::read(&copies, &opts) }.map_err(|e| e.source)?;
         Ok((end - at) as usize)
     }
 
@@ -191,76 +170,12 @@ impl Seek for CheckpointFile {
     }
 }
 
-/// An object's bytes: mapped where the platform maps, else its file for positioned reads.
-enum Opened {
-    #[cfg(unix)]
-    Mapped(Map),
-    File(File),
-}
+/// An opened object file for positioned reads.
+struct Opened(File);
 
 impl Opened {
-    fn new(file: File, length: u64) -> Opened {
-        #[cfg(unix)]
-        if let Some(map) = Map::new(&file, length) {
-            return Opened::Mapped(map);
-        }
-        let _ = length;
-        Opened::File(file)
-    }
-
-    fn at(&self, offset: u64) -> Src<'_> {
-        match self {
-            #[cfg(unix)]
-            Opened::Mapped(map) => Src::Host(map.ptr.cast::<u8>().wrapping_add(offset as usize)),
-            Opened::File(file) => Src::File(file, offset),
-        }
-    }
-}
-
-/// A read-only shared mapping of a whole object file.
-#[cfg(unix)]
-struct Map {
-    ptr: *mut libc::c_void,
-    len: usize,
-}
-
-// SAFETY: a read-only mapping, only ever read.
-#[cfg(unix)]
-#[allow(unsafe_code)]
-unsafe impl Send for Map {}
-// SAFETY: as above.
-#[cfg(unix)]
-#[allow(unsafe_code)]
-unsafe impl Sync for Map {}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-impl Map {
-    fn new(file: &File, length: u64) -> Option<Map> {
-        use std::os::fd::AsRawFd;
-        let len = usize::try_from(length).ok().filter(|&n| n > 0)?;
-        // SAFETY: maps `len` bytes of an object file of that length (checked when it opened),
-        // read-only; unmapped on drop.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        (ptr != libc::MAP_FAILED).then_some(Map { ptr, len })
-    }
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-impl Drop for Map {
-    fn drop(&mut self) {
-        // SAFETY: this mapping, unmapped once.
-        unsafe { libc::munmap(self.ptr, self.len) };
+    fn new(file: File, _length: u64) -> Opened {
+        Opened(file)
     }
 }
 

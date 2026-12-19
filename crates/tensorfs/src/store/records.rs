@@ -13,33 +13,9 @@ use std::path::{Path, PathBuf};
 use platform::lock;
 
 use super::{fail, invalid, platform, Error, Result, Store};
-use crate::format::{model_name, ObjectRef, Model};
+use crate::format::{Model, ObjectRef};
 
-/// ASCII letters, digits, `.`, `_` and `-`, not leading `.`.
-pub(crate) fn is_name(text: &str, max: usize) -> bool {
-    !text.is_empty()
-        && text.len() <= max
-        && !text.starts_with('.')
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn ref_segment(segment: &str) -> String {
-    let folded = segment.to_ascii_lowercase();
-    let stem = folded.split('.').next().unwrap_or("");
-    let device = matches!(stem, "con" | "prn" | "aux" | "nul")
-        || (stem.len() == 4
-            && (stem.starts_with("com") || stem.starts_with("lpt"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    if is_name(&folded, 128) && !folded.ends_with('.') && !device {
-        folded
-    } else {
-        // Hashing bounds Unicode and long names, without changing the protocol's raw repo_key
-        // or its case folding.
-        format!("%{}", ObjectRef::of(folded.as_bytes()).sha256)
-    }
-}
+pub(crate) use cozytensors::store::records::is_name;
 
 impl Store {
     pub(super) fn lock(&self, dir: &str) -> Result<lock::DirLock> {
@@ -71,23 +47,12 @@ impl Store {
     }
 
     pub(crate) fn ref_path_under(root: &Path, name: &str) -> Result<PathBuf> {
-        // The format's repository name, as the public Ref takes it; is_name remains the
-        // stricter grammar for writer keys.
-        match name.split_once('/') {
-            Some((org, model)) if model_name(name) => Ok(root
-                .join("refs")
-                .join(ref_segment(org))
-                .join(format!("{}.json", ref_segment(model)))),
-            _ => Err(invalid(
-                root.join("refs"),
-                format!("{name:?} is not org/name"),
-            )),
-        }
+        Ok(cozytensors::store::records::ref_path_under(root, name)?)
     }
 
     /// Read a model ref directly under `root/refs/...` without opening or writing `root`.
     pub(crate) fn read_ref_in(root: &Path, name: &str) -> Result<Option<Model>> {
-        Self::canonical_ref(&Self::ref_path_under(root, name)?, name)
+        Ok(cozytensors::store::records::read_ref_in(root, name)?)
     }
 
     fn canonical_ref(path: &Path, name: &str) -> Result<Option<Model>> {
@@ -272,5 +237,102 @@ impl Store {
         }
         repos.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(repos)
+    }
+}
+
+#[cfg(test)]
+mod model_compatibility_tests {
+    use crate::format::{Model, ReleaseVisibility, Tree};
+
+    #[test]
+    fn fresh_model_writes_model_v1_only_and_store_converts_legacy_repo_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let (header, weights, tokenizer) = crate::store::file::tests::fixture();
+        store.put_bytes(&weights).unwrap();
+        store.put_bytes(&tokenizer).unwrap();
+        let header_id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store
+            .put_tree(&Tree::of("fp16", header_id, &Default::default()).unwrap())
+            .unwrap();
+
+        let mut fresh = Model::new("acme/fresh");
+        fresh.set_lane("1.0", "fp16", tree.clone());
+        fresh.add_checkpoint(tree.clone());
+        store.update_ref("acme/fresh", |_| Some(fresh)).unwrap();
+        let raw = std::fs::read(dir.path().join("refs/acme/fresh.json")).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(wire["format"], "cozytensors.model/1");
+        assert!(wire.get("commits").is_none());
+        assert_eq!(wire["releases"][0]["visibility"], "public");
+        assert_eq!(wire["checkpoints"].as_array().unwrap().len(), 1);
+        drop(store);
+
+        let legacy_path = dir.path().join("refs/fixture/legacy.json");
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "format": "cozytensors.repo/1",
+            "name": "fixture/legacy",
+            "commits": [&tree],
+            "releases": [{"version": "1.0", "lanes": {"fp16": &tree}}],
+            "deleted": ["0.9"]
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(Model::from_json(&legacy_bytes).is_err());
+        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+        let reopened = crate::store::Store::open(dir.path()).unwrap();
+        let converted_raw = std::fs::read(&legacy_path).unwrap();
+        let converted: serde_json::Value = serde_json::from_slice(&converted_raw).unwrap();
+        assert_eq!(converted["format"], "cozytensors.model/1");
+        assert!(converted.get("commits").is_none());
+        assert_eq!(converted["releases"][0]["visibility"], "public");
+        assert_eq!(converted["deleted"], serde_json::json!(["0.9"]));
+
+        let loaded = reopened.get_ref("fixture/legacy").unwrap().unwrap();
+        assert_eq!(loaded.checkpoints, [tree.clone()]);
+        assert_eq!(loaded.resolve(Some("1.0"), Some("fp16")).unwrap().2, tree);
+    }
+
+    #[test]
+    fn modern_model_rewrites_preserve_private_history_and_deleted_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let (mut header, weights, tokenizer) = crate::store::file::tests::fixture();
+        store.put_bytes(&weights).unwrap();
+        store.put_bytes(&tokenizer).unwrap();
+        let header_id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let public = store
+            .put_tree(&Tree::of("fp16", header_id, &Default::default()).unwrap())
+            .unwrap();
+        header
+            .metadata
+            .insert("fixture_state".into(), crate::format::Value::Str("private".into()));
+        let header_id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let private = store
+            .put_tree(&Tree::of("fp16", header_id, &Default::default()).unwrap())
+            .unwrap();
+        let wire = serde_json::json!({"format":"cozytensors.model/1", "name":"fixture/model",
+            "checkpoints":[], "deleted":["burnedVersion"], "releases":[
+                {"version":"1.0", "visibility":"public", "lanes":{"fp16":public}},
+                {"version":"2.0", "visibility":"private", "lanes":{"fp16":private}}]});
+        let mut model = Model::from_json(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(model.resolve(None, None).unwrap().2, public);
+        assert_eq!(model.resolve(Some("2.0"), None).unwrap().2, private);
+        assert!(model.roots().contains(&&private));
+        model.add_checkpoint(public.clone());
+        let saved: serde_json::Value = serde_json::from_slice(&model.to_json().unwrap()).unwrap();
+        assert_eq!(saved["format"], "cozytensors.model/1");
+        assert_eq!(saved["releases"], wire["releases"]);
+        assert_eq!(saved["deleted"], wire["deleted"]);
+        assert!(saved.get("commits").is_none());
+
+        store.update_ref("fixture/model", |_| Some(model)).unwrap();
+        let mut model = store.get_ref("fixture/model").unwrap().unwrap();
+        model.set_lane("3.0", "fp16", public);
+        store.update_ref("fixture/model", |_| Some(model)).unwrap();
+        let restored = store.get_ref("fixture/model").unwrap().unwrap();
+        assert_eq!(restored.releases[1].visibility, ReleaseVisibility::Private);
+        assert_eq!(restored.deleted, ["burnedVersion"]);
     }
 }

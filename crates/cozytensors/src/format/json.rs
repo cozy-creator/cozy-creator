@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{check_format, invalid, Config, ConfigValue, Error, Result};
 
 /// Parse a document whose `format` tag must be `expected` (any minor).
-pub(crate) fn read<T: DeserializeOwned>(bytes: &[u8], expected: &'static str) -> Result<T> {
+pub fn read<T: DeserializeOwned>(bytes: &[u8], expected: &'static str) -> Result<T> {
     let bad = |e: serde_json::Error| Error::Invalid(e.to_string());
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let tag = de.deserialize_map(Root).map_err(bad)?;
@@ -26,7 +26,7 @@ pub(crate) fn read<T: DeserializeOwned>(bytes: &[u8], expected: &'static str) ->
     serde_json::from_slice(bytes).map_err(bad)
 }
 
-pub(crate) fn write<T: Serialize>(doc: &T) -> Result<Vec<u8>> {
+pub fn write<T: Serialize>(doc: &T) -> Result<Vec<u8>> {
     let value = serde_json::to_value(doc).map_err(|e| Error::Invalid(e.to_string()))?;
     let mut out = Vec::with_capacity(4096);
     emit(&value, &mut out)?;

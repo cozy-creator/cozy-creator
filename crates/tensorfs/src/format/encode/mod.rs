@@ -16,16 +16,15 @@ pub mod elem;
 mod fp8;
 mod ggml;
 mod int8;
-mod mxfp8;
 mod nvfp4;
 mod svdq;
 mod w4a8;
 
+pub use cozytensors::format::{GlobalScale, NibbleOrder};
 pub use fp8::FP8_ROWWISE_STRATEGY;
 pub use ggml::{GGML_REF_STRATEGY, written as ggml_written};
 pub use int8::CONVROT_STRATEGY;
 pub use nvfp4::MIN_SSE_STRATEGY;
-pub use nvfp4::{GlobalScale, NibbleOrder};
 #[cfg(feature = "quantize")]
 pub use svdq::{
     SVDQ_FIT_STRATEGY, svdq_fit, svdq_fit_workspace,

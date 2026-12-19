@@ -1,0 +1,27 @@
+[package]
+name = "cozytensors"
+description = "Read-only cozytensors/1 format, canonical ExecLayout validation, CAS checkpoint reader, and DirectReader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Public tag names are PEP 440 versions, ordered as pip orders them (src/format/model.rs).
+pep440_rs.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Safe integer constants only (O_DIRECT, EMFILE/ENFILE/ENOSPC/EDQUOT); crate root forbids unsafe_code.
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

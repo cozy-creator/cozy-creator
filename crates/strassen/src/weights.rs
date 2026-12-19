@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+use cozytensors::format::{Body, Dtype, Header, Location, Tensor};
+use cozytensors::ExecLayout;
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Dtype, Header, Location, Tensor};
 use tensorfs::store::Checkpoint;
 use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats, parse_chunk_sha256};
 
@@ -992,32 +993,49 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
     }
 }
 
-/// Detect the quantization lane from a `tensorfs::format::Tensor`.
+/// Detect and strictly validate the canonical quantization lane from a `cozytensors::format::Tensor`.
+///
+/// Enforces [`cozytensors::ExecLayout::validate_canonical`] so non-canonical wire encodings (such as
+/// ComfyUI NVFP4 with `nibble_order="high_first"` or `scale_layout="cublas_128x4"`, or
+/// compressed-tensors `global_scale="divide"`) fail loudly instead of silently corrupting inference.
 pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
-    match &tensor.body {
-        Body::Data(_) => match tensor.dtype {
-            Dtype::BF16 => Ok(QuantLane::Bf16),
-            Dtype::F16 => Ok(QuantLane::Fp16),
-            Dtype::F32 => Ok(QuantLane::Bf16), // small f32 buffers (e.g. norms/bn) ride in unquantized lane
-            Dtype::I64 | Dtype::I32 => Ok(QuantLane::Bf16), // integer index/counter buffers (e.g. relative_position_index, bn.num_batches_tracked) ride verbatim in unquantized lane
-            Dtype::F8_E4M3 | Dtype::F8_E5M2 => Ok(QuantLane::Fp8Tensorwise),
-            ref other => Err(Error::Weights(format!(
-                "tensor {:?}: unsupported plain dtype {other}",
-                tensor.key
-            ))),
-        },
-        Body::Encoded { encoding, .. } => match encoding.scheme.as_str() {
-            "int8.convrot" => Ok(QuantLane::Int8ConvRot),
-            "fp8.rowwise" => Ok(QuantLane::Fp8Rowwise),
-            "fp8.tensorwise" => Ok(QuantLane::Fp8Tensorwise),
-            "nvfp4" => Ok(QuantLane::Nvfp4),
-            "svdq.nvfp4" => Ok(QuantLane::SvdqNvfp4),
-            "w4a8.convrot" => Ok(QuantLane::W4A8ConvRot),
-            other => Err(Error::Weights(format!(
-                "tensor {:?}: unsupported quantization scheme {other:?}",
-                tensor.key
-            ))),
-        },
+    if let Body::Encoded { encoding, parts } = &tensor.body
+        && encoding.scheme == "fp8.tensorwise"
+    {
+        if !encoding.params.is_empty() {
+            return Err(Error::Weights(format!(
+                "tensor {:?}: fp8.tensorwise forbids params, found {:?}",
+                tensor.key, encoding.params
+            )));
+        }
+        for req_role in ["weight", "scale"] {
+            if !parts.iter().any(|p| p.role == req_role) {
+                return Err(Error::Weights(format!(
+                    "tensor {:?}: encoding fp8.tensorwise missing required part role {req_role:?}",
+                    tensor.key
+                )));
+            }
+        }
+        return Ok(QuantLane::Fp8Tensorwise);
+    }
+
+    match ExecLayout::validate_canonical(tensor).map_err(|e| Error::Weights(e.to_string()))? {
+        ExecLayout::Plain(Dtype::BF16) => Ok(QuantLane::Bf16),
+        ExecLayout::Plain(Dtype::F16) => Ok(QuantLane::Fp16),
+        // small f32 buffers (e.g. norms/bn) ride in unquantized lane
+        ExecLayout::Plain(Dtype::F32) => Ok(QuantLane::Bf16),
+        // integer index/counter buffers (e.g. relative_position_index, bn.num_batches_tracked) ride verbatim in unquantized lane
+        ExecLayout::Plain(Dtype::I64 | Dtype::I32) => Ok(QuantLane::Bf16),
+        ExecLayout::Plain(Dtype::F8_E4M3 | Dtype::F8_E5M2) => Ok(QuantLane::Fp8Tensorwise),
+        ExecLayout::Plain(other) => Err(Error::Weights(format!(
+            "tensor {:?}: unsupported plain dtype {other}",
+            tensor.key
+        ))),
+        ExecLayout::Int8ConvRot => Ok(QuantLane::Int8ConvRot),
+        ExecLayout::Fp8Rowwise => Ok(QuantLane::Fp8Rowwise),
+        ExecLayout::Nvfp4 => Ok(QuantLane::Nvfp4),
+        ExecLayout::SvdqNvfp4 => Ok(QuantLane::SvdqNvfp4),
+        ExecLayout::W4a8ConvRot => Ok(QuantLane::W4A8ConvRot),
     }
 }
 
@@ -5562,6 +5580,7 @@ mod tests {
                     params.insert("block_size".into(), Value::Int(16));
                     params.insert("global_scale".into(), Value::Str("multiply".into()));
                     params.insert("nibble_order".into(), Value::Str("low_first".into()));
+                    params.insert("scale_layout".into(), Value::Str("row_major".into()));
                     Tensor {
                         key: exp.key,
                         dtype: Dtype::BF16,
@@ -5614,6 +5633,10 @@ mod tests {
                         length: s_len,
                     };
                     cursor += s_len;
+                    let mut params = Metadata::new();
+                    params.insert("group_size".into(), Value::Int(16));
+                    params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+                    params.insert("rotation_size".into(), Value::Int(256));
                     Tensor {
                         key: exp.key,
                         dtype: Dtype::BF16,
@@ -5621,7 +5644,7 @@ mod tests {
                         body: Body::Encoded {
                             encoding: Encoding {
                                 scheme: "w4a8.convrot".into(),
-                                params: Metadata::new(),
+                                params,
                             },
                             parts: vec![w_part, gs_part, s_part],
                         },
@@ -5697,6 +5720,36 @@ mod tests {
         let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
         let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
         assert!(err.to_string().contains("scale_2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn refuses_non_canonical_comfyui_and_divide_nvfp4_params() {
+        let model = TestDitArch { blocks: 4 };
+        for (param_key, bad_val, expect_substr) in [
+            ("nibble_order", "high_first", "high_first"),
+            ("scale_layout", "cublas_128x4", "cublas_128x4"),
+            ("global_scale", "divide", "divide"),
+        ] {
+            let header = make_test_header_for_lane(&model, QuantLane::Nvfp4);
+            let mut comp = header.component("transformer").unwrap().clone();
+            let target = comp
+                .tensors
+                .iter_mut()
+                .find(|t| t.key == "blocks.0.attn.to_q.weight")
+                .unwrap();
+            if let Body::Encoded { encoding, .. } = &mut target.body {
+                encoding
+                    .params
+                    .insert(param_key.into(), Value::Str(bad_val.into()));
+            }
+            let bad =
+                Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
+            let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+            assert!(
+                err.to_string().contains(expect_substr),
+                "expected {expect_substr} refusal for {param_key}={bad_val}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -5956,7 +6009,10 @@ mod tests {
                     body: Body::Encoded {
                         encoding: Encoding {
                             scheme: "int8.convrot".into(),
-                            params: BTreeMap::new(),
+                            params: BTreeMap::from([
+                                ("rotation".into(), Value::Str("kron_regular_h4".into())),
+                                ("rotation_size".into(), Value::Int(4)),
+                            ]),
                         },
                         parts: vec![
                             Part {

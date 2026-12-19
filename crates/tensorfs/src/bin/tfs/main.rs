@@ -2,6 +2,7 @@
 //! `inspect`, `verify`), plus `ceiling`, `conform endpoint`, `dev ckpt` and `version`.
 #![deny(unreachable_pub)]
 
+mod ceiling;
 mod dev;
 mod quantize;
 mod repack;
@@ -265,7 +266,6 @@ async fn run(args: &Args) -> Done {
     let config = config(args)?;
     let root = config.cache_dir.clone();
     let client = Client::new(config)?;
-    tensorfs::io::keep_ceilings_in(&root);
     match pos.as_slice() {
         ["import", sources @ ..] if !sources.is_empty() => {
             let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
@@ -353,7 +353,7 @@ async fn run(args: &Args) -> Done {
         ["ceiling", path @ ..] if path.len() <= 1 => {
             let path = path.first().map_or(root, PathBuf::from);
             let gpu = args.get("gpu").map(|_| args.number("gpu", 0)).transpose()?.map(|n| n as i32);
-            let c = tensorfs::io::ceiling(gpu, &path).map_err(|e| Failure {
+            let c = ceiling::measure(gpu, &path).map_err(|e| Failure {
                 kind: if e.kind() == std::io::ErrorKind::Unsupported { Kind::Unsupported } else { Kind::Io },
                 detail: format!("{}: {e}", path.display()),
             })?;

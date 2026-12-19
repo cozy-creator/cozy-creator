@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use platform::durable::FileId;
 
 use super::{fail, Error, Result, Store};
-use crate::format::{check_file, is_header, Header, ObjectRef, Tree, CHUNKS_DIR};
+use crate::format::{is_header, Header, ObjectRef, Tree, CHUNKS_DIR};
 
 impl Store {
     /// Puts the tree document; its files need not be here.
@@ -152,24 +152,7 @@ impl Read for Hashing<'_> {
 
 /// Every regular file under `dir`, as tree paths, but `chunks/` at the root.
 pub fn files(dir: &Path, prefix: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).map_err(fail("list", dir))? {
-        let entry = entry.map_err(fail("list", dir))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = match prefix {
-            "" if name == CHUNKS_DIR => continue,
-            "" => name,
-            p => format!("{p}/{name}"),
-        };
-        let kind = entry.file_type().map_err(fail("stat", entry.path()))?;
-        if kind.is_dir() {
-            out.extend(files(&entry.path(), &path)?);
-        } else if kind.is_file() {
-            check_file(&path)?;
-            out.push(path);
-        }
-    }
-    Ok(out)
+    Ok(cozytensors::store::folder::files(dir, prefix)?)
 }
 
 #[cfg(test)]
