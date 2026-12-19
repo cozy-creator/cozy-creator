@@ -21,14 +21,20 @@ pub mod preview;
 pub mod text_encoder;
 pub mod weights;
 
-pub use crate::ctx::{LocalRunHarness, NoopProgressSink, RecordingProgressSink, RunCtx, RunProgressSink};
+pub use crate::ctx::{
+    BoundReferenceRecord, EmittedImage, LocalRunHarness, NoopProgressSink, RecordingProgressSink,
+    RunArtifactMeta, RunCtx, RunProgressSink,
+};
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
 pub use crate::oracle::{
     DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
     TapRecorder, TapSample, compare_against_oracle,
 };
-pub use crate::plugin::{ErasedModelPlugin, ModelPlugin};
+pub use crate::plugin::{
+    ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
+    StatelessSession,
+};
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
     NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncoderService,
@@ -69,6 +75,7 @@ mod tests {
             let token_count = req.prompt.split_whitespace().count().max(1);
             Ok(TextEncodeOutput {
                 hidden_states: vec![0.25_f32; token_count * 4],
+                hidden_states_bf16: None,
                 shape: vec![token_count, 4],
                 attention_mask: Some(vec![1u8; token_count]),
                 pooled: None,
@@ -89,8 +96,8 @@ mod tests {
         title: "Dummy Standalone Plugin",
         summary: "Proves ModelPlugin compiles & executes with ZERO cozy-runtime dependency",
         runtime: RuntimeKind::Strassen,
-        family: "",
-        application: "",
+        family: "dummy-standalone",
+        application: "dummy:app",
         entrypoints: DUMMY_ENTRYPOINTS,
         slots: &[],
         parallel_degrees: &[1],

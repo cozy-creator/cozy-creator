@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver, TapeOp};
 use strassen::scheduler::FLUX3_DEFAULT_ALPHA;
+use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -480,6 +482,77 @@ impl Flux3KleinRegime {
     }
 }
 
+/// Default denoising step count for a FLUX.3 Klein `(variant, turbo)` pair.
+pub fn default_steps(variant: &str, turbo: bool) -> usize {
+    if turbo || variant.contains("distilled") || variant.contains("turbo") {
+        FLUX3_TURBO_DEFAULT_STEPS
+    } else {
+        FLUX3_BASE_DEFAULT_STEPS
+    }
+}
+
+/// Default guidance scale for a FLUX.3 Klein `(variant, turbo)` pair.
+pub fn default_guidance(variant: &str, turbo: bool) -> f32 {
+    if turbo || variant.contains("distilled") || variant.contains("turbo") {
+        1.0
+    } else {
+        FLUX3_BASE_DEFAULT_GUIDANCE
+    }
+}
+
+/// Build a Stage-1 [`DryRunTape`] for one FLUX.3 Klein parallel block and persistent step state
+/// so activation/scratch VRAM planning routes through `strassen::toolkit::plan` instead of
+/// hand-coded per-model byte multipliers.
+pub fn build_flux3_step_tape(
+    cfg: &Flux3KleinConfig,
+    batch: u32,
+    total_seq_tokens: usize,
+) -> DryRunTape {
+    let seq = (batch.max(1) as usize).saturating_mul(total_seq_tokens.max(1));
+    let d = cfg.dim;
+    let ff = cfg.ff_inner_dim();
+    let h = cfg.num_heads;
+    let hd = cfg.head_dim;
+
+    let mut tape = DryRunTape::new("flux3_parallel_block");
+    // Op 0: Pre-norm AdaLN output `[seq, d]` (kept live across both parallel branches).
+    tape.record_op(
+        TapeOp::new("adaln_layernorm", vec![vec![seq, d]], vec![vec![seq, d]], DType::Bf16)
+            .with_release_after(4),
+    );
+    // Op 1: Attention branch Q/K/V + SDPA (released once `to_out` writes `branch_sum`).
+    tape.record_op(
+        TapeOp::new(
+            "qkv_sdpa",
+            vec![vec![seq, d]],
+            vec![vec![1, seq, h, hd], vec![1, seq, h, hd], vec![1, seq, h, hd]],
+            DType::Bf16,
+        )
+        .with_release_after(2),
+    );
+    // Op 2: Attention output projection `branch_sum` `[seq, d]`.
+    tape.record_op(
+        TapeOp::new("attn_to_out", vec![vec![seq, d]], vec![vec![seq, d]], DType::Bf16)
+            .with_release_after(4),
+    );
+    // Op 3: SwiGLU MLP `linear_in` `[seq, 2 * ff]` (released after `linear_out`).
+    tape.record_op(
+        TapeOp::new("ff_linear_in", vec![vec![seq, d]], vec![vec![seq, 2 * ff]], DType::Bf16)
+            .with_release_after(4),
+    );
+    // Op 4: SwiGLU MLP `linear_out` + residual accumulation `[seq, d]`.
+    tape.record_op(
+        TapeOp::new("ff_linear_out_residual", vec![vec![seq, 2 * ff]], vec![vec![seq, d]], DType::Bf16)
+            .with_release_after(4),
+    );
+
+    // Persistent fixed-VA `SlotPool` buffers (FP32 latent + BF16 latent/pred + hidden streams).
+    let persistent_bytes = (seq as u64)
+        .saturating_mul((cfg.in_channels as u64) * 6 + (d as u64) * 4);
+    tape.set_persistent_bytes(persistent_bytes);
+    tape
+}
+
 /// FLUX.3 Klein high-level endpoints (`generate`, `generate_turbo`, `image`, `upscale`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -671,13 +744,12 @@ impl Flux3KleinModel {
         &["Flux3Transformer2DModel"]
     }
 
+    /// Compute peak step activation + persistent slot bytes via `strassen::toolkit::plan`.
     pub fn estimate_activation_bytes(&self, batch: u32, total_seq_tokens: usize) -> u64 {
-        let token_elems = u64::from(batch.max(1)) * (total_seq_tokens as u64);
-        let d = self.config.dim as u64;
-        let ff = self.config.ff_inner_dim() as u64;
-        // Bounded parallel block scratch: normed + QKV/attn or 2*ff SwiGLU (never both live at once).
-        let peak_per_tok = (4 * d).max(2 * d + 2 * ff);
-        token_elems * peak_per_tok * 2 + 64 * 1024 * 1024
+        let tape = build_flux3_step_tape(&self.config, batch, total_seq_tokens);
+        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        plan.activation_peak_bytes
+            .saturating_add(plan.persistent_state_bytes)
     }
 
     /// Ordered kernel capture plan for streamed block `block_index` (`0..43`).

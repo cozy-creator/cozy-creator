@@ -38,7 +38,6 @@ use crate::anima_app::AnimaRequestExtras;
 use crate::dispatch::{ResolvedModel, resolve_model};
 use crate::face_identity_app::{FaceIdentityBindings, extract_face_identity_bindings};
 use crate::fibo2_app::Fibo2RequestExtras;
-use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
 use crate::flux2_app::default_flux2_guidance;
@@ -658,9 +657,14 @@ pub struct GenerationParams {
     pub(crate) adjustments: Vec<Value>,
 }
 
+enum PreparedCallKind {
+    Plugin(crate::plugin_host::PreparedPluginCall),
+    LegacyApp(Box<dyn std::any::Any + Send>),
+}
+
 struct PreparedModelAppCall {
     construction: String,
-    request: Box<dyn std::any::Any + Send>,
+    call: PreparedCallKind,
     geometry: Option<DenoiseGeometry>,
     adjustments: Vec<Value>,
     pre_encode_query: Option<LlmHiddenStateQuery>,
@@ -4076,8 +4080,51 @@ impl ExecutorSession {
 
         let empty_staged = crate::media_io::StagedInputs::empty();
 
-        // Unified `ModelApp` registry dispatch (`cr-362`): replaces per-family prepare branches
-        // and enforces `deny_unknown_fields` on every migrated family's typed `Request`.
+        // Strassen v1 `ModelPlugin` registry dispatch FIRST (`cr-406`, `cr-419` Option (a)),
+        // falling back cleanly to legacy `AppRegistry` for not-yet-migrated families.
+        if self.plugin_host.registry().contains(family.as_str()) {
+            let meta = PrepareMeta {
+                application: construction_app,
+                variant_name: &variant,
+                block_count,
+                residency_mode,
+                output_schema: Some(&output_schema),
+            };
+            let prep_call = match self.plugin_host.prepare_request(
+                family.as_str(),
+                &prep.entrypoint,
+                &prep.payload.0,
+                &meta,
+            ) {
+                Ok(c) => c,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let features = prep_call.features.clone();
+            let geometry = prep_call.geometry;
+            let adjustments = prep_call.adjustments.clone();
+            let pre_encode_query = prep_call.pre_encode_query.clone();
+            let variant_name = prep_call.invocation.variant_override.clone();
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .insert(
+                    prep.request_id.clone(),
+                    PreparedModelAppCall {
+                        construction: prep.construction,
+                        call: PreparedCallKind::Plugin(prep_call),
+                        geometry,
+                        adjustments,
+                        pre_encode_query,
+                        variant_name,
+                        cancelled,
+                    },
+                );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        // Legacy `ModelApp` registry dispatch for not-yet-migrated families (`cr-362`).
         if let Some(app) = self.app_registry.get(family.as_str()) {
             let meta = PrepareMeta {
                 application: construction_app,
@@ -4104,7 +4151,7 @@ impl ExecutorSession {
                     prep.request_id.clone(),
                     PreparedModelAppCall {
                         construction: prep.construction,
-                        request: prep_req.request,
+                        call: PreparedCallKind::LegacyApp(prep_req.request),
                         geometry: prep_req.geometry,
                         adjustments: prep_req.adjustments,
                         pre_encode_query: prep_req.pre_encode_query,
@@ -5985,29 +6032,54 @@ impl ExecutorSession {
         // reference geometry) can probe actual reference dimensions instead of falling back to
         // output-dimension upper bounds.
         let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
-        if let Some(loaded) = self.constructions.get(&invoke.construction)
-            && let Some(app) = self.app_registry.get(loaded.family().as_str())
-        {
-            if let Err(err) = app.resolve_prepared_inputs(&mut *prepared_app.request, &staged_inputs)
-            {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return match err {
-                    ResolvePreparedError::NotStaged(staged_err) => {
-                        Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
+        if let Some(loaded) = self.constructions.get(&invoke.construction) {
+            match &mut prepared_app.call {
+                PreparedCallKind::Plugin(plugin_call) => {
+                    if let Err(err) = self.plugin_host.resolve_prepared_inputs(
+                        loaded.family().as_str(),
+                        plugin_call,
+                        &invoke.inputs,
+                    ) {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return match err {
+                            ResolvePreparedError::NotStaged(staged_err) => {
+                                Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
+                            }
+                            ResolvePreparedError::TypeMismatch(detail) => {
+                                Ok(refusal("invoke", "invalid_request", &detail))
+                            }
+                        };
                     }
-                    ResolvePreparedError::TypeMismatch(detail) => {
-                        Ok(refusal("invoke", "invalid_request", &detail))
+                    if let Some(geom) = plugin_call.geometry {
+                        prepared_app.geometry = Some(geom);
                     }
-                };
-            }
-            match app.denoise_geometry_erased(&*prepared_app.request) {
-                Ok(Some(geom)) => {
-                    prepared_app.geometry = Some(geom);
                 }
-                Ok(None) => {}
-                Err(detail) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal("invoke", "invalid_request", &detail));
+                PreparedCallKind::LegacyApp(legacy_req) => {
+                    if let Some(app) = self.app_registry.get(loaded.family().as_str()) {
+                        if let Err(err) =
+                            app.resolve_prepared_inputs(&mut **legacy_req, &staged_inputs)
+                        {
+                            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                            return match err {
+                                ResolvePreparedError::NotStaged(staged_err) => Ok(
+                                    input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0),
+                                ),
+                                ResolvePreparedError::TypeMismatch(detail) => {
+                                    Ok(refusal("invoke", "invalid_request", &detail))
+                                }
+                            };
+                        }
+                        match app.denoise_geometry_erased(&**legacy_req) {
+                            Ok(Some(geom)) => {
+                                prepared_app.geometry = Some(geom);
+                            }
+                            Ok(None) => {}
+                            Err(detail) => {
+                                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                                return Ok(refusal("invoke", "invalid_request", &detail));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6351,11 +6423,13 @@ impl ExecutorSession {
             .with_project_scope(invoke_project_scope.clone()),
         )));
 
-        // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces all per-family invoke
-        // branches with one host-owned lease, cancel/error policy, and spool custody path.
-        if let Some(app) = self.app_registry.get(family.as_str()) {
-            let (typed_req, mut adjustments, active_variant_override) = (
-                prepared_app.request,
+        // Unified Strassen v1 `PluginHost` + legacy `ModelApp` host invoke dispatch (`cr-362`, `cr-406`):
+        // shares one host-owned lease, cancel/error policy, and spool custody path.
+        let can_dispatch = matches!(prepared_app.call, PreparedCallKind::Plugin(_))
+            || self.app_registry.contains(family.as_str());
+        if can_dispatch {
+            let (prepared_call, mut adjustments, active_variant_override) = (
+                prepared_app.call,
                 prepared_app.adjustments,
                 prepared_app.variant_name,
             );
@@ -6460,15 +6534,33 @@ impl ExecutorSession {
             {
                 run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
             }
-            let app_res = app
-                .invoke_erased(
-                    &binding,
-                    &loaded.warm_runner,
-                    typed_req,
-                    &load_ctx,
-                    &mut run_ctx,
-                )
-                .map_err(map_strassen_invoke_err);
+            let app_res = match prepared_call {
+                PreparedCallKind::Plugin(plugin_call) => self
+                    .plugin_host
+                    .execute_prepared(
+                        family.as_str(),
+                        &binding,
+                        &loaded.warm_runner,
+                        plugin_call,
+                        &load_ctx,
+                        &mut run_ctx,
+                    )
+                    .map_err(map_strassen_invoke_err),
+                PreparedCallKind::LegacyApp(typed_req) => match self.app_registry.get(family.as_str()) {
+                    Some(app) => app
+                        .invoke_erased(
+                            &binding,
+                            &loaded.warm_runner,
+                            typed_req,
+                            &load_ctx,
+                            &mut run_ctx,
+                        )
+                        .map_err(map_strassen_invoke_err),
+                    None => Err(InvokeError::CudaUnavailable(format!(
+                        "live GPU invoke runner for {family:?} ({variant_name}) is not registered on AppRegistry"
+                    ))),
+                },
+            };
             adjustments.extend(run_ctx.take_warnings());
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let app_out = match app_res {
@@ -9428,7 +9520,7 @@ pub(crate) fn parse_generation_params(
     } else if family == ModelFamily::Flux3Klein {
         let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        crate::flux3_klein_app::resolve_flux3_klein_size(rw, rh, target_mp)?
+        flux_3_klein::resolve_flux3_klein_size(rw, rh, target_mp)?
     } else if family == ModelFamily::QwenImage2 {
         let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
@@ -9546,7 +9638,7 @@ pub(crate) fn parse_generation_params(
     } else if turbo {
         match family {
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(true),
-            ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_steps(variant, true),
+            ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, true),
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, true),
             ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
@@ -9561,7 +9653,7 @@ pub(crate) fn parse_generation_params(
         match family {
             ModelFamily::Sdxl => sdxl::scheduler::SDXL_DPMPP_DEFAULT_STEPS,
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(false),
-            ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_steps(variant, false),
+            ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, false),
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
             ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
@@ -9592,7 +9684,7 @@ pub(crate) fn parse_generation_params(
     let default_guidance = match family {
         ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
         ModelFamily::Flux2 => default_flux2_guidance(variant, turbo),
-        ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_guidance(variant, turbo),
+        ModelFamily::Flux3Klein => flux_3_klein::default_guidance(variant, turbo),
         ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
@@ -12876,13 +12968,15 @@ mod tests {
             .apps
             .get("req-h3-up-1")
             .expect("prepared upscale entry");
-        let up_req = match prepared
-            .request
-            .downcast_ref::<crate::minimax_h3_app::MinimaxH3AppRequest>()
-            .expect("MinimaxH3AppRequest populated")
-        {
-            crate::minimax_h3_app::MinimaxH3AppRequest::Upscale(req) => req,
-            other => panic!("expected MinimaxH3AppRequest::Upscale, got {other:?}"),
+        let up_req = match &prepared.call {
+            PreparedCallKind::LegacyApp(req) => match req
+                .downcast_ref::<crate::minimax_h3_app::MinimaxH3AppRequest>()
+                .expect("MinimaxH3AppRequest populated")
+            {
+                crate::minimax_h3_app::MinimaxH3AppRequest::Upscale(req) => req,
+                other => panic!("expected MinimaxH3AppRequest::Upscale, got {other:?}"),
+            },
+            PreparedCallKind::Plugin(_) => panic!("expected LegacyApp for minimax-h3 upscale"),
         };
         assert_eq!(
             up_req.resolution,
@@ -17559,7 +17653,7 @@ mod tests {
                 "req-secret".into(),
                 PreparedModelAppCall {
                     construction: "flux2".into(),
-                    request: Box::new(42u32),
+                    call: PreparedCallKind::LegacyApp(Box::new(42u32)),
                     geometry: None,
                     adjustments: Vec::new(),
                     pre_encode_query: None,
@@ -17573,7 +17667,7 @@ mod tests {
                 "req-keep".into(),
                 PreparedModelAppCall {
                     construction: "flux2".into(),
-                    request: Box::new(99u32),
+                    call: PreparedCallKind::LegacyApp(Box::new(99u32)),
                     geometry: None,
                     adjustments: Vec::new(),
                     pre_encode_query: None,

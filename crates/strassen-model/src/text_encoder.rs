@@ -4,8 +4,13 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::scheduler::f32_to_bf16_bits;
 
 use crate::error::{ModelError, Result};
+
+fn default_true() -> bool {
+    true
+}
 
 /// Model-agnostic text-encoding request issued by a [`crate::ModelPlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +23,28 @@ pub struct TextEncodeRequest {
     pub layer_indices: Vec<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Optional right-padding multiple for hidden-state sequence length (e.g. `80`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_multiple: Option<usize>,
+    /// Optional exclusive early-exit decoder layer cap (`0..max_layer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_layer: Option<usize>,
+    /// Whether `layer_indices` use 1-based HF `hidden_states` indexing (`true`) or 0-based
+    /// decoder layer output indexing (`false`).
+    #[serde(default)]
+    pub hf_hidden_state_index: bool,
+    /// Concatenate extracted layers along the hidden dimension (`true` by default).
+    #[serde(default = "default_true")]
+    pub concat_layers: bool,
+    /// Whether the tokenizer should add BOS/EOS special tokens automatically.
+    #[serde(default = "default_true")]
+    pub add_special_tokens: bool,
+    /// Whether special control tokens embedded in `prompt` (e.g. `<|im_start|>`) are parsed.
+    #[serde(default)]
+    pub parse_special: bool,
+    /// Optional expected concatenated hidden dimension verified loudly after encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hidden_dim: Option<usize>,
 }
 
 impl TextEncodeRequest {
@@ -28,6 +55,13 @@ impl TextEncodeRequest {
             max_tokens,
             layer_indices: Vec::new(),
             system_prompt: None,
+            pad_multiple: None,
+            max_layer: None,
+            hf_hidden_state_index: false,
+            concat_layers: true,
+            add_special_tokens: true,
+            parse_special: false,
+            expected_hidden_dim: None,
         }
     }
 
@@ -40,12 +74,50 @@ impl TextEncodeRequest {
         self.layer_indices = layers;
         self
     }
+
+    pub fn with_pad_multiple(mut self, multiple: usize) -> Self {
+        self.pad_multiple = Some(multiple);
+        self
+    }
+
+    pub fn with_max_layer(mut self, max_layer: usize) -> Self {
+        self.max_layer = Some(max_layer);
+        self
+    }
+
+    pub fn with_hf_hidden_state_index(mut self, hf_index: bool) -> Self {
+        self.hf_hidden_state_index = hf_index;
+        self
+    }
+
+    pub fn with_concat_layers(mut self, concat: bool) -> Self {
+        self.concat_layers = concat;
+        self
+    }
+
+    pub fn with_chat_template_tokens(mut self, add_special: bool, parse_special: bool) -> Self {
+        self.add_special_tokens = add_special;
+        self.parse_special = parse_special;
+        self
+    }
+
+    pub fn with_expected_hidden_dim(mut self, dim: usize) -> Self {
+        self.expected_hidden_dim = Some(dim);
+        self
+    }
 }
 
 /// Encoded prompt embeddings returned by [`TextEncoderService::encode`].
+///
+/// Backends may populate native BF16 bytes (`hidden_states_bf16`, zero-copy for GPU upload)
+/// and/or FP32 values (`hidden_states`). Use [`Self::to_bf16_bytes`] / [`Self::to_f32_vec`] for
+/// representation-agnostic consumption.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextEncodeOutput {
+    #[serde(default)]
     pub hidden_states: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_states_bf16: Option<Vec<u8>>,
     pub shape: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_mask: Option<Vec<u8>>,
@@ -54,9 +126,52 @@ pub struct TextEncodeOutput {
     pub token_count: usize,
 }
 
+impl TextEncodeOutput {
+    /// Construct a BF16-native encoded hidden-state output (zero host FP32 expansion).
+    pub fn from_bf16(hidden_states_bf16: Vec<u8>, seq_len: usize, hidden_dim: usize) -> Self {
+        Self {
+            hidden_states: Vec::new(),
+            hidden_states_bf16: Some(hidden_states_bf16),
+            shape: vec![seq_len, hidden_dim],
+            attention_mask: None,
+            pooled: None,
+            token_count: seq_len,
+        }
+    }
+
+    /// Return little-endian BF16 bytes for direct GPU upload (zero-copy when `hidden_states_bf16`
+    /// is populated; lossless round-to-nearest-even conversion when `hidden_states` is FP32).
+    pub fn to_bf16_bytes(&self) -> Vec<u8> {
+        if let Some(ref bf16) = self.hidden_states_bf16 {
+            return bf16.clone();
+        }
+        let mut out = Vec::with_capacity(self.hidden_states.len() * 2);
+        for &v in &self.hidden_states {
+            out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+        }
+        out
+    }
+
+    /// Return FP32 values (e.g. for oracle taps or CPU inspection).
+    pub fn to_f32_vec(&self) -> Vec<f32> {
+        if !self.hidden_states.is_empty() {
+            return self.hidden_states.clone();
+        }
+        let Some(ref bf16) = self.hidden_states_bf16 else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(bf16.len() / 2);
+        for pair in bf16.chunks_exact(2) {
+            let bits = u16::from_le_bytes([pair[0], pair[1]]);
+            out.push(f32::from_bits(u32::from(bits) << 16));
+        }
+        out
+    }
+}
+
 /// Abstract text-encoder provider injected into [`crate::RunCtx`].
 pub trait TextEncoderService: Send + Sync {
-    /// Encode `req` into floating-point hidden states (+ optional mask / pooled vector).
+    /// Encode `req` into hidden states (+ optional mask / pooled vector).
     fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput>;
 
     /// Whether this backend supports multi-layer hidden-state extraction (`layer_indices`).

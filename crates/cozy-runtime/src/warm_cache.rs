@@ -1485,7 +1485,6 @@ mod tests {
         use crate::birefnet_app::build_birefnet_warm_key;
         use crate::fibo2_app::{build_fibo2_warm_key, fibo2_adapter_keys};
         use crate::flux2_app::{Flux2LoraSlot, build_flux2_warm_key, flux2_adapter_keys};
-        use crate::flux3_klein_app::build_flux3_klein_warm_key;
         use crate::krea2_app::build_krea2_warm_key;
         use crate::ltx25_app::build_ltx25_warm_key;
         use crate::minimax_h3_app::{
@@ -1866,8 +1865,8 @@ mod tests {
             build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e1"), Some("vae_encoder"), "d1", "vae_decoder", QuantPolicy::auto()),
         );
         assert_ne!(
-            build_flux3_klein_warm_key(0, 24 << 30, "p", "v", QuantPolicy::auto()),
-            build_flux3_klein_warm_key(0, 24 << 30, "p", "v", QuantPolicy::force_bf16()),
+            WarmRunnerKey::new(ModelFamily::Flux3Klein, 0, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Flux3Klein, 0, "p", "v", QuantPolicy::force_bf16()),
         );
         assert_ne!(
             build_krea2_warm_key(0, 24 << 30, "p", "v", QuantPolicy::auto()),

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -46,6 +47,37 @@ pub struct ResolvedStagedMedia {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl ResolvedStagedMedia {
+    /// Construct a file-backed [`ResolvedStagedMedia`] from a staged local path.
+    pub fn from_path(id: impl Into<String>, kind: MediaKind, path: PathBuf) -> Self {
+        let byte_len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let media_type = match kind {
+            MediaKind::Image => "application/octet-stream",
+            MediaKind::Video => "video/mp4",
+            MediaKind::Audio => "audio/wav",
+        }
+        .to_owned();
+        Self {
+            id: id.into(),
+            kind,
+            media_type,
+            byte_len,
+            sha256: None,
+            width: None,
+            height: None,
+            duration_s: None,
+            path: Some(path),
+        }
+    }
+
+    /// Borrow the staged local filesystem path, if attached.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
 }
 
 /// Lookup table of pre-staged media assets available for a single request execution.
@@ -146,18 +178,25 @@ impl StagedMedia {
                 })
             }
             serde_json::Value::Object(mut obj) => {
-                let id_val = obj.remove("id").ok_or_else(|| SchemaError::InvalidType {
-                    field: field.to_owned(),
-                    message: "staged media object must contain string field `id`".to_owned(),
-                })?;
+                let id_val = obj
+                    .remove("id")
+                    .or_else(|| obj.remove("file"))
+                    .or_else(|| obj.remove("asset"))
+                    .ok_or_else(|| SchemaError::InvalidType {
+                        field: field.to_owned(),
+                        message:
+                            "staged media object must contain string field `id`, `file`, or `asset`"
+                                .to_owned(),
+                    })?;
                 let id = id_val
                     .as_str()
                     .ok_or_else(|| SchemaError::InvalidType {
                         field: field.to_owned(),
-                        message: "staged media `id` must be a string".to_owned(),
+                        message: "staged media reference must be a string".to_owned(),
                     })?
                     .to_owned();
-                let kind = match obj.remove("kind") {
+                let kind_val = obj.remove("kind").or_else(|| obj.remove("type"));
+                let kind = match kind_val {
                     None | Some(serde_json::Value::Null) => None,
                     Some(v) => Some(serde_json::from_value::<MediaKind>(v).map_err(|e| {
                         SchemaError::InvalidType {
@@ -492,6 +531,21 @@ impl ImageFormat {
             Self::Png => "image/png",
             Self::Webp => "image/webp",
             Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    /// Parse a wire format string (`"png"`, `"webp"`, `"jpeg"` / `"jpg"`, or MIME type).
+    pub fn parse(raw: &str) -> Result<Self, SchemaError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "webp" | "image/webp" => Ok(Self::Webp),
+            "png" | "image/png" => Ok(Self::Png),
+            "jpeg" | "jpg" | "image/jpeg" => Ok(Self::Jpeg),
+            other => Err(SchemaError::Custom {
+                field: "output_format".to_owned(),
+                message: format!(
+                    "unsupported output_format {other:?} (expected `webp`, `png`, or `jpeg`)"
+                ),
+            }),
         }
     }
 }
@@ -832,71 +886,79 @@ impl PromptInput {
                         let mut refs = Vec::with_capacity(items.len());
                         for (idx, item) in items.into_iter().enumerate() {
                             let ref_field = format!("{field}.references[{idx}]");
-                            let serde_json::Value::Object(mut r_obj) = item else {
-                                return Err(SchemaError::InvalidType {
-                                    field: ref_field,
-                                    message: "prompt reference must be a JSON object".to_owned(),
+                            let placeholder_key = format!("{field}.references.{idx}.file");
+                            if let serde_json::Value::String(ref s) = item {
+                                if s.trim().is_empty() {
+                                    continue;
+                                }
+                                let media = StagedMedia::from_wire_value(&ref_field, item)?;
+                                refs.push(PromptReference {
+                                    name: format!("image_{}", idx + 1),
+                                    media,
+                                    role: None,
+                                    description: None,
                                 });
-                            };
-                            let name = match r_obj.remove("name") {
-                                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
-                                _ => {
-                                    return Err(SchemaError::InvalidType {
-                                        field: ref_field,
-                                        message:
-                                            "prompt reference requires non-empty string `name`"
-                                                .to_owned(),
-                                    });
-                                }
-                            };
-                            let media_val =
-                                r_obj
-                                    .remove("media")
-                                    .ok_or_else(|| SchemaError::InvalidType {
-                                        field: ref_field.clone(),
-                                        message: "prompt reference requires `media`".to_owned(),
-                                    })?;
-                            let media = StagedMedia::from_wire_value(&ref_field, media_val)?;
-                            let role = match r_obj.remove("role") {
-                                None | Some(serde_json::Value::Null) => None,
-                                Some(serde_json::Value::String(s)) => Some(s),
-                                Some(other) => {
-                                    return Err(SchemaError::InvalidType {
-                                        field: ref_field,
-                                        message: format!(
-                                            "prompt reference `role` must be a string, got {}",
-                                            json_type_name(&other)
-                                        ),
-                                    });
-                                }
-                            };
-                            let description = match r_obj.remove("description") {
-                                None | Some(serde_json::Value::Null) => None,
-                                Some(serde_json::Value::String(s)) => Some(s),
-                                Some(other) => {
-                                    return Err(SchemaError::InvalidType {
-                                        field: ref_field,
-                                        message: format!(
-                                            "prompt reference `description` must be a string, got {}",
-                                            json_type_name(&other)
-                                        ),
-                                    });
-                                }
-                            };
-                            if let Some((unknown, _)) = r_obj.into_iter().next() {
-                                return Err(SchemaError::InvalidType {
-                                    field: ref_field,
-                                    message: format!(
-                                        "unexpected key `{unknown}` in prompt reference"
-                                    ),
-                                });
+                                continue;
                             }
-                            refs.push(PromptReference {
-                                name,
-                                media,
-                                role,
-                                description,
-                            });
+                            let serde_json::Value::Object(r_obj) = item else {
+                                return Err(SchemaError::InvalidType {
+                                    field: ref_field,
+                                    message: "prompt reference must be a JSON object or staged id"
+                                        .to_owned(),
+                                });
+                            };
+                            if let Some(parsed) = parse_prompt_reference_obj(
+                                r_obj,
+                                &ref_field,
+                                None,
+                                format!("image_{}", idx + 1),
+                                placeholder_key,
+                            )? {
+                                refs.push(parsed);
+                            }
+                        }
+                        refs
+                    }
+                    Some(serde_json::Value::Object(items)) => {
+                        let mut refs = Vec::with_capacity(items.len());
+                        for (key, item) in items {
+                            if item.is_null() {
+                                continue;
+                            }
+                            let ref_field = format!("{field}.references.{key}");
+                            let placeholder_key = format!("{field}.references.{key}.file");
+                            match item {
+                                serde_json::Value::String(ref s) if s.trim().is_empty() => continue,
+                                serde_json::Value::String(_) => {
+                                    let media = StagedMedia::from_wire_value(&ref_field, item)?;
+                                    refs.push(PromptReference {
+                                        name: key,
+                                        media,
+                                        role: None,
+                                        description: None,
+                                    });
+                                }
+                                serde_json::Value::Object(r_obj) => {
+                                    if let Some(parsed) = parse_prompt_reference_obj(
+                                        r_obj,
+                                        &ref_field,
+                                        Some(key.clone()),
+                                        key,
+                                        placeholder_key,
+                                    )? {
+                                        refs.push(parsed);
+                                    }
+                                }
+                                other => {
+                                    return Err(SchemaError::InvalidType {
+                                        field: ref_field,
+                                        message: format!(
+                                            "prompt reference must be a JSON object or staged id, got {}",
+                                            json_type_name(&other)
+                                        ),
+                                    });
+                                }
+                            }
                         }
                         refs
                     }
@@ -904,7 +966,7 @@ impl PromptInput {
                         return Err(SchemaError::InvalidType {
                             field: field.to_owned(),
                             message: format!(
-                                "prompt `references` must be an array, got {}",
+                                "prompt `references` must be an array or object, got {}",
                                 json_type_name(&other)
                             ),
                         });
@@ -968,4 +1030,96 @@ pub(crate) fn json_type_name(v: &serde_json::Value) -> &'static str {
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
     }
+}
+
+fn parse_prompt_reference_obj(
+    mut r_obj: serde_json::Map<String, serde_json::Value>,
+    ref_field: &str,
+    map_key: Option<String>,
+    default_name: String,
+    placeholder_key: String,
+) -> Result<Option<PromptReference>, SchemaError> {
+    let explicit_kind = match r_obj.remove("type").or_else(|| r_obj.remove("kind")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(serde_json::from_value::<MediaKind>(v).map_err(|e| {
+            SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!("invalid prompt reference `type`: {e}"),
+            }
+        })?),
+    };
+    let name = match r_obj
+        .remove("name")
+        .or_else(|| r_obj.remove("key"))
+        .or_else(|| r_obj.remove("id"))
+    {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
+        Some(_) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: "prompt reference `name`/`key` must be a non-empty string".to_owned(),
+            });
+        }
+        None => map_key.unwrap_or(default_name),
+    };
+    let media_val = r_obj
+        .remove("media")
+        .or_else(|| r_obj.remove("file"))
+        .or_else(|| r_obj.remove("asset"))
+        .or_else(|| r_obj.remove("image"));
+    let mut media = match media_val {
+        Some(serde_json::Value::Null) | None => StagedMedia::new(placeholder_key)?,
+        Some(val) => StagedMedia::from_wire_value(ref_field, val)?,
+    };
+    if let Some(kind) = explicit_kind {
+        if let Some(existing) = media.kind
+            && existing != kind
+        {
+            return Err(SchemaError::StagedMediaKindMismatch {
+                field: ref_field.to_owned(),
+                id: media.id.clone(),
+                expected: kind,
+                actual: existing,
+            });
+        }
+        media.kind = Some(kind);
+    }
+    let role = match r_obj.remove("role") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!(
+                    "prompt reference `role` must be a string, got {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
+    };
+    let description = match r_obj.remove("description") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!(
+                    "prompt reference `description` must be a string, got {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
+    };
+    if let Some((unknown, _)) = r_obj.into_iter().next() {
+        return Err(SchemaError::InvalidType {
+            field: ref_field.to_owned(),
+            message: format!("unexpected key `{unknown}` in prompt reference"),
+        });
+    }
+    Ok(Some(PromptReference {
+        name,
+        media,
+        role,
+        description,
+    }))
 }

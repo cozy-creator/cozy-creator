@@ -11,6 +11,27 @@
 pub mod autoencoder_kl;
 pub mod qwen_image;
 
+use std::sync::Arc;
+
+/// Canonical [`strassen_model::WeightSlots`] shared-resource key for a host-pooled [`Flux2Vae`].
+pub const SHARED_FLUX2_VAE_RESOURCE_KEY: &str = "shared_flux2_vae";
+
+/// Host-pooled [`Flux2Vae`] + owning [`strassen::Engine`] passed into migrated plugins via
+/// `WeightSlots::insert_resource(SHARED_FLUX2_VAE_RESOURCE_KEY, ...)`.
+#[derive(Clone)]
+pub struct SharedFlux2VaeHandle {
+    pub vae: Arc<Flux2Vae>,
+    pub engine: Arc<strassen::Engine>,
+}
+
+impl std::fmt::Debug for SharedFlux2VaeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedFlux2VaeHandle")
+            .field("config", &self.vae.config)
+            .finish()
+    }
+}
+
 #[cfg(any(feature = "cuda", feature = "metal"))]
 pub use autoencoder_kl::gpu;
 pub use autoencoder_kl::{

@@ -20,9 +20,10 @@ use crate::layout::{
     prepare_single_reference_rgb, reconcile_layout_table, reference_canvas,
 };
 use crate::model::{
-    Flux3KleinStepState, Flux3Transformer2DModel, flux3_geometry_hash, image_position_ids,
-    joint_position_ids, reference_position_ids, text_position_ids, timestep_sinusoidal_bf16,
+    Flux3StepLayout, Flux3Transformer2DModel, image_position_ids, joint_position_ids,
+    reference_position_ids, text_position_ids, timestep_sinusoidal_bf16,
 };
+use strassen_model::SlotPool;
 
 const FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/flux-3-klein.json");
 
@@ -400,21 +401,74 @@ fn sampling_plans_match_base_and_distilled_endpoints() {
 }
 
 // ============================================================================
-// 3. Geometry Hash Sensitivity
+// 3. Structural GraphKey Sensitivity (`strassen::toolkit::graph_cache`)
 // ============================================================================
 
 #[test]
-fn flux3_geometry_hash_distinguishes_flow_map_refs_cache_and_cfg() {
-    let h0 = flux3_geometry_hash(4, 3, 2, 1, 32, false, true, 5, false, false);
-    let h_flow = flux3_geometry_hash(4, 3, 2, 1, 32, true, true, 5, false, false);
-    let h_refc = flux3_geometry_hash(4, 3, 2, 2, 32, false, true, 5, false, false);
-    let h_cache = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, false, false);
-    let h_uncond = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, true, true);
-    let h_cond = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, true, false);
+fn flux3_structural_graph_key_distinguishes_flow_map_refs_cache_lora_and_cfg() {
+    let cfg = tiny_config(false);
+    let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1024 * 1024).unwrap();
+    let rope = RopeTable::from_nd_axes(
+        &ctx,
+        &joint_position_ids(2, 2, 3, &[(1, 2)]),
+        &cfg.axes_dims_rope,
+        cfg.rope_theta,
+        RopeLayout::Interleaved,
+    )
+    .unwrap();
+    let mut slots = SlotPool::new();
+    let layout = Flux3StepLayout::prepare(
+        &ctx,
+        &mut slots,
+        &cfg,
+        4,
+        2,
+        1,
+        3,
+        Some(3),
+        rope,
+        None,
+        0,
+        11,
+        1,
+    )
+    .unwrap();
+    let mut layout_lora = Flux3StepLayout::prepare(
+        &ctx,
+        &mut slots,
+        &cfg,
+        4,
+        2,
+        1,
+        3,
+        Some(3),
+        layout.rope_joint.clone(),
+        None,
+        1,
+        11,
+        1,
+    )
+    .unwrap();
+    let h0 = layout.build_graph_key(&slots, false, true, false).fingerprint();
+    let h_flow = layout.build_graph_key(&slots, true, true, false).fingerprint();
+    let h_uncached = layout
+        .build_graph_key(&slots, false, false, false)
+        .fingerprint();
+    let h_uncond = layout
+        .build_graph_key(&slots, false, false, true)
+        .fingerprint();
+    let h_lora = layout_lora
+        .build_graph_key(&slots, false, true, false)
+        .fingerprint();
+    layout_lora.ref_count = 2;
+    let h_refc = layout_lora
+        .build_graph_key(&slots, false, true, false)
+        .fingerprint();
     assert_ne!(h0, h_flow);
-    assert_ne!(h0, h_refc);
-    assert_ne!(h0, h_cache);
-    assert_ne!(h_uncond, h_cond);
+    assert_ne!(h0, h_uncached);
+    assert_ne!(h_uncached, h_uncond);
+    assert_ne!(h0, h_lora);
+    assert_ne!(h_lora, h_refc);
 }
 
 // ============================================================================
@@ -537,7 +591,7 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
         Err(Error::Config(_))
     ));
 
-    // Invalid step state & utility shapes
+    // Invalid step layout & utility shapes
     let cfg = tiny_config(false);
     let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1024 * 1024).unwrap();
     let rope = RopeTable::from_nd_axes(
@@ -548,16 +602,17 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
         RopeLayout::Interleaved,
     )
     .unwrap();
+    let mut slots = SlotPool::new();
     assert!(matches!(
-        Flux3KleinStepState::allocate(&ctx, &cfg, 0, 2, rope.clone()),
+        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 0, 0, 0, 2, None, rope.clone(), None, 0, 0, 1),
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        Flux3KleinStepState::allocate(&ctx, &cfg, 3, 2, rope.clone()), // 3+2 != rope.len()=4
+        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 3, 0, 0, 2, None, rope.clone(), None, 0, 0, 1),
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        Flux3KleinStepState::allocate_full(&ctx, &cfg, 2, 2, 0, 2, None, rope, None),
+        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 2, 2, 0, 2, None, rope, None, 0, 0, 1),
         Err(Error::Config(_))
     ));
     assert!(matches!(
@@ -576,4 +631,336 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
         reference_canvas(0, 128),
         Err(Error::Config(_))
     ));
+}
+
+// ============================================================================
+// 6. ModelPlugin End-to-End Execution, Taps, Preemption & Schema Enforcement
+// ============================================================================
+
+struct TinyMockTextEncoder {
+    hidden_dim: usize,
+}
+
+impl strassen_model::TextEncoderService for TinyMockTextEncoder {
+    fn encode(
+        &self,
+        req: &strassen_model::TextEncodeRequest,
+    ) -> strassen_model::Result<strassen_model::TextEncodeOutput> {
+        let seq = 2usize;
+        let vals: Vec<f32> = (0..seq * self.hidden_dim)
+            .map(|i| {
+                let phase = ((i + req.prompt.len()) as f32) * 0.03;
+                phase.sin() * 0.25
+            })
+            .collect();
+        Ok(strassen_model::TextEncodeOutput {
+            hidden_states: vals,
+            hidden_states_bf16: None,
+            shape: vec![seq, self.hidden_dim],
+            attention_mask: None,
+            pooled: None,
+            token_count: seq,
+        })
+    }
+}
+
+fn build_tiny_flux2_vae(latent_channels: u64) -> crate::Flux2Vae {
+    use strassen_components::vae::{VaeConfig, VaeDecoder, VaeEncoder};
+    let mut cfg = VaeConfig::flux2();
+    cfg.latent_channels = latent_channels;
+    cfg.block_out_channels = vec![8, 8, 8, 8];
+    cfg.decoder_block_out_channels = None;
+    cfg.layers_per_block = 1;
+    cfg.norm_num_groups = 4;
+    cfg.patch_size = 2;
+    cfg.has_batch_norm = false;
+    let loader = WeightLoader::synthetic(QuantLane::Bf16, 99);
+    let enc = VaeEncoder::load(cfg.clone(), &loader).expect("tiny encoder");
+    let dec = VaeDecoder::load(cfg.clone(), &loader).expect("tiny decoder");
+    crate::Flux2Vae::new(cfg, Some(enc), Some(dec), None, None).expect("tiny Flux2Vae")
+}
+
+#[test]
+fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_end() {
+    use std::sync::Arc;
+    use std::thread;
+
+    use cozy_plugin_spec::{ImageFormat, ModelOutput, SchemaError};
+    use serde_json::json;
+    use strassen::{StepYieldGate, YieldWaitOutcome};
+    use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
+    use strassen_model::{ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, compare_against_oracle};
+
+    use crate::{Flux3KleinPlugin, Flux3KleinSession};
+
+    for flow_map in [true, false] {
+        let cfg = tiny_config(flow_map);
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 42);
+        let transformer = Flux3Transformer2DModel::load(cfg.clone(), &loader).expect("load tiny DiT");
+        // tiny_config has in_channels=16 => packed 2x2 patchify of latent_channels=4 -> 16 channels, patch_px=16
+        let vae = Arc::new(build_tiny_flux2_vae(4));
+        let session = Flux3KleinSession::new(Arc::clone(&engine), transformer, false);
+
+        let plugin = Flux3KleinPlugin::new().with_graphs(false);
+        assert_eq!(plugin.spec().id, "_/flux.3-klein");
+
+        // Preempt between step 0 and step 1 via StepYieldGate.
+        let gate = StepYieldGate::new_arc();
+        let handle = gate.request_yield();
+        let waiter = thread::spawn(move || {
+            let outcome = handle.wait_until_yielded();
+            handle.release_yield();
+            outcome
+        });
+
+        let mut harness = LocalRunHarness::new()
+            .with_engine(Arc::clone(&engine))
+            .with_text_encoder(TinyMockTextEncoder {
+                hidden_dim: cfg.joint_attention_dim,
+            })
+            .with_yield_gate(Arc::clone(&gate))
+            .with_session(Box::new(session))
+            .with_taps_enabled();
+        harness.weights.insert_resource(
+            SHARED_FLUX2_VAE_RESOURCE_KEY,
+            Arc::new(SharedFlux2VaeHandle {
+                vae: Arc::clone(&vae),
+                engine: Arc::clone(&engine),
+            }),
+        );
+
+        let ep = if flow_map { "generate_turbo" } else { "generate" };
+        let payload = if flow_map {
+            json!({
+                "prompt": "a tiny crystal teapot on velvet",
+                "width": 64,
+                "height": 64,
+                "steps": 2,
+                "seed": 7,
+                "output_format": "png"
+            })
+        } else {
+            json!({
+                "prompt": "a tiny crystal teapot on velvet",
+                "negative_prompt": "blurry",
+                "width": 64,
+                "height": 64,
+                "steps": 2,
+                "guidance": 3.5,
+                "seed": 7,
+                "output_format": "webp"
+            })
+        };
+
+        let (output, report, emitted_len) = {
+            let mut ctx = harness.ctx().unwrap();
+            let out = plugin
+                .run_wire(&mut ctx, ep, payload.clone())
+                .expect("Flux3KleinPlugin end-to-end execution must succeed");
+            let report = ctx.oracle_report(plugin.spec().id, "f32", 7);
+            let emitted_len = ctx.emitted_images().len();
+            assert_eq!(emitted_len, 1);
+            assert!(!ctx.emitted_images()[0].bytes.is_empty());
+            (out, report, emitted_len)
+        };
+
+        let outcome = waiter.join().unwrap();
+        assert!(matches!(outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }));
+        assert_eq!(emitted_len, 1);
+        match output {
+            ModelOutput::Image(img) => {
+                assert_eq!(img.width, 64);
+                assert_eq!(img.height, 64);
+                assert_eq!(img.seed, Some(7));
+                assert_eq!(
+                    img.format,
+                    if flow_map {
+                        ImageFormat::Png
+                    } else {
+                        ImageFormat::Webp
+                    }
+                );
+                assert!(img.byte_len > 0);
+                assert!(img.sha256.is_some());
+            }
+            other => panic!("expected ModelOutput::Image, got {other:?}"),
+        }
+
+        // Verify all 4 required parity oracle taps were captured cleanly.
+        let tap_names: Vec<&str> = report.taps.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            tap_names,
+            vec!["text.hidden", "v.step0", "latent.final", "image"],
+            "flow_map={flow_map} must capture all 4 oracle boundaries"
+        );
+        assert!(report.decoded_rgb.is_some());
+        assert!(report.output_digest.is_some());
+
+        // Second warm invocation on the same session must produce identical oracle taps (100% deterministic).
+        let report_warm = {
+            let mut ctx = harness.ctx().unwrap();
+            let _ = plugin.run_wire(&mut ctx, ep, payload).unwrap();
+            ctx.oracle_report(plugin.spec().id, "f32", 7)
+        };
+        let cmp = compare_against_oracle(&report, &report_warm, 0.9999, 60.0)
+            .expect("warm re-run must match oracle bit-for-bit");
+        assert!(cmp.passed);
+
+        // Retired field `keep_unchanged` and unknown keys must fail closed.
+        {
+            let mut ctx = harness.ctx().unwrap();
+            let retired_err = plugin
+                .run_wire(&mut ctx, ep, json!({"prompt": "hi", "keep_unchanged": true}))
+                .unwrap_err();
+            assert!(matches!(
+                retired_err,
+                ModelError::Schema(SchemaError::RetiredField { ref field, .. }) if field == "keep_unchanged"
+            ));
+            let unknown_err = plugin
+                .run_wire(&mut ctx, ep, json!({"prompt": "hi", "rogue_knob": 99}))
+                .unwrap_err();
+            assert!(matches!(
+                unknown_err,
+                ModelError::Schema(SchemaError::UnknownField { ref field, .. }) if field == "rogue_knob"
+            ));
+        }
+    }
+}
+
+#[test]
+fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect_rules() {
+    use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+    use serde_json::json;
+    use strassen_model::{ErasedModelPlugin, PrepareMeta};
+
+    use crate::{
+        Flux3KleinPlugin, resolve_flux3_klein_canvas_dimensions, resolve_flux3_klein_size,
+    };
+
+    let plugin = Flux3KleinPlugin::new();
+    let meta = PrepareMeta {
+        variant_name: "flux-3-klein-4b".into(),
+        block_count: 43,
+        residency_mode: None,
+        single_image_output: false,
+    };
+
+    // 1. Default generate (Base) vs generate_turbo vs image vs upscale.
+    let p_base = plugin.prepare_wire("generate", json!({}), &meta).unwrap();
+    assert!(!p_base.turbo);
+    assert_eq!(p_base.features["steps"], json!(50));
+    assert_eq!(p_base.features["guidance_scale"], json!(4.0));
+    assert_eq!(p_base.features["width"], json!(2048));
+    assert_eq!(p_base.features["height"], json!(2048));
+    assert!(p_base.text_pre_encode.is_some());
+
+    let p_turbo = plugin
+        .prepare_wire("generate_turbo", json!({"megapixels": 1}), &meta)
+        .unwrap();
+    assert!(p_turbo.turbo);
+    assert_eq!(p_turbo.features["steps"], json!(16));
+    assert_eq!(p_turbo.features["width"], json!(1024));
+    assert_eq!(p_turbo.features["height"], json!(1024));
+
+    let p_img = plugin
+        .prepare_wire("image", json!({"instructions": "alpine lake", "megapixels": 2}), &meta)
+        .unwrap();
+    assert!(p_img.turbo);
+
+    let mut p_up = plugin
+        .prepare_wire("upscale", json!({"image": "lowres.png", "denoise": 0.75}), &meta)
+        .unwrap();
+    assert!(p_up.turbo);
+    assert_eq!(p_up.features["upscale"], json!(true));
+    assert_eq!(p_up.features["denoise"], json!(0.75));
+    // Unstaged file fails closed during resolve_staged_prepared.
+    assert!(
+        plugin
+            .resolve_staged_prepared(&mut p_up, &StagedInputs::new())
+            .is_err()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("lowres.png");
+    std::fs::write(&p, b"placeholder").unwrap();
+    let staged = StagedInputs::new().with(ResolvedStagedMedia::from_path(
+        "lowres.png",
+        MediaKind::Image,
+        p,
+    ));
+    plugin.resolve_staged_prepared(&mut p_up, &staged).unwrap();
+
+    // 2. Edit target promotion + boxes/regions + raw path rejection (cr-359).
+    let raw_path_err = plugin
+        .prepare_wire(
+            "generate_turbo",
+            json!({
+                "prompt": {
+                    "text": "Place <mug> on the table",
+                    "references": [{"key": "mug", "type": "image", "file": {"path": "/tmp/mug.png"}}]
+                }
+            }),
+            &meta,
+        )
+        .unwrap_err();
+    assert!(!raw_path_err.to_string().is_empty());
+
+    let p_boxes = plugin
+        .prepare_wire(
+            "generate_turbo",
+            json!({
+                "prompt": {
+                    "text": "Place <ref_image_0> on the table",
+                    "references": [{"key": "mug", "type": "image", "file": "mug"}]
+                },
+                "boxes": {"mug": [0.1, 0.3, 0.4, 0.8]},
+                "regions": [{"box": [0.5, 0.1, 0.9, 0.3], "prompt": "neon sign", "text": "CAFE"}],
+                "prompt_drafting": false
+            }),
+            &meta,
+        )
+        .unwrap();
+    assert_eq!(p_boxes.features["prompt_drafting"], json!(false));
+    let pre_prompt = &p_boxes.text_pre_encode.as_ref().unwrap().prompt;
+    assert!(pre_prompt.contains("\"from\":\"ref_image_0\""));
+    assert!(pre_prompt.contains("\"tgt_bbox\":[300,100,800,400]"));
+    assert!(pre_prompt.contains("neon sign \\\"CAFE\\\""));
+
+    // 3. Rejects > 10 references, unknown box keys, degenerate boxes, and non-bool prompt_drafting.
+    let eleven: Vec<serde_json::Value> = (0..11).map(|i| json!(format!("img-{i}.png"))).collect();
+    assert!(
+        plugin
+            .prepare_wire("generate", json!({"references": eleven}), &meta)
+            .is_err()
+    );
+    assert!(
+        plugin
+            .prepare_wire("generate", json!({"boxes": {"ghost": [0.1, 0.1, 0.5, 0.5]}}), &meta)
+            .is_err()
+    );
+    assert!(
+        plugin
+            .prepare_wire(
+                "generate",
+                json!({"regions": [{"box": [0.5, 0.2, 0.5, 0.8], "prompt": "flat"}]}),
+                &meta,
+            )
+            .is_err()
+    );
+    assert!(
+        plugin
+            .prepare_wire("generate", json!({"prompt_drafting": "yes"}), &meta)
+            .is_err()
+    );
+
+    // 4. Canvas dimension inheritance rules (Owner decisions 2026-12-17 & 2026-12-18).
+    assert_eq!(
+        resolve_flux3_klein_canvas_dimensions(1024, 1024, false, false, false, None, Some((1920, 1080))).unwrap(),
+        (1024, 1024)
+    );
+    assert_eq!(
+        resolve_flux3_klein_canvas_dimensions(2048, 2048, false, false, true, None, Some((1280, 720))).unwrap(),
+        (2720, 1536)
+    );
+    assert_eq!(resolve_flux3_klein_size(1, 1, 4.0).unwrap(), (2048, 2048));
 }
