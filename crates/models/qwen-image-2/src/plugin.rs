@@ -23,7 +23,7 @@ use cozy_plugin_spec::{
     PromptInput, SchemaError, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload, parse_lora_key};
+use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, parse_lora_key};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
@@ -48,8 +48,9 @@ use strassen_media::image::composite_rgba8_over_white;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, ModelError,
-    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool,
-    TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, WeightSlots,
+    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, RunProgressSink,
+    SlotPool, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, WarmSessionKeySpec,
+    WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -807,10 +808,13 @@ fn shift_qwen_image_2_upscale_ref_labels(prompt: &str, extra_refs: usize) -> Str
 /// Noise PRNG selection for Qwen-Image 2.1 initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QwenImage2NoiseSource {
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64` with Qwen-Image 2.1 salt).
+    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star` with `QWEN2_SEED_SALT`,
+    /// reproducing Cozy 0.28 / `54bf79feb5` saved seeds bit-for-bit).
     #[default]
+    Xorshift64Star,
+    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64` with Qwen-Image 2.1 salt).
     SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`).
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
     TorchCpu,
 }
 
@@ -1061,14 +1065,6 @@ fn parse_aspect_pair_u32(aspect: Option<&AspectRatio>) -> (u32, u32) {
     }
 }
 
-fn default_random_seed() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_nanos() as u64);
-    nanos ^ (nanos >> 29) ^ 0x9e37_79b9_7f4a_7c15
-}
-
 struct CommonQwen2Fields {
     prompt: PromptInput,
     aspect_ratio: Option<AspectRatio>,
@@ -1211,7 +1207,7 @@ fn normalize_qwen2(
         ));
     }
 
-    let seed = seed.unwrap_or_else(default_random_seed);
+    let seed = seed.unwrap_or(42);
 
     Ok(NormalizedQwenImage2Request {
         entrypoint: entrypoint.to_owned(),
@@ -1520,6 +1516,62 @@ fn is_qwen2_oom(err: &QwenImage2Error) -> bool {
     }
 }
 
+fn map_qwen2_vae_err(stage: &str, err: QwenImage2Error) -> ModelError {
+    match err {
+        QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
+            ModelError::Strassen(Error::OutOfMemory(format!("Qwen-Image 2.1 VAE {stage}: {msg}")))
+        }
+        other if is_qwen2_oom(&other) => {
+            ModelError::Strassen(Error::OutOfMemory(format!("Qwen-Image 2.1 VAE {stage}: {other}")))
+        }
+        other => ModelError::Execution(format!("Qwen-Image 2.1 VAE {stage}: {other}")),
+    }
+}
+
+/// Run a Qwen-Image 2.1 VAE op with pre-op VRAM relief, halo row-strip fallback on OOM even when
+/// `initial_strips.is_some()`, and preserved `ModelError::Strassen(Error::OutOfMemory(_))`.
+fn run_qwen2_vae_with_oom_retry<T>(
+    ctx: &mut RunCtx<'_>,
+    engine: &Engine,
+    stage: &str,
+    needed_bytes: u64,
+    mut op: impl FnMut(&mut QwenImage2Session, Option<&RowStripConfig>) -> std::result::Result<T, QwenImage2Error>,
+) -> Result<T> {
+    if query_engine_free_vram(engine).is_some_and(|free| free < needed_bytes) {
+        ctx.relieve_vram_for_decode(engine, needed_bytes, false);
+    }
+    let initial_strips = query_engine_free_vram(engine)
+        .is_some_and(|free| free < needed_bytes)
+        .then(RowStripConfig::default);
+    let first = {
+        let sess = ctx
+            .session_mut()
+            .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
+            .expect("QwenImage2Session attached");
+        op(sess, initial_strips.as_ref())
+    };
+    match first {
+        Ok(val) => Ok(val),
+        Err(err) if is_qwen2_oom(&err) => {
+            tracing::warn!(
+                stage,
+                error = %err,
+                was_striped = initial_strips.is_some(),
+                "qwen-image-2 VAE hit OOM; aggressively relieving VRAM and retrying with halo row-strips"
+            );
+            ctx.relieve_vram_for_decode(engine, needed_bytes, true);
+            let _ = engine.release_cudnn_scratch();
+            let fallback = RowStripConfig::default();
+            let sess = ctx
+                .session_mut()
+                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
+                .expect("QwenImage2Session attached");
+            op(sess, Some(&fallback)).map_err(|e| map_qwen2_vae_err(stage, e))
+        }
+        Err(err) => Err(map_qwen2_vae_err(stage, err)),
+    }
+}
+
 fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
     engine
         .mem_info()
@@ -1538,13 +1590,16 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
     h
 }
 
-/// Minimal [`RunCallbacks`] bridging Qwen-Image 2.1's cooperative cancellation token.
-struct CancelOnlyCallbacks {
+/// Live [`RunCallbacks`] bridging Qwen-Image 2.1's per-step progress and cooperative cancel.
+struct ProgressCallbacks<'a> {
     cancel: Arc<AtomicBool>,
+    sink: &'a mut dyn RunProgressSink,
 }
 
-impl RunCallbacks for CancelOnlyCallbacks {
-    fn on_progress(&mut self, _step: usize, _total: usize, _sigma: f64) {}
+impl RunCallbacks for ProgressCallbacks<'_> {
+    fn on_progress(&mut self, step: usize, total: usize, sigma: f64) {
+        self.sink.on_progress(step, total, Some(sigma));
+    }
 
     fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
@@ -1673,7 +1728,7 @@ impl Default for QwenImage2Plugin {
 impl QwenImage2Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: QwenImage2NoiseSource::SplitMix64,
+            noise_source: QwenImage2NoiseSource::Xorshift64Star,
             use_graphs: true,
         }
     }
@@ -1690,6 +1745,9 @@ impl QwenImage2Plugin {
 
     fn sample_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
         match self.noise_source {
+            QwenImage2NoiseSource::Xorshift64Star => {
+                Noise::xorshift64star(seed ^ QWEN2_SEED_SALT).randn_f32(count)
+            }
             QwenImage2NoiseSource::SplitMix64 => {
                 Noise::splitmix64(seed ^ QWEN2_SEED_SALT).randn_f32(count)
             }
@@ -1921,39 +1979,12 @@ impl QwenImage2Plugin {
             let refs: Vec<&SourceImage> = ref_sources.iter().collect();
             let max_ref_w = ref_sources.iter().map(|s| s.width as u32).max().unwrap_or(0);
             let max_ref_h = ref_sources.iter().map(|s| s.height as u32).max().unwrap_or(0);
-            let needed_encode_bytes =
-                QwenImage21Vae::estimate_untiled_encode_vram_bytes(max_ref_w, max_ref_h);
-            let initial_strips = query_engine_free_vram(&engine)
-                .is_some_and(|free| free < needed_encode_bytes)
-                .then(RowStripConfig::default);
-
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                .expect("QwenImage2Session attached");
-            let enc_res = sess
-                .pipeline
-                .encode_reference_images_with_strip_cfg(&refs, initial_strips.as_ref());
-            let (grids, bytes) = match enc_res {
-                Ok(pair) => pair,
-                Err(err) if initial_strips.is_none() && is_qwen2_oom(&err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "qwen-image-2 untiled VAE reference encode hit OOM; releasing ephemera and retrying with halo row-strips"
-                    );
-                    engine.release_ephemeral_buffers();
-                    let _ = engine.release_cudnn_scratch();
-                    let fallback = RowStripConfig::default();
+            let needed = QwenImage21Vae::estimate_untiled_encode_vram_bytes(max_ref_w, max_ref_h);
+            let (grids, bytes) =
+                run_qwen2_vae_with_oom_retry(ctx, &engine, "encode", needed, |sess, strip| {
                     sess.pipeline
-                        .encode_reference_images_with_strip_cfg(&refs, Some(&fallback))
-                        .map_err(|e| ModelError::Execution(format!("Qwen-Image 2.1 VAE encode: {e}")))?
-                }
-                Err(err) => {
-                    return Err(ModelError::Execution(format!(
-                        "Qwen-Image 2.1 VAE encode: {err}"
-                    )));
-                }
-            };
+                        .encode_reference_images_with_strip_cfg(&refs, strip)
+                })?;
             (grids, Some(bytes))
         } else {
             (Vec::new(), None)
@@ -2037,10 +2068,6 @@ impl QwenImage2Plugin {
             let mut tap_lat_fn = |lat: Vec<f32>, tokens: usize, ch: usize| {
                 lat_captured = Some((lat, tokens, ch));
             };
-            let mut cbs = CancelOnlyCallbacks {
-                cancel: Arc::clone(&cancel_arc),
-            };
-
             ctx.set_stage("denoising");
             let (denoised_latents, _step_ms, telemetry, _kv_spec) = {
                 let mut hooks = Qwen2DenoiseHooks {
@@ -2051,10 +2078,14 @@ impl QwenImage2Plugin {
                     on_final_latents: tap_enabled
                         .then_some(&mut tap_lat_fn as &mut dyn FnMut(Vec<f32>, usize, usize)),
                 };
-                let sess = ctx
-                    .session_mut()
+                let (_, sess_opt, sink) = ctx.run_parts_mut();
+                let sess = sess_opt
                     .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
                     .expect("QwenImage2Session attached");
+                let mut cbs = ProgressCallbacks {
+                    cancel: Arc::clone(&cancel_arc),
+                    sink,
+                };
                 sess.pipeline.denoise_with_options_and_hooks(
                     &latents_bf16,
                     &text_bf16,
@@ -2087,43 +2118,13 @@ impl QwenImage2Plugin {
             ctx.set_stage("decoding");
             let needed_decode_bytes =
                 QwenImage21Vae::estimate_untiled_decode_vram_bytes(eff_w, eff_h);
-            let initial_strip = query_engine_free_vram(&engine)
-                .is_some_and(|free| free < needed_decode_bytes)
-                .then(RowStripConfig::default);
-
-            let (decoded, _raw_f32) = {
-                let sess = ctx
-                    .session_mut()
-                    .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                    .expect("QwenImage2Session attached");
-                match sess
-                    .pipeline
-                    .decode_latents(&denoised_latents, eff_w, eff_h, initial_strip.as_ref())
-                {
-                    Ok(res) => res,
-                    Err(err) if initial_strip.is_none() && is_qwen2_oom(&err) => {
-                        tracing::warn!(
-                            error = %err,
-                            width = eff_w,
-                            height = eff_h,
-                            "qwen-image-2 untiled VAE decode hit OOM; releasing ephemera and retrying with halo row-strips"
-                        );
-                        engine.release_ephemeral_buffers();
-                        let _ = engine.release_cudnn_scratch();
-                        let fallback = RowStripConfig::default();
-                        sess.pipeline
-                            .decode_latents(&denoised_latents, eff_w, eff_h, Some(&fallback))
-                            .map_err(|e| {
-                                ModelError::Execution(format!("Qwen-Image 2.1 VAE decode: {e}"))
-                            })?
-                    }
-                    Err(err) => {
-                        return Err(ModelError::Execution(format!(
-                            "Qwen-Image 2.1 VAE decode: {err}"
-                        )));
-                    }
-                }
-            };
+            let (decoded, _raw_f32) = run_qwen2_vae_with_oom_retry(
+                ctx,
+                &engine,
+                "decode",
+                needed_decode_bytes,
+                |sess, strip| sess.pipeline.decode_latents(&denoised_latents, eff_w, eff_h, strip),
+            )?;
 
             let out_w = decoded.width;
             let out_h = decoded.height;
@@ -2208,6 +2209,41 @@ impl ModelPlugin for QwenImage2Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &QWEN_IMAGE_2_SPEC
+    }
+
+    fn manages_own_adapters(&self) -> bool {
+        true
+    }
+
+    /// Base-only warm session key (primary DiT + VAE), intentionally excluding `turbo_lora`,
+    /// `restore_lora`, user LoRAs, and `turbo` so toggling `turbo: false <-> true` hot-swaps
+    /// `Qwen2AdapterStack` in place without reloading the 297-tensor DiT (`54bf79feb5` #4296).
+    fn warm_session_key(
+        &self,
+        _prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+        _profile: InferenceProfile,
+    ) -> Option<WarmSessionKeySpec> {
+        let primary_ck = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"))
+            .or_else(|| weights.checkpoint("primary"))?;
+        let vae_ck = weights
+            .checkpoint("vae")
+            .filter(|ck| ck.header().component("vae").is_some())
+            .or_else(|| {
+                primary_ck
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then_some(primary_ck)
+            })
+            .or_else(|| weights.checkpoint("vae"));
+        let mut spec = WarmSessionKeySpec::new().with_primary_sha(primary_ck.id().sha256.clone());
+        if let Some(vae) = vae_ck {
+            spec = spec.with_vae_tag(vae.id().sha256.clone());
+        }
+        Some(spec)
     }
 
     fn load_session(
@@ -2544,5 +2580,58 @@ mod plugin_tests {
             renumber_qwen_image_2_promoted_edit_labels("Keep Picture 1's hat on Picture 2", 1, 2),
             "Keep Picture 2's hat on Picture 1"
         );
+        // 7. Default seed is deterministic `42` (not clock-based).
+        assert_eq!(prep.features["seed"], json!(42));
+        assert_eq!(prep_tr.features["seed"], json!(42));
+    }
+
+    #[test]
+    fn qwen2_warm_key_stable_across_turbo_toggle_rng_progress_and_oom_preserved() {
+        use strassen_model::RecordingProgressSink;
+        use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
+        use tensorfs::store::Store;
+
+        let plugin = QwenImage2Plugin::new();
+        assert_eq!(
+            plugin.sample_noise_f32(42, 32),
+            strassen::noise::legacy_xorshift64star_gaussian_f32(42 ^ QWEN2_SEED_SALT, 32),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mk = |name: &str, cls: &str| {
+            let comp = Component {
+                name: name.into(), class: ClassRef::new("qwen2", "1", cls),
+                config: Config::default(), tensors: Vec::new(), assets: BTreeMap::new(), ..Default::default()
+            };
+            let r = store.put_bytes(&Header::new(Vec::new(), None, vec![comp], Metadata::new()).unwrap().to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r.sha256).unwrap())
+        };
+        let (dit_ck, vae_ck) = (mk("transformer", "Dit"), mk("vae", "Vae"));
+        let meta = PrepareMeta::default();
+        let p_base = plugin.prepare("generate", json!({"prompt": "fox", "turbo": false}), &meta).unwrap();
+        let p_turbo = plugin.prepare("generate", json!({"prompt": "fox", "turbo": true}), &meta).unwrap();
+
+        let mut w_base = WeightSlots::new();
+        w_base.insert_checkpoint("transformer", Arc::clone(&dit_ck), Some("transformer".into()));
+        w_base.insert_checkpoint("vae", Arc::clone(&vae_ck), Some("vae".into()));
+        let mut w_turbo = w_base.clone();
+        w_turbo.insert_checkpoint("turbo_lora", mk("transformer", "Pdd"), None);
+        w_turbo.insert_checkpoint("restore_lora", mk("transformer", "Restore"), None);
+
+        let k_base = plugin.warm_session_key(&p_base, &w_base, InferenceProfile::Quality).unwrap();
+        let k_turbo = plugin.warm_session_key(&p_turbo, &w_turbo, InferenceProfile::Quality).unwrap();
+        assert_eq!(k_base, k_turbo, "warm_session_key must exclude turbo/adapters");
+        assert_eq!(k_base.primary_sha.as_deref(), Some(dit_ck.id().sha256.as_str()));
+        assert_eq!(k_base.vae_tag.as_deref(), Some(vae_ck.id().sha256.as_str()));
+
+        let mut sink = RecordingProgressSink::default();
+        let mut cbs = ProgressCallbacks { cancel: Arc::new(AtomicBool::new(false)), sink: &mut sink };
+        cbs.on_progress(1, 4, 0.95);
+        cbs.on_progress(2, 4, 0.70);
+        assert_eq!(sink.progress_events, vec![(1, 4, Some(0.95)), (2, 4, Some(0.70))]);
+
+        let oom = map_qwen2_vae_err("decode", QwenImage2Error::Executor(Error::OutOfMemory("oom".into())));
+        assert!(matches!(oom, ModelError::Strassen(Error::OutOfMemory(_))));
     }
 }

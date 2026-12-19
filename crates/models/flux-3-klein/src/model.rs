@@ -447,6 +447,23 @@ impl Flux3StepLayout {
         let td = cfg.timestep_channels;
         let map_err = |e: strassen_model::ModelError| strassen::Error::Runtime(e.to_string());
 
+        // Prune stale reference / uncond slots from prior warm runs so T2I or non-CFG runs do not
+        // keep unused reference/CFG VRAM pinned (steady-state matching geometry still reuses 100%
+        // of fixed-VA slots without bumping `slots.epoch()`).
+        let has_stale_ref_slots = ref_tokens == 0
+            && (slots.get(SLOT_REF_LATENTS).is_some() || slots.get(SLOT_REF_HIDDEN).is_some());
+        let has_stale_cfg_slots = !with_cfg
+            && (slots.get(SLOT_PRED_UNCOND).is_some()
+                || slots.get(SLOT_TEXT_EMBEDS_UNCOND).is_some()
+                || slots.get(SLOT_TXT_HIDDEN_UNCOND).is_some()
+                || slots.get(SLOT_JOINT_HIDDEN_UNCOND).is_some());
+        let has_stale_uncond_joint = with_cfg
+            && u_txt == txt_tokens
+            && slots.get(SLOT_JOINT_HIDDEN_UNCOND).is_some();
+        if has_stale_ref_slots || has_stale_cfg_slots || has_stale_uncond_joint {
+            slots.clear();
+        }
+
         slots
             .allocate_or_reuse(ctx, SLOT_LATENT_F32, &[img_tokens, cfg.in_channels], DType::F32)
             .map_err(map_err)?;

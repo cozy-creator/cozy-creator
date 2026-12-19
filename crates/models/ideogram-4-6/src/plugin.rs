@@ -248,8 +248,11 @@ pub struct Ideogram46ImageInputs {
 /// Noise PRNG selection for Ideogram 4.6 initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ideogram46NoiseSource {
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`).
+    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star`, reproducing Cozy 0.28 /
+    /// `54bf79feb5` saved seeds bit-for-bit).
     #[default]
+    Xorshift64Star,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
     TorchCpu,
     /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
     SplitMix64,
@@ -431,15 +434,34 @@ fn convert_catalog_edit_frame(
     Ok(Some(ef))
 }
 
-fn estimate_ideogram46_reference_tokens(width: u32, height: u32, ref_count: usize) -> u32 {
-    if ref_count == 0 {
+fn probe_staged_image_dims(media: &StagedMedia) -> Option<(u32, u32)> {
+    let res = media.resolved()?;
+    res.width
+        .zip(res.height)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| {
+            res.path()
+                .and_then(strassen_media::image::probe_file)
+                .filter(|h| h.width > 0 && h.height > 0)
+                .map(|h| (h.width, h.height))
+        })
+}
+
+fn estimate_ideogram46_reference_tokens(
+    output_width: u32,
+    output_height: u32,
+    references: &[PreparedReference],
+) -> u32 {
+    if references.is_empty() {
         return 0;
     }
-    let (sw, sh) = snap_reference_size(width.max(1), height.max(1));
-    let per_ref = u64::from(snapped_reference_tokens(sw, sh));
-    per_ref
-        .saturating_mul(ref_count as u64)
-        .min(IDEOGRAM46_MAX_REFERENCE_TOKENS as u64) as u32
+    let fallback = (output_width.max(1), output_height.max(1));
+    let mut total = 0u32;
+    for r in references {
+        let (rw, rh) = probe_staged_image_dims(&r.media).unwrap_or(fallback);
+        total = total.saturating_add(snapped_reference_tokens(rw, rh));
+    }
+    total.min(IDEOGRAM46_MAX_REFERENCE_TOKENS as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -653,7 +675,7 @@ fn build_prepared_invocation(
         .with_reference_tokens(estimate_ideogram46_reference_tokens(
             req.width,
             req.height,
-            req.references.len(),
+            &req.references,
         ));
     let text_pre_encode = Some(ideogram46_text_encode_request(
         &req.prompt_text,
@@ -953,7 +975,7 @@ impl Default for Ideogram46Plugin {
 impl Ideogram46Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Ideogram46NoiseSource::TorchCpu,
+            noise_source: Ideogram46NoiseSource::Xorshift64Star,
             use_graphs: true,
         }
     }
@@ -970,6 +992,7 @@ impl Ideogram46Plugin {
 
     fn sample_initial_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
         match self.noise_source {
+            Ideogram46NoiseSource::Xorshift64Star => Noise::xorshift64star(seed).randn_f32(count),
             Ideogram46NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
             Ideogram46NoiseSource::SplitMix64 => Noise::splitmix64(seed).randn_f32(count),
         }
@@ -1400,7 +1423,7 @@ impl Ideogram46Plugin {
             None
         };
 
-        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
+        let tile_config = VaeTileConfig::full();
         let media_format = match req.output_format {
             ImageFormat::Png => ImageOutputFormat::Png,
             ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
@@ -1878,18 +1901,11 @@ impl ModelPlugin for Ideogram46Plugin {
         if let Some(ref mut m) = req.mask {
             m.resolve("mask", MediaKind::Image, staged)?;
         }
-        // Refresh probed geometry when an edit target / edit_frame inherits source aspect ratio.
+        // Refresh probed geometry & per-ref 32px-stride reference token admission.
         let first_ref_dims = req
             .references
             .first()
-            .and_then(|r| r.media.resolved())
-            .and_then(|res| match (res.width, res.height) {
-                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
-                _ => res
-                    .path()
-                    .and_then(|p| strassen_media::image::decode_image_file_rgb(p).ok())
-                    .map(|(w, h, _)| (w, h)),
-            });
+            .and_then(|r| probe_staged_image_dims(&r.media));
         if let Ok((w, h)) = resolve_effective_dimensions(req, first_ref_dims) {
             prepared.geometry = Some(
                 DenoiseGeometry::image(w, h)
@@ -1897,7 +1913,7 @@ impl ModelPlugin for Ideogram46Plugin {
                     .with_reference_tokens(estimate_ideogram46_reference_tokens(
                         w,
                         h,
-                        req.references.len(),
+                        &req.references,
                     )),
             );
         }
@@ -2223,5 +2239,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ideogram46_probed_reference_tokens_and_54bf79feb5_rng_parity() {
+        use cozy_plugin_spec::ResolvedStagedMedia;
+
+        let plugin = Ideogram46Plugin::new();
+        assert_eq!(
+            plugin.sample_initial_noise_f32(42, 32),
+            strassen::noise::legacy_xorshift64star_gaussian_f32(42, 32),
+        );
+
+        let mut prep = plugin
+            .prepare(
+                "generate",
+                json!({
+                    "prompt": {"text": "restyle <hero>", "references": [{"key": "hero", "type": "image", "file": "r0", "role": "edit"}]},
+                    "width": 2048, "height": 2048
+                }),
+                &PrepareMeta::default(),
+            )
+            .unwrap();
+        let mut staged = StagedInputs::new();
+        let mut media = ResolvedStagedMedia::from_path("r0", MediaKind::Image, std::path::PathBuf::from("/tmp/ref1024.png"));
+        (media.width, media.height) = (Some(1024), Some(1024));
+        staged.insert(media);
+        ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &staged).unwrap();
+        let geom = prep.geometry.as_ref().unwrap();
+        assert_eq!((geom.width, geom.height, geom.reference_tokens), (2048, 2048, 1024));
     }
 }

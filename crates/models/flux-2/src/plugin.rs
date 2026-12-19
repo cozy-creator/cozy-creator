@@ -216,10 +216,13 @@ pub struct Flux2UpscaleInputs {
 /// Noise PRNG selection for FLUX.2 initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Flux2NoiseSource {
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`).
+    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star` with `FLUX2_NOISE_SEED_SALT`,
+    /// reproducing Cozy 0.28 / `54bf79feb5` saved seeds bit-for-bit).
     #[default]
+    Xorshift64Star,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
     TorchCpu,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`, legacy parity mode).
+    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
     SplitMix64,
 }
 
@@ -346,6 +349,7 @@ pub fn flux2_text_encode_request(
         .with_hf_hidden_state_index(false)
         .with_concat_layers(true)
         .with_chat_template_tokens(true, true)
+        .with_pad_multiple(DEFAULT_TEXT_TOKEN_BUDGET as usize)
         .with_expected_hidden_dim(expected_hidden_dim_override.unwrap_or(default_dim))
 }
 
@@ -1269,14 +1273,15 @@ impl Default for Flux2Plugin {
 }
 
 impl Flux2Plugin {
-    /// Construct the canonical FLUX.2 plugin (`Flux2NoiseSource::TorchCpu` default).
+    /// Construct the canonical FLUX.2 plugin (`Flux2NoiseSource::Xorshift64Star` default for
+    /// Cozy 0.28 / `54bf79feb5` saved-seed continuity).
     pub const fn new() -> Self {
         Self {
-            noise_source: Flux2NoiseSource::TorchCpu,
+            noise_source: Flux2NoiseSource::Xorshift64Star,
         }
     }
 
-    /// Select an explicit initial-latent PRNG source (`TorchCpu` or `SplitMix64`).
+    /// Select an explicit initial-latent PRNG source (`Xorshift64Star`, `TorchCpu`, or `SplitMix64`).
     pub const fn with_noise_source(mut self, source: Flux2NoiseSource) -> Self {
         self.noise_source = source;
         self
@@ -1284,8 +1289,9 @@ impl Flux2Plugin {
 
     fn sample_latent_noise_bf16(&self, seed: u64, elems: usize) -> Vec<u8> {
         let mut noise = match self.noise_source {
+            Flux2NoiseSource::Xorshift64Star => Noise::xorshift64star(seed ^ FLUX2_NOISE_SEED_SALT),
             Flux2NoiseSource::TorchCpu => Noise::torch_cpu(seed),
-            Flux2NoiseSource::SplitMix64 => Noise::splitmix64(seed),
+            Flux2NoiseSource::SplitMix64 => Noise::splitmix64(seed ^ FLUX2_NOISE_SEED_SALT),
         };
         let vals = noise.randn_f32(elems);
         f32_to_bf16_bytes(&vals)
@@ -1518,22 +1524,34 @@ impl Flux2Plugin {
             Some(model_cfg.joint_attention_dim as usize),
         );
         let text_out = ctx.text_encoder().encode(&te_req)?;
-        let txt_tokens = if text_out.shape.len() == 2 {
+        let raw_tokens = if text_out.shape.len() == 2 {
             text_out.shape[0]
         } else {
             text_out.token_count.max(1)
         };
         let txt_dim = model_cfg.joint_attention_dim as usize;
-        let text_bf16 = text_out.to_bf16_bytes();
-        let expected_txt_bytes = txt_tokens * txt_dim * 2;
-        if text_bf16.len() != expected_txt_bytes {
+        let raw_bf16 = text_out.to_bf16_bytes();
+        let expected_raw_bytes = raw_tokens * txt_dim * 2;
+        if raw_bf16.len() != expected_raw_bytes {
             return Err(ModelError::TextEncoder(format!(
-                "FLUX.2 text embeddings byte len {} != expected [{txt_tokens}, {txt_dim}] BF16 ({expected_txt_bytes})",
-                text_bf16.len()
+                "FLUX.2 text embeddings byte len {} != expected [{raw_tokens}, {txt_dim}] BF16 ({expected_raw_bytes})",
+                raw_bf16.len()
             )));
         }
+        // Fit to exact 512 tokens matching Diffusers & `54bf79feb5:flux2_app.rs:84` (`fit_seq_len`).
+        let txt_tokens = DEFAULT_TEXT_TOKEN_BUDGET as usize;
+        let row_bytes = txt_dim * 2;
+        let copy_rows = raw_tokens.min(txt_tokens);
+        let text_bf16 = if raw_tokens == txt_tokens {
+            raw_bf16
+        } else {
+            let mut padded = vec![0u8; txt_tokens * row_bytes];
+            padded[..copy_rows * row_bytes].copy_from_slice(&raw_bf16[..copy_rows * row_bytes]);
+            padded
+        };
         if ctx.tap_enabled() {
-            let txt_f32 = text_out.to_f32_vec();
+            let mut txt_f32 = text_out.to_f32_vec();
+            txt_f32.resize(txt_tokens * txt_dim, 0.0);
             ctx.tap_f32("text.hidden", None, vec![txt_tokens, txt_dim], &txt_f32);
         }
 
@@ -1749,10 +1767,8 @@ impl Flux2Plugin {
                     return Err(ModelError::Cancelled);
                 }
                 let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let noise_bf16 = self.sample_latent_noise_bf16(
-                    img_seed ^ FLUX2_NOISE_SEED_SALT,
-                    img_tokens * in_channels,
-                );
+                let noise_bf16 =
+                    self.sample_latent_noise_bf16(img_seed, img_tokens * in_channels);
                 let init_bf16 = match (start_latent_bf16.as_deref(), active_denoise) {
                     (Some(start_bf16), Some(d)) => {
                         noise_start_latent_bf16(start_bf16, &noise_bf16, d)
@@ -1911,7 +1927,7 @@ impl Flux2Plugin {
         // 8. Decode every denoised latent through `Flux2Vae`, apply masked edit preservation when
         //    outpainting, encode lossless WebP/PNG, and emit!
         Self::trim_dit_for_vae_if_tight(&dit_engine);
-        let tile_cfg = VaeTileConfig::for_vram(dit_engine.vram_budget_bytes());
+        let tile_cfg = VaeTileConfig::full();
         let media_fmt = match req.output_format {
             ImageFormat::Png => ImageOutputFormat::Png,
             ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
@@ -2669,8 +2685,38 @@ mod tests {
         assert!(matches!(out_yield, ModelOutput::Image(ref img) if img.width == 64 && img.height == 64));
         let tap_names: Vec<&str> = rep_plain.taps.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tap_names, vec!["text.hidden", "v.step0", "latent.final", "image"]);
+        assert_eq!(
+            rep_plain.taps[0].shape,
+            vec![DEFAULT_TEXT_TOKEN_BUDGET as usize, 32],
+            "FLUX.2 text embeddings must be zero-padded to 512 tokens"
+        );
         let cmp = compare_against_oracle(&rep_plain, &rep_yield, 0.9999, 60.0).unwrap();
         assert!(cmp.passed, "yield preemption must stay bit-identical: {cmp:?}");
         assert_eq!(png_plain, png_yield, "emitted PNG must be bit-identical across StepYieldGate yield");
+    }
+
+    #[test]
+    fn text_encode_requests_512_pad_multiple_and_default_noise_matches_54bf79feb5() {
+        for variant in [Flux2Variant::Dev, Flux2Variant::Klein9B, Flux2Variant::Klein4B] {
+            let te = flux2_text_encode_request("a red fox", variant, None);
+            assert_eq!(te.max_tokens, DEFAULT_TEXT_TOKEN_BUDGET as usize);
+            assert_eq!(te.pad_multiple, Some(DEFAULT_TEXT_TOKEN_BUDGET as usize));
+        }
+
+        let plugin = Flux2Plugin::new();
+        let got = plugin.sample_latent_noise_bf16(42, 32);
+        let want = f32_to_bf16_bytes(
+            &strassen::noise::legacy_xorshift64star_gaussian_f32(
+                42 ^ FLUX2_NOISE_SEED_SALT,
+                32,
+            ),
+        );
+        assert_eq!(got, want, "FLUX.2 default noise must reproduce 54bf79feb5 bit-for-bit");
+
+        let torch_plugin = Flux2Plugin::new().with_noise_source(Flux2NoiseSource::TorchCpu);
+        assert_eq!(
+            torch_plugin.sample_latent_noise_bf16(42, 32),
+            f32_to_bf16_bytes(&Noise::torch_cpu(42).randn_f32(32)),
+        );
     }
 }

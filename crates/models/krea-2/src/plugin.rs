@@ -907,10 +907,13 @@ fn load_krea2_adapters(
 /// Noise PRNG selection for Krea 2 initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Krea2NoiseSource {
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64` with Krea 2 seed salt, exact parity).
+    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star` with `KREA2_SEED_SALT`,
+    /// reproducing Cozy 0.28 / `54bf79feb5` saved seeds bit-for-bit).
     #[default]
+    Xorshift64Star,
+    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64` with Krea 2 seed salt).
     SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`).
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
     TorchCpu,
 }
 
@@ -1431,7 +1434,7 @@ fn normalize_common(
         ));
     }
 
-    let seed = seed.unwrap_or_else(default_random_seed);
+    let seed = seed.unwrap_or(42);
 
     Ok(NormalizedKrea2Request {
         entrypoint: entrypoint.to_owned(),
@@ -1458,14 +1461,6 @@ fn normalize_common(
         output_format,
         adjustments,
     })
-}
-
-fn default_random_seed() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_nanos() as u64);
-    nanos ^ (nanos >> 29) ^ 0x9e37_79b9_7f4a_7c15
 }
 
 fn consume_generate_inputs(
@@ -2306,7 +2301,7 @@ impl Default for Krea2Plugin {
 impl Krea2Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Krea2NoiseSource::SplitMix64,
+            noise_source: Krea2NoiseSource::Xorshift64Star,
             use_graphs: true,
         }
     }
@@ -2323,6 +2318,9 @@ impl Krea2Plugin {
 
     fn sample_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
         match self.noise_source {
+            Krea2NoiseSource::Xorshift64Star => {
+                Noise::xorshift64star(seed ^ KREA2_SEED_SALT).randn_f32(count)
+            }
             Krea2NoiseSource::SplitMix64 => Noise::splitmix64(seed ^ KREA2_SEED_SALT).randn_f32(count),
             Krea2NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
         }
@@ -3392,6 +3390,15 @@ mod plugin_tests {
             plugin
                 .prepare("generate", json!({"prompt": "hi", "bogus_field": 1}), &meta)
                 .is_err()
+        );
+
+        // 5. Default seed is deterministic `42` and default noise matches 54bf79feb5 bit-for-bit.
+        assert_eq!(prep.features.get("seed"), Some(&json!(42)));
+        assert_eq!(prep_t.features.get("seed"), Some(&json!(42)));
+        assert_eq!(
+            plugin.sample_noise_f32(42, 32),
+            strassen::noise::legacy_xorshift64star_gaussian_f32(42 ^ KREA2_SEED_SALT, 32),
+            "Krea 2 default noise must match 54bf79feb5 bit-for-bit"
         );
     }
 }
