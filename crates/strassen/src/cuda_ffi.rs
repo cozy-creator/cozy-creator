@@ -29,7 +29,9 @@ pub use crate::kernels::abi::{
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
-    StrassenCudnnSdpaDesc, StrassenLoraBakeDelta,
+    StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
+    StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
+    StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -18321,6 +18323,892 @@ impl StrassenKernelOps {
             }
         }
     }
+
+    // ========================================================================
+    // Vendored MIT `ggml-cuda` LLM kernel launchers (`cr-401` M2A)
+    // ========================================================================
+
+    /// Whether the loaded sidecar exports the full vendored `ggml-cuda` LLM bundle.
+    #[inline]
+    pub fn has_ggml(&self) -> bool {
+        self.sidecar.has_ggml()
+    }
+
+    #[inline]
+    fn require_ggml(&self) -> Result<&StrassenGgmlBundle> {
+        self.sidecar
+            .ggml()
+            .ok_or_else(|| Error::Unsupported("loaded sidecar does not export ggml-cuda LLM kernels; rebuild sidecar".into()))
+    }
+
+    /// Quantize FP32/BF16 activations into padded `block_q8_1` layout for `ggml_mmvq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_quantize_q8_1(
+        &self,
+        x: CuDevicePtr,
+        x_type: i32,
+        vy: CuDevicePtr,
+        ne00: i64,
+        s01: i64,
+        s02: i64,
+        s03: i64,
+        ne0_padded: i64,
+        ne1: i64,
+        ne2: i64,
+        ne3: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid device buffers matching `x` (`x_type`) and padded `vy` (`block_q8_1`).
+        check_cu("strassen_ggml_quantize_q8_1", unsafe {
+            (g.quantize_q8_1)(
+                x as *const c_void,
+                x_type,
+                vy as *mut c_void,
+                ne00,
+                s01,
+                s02,
+                s03,
+                ne0_padded,
+                ne1,
+                ne2,
+                ne3,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Quantize FP32/BF16 activations into MMQ `block_q8_1_mmq` layout for prefill `ggml_mmq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_quantize_mmq_q8_1(
+        &self,
+        x: CuDevicePtr,
+        x_type: i32,
+        ids: Option<CuDevicePtr>,
+        vy: CuDevicePtr,
+        weight_type: i32,
+        ne00: i64,
+        s01: i64,
+        s02: i64,
+        s03: i64,
+        ne0_padded: i64,
+        ne1: i64,
+        ne2: i64,
+        ne3: i64,
+        scatter_dedup: bool,
+        n_expert_used: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let ids_ptr = ids.map_or(std::ptr::null(), |p| p as *const i32);
+        // SAFETY: Caller supplies valid device buffers for `x`, optional `ids`, and padded `vy`.
+        check_cu("strassen_ggml_quantize_mmq_q8_1", unsafe {
+            (g.quantize_mmq_q8_1)(
+                x as *const c_void,
+                x_type,
+                ids_ptr,
+                vy as *mut c_void,
+                weight_type,
+                ne00,
+                s01,
+                s02,
+                s03,
+                ne0_padded,
+                ne1,
+                ne2,
+                ne3,
+                i32::from(scatter_dedup),
+                n_expert_used,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Launch quantized matrix-vector multiply (`mmvq`) for dense decode or MoE `mul_mat_id`.
+    pub fn ggml_mmvq(&self, params: &GgmlMmvqLaunch, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlMmvqDesc {
+            vx: params.vx as *const c_void,
+            vy_q8_1: params.vy_q8_1 as *const c_void,
+            ids: params.ids.map_or(std::ptr::null(), |p| p as *const i32),
+            dst: params.dst as *mut f32,
+            gate: params.gate.map_or(std::ptr::null(), |p| p as *const c_void),
+            x_bias: params.x_bias.map_or(std::ptr::null(), |p| p as *const f32),
+            gate_bias: params
+                .gate_bias
+                .map_or(std::ptr::null(), |p| p as *const f32),
+            weight_type: params.weight_type,
+            glu_op: params.glu_op,
+            glu_limit: params.glu_limit,
+            ncols_x: params.ncols_x,
+            nrows_x: params.nrows_x,
+            ncols_dst: params.ncols_dst,
+            stride_row_x: params.stride_row_x,
+            stride_col_y: params.stride_col_y,
+            stride_col_dst: params.stride_col_dst,
+            nchannels_x: params.nchannels_x,
+            nchannels_y: params.nchannels_y,
+            nchannels_dst: params.nchannels_dst,
+            stride_channel_x: params.stride_channel_x,
+            stride_channel_y: params.stride_channel_y,
+            stride_channel_dst: params.stride_channel_dst,
+            nsamples_x: params.nsamples_x,
+            nsamples_dst: params.nsamples_dst,
+            stride_sample_x: params.stride_sample_x,
+            stride_sample_y: params.stride_sample_y,
+            stride_sample_dst: params.stride_sample_dst,
+            ids_stride: params.ids_stride,
+        };
+        // SAFETY: `desc` points to caller-validated device buffers matching its dimensions/strides.
+        check_cu("strassen_ggml_mmvq", unsafe { (g.mmvq)(&desc, stream.raw()) })
+    }
+
+    /// Query required Stream-K fixup bytes, optimal tile width `j_best`, and activation tail padding
+    /// for prefill `ggml_mmq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_mmq_workspace_bytes(
+        &self,
+        weight_type: i32,
+        ncols_x: i32,
+        nrows_x: i32,
+        ncols_opt: i32,
+        ntj_override: i32,
+        nchannels_y: i32,
+        nsamples_y: i32,
+        has_fusion: bool,
+    ) -> Result<GgmlMmqWorkspace> {
+        let g = self.require_ggml()?;
+        let mut fixup_bytes = 0usize;
+        let mut j_best = 0i32;
+        let mut src1_pad_bytes = 0usize;
+        // SAFETY: Output pointers are valid stack references.
+        check_cu("strassen_ggml_mmq_workspace_bytes", unsafe {
+            (g.mmq_workspace_bytes)(
+                weight_type,
+                ncols_x,
+                nrows_x,
+                ncols_opt,
+                ntj_override,
+                nchannels_y,
+                nsamples_y,
+                i32::from(has_fusion),
+                &mut fixup_bytes,
+                &mut j_best,
+                &mut src1_pad_bytes,
+            )
+        })?;
+        Ok(GgmlMmqWorkspace {
+            fixup_bytes,
+            j_best,
+            src1_pad_bytes,
+        })
+    }
+
+    /// Launch quantized prefill GEMM (`mmq`) with caller-owned varena Stream-K fixup scratch.
+    pub fn ggml_mmq(&self, params: &GgmlMmqLaunch, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlMmqDesc {
+            vx: params.vx as *const c_void,
+            vy_mmq_q8_1: params.vy_mmq_q8_1 as *const c_void,
+            ids_dst: params.ids_dst.map_or(std::ptr::null(), |p| p as *const i32),
+            tile_spec: params
+                .tile_spec
+                .map_or(std::ptr::null(), |p| p as *const c_void),
+            dst: params.dst as *mut f32,
+            tmp_fixup: params
+                .tmp_fixup
+                .map_or(std::ptr::null_mut(), |p| p as *mut f32),
+            gate: params.gate.map_or(std::ptr::null(), |p| p as *const c_void),
+            tmp_fixup_bytes: params.tmp_fixup_bytes,
+            weight_type: params.weight_type,
+            glu_op: params.glu_op,
+            glu_limit: params.glu_limit,
+            ncols_x: params.ncols_x,
+            nrows_x: params.nrows_x,
+            ncols_dst: params.ncols_dst,
+            stride_row_x: params.stride_row_x,
+            ncols_y: params.ncols_y,
+            nrows_dst: params.nrows_dst,
+            nchannels_x: params.nchannels_x,
+            nchannels_y: params.nchannels_y,
+            stride_channel_x: params.stride_channel_x,
+            stride_channel_y: params.stride_channel_y,
+            stride_channel_dst: params.stride_channel_dst,
+            nsamples_x: params.nsamples_x,
+            nsamples_y: params.nsamples_y,
+            stride_sample_x: params.stride_sample_x,
+            stride_sample_y: params.stride_sample_y,
+            stride_sample_dst: params.stride_sample_dst,
+            ntj: params.ntj,
+            j_best: params.j_best,
+        };
+        // SAFETY: `desc` points to caller-validated device buffers and workspace capacity.
+        check_cu("strassen_ggml_mmq", unsafe { (g.mmq)(&desc, stream.raw()) })
+    }
+
+    /// Build MoE `mul_mat_id` tile plan (`ids_src1`, `ids_dst`, `tile_spec`) on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_mmid_plan(
+        &self,
+        ids: CuDevicePtr,
+        ids_src1: CuDevicePtr,
+        ids_dst: CuDevicePtr,
+        tile_spec: CuDevicePtr,
+        n_experts: i32,
+        n_tokens: i32,
+        n_expert_used: i32,
+        nchannels_y: i32,
+        tile_width: i32,
+        si1: i32,
+        sis1: i32,
+        write_inverse: bool,
+        dst: Option<CuDevicePtr>,
+        nrows: i32,
+        stride_channel_dst: i64,
+        stride_col_dst: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let dst_ptr = dst.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid device buffers matching `n_tokens * n_expert_used` and `ntj`.
+        check_cu("strassen_ggml_mmid_plan", unsafe {
+            (g.mmid_plan)(
+                ids as *const i32,
+                ids_src1 as *mut i32,
+                ids_dst as *mut i32,
+                tile_spec as *mut c_void,
+                n_experts,
+                n_tokens,
+                n_expert_used,
+                nchannels_y,
+                tile_width,
+                si1,
+                sis1,
+                i32::from(write_inverse),
+                dst_ptr,
+                nrows,
+                stride_channel_dst,
+                stride_col_dst,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Update device `KV_max[]` (and optional causal FP16 mask) from device `d_seq_len[]`
+    /// for whole-token CUDA graph capture of `fattn-vec`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_set_kv_max(
+        &self,
+        d_seq_len: CuDevicePtr,
+        kv_max_out: CuDevicePtr,
+        mask_f16_out: Option<CuDevicePtr>,
+        n_seqs: i32,
+        ntiles_x: i32,
+        n_q: i32,
+        kv_capacity: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let mask_ptr = mask_f16_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid device buffers for `d_seq_len`, `kv_max_out`, and optional `mask_f16_out`.
+        check_cu("strassen_ggml_set_kv_max", unsafe {
+            (g.set_kv_max)(
+                d_seq_len as *const i32,
+                kv_max_out as *mut i32,
+                mask_ptr,
+                n_seqs,
+                ntiles_x,
+                n_q,
+                kv_capacity,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Query required varena workspace bytes and split-K `parallel_blocks` for `fattn-vec`.
+    pub fn ggml_fattn_vec_workspace_bytes(
+        &self,
+        params: &GgmlFattnVecLaunch,
+    ) -> Result<GgmlFattnVecWorkspace> {
+        let g = self.require_ggml()?;
+        let desc = params.to_abi();
+        let mut bytes = 0usize;
+        let mut parallel_blocks = 0i32;
+        // SAFETY: Output pointers are valid stack references; pointers in `desc` are not dereferenced.
+        check_cu("strassen_ggml_fattn_vec_workspace_bytes", unsafe {
+            (g.fattn_vec_workspace_bytes)(&desc, &mut bytes, &mut parallel_blocks)
+        })?;
+        Ok(GgmlFattnVecWorkspace {
+            workspace_bytes: bytes,
+            parallel_blocks,
+        })
+    }
+
+    /// Launch decode FlashAttention (`fattn-vec`) with optional device `KV_max[]` and caller varena scratch.
+    pub fn ggml_fattn_vec(
+        &self,
+        params: &GgmlFattnVecLaunch,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = params.to_abi();
+        // SAFETY: `desc` points to caller-validated device buffers and workspace capacity.
+        check_cu("strassen_ggml_fattn_vec", unsafe {
+            (g.fattn_vec)(&desc, stream.raw())
+        })
+    }
+
+    /// Launch Gated Delta Net step (recurrent decode or chunked Tensor Core MMA prefill).
+    pub fn ggml_gdn(&self, params: &GgmlGdnLaunch, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlGdnDesc {
+            q: params.q as *const f32,
+            k: params.k as *const f32,
+            v: params.v as *const f32,
+            g: params.g as *const f32,
+            beta: params.beta as *const f32,
+            state_in: params.state_in as *const f32,
+            dst: params.dst as *mut f32,
+            state_out: params.state_out as *mut f32,
+            sq1: params.sq1,
+            sq2: params.sq2,
+            sq3: params.sq3,
+            sv1: params.sv1,
+            sv2: params.sv2,
+            sv3: params.sv3,
+            sb1: params.sb1,
+            sb2: params.sb2,
+            sb3: params.sb3,
+            scale: params.scale,
+            s_v: params.s_v,
+            h_v: params.h_v,
+            h_qk: params.h_qk,
+            n_tokens: params.n_tokens,
+            n_seqs: params.n_seqs,
+            rq3: params.rq3,
+            kda: i32::from(params.kda),
+            allow_mma_prefill: i32::from(params.allow_mma_prefill),
+        };
+        // SAFETY: `desc` points to caller-validated FP32 device buffers.
+        check_cu("strassen_ggml_gdn", unsafe { (g.gdn)(&desc, stream.raw()) })
+    }
+
+    /// Launch depthwise causal `ssm_conv` (with optional fused bias + SiLU).
+    pub fn ggml_ssm_conv(&self, params: &GgmlSsmConvLaunch, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlSsmConvDesc {
+            src0: params.src0 as *const f32,
+            src1: params.src1 as *const f32,
+            bias: params.bias.map_or(std::ptr::null(), |p| p as *const f32),
+            dst: params.dst as *mut f32,
+            src0_nb0: params.src0_nb0,
+            src0_nb1: params.src0_nb1,
+            src0_nb2: params.src0_nb2,
+            src1_nb1: params.src1_nb1,
+            dst_nb0: params.dst_nb0,
+            dst_nb1: params.dst_nb1,
+            dst_nb2: params.dst_nb2,
+            nc: params.nc,
+            nr: params.nr,
+            n_t: params.n_t,
+            n_s: params.n_s,
+            apply_silu: i32::from(params.apply_silu),
+        };
+        // SAFETY: `desc` points to caller-validated FP32 device buffers.
+        check_cu("strassen_ggml_ssm_conv", unsafe {
+            (g.ssm_conv)(&desc, stream.raw())
+        })
+    }
+
+    /// Launch fused recurrent-state `ssm_conv_state` (d_conv == 4 + SiLU + ring-state update).
+    pub fn ggml_ssm_conv_state(
+        &self,
+        params: &GgmlSsmConvStateLaunch,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlSsmConvStateDesc {
+            state: params.state as *const f32,
+            cols: params.cols.map_or(std::ptr::null(), |p| p as *const i32),
+            x: params.x as *const f32,
+            conv_w: params.conv_w as *const f32,
+            store: params.store as *mut f32,
+            silu_dst: params.silu_dst as *mut f32,
+            state_sc: params.state_sc,
+            state_sj: params.state_sj,
+            state_ss: params.state_ss,
+            cols_ss: params.cols_ss,
+            x_st: params.x_st,
+            x_ss: params.x_ss,
+            store_sc: params.store_sc,
+            store_sj: params.store_sj,
+            store_ss: params.store_ss,
+            n_dst: params.n_dst,
+            conv_w_nb1: params.conv_w_nb1,
+            silu_dst_nb1: params.silu_dst_nb1,
+            silu_dst_nb2: params.silu_dst_nb2,
+            nr: params.nr,
+            n_t: params.n_t,
+            n_s: params.n_s,
+            d_conv: params.d_conv,
+        };
+        // SAFETY: `desc` points to caller-validated FP32/I32 device buffers.
+        check_cu("strassen_ggml_ssm_conv_state", unsafe {
+            (g.ssm_conv_state)(&desc, stream.raw())
+        })
+    }
+
+    /// Launch fused Top-K MoE router (`topk-moe`).
+    pub fn ggml_topk_moe(&self, params: &GgmlTopkMoeLaunch, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlTopkMoeDesc {
+            logits: params.logits as *const f32,
+            bias: params.bias.map_or(std::ptr::null(), |p| p as *const f32),
+            weights_out: params.weights_out as *mut f32,
+            ids_out: params.ids_out as *mut i32,
+            n_rows: params.n_rows,
+            n_experts: params.n_experts,
+            n_expert_used: params.n_expert_used,
+            use_sigmoid: i32::from(params.use_sigmoid),
+            use_sqrt_softplus: i32::from(params.use_sqrt_softplus),
+            with_norm: i32::from(params.with_norm),
+            delayed_softmax: i32::from(params.delayed_softmax),
+            n_groups: params.n_groups,
+            n_group_used: params.n_group_used,
+            clamp_val: params.clamp_val,
+            norm_bias: params.norm_bias,
+            scale_val: params.scale_val,
+        };
+        // SAFETY: `desc` points to caller-validated device buffers matching `[n_rows, n_experts]`.
+        check_cu("strassen_ggml_topk_moe", unsafe {
+            (g.topk_moe)(&desc, stream.raw())
+        })
+    }
+
+    /// Launch per-row bitonic FP32 argsort (`argsort`).
+    pub fn ggml_argsort_f32(
+        &self,
+        x: CuDevicePtr,
+        dst: CuDevicePtr,
+        ncols: i32,
+        nrows: i32,
+        descending: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x` and I32 `dst` device buffers.
+        check_cu("strassen_ggml_argsort_f32", unsafe {
+            (g.argsort_f32)(
+                x as *const f32,
+                dst as *mut i32,
+                ncols,
+                nrows,
+                i32::from(descending),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Launch quantized or dense embedding row gather (`get_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_get_rows(
+        &self,
+        src0: CuDevicePtr,
+        src0_type: i32,
+        ids: CuDevicePtr,
+        dst: CuDevicePtr,
+        dst_type: i32,
+        ne00: i64,
+        nb01: usize,
+        nb02: usize,
+        nb03: usize,
+        ne10: i64,
+        ne11: i64,
+        ne12: i64,
+        nb10: usize,
+        nb11: usize,
+        nb12: usize,
+        nb1: usize,
+        nb2: usize,
+        nb3: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid device buffers matching `src0_type`, `dst_type`, and strides.
+        check_cu("strassen_ggml_get_rows", unsafe {
+            (g.get_rows)(
+                src0 as *const c_void,
+                src0_type,
+                ids as *const i32,
+                dst as *mut c_void,
+                dst_type,
+                ne00,
+                nb01,
+                nb02,
+                nb03,
+                ne10,
+                ne11,
+                ne12,
+                nb10,
+                nb11,
+                nb12,
+                nb1,
+                nb2,
+                nb3,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Launch RoPE / NeoX / M-RoPE / IM-RoPE / Vision RoPE (`rope`).
+    pub fn ggml_rope(&self, params: &GgmlRopeLaunch, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        let desc = StrassenGgmlRopeDesc {
+            src: params.src as *const c_void,
+            pos: params.pos as *const i32,
+            freq_factors: params
+                .freq_factors
+                .map_or(std::ptr::null(), |p| p as *const f32),
+            row_indices: params
+                .row_indices
+                .map_or(std::ptr::null(), |p| p as *const i64),
+            dst: params.dst as *mut c_void,
+            src_type: params.src_type,
+            dst_type: params.dst_type,
+            mode: params.mode,
+            ne00: params.ne00,
+            ne01: params.ne01,
+            ne02: params.ne02,
+            ne03: params.ne03,
+            s01: params.s01,
+            s02: params.s02,
+            s03: params.s03,
+            s1: params.s1,
+            s2: params.s2,
+            s3: params.s3,
+            n_dims: params.n_dims,
+            n_ctx_orig: params.n_ctx_orig,
+            freq_base: params.freq_base,
+            freq_scale: params.freq_scale,
+            ext_factor: params.ext_factor,
+            attn_factor: params.attn_factor,
+            beta_fast: params.beta_fast,
+            beta_slow: params.beta_slow,
+            truncate: i32::from(params.truncate),
+            section0: params.sections[0],
+            section1: params.sections[1],
+            section2: params.sections[2],
+            section3: params.sections[3],
+            set_rows_stride: params.set_rows_stride,
+            inplace: i32::from(params.inplace),
+        };
+        // SAFETY: `desc` points to caller-validated device buffers matching its strides and dtypes.
+        check_cu("strassen_ggml_rope", unsafe { (g.rope)(&desc, stream.raw()) })
+    }
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_mmvq`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlMmvqLaunch {
+    pub vx: CuDevicePtr,
+    pub vy_q8_1: CuDevicePtr,
+    pub ids: Option<CuDevicePtr>,
+    pub dst: CuDevicePtr,
+    pub gate: Option<CuDevicePtr>,
+    pub x_bias: Option<CuDevicePtr>,
+    pub gate_bias: Option<CuDevicePtr>,
+    pub weight_type: i32,
+    pub glu_op: i32,
+    pub glu_limit: f32,
+    pub ncols_x: i32,
+    pub nrows_x: i32,
+    pub ncols_dst: i32,
+    pub stride_row_x: i32,
+    pub stride_col_y: i32,
+    pub stride_col_dst: i32,
+    pub nchannels_x: i32,
+    pub nchannels_y: i32,
+    pub nchannels_dst: i32,
+    pub stride_channel_x: i32,
+    pub stride_channel_y: i32,
+    pub stride_channel_dst: i32,
+    pub nsamples_x: i32,
+    pub nsamples_dst: i32,
+    pub stride_sample_x: i32,
+    pub stride_sample_y: i32,
+    pub stride_sample_dst: i32,
+    pub ids_stride: i32,
+}
+
+/// Workspace sizing query result for `StrassenKernelOps::ggml_mmq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlMmqWorkspace {
+    pub fixup_bytes: usize,
+    pub j_best: i32,
+    pub src1_pad_bytes: usize,
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_mmq`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlMmqLaunch {
+    pub vx: CuDevicePtr,
+    pub vy_mmq_q8_1: CuDevicePtr,
+    pub ids_dst: Option<CuDevicePtr>,
+    pub tile_spec: Option<CuDevicePtr>,
+    pub dst: CuDevicePtr,
+    pub tmp_fixup: Option<CuDevicePtr>,
+    pub tmp_fixup_bytes: usize,
+    pub gate: Option<CuDevicePtr>,
+    pub weight_type: i32,
+    pub glu_op: i32,
+    pub glu_limit: f32,
+    pub ncols_x: i32,
+    pub nrows_x: i32,
+    pub ncols_dst: i32,
+    pub stride_row_x: i32,
+    pub ncols_y: i32,
+    pub nrows_dst: i32,
+    pub nchannels_x: i32,
+    pub nchannels_y: i32,
+    pub stride_channel_x: i32,
+    pub stride_channel_y: i32,
+    pub stride_channel_dst: i32,
+    pub nsamples_x: i32,
+    pub nsamples_y: i32,
+    pub stride_sample_x: i32,
+    pub stride_sample_y: i32,
+    pub stride_sample_dst: i32,
+    pub ntj: i32,
+    pub j_best: i32,
+}
+
+/// Workspace sizing query result for `StrassenKernelOps::ggml_fattn_vec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlFattnVecWorkspace {
+    pub workspace_bytes: usize,
+    pub parallel_blocks: i32,
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_fattn_vec`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlFattnVecLaunch {
+    pub q: CuDevicePtr,
+    pub k: CuDevicePtr,
+    pub v: CuDevicePtr,
+    pub mask: Option<CuDevicePtr>,
+    pub sinks: Option<CuDevicePtr>,
+    pub kv_max: Option<CuDevicePtr>,
+    pub dst: CuDevicePtr,
+    pub workspace: Option<CuDevicePtr>,
+    pub workspace_bytes: usize,
+    pub q_nb1: i64,
+    pub q_nb2: i64,
+    pub q_nb3: i64,
+    pub k_nb1: i64,
+    pub k_nb2: i64,
+    pub k_nb3: i64,
+    pub v_nb1: i64,
+    pub v_nb2: i64,
+    pub v_nb3: i64,
+    pub mask_nb1: i64,
+    pub mask_nb2: i64,
+    pub mask_nb3: i64,
+    pub scale: f32,
+    pub max_bias: f32,
+    pub logit_softcap: f32,
+    pub head_dim: i32,
+    pub type_k: i32,
+    pub type_v: i32,
+    pub n_q: i32,
+    pub n_head_q: i32,
+    pub n_head_kv: i32,
+    pub n_seqs: i32,
+    pub kv_capacity: i32,
+    pub mask_ne1: i32,
+    pub mask_ne2: i32,
+    pub mask_ne3: i32,
+    pub parallel_blocks: i32,
+}
+
+impl GgmlFattnVecLaunch {
+    fn to_abi(&self) -> StrassenGgmlFattnVecDesc {
+        StrassenGgmlFattnVecDesc {
+            q: self.q as *const f32,
+            k: self.k as *const c_void,
+            v: self.v as *const c_void,
+            mask: self.mask.map_or(std::ptr::null(), |p| p as *const c_void),
+            sinks: self.sinks.map_or(std::ptr::null(), |p| p as *const f32),
+            kv_max: self.kv_max.map_or(std::ptr::null(), |p| p as *const i32),
+            dst: self.dst as *mut f32,
+            workspace: self
+                .workspace
+                .map_or(std::ptr::null_mut(), |p| p as *mut c_void),
+            workspace_bytes: self.workspace_bytes,
+            q_nb1: self.q_nb1,
+            q_nb2: self.q_nb2,
+            q_nb3: self.q_nb3,
+            k_nb1: self.k_nb1,
+            k_nb2: self.k_nb2,
+            k_nb3: self.k_nb3,
+            v_nb1: self.v_nb1,
+            v_nb2: self.v_nb2,
+            v_nb3: self.v_nb3,
+            mask_nb1: self.mask_nb1,
+            mask_nb2: self.mask_nb2,
+            mask_nb3: self.mask_nb3,
+            scale: self.scale,
+            max_bias: self.max_bias,
+            logit_softcap: self.logit_softcap,
+            head_dim: self.head_dim,
+            type_k: self.type_k,
+            type_v: self.type_v,
+            n_q: self.n_q,
+            n_head_q: self.n_head_q,
+            n_head_kv: self.n_head_kv,
+            n_seqs: self.n_seqs,
+            kv_capacity: self.kv_capacity,
+            mask_ne1: self.mask_ne1,
+            mask_ne2: self.mask_ne2,
+            mask_ne3: self.mask_ne3,
+            parallel_blocks: self.parallel_blocks,
+        }
+    }
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_gdn`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlGdnLaunch {
+    pub q: CuDevicePtr,
+    pub k: CuDevicePtr,
+    pub v: CuDevicePtr,
+    pub g: CuDevicePtr,
+    pub beta: CuDevicePtr,
+    pub state_in: CuDevicePtr,
+    pub dst: CuDevicePtr,
+    pub state_out: CuDevicePtr,
+    pub sq1: i64,
+    pub sq2: i64,
+    pub sq3: i64,
+    pub sv1: i64,
+    pub sv2: i64,
+    pub sv3: i64,
+    pub sb1: i64,
+    pub sb2: i64,
+    pub sb3: i64,
+    pub scale: f32,
+    pub s_v: i32,
+    pub h_v: i32,
+    pub h_qk: i32,
+    pub n_tokens: i32,
+    pub n_seqs: i32,
+    pub rq3: i32,
+    pub kda: bool,
+    pub allow_mma_prefill: bool,
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_ssm_conv`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlSsmConvLaunch {
+    pub src0: CuDevicePtr,
+    pub src1: CuDevicePtr,
+    pub bias: Option<CuDevicePtr>,
+    pub dst: CuDevicePtr,
+    pub src0_nb0: i32,
+    pub src0_nb1: i32,
+    pub src0_nb2: i32,
+    pub src1_nb1: i32,
+    pub dst_nb0: i32,
+    pub dst_nb1: i32,
+    pub dst_nb2: i32,
+    pub nc: i32,
+    pub nr: i32,
+    pub n_t: i32,
+    pub n_s: i32,
+    pub apply_silu: bool,
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_ssm_conv_state`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlSsmConvStateLaunch {
+    pub state: CuDevicePtr,
+    pub cols: Option<CuDevicePtr>,
+    pub x: CuDevicePtr,
+    pub conv_w: CuDevicePtr,
+    pub store: CuDevicePtr,
+    pub silu_dst: CuDevicePtr,
+    pub state_sc: i64,
+    pub state_sj: i64,
+    pub state_ss: i64,
+    pub cols_ss: i64,
+    pub x_st: i64,
+    pub x_ss: i64,
+    pub store_sc: i64,
+    pub store_sj: i64,
+    pub store_ss: i64,
+    pub n_dst: i64,
+    pub conv_w_nb1: i32,
+    pub silu_dst_nb1: i32,
+    pub silu_dst_nb2: i32,
+    pub nr: i32,
+    pub n_t: i32,
+    pub n_s: i32,
+    pub d_conv: i32,
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_topk_moe`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlTopkMoeLaunch {
+    pub logits: CuDevicePtr,
+    pub bias: Option<CuDevicePtr>,
+    pub weights_out: CuDevicePtr,
+    pub ids_out: CuDevicePtr,
+    pub n_rows: i32,
+    pub n_experts: i32,
+    pub n_expert_used: i32,
+    pub use_sigmoid: bool,
+    pub use_sqrt_softplus: bool,
+    pub with_norm: bool,
+    pub delayed_softmax: bool,
+    pub n_groups: i32,
+    pub n_group_used: i32,
+    pub clamp_val: f32,
+    pub norm_bias: f32,
+    pub scale_val: f32,
+}
+
+/// Safe device-address launch parameters for `StrassenKernelOps::ggml_rope`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlRopeLaunch {
+    pub src: CuDevicePtr,
+    pub pos: CuDevicePtr,
+    pub freq_factors: Option<CuDevicePtr>,
+    pub row_indices: Option<CuDevicePtr>,
+    pub dst: CuDevicePtr,
+    pub src_type: i32,
+    pub dst_type: i32,
+    pub mode: i32,
+    pub ne00: i32,
+    pub ne01: i32,
+    pub ne02: i32,
+    pub ne03: i32,
+    pub s01: i32,
+    pub s02: i32,
+    pub s03: i32,
+    pub s1: i32,
+    pub s2: i32,
+    pub s3: i32,
+    pub n_dims: i32,
+    pub n_ctx_orig: i32,
+    pub freq_base: f32,
+    pub freq_scale: f32,
+    pub ext_factor: f32,
+    pub attn_factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub truncate: bool,
+    pub sections: [i32; 4],
+    pub set_rows_stride: i32,
+    pub inplace: bool,
 }
 
 #[cfg(test)]

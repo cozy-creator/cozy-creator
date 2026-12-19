@@ -1,0 +1,2106 @@
+//! Safe, zero-unsafe Rust wrappers over Cozy's vendored MIT `ggml-cuda` LLM kernel subset
+//! (`cr-401` M2A, locked to `crates/llm/llama.pin` `b13235`).
+//!
+//! All FFI pointer marshaling lives exclusively inside `crates/strassen/src/cuda_ffi.rs`;
+//! this module is strictly `#![forbid(unsafe_code)]` and allocates all transient scratch
+//! exclusively through Strassen's `StepCtx` (`varena`).
+
+#![forbid(unsafe_code)]
+
+use crate::tensor::DType;
+use crate::v1::ctx::StepCtx;
+use crate::v1::tensor::Tensor;
+use crate::{Error, Result};
+
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::{
+    GgmlFattnVecLaunch, GgmlGdnLaunch, GgmlMmqLaunch, GgmlMmvqLaunch, GgmlRopeLaunch,
+    GgmlSsmConvLaunch, GgmlSsmConvStateLaunch, GgmlTopkMoeLaunch,
+};
+
+/// Upstream `MATRIX_ROW_PADDING` required by `ggml-cuda` Q8_1 / MMQ activation quantization
+/// and as trailing zero-padding at the end of quantized weight slabs.
+pub const GGML_MATRIX_ROW_PADDING: usize = 512;
+
+/// Elements per `block_q8_1` activation block (`QK8_1`).
+pub const GGML_QK8_1: usize = 32;
+
+/// Byte size of one `block_q8_1` (`half2 ds` + `int8_t qs[32]`).
+pub const GGML_BLOCK_Q8_1_BYTES: usize = 36;
+
+/// Byte size of one `ggml_cuda_mm_id_tile_spec` struct (`mmid.cuh`).
+pub const GGML_MMID_TILE_SPEC_BYTES: usize = 16;
+
+/// Maximum dense or MoE batch size accepted by `mmvq` (`MMVQ_MAX_BATCH_SIZE`).
+pub const GGML_MMVQ_MAX_BATCH_SIZE: usize = 8;
+
+/// Exact `enum ggml_type` discriminants locked to `llama.cpp` `b13235`
+/// (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, verified by compile-time `static_assert`s
+/// in `crates/strassen-kernels/csrc/shims/ggml_cuda_stubs.cpp`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgmlType {
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q8_1 = 9,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
+    I32 = 26,
+    Bf16 = 30,
+    F8E4m3 = 43,
+}
+
+impl GgmlType {
+    /// Raw `enum ggml_type` discriminant passed across the C-ABI boundary.
+    #[inline]
+    pub const fn as_raw(self) -> i32 {
+        self as i32
+    }
+
+    /// Decode a raw `enum ggml_type` discriminant.
+    #[inline]
+    pub const fn from_raw(raw: i32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::F32),
+            1 => Some(Self::F16),
+            2 => Some(Self::Q4_0),
+            3 => Some(Self::Q4_1),
+            6 => Some(Self::Q5_0),
+            7 => Some(Self::Q5_1),
+            8 => Some(Self::Q8_0),
+            9 => Some(Self::Q8_1),
+            12 => Some(Self::Q4K),
+            13 => Some(Self::Q5K),
+            14 => Some(Self::Q6K),
+            26 => Some(Self::I32),
+            30 => Some(Self::Bf16),
+            43 => Some(Self::F8E4m3),
+            _ => None,
+        }
+    }
+
+    /// Map a dense Strassen [`DType`] to its matching [`GgmlType`].
+    #[inline]
+    pub const fn from_dtype(dtype: DType) -> Option<Self> {
+        match dtype {
+            DType::F32 => Some(Self::F32),
+            DType::Fp16 => Some(Self::F16),
+            DType::Bf16 => Some(Self::Bf16),
+            DType::I32 => Some(Self::I32),
+            DType::Fp8E4m3 => Some(Self::F8E4m3),
+            _ => None,
+        }
+    }
+
+    /// Elements per quantization block (`ggml_blck_size`).
+    #[inline]
+    pub const fn block_size(self) -> usize {
+        match self {
+            Self::F32 | Self::F16 | Self::I32 | Self::Bf16 | Self::F8E4m3 => 1,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
+            Self::Q4K | Self::Q5K | Self::Q6K => 256,
+        }
+    }
+
+    /// Bytes per quantization block (`ggml_type_size`).
+    #[inline]
+    pub const fn type_size(self) -> usize {
+        match self {
+            Self::F8E4m3 => 1,
+            Self::F16 | Self::Bf16 => 2,
+            Self::F32 | Self::I32 => 4,
+            Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
+            Self::Q5_0 => 22,
+            Self::Q5_1 => 24,
+            Self::Q8_0 => 34,
+            Self::Q8_1 => 36,
+            Self::Q4K => 144,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+        }
+    }
+
+    /// Whether this type is a block-quantized GGUF format.
+    #[inline]
+    pub const fn is_quantized(self) -> bool {
+        self.block_size() > 1
+    }
+
+    /// Whether this type is instantiated in vendored `mmvq` / `mmq`.
+    #[inline]
+    pub const fn is_mmvq_mmq_weight(self) -> bool {
+        matches!(
+            self,
+            Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q8_0
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+        )
+    }
+
+    /// Whether fused gate/up/GLU MMQ is supported for this weight type (`!fallback`).
+    #[inline]
+    pub const fn is_mmq_fusion_supported(self) -> bool {
+        matches!(self, Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8_0)
+    }
+
+    /// Whether this type is instantiated as a KV cache type in vendored `fattn-vec`.
+    #[inline]
+    pub const fn is_fattn_kv(self) -> bool {
+        matches!(
+            self,
+            Self::F16 | Self::Bf16 | Self::Q8_0 | Self::Q4_0 | Self::F8E4m3
+        )
+    }
+
+    /// Exact byte size of one contiguous row of `cols` elements.
+    pub fn row_bytes(self, cols: usize) -> Result<usize> {
+        let blck = self.block_size();
+        if cols == 0 || !cols.is_multiple_of(blck) {
+            return Err(Error::Config(format!(
+                "ggml {:?}: row length {cols} must be a positive multiple of block_size {blck}",
+                self
+            )));
+        }
+        (cols / blck)
+            .checked_mul(self.type_size())
+            .ok_or_else(|| Error::Config(format!("ggml {:?}: row_bytes overflow for cols={cols}", self)))
+    }
+
+    /// Pad inner dimension `cols` up to `GGML_MATRIX_ROW_PADDING` (`512`) for Q8_1 / MMQ activations.
+    #[inline]
+    pub const fn padded_k(cols: usize) -> usize {
+        cols.div_ceil(GGML_MATRIX_ROW_PADDING) * GGML_MATRIX_ROW_PADDING
+    }
+
+    /// Exact byte size of one padded `block_q8_1` activation row for `mmvq`.
+    #[inline]
+    pub const fn q8_1_row_bytes(cols: usize) -> usize {
+        (Self::padded_k(cols) / GGML_QK8_1) * GGML_BLOCK_Q8_1_BYTES
+    }
+
+    /// Exact byte size of an MMQ `block_q8_1_mmq` activation buffer for `rows` rows of `cols`
+    /// elements plus `src1_pad_bytes` from [`ggml_mmq_workspace_bytes`].
+    #[inline]
+    pub const fn mmq_q8_1_bytes(cols: usize, rows: usize, src1_pad_bytes: usize) -> usize {
+        Self::q8_1_row_bytes(cols) * rows + src1_pad_bytes
+    }
+
+    /// Trailing zero-padding bytes recommended at the tail of packed quantized weight slabs
+    /// so vectorized `ggml-cuda` loads never touch unmapped pages.
+    #[inline]
+    pub const fn weight_tail_bytes() -> usize {
+        GGML_MATRIX_ROW_PADDING
+    }
+}
+
+/// Exact `enum ggml_glu_op` discriminants (`llama.cpp` `b13235`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgmlGluOp {
+    Reglu = 0,
+    Geglu = 1,
+    Swiglu = 2,
+    SwigluOai = 3,
+    GegluErf = 4,
+    GegluQuick = 5,
+    SwigluClamp = 6,
+}
+
+/// Exact `GGML_ROPE_TYPE_*` mode bitmask values (`llama.cpp` `b13235`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GgmlRopeMode {
+    Normal = 0,
+    Neox = 2,
+    MRope = 8,
+    Vision = 24,
+    IMRope = 40,
+}
+
+/// Optional fused gate/bias/GLU arguments for [`ggml_mmvq`] and [`ggml_moe_mmvq`].
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlMmvqFusion<'a> {
+    pub gate: Option<&'a Tensor>,
+    pub x_bias: Option<&'a Tensor>,
+    pub gate_bias: Option<&'a Tensor>,
+    pub glu_op: GgmlGluOp,
+    pub glu_limit: f32,
+}
+
+/// Workspace sizing & optimal tile width returned by [`ggml_mmq_workspace_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlMmqPlan {
+    pub fixup_bytes: usize,
+    pub j_best: i32,
+    pub src1_pad_bytes: usize,
+}
+
+/// Decode FlashAttention (`fattn-vec`) geometry, KV cache format, and CUDA-graph parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlFattnVecConfig {
+    pub head_dim: usize,
+    pub kv_type: GgmlType,
+    pub n_q: usize,
+    pub n_head_q: usize,
+    pub n_head_kv: usize,
+    pub n_seqs: usize,
+    pub kv_capacity: usize,
+    pub scale: f32,
+    pub max_bias: f32,
+    pub logit_softcap: f32,
+    /// `0` selects optimal split-K `parallel_blocks` dynamically; pass the value returned by
+    /// [`ggml_fattn_vec_workspace_bytes`] to pin the grid for CUDA graph capture.
+    pub parallel_blocks: i32,
+}
+
+/// Gated Delta Net (`gated_delta_net`) step configuration (recurrent decode or chunked MMA prefill).
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlGdnConfig {
+    pub s_v: usize,
+    pub h_v: usize,
+    pub h_qk: usize,
+    pub n_tokens: usize,
+    pub n_seqs: usize,
+    pub rq3: usize,
+    /// `0.0` defaults to `1.0 / sqrt(s_v)`.
+    pub scale: f32,
+    pub kda: bool,
+    pub allow_mma_prefill: bool,
+    pub sq1: i64,
+    pub sq2: i64,
+    pub sq3: i64,
+    pub sv1: i64,
+    pub sv2: i64,
+    pub sv3: i64,
+    pub sb1: i64,
+    pub sb2: i64,
+    pub sb3: i64,
+}
+
+impl GgmlGdnConfig {
+    /// Construct a contiguous `[n_seqs, n_tokens, H, S_v]` / `[n_seqs, n_tokens, H_qk, S_v]`
+    /// / `[n_seqs, n_tokens, H]` GDN configuration with default `1 / sqrt(s_v)` scale.
+    pub fn contiguous(s_v: usize, h_v: usize, h_qk: usize, n_tokens: usize, n_seqs: usize) -> Self {
+        let sq1 = s_v as i64;
+        let sq2 = (h_qk * s_v) as i64;
+        let sq3 = (n_tokens * h_qk * s_v) as i64;
+        let sv1 = s_v as i64;
+        let sv2 = (h_v * s_v) as i64;
+        let sv3 = (n_tokens * h_v * s_v) as i64;
+        let sb1 = 1i64;
+        let sb2 = h_v as i64;
+        let sb3 = (n_tokens * h_v) as i64;
+        Self {
+            s_v,
+            h_v,
+            h_qk,
+            n_tokens,
+            n_seqs,
+            rq3: 1,
+            scale: 0.0,
+            kda: false,
+            allow_mma_prefill: true,
+            sq1,
+            sq2,
+            sq3,
+            sv1,
+            sv2,
+            sv3,
+            sb1,
+            sb2,
+            sb3,
+        }
+    }
+}
+
+/// Depthwise causal `ssm_conv` configuration (with optional fused bias + SiLU).
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlSsmConvConfig {
+    pub nc: usize,
+    pub nr: usize,
+    pub n_t: usize,
+    pub n_s: usize,
+    pub apply_silu: bool,
+}
+
+/// Fused recurrent-state `ssm_conv_state` (`d_conv == 4` + SiLU + state ring update) configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlSsmConvStateConfig {
+    pub state_sc: i64,
+    pub state_sj: i64,
+    pub state_ss: i64,
+    pub cols_ss: i64,
+    pub x_st: i64,
+    pub x_ss: i64,
+    pub store_sc: i64,
+    pub store_sj: i64,
+    pub store_ss: i64,
+    pub n_dst: i64,
+    pub conv_w_nb1: i32,
+    pub silu_dst_nb1: i32,
+    pub silu_dst_nb2: i32,
+    pub nr: usize,
+    pub n_t: usize,
+    pub n_s: usize,
+    pub d_conv: usize,
+}
+
+/// RoPE / NeoX / M-RoPE / IM-RoPE / Vision RoPE configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlRopeParams {
+    pub mode: GgmlRopeMode,
+    pub ne00: usize,
+    pub ne01: usize,
+    pub ne02: usize,
+    pub ne03: usize,
+    pub s01: usize,
+    pub s02: usize,
+    pub s03: usize,
+    pub s1: usize,
+    pub s2: usize,
+    pub s3: usize,
+    pub n_dims: usize,
+    pub n_ctx_orig: usize,
+    pub freq_base: f32,
+    pub freq_scale: f32,
+    pub ext_factor: f32,
+    pub attn_factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub truncate: bool,
+    pub sections: [i32; 4],
+    pub inplace: bool,
+}
+
+impl GgmlRopeParams {
+    /// Contiguous `[ne03, ne02, ne01, ne00]` RoPE parameters with standard YaRN defaults.
+    pub fn contiguous(
+        mode: GgmlRopeMode,
+        head_dim: usize,
+        n_heads: usize,
+        n_tokens: usize,
+        n_seqs: usize,
+        n_dims: usize,
+        n_ctx_orig: usize,
+        freq_base: f32,
+    ) -> Self {
+        let s1 = head_dim;
+        let s2 = head_dim * n_heads;
+        let s3 = s2 * n_tokens;
+        Self {
+            mode,
+            ne00: head_dim,
+            ne01: n_heads,
+            ne02: n_tokens,
+            ne03: n_seqs,
+            s01: s1,
+            s02: s2,
+            s03: s3,
+            s1,
+            s2,
+            s3,
+            n_dims,
+            n_ctx_orig,
+            freq_base,
+            freq_scale: 1.0,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            truncate: true,
+            sections: [0; 4],
+            inplace: false,
+        }
+    }
+}
+
+/// Fused Top-K MoE router (`topk-moe`) configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct GgmlTopkMoeConfig {
+    pub n_rows: usize,
+    pub n_experts: usize,
+    pub n_expert_used: usize,
+    pub use_sigmoid: bool,
+    pub use_sqrt_softplus: bool,
+    pub with_norm: bool,
+    pub delayed_softmax: bool,
+    pub n_groups: i32,
+    pub n_group_used: i32,
+    pub clamp_val: f32,
+    pub norm_bias: f32,
+    pub scale_val: f32,
+}
+
+impl GgmlTopkMoeConfig {
+    /// Standard normalized softmax top-K routing configuration.
+    pub fn softmax_topk(n_rows: usize, n_experts: usize, n_expert_used: usize) -> Self {
+        Self {
+            n_rows,
+            n_experts,
+            n_expert_used,
+            use_sigmoid: false,
+            use_sqrt_softplus: false,
+            with_norm: true,
+            delayed_softmax: false,
+            n_groups: 0,
+            n_group_used: 0,
+            clamp_val: f32::NEG_INFINITY,
+            norm_bias: 0.0,
+            scale_val: 1.0,
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn to_i32(val: usize, name: &str) -> Result<i32> {
+    i32::try_from(val).map_err(|_| Error::Config(format!("nn::ggml {name}={val} overflows i32")))
+}
+
+#[cfg(feature = "cuda")]
+fn to_i64(val: usize, name: &str) -> Result<i64> {
+    i64::try_from(val).map_err(|_| Error::Config(format!("nn::ggml {name}={val} overflows i64")))
+}
+
+fn require_contiguous(t: &Tensor, name: &str) -> Result<()> {
+    t.validate_live()?;
+    if !t.is_contiguous() {
+        return Err(Error::Config(format!(
+            "nn::ggml requires contiguous `{name}` tensor"
+        )));
+    }
+    Ok(())
+}
+
+/// Return `true` iff `ctx` is running on CUDA and the loaded sidecar exports the vendored
+/// `ggml-cuda` LLM kernel bundle.
+pub fn has_ggml_ops(ctx: &StepCtx) -> bool {
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda()
+        && let Ok(cuda) = ctx.engine().cuda_inner()
+    {
+        return cuda.ops().has_ggml();
+    }
+    let _ = ctx;
+    false
+}
+
+/// Quantize contiguous F32 or BF16 activations (`[..., K]`) into a newly allocated padded
+/// `block_q8_1` `U8` tensor suitable for [`ggml_mmvq`] / [`ggml_moe_mmvq`].
+pub fn ggml_quantize_q8_1(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+    require_contiguous(x, "x")?;
+    if x.ndim() < 1 {
+        return Err(Error::Config(
+            "nn::ggml_quantize_q8_1 expects rank >= 1".into(),
+        ));
+    }
+    let k = x.dim(-1)?;
+    let nrows = x.numel() / k.max(1);
+    if k == 0 || nrows == 0 {
+        return Err(Error::Config(
+            "nn::ggml_quantize_q8_1 expects non-empty input".into(),
+        ));
+    }
+    let out_bytes = nrows * GgmlType::q8_1_row_bytes(k);
+    let mut out = ctx.alloc([out_bytes], DType::U8)?;
+    ggml_quantize_q8_1_into(ctx, x, &mut out)?;
+    Ok(out)
+}
+
+/// Quantize contiguous F32 or BF16 activations (`[..., K]`) into preallocated padded `block_q8_1`
+/// `U8` buffer `vy_out` (CUDA-graph-safe zero allocation).
+pub fn ggml_quantize_q8_1_into(ctx: &StepCtx, x: &Tensor, vy_out: &mut Tensor) -> Result<()> {
+    require_contiguous(x, "x")?;
+    require_contiguous(vy_out, "vy_out")?;
+    let x_type = match x.dtype() {
+        DType::F32 => GgmlType::F32,
+        DType::Bf16 => GgmlType::Bf16,
+        dt => {
+            return Err(Error::Unsupported(format!(
+                "nn::ggml_quantize_q8_1 expects F32 or BF16 input, got {dt}"
+            )));
+        }
+    };
+    if vy_out.dtype() != DType::U8 {
+        return Err(Error::Config(format!(
+            "nn::ggml_quantize_q8_1 expects U8 vy_out buffer, got {}",
+            vy_out.dtype()
+        )));
+    }
+    let k = x.dim(-1)?;
+    let nrows = x.numel() / k.max(1);
+    let need_bytes = nrows * GgmlType::q8_1_row_bytes(k);
+    if vy_out.numel() < need_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_quantize_q8_1 vy_out bytes {} < required {need_bytes}",
+            vy_out.numel()
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(x)?;
+        let vy_va = cuda.resolve_va(vy_out)?;
+        let ne00 = to_i64(k, "ne00")?;
+        let ne0_padded = to_i64(GgmlType::padded_k(k), "ne0_padded")?;
+        let ne1 = to_i64(nrows, "ne1")?;
+        return cuda.ops().ggml_quantize_q8_1(
+            x_va,
+            x_type.as_raw(),
+            vy_va,
+            ne00,
+            ne00,
+            ne00 * ne1,
+            ne00 * ne1,
+            ne0_padded,
+            ne1,
+            1,
+            1,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = (ctx, x_type);
+    Err(Error::Unsupported(
+        "nn::ggml_quantize_q8_1 requires CUDA backend".into(),
+    ))
+}
+
+/// Quantize contiguous F32 or BF16 activations (`[M, K]`) into MMQ `block_q8_1_mmq` layout
+/// with `src1_pad_bytes` tail padding (returned by [`ggml_mmq_workspace_bytes`]).
+pub fn ggml_quantize_mmq_q8_1(
+    ctx: &StepCtx,
+    x: &Tensor,
+    weight_type: GgmlType,
+    src1_pad_bytes: usize,
+) -> Result<Tensor> {
+    require_contiguous(x, "x")?;
+    if !weight_type.is_mmvq_mmq_weight() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_quantize_mmq_q8_1 unsupported weight_type {weight_type:?}"
+        )));
+    }
+    let x_type = match x.dtype() {
+        DType::F32 => GgmlType::F32,
+        DType::Bf16 => GgmlType::Bf16,
+        dt => {
+            return Err(Error::Unsupported(format!(
+                "nn::ggml_quantize_mmq_q8_1 expects F32 or BF16 input, got {dt}"
+            )));
+        }
+    };
+    let k = x.dim(-1)?;
+    let nrows = x.numel() / k.max(1);
+    if k == 0 || nrows == 0 {
+        return Err(Error::Config(
+            "nn::ggml_quantize_mmq_q8_1 expects non-empty input".into(),
+        ));
+    }
+    let out_bytes = GgmlType::mmq_q8_1_bytes(k, nrows, src1_pad_bytes);
+    let out = ctx.alloc([out_bytes], DType::U8)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(x)?;
+        let vy_va = cuda.resolve_va(&out)?;
+        let ne00 = to_i64(k, "ne00")?;
+        let ne0_padded = to_i64(GgmlType::padded_k(k), "ne0_padded")?;
+        let ne1 = to_i64(nrows, "ne1")?;
+        cuda.ops().ggml_quantize_mmq_q8_1(
+            x_va,
+            x_type.as_raw(),
+            None,
+            vy_va,
+            weight_type.as_raw(),
+            ne00,
+            ne00,
+            ne00 * ne1,
+            ne00 * ne1,
+            ne0_padded,
+            ne1,
+            1,
+            1,
+            false,
+            0,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let _ = (x_type, out);
+    Err(Error::Unsupported(
+        "nn::ggml_quantize_mmq_q8_1 requires CUDA backend".into(),
+    ))
+}
+
+/// Dense quantized matrix-vector decode (`mmvq`) writing FP32 output `[ncols_dst, nrows_x]`
+/// into a newly allocated tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_mmvq(
+    ctx: &StepCtx,
+    weight: &Tensor,
+    weight_type: GgmlType,
+    x_q8_1: &Tensor,
+    nrows_x: usize,
+    ncols_x: usize,
+    ncols_dst: usize,
+    fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<Tensor> {
+    let mut dst = ctx.alloc([ncols_dst, nrows_x], DType::F32)?;
+    ggml_mmvq_into(
+        ctx,
+        weight,
+        weight_type,
+        x_q8_1,
+        &mut dst,
+        nrows_x,
+        ncols_x,
+        ncols_dst,
+        fusion,
+    )?;
+    Ok(dst)
+}
+
+/// Dense quantized matrix-vector decode (`mmvq`) writing into preallocated FP32 `dst`
+/// (`[ncols_dst, nrows_x]`, CUDA-graph-safe zero allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_mmvq_into(
+    ctx: &StepCtx,
+    weight: &Tensor,
+    weight_type: GgmlType,
+    x_q8_1: &Tensor,
+    dst: &mut Tensor,
+    nrows_x: usize,
+    ncols_x: usize,
+    ncols_dst: usize,
+    fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<()> {
+    require_contiguous(weight, "weight")?;
+    require_contiguous(x_q8_1, "x_q8_1")?;
+    require_contiguous(dst, "dst")?;
+    if !weight_type.is_mmvq_mmq_weight() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_mmvq unsupported weight_type {weight_type:?}"
+        )));
+    }
+    if weight.dtype() != DType::U8 || x_q8_1.dtype() != DType::U8 || dst.dtype() != DType::F32 {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmvq expects U8 weight/x_q8_1 and F32 dst, got weight={}, x_q8_1={}, dst={}",
+            weight.dtype(),
+            x_q8_1.dtype(),
+            dst.dtype()
+        )));
+    }
+    if ncols_dst == 0 || ncols_dst > GGML_MMVQ_MAX_BATCH_SIZE || nrows_x == 0 {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmvq invalid shape nrows_x={nrows_x}, ncols_dst={ncols_dst} (max {GGML_MMVQ_MAX_BATCH_SIZE})"
+        )));
+    }
+    let row_bytes = weight_type.row_bytes(ncols_x)?;
+    if weight.numel() < nrows_x * row_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmvq weight bytes {} < required {}",
+            weight.numel(),
+            nrows_x * row_bytes
+        )));
+    }
+    if x_q8_1.numel() < ncols_dst * GgmlType::q8_1_row_bytes(ncols_x) {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmvq x_q8_1 bytes {} < required {}",
+            x_q8_1.numel(),
+            ncols_dst * GgmlType::q8_1_row_bytes(ncols_x)
+        )));
+    }
+    if dst.numel() < ncols_dst * nrows_x {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmvq dst numel {} < required {}",
+            dst.numel(),
+            ncols_dst * nrows_x
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let gate_va = match fusion.and_then(|f| f.gate) {
+            Some(g) => {
+                require_contiguous(g, "gate")?;
+                Some(cuda.resolve_va(g)?)
+            }
+            None => None,
+        };
+        let x_bias_va = match fusion.and_then(|f| f.x_bias) {
+            Some(b) => {
+                require_contiguous(b, "x_bias")?;
+                Some(cuda.resolve_va(b)?)
+            }
+            None => None,
+        };
+        let gate_bias_va = match fusion.and_then(|f| f.gate_bias) {
+            Some(b) => {
+                require_contiguous(b, "gate_bias")?;
+                Some(cuda.resolve_va(b)?)
+            }
+            None => None,
+        };
+        let stride_row_x = to_i32(ncols_x / weight_type.block_size(), "stride_row_x")?;
+        let stride_col_y = to_i32(GgmlType::padded_k(ncols_x) / GGML_QK8_1, "stride_col_y")?;
+        let nrows_i32 = to_i32(nrows_x, "nrows_x")?;
+        let launch = GgmlMmvqLaunch {
+            vx: cuda.resolve_va(weight)?,
+            vy_q8_1: cuda.resolve_va(x_q8_1)?,
+            ids: None,
+            dst: cuda.resolve_va(dst)?,
+            gate: gate_va,
+            x_bias: x_bias_va,
+            gate_bias: gate_bias_va,
+            weight_type: weight_type.as_raw(),
+            glu_op: fusion.map_or(GgmlGluOp::Swiglu as i32, |f| f.glu_op as i32),
+            glu_limit: fusion.map_or(0.0, |f| f.glu_limit),
+            ncols_x: to_i32(ncols_x, "ncols_x")?,
+            nrows_x: nrows_i32,
+            ncols_dst: to_i32(ncols_dst, "ncols_dst")?,
+            stride_row_x,
+            stride_col_y,
+            stride_col_dst: nrows_i32,
+            nchannels_x: 1,
+            nchannels_y: 1,
+            nchannels_dst: 1,
+            stride_channel_x: 0,
+            stride_channel_y: 0,
+            stride_channel_dst: 0,
+            nsamples_x: 1,
+            nsamples_dst: 1,
+            stride_sample_x: 0,
+            stride_sample_y: 0,
+            stride_sample_dst: 0,
+            ids_stride: 0,
+        };
+        return cuda.ops().ggml_mmvq(&launch, cuda.compute_stream());
+    }
+
+    let _ = (ctx, fusion);
+    Err(Error::Unsupported(
+        "nn::ggml_mmvq requires CUDA backend".into(),
+    ))
+}
+
+/// MoE expert-indexed quantized decode (`mul_mat_id` via `mmvq`) writing FP32 output
+/// `[n_tokens, top_k, nrows_x]` into a newly allocated tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_moe_mmvq(
+    ctx: &StepCtx,
+    expert_weights: &Tensor,
+    weight_type: GgmlType,
+    x_q8_1: &Tensor,
+    expert_ids: &Tensor,
+    n_experts: usize,
+    nrows_x: usize,
+    ncols_x: usize,
+    n_tokens: usize,
+    top_k: usize,
+    nchannels_y: usize,
+    fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<Tensor> {
+    let mut dst = ctx.alloc([n_tokens, top_k, nrows_x], DType::F32)?;
+    ggml_moe_mmvq_into(
+        ctx,
+        expert_weights,
+        weight_type,
+        x_q8_1,
+        expert_ids,
+        &mut dst,
+        n_experts,
+        nrows_x,
+        ncols_x,
+        n_tokens,
+        top_k,
+        nchannels_y,
+        fusion,
+    )?;
+    Ok(dst)
+}
+
+/// MoE expert-indexed quantized decode (`mul_mat_id` via `mmvq`) writing into preallocated
+/// FP32 `dst` (`[n_tokens, top_k, nrows_x]`, CUDA-graph-safe zero allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_moe_mmvq_into(
+    ctx: &StepCtx,
+    expert_weights: &Tensor,
+    weight_type: GgmlType,
+    x_q8_1: &Tensor,
+    expert_ids: &Tensor,
+    dst: &mut Tensor,
+    n_experts: usize,
+    nrows_x: usize,
+    ncols_x: usize,
+    n_tokens: usize,
+    top_k: usize,
+    nchannels_y: usize,
+    fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<()> {
+    require_contiguous(expert_weights, "expert_weights")?;
+    require_contiguous(x_q8_1, "x_q8_1")?;
+    require_contiguous(expert_ids, "expert_ids")?;
+    require_contiguous(dst, "dst")?;
+    if !weight_type.is_mmvq_mmq_weight() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_moe_mmvq unsupported weight_type {weight_type:?}"
+        )));
+    }
+    if expert_weights.dtype() != DType::U8
+        || x_q8_1.dtype() != DType::U8
+        || expert_ids.dtype() != DType::I32
+        || dst.dtype() != DType::F32
+    {
+        return Err(Error::Config(
+            "nn::ggml_moe_mmvq expects U8 weights/x_q8_1, I32 expert_ids, F32 dst".into(),
+        ));
+    }
+    if n_experts == 0
+        || nrows_x == 0
+        || n_tokens == 0
+        || n_tokens > GGML_MMVQ_MAX_BATCH_SIZE
+        || top_k == 0
+        || nchannels_y == 0
+    {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmvq invalid dims n_experts={n_experts}, nrows_x={nrows_x}, n_tokens={n_tokens}, top_k={top_k}, nchannels_y={nchannels_y}"
+        )));
+    }
+    let row_bytes = weight_type.row_bytes(ncols_x)?;
+    if expert_weights.numel() < n_experts * nrows_x * row_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmvq expert_weights bytes {} < required {}",
+            expert_weights.numel(),
+            n_experts * nrows_x * row_bytes
+        )));
+    }
+    if expert_ids.numel() < n_tokens * top_k {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmvq expert_ids numel {} < required {}",
+            expert_ids.numel(),
+            n_tokens * top_k
+        )));
+    }
+    if dst.numel() < n_tokens * top_k * nrows_x {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmvq dst numel {} < required {}",
+            dst.numel(),
+            n_tokens * top_k * nrows_x
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let gate_va = match fusion.and_then(|f| f.gate) {
+            Some(g) => {
+                require_contiguous(g, "gate")?;
+                Some(cuda.resolve_va(g)?)
+            }
+            None => None,
+        };
+        let x_bias_va = match fusion.and_then(|f| f.x_bias) {
+            Some(b) => {
+                require_contiguous(b, "x_bias")?;
+                Some(cuda.resolve_va(b)?)
+            }
+            None => None,
+        };
+        let gate_bias_va = match fusion.and_then(|f| f.gate_bias) {
+            Some(b) => {
+                require_contiguous(b, "gate_bias")?;
+                Some(cuda.resolve_va(b)?)
+            }
+            None => None,
+        };
+        let stride_row_x = ncols_x / weight_type.block_size();
+        let stride_channel_x = nrows_x * stride_row_x;
+        let q8_row_blocks = GgmlType::padded_k(ncols_x) / GGML_QK8_1;
+        let stride_channel_y = q8_row_blocks;
+        let stride_col_y = nchannels_y * q8_row_blocks;
+        let stride_channel_dst = nrows_x;
+        let stride_col_dst = top_k * nrows_x;
+        let launch = GgmlMmvqLaunch {
+            vx: cuda.resolve_va(expert_weights)?,
+            vy_q8_1: cuda.resolve_va(x_q8_1)?,
+            ids: Some(cuda.resolve_va(expert_ids)?),
+            dst: cuda.resolve_va(dst)?,
+            gate: gate_va,
+            x_bias: x_bias_va,
+            gate_bias: gate_bias_va,
+            weight_type: weight_type.as_raw(),
+            glu_op: fusion.map_or(GgmlGluOp::Swiglu as i32, |f| f.glu_op as i32),
+            glu_limit: fusion.map_or(0.0, |f| f.glu_limit),
+            ncols_x: to_i32(ncols_x, "ncols_x")?,
+            nrows_x: to_i32(nrows_x, "nrows_x")?,
+            ncols_dst: to_i32(n_tokens, "n_tokens")?,
+            stride_row_x: to_i32(stride_row_x, "stride_row_x")?,
+            stride_col_y: to_i32(stride_col_y, "stride_col_y")?,
+            stride_col_dst: to_i32(stride_col_dst, "stride_col_dst")?,
+            nchannels_x: to_i32(n_experts, "n_experts")?,
+            nchannels_y: to_i32(nchannels_y, "nchannels_y")?,
+            nchannels_dst: to_i32(top_k, "top_k")?,
+            stride_channel_x: to_i32(stride_channel_x, "stride_channel_x")?,
+            stride_channel_y: to_i32(stride_channel_y, "stride_channel_y")?,
+            stride_channel_dst: to_i32(stride_channel_dst, "stride_channel_dst")?,
+            nsamples_x: 1,
+            nsamples_dst: 1,
+            stride_sample_x: 0,
+            stride_sample_y: 0,
+            stride_sample_dst: 0,
+            ids_stride: to_i32(top_k, "top_k")?,
+        };
+        return cuda.ops().ggml_mmvq(&launch, cuda.compute_stream());
+    }
+
+    let _ = (ctx, fusion);
+    Err(Error::Unsupported(
+        "nn::ggml_moe_mmvq requires CUDA backend".into(),
+    ))
+}
+
+/// Query Stream-K fixup workspace bytes, optimal tile width `j_best`, and MMQ activation tail
+/// padding for prefill [`ggml_mmq`].
+pub fn ggml_mmq_workspace_bytes(
+    ctx: &StepCtx,
+    weight_type: GgmlType,
+    ncols_x: usize,
+    nrows_x: usize,
+    ncols_opt: usize,
+    has_fusion: bool,
+) -> Result<GgmlMmqPlan> {
+    if !weight_type.is_mmvq_mmq_weight() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_mmq_workspace_bytes unsupported weight_type {weight_type:?}"
+        )));
+    }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let ws = cuda.ops().ggml_mmq_workspace_bytes(
+            weight_type.as_raw(),
+            to_i32(ncols_x, "ncols_x")?,
+            to_i32(nrows_x, "nrows_x")?,
+            to_i32(ncols_opt, "ncols_opt")?,
+            0,
+            1,
+            1,
+            has_fusion,
+        )?;
+        return Ok(GgmlMmqPlan {
+            fixup_bytes: ws.fixup_bytes,
+            j_best: ws.j_best,
+            src1_pad_bytes: ws.src1_pad_bytes,
+        });
+    }
+
+    let _ = (ctx, ncols_x, nrows_x, ncols_opt, has_fusion);
+    Err(Error::Unsupported(
+        "nn::ggml_mmq_workspace_bytes requires CUDA backend".into(),
+    ))
+}
+
+/// Prefill quantized GEMM (`mmq`): quantizes F32/BF16 `x` (`[M, K]`) to MMQ Q8_1 layout,
+/// allocates Stream-K fixup scratch in `varena` via `StepCtx`, and returns FP32 `[M, N]`.
+pub fn ggml_mmq(
+    ctx: &StepCtx,
+    weight: &Tensor,
+    weight_type: GgmlType,
+    x: &Tensor,
+    nrows_x: usize,
+    ncols_x: usize,
+    gate: Option<(&Tensor, GgmlGluOp, f32)>,
+) -> Result<Tensor> {
+    require_contiguous(weight, "weight")?;
+    require_contiguous(x, "x")?;
+    if !weight_type.is_mmvq_mmq_weight() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_mmq unsupported weight_type {weight_type:?}"
+        )));
+    }
+    let m = x.numel() / ncols_x.max(1);
+    if ncols_x == 0 || nrows_x == 0 || m == 0 || x.dim(-1)? != ncols_x {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmq invalid shape x={:?}, nrows_x={nrows_x}, ncols_x={ncols_x}",
+            x.shape()
+        )));
+    }
+    let row_bytes = weight_type.row_bytes(ncols_x)?;
+    if weight.numel() < nrows_x * row_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmq weight bytes {} < required {}",
+            weight.numel(),
+            nrows_x * row_bytes
+        )));
+    }
+
+    ctx.scoped_out([m, nrows_x], DType::F32, |s, out| {
+        let plan = ggml_mmq_workspace_bytes(s, weight_type, ncols_x, nrows_x, m, gate.is_some())?;
+        let vy = ggml_quantize_mmq_q8_1(s, x, weight_type, plan.src1_pad_bytes)?;
+        let fixup_buf = if plan.fixup_bytes > 0 {
+            Some(s.alloc([plan.fixup_bytes], DType::U8)?)
+        } else {
+            None
+        };
+
+        #[cfg(feature = "cuda")]
+        if s.engine().is_cuda() {
+            let cuda = s.engine().cuda_inner()?;
+            let gate_va = match gate {
+                Some((g, _, _)) => {
+                    require_contiguous(g, "gate")?;
+                    Some(cuda.resolve_va(g)?)
+                }
+                None => None,
+            };
+            let fixup_va = match &fixup_buf {
+                Some(buf) => Some(cuda.resolve_va(buf)?),
+                None => None,
+            };
+            let stride_row_x = to_i32(ncols_x / weight_type.block_size(), "stride_row_x")?;
+            let nrows_i32 = to_i32(nrows_x, "nrows_x")?;
+            let m_i32 = to_i32(m, "m")?;
+            let padded_k = GgmlType::padded_k(ncols_x);
+            let s12 = to_i32((m * padded_k * GGML_BLOCK_Q8_1_BYTES) / (GGML_QK8_1 * 4), "s12")?;
+            let launch = GgmlMmqLaunch {
+                vx: cuda.resolve_va(weight)?,
+                vy_mmq_q8_1: cuda.resolve_va(&vy)?,
+                ids_dst: None,
+                tile_spec: None,
+                dst: cuda.resolve_va(out)?,
+                tmp_fixup: fixup_va,
+                tmp_fixup_bytes: plan.fixup_bytes,
+                gate: gate_va,
+                weight_type: weight_type.as_raw(),
+                glu_op: gate.map_or(GgmlGluOp::Swiglu as i32, |(_, op, _)| op as i32),
+                glu_limit: gate.map_or(0.0, |(_, _, lim)| lim),
+                ncols_x: to_i32(ncols_x, "ncols_x")?,
+                nrows_x: nrows_i32,
+                ncols_dst: m_i32,
+                stride_row_x,
+                ncols_y: m_i32,
+                nrows_dst: nrows_i32,
+                nchannels_x: 1,
+                nchannels_y: 1,
+                stride_channel_x: 0,
+                stride_channel_y: s12,
+                stride_channel_dst: m_i32 * nrows_i32,
+                nsamples_x: 1,
+                nsamples_y: 1,
+                stride_sample_x: 0,
+                stride_sample_y: s12,
+                stride_sample_dst: m_i32 * nrows_i32,
+                ntj: 0,
+                j_best: plan.j_best,
+            };
+            return cuda.ops().ggml_mmq(&launch, cuda.compute_stream());
+        }
+
+        let _ = (vy, fixup_buf, out);
+        Err(Error::Unsupported(
+            "nn::ggml_mmq requires CUDA backend".into(),
+        ))
+    })
+}
+
+/// Build MoE `mul_mat_id` tile plan (`ids_src1`, `ids_dst`, `tile_spec`) on device for
+/// prefill MoE `mmq` dispatch (`mmid.cu`).
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_mmid_plan(
+    ctx: &StepCtx,
+    ids: &Tensor,
+    ids_src1: &mut Tensor,
+    ids_dst: &mut Tensor,
+    tile_spec: &mut Tensor,
+    n_experts: usize,
+    n_tokens: usize,
+    n_expert_used: usize,
+    nchannels_y: usize,
+    tile_width: usize,
+    write_inverse: bool,
+    dst: Option<&mut Tensor>,
+    nrows: usize,
+) -> Result<()> {
+    require_contiguous(ids, "ids")?;
+    require_contiguous(ids_src1, "ids_src1")?;
+    require_contiguous(ids_dst, "ids_dst")?;
+    require_contiguous(tile_spec, "tile_spec")?;
+    if ids.dtype() != DType::I32 || ids_src1.dtype() != DType::I32 || ids_dst.dtype() != DType::I32
+    {
+        return Err(Error::Config(
+            "nn::ggml_mmid_plan expects I32 ids, ids_src1, ids_dst".into(),
+        ));
+    }
+    if tile_spec.dtype() != DType::U8 {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmid_plan expects U8 tile_spec buffer, got {}",
+            tile_spec.dtype()
+        )));
+    }
+    if n_experts == 0
+        || n_tokens == 0
+        || n_expert_used == 0
+        || n_expert_used > n_experts
+        || nchannels_y == 0
+        || tile_width == 0
+        || !tile_width.is_multiple_of(8)
+        || tile_width > 128
+    {
+        return Err(Error::Config(format!(
+            "nn::ggml_mmid_plan invalid args n_experts={n_experts}, n_tokens={n_tokens}, n_expert_used={n_expert_used}, tile_width={tile_width}"
+        )));
+    }
+    let ne_get_rows = n_tokens * n_expert_used;
+    let ntj = ne_get_rows.div_ceil(tile_width) + n_experts;
+    if ids_src1.numel() < ne_get_rows
+        || ids_dst.numel() < ne_get_rows + tile_width - 1
+        || tile_spec.numel() < ntj * GGML_MMID_TILE_SPEC_BYTES
+    {
+        return Err(Error::Config(
+            "nn::ggml_mmid_plan scratch buffer smaller than required".into(),
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let dst_va = match dst {
+            Some(d) => {
+                require_contiguous(d, "dst")?;
+                Some(cuda.resolve_va(d)?)
+            }
+            None => None,
+        };
+        let si1 = to_i32(n_expert_used, "si1")?;
+        let sis1 = to_i32(nchannels_y, "sis1")?;
+        return cuda.ops().ggml_mmid_plan(
+            cuda.resolve_va(ids)?,
+            cuda.resolve_va(ids_src1)?,
+            cuda.resolve_va(ids_dst)?,
+            cuda.resolve_va(tile_spec)?,
+            to_i32(n_experts, "n_experts")?,
+            to_i32(n_tokens, "n_tokens")?,
+            to_i32(n_expert_used, "n_expert_used")?,
+            to_i32(nchannels_y, "nchannels_y")?,
+            to_i32(tile_width, "tile_width")?,
+            si1,
+            sis1,
+            write_inverse,
+            dst_va,
+            to_i32(nrows, "nrows")?,
+            to_i64(nrows, "stride_channel_dst")?,
+            to_i64(n_expert_used * nrows, "stride_col_dst")?,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = (ctx, write_inverse, dst, nrows);
+    Err(Error::Unsupported(
+        "nn::ggml_mmid_plan requires CUDA backend".into(),
+    ))
+}
+
+/// Update device `KV_max[]` (and optional causal FP16 mask `[n_seqs, n_q, kv_capacity]`) from
+/// device `d_seq_len` (`[n_seqs]`, `I32`) so `fattn-vec` runs inside a whole-token CUDA graph
+/// with zero host sync or graph recompilation per token.
+pub fn ggml_set_kv_max(
+    ctx: &StepCtx,
+    d_seq_len: &Tensor,
+    kv_max_out: &mut Tensor,
+    mask_f16_out: Option<&mut Tensor>,
+    n_q: usize,
+    kv_capacity: usize,
+) -> Result<()> {
+    require_contiguous(d_seq_len, "d_seq_len")?;
+    require_contiguous(kv_max_out, "kv_max_out")?;
+    if d_seq_len.dtype() != DType::I32 || kv_max_out.dtype() != DType::I32 {
+        return Err(Error::Config(
+            "nn::ggml_set_kv_max expects I32 d_seq_len and I32 kv_max_out".into(),
+        ));
+    }
+    if n_q == 0 || kv_capacity == 0 || !kv_capacity.is_multiple_of(128) {
+        return Err(Error::Config(format!(
+            "nn::ggml_set_kv_max invalid n_q={n_q}, kv_capacity={kv_capacity} (must be multiple of 128)"
+        )));
+    }
+    let n_seqs = d_seq_len.numel();
+    let ncols = if n_q == 1 { 1 } else { 2 };
+    let ntiles_x = n_q.div_ceil(ncols);
+    if kv_max_out.numel() < n_seqs * ntiles_x {
+        return Err(Error::Config(format!(
+            "nn::ggml_set_kv_max kv_max_out numel {} < required {}",
+            kv_max_out.numel(),
+            n_seqs * ntiles_x
+        )));
+    }
+    if let Some(mask) = mask_f16_out.as_deref() {
+        require_contiguous(mask, "mask_f16_out")?;
+        if mask.dtype() != DType::Fp16 {
+            return Err(Error::Config(format!(
+                "nn::ggml_set_kv_max expects Fp16 mask_f16_out, got {}",
+                mask.dtype()
+            )));
+        }
+        if mask.numel() < n_seqs * n_q * kv_capacity {
+            return Err(Error::Config(format!(
+                "nn::ggml_set_kv_max mask_f16_out numel {} < required {}",
+                mask.numel(),
+                n_seqs * n_q * kv_capacity
+            )));
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let mask_va = match mask_f16_out {
+            Some(m) => Some(cuda.resolve_va(m)?),
+            None => None,
+        };
+        return cuda.ops().ggml_set_kv_max(
+            cuda.resolve_va(d_seq_len)?,
+            cuda.resolve_va(kv_max_out)?,
+            mask_va,
+            to_i32(n_seqs, "n_seqs")?,
+            to_i32(ntiles_x, "ntiles_x")?,
+            to_i32(n_q, "n_q")?,
+            to_i32(kv_capacity, "kv_capacity")?,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = ctx;
+    Err(Error::Unsupported(
+        "nn::ggml_set_kv_max requires CUDA backend".into(),
+    ))
+}
+
+/// Query required varena workspace bytes and optimal split-K `parallel_blocks` for
+/// [`ggml_fattn_vec_graph`].
+pub fn ggml_fattn_vec_workspace_bytes(
+    ctx: &StepCtx,
+    cfg: &GgmlFattnVecConfig,
+) -> Result<(usize, i32)> {
+    validate_fattn_vec_config(cfg)?;
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let launch = fattn_launch_from_cfg(cfg, 0, 0, 0, None, None, None, 0, None, 0)?;
+        let ws = cuda.ops().ggml_fattn_vec_workspace_bytes(&launch)?;
+        return Ok((ws.workspace_bytes, ws.parallel_blocks));
+    }
+
+    let _ = ctx;
+    Err(Error::Unsupported(
+        "nn::ggml_fattn_vec_workspace_bytes requires CUDA backend".into(),
+    ))
+}
+
+fn validate_fattn_vec_config(cfg: &GgmlFattnVecConfig) -> Result<()> {
+    if !matches!(cfg.head_dim, 64 | 128 | 256) {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_fattn_vec_graph unsupported head_dim={} (supported: 64, 128, 256)",
+            cfg.head_dim
+        )));
+    }
+    if !cfg.kv_type.is_fattn_kv() {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_fattn_vec_graph unsupported kv_type {:?}",
+            cfg.kv_type
+        )));
+    }
+    if cfg.n_q == 0
+        || cfg.n_head_q == 0
+        || cfg.n_head_kv == 0
+        || !cfg.n_head_q.is_multiple_of(cfg.n_head_kv)
+        || cfg.n_seqs == 0
+        || cfg.kv_capacity == 0
+        || !cfg.kv_capacity.is_multiple_of(128)
+    {
+        return Err(Error::Config(format!(
+            "nn::ggml_fattn_vec_graph invalid geometry: {cfg:?}"
+        )));
+    }
+    if cfg.logit_softcap != 0.0 && cfg.head_dim == 64 {
+        return Err(Error::Unsupported(
+            "nn::ggml_fattn_vec_graph logit_softcap is only supported for head_dim 128 or 256"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn fattn_launch_from_cfg(
+    cfg: &GgmlFattnVecConfig,
+    q_va: u64,
+    k_va: u64,
+    v_va: u64,
+    mask_va: Option<u64>,
+    sinks_va: Option<u64>,
+    kv_max_va: Option<u64>,
+    dst_va: u64,
+    ws_va: Option<u64>,
+    ws_bytes: usize,
+) -> Result<GgmlFattnVecLaunch> {
+    let q_nb1 = to_i64(cfg.head_dim * 4, "q_nb1")?;
+    let q_nb2 = to_i64(cfg.n_q * cfg.head_dim * 4, "q_nb2")?;
+    let q_nb3 = to_i64(cfg.n_head_q * cfg.n_q * cfg.head_dim * 4, "q_nb3")?;
+    let kv_row_bytes = cfg.kv_type.row_bytes(cfg.head_dim)?;
+    let kv_nb1 = to_i64(kv_row_bytes, "kv_nb1")?;
+    let kv_nb2 = to_i64(cfg.kv_capacity * kv_row_bytes, "kv_nb2")?;
+    let kv_nb3 = to_i64(cfg.n_head_kv * cfg.kv_capacity * kv_row_bytes, "kv_nb3")?;
+    let mask_nb1 = to_i64(cfg.kv_capacity * 2, "mask_nb1")?;
+    let mask_nb2 = 0i64;
+    let mask_nb3 = to_i64(cfg.n_q * cfg.kv_capacity * 2, "mask_nb3")?;
+    Ok(GgmlFattnVecLaunch {
+        q: q_va,
+        k: k_va,
+        v: v_va,
+        mask: mask_va,
+        sinks: sinks_va,
+        kv_max: kv_max_va,
+        dst: dst_va,
+        workspace: ws_va,
+        workspace_bytes: ws_bytes,
+        q_nb1,
+        q_nb2,
+        q_nb3,
+        k_nb1: kv_nb1,
+        k_nb2: kv_nb2,
+        k_nb3: kv_nb3,
+        v_nb1: kv_nb1,
+        v_nb2: kv_nb2,
+        v_nb3: kv_nb3,
+        mask_nb1,
+        mask_nb2,
+        mask_nb3,
+        scale: cfg.scale,
+        max_bias: cfg.max_bias,
+        logit_softcap: cfg.logit_softcap,
+        head_dim: to_i32(cfg.head_dim, "head_dim")?,
+        type_k: cfg.kv_type.as_raw(),
+        type_v: cfg.kv_type.as_raw(),
+        n_q: to_i32(cfg.n_q, "n_q")?,
+        n_head_q: to_i32(cfg.n_head_q, "n_head_q")?,
+        n_head_kv: to_i32(cfg.n_head_kv, "n_head_kv")?,
+        n_seqs: to_i32(cfg.n_seqs, "n_seqs")?,
+        kv_capacity: to_i32(cfg.kv_capacity, "kv_capacity")?,
+        mask_ne1: to_i32(cfg.n_q, "mask_ne1")?,
+        mask_ne2: 1,
+        mask_ne3: to_i32(cfg.n_seqs, "mask_ne3")?,
+        parallel_blocks: cfg.parallel_blocks,
+    })
+}
+
+/// Whole-token CUDA-graph-capturable decode FlashAttention (`fattn-vec`).
+///
+/// Tensor layouts matching upstream `ggml-cuda`:
+/// - `q`: FP32 `[n_seqs, n_head_q, n_q, head_dim]`
+/// - `k`, `v`: `[n_seqs, n_head_kv, kv_capacity, row_bytes(head_dim)]` (in `cfg.kv_type`)
+/// - `mask_f16`: optional FP16 `[n_seqs, n_q, kv_capacity]` (e.g. written by [`ggml_set_kv_max`])
+/// - `kv_max`: optional I32 `[n_seqs, ceil(n_q / ncols)]` (written by [`ggml_set_kv_max`])
+/// - `out`: FP32 `[n_seqs, n_q, n_head_q, head_dim]` (permuted `[0, 2, 1, 3]`!)
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_fattn_vec_graph(
+    ctx: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask_f16: Option<&Tensor>,
+    sinks: Option<&Tensor>,
+    kv_max: Option<&Tensor>,
+    workspace: Option<&mut Tensor>,
+    out: &mut Tensor,
+    cfg: &GgmlFattnVecConfig,
+) -> Result<()> {
+    validate_fattn_vec_config(cfg)?;
+    require_contiguous(q, "q")?;
+    require_contiguous(k, "k")?;
+    require_contiguous(v, "v")?;
+    require_contiguous(out, "out")?;
+    if q.dtype() != DType::F32 || out.dtype() != DType::F32 {
+        return Err(Error::Config(
+            "nn::ggml_fattn_vec_graph expects F32 q and F32 out".into(),
+        ));
+    }
+    if q.numel() < cfg.n_seqs * cfg.n_head_q * cfg.n_q * cfg.head_dim
+        || out.numel() < cfg.n_seqs * cfg.n_q * cfg.n_head_q * cfg.head_dim
+    {
+        return Err(Error::Config(
+            "nn::ggml_fattn_vec_graph q or out buffer too small".into(),
+        ));
+    }
+    let kv_bytes = cfg.n_seqs * cfg.n_head_kv * cfg.kv_capacity * cfg.kv_type.row_bytes(cfg.head_dim)?;
+    if k.numel() * k.dtype().byte_size() < kv_bytes || v.numel() * v.dtype().byte_size() < kv_bytes
+    {
+        return Err(Error::Config(
+            "nn::ggml_fattn_vec_graph k or v cache buffer too small".into(),
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let mask_va = match mask_f16 {
+            Some(m) => {
+                require_contiguous(m, "mask_f16")?;
+                Some(cuda.resolve_va(m)?)
+            }
+            None => None,
+        };
+        let sinks_va = match sinks {
+            Some(s) => {
+                require_contiguous(s, "sinks")?;
+                Some(cuda.resolve_va(s)?)
+            }
+            None => None,
+        };
+        let kv_max_va = match kv_max {
+            Some(km) => {
+                require_contiguous(km, "kv_max")?;
+                Some(cuda.resolve_va(km)?)
+            }
+            None => None,
+        };
+        let (ws_va, ws_bytes) = match workspace {
+            Some(ws) => {
+                require_contiguous(ws, "workspace")?;
+                (Some(cuda.resolve_va(ws)?), ws.numel() * ws.dtype().byte_size())
+            }
+            None => (None, 0),
+        };
+        let launch = fattn_launch_from_cfg(
+            cfg,
+            cuda.resolve_va(q)?,
+            cuda.resolve_va(k)?,
+            cuda.resolve_va(v)?,
+            mask_va,
+            sinks_va,
+            kv_max_va,
+            cuda.resolve_va(out)?,
+            ws_va,
+            ws_bytes,
+        )?;
+        return cuda.ops().ggml_fattn_vec(&launch, cuda.compute_stream());
+    }
+
+    let _ = (ctx, mask_f16, sinks, kv_max, workspace);
+    Err(Error::Unsupported(
+        "nn::ggml_fattn_vec_graph requires CUDA backend".into(),
+    ))
+}
+
+/// Gated Delta Net linear-attention step (recurrent decode or chunked Tensor Core MMA prefill).
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_gdn_step(
+    ctx: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state_in: &Tensor,
+    dst: &mut Tensor,
+    state_out: &mut Tensor,
+    cfg: &GgmlGdnConfig,
+) -> Result<()> {
+    for (t, name) in [
+        (q, "q"),
+        (k, "k"),
+        (v, "v"),
+        (g, "g"),
+        (beta, "beta"),
+        (state_in, "state_in"),
+        (&*dst, "dst"),
+        (&*state_out, "state_out"),
+    ] {
+        require_contiguous(t, name)?;
+        if t.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "nn::ggml_gdn_step expects F32 `{name}`, got {}",
+                t.dtype()
+            )));
+        }
+    }
+    if !matches!(cfg.s_v, 16 | 32 | 64 | 128) {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_gdn_step unsupported s_v={} (supported: 16, 32, 64, 128)",
+            cfg.s_v
+        )));
+    }
+    if cfg.h_v == 0
+        || cfg.h_qk == 0
+        || !cfg.h_v.is_multiple_of(cfg.h_qk)
+        || cfg.n_tokens == 0
+        || cfg.n_seqs == 0
+        || cfg.rq3 == 0
+        || !cfg.n_seqs.is_multiple_of(cfg.rq3)
+    {
+        return Err(Error::Config(format!(
+            "nn::ggml_gdn_step invalid config: {cfg:?}"
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let launch = GgmlGdnLaunch {
+            q: cuda.resolve_va(q)?,
+            k: cuda.resolve_va(k)?,
+            v: cuda.resolve_va(v)?,
+            g: cuda.resolve_va(g)?,
+            beta: cuda.resolve_va(beta)?,
+            state_in: cuda.resolve_va(state_in)?,
+            dst: cuda.resolve_va(dst)?,
+            state_out: cuda.resolve_va(state_out)?,
+            sq1: cfg.sq1,
+            sq2: cfg.sq2,
+            sq3: cfg.sq3,
+            sv1: cfg.sv1,
+            sv2: cfg.sv2,
+            sv3: cfg.sv3,
+            sb1: cfg.sb1,
+            sb2: cfg.sb2,
+            sb3: cfg.sb3,
+            scale: cfg.scale,
+            s_v: to_i32(cfg.s_v, "s_v")?,
+            h_v: to_i32(cfg.h_v, "h_v")?,
+            h_qk: to_i32(cfg.h_qk, "h_qk")?,
+            n_tokens: to_i32(cfg.n_tokens, "n_tokens")?,
+            n_seqs: to_i32(cfg.n_seqs, "n_seqs")?,
+            rq3: to_i32(cfg.rq3, "rq3")?,
+            kda: cfg.kda,
+            allow_mma_prefill: cfg.allow_mma_prefill,
+        };
+        return cuda.ops().ggml_gdn(&launch, cuda.compute_stream());
+    }
+
+    let _ = ctx;
+    Err(Error::Unsupported(
+        "nn::ggml_gdn_step requires CUDA backend".into(),
+    ))
+}
+
+/// Depthwise causal `ssm_conv` (with optional fused bias + SiLU) on FP32 tensors.
+pub fn ggml_ssm_conv(
+    ctx: &StepCtx,
+    conv_x: &Tensor,
+    conv_w: &Tensor,
+    bias: Option<&Tensor>,
+    dst: &mut Tensor,
+    cfg: &GgmlSsmConvConfig,
+) -> Result<()> {
+    require_contiguous(conv_x, "conv_x")?;
+    require_contiguous(conv_w, "conv_w")?;
+    require_contiguous(dst, "dst")?;
+    if conv_x.dtype() != DType::F32 || conv_w.dtype() != DType::F32 || dst.dtype() != DType::F32 {
+        return Err(Error::Config(
+            "nn::ggml_ssm_conv expects F32 conv_x, conv_w, and dst".into(),
+        ));
+    }
+    if !matches!(cfg.nc, 2 | 3 | 4 | 5 | 7 | 9 | 15) {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_ssm_conv unsupported nc={} (supported: 2, 3, 4, 5, 7, 9, 15)",
+            cfg.nc
+        )));
+    }
+    if cfg.nr == 0 || !cfg.nr.is_multiple_of(128) || cfg.n_t == 0 || cfg.n_s == 0 {
+        return Err(Error::Config(format!(
+            "nn::ggml_ssm_conv invalid dims: {cfg:?}"
+        )));
+    }
+    if bias.is_some() && !cfg.apply_silu {
+        return Err(Error::Unsupported(
+            "nn::ggml_ssm_conv fused bias requires apply_silu=true".into(),
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let bias_va = match bias {
+            Some(b) => {
+                require_contiguous(b, "bias")?;
+                if b.dtype() != DType::F32 {
+                    return Err(Error::Config("nn::ggml_ssm_conv bias must be F32".into()));
+                }
+                Some(cuda.resolve_va(b)?)
+            }
+            None => None,
+        };
+        let src0_nb0 = 4i32;
+        let src0_nb1 = to_i32((cfg.nc - 1 + cfg.n_t) * 4, "src0_nb1")?;
+        let src0_nb2 = to_i32(cfg.nr * (cfg.nc - 1 + cfg.n_t) * 4, "src0_nb2")?;
+        let src1_nb1 = to_i32(cfg.nc * 4, "src1_nb1")?;
+        let dst_nb0 = 4i32;
+        let dst_nb1 = to_i32(cfg.nr * 4, "dst_nb1")?;
+        let dst_nb2 = to_i32(cfg.n_t * cfg.nr * 4, "dst_nb2")?;
+        let launch = GgmlSsmConvLaunch {
+            src0: cuda.resolve_va(conv_x)?,
+            src1: cuda.resolve_va(conv_w)?,
+            bias: bias_va,
+            dst: cuda.resolve_va(dst)?,
+            src0_nb0,
+            src0_nb1,
+            src0_nb2,
+            src1_nb1,
+            dst_nb0,
+            dst_nb1,
+            dst_nb2,
+            nc: to_i32(cfg.nc, "nc")?,
+            nr: to_i32(cfg.nr, "nr")?,
+            n_t: to_i32(cfg.n_t, "n_t")?,
+            n_s: to_i32(cfg.n_s, "n_s")?,
+            apply_silu: cfg.apply_silu,
+        };
+        return cuda.ops().ggml_ssm_conv(&launch, cuda.compute_stream());
+    }
+
+    let _ = ctx;
+    Err(Error::Unsupported(
+        "nn::ggml_ssm_conv requires CUDA backend".into(),
+    ))
+}
+
+/// Fused recurrent-state `ssm_conv_state` (`d_conv == 4` + SiLU + ring-state update).
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_ssm_conv_state(
+    ctx: &StepCtx,
+    state: &Tensor,
+    cols: Option<&Tensor>,
+    x: &Tensor,
+    conv_w: &Tensor,
+    store: &mut Tensor,
+    silu_dst: &mut Tensor,
+    cfg: &GgmlSsmConvStateConfig,
+) -> Result<()> {
+    for (t, name) in [
+        (state, "state"),
+        (x, "x"),
+        (conv_w, "conv_w"),
+        (&*store, "store"),
+        (&*silu_dst, "silu_dst"),
+    ] {
+        require_contiguous(t, name)?;
+        if t.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "nn::ggml_ssm_conv_state expects F32 `{name}`, got {}",
+                t.dtype()
+            )));
+        }
+    }
+    if cfg.d_conv != 4 || cfg.nr == 0 || !cfg.nr.is_multiple_of(128) || cfg.n_t == 0 || cfg.n_t > 32
+    {
+        return Err(Error::Config(format!(
+            "nn::ggml_ssm_conv_state invalid config: {cfg:?}"
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let cols_va = match cols {
+            Some(c) => {
+                require_contiguous(c, "cols")?;
+                if c.dtype() != DType::I32 {
+                    return Err(Error::Config("nn::ggml_ssm_conv_state cols must be I32".into()));
+                }
+                Some(cuda.resolve_va(c)?)
+            }
+            None => None,
+        };
+        let launch = GgmlSsmConvStateLaunch {
+            state: cuda.resolve_va(state)?,
+            cols: cols_va,
+            x: cuda.resolve_va(x)?,
+            conv_w: cuda.resolve_va(conv_w)?,
+            store: cuda.resolve_va(store)?,
+            silu_dst: cuda.resolve_va(silu_dst)?,
+            state_sc: cfg.state_sc,
+            state_sj: cfg.state_sj,
+            state_ss: cfg.state_ss,
+            cols_ss: cfg.cols_ss,
+            x_st: cfg.x_st,
+            x_ss: cfg.x_ss,
+            store_sc: cfg.store_sc,
+            store_sj: cfg.store_sj,
+            store_ss: cfg.store_ss,
+            n_dst: cfg.n_dst,
+            conv_w_nb1: cfg.conv_w_nb1,
+            silu_dst_nb1: cfg.silu_dst_nb1,
+            silu_dst_nb2: cfg.silu_dst_nb2,
+            nr: to_i32(cfg.nr, "nr")?,
+            n_t: to_i32(cfg.n_t, "n_t")?,
+            n_s: to_i32(cfg.n_s, "n_s")?,
+            d_conv: to_i32(cfg.d_conv, "d_conv")?,
+        };
+        return cuda.ops().ggml_ssm_conv_state(&launch, cuda.compute_stream());
+    }
+
+    let _ = (ctx, cols);
+    Err(Error::Unsupported(
+        "nn::ggml_ssm_conv_state requires CUDA backend".into(),
+    ))
+}
+
+/// Apply RoPE, NeoX RoPE, Qwen M-RoPE / IM-RoPE, or Vision RoPE via vendored `ggml-cuda` `rope`.
+pub fn ggml_rope_mrope(
+    ctx: &StepCtx,
+    src: &Tensor,
+    pos: &Tensor,
+    freq_factors: Option<&Tensor>,
+    dst: &mut Tensor,
+    params: &GgmlRopeParams,
+) -> Result<()> {
+    require_contiguous(src, "src")?;
+    require_contiguous(pos, "pos")?;
+    require_contiguous(dst, "dst")?;
+    if pos.dtype() != DType::I32 {
+        return Err(Error::Config(format!(
+            "nn::ggml_rope_mrope expects I32 pos, got {}",
+            pos.dtype()
+        )));
+    }
+    let src_type = GgmlType::from_dtype(src.dtype()).ok_or_else(|| {
+        Error::Unsupported(format!("nn::ggml_rope_mrope unsupported src dtype {}", src.dtype()))
+    })?;
+    let dst_type = GgmlType::from_dtype(dst.dtype()).ok_or_else(|| {
+        Error::Unsupported(format!("nn::ggml_rope_mrope unsupported dst dtype {}", dst.dtype()))
+    })?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let ff_va = match freq_factors {
+            Some(f) => {
+                require_contiguous(f, "freq_factors")?;
+                if f.dtype() != DType::F32 {
+                    return Err(Error::Config(
+                        "nn::ggml_rope_mrope freq_factors must be F32".into(),
+                    ));
+                }
+                Some(cuda.resolve_va(f)?)
+            }
+            None => None,
+        };
+        let launch = GgmlRopeLaunch {
+            src: cuda.resolve_va(src)?,
+            pos: cuda.resolve_va(pos)?,
+            freq_factors: ff_va,
+            row_indices: None,
+            dst: cuda.resolve_va(dst)?,
+            src_type: src_type.as_raw(),
+            dst_type: dst_type.as_raw(),
+            mode: params.mode as i32,
+            ne00: to_i32(params.ne00, "ne00")?,
+            ne01: to_i32(params.ne01, "ne01")?,
+            ne02: to_i32(params.ne02, "ne02")?,
+            ne03: to_i32(params.ne03, "ne03")?,
+            s01: to_i32(params.s01, "s01")?,
+            s02: to_i32(params.s02, "s02")?,
+            s03: to_i32(params.s03, "s03")?,
+            s1: to_i32(params.s1, "s1")?,
+            s2: to_i32(params.s2, "s2")?,
+            s3: to_i32(params.s3, "s3")?,
+            n_dims: to_i32(params.n_dims, "n_dims")?,
+            n_ctx_orig: to_i32(params.n_ctx_orig, "n_ctx_orig")?,
+            freq_base: params.freq_base,
+            freq_scale: params.freq_scale,
+            ext_factor: params.ext_factor,
+            attn_factor: params.attn_factor,
+            beta_fast: params.beta_fast,
+            beta_slow: params.beta_slow,
+            truncate: params.truncate,
+            sections: params.sections,
+            set_rows_stride: 0,
+            inplace: params.inplace,
+        };
+        return cuda.ops().ggml_rope(&launch, cuda.compute_stream());
+    }
+
+    let _ = (ctx, freq_factors, params, src_type, dst_type);
+    Err(Error::Unsupported(
+        "nn::ggml_rope_mrope requires CUDA backend".into(),
+    ))
+}
+
+/// Fused Top-K MoE router (`topk-moe`).
+///
+/// Note: upstream `topk-moe.cu` writes `ids_out` with row stride `n_experts` (`[n_rows, n_experts]`)
+/// and `weights_out` with shape `[n_rows, n_expert_used]`.
+pub fn ggml_topk_moe(
+    ctx: &StepCtx,
+    logits: &Tensor,
+    bias: Option<&Tensor>,
+    weights_out: &mut Tensor,
+    ids_out: &mut Tensor,
+    cfg: &GgmlTopkMoeConfig,
+) -> Result<()> {
+    require_contiguous(logits, "logits")?;
+    require_contiguous(weights_out, "weights_out")?;
+    require_contiguous(ids_out, "ids_out")?;
+    if logits.dtype() != DType::F32
+        || weights_out.dtype() != DType::F32
+        || ids_out.dtype() != DType::I32
+    {
+        return Err(Error::Config(
+            "nn::ggml_topk_moe expects F32 logits/weights_out and I32 ids_out".into(),
+        ));
+    }
+    if logits.numel() < cfg.n_rows * cfg.n_experts
+        || weights_out.numel() < cfg.n_rows * cfg.n_expert_used
+        || ids_out.numel() < cfg.n_rows * cfg.n_experts
+    {
+        return Err(Error::Config(
+            "nn::ggml_topk_moe buffer size smaller than required".into(),
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let bias_va = match bias {
+            Some(b) => {
+                require_contiguous(b, "bias")?;
+                if b.dtype() != DType::F32 {
+                    return Err(Error::Config("nn::ggml_topk_moe bias must be F32".into()));
+                }
+                Some(cuda.resolve_va(b)?)
+            }
+            None => None,
+        };
+        let launch = GgmlTopkMoeLaunch {
+            logits: cuda.resolve_va(logits)?,
+            bias: bias_va,
+            weights_out: cuda.resolve_va(weights_out)?,
+            ids_out: cuda.resolve_va(ids_out)?,
+            n_rows: to_i32(cfg.n_rows, "n_rows")?,
+            n_experts: to_i32(cfg.n_experts, "n_experts")?,
+            n_expert_used: to_i32(cfg.n_expert_used, "n_expert_used")?,
+            use_sigmoid: cfg.use_sigmoid,
+            use_sqrt_softplus: cfg.use_sqrt_softplus,
+            with_norm: cfg.with_norm,
+            delayed_softmax: cfg.delayed_softmax,
+            n_groups: cfg.n_groups,
+            n_group_used: cfg.n_group_used,
+            clamp_val: cfg.clamp_val,
+            norm_bias: cfg.norm_bias,
+            scale_val: cfg.scale_val,
+        };
+        return cuda.ops().ggml_topk_moe(&launch, cuda.compute_stream());
+    }
+
+    let _ = (ctx, bias);
+    Err(Error::Unsupported(
+        "nn::ggml_topk_moe requires CUDA backend".into(),
+    ))
+}
+
+/// Per-row bitonic FP32 argsort (`[nrows, ncols]` -> `I32 [nrows, ncols]`).
+pub fn ggml_argsort_f32(
+    ctx: &StepCtx,
+    x: &Tensor,
+    dst: &mut Tensor,
+    descending: bool,
+) -> Result<()> {
+    require_contiguous(x, "x")?;
+    require_contiguous(dst, "dst")?;
+    if x.dtype() != DType::F32 || dst.dtype() != DType::I32 {
+        return Err(Error::Config(
+            "nn::ggml_argsort_f32 expects F32 x and I32 dst".into(),
+        ));
+    }
+    if x.ndim() < 1 || x.numel() != dst.numel() {
+        return Err(Error::Config(format!(
+            "nn::ggml_argsort_f32 shape mismatch x={:?}, dst={:?}",
+            x.shape(),
+            dst.shape()
+        )));
+    }
+    let ncols = x.dim(-1)?;
+    let nrows = x.numel() / ncols.max(1);
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_argsort_f32(
+            cuda.resolve_va(x)?,
+            cuda.resolve_va(dst)?,
+            to_i32(ncols, "ncols")?,
+            to_i32(nrows, "nrows")?,
+            descending,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = (ctx, descending, ncols, nrows);
+    Err(Error::Unsupported(
+        "nn::ggml_argsort_f32 requires CUDA backend".into(),
+    ))
+}
+
+/// Quantized or dense embedding row gather (`get_rows`): gathers `ids.numel()` rows of width
+/// `ne00` from `table` (`table_type`) into contiguous `dst` (`F32`, `Fp16`, `Bf16`, or `I32`).
+pub fn ggml_get_rows(
+    ctx: &StepCtx,
+    table: &Tensor,
+    table_type: GgmlType,
+    ids: &Tensor,
+    dst: &mut Tensor,
+    ne00: usize,
+) -> Result<()> {
+    require_contiguous(table, "table")?;
+    require_contiguous(ids, "ids")?;
+    require_contiguous(dst, "dst")?;
+    if ids.dtype() != DType::I32 {
+        return Err(Error::Config(format!(
+            "nn::ggml_get_rows expects I32 ids, got {}",
+            ids.dtype()
+        )));
+    }
+    let dst_type = GgmlType::from_dtype(dst.dtype()).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "nn::ggml_get_rows unsupported dst dtype {}",
+            dst.dtype()
+        ))
+    })?;
+    let nb01 = table_type.row_bytes(ne00)?;
+    let n_ids = ids.numel();
+    let dst_row_bytes = ne00 * dst.dtype().byte_size();
+    if dst.numel() * dst.dtype().byte_size() < n_ids * dst_row_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_get_rows dst buffer too small for {n_ids} rows of width {ne00}"
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let table_bytes = table.numel() * table.dtype().byte_size();
+        return cuda.ops().ggml_get_rows(
+            cuda.resolve_va(table)?,
+            table_type.as_raw(),
+            cuda.resolve_va(ids)?,
+            cuda.resolve_va(dst)?,
+            dst_type.as_raw(),
+            to_i64(ne00, "ne00")?,
+            nb01,
+            table_bytes,
+            table_bytes,
+            to_i64(n_ids, "ne10")?,
+            1,
+            1,
+            4,
+            n_ids * 4,
+            n_ids * 4,
+            dst_row_bytes,
+            n_ids * dst_row_bytes,
+            n_ids * dst_row_bytes,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = (ctx, dst_type, nb01);
+    Err(Error::Unsupported(
+        "nn::ggml_get_rows requires CUDA backend".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ggml_type_discriminants_and_block_sizes_match_llama_b13235() {
+        assert_eq!(GgmlType::F32.as_raw(), 0);
+        assert_eq!(GgmlType::F16.as_raw(), 1);
+        assert_eq!(GgmlType::Q4_0.as_raw(), 2);
+        assert_eq!(GgmlType::Q4_1.as_raw(), 3);
+        assert_eq!(GgmlType::Q5_0.as_raw(), 6);
+        assert_eq!(GgmlType::Q5_1.as_raw(), 7);
+        assert_eq!(GgmlType::Q8_0.as_raw(), 8);
+        assert_eq!(GgmlType::Q8_1.as_raw(), 9);
+        assert_eq!(GgmlType::Q4K.as_raw(), 12);
+        assert_eq!(GgmlType::Q5K.as_raw(), 13);
+        assert_eq!(GgmlType::Q6K.as_raw(), 14);
+        assert_eq!(GgmlType::I32.as_raw(), 26);
+        assert_eq!(GgmlType::Bf16.as_raw(), 30);
+        assert_eq!(GgmlType::F8E4m3.as_raw(), 43);
+
+        assert_eq!(GgmlType::Q4K.row_bytes(4096).unwrap(), 16 * 144);
+        assert_eq!(GgmlType::Q5K.row_bytes(4096).unwrap(), 16 * 176);
+        assert_eq!(GgmlType::Q6K.row_bytes(4096).unwrap(), 16 * 210);
+        assert_eq!(GgmlType::Q8_0.row_bytes(4096).unwrap(), 128 * 34);
+        assert!(GgmlType::Q4K.row_bytes(300).is_err());
+        assert!(GgmlType::Q4K.row_bytes(0).is_err());
+
+        assert_eq!(GgmlType::padded_k(1), 512);
+        assert_eq!(GgmlType::padded_k(512), 512);
+        assert_eq!(GgmlType::padded_k(513), 1024);
+        assert_eq!(GgmlType::q8_1_row_bytes(512), 16 * 36);
+        assert_eq!(GgmlType::weight_tail_bytes(), 512);
+
+        for raw in [0, 1, 2, 3, 6, 7, 8, 9, 12, 13, 14, 26, 30, 43] {
+            let t = GgmlType::from_raw(raw).expect("known ggml_type");
+            assert_eq!(t.as_raw(), raw);
+        }
+        assert!(GgmlType::from_raw(4).is_none());
+        assert!(GgmlType::from_raw(44).is_none());
+    }
+
+    #[test]
+    fn fattn_vec_config_validation_rejects_illegal_shapes_and_d64_softcap() {
+        let mut cfg = GgmlFattnVecConfig {
+            head_dim: 128,
+            kv_type: GgmlType::F16,
+            n_q: 1,
+            n_head_q: 32,
+            n_head_kv: 8,
+            n_seqs: 1,
+            kv_capacity: 4096,
+            scale: 1.0 / 128.0_f32.sqrt(),
+            max_bias: 0.0,
+            logit_softcap: 0.0,
+            parallel_blocks: 0,
+        };
+        assert!(validate_fattn_vec_config(&cfg).is_ok());
+
+        // D=64 with logit_softcap must be rejected (matches NO_DEVICE_CODE guard).
+        cfg.head_dim = 64;
+        cfg.logit_softcap = 50.0;
+        assert!(validate_fattn_vec_config(&cfg).is_err());
+        cfg.logit_softcap = 0.0;
+        assert!(validate_fattn_vec_config(&cfg).is_ok());
+
+        // kv_capacity must be a multiple of 128.
+        cfg.kv_capacity = 100;
+        assert!(validate_fattn_vec_config(&cfg).is_err());
+
+        // Unsupported head_dim.
+        cfg.kv_capacity = 256;
+        cfg.head_dim = 96;
+        assert!(validate_fattn_vec_config(&cfg).is_err());
+
+        // Unsupported kv_type (Q4K is not a fattn-vec KV format).
+        cfg.head_dim = 128;
+        cfg.kv_type = GgmlType::Q4K;
+        assert!(validate_fattn_vec_config(&cfg).is_err());
+    }
+}
