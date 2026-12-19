@@ -26,6 +26,11 @@ on:
         type: boolean
         required: false
         default: false
+      allow_bootstrap:
+        description: "Explicitly authorize promoting a brand-new GPU SKU whose bench-judge verdict is BOOTSTRAP (no prior baseline)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +53,7 @@ jobs:
       TAG: ${{ inputs.tag }}
       JOURNEY_RUNS: ${{ inputs.journey_runs }}
       EVAL_RUNS: ${{ inputs.eval_runs }}
+      ALLOW_BOOTSTRAP: ${{ inputs.allow_bootstrap }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -207,8 +213,16 @@ jobs:
                 j_limit=$(jq -r '.max_regression_pct // 999' "$jf")
                 [ "$j_schema" = "cozy.bench-judge/1" ] \
                   || { echo "::error::bench-judge $jf unexpected schema '$j_schema'"; exit 1; }
-                [ "$j_passed" = "true" ] && { [ "$j_verdict" = "PASS" ] || [ "$j_verdict" = "BOOTSTRAP" ]; } \
+                [ "$j_passed" = "true" ] \
                   || { echo "::error::bench-judge $jf failed warm-perf gate (passed=$j_passed, verdict=$j_verdict)"; exit 1; }
+                if [ "$j_verdict" = "PASS" ]; then
+                  :
+                elif [ "$j_verdict" = "BOOTSTRAP" ] && [ "${ALLOW_BOOTSTRAP:-false}" = "true" ]; then
+                  echo "Allowing BOOTSTRAP bench-judge verdict for $jf (allow_bootstrap=true)"
+                else
+                  echo "::error::bench-judge $jf verdict '$j_verdict' rejected (promotion requires PASS; BOOTSTRAP requires explicit allow_bootstrap=true)"
+                  exit 1
+                fi
                 awk -v lim="$j_limit" 'BEGIN { if (lim <= 0 || lim > 10.0) exit 1 }' \
                   || { echo "::error::bench-judge $jf max_regression_pct=$j_limit exceeds allowed 10.0% bar"; exit 1; }
                 bench_judges_verified=$((bench_judges_verified + 1))

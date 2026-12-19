@@ -1695,6 +1695,10 @@ executor_sha256?: string,
  */
 engine_sha256?: string,
 /**
+ * Verified Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`).
+ */
+sidecar_schema_hash?: string | null,
+/**
  * `os/arch`.
  */
 platform: string,

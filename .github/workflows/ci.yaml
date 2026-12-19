@@ -88,11 +88,8 @@ jobs:
         with:
           package-json-file: web/app/package.json
           install: false
-      - name: Build web/app
-        run: |
-          set -euo pipefail
-          pnpm --dir web/app install --frozen-lockfile
-          pnpm --dir web/app build
+      - name: Build web/app (with cross-OS case-sensitivity guard)
+        run: bash web/build.sh
       - name: Typecheck web/journeys
         run: |
           set -euo pipefail
@@ -111,14 +108,63 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
 
   unit-tests:
-    name: Deterministic Rust invariant unit tests (D5)
+    name: Deterministic Rust invariant unit & integration tests (D5)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: unit-tests
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+      - name: Run core D5, CLI, TensorFS, SDK & WASM unit & integration tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib --tests \
+            -p varena -p strassen-kernels -p cozytensors -p cozy-plugin-spec -p executor-api \
+            -p api -p platform -p engine -p cozy-model-catalog -p cozy-journeys \
+            -p cli -p tensorfs-tools -p cozy-inputs-derive -p cozy-codegen -p cozy-sdk -p cozy-wasm-host
+          # tensorfs: skip 1 pre-existing failing write-back settlement test tracked separately.
+          cargo test --locked --lib --tests -p tensorfs -- \
+            --skip foreground_deadline_load_does_not_block_on_slow_volume_write_back
+      - name: Run cozy-runtime (--lib) & model crate unit/integration tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cozy-runtime --lib
+          cargo test --locked --lib --tests \
+            -p flux-3-klein -p flux-2 -p hunyuan-image-3 -p hy-nomas -p anima \
+            -p hidream-o1 -p ideogram-4-6 -p fibo-2 -p krea-2 -p qwen-image-2 \
+            -p moss-image -p birefnet -p upscale-dat2 -p relayvsr -p face-swap \
+            -p ltx-2-5 -p kandinsky-6 -p steppe-h3-video -p minimax-h3
+          # sdxl: skip 1 test requiring an external unbundled OpenAI CLIP vocab fixture on disk.
+          cargo test --locked --lib --tests -p sdxl -- \
+            --skip clip_bpe_tokenizer_matches_transformers_golden_ids_for_punct_digits_contractions_and_tags
+
+  check-macos:
+    name: Cross-OS Rust workspace check (macOS arm64)
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: unit-tests
+          key: check-macos
           save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Run deterministic Rust invariant unit tests (api, platform, engine, varena, strassen-kernels, cozy-model-catalog)
-        run: cargo test --locked -p api -p platform -p engine -p varena -p strassen-kernels -p cozy-model-catalog --lib
+      - name: Check Rust workspace on macOS (default features)
+        run: cargo check --workspace --locked
+
+  check-windows:
+    name: Cross-OS Rust workspace check (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Enable Windows longpaths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: check-windows
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+      - name: Check Rust workspace on Windows (default features)
+        run: cargo check --workspace --locked

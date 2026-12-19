@@ -190,6 +190,10 @@ fn changed(last: &v1::StatusFrame, next: &v1::StatusFrame) -> bool {
     moved || still(last) != still(next)
 }
 
+fn compiled_sidecar_schema_hash() -> String {
+    format!("0x{:016x}", strassen_kernels::abi::SIDECAR_SCHEMA_HASH)
+}
+
 pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
     let mut capabilities = vec![
         v1::node_cap::CARRIED_OBJECTS.into(),
@@ -215,6 +219,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
             executor_backend: crate::native_executor::status_executor_backend().into(),
             engine_sha256: identity.updates.engine_digest(),
             executor_sha256: identity.updates.engine_digest(),
+            sidecar_schema_hash: Some(compiled_sidecar_schema_hash()),
             ..Default::default()
         },
         boot_id: identity.authority.boot_id.clone(),
@@ -396,8 +401,12 @@ async fn pictured(
     actor: VerifiedActor,
 ) -> Result<v1::StatusFrame, Error> {
     blocking(runs, move |runs| {
-        let resident = runs.service.pool().map(|pool| pool.resident()).unwrap_or_default();
+        let pool = runs.service.pool();
+        let resident = pool.as_deref().map(|pool| pool.resident()).unwrap_or_default();
         let mut frame = picture(&identity, held, resident);
+        if let Some(hash) = pool.as_deref().map(|pool| pool.sidecar_schema_hash()) {
+            frame.node.sidecar_schema_hash = Some(hash);
+        }
         if let Some(vault) = runs.service.engine.sealed_vault() {
             frame.vault_scopes = vault.scope_statuses();
         }
@@ -638,5 +647,63 @@ mod tests {
         apply_remote_build_fields(&mut with_marker, || engine_sha.clone());
         assert_eq!(with_marker.engine_sha256, engine_sha);
         assert_eq!(with_marker.executor_sha256, engine_sha);
+    }
+
+    #[test]
+    fn hello_sidecar_schema_hash_surfaces_on_node_status_and_machine_show_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let config: crate::gpu_service::GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "" }))
+                .unwrap();
+        let config = config.checked().unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.path().join("gpu"), config, store).unwrap();
+
+        let expected = format!("0x{:016x}", strassen_kernels::abi::SIDECAR_SCHEMA_HASH);
+        // Idle fallback before any worker spawns must match compiled-in SIDECAR_SCHEMA_HASH.
+        assert_eq!(pool.observed_sidecar_schema_hash(), None);
+        assert_eq!(pool.sidecar_schema_hash(), expected);
+
+        // Live Strassen worker Hello overrides observed schema hash and flows into NodeStatus JSON.
+        let fake_bin = dir.path().join("cozy-bin");
+        fs::write(&fake_bin, b"stub").unwrap();
+        let native = crate::native_executor::NativeExecutor::StrassenMultiCall(fake_bin);
+        let hello = executor_api::Hello {
+            runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
+            option_b_worker: 1,
+            sidecar_schema_hash: Some(expected.clone()),
+            ..executor_api::Hello::default()
+        };
+        pool.record_strassen_hello(&native, &hello);
+        assert_eq!(
+            pool.observed_sidecar_schema_hash().as_deref(),
+            Some(expected.as_str())
+        );
+
+        let frame = v1::StatusFrame {
+            node: v1::NodeStatus {
+                phase: v1::NodePhase::Ready,
+                sidecar_schema_hash: Some(pool.sidecar_schema_hash()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let frame_json = serde_json::to_value(&frame).unwrap();
+        assert_eq!(frame_json["sidecar_schema_hash"], expected);
+
+        let machine_status = ::api::calcifer::MachineStatus {
+            node: frame.node.clone(),
+            ..Default::default()
+        };
+        let mut machine: ::api::calcifer::Machine = serde_json::from_value(serde_json::json!({
+            "name": "pod-1",
+            "kind": "rental",
+            "state": "ready",
+        }))
+        .unwrap();
+        machine.status = Some(machine_status);
+        let show_json = serde_json::to_value(&machine).unwrap();
+        assert_eq!(show_json["status"]["sidecar_schema_hash"], expected);
+        assert!(expected.starts_with("0x") && expected.len() == 18);
     }
 }

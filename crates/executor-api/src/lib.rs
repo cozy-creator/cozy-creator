@@ -1020,6 +1020,9 @@ pub struct Hello {
     /// `SuspendGang` / `YieldLenderVram` / `RestoreLender` / `ResumeGang`.
     #[serde(skip_serializing_if = "is_zero")]
     pub step_yield: u32,
+    /// Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`) expected/verified by this worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_schema_hash: Option<String>,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -1777,6 +1780,7 @@ mod tests {
                 worker_incarnation: 1,
                 nccl_version: 23203,
                 step_yield: 1,
+                sidecar_schema_hash: Some("0x0123456789abcdef".into()),
             },
             ..Frame::default()
         };
