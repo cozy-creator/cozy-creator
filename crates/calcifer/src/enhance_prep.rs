@@ -35,8 +35,7 @@ use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
-    rewrite::{self, PromptProfile, RewriteMention, RewriteRequest},
-    rewrite_native::{self, NativeOutputUnwrap},
+    rewrite::{self, NativeOutputUnwrap, PromptProfile, RewriteMention, RewriteRequest},
     rewrite_policy::{EnhancementChoice, ResolvedEnhancer},
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -601,7 +600,7 @@ async fn execute_prep_spec(
     };
 
     let empty_slots = std::collections::BTreeMap::new();
-    let native_plan = rewrite_native::resolve_rewriter_override(
+    let native_plan = rewrite::resolve_rewriter_override(
         rewriter_arg,
         &spec.request.tool,
         spec.resolved_tool.as_ref(),
@@ -745,7 +744,7 @@ async fn execute_prep_spec(
 
     let raw_output = vlm::complete_chat(&backend, chat_req).await?;
     let unwrapped =
-        rewrite_native::unwrap_native_output_with_aspect(&raw_output, unwrap_kind, &spec.image_sizes);
+        rewrite::unwrap_native_output_with_aspect(&raw_output, &unwrap_kind, &spec.image_sizes);
     let cleaned = vlm::strip_think_blocks(&unwrapped.text);
     let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&cleaned);
 

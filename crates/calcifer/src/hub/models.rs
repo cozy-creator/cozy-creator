@@ -1290,8 +1290,8 @@ pub(crate) async fn guides(
             }
             (
                 api::guides::LineageGuideRegistry {
-                    schema: api::guides::SCHEMA.to_owned(),
-                    version: api::guides::registry().version.clone(),
+                    schema: api::guides::PACKAGE_GUIDES_SCHEMA.to_owned(),
+                    version: api::guides::registry().version,
                     guides,
                 },
                 false,

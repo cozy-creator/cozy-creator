@@ -135,6 +135,7 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     thinking: Some(false),
                 },
                 recommended: None,
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },

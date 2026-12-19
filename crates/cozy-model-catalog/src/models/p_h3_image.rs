@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/p-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeRewriterSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
@@ -169,6 +169,7 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
                 }),
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },
@@ -288,7 +289,30 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec { model_ref: "prunaai/p-h3-image@0.2.1", temperature: 0.44999998807907104, max_tokens: 768, top_p: Some(0.8999999761581421), top_k: None, thinking: Some(false) }),
+        native_rewriter: Some(NativeRewriterSpec {
+            label: "P-H3-Image Upsampler",
+            description: "P-H3-Image native Qwen3.5-9B prompt upsampler",
+            model_ref: "prunaai/p-h3-image@0.2.1",
+            target: "qwen3.5/ask",
+            t2i_slots: &["expander"],
+            i2i_slots: &["expander"],
+            system_t2i: NativeSystemPrompt::Static(""),
+            system_i2i: NativeSystemPrompt::Static(""),
+            user_t2i: NativeUserFormat::Template {
+                template: "Aspect ratio: {aspect_ratio}\nRequest: {draft}",
+                default_aspect_ratio: Some("1:1"),
+            },
+            user_i2i: NativeUserFormat::MediaHeaderPrefix {
+                item_template: "<Picture {n}>: <__media__>",
+            },
+            temperature: 0.0,
+            max_tokens: 1024,
+            edit_max_tokens: Some(1536),
+            top_p: Some(1.0),
+            thinking: Some(true),
+            unwrap: NativeOutputUnwrapSpec::None,
+            ..NativeRewriterSpec::DEFAULT
+        }),
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,

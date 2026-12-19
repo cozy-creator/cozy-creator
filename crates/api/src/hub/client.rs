@@ -280,10 +280,8 @@ impl Client {
             .await
     }
 
-    /// Fetches official Cozy prompting guides from TensorHub (`GET /v1/guides`).
-    ///
-    /// Supports both `v0.50.0+` (`cozy.package.guides/1`, filtered by `?package=&family=`) and
-    /// `v0.49.x` (`cozy.lineage.guides/1`, filtered by `?lineage=&family=`).
+    /// Fetches official Cozy prompting guides from TensorHub (`GET /v1/guides`,
+    /// `cozy.package.guides/1`, filtered by `?package=&family=`).
     pub async fn lineage_guides(
         &self,
         lineage: Option<&str>,

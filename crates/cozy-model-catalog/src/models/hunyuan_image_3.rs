@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/hunyuan-image-3`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeRewriterSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXT_RESULT_JSON};
@@ -259,6 +259,7 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
                 }),
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },
@@ -366,7 +367,25 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec { model_ref: "tencent/hunyuan-image-3.0-instruct@0.1.0", temperature: 0.44999998807907104, max_tokens: 1024, top_p: Some(0.8999999761581421), top_k: None, thinking: Some(true) }),
+        native_rewriter: Some(NativeRewriterSpec {
+            label: "HunyuanImage 3.0 Think",
+            description: "HunyuanImage 3.0 native think & recaption",
+            model_ref: "tencent/hunyuan-image-3.0-instruct@0.1.0",
+            target: "hunyuan-image-3/think",
+            t2i_slots: &["model", "full"],
+            i2i_slots: &["model", "full"],
+            excluded_entrypoints: &["quantize", "think"],
+            system_t2i: NativeSystemPrompt::Static(""),
+            system_i2i: NativeSystemPrompt::Static(""),
+            user_t2i: NativeUserFormat::PlainDraft,
+            user_i2i: NativeUserFormat::PlainDraft,
+            temperature: 0.7,
+            max_tokens: 2048,
+            top_p: Some(0.95),
+            thinking: Some(true),
+            unwrap: NativeOutputUnwrapSpec::JsonField(&["recaption", "prompt"]),
+            ..NativeRewriterSpec::DEFAULT
+        }),
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,

@@ -358,6 +358,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 
+const SDXL_FIDELITY_RULES: &[&str] = &[
+    "SDXL prompt fidelity (mandatory): preserve every concrete foreground subject, held object/prop, action, and trigger token from the user's draft — never drop a requested prop or action (e.g. \"holding a glowing parcel\") in favor of generic camera/lighting filler. If the draft uses explicit SDXL emphasis weights such as `(phrase:1.2)` or `(tag:0.8)`, keep those exact parenthesized weighted expressions verbatim in the positive prompt.",
+];
+
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     PromptProfileSetSpec {
         set: "image",
@@ -396,6 +400,9 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "3:4", "4:3", "2:3", "3:2", "16:9", "9:16"],
                 }),
+                visual_traits_only: true,
+                extra_hard_rules: SDXL_FIDELITY_RULES,
+                ..PromptDialectSpec::DEFAULTS
             },
             PromptDialectSpec {
                 key: "illustrious",
@@ -431,6 +438,10 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"],
                 }),
+                visual_traits_only: true,
+                photoreal_variant_note: Some("CHECKPOINT VARIANT (Photoreal Illustrious):\nLead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens."),
+                extra_hard_rules: SDXL_FIDELITY_RULES,
+                ..PromptDialectSpec::DEFAULTS
             },
             PromptDialectSpec {
                 key: "noobai",
@@ -466,6 +477,9 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"],
                 }),
+                visual_traits_only: true,
+                extra_hard_rules: SDXL_FIDELITY_RULES,
+                ..PromptDialectSpec::DEFAULTS
             },
             PromptDialectSpec {
                 key: "photoreal",
@@ -501,6 +515,9 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["3:4", "2:3", "1:1", "4:3", "3:2", "16:9", "9:16"],
                 }),
+                visual_traits_only: true,
+                extra_hard_rules: SDXL_FIDELITY_RULES,
+                ..PromptDialectSpec::DEFAULTS
             },
             PromptDialectSpec {
                 key: "pony",
@@ -536,6 +553,11 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"],
                 }),
+                visual_traits_only: true,
+                photoreal_variant_note: Some("CHECKPOINT VARIANT (Photoreal Pony):\nBegin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens."),
+                stylized_variant_note: Some("CHECKPOINT VARIANT (Stylized / Anime Pony):\nBegin with `score_9, score_8_up, score_7_up` plus a stylized source tag (`source_anime`, `source_cartoon`, or `source_pony`), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens."),
+                extra_hard_rules: SDXL_FIDELITY_RULES,
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },

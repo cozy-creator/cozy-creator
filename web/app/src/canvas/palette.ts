@@ -1,7 +1,6 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { AUTO_TOOL, AUTO_TOOL_HINT, AUTO_TOOL_LABEL, autoToolForKind, isAutoEligibleKind, isAutoTool } from "./autoRoute"
 import { EDIT, TEXT_TOOL } from "./controls"
-import { FACE_IDENTITY_UI_ENABLED } from "./faceIdentity"
 import { madeHere, namesItsPackage } from "./shown"
 
 // A picture, a video or a sound comes in as a file dropped, or a tool that makes it; words come in as Text. There's no list of blank
@@ -48,7 +47,7 @@ export function operationOf(tool: Tool): Operation | null {
   if (tool.id === TEXT_TOOL.id) return "text"
   if (isAutoTool(tool.id)) return null
   if (madeHere(tool.id)) return null
-  if (!FACE_IDENTITY_UI_ENABLED && (FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id))) return null
+  if (FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) return null
   if (tool.makes === "text") return "llm"
   if (tool.makes !== "image" && tool.makes !== "video") return null
   if (/upscale|super.?resolution/.test(nameOf(tool))) return tool.makes === "image" ? "upscale_image" : "upscale_video"
@@ -62,7 +61,6 @@ const FACE_IDENTITY_TOOL = /^(?:_\/)?face-identity(?:\/|$)/i
 export const modelLabel = (tool: Tool) => {
   if (tool.id === EDIT) return "Video Timeline"
   if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
-  if ((FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) && tool.label) return tool.label
   const title = tool.package_title || tool.label
   if (operationOf(tool) !== "video" || !changes(tool) || !tool.label || title.toLowerCase().endsWith(tool.label.toLowerCase())) return title
   return namesItsPackage(tool) ? tool.label : `${title} ${tool.label}`
@@ -105,7 +103,7 @@ export function paletteEntries(tools: Tool[]): PaletteEntry[] {
 export function toolFitsNode(tool: Tool, asset: Pick<Asset, "kind">): boolean {
   if (tool.id === "text") return false
   if (isAutoTool(tool.id)) return isAutoEligibleKind(asset.kind)
-  if (!FACE_IDENTITY_UI_ENABLED && (FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id))) return false
+  if (FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) return false
   return (!madeHere(tool.id) || tool.id === EDIT) && tool.makes === asset.kind
 }
 

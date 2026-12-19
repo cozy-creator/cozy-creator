@@ -477,7 +477,7 @@ mod guide_tests {
         let mut list_json = Vec::new();
         assert_eq!(write_guide_request(true, "", &mut list_json), ExitCode::SUCCESS);
         let parsed_list: serde_json::Value = serde_json::from_slice(&list_json).unwrap();
-        assert_eq!(parsed_list["schema"], api::guides::SCHEMA);
+        assert_eq!(parsed_list["schema"], api::guides::PACKAGE_GUIDES_SCHEMA);
         assert_eq!(parsed_list["guides"].as_array().unwrap().len(), 19);
 
         // Single lineage output (including JSON schema hint on ideogram-4-6) and BrokenPipe safety.

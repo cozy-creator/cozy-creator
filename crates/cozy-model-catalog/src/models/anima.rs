@@ -199,6 +199,8 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["3:4", "2:3", "1:1", "4:3", "16:9", "9:16"],
                 }),
+                visual_traits_only: true,
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },

@@ -14,7 +14,7 @@ import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
-import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, faceRefKey, projectMediaCandidates } from "./faceIdentity"
+import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
@@ -530,11 +530,11 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
     selfAsset: view.asset,
     includeSelfVersion: !field.multiple,
   })
-  const heldKeys = new Set(held.map((one) => faceRefKey(one)))
+  const heldKeys = new Set(held.map((one) => mediaRefKey(one)))
   const togglePicked = (mention: string) => {
-    const key = faceRefKey(mention)
+    const key = mediaRefKey(mention)
     if (field.multiple && heldKeys.has(key)) {
-      write(held.filter((other) => faceRefKey(other) !== key))
+      write(held.filter((other) => mediaRefKey(other) !== key))
       return
     }
     take([mention])
@@ -608,7 +608,7 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
                     onClick={(event) => event.stopPropagation()}
                   >
                     {candidates.map((candidate) => {
-                      const selected = heldKeys.has(faceRefKey(candidate.mention))
+                      const selected = heldKeys.has(mediaRefKey(candidate.mention))
                       return (
                         <button
                           key={candidate.mention}
@@ -616,15 +616,15 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
                           role="option"
                           aria-selected={selected}
                           data-slot-option={candidate.mention}
-                          className={`face-id-picker-option canvas-control ${selected ? "selected" : ""}`}
+                          className={`slot-picker-option canvas-control ${selected ? "selected" : ""}`}
                           onClick={() => togglePicked(candidate.mention)}
                         >
-                          <span className="face-id-picker-thumb" aria-hidden="true">
+                          <span className="slot-picker-thumb" aria-hidden="true">
                             {candidate.sha256 ? <Thumb sha256={candidate.sha256} cardWidth={64} /> : <Icon name={pickerIcon} />}
                           </span>
-                          <span className="face-id-picker-name">{candidate.label}</span>
+                          <span className="slot-picker-name">{candidate.label}</span>
                           {selected && (
-                            <span className="face-id-picker-check" aria-hidden="true">
+                            <span className="slot-picker-check" aria-hidden="true">
                               <Icon name="check" />
                             </span>
                           )}

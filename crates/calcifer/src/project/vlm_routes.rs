@@ -32,8 +32,10 @@ use tokio::sync::watch;
 use super::{Doc, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    rewrite::{self, RewriteMention, RewriteMode, RewriteRequest, SplitStreamParser, StreamChunk},
-    rewrite_native::{self, NativeOutputUnwrap},
+    rewrite::{
+        self, NativeOutputUnwrap, RewriteMention, RewriteMode, RewriteRequest, SplitStreamParser,
+        StreamChunk,
+    },
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
@@ -1114,7 +1116,7 @@ pub(super) async fn rewrite_prompt(
             )),
         };
     }
-    let native_plan = rewrite_native::resolve_rewriter_override(
+    let native_plan = rewrite::resolve_rewriter_override(
         rewriter.as_deref(),
         &request.tool,
         resolved_tool.as_ref(),
@@ -1425,9 +1427,9 @@ fn rewrite_done(
     enhancer: &Enhancer,
     drafted: &Drafted,
 ) -> Result<Value, Value> {
-    let unwrapped = rewrite_native::unwrap_native_output_with_aspect(
+    let unwrapped = rewrite::unwrap_native_output_with_aspect(
         accumulated,
-        enhancer.unwrap_kind,
+        &enhancer.unwrap_kind,
         &drafted.image_sizes,
     );
     let cleaned = vlm::strip_think_blocks(&unwrapped.text);
@@ -2200,6 +2202,20 @@ mod tests {
             suggest_aspect_ratio: true,
             ..Drafted::default()
         };
+        let mm_unwrap = ::api::prompt_compiler::resolve_native_rewriter_config(
+            "minimax-h3-image",
+            None,
+            "generate",
+        )
+        .unwrap()
+        .unwrap;
+        let qwen_unwrap = ::api::prompt_compiler::resolve_native_rewriter_config(
+            "qwen-image-2",
+            None,
+            "image",
+        )
+        .unwrap()
+        .unwrap;
         let done_mm = rewrite_done(
             r#"{"expanded_caption":"A sunlit coastal cliff","aspect_ratio":"16:9"}"#,
             "minimax-h3-image",
@@ -2210,7 +2226,7 @@ mod tests {
                 id: "native".into(),
                 label: "MiniMax-H3-Image PE".into(),
                 checkpoint: String::new(),
-                unwrap_kind: NativeOutputUnwrap::JsonField(&["expanded_caption", "caption", "prompt"]),
+                unwrap_kind: mm_unwrap,
             },
             &suggest_drafted,
         )
@@ -2228,7 +2244,7 @@ mod tests {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
                 checkpoint: String::new(),
-                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+                unwrap_kind: qwen_unwrap.clone(),
             },
             &suggest_drafted,
         )
@@ -2254,7 +2270,7 @@ mod tests {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
                 checkpoint: String::new(),
-                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+                unwrap_kind: qwen_unwrap.clone(),
             },
             &follow_drafted,
         )
@@ -2278,7 +2294,7 @@ mod tests {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
                 checkpoint: String::new(),
-                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+                unwrap_kind: qwen_unwrap,
             },
             &follow_suppressed,
         )

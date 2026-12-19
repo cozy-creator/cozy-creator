@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/ideogram-4-6`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeRewriterSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSchemaSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
@@ -171,6 +171,55 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
 ];
 
+const IDEOGRAM_ELEM_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: &["type", "text", "desc", "color_palette"],
+    drop_keys: &["bbox"],
+    ..JsonPromptSchemaSpec::EMPTY
+};
+
+const IDEOGRAM_COMP_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: &["background", "elements"],
+    children: &[("elements", &IDEOGRAM_ELEM_JSON_SCHEMA)],
+    ..JsonPromptSchemaSpec::EMPTY
+};
+
+const IDEOGRAM_T2I_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: &[
+        "high_level_description",
+        "style_description",
+        "compositional_deconstruction",
+    ],
+    drop_keys: &["aspect_ratio"],
+    children: &[("compositional_deconstruction", &IDEOGRAM_COMP_JSON_SCHEMA)],
+    ..JsonPromptSchemaSpec::EMPTY
+};
+
+const IDEOGRAM_EDIT_ENTRY_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: &["type", "desc"],
+    drop_keys: &["bbox"],
+    ..JsonPromptSchemaSpec::EMPTY
+};
+
+const IDEOGRAM_EDIT_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: &[
+        "high_level_instruction",
+        "content_change_instructions",
+        "content_that_stay_the_same",
+        "style_change_instructions",
+        "style_that_stay_the_same",
+    ],
+    drop_keys: &["target_canvas", "aspect_ratio"],
+    children: &[
+        ("content_change_instructions", &IDEOGRAM_EDIT_ENTRY_JSON_SCHEMA),
+        ("content_that_stay_the_same", &IDEOGRAM_EDIT_ENTRY_JSON_SCHEMA),
+        ("style_change_instructions", &IDEOGRAM_EDIT_ENTRY_JSON_SCHEMA),
+        ("style_that_stay_the_same", &IDEOGRAM_EDIT_ENTRY_JSON_SCHEMA),
+    ],
+    wrap_key: Some("instruction_caption"),
+    wrap_trigger_key: Some("high_level_instruction"),
+    required_field: None,
+};
+
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     PromptProfileSetSpec {
         set: "image",
@@ -209,6 +258,11 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "2:3", "3:4", "4:5", "16:9", "9:16"],
                 }),
+                edit_mode_on_image_refs: true,
+                suggest_aspect_ratio_in_json: true,
+                json_schema: Some(&IDEOGRAM_T2I_JSON_SCHEMA),
+                edit_json_schema: Some(&IDEOGRAM_EDIT_JSON_SCHEMA),
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },
@@ -271,6 +325,40 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "snapback", reason: "The `snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place with automatic detail preservation." },
 ];
 
+/// Exact verbatim `text_to_image_caption` system prompt from Ideogram 4.6 `magic_prompt_lora/system_prompts.json`.
+const IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM: &str = concat!(
+    "You are a v4 JSON composer for image generation. Given a brief and an aspect ratio, emit a single bare minified JSON object with these top-level fields in this order:\n",
+    "\n",
+    "{\n",
+    "  \"aspect_ratio\": \"<W:H>\",\n",
+    "  \"high_level_description\": \"...\",\n",
+    "  \"compositional_deconstruction\": {\n",
+    "    \"background\": \"...\",\n",
+    "    \"elements\": [{\"type\": \"obj\"|\"text\", \"text\": \"...\"?, \"desc\": \"...\"}]\n",
+    "  }\n",
+    "}\n",
+    "\n",
+    "JSON only — no fences, no extra keys, no bbox field. If the input aspect ratio is a specific `X:Y`, echo it. If it is `auto`, pick one for the brief (default `1:1` when nothing argues for a specific frame; never emit `\"auto\"`). `background` is the scene shell plus atmospheric and ground-surface context; distinct subjects, products, signs, props, and figures live in `elements`. Single subject = single element. On-object text is its own `text` element. Translate, don't elaborate."
+);
+
+/// Exact verbatim `image_to_image` system prompt from Ideogram 4.6 `magic_prompt_lora/system_prompts.json`.
+const IDEOGRAM46_MAGIC_PROMPT_I2I_SYSTEM: &str = concat!(
+    "You are an image editing instruction assistant. Given one or more reference images — the\n",
+    "first is the image being edited — their aspect ratios, and a user's edit request, generate\n",
+    "the edit specification as a single JSON object. Emit \"target_canvas\" first, as one aspect\n",
+    "ratio string \"W:H\": two positive integers reduced to lowest terms, with width divided by\n",
+    "height between 1/6 and 6 inclusive. The user turn lists each reference's ratio in that form;\n",
+    "when the canvas is a reference's shape, copy that reference's listed ratio exactly, and only\n",
+    "clamp it to 1:6 or 6:1 if it lies outside the range; do not round it or replace it\n",
+    "with a more familiar ratio. Choose a ratio yourself only when the\n",
+    "requested shape comes from no reference. Then emit \"instruction_caption\" containing a\n",
+    "high_level_instruction string and four lists: content_change_instructions,\n",
+    "content_that_stay_the_same, style_change_instructions, and style_that_stay_the_same. Each\n",
+    "list element gives a type and a description. Never emit a bounding box or any coordinate\n",
+    "field; state position in words. Describe only the edit the request asks for; you cannot see\n",
+    "the edited result.\n"
+);
+
 /// Canonical specification for `_/ideogram-4-6`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/ideogram-4-6",
@@ -290,7 +378,33 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "json",
         edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec { model_ref: "ideogram-ai/ideogram-4.6-magic-prompt@0.1.0", temperature: 0.699999988079071, max_tokens: 2048, top_p: Some(0.8999999761581421), top_k: None, thinking: Some(false) }),
+        native_rewriter: Some(NativeRewriterSpec {
+            label: "Ideogram 4.6 Magic Prompt",
+            description: "Ideogram 4.6 native Qwen3-VL + Magic Prompt LoRA",
+            model_ref: "ideogram-ai/ideogram-4.6-magic-prompt@0.1.0",
+            target: "qwen3.5/ask",
+            t2i_slots: &["text_encoder"],
+            i2i_slots: &["text_encoder"],
+            lora_slot: Some("magic_prompt_lora"),
+            system_t2i: NativeSystemPrompt::Static(IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM),
+            system_i2i: NativeSystemPrompt::Static(IDEOGRAM46_MAGIC_PROMPT_I2I_SYSTEM),
+            user_t2i: NativeUserFormat::Template {
+                template: "Aspect ratio: {aspect_ratio}\nPrompt: {draft}",
+                default_aspect_ratio: Some("auto"),
+            },
+            user_i2i: NativeUserFormat::ReferenceAspectRatiosPrefix {
+                header: "REFERENCE IMAGE ASPECT RATIOS:\n",
+                item_template: "  image {n}: {ratio}",
+                separator: "\n\n",
+                body_template: "USER PROMPT:\n{draft}",
+            },
+            temperature: 0.7,
+            max_tokens: 4096,
+            top_p: Some(0.8),
+            thinking: Some(false),
+            unwrap: NativeOutputUnwrapSpec::None,
+            ..NativeRewriterSpec::DEFAULT
+        }),
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,

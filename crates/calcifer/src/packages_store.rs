@@ -7,7 +7,7 @@
 //!   - `module.wasm` (immutable; verified `\0asm` magic, `<= 32 MiB`, SHA-256 == `<sha256>`)
 //!   - `packages/<org>/<name>/`: per-package metadata isolated even when multiple packages share
 //!     identical `module.wasm` bytes:
-//!     - `interface.json` (validated `cozy.package.interface/1` JSON)
+//!     - `interface.json` (validated `cozy.package/1` JSON)
 //!     - `manifest.json` (package metadata)
 //!     - `signature.json` (optional publisher signature document)
 //!
@@ -112,7 +112,7 @@ impl InstalledWasm {
     /// Build a synthetic [`Card`] suitable for Calcifer binding and description.
     pub(crate) fn card(&self) -> Card {
         let interface = Interface::parse(&self.interface_doc)
-            .expect("InstalledWasm holds a validated cozy.package.interface/1 document");
+            .expect("InstalledWasm holds a validated cozy.package/1 document");
         Card::from_wasm(
             self.version.clone(),
             &self.summary,
@@ -167,7 +167,7 @@ impl InstalledWasm {
 
     /// Resolve a direct local `.wasm` file (`cozy run ./my-pkg.wasm[/fn]`), reading an optional
     /// sibling `<stem>.interface.json` or `interface.json`, or synthesizing a default
-    /// `cozy.package.interface/1` document if none is supplied alongside the `.wasm`.
+    /// `cozy.package/1` document if none is supplied alongside the `.wasm`.
     pub(crate) fn from_local_wasm_file(
         wasm_path: &Path,
         sibling_interface: Option<&Path>,
@@ -242,17 +242,16 @@ impl InstalledWasm {
 fn synthesize_local_wasm_interface(pkg_name: &str, entrypoint: &str) -> Value {
     let module = pkg_name.replace(['-', '.'], "_");
     serde_json::json!({
-        "format": "cozy.package.interface/1",
-        "application": format!("{module}:app"),
-        "entrypoints": [{
+        "format": "cozy.package/1",
+        "package": format!("local/{pkg_name}"),
+        "release": "0.0.0",
+        "functions": [{
             "name": entrypoint,
             "description": format!("Execute {entrypoint} in local .wasm package {pkg_name}"),
             "tool": { "label": pkg_name, "named": entrypoint },
             "accelerator": false,
-            "invocable": {
-                "module": module,
-                "export": entrypoint,
-            },
+            "module": module,
+            "export": entrypoint,
             "request": {
                 "fields": [
                     { "name": "prompt", "type": "str", "wire": "optional", "default": "" },
@@ -702,7 +701,7 @@ impl PackagesStore {
         })
     }
 
-    /// Read a local `cozy.package.interface/1` JSON file safely (never following symlinks, capped at 4 MiB).
+    /// Read a local `cozy.package/1` JSON file safely (never following symlinks, capped at 4 MiB).
     pub(crate) fn read_local_interface(path: &Path) -> Result<Value, Error> {
         check_not_symlink(path)?;
         let bytes = read_bounded_nofollow(path, MAX_META_BYTES).map_err(|e| match e.kind() {
@@ -1063,7 +1062,7 @@ fn validate_interface(doc: &Value) -> Result<Interface, Error> {
     Interface::parse(doc).map_err(|why| {
         Error::validation(
             "package_interface_invalid",
-            format!("Invalid cozy.package.interface/1 document: {why}"),
+            format!("Invalid cozy.package/1 document: {why}"),
         )
     })
 }
@@ -1197,12 +1196,15 @@ mod tests {
 
     fn sample_interface() -> Value {
         json!({
-            "format": "cozy.package.interface/1",
-            "application": "demo_filter:app",
-            "entrypoints": [{
+            "format": "cozy.package/1",
+            "package": "acme/demo-filter",
+            "release": "0.2.0",
+            "functions": [{
                 "name": "apply",
                 "tool": { "label": "Demo Filter", "named": "filter" },
                 "description": "Apply a demo Wasm image filter",
+                "module": "demo_filter",
+                "export": "apply",
                 "request": {
                     "fields": [
                         { "name": "prompt", "type": "str", "wire": "required" }
@@ -1212,10 +1214,6 @@ mod tests {
                     "fields": [
                         { "name": "image", "type": { "asset": "image" } }
                     ]
-                },
-                "invocable": {
-                    "module": "demo_filter",
-                    "export": "apply"
                 }
             }]
         })
@@ -1276,14 +1274,17 @@ mod tests {
         assert!(store.tools().is_empty());
     }
 
-    fn named_interface(app: &str, fn_name: &str, label: &str) -> Value {
+    fn named_interface(_app: &str, fn_name: &str, label: &str) -> Value {
         json!({
-            "format": "cozy.package.interface/1",
-            "application": app,
-            "entrypoints": [{
+            "format": "cozy.package/1",
+            "package": format!("acme/{fn_name}"),
+            "release": "0.1.0",
+            "functions": [{
                 "name": fn_name,
                 "tool": { "label": label, "named": fn_name },
                 "description": format!("Tool {label}"),
+                "module": fn_name,
+                "export": fn_name,
                 "request": {
                     "fields": [
                         { "name": "prompt", "type": "str", "wire": "required" }
@@ -1293,10 +1294,6 @@ mod tests {
                     "fields": [
                         { "name": "image", "type": { "asset": "image" } }
                     ]
-                },
-                "invocable": {
-                    "module": fn_name,
-                    "export": fn_name
                 }
             }]
         })

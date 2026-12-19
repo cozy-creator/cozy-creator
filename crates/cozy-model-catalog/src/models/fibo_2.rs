@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/fibo-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeRewriterSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSchemaSpec, JsonRequiredFieldSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
@@ -340,6 +340,37 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
 ];
 
+const FIBO_TOP_KEYS: &[&str] = &[
+    "short_description",
+    "objects",
+    "background_setting",
+    "lighting",
+    "aesthetics",
+    "photographic_characteristics",
+    "style_medium",
+    "text_render",
+    "context",
+    "artistic_style",
+    "edit_instruction",
+];
+
+const FIBO_T2I_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: FIBO_TOP_KEYS,
+    drop_keys: &["edit_instruction"],
+    ..JsonPromptSchemaSpec::EMPTY
+};
+
+const FIBO_EDIT_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
+    key_order: FIBO_TOP_KEYS,
+    required_field: Some(JsonRequiredFieldSpec {
+        field: "edit_instruction",
+        remove_alias: Some("reworded_prompt"),
+        fallback_keys: &["short_description", "background_setting"],
+        fallback_array_object: Some(("objects", "description")),
+    }),
+    ..JsonPromptSchemaSpec::EMPTY
+};
+
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     PromptProfileSetSpec {
         set: "image",
@@ -378,6 +409,10 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
                 }),
+                edit_mode_on_image_refs: true,
+                json_schema: Some(&FIBO_T2I_JSON_SCHEMA),
+                edit_json_schema: Some(&FIBO_EDIT_JSON_SCHEMA),
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },
@@ -532,7 +567,31 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "json",
         edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec { model_ref: "briaai/fibo-vlm@0.1.0", temperature: 0.20000000298023224, max_tokens: 4096, top_p: Some(0.8999999761581421), top_k: None, thinking: Some(false) }),
+        native_rewriter: Some(NativeRewriterSpec {
+            label: "Fibo-2 VLM",
+            description: "Bria Fibo-2 native JSON prompt expander",
+            model_ref: "briaai/fibo-vlm@0.1.0",
+            target: "qwen3.5/ask",
+            t2i_slots: &["upsampler"],
+            i2i_slots: &["edit_upsampler"],
+            system_t2i: NativeSystemPrompt::Static(""),
+            system_i2i: NativeSystemPrompt::Static(""),
+            user_t2i: NativeUserFormat::Template {
+                template: "<generate>\n{draft}",
+                default_aspect_ratio: None,
+            },
+            user_i2i: NativeUserFormat::Template {
+                template: "<edit>\nEditing instructions:\n{draft}",
+                default_aspect_ratio: None,
+            },
+            temperature: 0.2,
+            edit_temperature: Some(0.4),
+            max_tokens: 4096,
+            top_p: Some(0.9),
+            thinking: Some(false),
+            unwrap: NativeOutputUnwrapSpec::None,
+            ..NativeRewriterSpec::DEFAULT
+        }),
         supports_negative: true,
     },
     prompting_profiles: PROMPTING_PROFILES,

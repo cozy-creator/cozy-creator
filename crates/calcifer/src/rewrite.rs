@@ -1,10 +1,28 @@
 //! Declarative per-tool & per-checkpoint Prompt Profiles and Universal Live Prompt Rewriter
-//! (`#4406` Phase 1) plus shared asset auto-captioning prompts (`#4408` Phase 3).
+//! (`#4406` Phase 1, `cr-405` Wave 3) plus shared asset auto-captioning prompts (`#4408` Phase 3).
+//!
+//! All native rewriter plans, JSON canonicalization schemas, dialect behaviors, output unwrapping,
+//! and stream splitting are driven declaratively from [`cozy_plugin_spec::ModelSpec`] /
+//! `cozy.package/1` via [`api::prompt_compiler`] — zero hardcoded per-model switches.
 use std::collections::{BTreeMap, HashSet};
 
+use ::api::{
+    calcifer::tool::Tool,
+    error::{Error, Kind},
+    model_ref,
+    package_manifest::JsonPromptSchema,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::project::graph;
+
+pub(crate) use ::api::package_manifest::NativeOutputUnwrapConfig as NativeOutputUnwrap;
+pub(crate) use ::api::prompt_compiler::{
+    NativeRewriterPlan, SplitStreamParser, StreamChunk, clean_prompt_output,
+    normalize_recommended_aspect_ratio, parse_split_output_for_profile_id as parse_split_output_for_profile,
+    strip_leading_aspect_ratio, unwrap_native_output_with_aspect,
+};
 
 /// How aggressively the Live Rewriter transforms the user's draft prompt.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -80,7 +98,7 @@ pub(crate) struct RewriteRequest {
 }
 
 /// A declarative tool/checkpoint prompt engineering profile loaded directly from a package's
-/// `cozy.package/1` manifest (`xs-251`).
+/// `cozy.package/1` manifest (`xs-251`, `cr-405` Wave 3).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PromptProfile {
     /// Stable profile identifier returned to callers in the `done` SSE event.
@@ -89,10 +107,20 @@ pub(crate) struct PromptProfile {
     pub(crate) label: String,
     /// Whether this profile is tailored for in-place editing (`<edit:name>`).
     pub(crate) edit_mode: bool,
-    /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `fibo-2`).
+    /// Whether this profile emits structured JSON directly.
     pub(crate) json_output: bool,
-    /// Whether references are expanded into visual traits/Danbooru tags with no `<...>` tokens (SDXL, Anima).
+    /// Whether references are expanded into visual traits/tags with no `<...>` tokens.
     pub(crate) visual_traits_only: bool,
+    /// Whether auto-aspect-ratio suggestion is embedded in JSON (`"aspect_ratio": "W:H"`).
+    pub(crate) suggest_aspect_ratio_in_json: bool,
+    /// Optional checkpoint-variant guidance for photorealistic checkpoints.
+    pub(crate) photoreal_variant_note: Option<String>,
+    /// Optional checkpoint-variant guidance for stylized checkpoints.
+    pub(crate) stylized_variant_note: Option<String>,
+    /// Extra dialect-specific mandatory hard rules.
+    pub(crate) extra_hard_rules: Vec<String>,
+    /// Optional declarative JSON output canonicalization schema.
+    pub(crate) json_schema: Option<JsonPromptSchema>,
     /// Verbatim prompting rules loaded from the package manifest.
     pub(crate) rules: String,
     /// Optional reference-mode template (e.g. MiniMax-H3 6-section Ref2VA).
@@ -149,19 +177,24 @@ impl PromptProfile {
         } else {
             src.rewriter.max_tokens
         };
-        let visual_traits_only = matches!(
-            src.dialect.as_str(),
-            "danbooru" | "pony"
-        ) || matches!(
-            src.id.as_str(),
-            "sdxl" | "anima" | "dialect-pony" | "dialect-illustrious" | "dialect-noobai"
-        );
+        let visual_traits_only = src.visual_traits_only
+            || matches!(src.dialect.as_str(), "danbooru" | "pony");
+        let json_schema = if use_edit {
+            src.edit_json_schema.clone().or_else(|| src.json_schema.clone())
+        } else {
+            src.json_schema.clone()
+        };
         Self {
             id,
             label,
             edit_mode: use_edit,
             json_output: src.output == ::api::package_manifest::PromptOutput::Json,
             visual_traits_only,
+            suggest_aspect_ratio_in_json: src.suggest_aspect_ratio_in_json,
+            photoreal_variant_note: src.photoreal_variant_note.clone(),
+            stylized_variant_note: src.stylized_variant_note.clone(),
+            extra_hard_rules: src.extra_hard_rules.clone(),
+            json_schema,
             rules,
             ref_template: src.ref_template.clone(),
             t2v_template: src.t2v_template.clone(),
@@ -173,13 +206,27 @@ impl PromptProfile {
             thinking: src.rewriter.thinking,
         }
     }
-
 }
 
-fn fallback_manifest_profile(has_edit: bool) -> PromptProfile {
-    let flux2 = ::api::guides::resolve_profile_for_tool("flux-2/image", &[])
-        .expect("embedded flux-2 cozy.package/1 manifest defines prompting");
-    PromptProfile::from_manifest(&flux2, has_edit)
+fn fallback_manifest_dialect() -> ::api::package_manifest::PromptDialectProfile {
+    ::api::guides::resolve_profile_for_tool("flux-2/image", &[])
+        .expect("embedded flux-2 cozy.package/1 manifest defines prompting")
+}
+
+fn resolve_dialect_for_manifest(
+    iface: Option<&::api::interface::Interface>,
+    tool: &str,
+    model_tags: &[String],
+) -> ::api::package_manifest::PromptDialectProfile {
+    let (_, func) = parse_tool_parts(tool);
+    if let Some(iface) = iface {
+        let fn_opt = (!func.is_empty()).then_some(func.as_str());
+        if let Some(dialect) = ::api::guides::resolve_profile_from_interface(iface, fn_opt, model_tags) {
+            return dialect;
+        }
+    }
+    ::api::guides::resolve_profile_for_tool(tool, model_tags)
+        .unwrap_or_else(fallback_manifest_dialect)
 }
 
 fn model_ref_of(entry: &serde_json::Value) -> Option<String> {
@@ -253,16 +300,22 @@ pub(crate) fn model_key(tool: &str, models_field: Option<&serde_json::Value>) ->
     plain_tool.to_owned()
 }
 
-/// Best-effort fallback for whether `tool` declares a plain-text `negative_prompt` field when its
-/// package interface metadata is unavailable.
+/// Declarative fallback for whether `tool` declares a plain-text `negative_prompt` field when its
+/// package interface metadata is unavailable (reads directly from [`ModelSpec`], zero hardcoded switches).
 pub(crate) fn supports_negative_fallback(tool: &str) -> bool {
     let (pkg, func) = parse_tool_parts(tool);
-    match pkg.as_str() {
-        "sdxl" | "anima" | "moss-image" => !matches!(func.as_str(), "quantize" | "upscale"),
-        "kandinsky-6" => func.is_empty() || func == "generate",
-        "hidream-o1" | "flux.3-klein" | "flux-3-klein" | "krea-2" => func == "generate",
-        _ => false,
+    let Some(spec) = ::api::builtins::find(&pkg).map(|b| b.spec) else {
+        return false;
+    };
+    if spec.prompting.dialect == "json" {
+        return false;
     }
+    let ep = if func.is_empty() {
+        spec.entrypoints.iter().find(|e| !e.internal)
+    } else {
+        spec.entrypoint(&func)
+    };
+    ep.is_some_and(|e| e.fields.iter().any(|f| f.name == "negative_prompt"))
 }
 
 /// Generous runaway-safety token ceiling used when Qwen-4 thinking is enabled so `<think>`
@@ -354,6 +407,7 @@ pub(crate) fn lineage_for(
 
 /// Selects the declarative [`PromptProfile`] directly from a package's `cozy.package/1` manifest
 /// (`iface` when a release card is loaded, else Cozy's embedded manifest registry, `xs-251`).
+#[cfg(test)]
 pub(crate) fn profile_for_manifest(
     iface: Option<&::api::interface::Interface>,
     tool: &str,
@@ -362,20 +416,13 @@ pub(crate) fn profile_for_manifest(
 ) -> PromptProfile {
     let (_, func) = parse_tool_parts(tool);
     let effective_edit = has_edit || matches!(func.as_str(), "edit" | "retake");
-    if let Some(iface) = iface {
-        let fn_opt = (!func.is_empty()).then_some(func.as_str());
-        if let Some(dialect) = ::api::guides::resolve_profile_from_interface(iface, fn_opt, model_tags) {
-            return PromptProfile::from_manifest(&dialect, effective_edit);
-        }
-    }
-    if let Some(dialect) = ::api::guides::resolve_profile_for_tool(tool, model_tags) {
-        return PromptProfile::from_manifest(&dialect, effective_edit);
-    }
-    fallback_manifest_profile(effective_edit)
+    let dialect = resolve_dialect_for_manifest(iface, tool, model_tags);
+    PromptProfile::from_manifest(&dialect, effective_edit)
 }
 
 /// Selects the declarative [`PromptProfile`] for `(tool, _model, model_tags, has_edit)` from the
 /// single manifest source (`xs-251`).
+#[cfg(test)]
 pub(crate) fn profile_for(
     tool: &str,
     _model: Option<&str>,
@@ -1243,23 +1290,12 @@ pub(crate) fn build_messages_for_source(
         .filter(|d| !d.is_empty());
     let effective_tags = effective_model_tags(&req.model_tags, req.expert.as_ref());
 
-    let (pkg, _) = parse_tool_parts(&req.tool);
-    // Fibo 2.0, Ideogram 4.6, Qwen-Image 2.1, and MiniMax-H3-Image switch from T2I to their
-    // edit/reference profiles whenever image references are attached (`fibo-2-edit` adds
-    // `edit_instruction`; `ideogram-4-6-edit` emits `instruction_caption`; `qwen-image-2-edit`
-    // and `minimax-h3-image-edit` follow their official I2I/edit guides). Keep text/audio-only
-    // mentions on T2I.
+    let (_, func) = parse_tool_parts(&req.tool);
+    let base_dialect = resolve_dialect_for_manifest(iface, &req.tool, &effective_tags);
     let effective_edit = has_edit
-        || (matches!(
-            pkg.as_str(),
-            "fibo-2" | "ideogram-4-6" | "qwen-image-2" | "minimax-h3-image"
-        ) && has_image_refs);
-    let profile = profile_for_manifest(
-        iface,
-        &req.tool,
-        &effective_tags,
-        effective_edit,
-    );
+        || matches!(func.as_str(), "edit" | "retake")
+        || (base_dialect.edit_mode_on_image_refs && has_image_refs);
+    let profile = PromptProfile::from_manifest(&base_dialect, effective_edit);
     let is_photoreal = ::api::guides::is_photoreal_checkpoint(
         req.model.as_deref(),
         &effective_tags,
@@ -1299,20 +1335,14 @@ pub(crate) fn build_messages_for_source(
         }
     }
 
-    match (profile.id.as_str(), is_photoreal) {
-        ("dialect-pony", true) => system.push_str(
-            "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
-             Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
-        ),
-        ("dialect-pony", false) => system.push_str(
-            "\n\nCHECKPOINT VARIANT (Stylized / Anime Pony):\n\
-             Begin with `score_9, score_8_up, score_7_up` plus a stylized source tag (`source_anime`, `source_cartoon`, or `source_pony`), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens.",
-        ),
-        ("dialect-illustrious", true) => system.push_str(
-            "\n\nCHECKPOINT VARIANT (Photoreal Illustrious):\n\
-             Lead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens.",
-        ),
-        _ => {}
+    let variant_note = if is_photoreal {
+        profile.photoreal_variant_note.as_deref()
+    } else {
+        profile.stylized_variant_note.as_deref()
+    };
+    if let Some(note) = variant_note.filter(|s| !s.is_empty()) {
+        system.push_str("\n\n");
+        system.push_str(note);
     }
 
     if has_refs {
@@ -1365,9 +1395,7 @@ pub(crate) fn build_messages_for_source(
     {
         system.push_str(&format!("\nASPECT RATIO: {ratio}."));
     } else if req.suggest_aspect_ratio && !request_has_edit(req, enhanced) {
-        if profile.json_output
-            && matches!(profile.id.as_str(), "ideogram-4-6" | "ideogram-4-6-edit")
-        {
+        if profile.json_output && profile.suggest_aspect_ratio_in_json {
             system.push_str(
                 "\nASPECT RATIO: auto (unset). Include a top-level \"aspect_ratio\": \"W:H\" field in your JSON choosing the best frame for this scene (e.g. 16:9, 3:2, 4:3, 1:1, 3:4, 2:3, 9:16; default 1:1 when nothing argues for a specific frame).",
             );
@@ -1417,16 +1445,10 @@ pub(crate) fn build_messages_for_source(
     } else if has_image_refs {
         system.push_str("- Use only the target model's native reference notation where useful. Do not add project names or role prefixes.\n");
     }
-    if profile.id == "kandinsky-6" {
-        system.push_str("- Use only official `<S>spoken words<E>` tags for spoken dialogue.\n");
-    }
-    if matches!(
-        profile.id.as_str(),
-        "sdxl" | "dialect-pony" | "dialect-illustrious" | "dialect-noobai"
-    ) {
-        system.push_str(
-            "- SDXL prompt fidelity (mandatory): preserve every concrete foreground subject, held object/prop, action, and trigger token from the user's draft — never drop a requested prop or action (e.g. \"holding a glowing parcel\") in favor of generic camera/lighting filler. If the draft uses explicit SDXL emphasis weights such as `(phrase:1.2)` or `(tag:0.8)`, keep those exact parenthesized weighted expressions verbatim in the positive prompt.\n",
-        );
+    for rule in &profile.extra_hard_rules {
+        system.push_str("- ");
+        system.push_str(rule);
+        system.push('\n');
     }
     if let Some(base_label) = edit_target_label {
         system.push_str(&format!(
@@ -1481,10 +1503,9 @@ pub(crate) fn build_messages_for_source(
                 "- NEGATIVE guidance: start from `{neg}` and add any user-requested exclusions.\n"
             ));
         } else {
-            system.push_str(&format!(
-                "- NEGATIVE guidance: {}\n",
-                negative_prompt_guidance(&profile.id, &pkg, is_photoreal)
-            ));
+            system.push_str(
+                "- NEGATIVE guidance: start from `blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts` plus any user-requested exclusions from the draft.\n",
+            );
         }
         system.push_str(
             "- Output ONLY `POSITIVE:` and `NEGATIVE:` with no preamble, markdown, quotes, or code fences.",
@@ -1505,960 +1526,157 @@ pub(crate) fn build_messages_for_source(
     (system, user, profile)
 }
 
-fn negative_prompt_guidance(profile_id: &str, pkg: &str, is_photoreal: bool) -> String {
-    let lineage = match profile_id {
-        "dialect-pony" => "sdxl:pony-v6",
-        "dialect-illustrious" => "sdxl:illustrious",
-        "dialect-noobai" => "sdxl:noobai",
-        "sdxl" => "sdxl:photoreal",
-        "anima" => "anima",
-        "moss-image" | "moss-image-edit" => "moss-image",
-        "fibo-2" | "fibo-2-edit" => "fibo-2",
-        _ => pkg,
-    };
-    let base = ::api::guides::find(lineage)
-        .and_then(|g| g.prompting.default_negative_prompt.as_deref())
-        .unwrap_or(
-            "blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts",
-        );
-    match (profile_id, is_photoreal) {
-        ("dialect-pony", true) => format!(
-            "Put Pony V6 photoreal negative tags (`{base}, anime, cartoon, 3d render, plastic skin`) plus any user-requested exclusions converted to concise tags."
-        ),
-        ("dialect-pony", false) => format!(
-            "Put Pony V6 negative tags (`{base}, 3d, photo, realistic`) plus any user-requested exclusions converted to concise Danbooru negative tags."
-        ),
-        ("dialect-illustrious", true) => format!(
-            "Put Illustrious photoreal negative tags (`{base}, anime, cartoon, 3d render, plastic skin`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions."
-        ),
-        ("dialect-illustrious" | "dialect-noobai", _) => format!(
-            "Put Illustrious/NoobAI Danbooru negative tags (`{base}`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions converted to concise Danbooru negative tags."
-        ),
-        ("moss-image" | "moss-image-edit", _) => format!(
-            "Put concise MOSS-Image negative exclusions (`{base}`) plus any user-requested exclusions from the draft."
-        ),
-        _ => format!(
-            "Start from this model's recommended negative exclusions (`{base}`) plus any user-requested exclusions from the draft."
-        ),
-    }
-}
-
-const POSITIVE_HEADERS: &[&str] = &[
-    "positive prompt",
-    "rewritten prompt",
-    "enhanced prompt",
-    "positive",
-    "prompt",
-];
-
-const NEGATIVE_HEADERS: &[&str] = &["negative prompt", "negative"];
-
-const ASPECT_RATIO_HEADERS: &[&str] = &["aspect_ratio", "aspect ratio"];
-
-/// Extracts an optional leading `ASPECT_RATIO: W:H` metadata line emitted by Qwen-4 when
-/// `aspect_ratio` is unset, returning `(normalized_ratio, remaining_text)`.
-/// Even when the value is invalid (e.g. `"auto"`), the header line itself is stripped so it never
-/// pollutes the rewritten prompt.
-pub(crate) fn strip_leading_aspect_ratio(raw: &str) -> (Option<String>, String) {
-    let no_think = crate::vlm::strip_think_blocks(raw);
-    let trimmed = no_think.trim();
-    let body = strip_surrounding_fences(trimmed);
-    let (first_line, rest) = match body.find('\n') {
-        Some(nl) => (body[..nl].trim_end_matches('\r'), &body[nl + 1..]),
-        None => (body.trim_end_matches('\r'), ""),
-    };
-    if let Some(rem) = match_header_prefix(first_line, ASPECT_RATIO_HEADERS) {
-        let token = rem.split_whitespace().next().unwrap_or("");
-        let ratio = crate::rewrite_native::normalize_recommended_aspect_ratio(token);
-        return (ratio, rest.trim_start_matches(['\r', '\n']).to_owned());
-    }
-    (None, raw.to_owned())
-}
-
-/// Matches an accidental or protocol section header at the start of `line` (case-insensitive),
-/// returning the remaining text after the header on the same line.
-fn match_header_prefix<'a>(line: &'a str, headers: &[&str]) -> Option<&'a str> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // 1. Markdown heading (`#`, `##`, `###`, ...)
-    if trimmed.starts_with('#') {
-        let after_hashes = trimmed.trim_start_matches('#');
-        if after_hashes.starts_with(char::is_whitespace) {
-            let title = after_hashes.trim();
-            let title_no_bold = title
-                .strip_prefix("**")
-                .and_then(|s| s.strip_suffix("**"))
-                .unwrap_or(title)
-                .trim();
-            let title_clean = title_no_bold.trim_end_matches(':').trim();
-            if headers.iter().any(|h| title_clean.eq_ignore_ascii_case(h)) {
-                return Some("");
-            }
-        }
-        return None;
-    }
-
-    // 2. Bold prefix (`**Prompt:** ...`, `**Prompt**: ...`, or standalone `**Prompt**`)
-    if let Some(after_open) = trimmed.strip_prefix("**") {
-        let lower_open = after_open.to_ascii_lowercase();
-        for header in headers {
-            if lower_open.starts_with(header) {
-                let after_word = &after_open[header.len()..];
-                if let Some(after_colon) = after_word.strip_prefix(':') {
-                    let after_colon = after_colon.trim_start();
-                    if let Some(after_close) = after_colon.strip_prefix("**") {
-                        return Some(after_close.trim_start());
-                    }
-                }
-                if let Some(after_close) = after_word.strip_prefix("**") {
-                    if let Some(after_colon) = after_close.strip_prefix(':') {
-                        return Some(after_colon.trim_start());
-                    }
-                    if after_close.trim().is_empty() {
-                        return Some("");
-                    }
-                }
-            }
-        }
-        return None;
-    }
-
-    // 3. Plain label (`POSITIVE:`, `Prompt:`, `Negative prompt: ...`) — requires `:`
-    let lower = trimmed.to_ascii_lowercase();
-    for header in headers {
-        if lower.starts_with(header) {
-            let after_word = &trimmed[header.len()..];
-            if let Some(after_colon) = after_word.strip_prefix(':') {
-                return Some(after_colon.trim_start());
-            }
-        }
-    }
-
-    None
-}
-
-fn could_be_header_prefix(s: &str, headers: &[&str], allow_fence: bool) -> bool {
-    let trimmed = s.trim_start();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed.len() > 36 {
-        return false;
-    }
-    if allow_fence && trimmed.starts_with('`') {
-        return trimmed.len() <= 16;
-    }
-    if trimmed.starts_with('#') {
-        return trimmed.len() <= 32;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "*" || lower == "**" {
-        return true;
-    }
-    if let Some(after_stars) = lower.strip_prefix("**") {
-        return headers.iter().any(|h| {
-            let colon_inside = format!("{h}:**");
-            let colon_outside = format!("{h}**:");
-            colon_inside.starts_with(after_stars) || colon_outside.starts_with(after_stars)
-        });
-    }
-    headers
-        .iter()
-        .any(|h| format!("{h}:").starts_with(&lower))
-}
-
-fn strip_surrounding_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let Some(after_open) = trimmed.strip_prefix("```") else {
-        return trimmed;
-    };
-    let body = match after_open.find('\n') {
-        Some(nl) => &after_open[nl + 1..],
-        None => {
-            let trimmed_open = after_open.trim_start();
-            trimmed_open
-                .split_once(char::is_whitespace)
-                .and_then(|(tag, rest)| {
-                    matches!(
-                        tag.to_ascii_lowercase().as_str(),
-                        "json" | "text" | "txt" | "markdown" | "md" | "yaml" | "yml"
-                    )
-                    .then_some(rest)
-                })
-                .unwrap_or(trimmed_open)
-        }
-    };
-    let body = body.trim();
-    body.strip_suffix("```").map_or(body, str::trim)
-}
-
-const FIBO_TOP_KEYS: &[&str] = &[
-    "short_description",
-    "objects",
-    "background_setting",
-    "lighting",
-    "aesthetics",
-    "photographic_characteristics",
-    "style_medium",
-    "text_render",
-    "context",
-    "artistic_style",
-    "edit_instruction",
-];
-
-struct JsonKeySpec {
-    order: &'static [&'static str],
-    drop: &'static [&'static str],
-    children: &'static [(&'static str, &'static JsonKeySpec)],
-}
-
-const IDEOGRAM_ELEM_SPEC: JsonKeySpec = JsonKeySpec {
-    order: &["type", "text", "desc", "color_palette"],
-    drop: &["bbox"],
-    children: &[],
-};
-const IDEOGRAM_COMP_SPEC: JsonKeySpec = JsonKeySpec {
-    order: &["background", "elements"],
-    drop: &[],
-    children: &[("elements", &IDEOGRAM_ELEM_SPEC)],
-};
-const IDEOGRAM_T2I_SPEC: JsonKeySpec = JsonKeySpec {
-    order: &[
-        "high_level_description",
-        "style_description",
-        "compositional_deconstruction",
-    ],
-    drop: &["aspect_ratio"],
-    children: &[("compositional_deconstruction", &IDEOGRAM_COMP_SPEC)],
-};
-const IDEOGRAM_EDIT_ENTRY_SPEC: JsonKeySpec = JsonKeySpec {
-    order: &["type", "desc"],
-    drop: &["bbox"],
-    children: &[],
-};
-const IDEOGRAM_EDIT_SPEC: JsonKeySpec = JsonKeySpec {
-    order: &[
-        "high_level_instruction",
-        "content_change_instructions",
-        "content_that_stay_the_same",
-        "style_change_instructions",
-        "style_that_stay_the_same",
-    ],
-    drop: &["target_canvas", "aspect_ratio"],
-    children: &[
-        ("content_change_instructions", &IDEOGRAM_EDIT_ENTRY_SPEC),
-        ("content_that_stay_the_same", &IDEOGRAM_EDIT_ENTRY_SPEC),
-        ("style_change_instructions", &IDEOGRAM_EDIT_ENTRY_SPEC),
-        ("style_that_stay_the_same", &IDEOGRAM_EDIT_ENTRY_SPEC),
-    ],
-};
-const FIBO_T2I_SPEC: JsonKeySpec = JsonKeySpec {
-    order: FIBO_TOP_KEYS,
-    drop: &["edit_instruction"],
-    children: &[],
-};
-const FIBO_EDIT_SPEC: JsonKeySpec = JsonKeySpec {
-    order: FIBO_TOP_KEYS,
-    drop: &[],
-    children: &[],
-};
-
-struct OrderedJson<'a>(&'a serde_json::Value, &'static JsonKeySpec);
-
-impl Serialize for OrderedJson<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{SerializeMap, SerializeSeq};
-        match self.0 {
-            serde_json::Value::Object(map) => {
-                let mut m = serializer.serialize_map(None)?;
-                let mut emit = |k: &str, val: &serde_json::Value| -> Result<(), S::Error> {
-                    if self.1.drop.iter().any(|&d| d == k) {
-                        return Ok(());
-                    }
-                    match self.1.children.iter().find(|&&(ck, _)| ck == k) {
-                        Some(&(_, child)) => m.serialize_entry(k, &OrderedJson(val, child)),
-                        None => m.serialize_entry(k, val),
-                    }
-                };
-                for &k in self.1.order {
-                    if let Some(val) = map.get(k) {
-                        emit(k, val)?;
-                    }
-                }
-                for (k, val) in map {
-                    if !self.1.order.iter().any(|&o| o == k.as_str()) {
-                        emit(k, val)?;
-                    }
-                }
-                m.end()
-            }
-            serde_json::Value::Array(items) => {
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    if item.is_object() {
-                        seq.serialize_element(&OrderedJson(item, self.1))?;
-                    } else {
-                        seq.serialize_element(item)?;
-                    }
-                }
-                seq.end()
-            }
-            other => other.serialize(serializer),
-        }
-    }
-}
-
-fn non_empty_str(val: Option<&serde_json::Value>) -> Option<String> {
-    val.and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-/// Emits a validated JSON object compactly, preserving Ideogram 4.6 (T2I or `instruction_caption`
-/// edit) or Fibo 2.0 (T2I or `edit_instruction` edit) canonical key order while dropping
-/// Ideogram-forbidden `aspect_ratio`, `target_canvas`, and element `bbox` fields.
-fn compact_canonical_json_object(
-    mut map: serde_json::Map<String, serde_json::Value>,
-    profile_id: Option<&str>,
+/// Translates Cozy mention tokens into positional `<imageN>` labels (sharing
+/// `ordered_image_refs_with_slots` with Calcifer's binder/enhancer ordering) for native rewriters
+/// that declare [`::api::cozy_plugin_spec::NativeMentionStyle::AngleImageTag`].
+fn replace_angle_image_mentions(
+    draft_prompt: &str,
+    mentions: &[RewriteMention],
+    image_slots: &BTreeMap<String, usize>,
 ) -> String {
-    if let Some(ic_val) = map.get("instruction_caption").filter(|v| v.is_object()) {
-        let inner =
-            serde_json::to_string(&OrderedJson(ic_val, &IDEOGRAM_EDIT_SPEC)).unwrap_or_default();
-        return format!("{{\"instruction_caption\":{inner}}}");
+    if mentions.is_empty() {
+        return draft_prompt.trim().to_owned();
     }
-    if profile_id == Some("ideogram-4-6-edit") && map.contains_key("high_level_instruction") {
-        let wrapped = serde_json::Value::Object(map);
-        let inner =
-            serde_json::to_string(&OrderedJson(&wrapped, &IDEOGRAM_EDIT_SPEC)).unwrap_or_default();
-        return format!("{{\"instruction_caption\":{inner}}}");
-    }
+    let (_images, key_to_idx) = ordered_image_refs_with_slots(mentions, image_slots);
+    graph::mentions_replaced(draft_prompt, &mut |inner| {
+        let key = match graph::mention(inner) {
+            Some(parsed) => parsed
+                .spelled(&graph::name_key(parsed.name))
+                .to_ascii_lowercase(),
+            None => {
+                let (_, stripped) = graph::strip_role(inner);
+                let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                if key_to_idx.contains_key(&normalized) {
+                    normalized
+                } else {
+                    return None;
+                }
+            }
+        };
+        if let Some(&i) = key_to_idx.get(&key) {
+            return Some(format!("<image{}>", i + 1));
+        }
+        let m = mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
+        if m.kind == "unknown" {
+            return None;
+        }
+        Some(m.key.clone())
+    })
+    .trim()
+    .to_owned()
+}
 
-    if profile_id == Some("ideogram-4-6")
-        || map.contains_key("high_level_description")
-        || map.contains_key("compositional_deconstruction")
-    {
-        let val = serde_json::Value::Object(map);
-        return serde_json::to_string(&OrderedJson(&val, &IDEOGRAM_T2I_SPEC)).unwrap_or_default();
-    }
+/// Resolves an optional `rewriter` override (`None` / `"auto"` -> native when declared else Qwen-4,
+/// `"native"` -> declarative `ModelSpec` / `cozy.package/1` native plan, or explicit model ref).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_rewriter_override(
+    rewriter: Option<&str>,
+    tool: &str,
+    resolved_tool: Option<&Tool>,
+    asset_models: Option<&Value>,
+    draft_prompt: &str,
+    mentions: &[RewriteMention],
+    image_slots: &BTreeMap<String, usize>,
+    image_count: usize,
+    image_sizes: &[Option<(u32, u32)>],
+    aspect_ratio: Option<&str>,
+    default_system: &str,
+    default_user: &str,
+    default_profile: &PromptProfile,
+    default_max_tokens: u32,
+    default_supports_negative: bool,
+) -> Result<Option<NativeRewriterPlan>, Error> {
+    use crate::rewrite_policy::{EnhancementChoice, ResolvedEnhancer};
 
-    if matches!(profile_id, Some("fibo-2" | "fibo-2-edit")) || map.contains_key("short_description")
-    {
-        if profile_id == Some("fibo-2-edit") && non_empty_str(map.get("edit_instruction")).is_none()
-        {
-            let fallback = non_empty_str(map.remove("reworded_prompt").as_ref())
-                .or_else(|| non_empty_str(map.get("short_description")))
-                .or_else(|| non_empty_str(map.get("background_setting")))
-                .or_else(|| {
-                    non_empty_str(
-                        map.get("objects")
-                            .and_then(serde_json::Value::as_array)
-                            .and_then(|arr| arr.first())
-                            .and_then(|obj| obj.get("description")),
-                    )
-                });
-            let Some(inst) = fallback else {
-                // Never emit a valid JSON object lacking `edit_instruction` on `fibo-2-edit`,
-                // which `fibo2_app.rs` would reject as a config error.
-                return String::new();
+    let choice = EnhancementChoice::parse(rewriter, false)?;
+    let resolved = crate::rewrite_policy::resolve_enhancer(&choice, tool, resolved_tool, Some(true))?;
+    let builtin_tool = ::api::builtins::tool_of(tool);
+    let (pkg, entrypoint) = parse_tool_parts(tool);
+
+    let native_meta = match resolved {
+        ResolvedEnhancer::Disabled => {
+            return Err(Error::new(
+                Kind::Validation,
+                "rewriter_disabled",
+                "Prompt enhancement is turned off for this box.",
+            ));
+        }
+        ResolvedEnhancer::Ineligible | ResolvedEnhancer::Qwen4 => return Ok(None),
+        ResolvedEnhancer::Explicit(raw) => {
+            let (base, _) = model_ref::components(&raw);
+            let lower = base.to_ascii_lowercase();
+            let is_qwen4 = lower.contains("qwen4") || lower.contains("qwen-4");
+            let target = if is_qwen4 {
+                "qwen4/ask"
+            } else {
+                "qwen3.5/ask"
             };
-            map.insert("edit_instruction".into(), serde_json::Value::String(inst));
+            let thinking = if is_qwen4 {
+                thinking_enabled_for(default_profile)
+            } else {
+                false
+            };
+            let max_tokens = if thinking {
+                default_max_tokens.max(THINKING_MAX_TOKENS_FLOOR)
+            } else {
+                default_max_tokens
+            };
+            return Ok(Some(NativeRewriterPlan {
+                rewriter_id: raw.clone(),
+                rewriter_label: raw.clone(),
+                target: target.to_owned(),
+                checkpoint: raw,
+                loras: Vec::new(),
+                system: default_system.to_owned(),
+                user: default_user.to_owned(),
+                thinking,
+                temperature: default_profile.temperature,
+                top_p: default_profile.top_p,
+                top_k: None,
+                presence_penalty: None,
+                max_tokens,
+                stop: Vec::new(),
+                supports_negative: default_supports_negative,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }));
         }
-        let spec = if profile_id == Some("fibo-2") {
-            &FIBO_T2I_SPEC
-        } else {
-            &FIBO_EDIT_SPEC
-        };
-        let val = serde_json::Value::Object(map);
-        return serde_json::to_string(&OrderedJson(&val, spec)).unwrap_or_default();
-    }
+        ResolvedEnhancer::Native(meta) => meta,
+    };
 
-    serde_json::to_string(&map).unwrap_or_default()
+    let config = ::api::prompt_compiler::resolve_native_rewriter_config(&pkg, None, &entrypoint);
+    let uniform_draft = replace_cozy_mentions(draft_prompt, mentions, image_slots);
+    let angle_tag_draft = replace_angle_image_mentions(draft_prompt, mentions, image_slots);
+    let inputs = ::api::prompt_compiler::NativePlanInputs {
+        tool,
+        pkg: &pkg,
+        entrypoint: &entrypoint,
+        native_meta: &native_meta,
+        resolved_tool,
+        builtin_tool: builtin_tool.as_ref(),
+        asset_models,
+        uniform_draft: &uniform_draft,
+        angle_tag_draft: &angle_tag_draft,
+        image_count,
+        image_sizes,
+        aspect_ratio,
+        default_system,
+        default_user,
+        default_temperature: default_profile.temperature,
+        default_max_tokens,
+        default_supports_negative,
+    };
+    let plan = ::api::prompt_compiler::compile_native_plan(config.as_ref(), &inputs)?;
+    Ok(Some(plan))
 }
 
-/// Repairs a JSON object candidate that failed `serde_json::from_str` solely because 1-2
-/// closing delimiters (`]` / `}`) were omitted at EOF after a clean token (e.g. an Ideogram 4.6
-/// response ending `"}]}` instead of `"}]}}`). Returns `None` on mid-string truncation,
-/// mismatched delimiters, incomplete trailing opener/separator, depth > 2, or anything that still
-/// fails strict `serde_json::Value::Object` parsing.
-fn try_repair_unclosed_json_object(
-    candidate: &str,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let trimmed = candidate.trim();
-    if !trimmed.starts_with('{') || trimmed.ends_with(['{', '[', ',', ':']) {
-        return None;
-    }
-    let mut in_string = false;
-    let mut escape = false;
-    let mut expected_closers: Vec<char> = Vec::new();
-    for ch in trimmed.chars() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else {
-            match ch {
-                '"' => in_string = true,
-                '{' => expected_closers.push('}'),
-                '[' => expected_closers.push(']'),
-                '}' | ']' => {
-                    if expected_closers.pop() != Some(ch) {
-                        return None;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if in_string || expected_closers.is_empty() || expected_closers.len() > 2 {
-        return None;
-    }
-    let mut repaired = String::with_capacity(trimmed.len() + expected_closers.len());
-    repaired.push_str(trimmed);
-    while let Some(closer) = expected_closers.pop() {
-        repaired.push(closer);
-    }
-    match serde_json::from_str::<serde_json::Value>(&repaired) {
-        Ok(serde_json::Value::Object(map)) => Some(map),
-        _ => None,
-    }
-}
-
-fn parse_json_object(s: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-    match serde_json::from_str::<serde_json::Value>(s) {
-        Ok(serde_json::Value::Object(map)) => Some(map),
-        _ => None,
-    }
-}
-
-fn try_compact_json_prompt(
-    text: &str,
-    profile_id: Option<&str>,
-    allow_extract: bool,
-) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.starts_with('{')
-        && let Some(map) =
-            parse_json_object(trimmed).or_else(|| try_repair_unclosed_json_object(trimmed))
-    {
-        return Some(compact_canonical_json_object(map, profile_id));
-    }
-    if allow_extract && let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}')
-            && start < end
-            && let Some(map) = parse_json_object(&trimmed[start..=end])
-        {
-            return Some(compact_canonical_json_object(map, profile_id));
-        }
-        if start > 0 {
-            let tail = trimmed[start..].trim_end();
-            let tail = tail.strip_suffix("```").map_or(tail, str::trim_end);
-            if let Some(map) = try_repair_unclosed_json_object(tail) {
-                return Some(compact_canonical_json_object(map, profile_id));
-            }
-        }
-    }
-    None
-}
-
-fn profile_expects_json(profile_id: Option<&str>) -> bool {
-    matches!(
-        profile_id,
-        Some("ideogram-4-6" | "ideogram-4-6-edit" | "fibo-2" | "fibo-2-edit")
-    )
-}
-
-fn profile_is_single_block_tags(profile_id: Option<&str>) -> bool {
-    matches!(
-        profile_id,
-        Some("dialect-pony" | "dialect-illustrious" | "dialect-noobai" | "sdxl" | "anima")
-    )
-}
-
-/// Clips a single-block prompt (`NEGATIVE:` exclusions or tag-dialect / compact SDXL positive
-/// lines) at the first blank line or markdown heading (`# ...`) after non-empty content,
-/// stripping post-EOS chat or markdown drift while keeping the clean tag line intact.
-fn clip_at_blank_or_heading(text: &str) -> String {
-    let mut end = 0usize;
-    let mut seen_content = false;
-    let mut offset = 0usize;
-    for line in text.split('\n') {
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line_no_cr.trim();
-        if trimmed.is_empty() {
-            if seen_content {
-                break;
-            }
-        } else if seen_content && trimmed.starts_with('#') {
-            break;
-        } else {
-            seen_content = true;
-            end = offset + line_no_cr.len();
-        }
-        offset = (offset + line.len() + 1).min(text.len());
-    }
-    if !seen_content {
-        return String::new();
-    }
-    text[..end].trim().to_owned()
-}
-
-/// Strips outer matching `"` or `'` quotes only when they wrap the entire text cleanly
-/// (preserving internal quoted typography such as `"OPEN" ... "CLOSED"`).
-fn strip_outer_quotes(text: &str) -> &str {
-    let trimmed = text.trim();
-    for quote in ['"', '\''] {
-        if let Some(inner) = trimmed
-            .strip_prefix(quote)
-            .and_then(|s| s.strip_suffix(quote))
-            && !inner.contains(quote)
-        {
-            return inner.trim();
-        }
-    }
-    trimmed
-}
-
-fn strip_leading_headers<'a>(mut text: &'a str, headers: &[&str]) -> &'a str {
-    loop {
-        let trimmed = text.trim_start();
-        let (first_line, rest) = match trimmed.find('\n') {
-            Some(nl) => (&trimmed[..nl], Some(&trimmed[nl + 1..])),
-            None => (trimmed, None),
-        };
-        if let Some(rem) = match_header_prefix(first_line, headers) {
-            if rem.is_empty() {
-                text = rest.unwrap_or("");
-                continue;
-            }
-            // Strip only the matched header prefix from the first line while keeping the rest.
-            let offset = first_line.len() - rem.len();
-            text = &trimmed[offset..];
-            continue;
-        }
-        return trimmed;
-    }
-}
-
-fn clean_section_output_with_profile(
-    raw: &str,
-    headers: &[&str],
-    profile_id: Option<&str>,
-) -> String {
-    let no_think = crate::vlm::strip_think_blocks(raw);
-    let allow_extract = profile_expects_json(profile_id);
-    let mut current = no_think.as_str().trim();
-    for _ in 0..4 {
-        let unfenced = strip_surrounding_fences(current);
-        if unfenced.starts_with('{') {
-            return try_compact_json_prompt(unfenced, profile_id, allow_extract)
-                .unwrap_or_else(|| unfenced.to_owned());
-        }
-        let next = strip_outer_quotes(strip_leading_headers(unfenced, headers));
-        if next == current {
-            break;
-        }
-        current = next;
-    }
-
-    if allow_extract && let Some(compact) = try_compact_json_prompt(current, profile_id, true) {
-        return compact;
-    }
-
-    let cleaned = current.trim();
-    if profile_is_single_block_tags(profile_id) {
-        clip_at_blank_or_heading(cleaned)
-    } else {
-        cleaned.to_owned()
-    }
-}
-
-/// Sanitizes raw VLM prompt output: strips `<think>...</think>`, surrounding code fences, outer
-/// quotes, and accidental markdown/label headers (`**Prompt:**`, `**Positive Prompt:**`,
-/// `**Rewritten Prompt:**`, `### Prompt`, `Prompt:`, `Positive:`), while validating and
-/// canonically compacting structured JSON outputs without running prose strippers on them.
-pub(crate) fn clean_prompt_output(raw: &str) -> String {
-    clean_section_output_with_profile(raw, POSITIVE_HEADERS, None)
-}
-
-fn is_none_placeholder(text: &str) -> bool {
-    matches!(
-        text.trim().to_ascii_lowercase().as_str(),
-        "" | "none" | "none." | "n/a" | "n/a." | "(none)" | "null"
-    )
-}
-
-/// Convenience test wrapper over [`parse_split_output_for_profile`] with `profile_id = None`.
 #[cfg(test)]
 pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String, Option<String>) {
     parse_split_output_for_profile(raw, supports_negative, None)
 }
 
-/// Parses and sanitizes raw VLM rewrite output into `(positive_prompt, optional_negative_prompt)`.
-///
-/// When `supports_negative == true`, splits cleanly on `NEGATIVE:` (and resilient variants such as
-/// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `profile_id` expects
-/// structured JSON (`ideogram-4-6`, `ideogram-4-6-edit`, `fibo-2`, `fibo-2-edit`), also rescues
-/// JSON payloads wrapped in accidental conversational preambles or trailing commentary.
-pub(crate) fn parse_split_output_for_profile(
-    raw: &str,
-    supports_negative: bool,
-    profile_id: Option<&str>,
-) -> (String, Option<String>) {
-    if !supports_negative {
-        return (
-            clean_section_output_with_profile(raw, POSITIVE_HEADERS, profile_id),
-            None,
-        );
-    }
-    let no_think = crate::vlm::strip_think_blocks(raw);
-    let trimmed = no_think.trim();
-    // Only strip an outer fence around the whole response when the whole response ends with ```,
-    // so a fence wrapping only the positive section stays balanced for section cleaning.
-    let stripped = if trimmed.ends_with("```") {
-        strip_surrounding_fences(trimmed)
-    } else {
-        trimmed
-    };
-
-    let mut pos_end = None;
-    let mut neg_parts: Option<(String, &str)> = None;
-    let mut offset = 0usize;
-    for line in stripped.split('\n') {
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let next_offset = (offset + line.len() + 1).min(stripped.len());
-        if let Some(rem) = match_header_prefix(line_no_cr, NEGATIVE_HEADERS) {
-            pos_end = Some(offset);
-            let tail = if next_offset < stripped.len() {
-                &stripped[next_offset..]
-            } else {
-                ""
-            };
-            neg_parts = Some((rem.to_owned(), tail));
-            break;
-        }
-        offset = next_offset;
-    }
-
-    let Some(split_at) = pos_end else {
-        return (
-            clean_section_output_with_profile(stripped, POSITIVE_HEADERS, profile_id),
-            None,
-        );
-    };
-    let pos =
-        clean_section_output_with_profile(&stripped[..split_at], POSITIVE_HEADERS, profile_id);
-    let neg_raw = match neg_parts {
-        Some((head, tail)) if head.is_empty() => tail.to_owned(),
-        Some((head, tail)) if tail.is_empty() => head,
-        Some((head, tail)) => format!("{head}\n{tail}"),
-        None => String::new(),
-    };
-    let neg_clean = clip_at_blank_or_heading(&clean_section_output_with_profile(
-        &neg_raw,
-        NEGATIVE_HEADERS,
-        None,
-    ));
-    let neg = (!is_none_placeholder(&neg_clean)).then_some(neg_clean);
-    (pos, neg)
-}
-
-/// One incremental chunk emitted by [`SplitStreamParser`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StreamChunk {
-    Positive(String),
-    Negative(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplitPhase {
-    LeadingHeader,
-    Positive,
-    Negative,
-}
-
-/// Streaming parser for `POST /v1/projects/{id}/rewrite` that strips leading `POSITIVE:` /
-/// `**Prompt:**` / `### Prompt` headers live and splits positive vs. negative chunks on
-/// `NEGATIVE:` / `**Negative Prompt:**` line boundaries when `supports_negative` is true.
-#[derive(Clone, Debug)]
-pub(crate) struct SplitStreamParser {
-    supports_negative: bool,
-    phase: SplitPhase,
-    pending: String,
-    at_line_start: bool,
-    emitted_positive: bool,
-    emitted_negative: bool,
-    held_newlines: String,
-}
-
-impl SplitStreamParser {
-    pub(crate) fn new(supports_negative: bool) -> Self {
-        Self {
-            supports_negative,
-            phase: SplitPhase::LeadingHeader,
-            pending: String::new(),
-            at_line_start: true,
-            emitted_positive: false,
-            emitted_negative: false,
-            held_newlines: String::new(),
-        }
-    }
-
-    pub(crate) fn push(&mut self, delta: &str) -> Vec<StreamChunk> {
-        let mut out = Vec::new();
-        if delta.is_empty() {
-            return out;
-        }
-        let mut input = delta.to_owned();
-        loop {
-            if input.is_empty() {
-                break;
-            }
-            match self.phase {
-                SplitPhase::LeadingHeader => {
-                    self.pending.push_str(&input);
-                    input.clear();
-                    loop {
-                        if let Some(nl) = self.pending.find('\n') {
-                            let line = self.pending[..nl].trim_end_matches('\r').to_owned();
-                            let rest = self.pending[nl + 1..].to_owned();
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() || trimmed.starts_with("```") {
-                                self.pending = rest;
-                                continue;
-                            }
-                            if match_header_prefix(&line, ASPECT_RATIO_HEADERS).is_some() {
-                                self.pending = rest;
-                                continue;
-                            }
-                            if let Some(rem) = match_header_prefix(&line, POSITIVE_HEADERS) {
-                                let rem = rem.to_owned();
-                                self.pending.clear();
-                                if rem.is_empty() && trimmed.starts_with('#') {
-                                    self.pending = rest;
-                                    continue;
-                                }
-                                self.phase = SplitPhase::Positive;
-                                self.at_line_start = true;
-                                input = if rem.is_empty() {
-                                    rest
-                                } else {
-                                    format!("{rem}\n{rest}")
-                                };
-                                break;
-                            }
-                            self.pending.clear();
-                            self.phase = SplitPhase::Positive;
-                            self.at_line_start = true;
-                            input = format!("{line}\n{rest}");
-                            break;
-                        }
-
-                        // No newline yet: hold an in-progress `ASPECT_RATIO: ...` line until `\n`
-                        // so the ratio token never flickers into the prompt textarea while streaming.
-                        let trimmed = self.pending.trim_start();
-                        if match_header_prefix(trimmed, ASPECT_RATIO_HEADERS).is_some()
-                            && trimmed.len() <= 48
-                        {
-                            break;
-                        }
-                        // Check for complete inline header (e.g. `POSITIVE:` or `**Prompt:** `)
-                        if let Some(rem) = match_header_prefix(trimmed, POSITIVE_HEADERS) {
-                            let trimmed_end = trimmed.trim_end();
-                            let complete_inline = !rem.is_empty()
-                                || trimmed_end.ends_with(':')
-                                || trimmed_end.ends_with(":**")
-                                || trimmed_end.ends_with("**:");
-                            if complete_inline {
-                                let rem = rem.to_owned();
-                                self.pending.clear();
-                                self.phase = SplitPhase::Positive;
-                                self.at_line_start = rem.is_empty();
-                                input = rem;
-                                break;
-                            }
-                        }
-
-                        if !could_be_header_prefix(&self.pending, POSITIVE_HEADERS, true)
-                            && !could_be_header_prefix(&self.pending, ASPECT_RATIO_HEADERS, false)
-                        {
-                            let flushed = std::mem::take(&mut self.pending);
-                            self.phase = SplitPhase::Positive;
-                            self.at_line_start = true;
-                            input = flushed;
-                            break;
-                        }
-                        break;
-                    }
-                }
-                SplitPhase::Positive => {
-                    if !self.supports_negative {
-                        self.emit_positive(&input, &mut out);
-                        break;
-                    }
-                    let slice = std::mem::take(&mut input);
-                    let mut rest = slice.as_str();
-                    while !rest.is_empty() {
-                        if !self.at_line_start {
-                            if let Some(nl) = rest.find('\n') {
-                                self.emit_positive(&rest[..nl], &mut out);
-                                if self.emitted_positive {
-                                    self.held_newlines.push('\n');
-                                }
-                                self.at_line_start = true;
-                                rest = &rest[nl + 1..];
-                                continue;
-                            }
-                            self.emit_positive(rest, &mut out);
-                            break;
-                        }
-
-                        // At the start of a line: buffer until newline or header resolution.
-                        if let Some(nl) = rest.find('\n') {
-                            self.pending.push_str(&rest[..nl]);
-                            rest = &rest[nl + 1..];
-                            let line = std::mem::take(&mut self.pending);
-                            let line_no_cr = line.trim_end_matches('\r');
-                            if line_no_cr.trim().is_empty() {
-                                if self.emitted_positive {
-                                    self.held_newlines.push_str(&line);
-                                    self.held_newlines.push('\n');
-                                }
-                                continue;
-                            }
-                            if let Some(rem) = match_header_prefix(line_no_cr, NEGATIVE_HEADERS) {
-                                self.held_newlines.clear();
-                                self.phase = SplitPhase::Negative;
-                                input = if rem.is_empty() {
-                                    rest.to_owned()
-                                } else if rest.is_empty() {
-                                    rem.to_owned()
-                                } else {
-                                    format!("{rem}\n{rest}")
-                                };
-                                break;
-                            }
-                            let held = std::mem::take(&mut self.held_newlines);
-                            if !held.is_empty() {
-                                self.emit_positive(&held, &mut out);
-                            }
-                            self.emit_positive(&line, &mut out);
-                            if self.emitted_positive {
-                                self.held_newlines.push('\n');
-                            }
-                            // Stay at_line_start for next line.
-                        } else {
-                            self.pending.push_str(rest);
-                            let trimmed = self.pending.trim_start();
-                            if let Some(rem) = match_header_prefix(trimmed, NEGATIVE_HEADERS) {
-                                let trimmed_end = trimmed.trim_end();
-                                let complete_inline = !rem.is_empty()
-                                    || trimmed_end.ends_with(':')
-                                    || trimmed_end.ends_with(":**")
-                                    || trimmed_end.ends_with("**:");
-                                if complete_inline {
-                                    let rem = rem.to_owned();
-                                    self.pending.clear();
-                                    self.held_newlines.clear();
-                                    self.phase = SplitPhase::Negative;
-                                    input = rem;
-                                    break;
-                                }
-                            }
-                            if !could_be_header_prefix(&self.pending, NEGATIVE_HEADERS, false) {
-                                let held = std::mem::take(&mut self.held_newlines);
-                                let flushed = std::mem::take(&mut self.pending);
-                                if !held.is_empty() {
-                                    self.emit_positive(&held, &mut out);
-                                }
-                                self.emit_positive(&flushed, &mut out);
-                                self.at_line_start = false;
-                            }
-                            break;
-                        }
-                    }
-                }
-                SplitPhase::Negative => {
-                    self.emit_negative(&input, &mut out);
-                    break;
-                }
-            }
-        }
-        out
-    }
-
-    pub(crate) fn finish(&mut self) -> Vec<StreamChunk> {
-        let mut out = Vec::new();
-        match self.phase {
-            SplitPhase::LeadingHeader => {
-                let pending = std::mem::take(&mut self.pending);
-                let trimmed = pending.trim();
-                if trimmed.is_empty()
-                    || trimmed.starts_with("```")
-                    || match_header_prefix(trimmed, ASPECT_RATIO_HEADERS).is_some()
-                {
-                    return out;
-                }
-                if let Some(rem) = match_header_prefix(trimmed, POSITIVE_HEADERS) {
-                    self.emit_positive(rem, &mut out);
-                } else {
-                    self.emit_positive(&pending, &mut out);
-                }
-            }
-            SplitPhase::Positive => {
-                let pending = std::mem::take(&mut self.pending);
-                if self.supports_negative && self.at_line_start {
-                    let line_no_cr = pending.trim_end_matches('\r');
-                    if let Some(rem) = match_header_prefix(line_no_cr, NEGATIVE_HEADERS) {
-                        self.held_newlines.clear();
-                        self.phase = SplitPhase::Negative;
-                        self.emit_negative(rem, &mut out);
-                        return out;
-                    }
-                }
-                if !pending.trim().is_empty() {
-                    let held = std::mem::take(&mut self.held_newlines);
-                    if !held.is_empty() {
-                        self.emit_positive(&held, &mut out);
-                    }
-                    self.emit_positive(&pending, &mut out);
-                }
-            }
-            SplitPhase::Negative => {}
-        }
-        out
-    }
-
-    fn emit_positive(&mut self, text: &str, out: &mut Vec<StreamChunk>) {
-        let piece = if self.emitted_positive {
-            text
-        } else {
-            text.trim_start()
-        };
-        if !piece.is_empty() {
-            self.emitted_positive = true;
-            out.push(StreamChunk::Positive(piece.to_owned()));
-        }
-    }
-
-    fn emit_negative(&mut self, text: &str, out: &mut Vec<StreamChunk>) {
-        let piece = if self.emitted_negative {
-            text
-        } else {
-            text.trim_start()
-        };
-        if !piece.is_empty() {
-            self.emitted_negative = true;
-            out.push(StreamChunk::Negative(piece.to_owned()));
-        }
-    }
+#[cfg(test)]
+pub(crate) fn unwrap_native_output(raw: &str, kind: &NativeOutputUnwrap) -> String {
+    unwrap_native_output_with_aspect(raw, kind, &[]).text
 }
 
 /// Builds `(system_prompt, user_prompt)` for per-asset VLM auto-captioning (`#4408` Phase 3, `se-066` style).
@@ -4089,5 +3307,549 @@ mod tests {
                 && sys.contains("(phrase:1.2)"),
             "expected SDXL weight & prop fidelity rule in system prompt: {sys}"
         );
+    }
+
+    #[test]
+    fn resolve_rewriter_override_covers_all_declarative_native_rewriters_and_unsupported_tools() {
+        use serde_json::json;
+
+        let profile = profile_for("fibo-2/image", None, &[], false);
+        let no_slots = BTreeMap::new();
+
+        // Owner decision (2026-12-18, cl-1425 / cl-1428): omitted / "auto" / "default" uses the
+        // tool's official native enhancer when declared (e.g. fibo-2), explicit "qwen4" selects
+        // Qwen-4 (returns None), and tools without a native enhancer (e.g. sdxl) fall back to Qwen-4.
+        assert_eq!(
+            resolve_rewriter_override(
+                None,
+                "fibo-2/image",
+                None,
+                None,
+                "a fox",
+                &[],
+                &no_slots,
+                0,
+                &[],
+                Some("16:9"),
+                "sys",
+                "usr",
+                &profile,
+                1024,
+                false,
+            )
+            .unwrap()
+            .expect("fibo-2 auto resolves to native")
+            .rewriter_id,
+            "native"
+        );
+        assert!(
+            resolve_rewriter_override(
+                Some("qwen4"),
+                "fibo-2/image",
+                None,
+                None,
+                "a fox",
+                &[],
+                &no_slots,
+                0,
+                &[],
+                None,
+                "sys",
+                "usr",
+                &profile,
+                1024,
+                false,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            resolve_rewriter_override(
+                None,
+                "sdxl/image",
+                None,
+                None,
+                "a fox",
+                &[],
+                &no_slots,
+                0,
+                &[],
+                None,
+                "sys",
+                "usr",
+                &profile,
+                1024,
+                true,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 1. MiniMax-H3-Image PE inherits default system/user and unwraps expanded_caption JSON.
+        let mm = resolve_rewriter_override(
+            Some("native"),
+            "minimax-h3-image/generate",
+            None,
+            None,
+            "a sunlit harbor",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("minimax-h3-image native plan");
+        assert_eq!(mm.target, "qwen3.5/ask");
+        assert_eq!(mm.system, "sys");
+        assert_eq!(mm.user, "usr");
+        assert!(mm.thinking);
+        assert_eq!(mm.temperature, 1.0);
+        assert_eq!(mm.max_tokens, 4096);
+
+        // 2. Fibo-2 native T2I selects fibo-vlm and formats `<generate>`; edit respects override.
+        let fibo_t2i = resolve_rewriter_override(
+            Some("native"),
+            "fibo-2/image",
+            None,
+            None,
+            "a red fox in snow",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("fibo-2 native plan");
+        assert_eq!(fibo_t2i.target, "qwen3.5/ask");
+        assert_eq!(fibo_t2i.checkpoint, "briaai/fibo-vlm@0.1.0");
+        assert_eq!(fibo_t2i.user, "<generate>\na red fox in snow");
+        assert!(fibo_t2i.system.is_empty());
+
+        let custom_models = json!({
+            "edit_upsampler": { "ref": "org/custom-fibo-edit@0.2.0" }
+        });
+        let fibo_edit = resolve_rewriter_override(
+            Some("native"),
+            "fibo-2/image",
+            None,
+            Some(&custom_models),
+            "Turn <edit:hero>'s coat crimson",
+            &[RewriteMention {
+                key: "hero".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+            &no_slots,
+            1,
+            &[Some((768, 1344))],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("fibo-2 edit native plan");
+        assert_eq!(fibo_edit.checkpoint, "org/custom-fibo-edit@0.2.0");
+        assert_eq!(
+            fibo_edit.user,
+            "<edit>\nEditing instructions:\nEdit Image 1: Turn Image 1's coat crimson"
+        );
+        assert_eq!(fibo_edit.temperature, 0.4);
+
+        // 3. Ideogram 4.6 attaches Magic Prompt LoRA over Qwen3-VL base and emits reference ratios.
+        let ideo = resolve_rewriter_override(
+            Some("native"),
+            "ideogram-4-6/image",
+            None,
+            None,
+            "poster reading ALPINE",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            Some("3:4"),
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ideogram native plan");
+        assert_eq!(ideo.checkpoint, "qwen/qwen3-vl-8b-instruct@0.1.1");
+        assert_eq!(
+            ideo.loras,
+            vec!["model=ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"]
+        );
+        assert_eq!(ideo.user, "Aspect ratio: 3:4\nPrompt: poster reading ALPINE");
+
+        let ideo_i2i = resolve_rewriter_override(
+            Some("native"),
+            "ideogram-4-6/image",
+            None,
+            None,
+            "Place <edit:hero> into <bg>",
+            &[
+                RewriteMention {
+                    key: "hero".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "bg".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            &no_slots,
+            2,
+            &[Some((768, 1344)), Some((1344, 768))],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ideogram i2i native plan");
+        assert_eq!(
+            ideo_i2i.user,
+            "REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 4:7\n  image 2: 7:4\n\nUSER PROMPT:\nEdit Image 1: Place Image 1 into Image 2"
+        );
+
+        // 4. FLUX.3 Klein PUP T2I prepends TARGET CANVAS and uses verbatim upstream system prompt.
+        let flux3 = resolve_rewriter_override(
+            Some("native"),
+            "flux.3-klein/image",
+            None,
+            None,
+            "a sunlit conservatory",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            Some("16:9"),
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("flux.3-klein native plan");
+        assert_eq!(flux3.user, "TARGET CANVAS: 16:9\na sunlit conservatory");
+        assert!(flux3.system.contains("prompt upsampler of a text-to-image model"));
+        assert_eq!(flux3.temperature, 0.0);
+        assert_eq!(flux3.presence_penalty, Some(1.5));
+        assert_eq!(flux3.max_tokens, 3584);
+
+        // 5. P-H3-Image selects `:prompt_upsampler` component and `<Picture N>: <__media__>` header.
+        let ph3_edit = resolve_rewriter_override(
+            Some("native"),
+            "p-h3-image/generate",
+            None,
+            None,
+            "<edit:scene> replace the mug with <mug>",
+            &[
+                RewriteMention {
+                    key: "scene".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "mug".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            &no_slots,
+            2,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("p-h3-image edit plan");
+        assert_eq!(ph3_edit.checkpoint, "prunaai/p-h3-image@0.2.1:prompt_upsampler");
+        assert_eq!(
+            ph3_edit.user,
+            "<Picture 1>: <__media__><Picture 2>: <__media__>Edit Image 1: replace the mug with Image 2"
+        );
+        assert_eq!(ph3_edit.max_tokens, 1536);
+
+        // 6. Qwen-Image 2.1 native enhancer: empty system, `<imageN>` mentions, upstream sampling.
+        let qwen_t2i = resolve_rewriter_override(
+            Some("native"),
+            "qwen-image-2/image",
+            None,
+            None,
+            "  a red barn in winter  ",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "OUR_QWEN4_SYSTEM",
+            "Rewrite this prompt:\n\na red barn in winter",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("qwen-image-2 native t2i plan");
+        assert!(qwen_t2i.system.is_empty());
+        assert!(qwen_t2i.user.starts_with("a red barn in winter\n\n"));
+        assert!(qwen_t2i.user.contains("This is an RGBA image with transparency."));
+        assert!(qwen_t2i.thinking);
+        assert_eq!(qwen_t2i.top_k, Some(20));
+        assert_eq!(qwen_t2i.presence_penalty, Some(1.5));
+        assert_eq!(qwen_t2i.max_tokens, 16_256);
+
+        let qwen_i2i = resolve_rewriter_override(
+            Some("native"),
+            "qwen-image-2/image",
+            None,
+            None,
+            "Place <hero> onto <edit:coast>",
+            &[
+                RewriteMention {
+                    key: "hero".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "coast".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            &no_slots,
+            2,
+            &[Some((1344, 768)), Some((768, 1344))],
+            None,
+            "OUR_QWEN4_SYSTEM",
+            "Rewrite this prompt:\n\nEdit Image 1: Place Image 2 onto Image 1",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("qwen-image-2 native i2i plan");
+        assert!(qwen_i2i.user.starts_with("Place <image2> onto <image1>\n\n"));
+        assert_eq!(qwen_i2i.presence_penalty, Some(0.0));
+        assert_eq!(qwen_i2i.max_tokens, 24_000);
+
+        // 7. LTX-2.5 selects Gemma-4 `:text_encoder` component with Gemma-4 stop tokens.
+        let ltx = resolve_rewriter_override(
+            Some("native"),
+            "ltx-2.5/generate",
+            None,
+            None,
+            "A steam train crossing a stone viaduct",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ltx native plan");
+        assert_eq!(
+            ltx.checkpoint,
+            "igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0:text_encoder"
+        );
+        assert!(ltx.stop.iter().any(|s| s == "<turn|>"));
+
+        // 8. Kandinsky-6 selects `:text_encoder,tokenizer` components cleanly.
+        let k6 = resolve_rewriter_override(
+            Some("native"),
+            "kandinsky-6/generate",
+            None,
+            None,
+            "A sailboat gliding through fog",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("kandinsky-6 native plan");
+        assert_eq!(
+            k6.checkpoint,
+            "kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0:text_encoder,tokenizer"
+        );
+        assert!(k6.user.contains("A sailboat gliding through fog"));
+
+        // 9. HunyuanImage 3.0 resolves to `hunyuan-image-3/think` and unwraps recaption JSON.
+        let hy_profile = profile_for("hunyuan-image-3/image", None, &[], false);
+        let hy_plan = resolve_rewriter_override(
+            Some("native"),
+            "hunyuan-image-3/image",
+            None,
+            None,
+            "A paper boat in the rain",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &hy_profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("hunyuan-image-3 must resolve native think/recaption plan");
+        assert_eq!(hy_plan.target, "hunyuan-image-3/think");
+        assert_eq!(hy_plan.rewriter_label, "HunyuanImage 3.0 Think");
+        assert_eq!(hy_plan.checkpoint, "tencent/hunyuan-image-3-instruct-distil@0.1.1");
+        let hy_out = unwrap_native_output_with_aspect(
+            r#"{"recaption":"A folded white paper boat floating in a rain puddle","aspect_ratio":"16:9"}"#,
+            &hy_plan.unwrap_kind,
+            &[],
+        );
+        assert_eq!(hy_out.text, "A folded white paper boat floating in a rain puddle");
+        assert_eq!(hy_out.aspect_ratio.as_deref(), Some("16:9"));
+
+        // Unsupported tool fails loudly with `rewriter_unsupported`.
+        let err = resolve_rewriter_override(
+            Some("native"),
+            "sdxl/image",
+            None,
+            None,
+            "a fox",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "rewriter_unsupported");
+    }
+
+    #[test]
+    fn unwrap_native_output_handles_pe_json_last_object_and_gemma_channels() {
+        let generic = NativeOutputUnwrap::JsonField {
+            keys: ::api::prompt_compiler::GENERIC_JSON_PROMPT_KEYS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        };
+        assert_eq!(
+            unwrap_native_output(
+                r#"{"expanded_caption":"A sunlit harbor","aspect_ratio":"16:9"}"#,
+                &generic,
+            ),
+            "A sunlit harbor"
+        );
+        assert_eq!(
+            unwrap_native_output(
+                "```json\n{\"rewrited_prompt\":\"A misty forest\"}\n```",
+                &generic,
+            ),
+            "A misty forest"
+        );
+        assert_eq!(
+            unwrap_native_output(
+                "<|channel>thought\nplan<channel|>Wide shot of a train moving left.",
+                &NativeOutputUnwrap::StripTagPairs {
+                    open: "<|channel>".into(),
+                    close: "<channel|>".into(),
+                },
+            ),
+            "Wide shot of a train moving left."
+        );
+
+        let qwen_unwrap = ::api::prompt_compiler::resolve_native_rewriter_config(
+            "qwen-image-2",
+            None,
+            "image",
+        )
+        .unwrap()
+        .unwrap;
+        let qwen_wh = unwrap_native_output_with_aspect(
+            "Here's a \"quote before JSON:\n{\"draft\": true}\n{\"rewritten_prompt\":\"A misty {forest} at dawn\",\"wh_ratio\":\" 3 : 4 \"}",
+            &qwen_unwrap,
+            &[],
+        );
+        assert_eq!(qwen_wh.text, "A misty {forest} at dawn");
+        assert_eq!(qwen_wh.aspect_ratio.as_deref(), Some("3:4"));
+
+        let qwen_follow = unwrap_native_output_with_aspect(
+            "<think>planning edit</think>\n{\"rewrited_prompt\":\"Keep <image1> and change coat to crimson.\",\"ratio_follow\":\"<image2>\",}",
+            &qwen_unwrap,
+            &[Some((768, 1344)), Some((1344, 768))],
+        );
+        assert_eq!(qwen_follow.text, "Keep <image1> and change coat to crimson.");
+        assert_eq!(qwen_follow.aspect_ratio.as_deref(), Some("7:4"));
+
+        let qwen_unclosed = unwrap_native_output_with_aspect(
+            "<think>still thinking {\"rewritten_prompt\":\"never finished\"}",
+            &qwen_unwrap,
+            &[],
+        );
+        assert!(qwen_unclosed.text.is_empty());
+
+        let ideo_t2i = unwrap_native_output_with_aspect(
+            r#"{"aspect_ratio":"2:3","high_level_description":"Poster"}"#,
+            &NativeOutputUnwrap::None,
+            &[],
+        );
+        assert_eq!(ideo_t2i.aspect_ratio.as_deref(), Some("2:3"));
+        assert_eq!(normalize_recommended_aspect_ratio("auto"), None);
+        assert_eq!(normalize_recommended_aspect_ratio("0:9"), None);
+        assert_eq!(normalize_recommended_aspect_ratio("10:1"), None);
+        assert_eq!(normalize_recommended_aspect_ratio("16:9."), Some("16:9".to_owned()));
     }
 }

@@ -1163,7 +1163,7 @@ summary?: string | null,
  */
 path?: string | null,
 /**
- * Optional path to a local `cozy.package.interface/1` JSON file (defaults to sibling `interface.json` / `package_interface.json`).
+ * Optional path to a local `cozy.package/1` JSON file (defaults to sibling `interface.json` / `package_interface.json`).
  */
 interface_path?: string | null,
 /**
@@ -1171,7 +1171,7 @@ interface_path?: string | null,
  */
 wasm_base64?: string | null,
 /**
- * Inline `cozy.package.interface/1` JSON document.
+ * Inline `cozy.package/1` JSON document.
  */
 package_interface?: JsonValue | null,
 /**
@@ -3633,7 +3633,7 @@ release: string, release_from: ReleaseFrom,
  */
 summary?: string,
 /**
- * The package's interface document (`cozy.package.interface/1`).
+ * The package's interface document (`cozy.package/1`).
  */
 interface: JsonValue,
 /**

@@ -6357,14 +6357,7 @@ impl Walk {
             let is_known_generative = api::builtins::find(&package.name).is_some()
                 || resolved_tool_meta
                     .as_ref()
-                    .is_some_and(|t| t.native_rewriter.is_some())
-                || api::calcifer::tool::native_rewriter_of(
-                    &package.name,
-                    &package.title(),
-                    &maker.function,
-                    &[],
-                )
-                .is_some();
+                    .is_some_and(|t| t.native_rewriter.is_some());
             let resolved_enh = if is_known_generative
                 || !matches!(enh_choice, crate::rewrite_policy::EnhancementChoice::Auto)
             {
