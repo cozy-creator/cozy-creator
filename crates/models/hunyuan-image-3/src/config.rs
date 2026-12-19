@@ -817,17 +817,12 @@ pub fn build_hunyuan_step_tape(
     let topk = cfg.moe_topk.max(1);
     let max_active_experts = b_seq.saturating_mul(topk).min(cfg.num_experts.max(1));
 
-    // Worst-case per-expert activation + streamed BF16 expert weight slab bytes
-    // (gate_and_up `[2*ff, d]` + down `[d, ff]` + per-expert SwiGLU scratch).
+    // Worst-case per-expert routed-token activation scratch (`gate_and_up` `[2*ff]` + `down` `[d]`
+    // in BF16). Streamed expert weights are already priced through `block_groups()`.
     let avg_tokens_per_expert = (b_seq.saturating_mul(topk)).div_ceil(max_active_experts.max(1));
-    let expert_weight_bytes = (3u64)
-        .saturating_mul(ff as u64)
-        .saturating_mul(d as u64)
-        .saturating_mul(2);
-    let expert_act_bytes = (avg_tokens_per_expert as u64)
+    let bytes_per_expert = (avg_tokens_per_expert as u64)
         .saturating_mul((2 * ff + d) as u64)
         .saturating_mul(2);
-    let bytes_per_expert = expert_weight_bytes.saturating_add(expert_act_bytes);
 
     let mut tape = DryRunTape::new("hunyuan_moe_decoder_layer");
     tape.record_op(

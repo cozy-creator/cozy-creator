@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use strassen::engine::Engine;
 use strassen::{QuantLane, SmArch};
+use strassen::internal::graph::VmmBudget;
+use strassen::internal::weights::CheckpointResolver;
+use strassen::plan::DynamicBound;
 use strassen::{DenoiseGeometry, DitArchitecture};
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::ctx::StepCtx;
@@ -16,12 +19,15 @@ use crate::camera::{
     pack_extrinsics_to_latent_frames, scale_so3_rotation_matrix, so3_log,
 };
 use crate::config::{
-    DecoderKind, HY_NOMAS_CACHE_NOISE_SIGMA, HY_NOMAS_EXPECTED_DCAE_V_DECODER_TENSORS,
+    DecoderKind, HY_NOMAS_CACHE_NOISE_SIGMA, HY_NOMAS_DEFAULT_FRAMES, HY_NOMAS_DEFAULT_HEIGHT,
+    HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_EXPECTED_DCAE_V_DECODER_TENSORS,
     HY_NOMAS_EXPECTED_DCAE_V_ENCODER_TENSORS, HY_NOMAS_EXPECTED_DCAE_V_TENSORS,
     HY_NOMAS_EXPECTED_DIT_TENSORS, HY_NOMAS_EXPECTED_PIXELUMM_TENSORS, HY_NOMAS_FLOW_SHIFT,
-    HY_NOMAS_PAST_FRAMES, HY_NOMAS_ROTATION_SCALE, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA,
-    HyNomasActionSpan, HyNomasConfig, HyNomasModel, HyNomasPromptSpec, hy_nomas_distilled_sigmas,
-    hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt, looks_like_hy_nomas_component,
+    HY_NOMAS_PAST_FRAMES, HY_NOMAS_ROTATION_SCALE, HY_NOMAS_SPATIAL_COMPRESSION,
+    HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HyNomasActionSpan,
+    HyNomasConfig, HyNomasModel, HyNomasPromptSpec, build_hy_nomas_step_tape,
+    hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
+    looks_like_hy_nomas_component,
 };
 use crate::dcae_v::{DcaeV, DcaeVConfig, DcaeVTileConfig};
 use crate::dit::{HyNomasDiT, HyNomasForwardInput};
@@ -1206,4 +1212,59 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
         }
     );
     assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn hy_nomas_default_video_activation_estimate_fits_16gib_vmm_budget() {
+    let gib = 1024u64 * 1024 * 1024;
+    let cap_16gib = 16 * gib;
+
+    let model = HyNomasModel::canonical();
+    let cfg = &model.config;
+    let geom = DenoiseGeometry::video(
+        HY_NOMAS_DEFAULT_WIDTH,
+        HY_NOMAS_DEFAULT_HEIGHT,
+        HY_NOMAS_DEFAULT_FRAMES,
+    );
+
+    // 1. KvGrowthBound prices K/V per single active layer (NOT ×54 layers simultaneously).
+    let tape = build_hy_nomas_step_tape(
+        cfg,
+        geom.batch,
+        geom.frames,
+        geom.height,
+        geom.width,
+        geom.text_tokens,
+    );
+    let lat_h = (geom.height / HY_NOMAS_SPATIAL_COMPRESSION) as usize;
+    let lat_w = (geom.width / HY_NOMAS_SPATIAL_COMPRESSION) as usize;
+    let lat_t = (geom.frames / HY_NOMAS_TEMPORAL_COMPRESSION) as usize;
+    let total_tokens = lat_t * lat_h * lat_w + (geom.text_tokens as usize);
+    let hist_tokens = cfg.past_frames * lat_h * lat_w;
+    let single_layer_kv_bpt = (cfg.num_heads as u64) * (cfg.head_dim as u64) * 4;
+    match tape.ops.iter().find_map(|op| op.dynamic_bound.as_ref()) {
+        Some(DynamicBound::KvGrowthBound {
+            initial_tokens,
+            max_tokens,
+            bytes_per_token,
+        }) => {
+            assert_eq!(*initial_tokens, total_tokens);
+            assert_eq!(*max_tokens, hist_tokens + total_tokens);
+            assert_eq!(*bytes_per_token, single_layer_kv_bpt);
+        }
+        other => panic!("expected DynamicBound::KvGrowthBound, got {other:?}"),
+    }
+
+    // 2. Default 1280x704x120 stays near ~1.4-2.5 GiB (not ~17.5+ GiB) and fits 16 GiB VmmBudget.
+    let act_bytes = model.estimate_activation_bytes(&geom);
+    assert!(
+        act_bytes >= gib && act_bytes <= 2560 * 1024 * 1024,
+        "default 1280x704x120 estimate ({act_bytes} B = {:.3} GiB) must stay near ~1.4-2.5 GiB",
+        act_bytes as f64 / gib as f64
+    );
+    let weights = CheckpointResolver::synthetic_bf16(&model).unwrap();
+    let max_block_bytes = weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap();
+    let budget = VmmBudget::new(cap_16gib, weights.pinned.aligned_bytes, act_bytes)
+        .expect("default 1280x704x120 Hy-Nomas must fit 16 GiB VmmBudget");
+    assert!(budget.stream_window_bytes >= max_block_bytes);
 }
