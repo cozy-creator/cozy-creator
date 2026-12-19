@@ -2196,3 +2196,679 @@ fn qsa_sparse_mask_ple_gather_conv_and_moe_weighted_sum_parity() {
         assert!((g - e).abs() < 1e-6, "MoE weighted sum mismatch at {i}: {g} vs {e}");
     }
 }
+
+// ============================================================================
+// cr-401 M2D: Fused RMSNorm+Q8_1, Device Greedy Argmax, Standalone GGUF BPE
+// ============================================================================
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+    } else {
+        let e = exp + (127 - 15);
+        f32::from_bits(sign | (e << 23) | (mant << 13))
+    }
+}
+
+fn f32_to_f16_bits_rn(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    let rounded = mant + 0x0000_0fff + ((mant >> 13) & 1);
+    if (rounded & 0x0080_0000) != 0 {
+        sign | (((e + 1) as u16) << 10)
+    } else {
+        sign | ((e as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+#[test]
+fn m2d_fused_rms_norm_q8_1_numerical_parity_f64() {
+    use strassen::nn::{
+        GGML_BLOCK_Q8_1_BYTES, GGML_QK8_1, GgmlType, ggml_rms_norm_q8_1_into, to_dtype,
+    };
+
+    let engine = cpu_engine();
+    let ctx = cpu_ctx(&engine);
+
+    for &(nrows, ncols) in &[(3usize, 96usize), (2usize, 512usize)] {
+        let x_vals: Vec<f32> = (0..nrows * ncols)
+            .map(|i| ((i as f32 * 0.37).sin() * 2.5) + ((i % 7) as f32 - 3.0) * 0.15)
+            .collect();
+        let w_f32_vals: Vec<f32> = (0..ncols)
+            .map(|i| 0.8 + ((i as f32 * 0.19).cos() * 0.35))
+            .collect();
+        let x = ctx.from_host_f32(&x_vals, [nrows, ncols]).unwrap();
+        let w_f32 = ctx.from_host_f32(&w_f32_vals, [ncols]).unwrap();
+        let w_f16 = to_dtype(&ctx, &w_f32, DType::Fp16).unwrap();
+        let w_bf16 = to_dtype(&ctx, &w_f32, DType::Bf16).unwrap();
+        let eps = 1e-6_f32;
+
+        for (label, w_opt) in [
+            ("f32", Some(&w_f32)),
+            ("fp16", Some(&w_f16)),
+            ("bf16", Some(&w_bf16)),
+            ("none", None),
+        ] {
+            let eff_w_f64: Vec<f64> = match w_opt {
+                Some(wt) => ctx
+                    .to_host_f32(wt)
+                    .unwrap()
+                    .into_iter()
+                    .map(f64::from)
+                    .collect(),
+                None => vec![1.0_f64; ncols],
+            };
+
+            for add_one_offset in [false, true] {
+                for write_norm in [true, false] {
+                    let row_q8_bytes = GgmlType::q8_1_row_bytes(ncols);
+                    let mut dst_q8 = ctx.alloc([nrows * row_q8_bytes], DType::U8).unwrap();
+                    let mut dst_norm = ctx.alloc([nrows, ncols], DType::F32).unwrap();
+                    ggml_rms_norm_q8_1_into(
+                        &ctx,
+                        &x,
+                        w_opt,
+                        eps,
+                        add_one_offset,
+                        &mut dst_q8,
+                        if write_norm {
+                            Some(&mut dst_norm)
+                        } else {
+                            None
+                        },
+                    )
+                    .unwrap();
+
+                    let q8_bytes = ctx.to_host_bytes(&dst_q8).unwrap();
+                    let norm_got = if write_norm {
+                        Some(ctx.to_host_f32(&dst_norm).unwrap())
+                    } else {
+                        None
+                    };
+
+                    let real_blocks = ncols / GGML_QK8_1;
+                    let padded_blocks = row_q8_bytes / GGML_BLOCK_Q8_1_BYTES;
+                    for r in 0..nrows {
+                        let row_x = &x_vals[r * ncols..(r + 1) * ncols];
+                        let mean_sq: f64 =
+                            row_x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+                                / (ncols as f64);
+                        let inv_rms = 1.0_f64 / (mean_sq + f64::from(eps)).sqrt();
+
+                        let mut ref_norm = vec![0.0_f64; ncols];
+                        for c in 0..ncols {
+                            let w = if w_opt.is_some() && add_one_offset {
+                                eff_w_f64[c] + 1.0
+                            } else {
+                                eff_w_f64[c]
+                            };
+                            ref_norm[c] = f64::from(row_x[c]) * inv_rms * w;
+                            if let Some(ref ng) = norm_got {
+                                let diff = (f64::from(ng[r * ncols + c]) - ref_norm[c]).abs();
+                                assert!(
+                                    diff < 1e-5,
+                                    "dst_norm mismatch ({label}, add_one={add_one_offset}, ncols={ncols}) at ({r},{c}): got {} vs ref {}",
+                                    ng[r * ncols + c],
+                                    ref_norm[c]
+                                );
+                            }
+                        }
+
+                        // Verify every real block_q8_1 (d, s, qs[32]) against exact f64 reference!
+                        for blk in 0..real_blocks {
+                            let base = r * row_q8_bytes + blk * GGML_BLOCK_Q8_1_BYTES;
+                            let d_got =
+                                f16_bits_to_f32(u16::from_le_bytes([q8_bytes[base], q8_bytes[base + 1]]));
+                            let s_got = f16_bits_to_f32(u16::from_le_bytes([
+                                q8_bytes[base + 2],
+                                q8_bytes[base + 3],
+                            ]));
+
+                            let slice = &ref_norm[blk * GGML_QK8_1..(blk + 1) * GGML_QK8_1];
+                            let amax = slice.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+                            let d_ref_f32 = (amax / 127.0_f64) as f32;
+                            let d_ref_h = f16_bits_to_f32(f32_to_f16_bits_rn(d_ref_f32));
+                            assert!(
+                                (d_got - d_ref_h).abs() <= 1e-3 * d_ref_h.abs().max(1e-3),
+                                "Q8_1 d mismatch ({label}, add_one={add_one_offset}) row={r} blk={blk}: {d_got} vs {d_ref_h}"
+                            );
+
+                            let mut q_sum_ref = 0i32;
+                            let mut q_sum_got = 0i32;
+                            for j in 0..GGML_QK8_1 {
+                                let q_got = q8_bytes[base + 4 + j] as i8;
+                                let q_ref = if d_ref_f32 > 0.0 {
+                                    (slice[j] / f64::from(d_ref_f32)).round().clamp(-127.0, 127.0)
+                                        as i8
+                                } else {
+                                    0i8
+                                };
+                                assert!(
+                                    (i32::from(q_got) - i32::from(q_ref)).abs() <= 1,
+                                    "Q8_1 q mismatch ({label}, add_one={add_one_offset}) row={r} blk={blk} j={j}: {q_got} vs {q_ref}"
+                                );
+                                q_sum_ref += i32::from(q_ref);
+                                q_sum_got += i32::from(q_got);
+                            }
+                            let s_ref = d_got * (q_sum_got as f32);
+                            let s_ref_h = f16_bits_to_f32(f32_to_f16_bits_rn(s_ref));
+                            assert!(
+                                (s_got - s_ref_h).abs() <= 2e-2 * s_ref_h.abs().max(1e-2) + 1e-3,
+                                "Q8_1 s mismatch ({label}, add_one={add_one_offset}) row={r} blk={blk}: got {s_got} vs ref {s_ref_h} (q_sum_ref={q_sum_ref}, q_sum_got={q_sum_got})"
+                            );
+                        }
+
+                        // Verify MATRIX_ROW_PADDING tail blocks are strictly zeroed!
+                        for blk in real_blocks..padded_blocks {
+                            let base = r * row_q8_bytes + blk * GGML_BLOCK_Q8_1_BYTES;
+                            assert!(
+                                q8_bytes[base..base + GGML_BLOCK_Q8_1_BYTES]
+                                    .iter()
+                                    .all(|&b| b == 0),
+                                "Q8_1 padding tail block {blk} must be strictly zeroed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn m2d_argmax_f32_numerical_parity() {
+    use strassen::nn::argmax_f32_into;
+
+    let engine = cpu_engine();
+    let ctx = cpu_ctx(&engine);
+
+    let run_case = |logits: &[f32]| -> i32 {
+        let t = ctx.from_host_f32(logits, [1, logits.len()]).unwrap();
+        let mut dst = ctx.alloc([1], DType::I32).unwrap();
+        argmax_f32_into(&ctx, &t, &mut dst).unwrap();
+        let b = ctx.to_host_bytes(&dst).unwrap();
+        i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    };
+
+    // Non-multiple-of-4 tail & exact lowest-index tie breaking.
+    assert_eq!(run_case(&[3.5, 3.5, 3.5, 1.0, 2.0, 3.5, 0.0]), 0);
+    assert_eq!(run_case(&[1.0, 5.0, 5.0, 4.9, 5.0]), 1);
+    assert_eq!(run_case(&[-100.0, -0.5, -2.0, -0.5]), 1);
+    assert_eq!(run_case(&[f32::NAN, f32::NEG_INFINITY, -3.0, f32::NAN]), 2);
+    assert_eq!(run_case(&[f32::NAN, f32::NAN]), 0);
+
+    // Multi-stride + scalar tail (4097) and full Qwen3.5/Qwen4 vocab size (248_320)!
+    let mut medium = vec![-1.0_f32; 4097];
+    medium[4096] = 7.25;
+    assert_eq!(run_case(&medium), 4096);
+
+    let mut qwen_vocab = vec![-4.0_f32; 248_320];
+    qwen_vocab[151_645] = 12.5;
+    qwen_vocab[248_319] = 12.5; // tie -> lowest index wins!
+    let got = run_case(&qwen_vocab);
+    assert_eq!(got, 151_645);
+    let host_canon = sample_canonical(
+        &qwen_vocab,
+        None,
+        &PenaltyHistogram::new(),
+        &[],
+        SamplingParams::greedy(),
+        0,
+    );
+    assert_eq!(got as u32, host_canon);
+}
+
+#[test]
+fn m2d_monolithic_graph_fused_rmsnorm_and_device_greedy_argmax() {
+    for arch in [QwenArch::Qwen3, QwenArch::Qwen35, QwenArch::Qwen4Exp] {
+        let (engine, model) = load_tiny_model(arch, 2026);
+        let mut ctx = cpu_ctx(&engine);
+
+        // 1. Direct monolithic graph capture & replay: 1 segment, 0 eager breaks, d_argmax_id parity!
+        let kv_plan = KvCachePlan::from_config(&model.config, KvDType::F16, 64, 1, 1).unwrap();
+        let mut kv_cache = DeviceKvCache::allocate(&ctx, kv_plan).unwrap();
+        let mut bufs = DecodeGraphBuffers::allocate(&ctx, &model.config, kv_cache.plan(), 1).unwrap();
+        let bank = GgmlWeightBank::new();
+        let mut cache = DecodeGraphCache::new(4, true);
+
+        let key = DecodeGraphKey {
+            model_id: 99,
+            batch_m: 1,
+            kv_capacity: kv_cache.kv_capacity(),
+            has_mtp: false,
+            kv_dtype: KvDType::F16,
+            workspace_va_fingerprint: bufs.va_fingerprint(),
+            scratch_gen: ctx.engine().graph_scratch_generation(),
+        };
+        for step in 0..4usize {
+            ctx.begin_step();
+            kv_cache.update_seq_len(&ctx, step + 1).unwrap();
+            bufs.upload_step_inputs(&ctx, &[3 + step as u32], &[step as i32])
+                .unwrap();
+            if let Some(ref ple) = model.config.ple {
+                bufs.upload_ple_hash_rows(&ctx, &[vec![0usize; ple.num_heads.max(1)]])
+                    .unwrap();
+            }
+            let _ = cache
+                .run_whole_token_graph(&mut ctx, &key, |c| {
+                    record_cuda_whole_token_decode_graph(c, &model, &bank, &mut kv_cache, &mut bufs)
+                })
+                .unwrap();
+
+            // `d_argmax_id` produced inside the monolithic graph tail MUST match host argmax of `d_logits`!
+            let logits = ctx.to_host_f32(&bufs.d_logits).unwrap();
+            let id_bytes = ctx.to_host_bytes(&bufs.d_argmax_id).unwrap();
+            let dev_argmax =
+                i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) as u32;
+            let host_argmax = sample_canonical(
+                &logits,
+                None,
+                &PenaltyHistogram::new(),
+                &[],
+                SamplingParams::greedy(),
+                step,
+            );
+            assert_eq!(dev_argmax, host_argmax, "{arch:?} step {step} d_argmax_id mismatch");
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.max_captured_segments, 1, "{arch:?} must be 1-segment monolithic graph");
+        assert!(
+            !stats.any_eager_segments,
+            "{arch:?} must have zero eager/no_graph escapes"
+        );
+        assert_eq!(stats.step.captures, 1);
+        assert!(stats.step.replays >= 2);
+
+        // 2. End-to-end `QwenDecodeSession`: greedy fast path (`step_greedy_token`) MUST match
+        //    explicit `step_from_logits` token-for-token!
+        let prompt = [1u32, 4, 7, 2];
+        let mut sess_greedy = QwenDecodeSession::new(
+            &ctx,
+            &model,
+            "m2d-greedy",
+            501,
+            DecodeStepMode::SingleStepOverlap,
+            KvDType::F16,
+            64,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(sess_greedy.can_use_device_greedy_argmax(SamplingParams::greedy()));
+        assert!(!sess_greedy.can_use_device_greedy_argmax(SamplingParams {
+            temperature: 0.7,
+            ..SamplingParams::greedy()
+        }));
+        assert!(!sess_greedy.can_use_device_greedy_argmax(SamplingParams {
+            presence_penalty: 0.2,
+            ..SamplingParams::greedy()
+        }));
+        assert!(!sess_greedy.can_use_device_greedy_argmax(SamplingParams {
+            frequency_penalty: 0.1,
+            ..SamplingParams::greedy()
+        }));
+
+        let out_greedy = sess_greedy
+            .generate(
+                &mut ctx,
+                &model,
+                None,
+                &prompt,
+                &DecodeGenerateRequest {
+                    max_new_tokens: 6,
+                    sampling: SamplingParams::greedy(),
+                    eos_token_id: None,
+                    stop_sequence: None,
+                    draft_override: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(out_greedy.generated_tokens.len(), 6);
+        assert_eq!(out_greedy.graph_stats.max_captured_segments, 1);
+        assert!(!out_greedy.graph_stats.any_eager_segments);
+
+        // Reference explicit `step_from_logits` loop.
+        let mut sess_ref = QwenDecodeSession::new(
+            &ctx,
+            &model,
+            "m2d-ref",
+            502,
+            DecodeStepMode::SingleStepOverlap,
+            KvDType::F16,
+            64,
+            None,
+            true,
+        )
+        .unwrap();
+        let mut cur_logits = sess_ref.prefill_prompt(&ctx, &model, None, &prompt).unwrap();
+        let mut ref_toks = Vec::new();
+        for _ in 0..6 {
+            let (sum, next_l) = sess_ref
+                .step_from_logits(
+                    &mut ctx,
+                    &model,
+                    None,
+                    &cur_logits,
+                    SamplingParams::greedy(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            ref_toks.extend_from_slice(&sum.committed_tokens);
+            cur_logits = next_l;
+        }
+        assert_eq!(
+            out_greedy.generated_tokens, ref_toks,
+            "{arch:?} greedy fast path must match step_from_logits bit-for-bit"
+        );
+
+        // 3. `step_undrafted_device_token` preserves all DecodeStateMachine invariants in O(1)!
+        let sm_cfg = crate::cuda_decode::decode_state_config_from_model(
+            &model.config,
+            DecodeStepMode::SingleStepOverlap,
+            64,
+        );
+        let mut sm = DecodeStateMachine::new(sm_cfg, None).unwrap();
+        for tok in [10u32, 11, 12, 13, 14] {
+            sm.step_undrafted_device_token(tok, None).unwrap();
+        }
+        assert_eq!(sm.pos_c, 5);
+        assert_eq!(sm.output_stream, vec![10, 11, 12, 13, 14]);
+        sm.flush_recurrent().unwrap();
+    }
+}
+
+fn build_synthetic_qwen_gguf_v3_bytes() -> Vec<u8> {
+    // Authentic GPT-2 byte-to-unicode table covering all 256 byte values.
+    let mut byte_to_char = ['\0'; 256];
+    let mut next_cp = 0x0100u32;
+    for b in 0u16..=255 {
+        let is_direct = (0x21..=0x7E).contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b);
+        if is_direct {
+            byte_to_char[b as usize] = char::from(b as u8);
+        } else {
+            byte_to_char[b as usize] = char::from_u32(next_cp).unwrap();
+            next_cp += 1;
+        }
+    }
+    let encode_piece = |s: &str| -> String {
+        s.as_bytes()
+            .iter()
+            .map(|&b| byte_to_char[b as usize])
+            .collect()
+    };
+
+    let mut tokens: Vec<String> = (0..256).map(|b| byte_to_char[b].to_string()).collect();
+    let mut token_types: Vec<i32> = vec![1; 256]; // NORMAL
+    let mut merges: Vec<String> = Vec::new();
+
+    // Add realistic BPE merges for ASCII words + space prefix + CJK ("你好")!
+    let mut add_merge = |a: &str, b: &str| {
+        merges.push(format!("{a} {b}"));
+        tokens.push(format!("{a}{b}"));
+        token_types.push(1);
+    };
+    let sp = byte_to_char[b' ' as usize].to_string();
+    add_merge("H", "e");
+    add_merge("He", "l");
+    add_merge("Hel", "l");
+    add_merge("Hell", "o");
+    add_merge(&sp, "w");
+    add_merge(&format!("{sp}w"), "o");
+    add_merge(&format!("{sp}wo"), "r");
+    add_merge(&format!("{sp}wor"), "l");
+    add_merge(&format!("{sp}worl"), "d");
+    add_merge("'", "m");
+
+    // Multi-byte UTF-8 merge for CJK character '你' (E4 BD A0).
+    let ni_b = "你".as_bytes();
+    let n0 = byte_to_char[ni_b[0] as usize].to_string();
+    let n1 = byte_to_char[ni_b[1] as usize].to_string();
+    let n2 = byte_to_char[ni_b[2] as usize].to_string();
+    add_merge(&n0, &n1);
+    add_merge(&format!("{n0}{n1}"), &n2);
+    assert_eq!(tokens.last().unwrap(), &encode_piece("你"));
+
+    // Qwen2 / Qwen3 / Qwen4 special & user-defined tokens.
+    let eos_id = tokens.len() as u32;
+    tokens.push("<|endoftext|>".to_owned());
+    token_types.push(3); // CONTROL
+    let im_start_id = tokens.len() as u32;
+    tokens.push("<|im_start|>".to_owned());
+    token_types.push(3); // CONTROL
+    let im_end_id = tokens.len() as u32;
+    tokens.push("<|im_end|>".to_owned());
+    token_types.push(3); // CONTROL
+    tokens.push("<think>".to_owned());
+    token_types.push(4); // USER_DEFINED
+    tokens.push("</think>".to_owned());
+    token_types.push(4); // USER_DEFINED
+
+    let mut buf = Vec::new();
+    let write_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // v3
+    buf.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+    buf.extend_from_slice(&9u64.to_le_bytes()); // 9 KV entries
+
+    // 1. tokenizer.ggml.model = "gpt2"
+    write_str(&mut buf, "tokenizer.ggml.model");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_str(&mut buf, "gpt2");
+
+    // 2. tokenizer.ggml.pre = "qwen2"
+    write_str(&mut buf, "tokenizer.ggml.pre");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_str(&mut buf, "qwen2");
+
+    // 3. tokenizer.ggml.tokens (STRING array)
+    write_str(&mut buf, "tokenizer.ggml.tokens");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+    for t in &tokens {
+        write_str(&mut buf, t);
+    }
+
+    // 4. tokenizer.ggml.merges (STRING array)
+    write_str(&mut buf, "tokenizer.ggml.merges");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&(merges.len() as u64).to_le_bytes());
+    for m in &merges {
+        write_str(&mut buf, m);
+    }
+
+    // 5. tokenizer.ggml.token_type (I32 array)
+    write_str(&mut buf, "tokenizer.ggml.token_type");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&(token_types.len() as u64).to_le_bytes());
+    for &tt in &token_types {
+        buf.extend_from_slice(&tt.to_le_bytes());
+    }
+
+    // 6. tokenizer.ggml.bos_token_id
+    write_str(&mut buf, "tokenizer.ggml.bos_token_id");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&im_start_id.to_le_bytes());
+
+    // 7. tokenizer.ggml.eos_token_id
+    write_str(&mut buf, "tokenizer.ggml.eos_token_id");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&im_end_id.to_le_bytes());
+
+    // 8. tokenizer.ggml.add_bos_token = false
+    write_str(&mut buf, "tokenizer.ggml.add_bos_token");
+    buf.extend_from_slice(&7u32.to_le_bytes());
+    buf.push(0u8);
+
+    // 9. tokenizer.chat_template
+    write_str(&mut buf, "tokenizer.chat_template");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_str(
+        &mut buf,
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}",
+    );
+
+    let _ = eos_id;
+    buf
+}
+
+#[test]
+fn m2d_standalone_gguf_embedded_bpe_tokenizer_and_tensor_mapping() {
+    use std::io::Cursor;
+
+    use crate::te_service::PromptTokenizer;
+    use crate::tokenizer::{
+        QwenTokenizer, map_gguf_tensor_name, map_gguf_tensor_name_with_options, parse_gguf_header,
+    };
+
+    // 1. Parse real GGUF v3 binary header and construct `QwenTokenizer` with ZERO `tokenizer.json`!
+    let bytes = build_synthetic_qwen_gguf_v3_bytes();
+    let mut cursor = Cursor::new(bytes);
+    let header = parse_gguf_header(&mut cursor).unwrap();
+    assert_eq!(header.version, 3);
+    let tok = QwenTokenizer::from_gguf_kv(&header.kv).unwrap();
+    assert_eq!(tok.gguf_pre(), Some("qwen2"));
+    assert!(tok.chat_template().unwrap().contains("<|im_start|>"));
+    assert_eq!(tok.bos_token_id(), tok.token_to_id("<|im_start|>"));
+    assert_eq!(tok.eos_token_id(), tok.token_to_id("<|im_end|>"));
+    assert!(tok.eos_token_ids().contains(&tok.token_to_id("<|endoftext|>").unwrap()));
+
+    // Verify special/user-defined tokens tokenize atomically + byte-level UTF-8 (CJK + emoji) roundtrips!
+    let sample = "<|im_start|>user\nHello world! I'm 2026 你好 🚀<|im_end|>\n<|im_start|>assistant\n<think>ok</think>Hello world<|im_end|>";
+    let ids = tok.encode(sample);
+    let im_start = tok.token_to_id("<|im_start|>").unwrap();
+    let im_end = tok.token_to_id("<|im_end|>").unwrap();
+    let think_open = tok.token_to_id("<think>").unwrap();
+    let think_close = tok.token_to_id("</think>").unwrap();
+    assert_eq!(ids[0], im_start);
+    assert!(ids.contains(&im_end));
+    assert!(ids.contains(&think_open));
+    assert!(ids.contains(&think_close));
+    // Merged "Hello" and " world" and "你" must collapse into single BPE tokens!
+    assert_eq!(tok.decode(&ids, false), sample);
+    // Stripping CONTROL special tokens removes `<|im_start|>`/`<|im_end|>` while keeping content!
+    let stripped = tok.decode(&ids, true);
+    assert!(!stripped.contains("<|im_start|>"));
+    assert!(!stripped.contains("<|im_end|>"));
+    assert!(stripped.contains("Hello world! I'm 2026 你好 🚀"));
+    assert!(stripped.contains("<think>ok</think>"));
+
+    // Verify `PromptTokenizer` trait implementation works standalone!
+    let prompt_out = tok.tokenize("Hello world 你好", 128).unwrap();
+    assert!(!prompt_out.input_ids.is_empty());
+    assert_eq!(prompt_out.input_ids.len(), prompt_out.attention_mask.len());
+
+    // 2. Verify `tokenizer.ggml.pre` mapping covers all major 2026 LLM families.
+    for pre in ["qwen2", "qwen35", "llama-bpe", "deepseek-llm", "tekken"] {
+        assert!(
+            QwenTokenizer::pre_tokenizer_regex(pre).is_some(),
+            "expected pre-tokenizer regex for {pre:?}"
+        );
+    }
+    // SentencePiece / Gemma uses Metaspace (None regex).
+    assert!(QwenTokenizer::pre_tokenizer_regex("gemma").is_none());
+
+    // 3. Complete GGUF `blk.N.*` tensor name mapping across Dense Qwen3, Hybrid GDN Qwen3.5,
+    //    MoE + QSA + PLE Qwen4Exp, and 4-norm Gemma4!
+    let expected_mappings = [
+        ("token_embd.weight", "model.embed_tokens.weight"),
+        ("output_norm.weight", "model.norm.weight"),
+        ("output.weight", "lm_head.weight"),
+        ("per_layer_token_embd.weight", "model.ple_embed.weight"),
+        // Dense Qwen3
+        ("blk.0.attn_norm.weight", "model.layers.0.input_layernorm.weight"),
+        ("blk.0.ffn_norm.weight", "model.layers.0.post_attention_layernorm.weight"),
+        ("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight"),
+        ("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight"),
+        ("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight"),
+        ("blk.0.attn_output.weight", "model.layers.0.self_attn.o_proj.weight"),
+        ("blk.0.attn_q_norm.weight", "model.layers.0.self_attn.q_norm.weight"),
+        ("blk.0.attn_k_norm.weight", "model.layers.0.self_attn.k_norm.weight"),
+        ("blk.0.ffn_gate.weight", "model.layers.0.mlp.gate_proj.weight"),
+        ("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight"),
+        ("blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight"),
+        // Hybrid GDN Qwen3.5 / Qwen4
+        ("blk.1.attn_qkv.weight", "model.layers.1.linear_attn.in_proj_qkv.weight"),
+        ("blk.1.ssm_in.weight", "model.layers.1.linear_attn.in_proj_qkv.weight"),
+        ("blk.1.attn_gate.weight", "model.layers.1.linear_attn.in_proj_z.weight"),
+        ("blk.1.ssm_alpha.weight", "model.layers.1.linear_attn.in_proj_a.weight"),
+        ("blk.1.ssm_beta.weight", "model.layers.1.linear_attn.in_proj_b.weight"),
+        ("blk.1.ssm_a", "model.layers.1.linear_attn.A_log"),
+        ("blk.1.ssm_dt.bias", "model.layers.1.linear_attn.dt_bias"),
+        ("blk.1.ssm_conv1d.weight", "model.layers.1.linear_attn.conv1d.weight"),
+        ("blk.1.ssm_norm.weight", "model.layers.1.linear_attn.norm.weight"),
+        ("blk.1.ssm_out.weight", "model.layers.1.linear_attn.out_proj.weight"),
+        // MoE + QSA + PLE Qwen4Exp
+        ("blk.2.ffn_gate_inp.weight", "model.layers.2.mlp.gate.weight"),
+        ("blk.2.ffn_gate_exps.weight", "model.layers.2.mlp.experts.gate_proj.weight"),
+        ("blk.2.ffn_up_exps.weight", "model.layers.2.mlp.experts.up_proj.weight"),
+        ("blk.2.ffn_down_exps.weight", "model.layers.2.mlp.experts.down_proj.weight"),
+        ("blk.2.ffn_gate_up_exps.weight", "model.layers.2.mlp.experts.gate_up_proj.weight"),
+        ("blk.2.ffn_gate_shexp.weight", "model.layers.2.mlp.shared_expert.gate_proj.weight"),
+        ("blk.2.ffn_up_shexp.weight", "model.layers.2.mlp.shared_expert.up_proj.weight"),
+        ("blk.2.ffn_down_shexp.weight", "model.layers.2.mlp.shared_expert.down_proj.weight"),
+        ("blk.2.ffn_gate_inp_shexp.weight", "model.layers.2.mlp.shared_expert_gate.weight"),
+        ("blk.2.attn_indexer_q.weight", "model.layers.2.self_attn.indexer_q_proj.weight"),
+        ("blk.2.attn_indexer_k.weight", "model.layers.2.self_attn.indexer_k_proj.weight"),
+        ("blk.2.ple_conv.weight", "model.layers.2.ple.conv.weight"),
+        ("blk.2.ple_gate.weight", "model.layers.2.ple.gate_proj.weight"),
+        ("blk.2.ple_out.weight", "model.layers.2.ple.out_proj.weight"),
+    ];
+    for (gguf, expected) in expected_mappings {
+        assert_eq!(map_gguf_tensor_name(gguf), expected, "GGUF map mismatch for {gguf}");
+    }
+    // Gemma4 4-norm mode
+    assert_eq!(
+        map_gguf_tensor_name_with_options("blk.3.ffn_norm.weight", true),
+        "model.layers.3.pre_feedforward_layernorm.weight"
+    );
+    assert_eq!(
+        map_gguf_tensor_name_with_options("blk.3.post_attention_norm.weight", true),
+        "model.layers.3.post_attention_layernorm.weight"
+    );
+    assert_eq!(
+        map_gguf_tensor_name_with_options("blk.3.post_ffw_norm.weight", true),
+        "model.layers.3.post_feedforward_layernorm.weight"
+    );
+}

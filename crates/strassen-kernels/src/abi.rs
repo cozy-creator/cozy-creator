@@ -730,7 +730,7 @@ mod tests {
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 237);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 239);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
@@ -809,9 +809,11 @@ mod tests {
         assert!(missing_slots.contains(&"rms_norm_bf16"));
         assert!(missing_slots.contains(&"cudnn_sdpa_prepare_desc"));
         assert!(missing_slots.contains(&"gemm_fp8_tma"));
+        assert!(missing_slots.contains(&"strassen_argmax_f32"));
         assert!(missing_slots.contains(&"strassen_gdn_decay_gate"));
         assert!(missing_slots.contains(&"strassen_ggml_kv_scatter"));
         assert!(missing_slots.contains(&"strassen_ggml_qsa_sparse_mask"));
+        assert!(missing_slots.contains(&"strassen_ggml_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_moe_weighted_sum_f32"));
         assert!(missing_slots.contains(&"strassen_ple_gather_conv_f32"));
 

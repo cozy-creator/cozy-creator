@@ -36,6 +36,7 @@ pub mod prefill;
 pub mod rope;
 pub mod state_machine;
 pub mod te_service;
+pub mod tokenizer;
 pub mod vision;
 
 #[cfg(test)]
@@ -76,6 +77,10 @@ pub use state_machine::{
 pub use te_service::{
     ChatTemplateMode, DeterministicHashTokenizer, NativeTextEncoderConfig,
     NativeTextEncoderService, PromptTokenizer, StrassenTokenizerAdapter, TokenizedPrompt,
+};
+pub use tokenizer::{
+    GgufFileHeader, GgufTensorMeta, GgufValue, QwenTokenizer, extract_gguf_tokenizer_metadata,
+    map_gguf_tensor_name, map_gguf_tensor_name_with_options, parse_gguf_header,
 };
 pub use vision::{
     QwenPatchMerger, QwenVisionBlock, QwenVisionTower, VisionEncodeOutput, VisionPatchBatch,

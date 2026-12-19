@@ -12686,6 +12686,31 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Device-side greedy argmax over FP32 logits (`strassen_argmax_f32`): writes lowest-index
+    /// winning token ID (`i32`) into `dst_token_id`.
+    pub fn argmax_f32(
+        &self,
+        logits: CuDevicePtr,
+        vocab_size: i32,
+        dst_token_id: CuDevicePtr,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().argmax_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_argmax_f32; rebuild sidecar".into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP32 logits `[vocab_size]` and 4-byte I32 `dst_token_id` device buffers.
+        check_cu("strassen_argmax_f32", unsafe {
+            func(
+                logits as *const f32,
+                vocab_size,
+                dst_token_id as *mut i32,
+                stream.raw(),
+            )
+        })
+    }
+
     // ========================================================================
     // Category B Opt-In Block-Sparse / INT8 Attention
     // ========================================================================
@@ -18500,6 +18525,42 @@ impl StrassenKernelOps {
                 ne1,
                 ne2,
                 ne3,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused RMSNorm (`F32` input, `F32`/`F16`/`BF16` weight, optional `+1.0` zero-center offset)
+    /// + padded `block_q8_1` activation quantization (+ optional FP32 normed output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_rms_norm_q8_1(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        weight_dtype: i32,
+        eps: f32,
+        add_one_offset: bool,
+        nrows: i32,
+        ncols: i32,
+        dst_q8_1: CuDevicePtr,
+        dst_norm_opt: Option<CuDevicePtr>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let weight_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let norm_ptr = dst_norm_opt.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid FP32 `x`, optional typed weight, padded `dst_q8_1`, and optional FP32 `dst_norm_opt`.
+        check_cu("strassen_ggml_rms_norm_q8_1", unsafe {
+            (g.rms_norm_q8_1)(
+                x as *const f32,
+                weight_ptr,
+                weight_dtype,
+                eps,
+                i32::from(add_one_offset),
+                nrows,
+                ncols,
+                dst_q8_1 as *mut c_void,
+                norm_ptr,
                 stream.raw(),
             )
         })

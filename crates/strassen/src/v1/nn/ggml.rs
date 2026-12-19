@@ -578,6 +578,198 @@ pub fn ggml_quantize_q8_1_into(ctx: &StepCtx, x: &Tensor, vy_out: &mut Tensor) -
     ))
 }
 
+/// Fused RMSNorm (`F32` input, optional `F32`/`Fp16`/`Bf16` weight, optional Gemma/Qwen3.5 `+1.0`
+/// zero-center offset) + padded `block_q8_1` activation quantization into preallocated `dst_q8_1`
+/// (`strassen_ggml_rms_norm_q8_1`, `cr-401` M2D, CUDA-graph-safe zero allocation).
+///
+/// When `dst_norm_opt` is `Some`, also writes the FP32 normalized activations (`[nrows, ncols]`)
+/// in the same pass (e.g. for MoE router logits or plain BF16 projections); when `None`, skips
+/// the global FP32 store entirely!
+///
+/// On CPU, executes an exact bit-faithful reference mirror (`d = amax / 127`, `s = d * sum(q)`,
+/// zeroed `MATRIX_ROW_PADDING` tail blocks) for host-side parity verification.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_rms_norm_q8_1_into(
+    ctx: &StepCtx,
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    eps: f32,
+    add_one_offset: bool,
+    dst_q8_1: &mut Tensor,
+    mut dst_norm_opt: Option<&mut Tensor>,
+) -> Result<()> {
+    require_contiguous(x, "x")?;
+    require_contiguous(dst_q8_1, "dst_q8_1")?;
+    if x.dtype() != DType::F32 {
+        return Err(Error::Unsupported(format!(
+            "nn::ggml_rms_norm_q8_1_into expects F32 input, got {}",
+            x.dtype()
+        )));
+    }
+    if x.ndim() < 1 {
+        return Err(Error::Config(
+            "nn::ggml_rms_norm_q8_1_into expects rank >= 1".into(),
+        ));
+    }
+    if dst_q8_1.dtype() != DType::U8 {
+        return Err(Error::Config(format!(
+            "nn::ggml_rms_norm_q8_1_into expects U8 dst_q8_1 buffer, got {}",
+            dst_q8_1.dtype()
+        )));
+    }
+    let ncols = x.dim(-1)?;
+    let nrows = x.numel() / ncols.max(1);
+    if ncols == 0 || nrows == 0 {
+        return Err(Error::Config(
+            "nn::ggml_rms_norm_q8_1_into expects non-empty input".into(),
+        ));
+    }
+    let need_bytes = nrows * GgmlType::q8_1_row_bytes(ncols);
+    if dst_q8_1.numel() < need_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_rms_norm_q8_1_into dst_q8_1 bytes {} < required {need_bytes}",
+            dst_q8_1.numel()
+        )));
+    }
+    let weight_type = if let Some(w) = weight {
+        require_contiguous(w, "weight")?;
+        if w.numel() != ncols {
+            return Err(Error::Config(format!(
+                "nn::ggml_rms_norm_q8_1_into weight numel {} != ncols {ncols}",
+                w.numel()
+            )));
+        }
+        match w.dtype() {
+            DType::F32 => GgmlType::F32,
+            DType::Fp16 => GgmlType::F16,
+            DType::Bf16 => GgmlType::Bf16,
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "nn::ggml_rms_norm_q8_1_into weight must be F32/Fp16/Bf16, got {dt}"
+                )));
+            }
+        }
+    } else {
+        GgmlType::F32
+    };
+    if let Some(ref norm_dst) = dst_norm_opt {
+        require_contiguous(norm_dst, "dst_norm_opt")?;
+        if norm_dst.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "nn::ggml_rms_norm_q8_1_into dst_norm_opt must be F32, got {}",
+                norm_dst.dtype()
+            )));
+        }
+        if norm_dst.numel() < nrows * ncols {
+            return Err(Error::Config(format!(
+                "nn::ggml_rms_norm_q8_1_into dst_norm_opt numel {} < required {}",
+                norm_dst.numel(),
+                nrows * ncols
+            )));
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(x)?;
+        let w_va = match weight {
+            Some(w) => Some(cuda.resolve_va(w)?),
+            None => None,
+        };
+        let q8_va = cuda.resolve_va(dst_q8_1)?;
+        let norm_va = match dst_norm_opt {
+            Some(ref n) => Some(cuda.resolve_va(n)?),
+            None => None,
+        };
+        return cuda.ops().ggml_rms_norm_q8_1(
+            x_va,
+            w_va,
+            weight_type.as_raw(),
+            eps,
+            add_one_offset,
+            to_i32(nrows, "nrows")?,
+            to_i32(ncols, "ncols")?,
+            q8_va,
+            norm_va,
+            cuda.compute_stream(),
+        );
+    }
+
+    let _ = weight_type;
+    // Exact CPU reference mirror matching `strassen_ggml_rms_norm_q8_1_kernel`.
+    let x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
+    let w_vals = match weight {
+        Some(w) => Some(ctx.engine().read_tensor_f32_cpu(w)?),
+        None => None,
+    };
+    let padded_k = GgmlType::padded_k(ncols);
+    let nblocks_padded = padded_k / GGML_QK8_1;
+    let row_bytes = nblocks_padded * GGML_BLOCK_Q8_1_BYTES;
+    let mut q8_bytes = vec![0u8; dst_q8_1.byte_len()];
+    let mut norm_vals = dst_norm_opt
+        .as_ref()
+        .map(|n| vec![0.0_f32; n.numel()]);
+
+    for row in 0..nrows {
+        let x_row = &x_vals[row * ncols..(row + 1) * ncols];
+        let mut sum_sq = 0.0_f32;
+        for &v in x_row {
+            sum_sq = v.mul_add(v, sum_sq);
+        }
+        let inv_rms = 1.0_f32 / (sum_sq / (ncols as f32) + eps).sqrt();
+
+        let row_q8 = &mut q8_bytes[row * row_bytes..(row + 1) * row_bytes];
+        for b in 0..nblocks_padded {
+            let mut y_blk = [0.0_f32; GGML_QK8_1];
+            let mut amax = 0.0_f32;
+            for (lane, y_slot) in y_blk.iter_mut().enumerate() {
+                let c = b * GGML_QK8_1 + lane;
+                if c < ncols {
+                    let w = match w_vals.as_deref() {
+                        Some(wv) => {
+                            if add_one_offset {
+                                wv[c] + 1.0_f32
+                            } else {
+                                wv[c]
+                            }
+                        }
+                        None => 1.0_f32,
+                    };
+                    let y = x_row[c] * inv_rms * w;
+                    *y_slot = y;
+                    if let Some(ref mut nbuf) = norm_vals {
+                        nbuf[row * ncols + c] = y;
+                    }
+                    amax = amax.max(y.abs());
+                }
+            }
+            let d = amax / 127.0_f32;
+            let inv_d = if d > 0.0 { 1.0_f32 / d } else { 0.0_f32 };
+            let blk = &mut row_q8[b * GGML_BLOCK_Q8_1_BYTES..(b + 1) * GGML_BLOCK_Q8_1_BYTES];
+            let mut q_sum: i32 = 0;
+            for (lane, &y) in y_blk.iter().enumerate() {
+                let q = if d > 0.0 {
+                    (y * inv_d).round().clamp(-127.0, 127.0) as i32
+                } else {
+                    0
+                };
+                q_sum += q;
+                blk[4 + lane] = (q as i8) as u8;
+            }
+            let s = d * (q_sum as f32);
+            blk[0..2].copy_from_slice(&f32_to_f16_bits_cpu(d).to_le_bytes());
+            blk[2..4].copy_from_slice(&f32_to_f16_bits_cpu(s).to_le_bytes());
+        }
+    }
+
+    ctx.engine().upload_into_tensor_bytes(dst_q8_1, &q8_bytes)?;
+    if let (Some(norm_dst), Some(nbuf)) = (dst_norm_opt.as_deref_mut(), norm_vals) {
+        ctx.engine().write_tensor_f32_cpu(norm_dst, &nbuf)?;
+    }
+    Ok(())
+}
+
 /// Quantize contiguous F32 or BF16 activations (`[M, K]`) into MMQ `block_q8_1_mmq` layout
 /// with `src1_pad_bytes` tail padding (returned by [`ggml_mmq_workspace_bytes`]).
 pub fn ggml_quantize_mmq_q8_1(

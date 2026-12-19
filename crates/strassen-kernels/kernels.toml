@@ -5416,6 +5416,25 @@ args = [
 ]
 
 [[kernel]]
+name = "strassen_argmax_f32"
+fn_type = "FnStrassenArgmaxF32"
+unit = "custom/elementwise.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "i32"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["logits", "*const f32"],
+    ["vocab_size", "i32"],
+    ["dst_token_id", "*mut i32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
 name = "strassen_gdn_decay_gate"
 fn_type = "FnStrassenGdnDecayGate"
 unit = "custom/activation.cu"
@@ -5753,6 +5772,31 @@ args = [
     ["ne1", "i64"],
     ["ne2", "i64"],
     ["ne3", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "strassen_ggml_rms_norm_q8_1"
+fn_type = "FnStrassenGgmlRmsNormQ81"
+unit = "shims/ggml_cuda_bridge.cu"
+group = "ggml"
+precision = "fast_math"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "f16", "bf16", "q8_1"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["x", "*const f32"],
+    ["weight", "*const c_void"],
+    ["weight_dtype", "i32"],
+    ["eps", "f32"],
+    ["add_one_offset", "i32"],
+    ["nrows", "i32"],
+    ["ncols", "i32"],
+    ["dst_q8_1", "*mut c_void"],
+    ["dst_norm_opt", "*mut f32"],
     ["stream", "CuStream"],
 ]
 
@@ -6518,6 +6562,7 @@ fields = [
     ["gdn_decay_gate", "strassen_gdn_decay_gate", false],
     ["moe_weighted_sum_f32", "strassen_moe_weighted_sum_f32", false],
     ["ple_gather_conv_f32", "strassen_ple_gather_conv_f32", false],
+    ["argmax_f32", "strassen_argmax_f32", false],
 ]
 
 [[bundle]]
@@ -6667,6 +6712,7 @@ fields = [
     ["qsa_sparse_mask", "strassen_ggml_qsa_sparse_mask", true],
     ["quantize_mmq_q8_1", "strassen_ggml_quantize_mmq_q8_1", true],
     ["quantize_q8_1", "strassen_ggml_quantize_q8_1", true],
+    ["rms_norm_q8_1", "strassen_ggml_rms_norm_q8_1", true],
     ["rope", "strassen_ggml_rope", true],
     ["set_kv_max", "strassen_ggml_set_kv_max", true],
     ["ssm_conv", "strassen_ggml_ssm_conv", true],

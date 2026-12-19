@@ -355,6 +355,14 @@ impl QsaIndexerState {
         Ok(())
     }
 
+    /// Advance the logical sequence length by 1 when indexer keys live exclusively on GPU.
+    pub fn advance_device_position(&mut self) {
+        for l in 0..self.num_layers {
+            self.key_cache[l].push(Vec::new());
+        }
+        self.stale_pos = self.seq_len();
+    }
+
     /// Truncate indexer keys to `new_len` and mark `stale_pos = min(stale_pos, new_len)`,
     /// immediately dropping any pooled key at or after the rejected boundary (`q3-state-machines.md` §2).
     pub fn truncate_and_mark_stale(&mut self, new_len: usize) {
@@ -380,7 +388,7 @@ impl QsaIndexerState {
                 let base = p * self.pool_size;
                 for pos in base..base + self.pool_size {
                     let k = &self.key_cache[l][pos];
-                    for d in 0..self.indexer_dim {
+                    for d in 0..self.indexer_dim.min(k.len()) {
                         acc[d] += k[d] * inv;
                     }
                 }
@@ -932,8 +940,10 @@ pub struct SamplingParams {
     pub seed: u64,
 }
 
-impl Default for SamplingParams {
-    fn default() -> Self {
+impl SamplingParams {
+    /// Deterministic greedy decoding parameters (`temperature = 0.0`, no penalties).
+    #[inline]
+    pub const fn greedy() -> Self {
         Self {
             temperature: 0.0,
             top_k: 0,
@@ -942,6 +952,12 @@ impl Default for SamplingParams {
             frequency_penalty: 0.0,
             seed: 0,
         }
+    }
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self::greedy()
     }
 }
 
@@ -1355,6 +1371,60 @@ impl DecodeStateMachine {
             outputs.mtp_indexer_k,
             outputs.mtp_next_pending_h,
         )?;
+        self.penalty_histogram.record_committed(token);
+        self.output_stream.push(token);
+        self.pos_c += 1;
+        self.assert_invariants();
+        Ok(())
+    }
+
+    /// O(1) commit of a single undrafted token when KV, GDN, QSA, and PLE recurrent states live
+    /// directly on the CUDA device (eliminates host zero-vector allocations and CPU GDN replay!).
+    pub fn step_undrafted_device_token(
+        &mut self,
+        token: u32,
+        pending_h: Option<Vec<f32>>,
+    ) -> StateResult<()> {
+        match &self.phase {
+            TransactionPhase::Committed => {}
+            TransactionPhase::Overrun { host_pos, .. } => {
+                return Err(StateMachineError::SequenceOverrun {
+                    host_pos: *host_pos,
+                });
+            }
+            TransactionPhase::Drafting(_) | TransactionPhase::VerifiedPendingCommit(_) => {
+                return Err(StateMachineError::ActiveDraftTransaction);
+            }
+        }
+        if self.pos_c + 1 > self.capacity {
+            return Err(StateMachineError::CapacityExceeded {
+                required: self.pos_c + 1,
+                capacity: self.capacity,
+            });
+        }
+        self.flush_recurrent()?;
+
+        if let Some(ref mut g) = self.grammar {
+            g.commit_tokens(&[token])?;
+        }
+        self.kv.kv_seq_len += 1;
+        for gdn in &mut self.gdn_layers {
+            gdn.pos_r += 1;
+        }
+        self.qsa_indexer.advance_device_position();
+        self.ple_conv.pos_r += 1;
+        self.ple_window.push_committed(token);
+        self.mtp.mtp_kv_len += 1;
+        self.mtp.mtp_indexer.advance_device_position();
+        if let Some(h) = pending_h {
+            if h.len() == self.mtp.hidden_dim {
+                self.mtp.pending_h = h;
+            } else {
+                let copy_n = self.mtp.pending_h.len().min(h.len());
+                self.mtp.pending_h.fill(0.0);
+                self.mtp.pending_h[..copy_n].copy_from_slice(&h[..copy_n]);
+            }
+        }
         self.penalty_histogram.record_committed(token);
         self.output_stream.push(token);
         self.pos_c += 1;

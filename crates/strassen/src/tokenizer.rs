@@ -30,6 +30,82 @@ use crate::{Error, Result};
 const GPT2_BYTE_LEVEL_REGEX: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
+/// Canonical Qwen2 / Qwen2.5 / Qwen3 `Split` pre-tokenizer regex (`cr-418`, `cr-421`).
+pub const QWEN2_PRE_REGEX: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Canonical Qwen3.5 / Qwen4 `Split` pre-tokenizer regex preserving combining marks `[\p{L}\p{M}]+`.
+pub const QWEN35_PRE_REGEX: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Canonical Llama-3 / `llama-bpe` `Split` pre-tokenizer regex (`\p{N}{1,3}`).
+pub const LLAMA3_PRE_REGEX: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Canonical DeepSeek-LLM / DeepSeek-R1 / DeepSeek-V3 `Split` pre-tokenizer regex.
+pub const DEEPSEEK_LLM_PRE_REGEX: &str =
+    r"[\r\n]|\s?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+(?!\S)|\s+";
+
+/// Canonical DeepSeek-Coder `Split` pre-tokenizer regex.
+pub const DEEPSEEK_CODER_PRE_REGEX: &str =
+    r"[\r\n]|\s?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+(?!\S)|\s+";
+
+/// Canonical Mistral3 Tekken `Split` pre-tokenizer regex (`cr-418`).
+pub const MISTRAL3_TEKKEN_PRE_REGEX: &str =
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Map a GGUF `tokenizer.ggml.pre` identifier (`"qwen2"`, `"qwen35"`, `"llama-bpe"`,
+/// `"deepseek-llm"`, `"tekken"`, `"gpt-2"`, etc.) to its canonical `cr-418` `Split` regex.
+///
+/// Returns `None` for SentencePiece/Metaspace families (e.g. `"gemma"`, `"gemma4"`) which use
+/// `▁` Metaspace splitting + `<0xNN>` byte fallback rather than byte-level regex splitting.
+pub fn gguf_pre_tokenizer_regex(pre: &str) -> Option<&'static str> {
+    match pre.to_ascii_lowercase().as_str() {
+        "qwen2" | "qwen3" => Some(QWEN2_PRE_REGEX),
+        "qwen35" | "qwen3.5" | "qwen4" | "qwen4exp" => Some(QWEN35_PRE_REGEX),
+        "llama-bpe" | "llama3" | "llama-v3" | "llama3-bpe" | "falcon3" | "smollm" => {
+            Some(LLAMA3_PRE_REGEX)
+        }
+        "deepseek-llm" | "deepseek-v3" | "deepseek-r1" => Some(DEEPSEEK_LLM_PRE_REGEX),
+        "deepseek-coder" => Some(DEEPSEEK_CODER_PRE_REGEX),
+        "tekken" | "mistral" | "mistral3" => Some(MISTRAL3_TEKKEN_PRE_REGEX),
+        "gemma" | "gemma2" | "gemma3" | "gemma4" => None,
+        "gpt-2" | "gpt2" | "default" | "" => Some(GPT2_BYTE_LEVEL_REGEX),
+        other if other.contains("qwen4") || other.contains("qwen35") => Some(QWEN35_PRE_REGEX),
+        other if other.contains("qwen") => Some(QWEN2_PRE_REGEX),
+        other if other.contains("llama") => Some(LLAMA3_PRE_REGEX),
+        other if other.contains("deepseek") => Some(DEEPSEEK_LLM_PRE_REGEX),
+        other if other.contains("gemma") => None,
+        _ => Some(GPT2_BYTE_LEVEL_REGEX),
+    }
+}
+
+/// Embedded GGUF v2/v3 tokenizer metadata (`tokenizer.ggml.*` and `tokenizer.chat_template`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GgufTokenizerMetadata {
+    /// `tokenizer.ggml.model` (e.g. `"gpt2"`, `"gemma4"`, `"llama"`).
+    pub model: String,
+    /// `tokenizer.ggml.pre` (e.g. `"qwen2"`, `"qwen35"`, `"llama-bpe"`, `"deepseek-llm"`, `"gemma"`).
+    pub pre: Option<String>,
+    /// `tokenizer.ggml.tokens` (indexed by token ID `0..vocab_size`).
+    pub tokens: Vec<String>,
+    /// `tokenizer.ggml.merges` (`"left right"` BPE merge lines in rank order).
+    pub merges: Vec<String>,
+    /// `tokenizer.ggml.token_type` (`1=NORMAL, 2=UNKNOWN, 3=CONTROL, 4=USER_DEFINED, 5=UNUSED, 6=BYTE`).
+    pub token_types: Vec<i32>,
+    /// Optional `tokenizer.ggml.scores` (for SentencePiece / Unigram models).
+    pub scores: Vec<f32>,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: Option<u32>,
+    pub eot_token_id: Option<u32>,
+    pub pad_token_id: Option<u32>,
+    pub unk_token_id: Option<u32>,
+    pub add_bos_token: Option<bool>,
+    pub add_eos_token: Option<bool>,
+    pub add_space_prefix: Option<bool>,
+    pub chat_template: Option<String>,
+}
+
 /// Default HuggingFace WordPiece per-word character limit.
 const DEFAULT_MAX_INPUT_CHARS_PER_WORD: usize = 200;
 
@@ -589,6 +665,309 @@ impl Tokenizer {
             max_input_chars_per_word,
             byte_fallback,
             default_max_length,
+            byte_encoder,
+            byte_decoder,
+        })
+    }
+
+    /// Construct a pure-Rust [`Tokenizer`] directly from embedded GGUF v2/v3 metadata
+    /// (`tokenizer.ggml.*`) with ZERO external `tokenizer.json` file required (`cr-401` M2D).
+    pub fn from_gguf_metadata(meta: &GgufTokenizerMetadata) -> Result<Self> {
+        if meta.tokens.is_empty() {
+            return Err(Error::Config(
+                "GGUF tokenizer metadata has empty `tokenizer.ggml.tokens`".into(),
+            ));
+        }
+
+        let mut vocab = HashMap::with_capacity(meta.tokens.len());
+        let mut id_to_token = HashMap::with_capacity(meta.tokens.len());
+        for (idx, tok) in meta.tokens.iter().enumerate() {
+            let id = u32::try_from(idx).map_err(|_| {
+                Error::Config(format!("GGUF vocab index {idx} overflows u32"))
+            })?;
+            // Preserve first ID if duplicate placeholders exist, while always storing `id_to_token`.
+            vocab.entry(tok.clone()).or_insert(id);
+            id_to_token.insert(id, tok.clone());
+        }
+
+        let mut bpe_sym_to_id: HashMap<String, u32> = HashMap::new();
+        let mut bpe_id_to_sym: Vec<String> = Vec::new();
+        let mut intern = |s: &str| -> u32 {
+            if let Some(&id) = bpe_sym_to_id.get(s) {
+                return id;
+            }
+            let id = bpe_id_to_sym.len() as u32;
+            bpe_sym_to_id.insert(s.to_owned(), id);
+            bpe_id_to_sym.push(s.to_owned());
+            id
+        };
+
+        let mut bpe_merges: HashMap<(u32, u32), (usize, u32)> =
+            HashMap::with_capacity(meta.merges.len());
+        for (rank, line) in meta.merges.iter().enumerate() {
+            if let Some((a, b)) = line.split_once(' ') {
+                let a_id = intern(a);
+                let b_id = intern(b);
+                let mut merged = String::with_capacity(a.len() + b.len());
+                merged.push_str(a);
+                merged.push_str(b);
+                let merged_id = intern(&merged);
+                bpe_merges.entry((a_id, b_id)).or_insert((rank, merged_id));
+            }
+        }
+
+        let model_lc = meta.model.to_ascii_lowercase();
+        let pre_str = meta.pre.as_deref().unwrap_or("");
+        let pre_lc = pre_str.to_ascii_lowercase();
+        let is_gemma_or_spm = model_lc == "gemma4"
+            || model_lc == "gemma"
+            || pre_lc.starts_with("gemma")
+            || (model_lc == "llama" && bpe_merges.is_empty());
+
+        let mut added_raw: Vec<AddedToken> = Vec::new();
+        let mut added_token_ids = HashSet::new();
+        let mut special_token_ids = HashSet::new();
+        let mut has_byte_type = false;
+
+        let mut register_added = |id: u32, tok: &str, special: bool| {
+            if tok.is_empty() {
+                return;
+            }
+            if special {
+                special_token_ids.insert(id);
+            }
+            if added_token_ids.insert(id) {
+                added_raw.push(AddedToken {
+                    content: tok.to_owned(),
+                    id,
+                    special,
+                    single_word: false,
+                    lstrip: false,
+                    rstrip: false,
+                });
+            }
+        };
+
+        if !meta.token_types.is_empty() {
+            for (idx, tok) in meta.tokens.iter().enumerate() {
+                let id = idx as u32;
+                let tt = meta.token_types.get(idx).copied().unwrap_or(1);
+                match tt {
+                    3 => register_added(id, tok, true),  // LLAMA_TOKEN_TYPE_CONTROL
+                    4 => register_added(id, tok, false), // LLAMA_TOKEN_TYPE_USER_DEFINED
+                    6 => has_byte_type = true,           // LLAMA_TOKEN_TYPE_BYTE
+                    _ => {}
+                }
+            }
+        } else {
+            // Fallback for minimal GGUFs that omit `tokenizer.ggml.token_type`:
+            // register canonical Qwen / chat control tokens atomically when present in vocab.
+            const KNOWN_SPECIAL: &[(&str, bool)] = &[
+                ("<|endoftext|>", true),
+                ("<|im_start|>", true),
+                ("<|im_end|>", true),
+                ("<|vision_start|>", true),
+                ("<|vision_end|>", true),
+                ("<|image_pad|>", true),
+                ("<|video_pad|>", true),
+                ("<think>", false),
+                ("</think>", false),
+                ("<s>", true),
+                ("</s>", true),
+                ("<bos>", true),
+                ("<eos>", true),
+                ("<pad>", true),
+                ("<unk>", true),
+                ("<|begin_of_text|>", true),
+                ("<|end_of_text|>", true),
+                ("<|eot_id|>", true),
+                ("[INST]", true),
+                ("[/INST]", true),
+                ("<|channel>", false),
+                ("<channel|>", false),
+                ("<turn|>", true),
+                ("<end_of_turn>", true),
+            ];
+            for &(tok, is_special) in KNOWN_SPECIAL {
+                if let Some(&id) = vocab.get(tok) {
+                    register_added(id, tok, is_special);
+                }
+            }
+        }
+
+        let resolve_id_pair = |opt_id: Option<u32>, fallbacks: &[&str]| -> Option<(String, u32)> {
+            if let Some(id) = opt_id
+                && let Some(tok) = id_to_token.get(&id)
+            {
+                return Some((tok.clone(), id));
+            }
+            lookup_any(&vocab, fallbacks)
+        };
+
+        let bos = resolve_id_pair(
+            meta.bos_token_id,
+            &["<|begin_of_text|>", "<bos>", "<s>", "<|startoftext|>"],
+        );
+        let eos = resolve_id_pair(
+            meta.eos_token_id,
+            &["<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<eos>", "</s>"],
+        );
+        let pad = resolve_id_pair(
+            meta.pad_token_id,
+            &["<|endoftext|>", "<pad>", "[PAD]"],
+        );
+        let unk = resolve_id_pair(meta.unk_token_id, &["<unk>", "[UNK]"]);
+        let special = SpecialTokens { bos, eos, pad, unk };
+
+        for pair in [&special.bos, &special.eos, &special.pad, &special.unk]
+            .into_iter()
+            .flatten()
+        {
+            register_added(pair.1, &pair.0, true);
+        }
+        if let Some(eot_id) = meta.eot_token_id
+            && let Some(tok) = id_to_token.get(&eot_id)
+        {
+            register_added(eot_id, tok, true);
+        }
+
+        added_raw.sort_by(|a, b| {
+            b.content
+                .len()
+                .cmp(&a.content.len())
+                .then_with(|| b.special.cmp(&a.special))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let byte_fallback = has_byte_type || vocab.contains_key("<0x00>");
+
+        let (kind, normalizer, pre_tokenizer, decoder_mode, unigram) = if is_gemma_or_spm {
+            let prepend_space = meta.add_space_prefix.unwrap_or(model_lc == "llama");
+            let norm = if prepend_space {
+                Some(NormalizerStep::Sequence(vec![
+                    NormalizerStep::Prepend("▁".to_owned()),
+                    NormalizerStep::ReplaceString {
+                        pattern: " ".to_owned(),
+                        content: "▁".to_owned(),
+                    },
+                ]))
+            } else {
+                Some(NormalizerStep::ReplaceString {
+                    pattern: " ".to_owned(),
+                    content: "▁".to_owned(),
+                })
+            };
+            let decoder = DecoderMode::Metaspace {
+                replacement: '▁',
+                strip_leading_space: prepend_space,
+            };
+            if bpe_merges.is_empty() && !meta.scores.is_empty() {
+                let mut pieces = HashMap::with_capacity(meta.tokens.len());
+                let mut max_piece_bytes = 1usize;
+                let mut min_score = 0.0_f64;
+                let mut has_min = false;
+                for (idx, tok) in meta.tokens.iter().enumerate() {
+                    let id = idx as u32;
+                    if special_token_ids.contains(&id) {
+                        continue;
+                    }
+                    let sc = f64::from(meta.scores.get(idx).copied().unwrap_or(0.0));
+                    if !has_min || sc < min_score {
+                        min_score = sc;
+                        has_min = true;
+                    }
+                    max_piece_bytes = max_piece_bytes.max(tok.len());
+                    pieces.entry(tok.clone()).or_insert((id, sc));
+                }
+                let unk_id = special.unk.as_ref().map_or(0, |(_, id)| *id);
+                let pre_tok = PreTokenizerStep::Metaspace {
+                    replacement: '▁',
+                    prepend_scheme: PrependScheme::Never,
+                    split: false,
+                };
+                (
+                    TokenizerKind::Unigram,
+                    norm,
+                    pre_tok,
+                    decoder,
+                    Some(UnigramModel {
+                        pieces,
+                        max_piece_bytes,
+                        unk_id,
+                        unk_score: min_score - 10.0,
+                    }),
+                )
+            } else {
+                let nl_re = TokenizerRegex::compile(r"\r\n|\r|\n")?;
+                let pre_tok = PreTokenizerStep::Sequence(vec![
+                    PreTokenizerStep::Split {
+                        pattern: SplitPattern::Regex(nl_re),
+                        behavior: SplitBehavior::Isolated,
+                        invert: false,
+                    },
+                    PreTokenizerStep::Split {
+                        pattern: SplitPattern::String("▁".to_owned()),
+                        behavior: SplitBehavior::MergedWithNext,
+                        invert: false,
+                    },
+                    PreTokenizerStep::Digits {
+                        individual_digits: true,
+                    },
+                ]);
+                (TokenizerKind::ByteLevelBpe, norm, pre_tok, decoder, None)
+            }
+        } else {
+            let pat = gguf_pre_tokenizer_regex(pre_str).unwrap_or(GPT2_BYTE_LEVEL_REGEX);
+            let re = TokenizerRegex::compile(pat)?;
+            let norm = if pre_lc.starts_with("qwen") {
+                Some(NormalizerStep::Nfc)
+            } else {
+                None
+            };
+            let pre_tok = PreTokenizerStep::Sequence(vec![
+                PreTokenizerStep::Split {
+                    pattern: SplitPattern::Regex(re),
+                    behavior: SplitBehavior::Isolated,
+                    invert: false,
+                },
+                PreTokenizerStep::ByteLevel {
+                    add_prefix_space: false,
+                    use_regex: false,
+                    gpt2_regex: None,
+                },
+            ]);
+            (
+                TokenizerKind::ByteLevelBpe,
+                norm,
+                pre_tok,
+                DecoderMode::ByteLevel,
+                None,
+            )
+        };
+
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_tables();
+
+        Ok(Self {
+            kind,
+            normalizer,
+            pre_tokenizer,
+            decoder_mode,
+            vocab,
+            id_to_token,
+            bpe_sym_to_id,
+            bpe_id_to_sym,
+            bpe_merges,
+            unigram,
+            added_raw,
+            added_normalized: Vec::new(),
+            added_token_ids,
+            special_token_ids,
+            special,
+            continuing_subword_prefix: String::new(),
+            end_of_word_suffix: None,
+            max_input_chars_per_word: DEFAULT_MAX_INPUT_CHARS_PER_WORD,
+            byte_fallback,
+            default_max_length: None,
             byte_encoder,
             byte_decoder,
         })
