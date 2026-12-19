@@ -675,8 +675,8 @@ pub fn resolve_hy_nomas_canvas(
 }
 
 /// Build a Stage-1 [`DryRunTape`] for one Hy-Nomas `MMDoubleStreamBlock` + `ActionModule` step,
-/// explicitly declaring [`DynamicBound::KvGrowthBound`] for the persistent 54-layer multi-turn
-/// sliding-window KV cache (`past_frames` history + active segment).
+/// explicitly declaring [`DynamicBound::KvGrowthBound`] for the single active layer's multi-turn
+/// sliding-window K/V assembly (`past_frames` history + active segment).
 pub fn build_hy_nomas_step_tape(
     cfg: &HyNomasConfig,
     batch: u32,
@@ -701,17 +701,17 @@ pub fn build_hy_nomas_step_tape(
     let hd = cfg.head_dim;
     let cam_d = cfg.camera_attention_dim;
 
-    // 54-layer persistent KV cache growth bound across turns: K+V BF16 across all layers.
+    // Per-layer active K/V assembly growth bound (`[hist | cur]` in BF16): only one layer executes
+    // inside `ctx.scope` at a time, while archived segments live on host RAM (`HyNomasKvCache`).
     let hist_tokens = cfg
         .past_frames
         .saturating_mul(lat_h)
         .saturating_mul(lat_w);
     let max_kv_tokens = hist_tokens.saturating_add(total);
-    let bytes_per_kv_token = (cfg.num_layers as u64)
-        .saturating_mul(b as u64)
+    let bytes_per_kv_token = (b as u64)
         .saturating_mul(heads as u64)
         .saturating_mul(hd as u64)
-        .saturating_mul(4); // K + V in BF16 (2 bytes each)
+        .saturating_mul(4); // K + V in BF16 (2 bytes each) for ONE active layer
 
     let mut tape = DryRunTape::new("hy_nomas_double_stream_action_step");
     tape.record_op(
@@ -760,7 +760,9 @@ pub fn build_hy_nomas_step_tape(
         .with_release_after(4),
     );
 
-    // Persistent FP32 denoised latent `[B, C, T_lat, H_lat, W_lat]` + text conditioning.
+    // Persistent FP32 denoised latent `[B, C, T_lat, H_lat, W_lat]`, text conditioning,
+    // cross-layer BF16 hidden streams (`img + txt`), and transient single-layer dequantized
+    // `past_frames` KV prefix read by `HyNomasKvCache::read_layer_history` before concat.
     let latent_bytes = (b as u64)
         .saturating_mul(cfg.in_channels as u64)
         .saturating_mul(img_tokens as u64)
@@ -768,7 +770,16 @@ pub fn build_hy_nomas_step_tape(
     let text_bytes = (b_txt as u64)
         .saturating_mul(cfg.text_embed_dim as u64)
         .saturating_mul(2);
-    tape.set_persistent_bytes(latent_bytes.saturating_add(text_bytes));
+    let hidden_stream_bytes = (b_total as u64)
+        .saturating_mul(d as u64)
+        .saturating_mul(2);
+    let hist_kv_staging_bytes = (hist_tokens as u64).saturating_mul(bytes_per_kv_token);
+    tape.set_persistent_bytes(
+        latent_bytes
+            .saturating_add(text_bytes)
+            .saturating_add(hidden_stream_bytes)
+            .saturating_add(hist_kv_staging_bytes),
+    );
     tape
 }
 
