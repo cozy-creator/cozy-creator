@@ -7,45 +7,45 @@ use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SO
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
     #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "mask_image")]
     pub mask: Option<StagedMedia>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.")]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "mask_image")]
     pub mask: Option<StagedMedia>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "Fibo 2.0 on a canvas: Edit Turbo, or Dev.")]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -56,7 +56,7 @@ pub struct ImageInput {
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "mask_image")]
     pub mask: Option<StagedMedia>,
 }
 

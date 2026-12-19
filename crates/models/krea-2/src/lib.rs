@@ -19,11 +19,14 @@
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod config;
 pub mod model;
 pub mod pipeline;
+pub mod plugin;
 
 #[cfg(test)]
 mod tests;
@@ -50,4 +53,14 @@ pub use pipeline::{
     Krea2DenoiseOutput, Krea2GenerateOutput, Krea2GenerateParams, Krea2Pipeline, Krea2Vae,
     krea_cfg_combine, krea_cfg_combine_tensor, krea2_vae_config, pack_krea2_latents,
     unpack_krea2_latents,
+};
+pub use plugin::{
+    KREA2_DEFAULT_IMG2IMG_DENOISE, KREA2_EDIT_MAX_MEGAPIXELS, KREA2_EDIT_MAX_PICTURES,
+    KREA2_EDIT_REF_BOOST, KREA2_MAX_REF_PIXELS, KREA2_RAW_DEFAULT_MEGAPIXELS,
+    KREA2_TURBO_DEFAULT_MEGAPIXELS, Krea2AdapterKind, Krea2GenerateInputs,
+    Krea2GenerateInputsFields, Krea2GenerateTurboInputs, Krea2GenerateTurboInputsFields,
+    Krea2ImageInputs, Krea2ImageInputsFields, Krea2NoiseSource, Krea2Plugin, Krea2Session,
+    build_krea2_edit_ref_specs, cap_krea2_reference_dimensions, default_guidance, default_steps,
+    fit_krea2_edit_image, krea2_text_encode_request, krea2_text_encode_request_with_pictures,
+    resolve_krea2_size, truncate_krea2_sigmas,
 };

@@ -239,6 +239,7 @@ impl Ideogram46EmbedScalar {
 
 /// QKV projection supporting both Diffusers split (`to_q/to_k/to_v`) and Comfy fused (`qkv`).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Ideogram46QkvProj {
     Split {
         to_q: Linear,
@@ -704,6 +705,7 @@ pub struct Ideogram46Transformer {
     pub config: Ideogram46Config,
     pub pinned: PinnedModule<Ideogram46Pinned>,
     pub layers: StreamedBlocks<Ideogram46TransformerBlock>,
+    pub dominant_lane: strassen::QuantLane,
 }
 
 impl Ideogram46Transformer {
@@ -755,7 +757,22 @@ impl Ideogram46Transformer {
             config: config.clone(),
             pinned,
             layers,
+            dominant_lane: loader.dominant_lane(),
         })
+    }
+
+    /// Suspend VMM streaming plans before yielding at a `StepYieldGate` boundary.
+    pub fn suspend_vmm_plans(&mut self) {
+        self.layers.deactivate_plan();
+    }
+
+    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
+    pub fn resume_vmm_plans(
+        &mut self,
+        loras: &std::sync::Arc<strassen::adapter::LoraSet>,
+        allow_plan_activate: bool,
+    ) -> Result<()> {
+        self.layers.resume_plan(loras, allow_plan_activate)
     }
 
     /// Compute timestep-independent conditioning tokens (`[text | refs]` projected into `emb_dim`

@@ -2,12 +2,13 @@
 //! forward pass, `strassen::model::Pipeline`, and unified CPU/CUDA benchmark runner.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::QuantLane;
+use strassen::{QuantLane, StepYieldGate};
 use strassen::model::RunCallbacks;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, LinearPrologue, RMSNorm,
@@ -78,6 +79,8 @@ pub struct QwenImage2Weights {
     pub config: QwenImage2Config,
     pub pinned: PinnedModule<QwenImage2Pinned>,
     pub blocks: StreamedBlocks<QwenImage2Block>,
+    /// Dominant weight quantization lane observed at load time (used for attention policy).
+    pub dominant_lane: QuantLane,
 }
 
 impl QwenImage2Weights {
@@ -137,7 +140,22 @@ impl QwenImage2Weights {
             config: cfg.clone(),
             pinned,
             blocks,
+            dominant_lane: loader.dominant_lane(),
         })
+    }
+
+    /// Suspend VMM streaming plans before yielding at a `StepYieldGate` boundary.
+    pub fn suspend_vmm_plans(&mut self) {
+        self.blocks.deactivate_plan();
+    }
+
+    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
+    pub fn resume_vmm_plans(
+        &mut self,
+        loras: &Arc<LoraSet>,
+        allow_plan_activate: bool,
+    ) -> strassen::Result<()> {
+        self.blocks.resume_plan(loras, allow_plan_activate)
     }
 }
 
@@ -459,7 +477,7 @@ impl QwenImage2Block {
 
 /// Optional I2I reference-image, Fun Acc PDD, and stacked-LoRA options for
 /// [`QwenImage2Pipeline::denoise_with_options`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Qwen2DenoiseOptions<'a> {
     /// Concatenated reference image latents (`[sum(ref_h * ref_w), in_channels]` BF16).
     pub reference_latents_bf16: Option<&'a [u8]>,
@@ -480,21 +498,6 @@ pub struct Qwen2DenoiseOptions<'a> {
     pub sync_per_step: bool,
 }
 
-impl Default for Qwen2DenoiseOptions<'_> {
-    fn default() -> Self {
-        Self {
-            reference_latents_bf16: None,
-            reference_grids: &[],
-            image_pad_mask: None,
-            encoder_hidden_states_mask: None,
-            pdd_heads: None,
-            loras: None,
-            force_host_kv_offload: false,
-            sync_per_step: false,
-        }
-    }
-}
-
 /// Encoded reference image latent grids `[(H/16, W/16), ...]` and concatenated BF16 latent bytes.
 pub type EncodedReferences = (Vec<(u32, u32)>, Vec<u8>);
 
@@ -510,6 +513,15 @@ enum PrefixKvStore {
         k_staging: Box<Tensor>,
         v_staging: Box<Tensor>,
     },
+}
+
+/// Optional cooperative preemption & parity-tap hooks for [`QwenImage2Pipeline`] denoising runs.
+#[derive(Default)]
+pub struct Qwen2DenoiseHooks<'a> {
+    pub yield_gate: Option<&'a Arc<StepYieldGate>>,
+    pub cancel_flag: Option<&'a AtomicBool>,
+    pub on_step0_velocity: Option<&'a mut dyn FnMut(Vec<f32>, usize, usize)>,
+    pub on_final_latents: Option<&'a mut dyn FnMut(Vec<f32>, usize, usize)>,
 }
 
 /// End-to-end Qwen-Image 2.1 pipeline built cleanly on `strassen::v1` (CPU & CUDA), supporting
@@ -529,6 +541,10 @@ pub struct QwenImage2Pipeline {
 impl QwenImage2Pipeline {
     pub fn variant(&self) -> &str {
         &self.variant_label
+    }
+
+    pub fn dominant_lane(&self) -> QuantLane {
+        self.weights.dominant_lane
     }
 
     pub fn new(engine: Arc<Engine>, weights: QwenImage2Weights, use_graphs: bool) -> Self {
@@ -754,6 +770,38 @@ impl QwenImage2Pipeline {
         opts: &Qwen2DenoiseOptions<'_>,
         cb: &mut dyn RunCallbacks,
     ) -> strassen::Result<(Tensor, Vec<f64>, strassen::ctx::StepTelemetry, PrefixKvCacheSpec)> {
+        self.denoise_with_options_and_hooks(
+            latents_bf16,
+            prompt_embeds_bf16,
+            width,
+            height,
+            prompt_tokens,
+            sigmas,
+            quant_policy,
+            attn_policy,
+            opts,
+            &mut Qwen2DenoiseHooks::default(),
+            cb,
+        )
+    }
+
+    /// Same as [`Self::denoise_with_options`] with [`Qwen2DenoiseHooks`] for cooperative
+    /// `StepYieldGate` preemption and `v.step0` / `latent.final` parity taps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_with_options_and_hooks(
+        &mut self,
+        latents_bf16: &[u8],
+        prompt_embeds_bf16: &[u8],
+        width: u32,
+        height: u32,
+        prompt_tokens: usize,
+        sigmas: &[f64],
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        opts: &Qwen2DenoiseOptions<'_>,
+        hooks: &mut Qwen2DenoiseHooks<'_>,
+        cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<(Tensor, Vec<f64>, strassen::ctx::StepTelemetry, PrefixKvCacheSpec)> {
         let (rows, cols) = validate_canvas_dimensions(width, height)
             .map_err(|e| strassen::Error::Config(e.to_string()))?;
         let img_tokens = (rows as usize) * (cols as usize);
@@ -830,6 +878,7 @@ impl QwenImage2Pipeline {
             }
         }
 
+        let active_loras_for_resume = Arc::clone(&active_loras);
         let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
             .with_quant_policy(quant_policy)
             .with_attn_policy(attn_policy)
@@ -946,6 +995,7 @@ impl QwenImage2Pipeline {
         };
 
         let mut step_graph = StepGraph::new(self.use_graphs);
+        let _yield_loop_guard = hooks.yield_gate.map(|g| g.enter_loop());
         let _plan_guard = self.engine.denoise_plan_guard();
         let gh = geometry_hash(&[1, img_tokens, prefix_len, d]);
         let num_steps = sigmas.len().saturating_sub(1);
@@ -1122,6 +1172,12 @@ impl QwenImage2Pipeline {
                         let pred_bf16 = self.weights.pinned.proj_out.forward(s, &normed)?;
                         to_dtype(s, &pred_bf16, DType::F32)?
                     };
+                    if step_idx == 0
+                        && let Some(tap_v0) = hooks.on_step0_velocity.as_deref_mut()
+                    {
+                        let v0 = pred_f32.to_host_f32(s)?;
+                        tap_v0(v0, img_tokens, cfg.packed_out_channels() as usize);
+                    }
                     pdd_euler_step_f32_in_place(s, &mut latents, &pred_f32, dt)
                         .map_err(|e| strassen::Error::Config(e.to_string()))
                 })?;
@@ -1138,9 +1194,31 @@ impl QwenImage2Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, sigma);
+
+            // Cooperative Tier-2 step-boundary preemption (`xs-262`).
+            if step_idx + 1 < num_steps
+                && let Some(gate) = hooks.yield_gate
+            {
+                let allow_plan_activate = !self.use_graphs || step_idx >= 1;
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    hooks.cancel_flag,
+                    &mut self.weights,
+                    |w| {
+                        self.engine.sync_compute()?;
+                        w.suspend_vmm_plans();
+                        Ok(self.engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |w| w.resume_vmm_plans(&active_loras_for_resume, allow_plan_activate),
+                )?;
+            }
         }
         if !opts.sync_per_step && num_steps > 0 {
             self.engine.sync_compute()?;
+        }
+        if let Some(tap_lat) = hooks.on_final_latents.as_deref_mut() {
+            let lf = latents.to_host_f32(&ctx)?;
+            tap_lat(lf, img_tokens, in_c);
         }
 
         Ok((latents, per_step_ms, ctx.telemetry(), kv_spec))

@@ -37,9 +37,13 @@ pub use crate::plugin::{
 };
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
-    NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncodeRgbImage, TextEncoderService,
+    NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
+    TextEncoderService,
 };
-pub use crate::weights::{ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundWeightSlot, WeightSlots};
+pub use crate::weights::{
+    ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
+    BoundWeightSlot, WeightSlots,
+};
 
 #[cfg(test)]
 mod tests {
@@ -78,6 +82,7 @@ mod tests {
                 hidden_states_bf16: None,
                 shape: vec![token_count, 4],
                 attention_mask: Some(vec![1u8; token_count]),
+                image_pad_mask: None,
                 pooled: None,
                 token_count,
             })

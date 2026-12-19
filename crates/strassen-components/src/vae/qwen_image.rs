@@ -722,7 +722,8 @@ impl RowStripConfig {
             .saturating_mul(elem_bytes)
             .max(1);
         let budget = self.strip_budget_bytes.max(16 * 1024 * 1024);
-        let mut rows = ((budget / bpr).clamp(4, in_h as u64) as usize)
+        let hi = (in_h as u64).max(1);
+        let mut rows = ((budget / bpr).clamp(4.min(hi), hi) as usize)
             .min(in_h)
             .max(1);
         if let Some(cap) = self.max_strip_rows {

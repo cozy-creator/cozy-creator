@@ -1110,6 +1110,7 @@ impl Krea2TransformerBlock {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_split_adaln(
         ctx: &StepCtx,
         norm: &RMSNorm,
@@ -1395,6 +1396,8 @@ pub struct Krea2Transformer2DModel {
     pub pinned: PinnedModule<Krea2Pinned>,
     pub blocks: StreamedBlocks<Krea2TransformerBlock>,
     pub img_in_override: Option<PinnedModule<Krea2ImgInOverride>>,
+    /// Dominant weight quantization lane observed at load time (used for attention policy).
+    pub dominant_lane: strassen::QuantLane,
 }
 
 impl Krea2Transformer2DModel {
@@ -1435,7 +1438,22 @@ impl Krea2Transformer2DModel {
             pinned,
             blocks,
             img_in_override: None,
+            dominant_lane: loader.dominant_lane(),
         })
+    }
+
+    /// Suspend VMM streaming plans before yielding at a `StepYieldGate` boundary.
+    pub fn suspend_vmm_plans(&mut self) {
+        self.blocks.deactivate_plan();
+    }
+
+    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
+    pub fn resume_vmm_plans(
+        &mut self,
+        loras: &std::sync::Arc<strassen::adapter::LoraSet>,
+        allow_plan_activate: bool,
+    ) -> Result<()> {
+        self.blocks.resume_plan(loras, allow_plan_activate)
     }
 
     /// Attach a widened `img_in.modules_to_save` control override (e.g. `depth` `[6144, 128]`).

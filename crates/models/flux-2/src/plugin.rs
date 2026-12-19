@@ -2193,6 +2193,7 @@ mod tests {
                 hidden_states_bf16: None,
                 shape: vec![self.seq_len, self.hidden_dim],
                 attention_mask: None,
+                image_pad_mask: None,
                 pooled: None,
                 token_count: self.seq_len,
             })

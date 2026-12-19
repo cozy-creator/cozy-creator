@@ -9,12 +9,24 @@
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod pdd;
+pub mod plugin;
 pub mod runner;
 pub mod vae;
 
+pub use plugin::{
+    QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX, QWEN2_TRANSPARENT_PROMPT_SUFFIX,
+    QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QwenImage2GenerateInputs, QwenImage2GenerateInputsFields,
+    QwenImage2GenerateTurboInputs, QwenImage2GenerateTurboInputsFields, QwenImage2ImageInputs,
+    QwenImage2ImageInputsFields, QwenImage2NoiseSource, QwenImage2Plugin, QwenImage2Session,
+    QwenImage2UpscaleInputs, QwenImage2UpscaleInputsFields, calculate_qwen2_reference_dimensions,
+    default_steps, estimate_qwen2_text_tokens, qwen_image_2_text_encode_request,
+    resolve_qwen_image_2_size, wrap_qwen_image_2_transparent_prompt,
+};
 pub use strassen_media::edit_preserve::SourceImage;
 pub use pdd::{
     BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
@@ -368,7 +380,6 @@ impl QwenImage2Model {
             QuantLane::Bf16 | QuantLane::Fp16 => 200,
             QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => 102,
             QuantLane::W4A8ConvRot | QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => 56,
-            _ => 200,
         };
         let manifest = self.manifest();
         manifest

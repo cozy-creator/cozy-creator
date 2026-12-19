@@ -1478,6 +1478,8 @@ pub struct BriaFibo2Transformer2DModel {
     pub pinned: PinnedModule<Fibo2Pinned>,
     pub noise_refiner: StreamedBlocks<Fibo2TransformerBlock>,
     pub layers: StreamedBlocks<Fibo2TransformerBlock>,
+    /// Dominant weight quantization lane observed at load time (used for attention policy).
+    pub dominant_lane: strassen::QuantLane,
 }
 
 impl BriaFibo2Transformer2DModel {
@@ -1526,7 +1528,26 @@ impl BriaFibo2Transformer2DModel {
             pinned,
             noise_refiner,
             layers,
+            dominant_lane: loader.dominant_lane(),
         })
+    }
+
+    /// Suspend VMM streaming plans on both `noise_refiner` and main `layers` before yielding at a
+    /// `StepYieldGate` boundary.
+    pub fn suspend_vmm_plans(&mut self) {
+        self.noise_refiner.deactivate_plan();
+        self.layers.deactivate_plan();
+    }
+
+    /// Resume VMM streaming plans on both `noise_refiner` and main `layers` after returning from a
+    /// `StepYieldGate` pause.
+    pub fn resume_vmm_plans(
+        &mut self,
+        loras: &std::sync::Arc<strassen::adapter::LoraSet>,
+        allow_plan_activate: bool,
+    ) -> Result<()> {
+        self.noise_refiner.resume_plan(loras, allow_plan_activate)?;
+        self.layers.resume_plan(loras, allow_plan_activate)
     }
 
     /// Compute the dynamic Perceiver gist token count for a text sequence of `text_len` tokens.

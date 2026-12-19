@@ -34,6 +34,14 @@ pub trait ModelSession: Any + Send + 'static {
         Ok(())
     }
 
+    /// Returns `true` when this session manages specialized adapter stacks (such as Fun Acc PDD,
+    /// `img_in.modules_to_save`, or request-conditional built-in adapters) directly from
+    /// [`WeightSlots`] (`ADAPTER_SLOTS_RESOURCE_KEY`), telling `PluginHost` to skip generic
+    /// blanket `set_loras` merging.
+    fn handles_own_adapters(&self) -> bool {
+        false
+    }
+
     /// Release ephemeral GPU scratch buffers, cached contexts, and detached shared resources
     /// without unmapping resident VMM weights.
     fn release_scratch(&mut self);
@@ -83,6 +91,7 @@ impl ModelSession for StatelessSession {
 /// Host construction metadata supplied during [`ModelPlugin::prepare`] (`PrepareRequest`).
 #[derive(Debug, Clone, Default)]
 pub struct PrepareMeta {
+    pub application: String,
     pub variant_name: String,
     pub block_count: usize,
     pub residency_mode: Option<Value>,
@@ -138,6 +147,13 @@ pub trait ModelPlugin: Send + Sync {
     /// Defaults to the public catalog entrypoint fields from [`ModelPlugin::spec`].
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         self.spec().entrypoint(entrypoint).map(|ep| ep.fields)
+    }
+
+    /// Optional companion [`ModelSpec`]s served by this same plugin family (e.g. `_/rmbg-3`
+    /// sharing `family = "fibo-2"`), so `PluginRegistry` validates companion manifests and routes
+    /// their IDs/aliases cleanly without mutating the primary `ModelSpec`.
+    fn companion_specs(&self) -> &'static [&'static ModelSpec] {
+        &[]
     }
 
     /// Execute one validated primary-entrypoint invocation against `ctx`.
@@ -232,6 +248,11 @@ pub trait ErasedModelPlugin: Send + Sync {
     /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint`.
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]>;
 
+    /// Optional companion model specifications served by this same plugin.
+    fn plugin_companion_specs(&self) -> &'static [&'static ModelSpec] {
+        &[]
+    }
+
     /// Construct a resident warm [`ModelSession`] from `engine` and `weights`.
     fn load_session(
         &self,
@@ -277,6 +298,10 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         ModelPlugin::wire_fields_for_entrypoint(self, entrypoint)
+    }
+
+    fn plugin_companion_specs(&self) -> &'static [&'static ModelSpec] {
+        ModelPlugin::companion_specs(self)
     }
 
     fn load_session(

@@ -702,7 +702,6 @@ impl Krea2Model {
             QuantLane::Bf16 | QuantLane::Fp16 => 200,
             QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => 102,
             QuantLane::W4A8ConvRot | QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => 56,
-            _ => 200,
         };
         let manifest = self.manifest();
         manifest

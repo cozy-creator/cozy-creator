@@ -116,12 +116,12 @@ pub fn diff_snapback(
 
     // 1. Per-pixel mean absolute RGB difference in [0, 255].
     let mut diff = vec![0.0_f32; n];
-    for i in 0..n {
+    for (i, d_out) in diff.iter_mut().enumerate() {
         let p = i * 3;
         let dr = (f32::from(output.data[p]) - f32::from(cref_img.data[p])).abs();
         let dg = (f32::from(output.data[p + 1]) - f32::from(cref_img.data[p + 1])).abs();
         let db = (f32::from(output.data[p + 2]) - f32::from(cref_img.data[p + 2])).abs();
-        diff[i] = (dr + dg + db) * (1.0 / 3.0);
+        *d_out = (dr + dg + db) * (1.0 / 3.0);
     }
 
     // 2. Separable Gaussian blur with reflect-101 border (matching cv2.GaussianBlur(d, (0,0), sigma)).
@@ -228,8 +228,7 @@ pub fn diff_snapback(
 
     // 6. Final alpha blend: clamp(ref * (1 - a) + out * a, 0, 255).
     let mut res = vec![0u8; n * 3];
-    for i in 0..n {
-        let a = alpha[i];
+    for (i, &a) in alpha.iter().enumerate() {
         let p = i * 3;
         if a <= 0.0 {
             res[p] = ref_img.data[p];
@@ -492,6 +491,7 @@ fn lab_to_rgb_u8(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
     let y = lab_f_inv(fy);
     let z = lab_f_inv(fz) * 1.088754;
 
+    #[allow(clippy::excessive_precision)]
     let rl = 3.240479 * x - 1.537150 * y - 0.498535 * z;
     let gl = -0.969256 * x + 1.875992 * y + 0.041556 * z;
     let bl = 0.055648 * x - 0.204043 * y + 1.057311 * z;
