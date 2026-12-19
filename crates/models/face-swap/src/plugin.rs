@@ -1313,35 +1313,46 @@ impl FaceIdentityPlugin {
             references.push(Self::decode_staged_rgb(src)?);
         }
 
-        let mut local_session: Option<Box<dyn ModelSession>> = None;
-        if ctx.session_mut().is_none() {
-            let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            local_session = Some(sess);
-        }
-        let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
-            Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
-            None => ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
-        }
-        .ok_or_else(|| {
-            ModelError::Execution("face-identity session missing or type mismatch".into())
-        })?;
-
-        let peak_vram_bytes = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
         let media_fmt = match req.output_format {
             ImageFormat::Png => ImageOutputFormat::Png,
             ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
         };
 
         if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
-            let cfg = req.augment_config();
-            let aug = augment_reference_rgb_with_face_crops(
-                &session_ref.models.detector,
-                &references,
-                &cfg,
-            )
-            .map_err(ModelError::Execution)?;
+            let (peak_vram_bytes, aug) = if references.is_empty() {
+                let peak = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+                (
+                    peak,
+                    ReferenceAugmentOutput {
+                        references: Vec::new(),
+                        extracted_crops: Vec::new(),
+                    },
+                )
+            } else {
+                let mut local_session: Option<Box<dyn ModelSession>> = None;
+                if ctx.session_mut().is_none() {
+                    let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
+                    local_session = Some(sess);
+                }
+                let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
+                    Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
+                    None => ctx
+                        .session_mut()
+                        .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
+                }
+                .ok_or_else(|| {
+                    ModelError::Execution("face-identity session missing or type mismatch".into())
+                })?;
+                let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
+                let cfg = req.augment_config();
+                let aug = augment_reference_rgb_with_face_crops(
+                    &session_ref.models.detector,
+                    &references,
+                    &cfg,
+                )
+                .map_err(ModelError::Execution)?;
+                (peak, aug)
+            };
 
             if ctx.is_cancelled() {
                 return Err(ModelError::Cancelled);
@@ -1398,10 +1409,41 @@ impl FaceIdentityPlugin {
         };
         let target = Self::decode_staged_rgb(image_src)?;
         let opts = req.post_pass_options();
-        let post = session_ref
-            .models
-            .apply_post_pass(&target, &references, &opts)
-            .map_err(ModelError::Execution)?;
+
+        // When `refine_faces` is called with zero references, face refinement is a clean no-op
+        // that does not require `face_embedder` (or any model weights) to be loaded.
+        let (peak_vram_bytes, post) = if !opts.mode.is_enabled() || references.is_empty() {
+            let peak = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+            (
+                peak,
+                FaceIdentityPostPassResult {
+                    image: target,
+                    faces_detected: 0,
+                    faces_processed: 0,
+                },
+            )
+        } else {
+            let mut local_session: Option<Box<dyn ModelSession>> = None;
+            if ctx.session_mut().is_none() {
+                let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
+                local_session = Some(sess);
+            }
+            let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
+                Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
+                None => ctx
+                    .session_mut()
+                    .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
+            }
+            .ok_or_else(|| {
+                ModelError::Execution("face-identity session missing or type mismatch".into())
+            })?;
+            let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
+            let post = session_ref
+                .models
+                .apply_post_pass(&target, &references, &opts)
+                .map_err(ModelError::Execution)?;
+            (peak, post)
+        };
 
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
@@ -2052,5 +2094,109 @@ mod tests {
         assert!(matches!(ext_out, ModelOutput::Multi { ref artifacts } if artifacts.is_empty()));
         assert!(ctx3.run_meta().image_collection_result);
         assert_eq!(ctx3.run_meta().extra_doc_fields["crops_extracted"], json!(0));
+    }
+
+    #[test]
+    fn refine_faces_handles_zero_references_without_embedder_and_runs_with_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_path = dir.path().join("target.png");
+        let ref_path = dir.path().join("ref.png");
+        let target_rgb = [90u8, 130, 175].repeat(64 * 64);
+        let ref_rgb = [180u8, 120, 95].repeat(64 * 64);
+        std::fs::write(
+            &target_path,
+            strassen_media::image::encode_png_rgb(&target_rgb, 64, 64).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &ref_path,
+            strassen_media::image::encode_png_rgb(&ref_rgb, 64, 64).unwrap(),
+        )
+        .unwrap();
+
+        let plugin = FaceIdentityPlugin::new();
+
+        // Catalog contract: `refine_faces` declares `face_embedder` (`fal/auraface@0.1.0`)
+        // on-demand gated by `size(request.references) > 0` so Engine skips downloading it for
+        // 0-reference calls and pre-fetches it whenever references are supplied.
+        let refine_ep = plugin
+            .spec()
+            .entrypoint("refine_faces")
+            .expect("refine_faces entrypoint");
+        let emb_slot = refine_ep
+            .slots
+            .expect("refine_faces slots")
+            .iter()
+            .find(|s| s.name == "face_embedder")
+            .expect("face_embedder slot");
+        assert!(!emb_slot.required);
+        assert_eq!(emb_slot.default_ref, Some("fal/auraface@0.1.0"));
+        assert_eq!(emb_slot.needs, Some("size(request.references) > 0"));
+
+        let mut staged = StagedInputs::new();
+        staged.insert(ResolvedStagedMedia::from_path(
+            "target_img",
+            MediaKind::Image,
+            target_path,
+        ));
+        staged.insert(ResolvedStagedMedia::from_path(
+            "ref_img",
+            MediaKind::Image,
+            ref_path,
+        ));
+
+        let engine = Engine::cpu(SmArch::Sm120);
+
+        // 1. `refine_faces` with 0 references (both omitted and explicit `[]`) MUST succeed
+        //    even with NO pre-loaded session and empty `WeightSlots` (never loading `face_embedder`).
+        for payload in [
+            json!({ "image": "target_img", "output_format": "png" }),
+            json!({ "image": "target_img", "references": [], "output_format": "png" }),
+        ] {
+            let mut harness = LocalRunHarness::new()
+                .with_engine(Arc::clone(&engine))
+                .with_staged_inputs(staged.clone());
+            let mut ctx = harness.ctx().unwrap();
+            let out = plugin
+                .run_wire(&mut ctx, "refine_faces", payload)
+                .expect("refine_faces with 0 references must succeed without face_embedder weights");
+            assert!(matches!(out, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64));
+            assert_eq!(ctx.run_meta().extra_doc_fields["faces_detected"], json!(0));
+            assert_eq!(ctx.run_meta().extra_doc_fields["faces_refined"], json!(0));
+        }
+
+        // 2. `refine_faces` with >= 1 reference runs through detector + `ArcFaceEmbedder` cleanly.
+        let yunet_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
+        let yunet = YuNet::from_loader(&yunet_wl, YuNetConfig::yunet_s()).unwrap();
+        let arc_wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 29);
+        let arcface = ArcFaceResNet::from_loader(&arc_wl, ArcFaceConfig::tiny()).unwrap();
+        let session = Box::new(FaceIdentitySession::new(
+            Arc::clone(&engine),
+            LoadedFaceIdentityModels {
+                detector: YuNetDetector::new(yunet, Arc::clone(&engine)),
+                embedder: Some(ArcFaceEmbedder::new(arcface, Arc::clone(&engine))),
+                swapper: None,
+            },
+        ));
+
+        let mut harness_with_ref = LocalRunHarness::new()
+            .with_engine(Arc::clone(&engine))
+            .with_staged_inputs(staged)
+            .with_session(session);
+        let mut ctx_ref = harness_with_ref.ctx().unwrap();
+        let out_ref = plugin
+            .run_wire(
+                &mut ctx_ref,
+                "refine_faces",
+                json!({
+                    "image": "target_img",
+                    "references": ["ref_img"],
+                    "strength": 0.5,
+                    "output_format": "png",
+                }),
+            )
+            .expect("refine_faces with reference portrait must succeed");
+        assert!(matches!(out_ref, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64));
+        assert_eq!(ctx_ref.run_meta().extra_doc_fields["entrypoint"], json!("refine_faces"));
     }
 }

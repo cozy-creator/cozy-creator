@@ -219,4 +219,36 @@ mod tests {
         assert!(!targets::is_known_target("seedvr/upscale"));
         assert!(targets::find_target("flux.3-klein/image").is_some());
     }
+
+    #[test]
+    fn face_identity_refine_faces_embedder_declares_references_needs_rule() {
+        let spec = &models::face_identity::SPEC;
+        let refine_ep = spec.entrypoint("refine_faces").expect("refine_faces entrypoint");
+        let embedder_slot = refine_ep
+            .slots
+            .expect("refine_faces slots")
+            .iter()
+            .find(|s| s.name == "face_embedder")
+            .expect("face_embedder slot");
+        assert!(!embedder_slot.required);
+        assert_eq!(embedder_slot.default_ref, Some("fal/auraface@0.1.0"));
+        assert_eq!(embedder_slot.needs, Some("size(request.references) > 0"));
+
+        let doc = spec.to_package_manifest_json();
+        let refine_fn = doc["functions"]
+            .as_array()
+            .expect("functions array")
+            .iter()
+            .find(|f| f["name"] == "refine_faces")
+            .expect("refine_faces function");
+        let embedder_json = refine_fn["models"]
+            .as_array()
+            .expect("refine_faces models")
+            .iter()
+            .find(|m| m["slot"] == "face_embedder")
+            .expect("face_embedder model JSON");
+        assert_eq!(embedder_json["on_demand"], json!(true));
+        assert_eq!(embedder_json["default"], json!("fal/auraface@0.1.0"));
+        assert_eq!(embedder_json["needs"], json!("size(request.references) > 0"));
+    }
 }

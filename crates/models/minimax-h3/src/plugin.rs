@@ -2668,4 +2668,123 @@ mod tests {
         assert!(cmp.passed);
         assert!(MinimaxH3Inputs::from_wire_value(payload).is_ok());
     }
+
+    #[test]
+    fn fifteen_second_768p_6gib_peak_memory_regression_leaves_generous_headroom() {
+        use strassen::ctx::next_scratch_capacity_bytes;
+        use strassen::toolkit::plan::DeviceRankCapacity;
+
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let cap_6g = 6 * gib;
+        // Realistic live-GPU usable VMM ceiling under a 6 GiB cap after ~800 MiB–1.0 GiB of
+        // CUDA context + cuBLAS/cuDNN/sidecar baseline + 192 MiB varena safety slack.
+        let realistic_usable_5g = 5 * gib;
+
+        let model = MinimaxH3Model::fl2va();
+        // Exact failing 15s 768p request geometry: 361 frames (aligned to 362) @ 1344x768, 50 blocks.
+        let geom = H3SequenceGeometry::build(1344, 768, 361, 128, vec![]).unwrap();
+        assert_eq!(geom.num_frames, 362);
+        assert_eq!(geom.total_tokens, 109_190);
+        assert_eq!(model.config.num_layers, 50);
+
+        let stripe = model
+            .recommended_activation_striping(Some(cap_6g), geom.total_tokens)
+            .expect("6 GiB cap on 15s 768p must engage tight activation striping");
+        assert!(stripe.host_stage_attn_out);
+        assert!(
+            stripe.head_group_size <= 8,
+            "6 GiB 15s 768p must keep head_group_size <= 8 (got {})",
+            stripe.head_group_size
+        );
+        assert!(
+            stripe.query_chunk_tokens <= 1024 && stripe.ffn_chunk_tokens <= 1024,
+            "6 GiB 15s 768p must keep query/ffn chunks <= 1024 (got {stripe:?})"
+        );
+
+        let bd = model.estimate_activation_breakdown_striped(1, geom.total_tokens, stripe);
+        let old_cfg = H3ActivationStripeConfig {
+            query_chunk_tokens: 2048,
+            head_group_size: 14,
+            ffn_chunk_tokens: 2048,
+            host_stage_attn_out: true,
+        };
+        let old_bd = model.estimate_activation_breakdown_striped(1, geom.total_tokens, old_cfg);
+        assert!(
+            bd.peak_live_bytes <= crate::H3_TIGHT_6G_ACTIVATION_CAP_BYTES,
+            "tight 6 GiB 15s 768p peak ({} MiB) must stay <= 1792 MiB",
+            bd.peak_live_bytes / mib
+        );
+        let saved_bytes = old_bd.peak_live_bytes.saturating_sub(bd.peak_live_bytes);
+        assert!(
+            saved_bytes >= 256 * mib,
+            "tightened striping must save >= 256 MiB peak activations vs old h_g=14/chunk=2048 (saved {} MiB)",
+            saved_bytes / mib
+        );
+
+        // Verify scratch-slab growth cushion (+12.5% VMM alignment) + packed_hidden + 2 streamed
+        // INT8 blocks stay comfortably below the realistic 5.0 GiB usable VMM ceiling.
+        let raw_scratch_peak = bd
+            .kv_group_bytes
+            .saturating_add(bd.kv_proj_chunk_bytes.max(bd.q_sdpa_chunk_bytes))
+            .max(bd.ffn_phase_chunk_bytes) as usize;
+        let mapped_scratch_slab = next_scratch_capacity_bytes(raw_scratch_peak) as u64;
+        let old_raw_scratch = old_bd
+            .kv_group_bytes
+            .saturating_add(old_bd.kv_proj_chunk_bytes.max(old_bd.q_sdpa_chunk_bytes))
+            .max(old_bd.ffn_phase_chunk_bytes) as usize;
+        let old_mapped_scratch_slab = next_scratch_capacity_bytes(old_raw_scratch) as u64;
+        assert!(
+            old_mapped_scratch_slab.saturating_sub(mapped_scratch_slab) >= 256 * mib,
+            "VMM scratch slab must shrink by >= 256 MiB (old={} MiB, new={} MiB)",
+            old_mapped_scratch_slab / mib,
+            mapped_scratch_slab / mib
+        );
+
+        // 3-stage `DryRunTape` -> `DevicePrepPlan` admission must succeed even against the
+        // realistic 5.0 GiB usable ceiling (accounting for ~1.0 GiB CUDA/cuDNN/varena baseline).
+        let sched = H3DualSchedule::pdd8_turbo().unwrap();
+        let segs = build_ref_segments_from_geometry(&geom);
+        let tape = build_h3_dry_run_tape(
+            &model,
+            &geom,
+            &segs,
+            &sched,
+            QuantLane::Int8ConvRot,
+            Some(stripe),
+            1,
+        );
+        let plan =
+            DevicePrepPlan::prepare(&tape, &h3_default_workspace_resolver(Some(stripe)), 1);
+        let realistic_rank = [DeviceRankCapacity {
+            rank: 0,
+            total_bytes: Some(cap_6g),
+            usable_bytes: Some(realistic_usable_5g),
+        }];
+        let admitted = plan
+            .check_admission(&realistic_rank)
+            .expect("15s 768p tight-striped plan must admit cleanly under realistic 5.0 GiB usable VMM budget");
+        let headroom_bytes = realistic_usable_5g.saturating_sub(admitted.reserved_bytes_per_rank[0]);
+        assert!(
+            headroom_bytes >= 512 * mib,
+            "expected >= 512 MiB safety margin under 5.0 GiB usable ceiling (got {} MiB, peak={} MiB)",
+            headroom_bytes / mib,
+            admitted.reserved_bytes_per_rank[0] / mib
+        );
+
+        // Also verify Phase-2 scratch upload path (`StepCtx::upload_bf16_into` on a Scratch tensor)
+        // works cleanly with zero persistent allocation and exact round-trip bytes.
+        let engine = Engine::cpu_with_vram_budget(SmArch::Sm120, cap_6g);
+        let ctx = StepCtx::with_engine(engine, 1024 * 1024).unwrap();
+        ctx.scope(|s| {
+            let mut scratch_buf = s.alloc([4, 8], DType::Bf16)?;
+            let expected: Vec<u8> = (0u8..64u8).collect();
+            s.upload_bf16_into(&mut scratch_buf, &expected)?;
+            let got = s.to_host_bytes(&scratch_buf)?;
+            assert_eq!(got, expected);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ctx.scratch().cursor(), 0);
+    }
 }

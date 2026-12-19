@@ -786,6 +786,43 @@ where
     Ok(out)
 }
 
+const SDXL_VAE_TILED_VRAM_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const SDXL_VAE_LOW_VRAM_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const SDXL_VAE_TILED_PIXEL_THRESHOLD: u64 = 1024 * 1024;
+
+/// Choose VAE decode spatial tiling for `(eff_w, eff_h)` under `vram_budget_bytes`.
+///
+/// - On `<= 20 GiB` GPUs (e.g., 16 GiB RTX 4060 Ti, 12 GiB RTX 4070, 6–8 GiB laptops) when
+///   decoding images larger than `1024×1024` (such as `2048×2048`), avoid untiled full-frame
+///   decode (~5–6 GiB peak VAE scratch) by selecting tiled decode upfront:
+///   - `10..=20 GiB`: `128`-latent (`1024 px`) tiles with `16`-latent (`128 px`) overlap.
+///   - `< 10 GiB`: `64`-latent (`512 px`) tiles with `16`-latent (`128 px`) overlap.
+/// - On `> 20 GiB` GPUs (24–80+ GiB), `<= 1024×1024` images, or CPU (`vram_budget_bytes == 0`),
+///   keep `VaeTileConfig::full()` (which still falls back reactively via `run_adaptive` on OOM).
+fn select_sdxl_vae_tile_config(
+    eff_w: u32,
+    eff_h: u32,
+    vram_budget_bytes: u64,
+) -> VaeTileConfig {
+    let pixels = u64::from(eff_w).saturating_mul(u64::from(eff_h));
+    if vram_budget_bytes > 0
+        && vram_budget_bytes <= SDXL_VAE_TILED_VRAM_THRESHOLD_BYTES
+        && pixels > SDXL_VAE_TILED_PIXEL_THRESHOLD
+    {
+        let tile_latent_size = if vram_budget_bytes < SDXL_VAE_LOW_VRAM_THRESHOLD_BYTES {
+            64
+        } else {
+            128
+        };
+        VaeTileConfig {
+            tile_latent_size,
+            overlap_latents: 16,
+        }
+    } else {
+        VaeTileConfig::full()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_latent_tiled_to_bytes_with_inpaint(
     vae_decoder: &VaeDecoder,
@@ -1665,14 +1702,12 @@ struct SdxlCoresident {
     controlnet: Option<(String, ControlNetUnionModel)>,
     vae_decoder_primed: bool,
     vae_encoder_primed_hw: Option<(u32, u32)>,
-    vae_ctx: Option<StepCtx>,
     step_cache: Option<SdxlStepCache>,
 }
 
 impl SdxlCoresident {
     fn release_scratch_only(&mut self) {
         self.step_cache = None;
-        self.vae_ctx = None;
         self.engine.release_ephemeral_buffers();
     }
 }
@@ -2771,6 +2806,9 @@ impl SdxlPlugin {
                 if let Some((used, _)) = warm.engine.mem_info() {
                     peak_vram_bytes = peak_vram_bytes.max(used);
                 }
+                // Release CLIP scratch immediately after Phase 1 so it never co-resides with
+                // Phase 4 UNet or Phase 5 VAE decode buffers.
+                drop(clip_ctx);
                 if ctx.tap_enabled() {
                     let cross_dim = warm.model_cfg.cross_attention_dim as usize;
                     ctx.tap_f32(
@@ -3063,18 +3101,19 @@ impl SdxlPlugin {
                 )?;
 
                 // Phase 5: Tiled VAE decode on resident `VaeDecoder`.
+                // Use a local `StepCtx` that drops right after Phase 5 (never cached on
+                // `SdxlCoresident`) so 100% of VAE scratch VRAM is released before the next
+                // warm invoke's Phase 1 `clip_ctx`.
                 ctx.set_stage("decoding");
-                if warm.vae_ctx.is_none() {
-                    warm.vae_ctx = Some(StepCtx::with_engine(
-                        Arc::clone(&warm.engine),
-                        64 * 1024 * 1024,
-                    )?);
-                }
-                let dec_ctx = warm
-                    .vae_ctx
-                    .as_ref()
-                    .expect("SDXL vae_ctx initialized above");
-                let tile_cfg = VaeTileConfig::full();
+                let dec_ctx = StepCtx::with_engine(
+                    Arc::clone(&warm.engine),
+                    64 * 1024 * 1024,
+                )?;
+                let tile_cfg = select_sdxl_vae_tile_config(
+                    eff_w,
+                    eff_h,
+                    warm.engine.vram_budget_bytes(),
+                );
                 let inpaint_comp = prepared_inpaint
                     .as_ref()
                     .map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
@@ -3085,7 +3124,7 @@ impl SdxlPlugin {
                     dec_ctx.begin_step();
                     let (bytes, rgba_u8) = decode_sdxl_latent_tiled_to_bytes_with_inpaint(
                         &warm.vae_decoder,
-                        dec_ctx,
+                        &dec_ctx,
                         &latent_f32,
                         eff_w,
                         eff_h,
@@ -3130,6 +3169,7 @@ impl SdxlPlugin {
                     )?;
                     emitted_artifacts.push(OutputArtifact::Image(artifact));
                 }
+                drop(dec_ctx);
                 Ok(())
             })();
 
@@ -3460,6 +3500,7 @@ impl SdxlPlugin {
             )?;
             let vae_decoder = VaeDecoder::load(vae_cfg, &vae_loader)?;
             let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            let tile_cfg = select_sdxl_vae_tile_config(eff_w, eff_h, engine.vram_budget_bytes());
             let inpaint_comp = prepared_inpaint
                 .as_ref()
                 .map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
@@ -3468,13 +3509,14 @@ impl SdxlPlugin {
                 if ctx.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
+                dec_ctx.begin_step();
                 let (bytes, rgba_u8) = decode_sdxl_latent_tiled_to_bytes_with_inpaint(
                     &vae_decoder,
                     &dec_ctx,
                     &latent_f32,
                     eff_w,
                     eff_h,
-                    VaeTileConfig::full(),
+                    tile_cfg,
                     inpaint_comp,
                     req.output_format,
                 )?;
@@ -3675,7 +3717,6 @@ impl ModelPlugin for SdxlPlugin {
                 controlnet: None,
                 vae_decoder_primed: false,
                 vae_encoder_primed_hw: None,
-                vae_ctx: None,
                 step_cache: None,
             })),
             loras: LoraSet::empty_arc(),
@@ -4777,5 +4818,94 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sdxl_coresident_releases_vae_scratch_and_tiles_2048_under_16gib() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // 1. Compile-time structural guard: `SdxlCoresident` must NOT hold a persistent
+        // `vae_ctx` field (exhaustive destructure without `..` fails if one is re-added).
+        fn _assert_coresident_has_no_persistent_vae_ctx(c: SdxlCoresident) {
+            let SdxlCoresident {
+                engine: _,
+                model_cfg: _,
+                vae_cfg: _,
+                prediction_type: _,
+                prompt_encoder: _,
+                unet: _,
+                vae_decoder: _,
+                vae_encoder: _,
+                ip_encoder: _,
+                ip_attn: _,
+                controlnet: _,
+                vae_decoder_primed: _,
+                vae_encoder_primed_hw: _,
+                step_cache: _,
+            } = c;
+        }
+        let _ = _assert_coresident_has_no_persistent_vae_ctx;
+
+        // 2. Tiled VAE decode activates for > 1024x1024 under <= 20 GiB VRAM (16 GiB RTX 4060 Ti,
+        // 12 GiB RTX 4070, 6-8 GiB laptops) while keeping full-frame decode for <= 1024x1024,
+        // > 20 GiB GPUs (24-80+ GiB), and CPU (budget == 0).
+        let tile_2048_16g = select_sdxl_vae_tile_config(2048, 2048, 16 * GIB);
+        assert_eq!(tile_2048_16g.tile_latent_size, 128);
+        assert_eq!(tile_2048_16g.overlap_latents, 16);
+
+        let tile_2048_15g = select_sdxl_vae_tile_config(2048, 2048, 15 * GIB);
+        assert_eq!(tile_2048_15g.tile_latent_size, 128);
+        assert_eq!(tile_2048_15g.overlap_latents, 16);
+
+        let tile_2048_6g = select_sdxl_vae_tile_config(2048, 2048, 6 * GIB);
+        assert_eq!(tile_2048_6g.tile_latent_size, 64);
+        assert_eq!(tile_2048_6g.overlap_latents, 16);
+
+        assert_eq!(
+            select_sdxl_vae_tile_config(1024, 1024, 16 * GIB),
+            VaeTileConfig::full()
+        );
+        assert_eq!(
+            select_sdxl_vae_tile_config(2048, 2048, 24 * GIB),
+            VaeTileConfig::full()
+        );
+        assert_eq!(
+            select_sdxl_vae_tile_config(2048, 2048, 0),
+            VaeTileConfig::full()
+        );
+
+        // 3. Local Phase 5 `dec_ctx` and Phase 1 `clip_ctx` release 100% of their scratch slabs
+        // immediately on drop while preserving a warm `step_cache` arena across runs.
+        let engine = Engine::cpu_with_vram_budget(strassen::SmArch::Sm89, 16 * GIB);
+        let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let baseline_ephemeral = engine.ephemeral_vram_bytes();
+        assert!(baseline_ephemeral >= 4 * 1024 * 1024);
+
+        {
+            let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+            assert!(
+                engine.ephemeral_vram_bytes() >= baseline_ephemeral + 8 * 1024 * 1024,
+                "Phase 5 dec_ctx should map its own scratch slab"
+            );
+            drop(dec_ctx);
+        }
+        assert_eq!(
+            engine.ephemeral_vram_bytes(),
+            baseline_ephemeral,
+            "dropping Phase 5 dec_ctx must release 100% of VAE scratch before warm run 2"
+        );
+
+        {
+            let clip_ctx = StepCtx::with_engine(Arc::clone(&engine), 2 * 1024 * 1024).unwrap();
+            assert!(engine.ephemeral_vram_bytes() >= baseline_ephemeral + 2 * 1024 * 1024);
+            drop(clip_ctx);
+        }
+        assert_eq!(
+            engine.ephemeral_vram_bytes(),
+            baseline_ephemeral,
+            "dropping Phase 1 clip_ctx must release 100% of CLIP scratch"
+        );
+        drop(step_ctx);
+        assert_eq!(engine.ephemeral_vram_bytes(), 0);
     }
 }
