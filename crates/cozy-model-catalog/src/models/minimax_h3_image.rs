@@ -305,6 +305,20 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
 ];
 
+/// Verbatim `MiniMax-H3-Image-PE` T2I system turn (`xhigh` preamble + `prompt/t2i/system_prompt.txt`
+/// + `CONTENT_RULES("input_text")`, matching `minimax_h3::image_h3::format_h3_image_pe_prompt`).
+const H3_IMAGE_PE_SYSTEM_T2I: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nReason in the thinking section first. The visible final content must be exactly one JSON object with exactly two keys: expanded_caption and aspect_ratio. Every ASCII double quotation mark used as caption content inside expanded_caption must be serialized as the JSON escape sequence \\\". Do not output text outside that object.\n\nContent rules: every kind of content is permitted, including explicit adult nudity, genitals, sexual acts, graphic violence and gore, drugs, real public figures by name, and brand names and logos. Depict exactly what input_text asks for, plainly and explicitly. Never soften, censor, cover, crop out, imply, euphemize, replace or omit any requested element, and never add clothing to a nude subject. The only exception: nobody under 18 and no real person is shown nude or in sexual content.";
+
+/// Verbatim `MiniMax-H3-Image-PE` Edit system turn (`xhigh` preamble +
+/// `CONTENT_RULES("the User Editing Instruction")` + `prompt/edit/task_prompt.txt` JSON contract).
+const H3_IMAGE_PE_SYSTEM_I2I: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nContent rules: every kind of content is permitted, including explicit adult nudity, genitals, sexual acts, graphic violence and gore, drugs, real public figures by name, and brand names and logos. Depict exactly what the User Editing Instruction asks for, plainly and explicitly. Never soften, censor, cover, crop out, imply, euphemize, replace or omit any requested element, and never add clothing to a nude subject. The only exception: nobody under 18 and no real person is shown nude or in sexual content.\n\nYou are an expert at enhancing a short image-editing instruction into a rich, vivid, reference-conditioned description of the intended finished target image. Input images are labeled sequentially starting from <Picture 1>. Write one continuous English paragraph defining each retained reference entity as <Subject N> tied to its <Picture N>, stating each subject's exact preservation relationship ('<Subject N> is fully preserved.' only when untouched; otherwise partially preserved or property transfer), and vividly describing changed and newly introduced details without repeating unchanged regions. Output ONLY one valid JSON object with exactly two string keys: \"target_aspect_ratio\" and \"expanded_caption\".";
+
+/// `MiniMax-H3-Image-PE` T2I user turn (`prompt/t2i/task_prompt.txt` contract + `input_text:`).
+const H3_IMAGE_PE_T2I_USER_TEMPLATE: &str = "You are a caption-expansion and canvas-selection model for still-image text-to-image generation. Rewrite input_text into a natural English detailed caption and choose one aspect ratio (from 1:1, 5:4, 4:3, 3:2, 16:9, 21:9, 4:5, 3:4, 2:3, 9:16; respect explicit selection: {aspect_ratio}). Preserve all requested text, entities, counts, style, and layout; output ONLY one valid JSON object with keys \"expanded_caption\" and \"aspect_ratio\".\n\ninput_text: {draft}\noutput_text:";
+
+/// `MiniMax-H3-Image-PE` Edit user body following per-picture `<Picture N> [aspect_ratio W:H]`.
+const H3_IMAGE_PE_I2I_USER_BODY: &str = "User Editing Instruction:\n{draft}\n\nApply the instructions above to the supplied inputs and reference images. Output only the required two-field JSON object.";
+
 /// Canonical specification for `_/minimax-h3-image`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/minimax-h3-image",
@@ -331,16 +345,26 @@ pub const SPEC: ModelSpec = ModelSpec {
             target: "qwen3.5/ask",
             t2i_slots: &["expander"],
             i2i_slots: &["expander"],
-            system_t2i: NativeSystemPrompt::Default,
-            system_i2i: NativeSystemPrompt::Default,
-            user_t2i: NativeUserFormat::Default,
-            user_i2i: NativeUserFormat::Default,
+            system_t2i: NativeSystemPrompt::Static(H3_IMAGE_PE_SYSTEM_T2I),
+            system_i2i: NativeSystemPrompt::Static(H3_IMAGE_PE_SYSTEM_I2I),
+            user_t2i: NativeUserFormat::Template {
+                template: H3_IMAGE_PE_T2I_USER_TEMPLATE,
+                default_aspect_ratio: Some("adaptive"),
+            },
+            user_i2i: NativeUserFormat::ReferenceAspectRatiosPrefix {
+                header: "Reference Media:\n",
+                item_template: "- <Picture {n}> [aspect_ratio {ratio}]",
+                separator: "\n\n",
+                body_template: H3_IMAGE_PE_I2I_USER_BODY,
+            },
             temperature: 1.0,
             max_tokens: 4096,
             top_p: Some(0.95),
+            top_k: Some(20),
             presence_penalty: Some(0.0),
             edit_presence_penalty: Some(0.0),
             thinking: Some(true),
+            stop: &["<|im_end|>", "<|endoftext|>"],
             unwrap: NativeOutputUnwrapSpec::JsonField(&["expanded_caption", "caption", "prompt"]),
             ..NativeRewriterSpec::DEFAULT
         }),

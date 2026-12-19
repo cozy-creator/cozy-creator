@@ -82,6 +82,25 @@ fn resolve_llm_target(model: Option<&str>) -> String {
     }
 }
 
+fn extract_llm_text_from_value(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_owned());
+    }
+    let obj = val.as_object()?;
+    if let Some(s) = obj.get("texts").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()) {
+        return Some(s.to_owned());
+    }
+    ["text", "response", "output", "content", "answer"]
+        .into_iter()
+        .find_map(|k| obj.get(k).and_then(serde_json::Value::as_str).map(str::to_owned))
+}
+
+fn extract_llm_response_text(val: &serde_json::Value) -> Option<String> {
+    val.get("result")
+        .and_then(extract_llm_text_from_value)
+        .or_else(|| extract_llm_text_from_value(val))
+}
+
 /// Sandbox resource caps for a detached workflow execution.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkflowLimits {
@@ -188,13 +207,10 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
     ) -> Result<LlmResponse, HostError> {
         let target = resolve_llm_target(req.model.as_deref());
         let mut payload = serde_json::Map::new();
-        payload.insert(
-            "instructions".into(),
-            serde_json::json!({
-                "text": req.prompt,
-                "references": req.images,
-            }),
-        );
+        payload.insert("prompt".into(), serde_json::Value::String(req.prompt.clone()));
+        if !req.images.is_empty() {
+            payload.insert("images".into(), serde_json::json!(req.images));
+        }
         if let Some(ref system) = req.system {
             payload.insert("system".into(), serde_json::Value::String(system.clone()));
         }
@@ -204,11 +220,13 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         if let Some(temperature) = req.temperature {
             payload.insert("temperature".into(), serde_json::json!(temperature));
         }
-        if let Some(ref schema) = req.json_schema {
-            payload.insert(
-                "json_schema".into(),
-                serde_json::Value::String(schema.clone()),
-            );
+        if let Some(trimmed) = req.json_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let schema_val: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| HostError::invalid_input(format!("llm-ask json_schema is not valid JSON: {e}")))?;
+            if !schema_val.is_object() {
+                return Err(HostError::invalid_input("llm-ask json_schema must be a JSON object"));
+            }
+            payload.insert("schema".into(), schema_val);
         }
         let (_, output) = self.call_tool(
             workflow_id,
@@ -223,13 +241,7 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         let parsed = serde_json::from_str::<serde_json::Value>(&output.result_json).ok();
         let text = parsed
             .as_ref()
-            .and_then(|v| {
-                v.get("result")
-                    .and_then(|r| r.get("text"))
-                    .or_else(|| v.get("text"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .map(str::to_owned)
+            .and_then(extract_llm_response_text)
             .unwrap_or(output.result_json);
         let finish_reason = parsed
             .as_ref()
@@ -272,7 +284,9 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
             images: Vec::new(),
             max_tokens: Some(plan.max_tokens),
             temperature: Some(plan.temperature),
-            json_schema: plan.json_schema_hint.clone(),
+            // `plan.json_schema_hint` is an example JSON snippet already embedded in
+            // `plan.system`, not a Draft-7 JSON Schema accepted by `ask.schema`.
+            json_schema: None,
         };
         let llm_resp = self.llm_ask(
             workflow_id,
@@ -357,6 +371,8 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
     }
 
     fn pin_initial_inputs(&self, _inputs: &BTreeMap<String, String>) {}
+
+    fn pin_memo_hit_artifacts(&self, _artifacts: &[(String, String)]) {}
 
     fn pin_emitted_outputs(&self, _emitted_refs: &[String]) {}
 
@@ -1213,6 +1229,27 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
         }
     }
 
+    fn pin_memo_hit_artifacts(&self, artifacts: &[(String, String)]) {
+        let owner = actor_id(self.actor);
+        for (raw, _) in artifacts {
+            match parse_workflow_ref(raw) {
+                Ok(Some(ParsedWorkflowRef::RunOutput { child_id, output, index })) => {
+                    if let Ok(snap) = self.runs.open_output(self.actor, &child_id, &output, index) {
+                        if let Some(hex) = snap.sha256.as_deref().and_then(parse_sha256_hex) {
+                            self.pin_active_object(hex, snap.length);
+                        }
+                    }
+                }
+                Ok(Some(ParsedWorkflowRef::ArtifactDigest { hex, .. })) => {
+                    if let Ok(snap) = self.runs.open_object_snapshot(&owner, &hex, None) {
+                        self.pin_active_object(&hex, snap.length);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn pin_emitted_outputs(&self, emitted_refs: &[String]) {
         let owner = actor_id(self.actor);
         for raw in emitted_refs {
@@ -1330,6 +1367,9 @@ struct WorkflowRecord {
     events: VecDeque<WorkflowEvent>,
     next_seq: u64,
     active_child_runs: Vec<String>,
+    /// Prior child run IDs authorized for read/chain/emit via actor-scoped memo hits.
+    /// Kept separate from `state.child_runs` so zero-trace exit cleanup never purges them.
+    authorized_memo_runs: BTreeSet<String>,
     cancel: CancelSignal,
     timed_out: Arc<AtomicBool>,
     dispatcher: Arc<dyn WorkflowDispatcher>,
@@ -1337,6 +1377,16 @@ struct WorkflowRecord {
 }
 
 impl WorkflowRecord {
+    fn authorized_child_runs(&self) -> Vec<String> {
+        let mut runs = self.state.child_runs.clone();
+        for id in &self.authorized_memo_runs {
+            if !runs.iter().any(|existing| existing == id) {
+                runs.push(id.clone());
+            }
+        }
+        runs
+    }
+
     fn push_event(&mut self, kind: WorkflowEventKind) -> WorkflowEvent {
         self.next_seq += 1;
         let ev = WorkflowEvent {
@@ -1533,6 +1583,7 @@ impl WorkflowManager {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
+            authorized_memo_runs: BTreeSet::new(),
             cancel: cancel.clone(),
             timed_out: Arc::clone(&timed_out),
             dispatcher: Arc::clone(&dispatcher),
@@ -1871,7 +1922,7 @@ impl WorkflowManager {
             (
                 guard.owner_actor.clone(),
                 guard.state.status,
-                guard.state.child_runs.clone(),
+                guard.authorized_child_runs(),
                 Arc::clone(&guard.dispatcher),
                 found,
             )
@@ -2232,10 +2283,36 @@ struct EngineWorkflowBackend {
 }
 
 impl EngineWorkflowBackend {
+    fn authorize_memo_hit_outputs(&self, cached: &CachedCallOutput) {
+        let mut memo_runs = BTreeSet::new();
+        let mut collect = |raw: &str| {
+            if let Ok(Some(ParsedWorkflowRef::RunOutput { child_id, .. })) = parse_workflow_ref(raw) {
+                memo_runs.insert(child_id);
+            }
+        };
+        for (id, _) in &cached.artifacts {
+            collect(id);
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached.result_json) {
+            if let Some(outputs) = val.get("outputs").and_then(serde_json::Value::as_array) {
+                for item in outputs {
+                    if let Some(r) = item.get("asset_ref").and_then(serde_json::Value::as_str) {
+                        collect(r);
+                    }
+                }
+            }
+        }
+        if !memo_runs.is_empty() {
+            self.record.lock().unwrap_or_else(|e| e.into_inner()).authorized_memo_runs.extend(memo_runs);
+        }
+        self.dispatcher.pin_memo_hit_artifacts(&cached.artifacts);
+    }
+
     fn execute_one_call(&self, spec: CallSpec) -> Result<CallOutput, HostError> {
         if let Some(ref key) = spec.memo_key {
             if let Ok(Some(bytes)) = self.dispatcher.memo_get(key) {
                 if let Ok(cached) = serde_json::from_slice::<CachedCallOutput>(&bytes) {
+                    self.authorize_memo_hit_outputs(&cached);
                     return Ok(CallOutput {
                         result_json: cached.result_json,
                         artifacts: cached
@@ -2256,7 +2333,7 @@ impl EngineWorkflowBackend {
 
         let prior_child_runs = {
             let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.child_runs.clone()
+            guard.authorized_child_runs()
         };
 
         let res = self.dispatcher.call_tool(
@@ -2334,7 +2411,7 @@ impl EngineWorkflowBackend {
         let started_id_cb = Arc::clone(&started_id);
         let prior_child_runs = {
             let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.child_runs.clone()
+            guard.authorized_child_runs()
         };
         let res = f(step_index, &prior_child_runs, &move |run_id: &str| {
             let mut guard = rec_for_start.lock().unwrap_or_else(|e| e.into_inner());
@@ -2483,7 +2560,7 @@ impl WorkflowHostBackend for EngineWorkflowBackend {
     ) -> Result<Vec<u8>, HostError> {
         let child_runs = {
             let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.child_runs.clone()
+            guard.authorized_child_runs()
         };
         self.dispatcher
             .read_artifact_bytes(&child_runs, artifact_id, max_bytes)
@@ -2498,7 +2575,7 @@ impl WorkflowHostBackend for EngineWorkflowBackend {
         }
         let child_runs = {
             let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.child_runs.clone()
+            guard.authorized_child_runs()
         };
         let normalized_ref = self
             .dispatcher
@@ -3840,6 +3917,7 @@ mod tests {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
+            authorized_memo_runs: BTreeSet::new(),
             cancel: CancelSignal::new(),
             timed_out: Arc::new(AtomicBool::new(false)),
             dispatcher,
@@ -4183,6 +4261,7 @@ mod tests {
             events: VecDeque::new(),
             next_seq: 0,
             active_child_runs: Vec::new(),
+            authorized_memo_runs: BTreeSet::new(),
             cancel: CancelSignal::new(),
             timed_out: Arc::new(AtomicBool::new(false)),
             dispatcher: Arc::new(EngineRunsDispatcher::new(
@@ -4313,5 +4392,93 @@ mod tests {
         assert!(runs.objects.stat(&owner, &final_digest).unwrap().is_some());
         assert!(runs.open_output(actor_a, step1_req, "image", None).is_ok());
         assert!(runs.open_output(actor_a, step2_req, "image", None).is_ok());
+    }
+
+    #[test]
+    fn llm_ask_and_rewrite_emit_qwen_ask_schema_keys_and_extract_texts_zero() {
+        struct AskCapture(Mutex<Vec<(String, String)>>);
+        impl WorkflowDispatcher for AskCapture {
+            fn call_tool(
+                &self, _wf: &str, _step: u32, target: &str, input_json: &str,
+                _: &[String], _: &AtomicBool, _: &AtomicBool, _: &dyn Fn(&str) -> Result<(), String>,
+            ) -> Result<(String, CallOutput), HostError> {
+                self.0.lock().unwrap().push((target.to_owned(), input_json.to_owned()));
+                let parsed: serde_json::Value = serde_json::from_str(input_json).unwrap();
+                assert_eq!(target, "_/qwen3.6/ask");
+                assert!(parsed.get("instructions").is_none() && parsed.get("json_schema").is_none());
+                assert!(parsed.get("prompt").and_then(|v| v.as_str()).is_some());
+                let body = if parsed.get("schema").is_some() {
+                    assert!(parsed["schema"].is_object());
+                    serde_json::json!({"run_id":"r1","status":"succeeded","result":{"texts":["{\"ok\":true}"],"finish_reason":"stop"},"outputs":[]})
+                } else {
+                    serde_json::json!({"run_id":"r2","status":"succeeded","result":{"texts":["{\"aspect_ratio\":\"3:4\",\"compositional_deconstruction\":{\"elements\":[{\"desc\":\"Headline\",\"bbox\":[0,0,1,1],\"text\":\"ALPINE\",\"type\":\"text\"}],\"background\":\"Alps\"},\"high_level_description\":\"Poster\"}"]},"outputs":[]})
+                };
+                Ok(("r".into(), CallOutput { result_json: body.to_string(), artifacts: Vec::new() }))
+            }
+            fn cancel_child_run(&self, _: &str) {}
+            fn purge_child_run(&self, _: &str) {}
+        }
+        let dispatcher = AskCapture(Mutex::new(Vec::new()));
+        let (cancel, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
+        let ask_req = LlmRequest {
+            model: None,
+            system: Some("Be strict.".into()),
+            prompt: "Judge image".into(),
+            images: vec!["artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001".into()],
+            max_tokens: Some(128),
+            temperature: Some(0.0),
+            json_schema: Some(r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#.into()),
+        };
+        let ask_resp = dispatcher.llm_ask("wf-llm", 1, &ask_req, &[], &cancel, &timed_out, &|_| Ok(())).expect("llm_ask");
+        assert_eq!((ask_resp.text.as_str(), ask_resp.finish_reason.as_deref()), (r#"{"ok":true}"#, Some("stop")));
+        let sent_ask: serde_json::Value = serde_json::from_str(&dispatcher.0.lock().unwrap()[0].1).unwrap();
+        assert_eq!((&sent_ask["prompt"], sent_ask["images"].as_array().unwrap().len(), &sent_ask["schema"]["type"]), (&serde_json::json!("Judge image"), 1, &serde_json::json!("object")));
+
+        let rw_req = RewriteRequest { prompt: "vintage poster ALPINE".into(), model: "ideogram-4-6".into(), dialect: None, style: None };
+        let rw_resp = dispatcher.rewrite("wf-llm", 2, &rw_req, &[], &cancel, &timed_out, &|_| Ok(())).expect("rewrite");
+        assert_eq!(rw_resp.prompt, r#"{"high_level_description":"Poster","compositional_deconstruction":{"background":"Alps","elements":[{"type":"text","text":"ALPINE","desc":"Headline"}]}}"#);
+        let sent_rw: serde_json::Value = serde_json::from_str(&dispatcher.0.lock().unwrap()[1].1).unwrap();
+        assert!(sent_rw.get("schema").is_none() && sent_rw.get("images").is_none());
+    }
+
+    #[test]
+    fn memo_hit_authorizes_earlier_child_artifact_for_read_and_emit_without_purging() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = crate::api::auth::Keys::read(vec![], || Ok(crate::api::auth::HomeKeys { keys: vec![], tiers: HashMap::new() }), || [(0, None); 2]).unwrap();
+        let (_id, runs) = test_runs_and_identity(dir.path(), "wf-memo-worker", keys);
+        let actor_a = owner_actor();
+        let (prior_child, foreign_child, payload_bytes) = ("wf1-step-1-aaaa1111", "wf-foreign-step-1-bbbb2222", b"\x89PNG\r\n\x1a\nmemo-hit-image");
+        seed_completed_run_output(&runs, actor_a, prior_child, "image", 0, "image/png", payload_bytes);
+        seed_completed_run_output(&runs, actor_a, foreign_child, "image", 0, "image/png", b"foreign");
+
+        let memo_store = Arc::new(Mutex::new(WorkflowMemoStore::default()));
+        let prior_ref = format!("run:{prior_child}/outputs/image");
+        let cached = CachedCallOutput {
+            result_json: serde_json::json!({"run_id": prior_child, "status": "succeeded", "result": {}, "outputs": [{"output": "image", "index": 0, "asset_ref": prior_ref}]}).to_string(),
+            artifacts: vec![(prior_ref.clone(), "image/png".into())],
+        };
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-memo-2".into(), Arc::clone(&memo_store)));
+        dispatcher.memo_put("shared-step-key", &serde_json::to_vec(&cached).unwrap()).unwrap();
+
+        let (tx, _) = broadcast::channel(8);
+        let record = Arc::new(Mutex::new(WorkflowRecord {
+            owner_actor: actor_id(actor_a), vault_scope: None,
+            state: WorkflowState { id: "wf-memo-2".into(), status: WorkflowStatus::Running, ..Default::default() },
+            events: VecDeque::new(), next_seq: 0, active_child_runs: Vec::new(), authorized_memo_runs: BTreeSet::new(),
+            cancel: CancelSignal::new(), timed_out: Arc::new(AtomicBool::new(false)), dispatcher: Arc::clone(&dispatcher), tx,
+        }));
+        let mut backend = EngineWorkflowBackend {
+            workflow_id: "wf-memo-2".into(), inputs: BTreeMap::new(), step_counter: AtomicU32::new(0),
+            cancel_flag: Arc::new(AtomicBool::new(false)), timed_out: Arc::new(AtomicBool::new(false)),
+            record: Arc::clone(&record), dispatcher,
+        };
+
+        assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).unwrap_err().code, "unauthorized_artifact");
+        let out = backend.call(CallSpec { target: "_/flux-2/image".into(), input_json: "{}".into(), memo_key: Some("shared-step-key".into()) }).expect("memo hit");
+        assert_eq!(out.artifacts[0].id, prior_ref);
+        assert!(record.lock().unwrap().state.child_runs.is_empty());
+        assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).expect("memo-hit read"), payload_bytes);
+        assert_eq!(backend.emit_output("hero", &prior_ref).expect("memo-hit emit"), prior_ref);
+        assert_eq!(backend.read_artifact_bytes(&format!("run:{foreign_child}/outputs/image"), 4096).unwrap_err().code, "unauthorized_artifact");
     }
 }

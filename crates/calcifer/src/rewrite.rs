@@ -1627,6 +1627,7 @@ pub(crate) fn resolve_rewriter_override(
                 target: target.to_owned(),
                 checkpoint: raw,
                 loras: Vec::new(),
+                t2i_brief: None,
                 system: default_system.to_owned(),
                 user: default_user.to_owned(),
                 thinking,
@@ -3385,7 +3386,7 @@ mod tests {
             .is_none()
         );
 
-        // 1. MiniMax-H3-Image PE inherits default system/user and unwraps expanded_caption JSON.
+        // 1. MiniMax-H3-Image PE uses its own xhigh/JSON PE system/user prompt, top_k=20, and unwraps expanded_caption JSON.
         let mm = resolve_rewriter_override(
             Some("native"),
             "minimax-h3-image/generate",
@@ -3406,10 +3407,12 @@ mod tests {
         .unwrap()
         .expect("minimax-h3-image native plan");
         assert_eq!(mm.target, "qwen3.5/ask");
-        assert_eq!(mm.system, "sys");
-        assert_eq!(mm.user, "usr");
+        assert!(mm.system.contains("Reasoning effort is set to xhigh"));
+        assert!(mm.system.contains("expanded_caption and aspect_ratio"));
+        assert!(mm.user.contains("input_text: a sunlit harbor"));
         assert!(mm.thinking);
         assert_eq!(mm.temperature, 1.0);
+        assert_eq!(mm.top_k, Some(20));
         assert_eq!(mm.max_tokens, 4096);
 
         // 2. Fibo-2 native T2I selects fibo-vlm and formats `<generate>`; edit respects override.
@@ -3498,6 +3501,12 @@ mod tests {
             vec!["model=ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"]
         );
         assert_eq!(ideo.user, "Aspect ratio: 3:4\nPrompt: poster reading ALPINE");
+        assert_eq!(ideo.top_k, Some(20));
+        assert!(
+            ideo.t2i_brief
+                .as_ref()
+                .is_some_and(|b| b.system.contains("structured image-generation briefs"))
+        );
 
         let ideo_i2i = resolve_rewriter_override(
             Some("native"),
@@ -3537,6 +3546,8 @@ mod tests {
             ideo_i2i.user,
             "REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 4:7\n  image 2: 7:4\n\nUSER PROMPT:\nEdit Image 1: Place Image 1 into Image 2"
         );
+        assert!(ideo_i2i.t2i_brief.is_none());
+        assert_eq!(ideo_i2i.top_k, Some(20));
 
         // 4. FLUX.3 Klein PUP T2I prepends TARGET CANVAS and uses verbatim upstream system prompt.
         let flux3 = resolve_rewriter_override(

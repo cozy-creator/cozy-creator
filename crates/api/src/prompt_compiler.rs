@@ -362,6 +362,27 @@ pub fn unwrap_native_output_with_aspect(
     }
 }
 
+/// Optional stage-1 T2I brief-expansion specification (e.g. Ideogram 4.6 Magic Prompt's
+/// `text_to_image_brief` -> `text_to_image_caption` two-call pipeline).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeBriefStage {
+    pub system: String,
+    pub user_format: NativeUserFormatConfig,
+    pub aspect_ratio: Option<String>,
+}
+
+/// Parses stage-1 JSON brief (`{"aspect_ratio","prompt"}`) and formats stage-2 caption user input.
+pub fn format_brief_stage_followup(stage: &NativeBriefStage, raw: &str) -> Result<String, Error> {
+    let map = parse_json_envelope(raw).ok_or_else(|| {
+        Error::new(Kind::Unavailable, "native_rewriter_brief_invalid", "Native prompt enhancer stage 1 did not return a valid JSON brief object.")
+    })?;
+    let brief = map.get("prompt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        Error::new(Kind::Unavailable, "native_rewriter_brief_missing_prompt", "Native prompt enhancer stage 1 JSON brief is missing `prompt`.")
+    })?;
+    let effective_ar = stage.aspect_ratio.clone().or_else(|| extract_aspect_ratio_from_map(&map));
+    Ok(format_native_user_prompt(&stage.user_format, brief, brief, effective_ar.as_deref(), 0, &[]))
+}
+
 /// Resolved execution plan for a native or explicit prompt rewriter call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeRewriterPlan {
@@ -370,6 +391,7 @@ pub struct NativeRewriterPlan {
     pub target: String,
     pub checkpoint: String,
     pub loras: Vec<String>,
+    pub t2i_brief: Option<NativeBriefStage>,
     pub system: String,
     pub user: String,
     pub thinking: bool,
@@ -643,6 +665,7 @@ pub fn compile_native_plan(
             target: "qwen3.5/ask".to_owned(),
             checkpoint,
             loras: Vec::new(),
+            t2i_brief: None,
             system: inputs.default_system.to_owned(),
             user: inputs.default_user.to_owned(),
             thinking: false,
@@ -739,12 +762,27 @@ pub fn compile_native_plan(
     };
     let top_k = cfg.top_k.and_then(|k| i32::try_from(k).ok());
 
+    let t2i_brief = (!has_images)
+        .then(|| {
+            cfg.t2i_brief_system.as_ref().map(|sys| NativeBriefStage {
+                system: sys.clone(),
+                user_format: cfg.user_t2i.clone(),
+                aspect_ratio: inputs
+                    .aspect_ratio
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            })
+        })
+        .flatten();
+
     Ok(NativeRewriterPlan {
         rewriter_id: inputs.native_meta.id.clone(),
         rewriter_label: inputs.native_meta.label.clone(),
         target: cfg.target.clone(),
         checkpoint,
         loras,
+        t2i_brief,
         system,
         user,
         thinking: cfg.thinking.unwrap_or(false),
@@ -1832,6 +1870,19 @@ mod tests {
         assert!(resolve_native_rewriter_config("kandinsky-6", None, "upscale").is_none());
         assert!(resolve_native_rewriter_config("hunyuan-image-3", None, "think").is_none());
         assert!(resolve_native_rewriter_config("hunyuan-image-3", None, "quantize").is_none());
+
+        let ideo_cfg = resolve_native_rewriter_config("ideogram-4-6", None, "image").unwrap();
+        assert_eq!(ideo_cfg.top_k, Some(20));
+        let stage = NativeBriefStage {
+            system: ideo_cfg.t2i_brief_system.clone().expect("ideogram brief stage"),
+            user_format: ideo_cfg.user_t2i.clone(),
+            aspect_ratio: None,
+        };
+        assert_eq!(
+            format_brief_stage_followup(&stage, "```json\n{\"aspect_ratio\":\"3:4\",\"prompt\":\"medium: graphic design\\nscene: alpine poster\"}\n```").unwrap(),
+            "Aspect ratio: 3:4\nPrompt: medium: graphic design\nscene: alpine poster"
+        );
+        assert!(format_brief_stage_followup(&stage, "not json").is_err());
     }
 
     #[test]

@@ -16,14 +16,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cozytensors::format::{is_digest, segment, Header, ObjectRef};
 use cozytensors::{ExecLayout, ReadOnlyStore};
 use serde::{Deserialize, Serialize};
 
 use super::retention::list;
-use super::{fail, invalid, Error, Result, Store};
+use super::{fail, invalid, sync_dir, Error, Result, Store, GRACE};
 
 /// Subdirectory storing durable JSON lease records across daemon restarts.
 pub(crate) const LEASES_DIR: &str = "leases";
@@ -199,6 +199,7 @@ pub struct GcReport {
     pub evicted_derived: Vec<String>,
     pub evicted_partials: Vec<String>,
     pub evicted_blobs: Vec<String>,
+    pub evicted_temps: Vec<String>,
     pub reclaimed_bytes: u64,
     pub retained_leased_blobs: usize,
 }
@@ -212,6 +213,7 @@ impl GcReport {
             evicted_derived: Vec::new(),
             evicted_partials: Vec::new(),
             evicted_blobs: Vec::new(),
+            evicted_temps: Vec::new(),
             reclaimed_bytes: 0,
             retained_leased_blobs: 0,
         }
@@ -229,6 +231,9 @@ pub struct StoreWriter {
     /// Exclusive OS file lock held for the lifetime of this daemon writer (`!Clone`).
     _writer_lock: File,
     limit_bytes: u64,
+    /// Grace window protecting freshly admitted unleased blobs and in-flight atomic temp writes
+    /// before GC may sweep them (defaults to [`GRACE`], matching `Store::collect`).
+    grace: Duration,
     state: WriterState,
     /// Persisted leases loaded from `<root>/leases/` on startup/restart before reconciliation.
     prior_leases: BTreeMap<LeaseId, WorkerLeaseRecord>,
@@ -277,6 +282,7 @@ impl StoreWriter {
             store,
             _writer_lock: lock_file,
             limit_bytes,
+            grace: GRACE,
             state: WriterState::Reconciling,
             prior_leases,
             active_leases: BTreeMap::new(),
@@ -306,6 +312,16 @@ impl StoreWriter {
     /// Update the unified disk budget limit.
     pub fn set_limit_bytes(&mut self, limit_bytes: u64) {
         self.limit_bytes = limit_bytes;
+    }
+
+    /// Grace window protecting newly admitted unleased blobs and in-flight temp files from GC.
+    pub fn grace(&self) -> Duration {
+        self.grace
+    }
+
+    /// Override the GC grace window (defaults to [`GRACE`] = 1 hour).
+    pub fn set_grace(&mut self, grace: Duration) {
+        self.grace = grace;
     }
 
     /// Scan live disk usage across all four unified budget categories.
@@ -403,7 +419,7 @@ impl StoreWriter {
         let expired = std::mem::take(&mut self.prior_leases);
         let expired_count = expired.len();
         for lease_id in expired.keys() {
-            remove_lease_file(self.store.root(), lease_id)?;
+            remove_lease_file(self.store.root(), lease_id, self.store.flushes())?;
         }
         self.state = WriterState::Active;
         Ok(ReconciliationSummary {
@@ -416,7 +432,7 @@ impl StoreWriter {
     pub fn release_lease(&mut self, lease_id: &LeaseId) -> Result<bool> {
         let removed_active = self.active_leases.remove(lease_id).is_some();
         let removed_prior = self.prior_leases.remove(lease_id).is_some();
-        remove_lease_file(self.store.root(), lease_id)?;
+        remove_lease_file(self.store.root(), lease_id, self.store.flushes())?;
         Ok(removed_active || removed_prior)
     }
 
@@ -449,6 +465,8 @@ impl StoreWriter {
             return Ok(GcReport::blocked());
         }
 
+        let now = SystemTime::now();
+        let cutoff = now.checked_sub(self.grace).unwrap_or(SystemTime::UNIX_EPOCH);
         let protected = self.protected_sets()?;
         let mut report = GcReport {
             state: self.state,
@@ -457,6 +475,7 @@ impl StoreWriter {
             evicted_derived: Vec::new(),
             evicted_partials: Vec::new(),
             evicted_blobs: Vec::new(),
+            evicted_temps: Vec::new(),
             reclaimed_bytes: 0,
             retained_leased_blobs: 0,
         };
@@ -467,7 +486,7 @@ impl StoreWriter {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if protected.staging_ids.contains(name) {
+            if name.starts_with('.') || protected.staging_ids.contains(name) {
                 continue;
             }
             if let Some(len) = remove_file_len(&path)? {
@@ -492,6 +511,9 @@ impl StoreWriter {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
+                if name.starts_with('.') {
+                    continue;
+                }
                 if let Some(len) = remove_file_len(&path)? {
                     report.evicted_derived.push(name.to_owned());
                     report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(len);
@@ -529,8 +551,9 @@ impl StoreWriter {
             }
         }
 
-        // Step 4: Reclaim unleased CAS blobs under pressure (NEVER evicting any leased blob!).
-        let mut blobs: Vec<(String, u64, std::time::SystemTime)> = self
+        // Step 4: Reclaim unleased CAS blobs past `self.grace` under pressure
+        // (NEVER evicting any leased blob or newly admitted chunk still inside `self.grace`!).
+        let mut blobs: Vec<(String, u64, SystemTime)> = self
             .store
             .objects()?
             .into_iter()
@@ -542,7 +565,7 @@ impl StoreWriter {
         // Also respect Store-level roots (live Hold files, file roots, local/ refs).
         let store_roots = self.store.holders_except(None, false)?;
 
-        for (sha, len, _) in blobs {
+        for (sha, len, mtime) in blobs {
             let is_leased = protected.blobs.contains(&sha);
             if is_leased {
                 report.retained_leased_blobs += 1;
@@ -554,8 +577,11 @@ impl StoreWriter {
             if store_roots.contains_key(&sha) {
                 continue;
             }
+            if !self.grace.is_zero() && mtime >= cutoff {
+                continue;
+            }
             let blob_path = self.store.object_path(&sha);
-            if let Some(removed_len) = remove_file_len(&blob_path)? {
+            if let Some(removed_len) = remove_file_checked(&blob_path, (!self.grace.is_zero()).then_some(cutoff))? {
                 report.evicted_blobs.push(sha);
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(removed_len.max(len));
                 if force_target_free_bytes != u64::MAX {
@@ -567,9 +593,35 @@ impl StoreWriter {
         if !report.evicted_blobs.is_empty() {
             let _ = self.store.stamp_eviction();
         }
-        // Keep the underlying store's standard zero-age sweep synced for empty trash/temps when idle.
-        let _ = Duration::ZERO;
+
+        // Step 5: Sweep abandoned `.tmp-<pid>-*` files left by crashed atomic writes in
+        // `leases/`, `staging/`, and `derived/` once past `self.grace` or owned by a dead PID.
+        self.sweep_stale_temps(cutoff, &mut report)?;
         Ok(report)
+    }
+
+    fn sweep_stale_temps(&self, cutoff: SystemTime, report: &mut GcReport) -> Result<()> {
+        for sub in [LEASES_DIR, STAGING_DIR, DERIVED_DIR] {
+            for path in list(&self.store.root().join(sub))? {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with(".tmp-")) else {
+                    continue;
+                };
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_file() => m,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(fail("stat", &path)(e)),
+                };
+                let mtime = meta.modified().map_err(fail("stat", &path))?;
+                if is_stale_temp(name, mtime, cutoff, self.grace) {
+                    if let Some(len) = remove_file_len(&path)? {
+                        report.evicted_temps.push(format!("{sub}/{name}"));
+                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(len);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn protected_sets(&self) -> Result<ProtectedSets> {
@@ -638,12 +690,16 @@ fn persist_lease(root: &Path, record: &WorkerLeaseRecord, flush: bool) -> Result
     write_atomic(&path, &bytes, flush)
 }
 
-fn remove_lease_file(root: &Path, lease_id: &LeaseId) -> Result<()> {
-    let path = root
-        .join(LEASES_DIR)
-        .join(format!("{}.json", lease_id.as_str()));
+fn remove_lease_file(root: &Path, lease_id: &LeaseId, flush: bool) -> Result<()> {
+    let dir = root.join(LEASES_DIR);
+    let path = dir.join(format!("{}.json", lease_id.as_str()));
     match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if flush {
+                sync_dir(&dir)?;
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(fail("remove", &path)(e)),
     }
@@ -651,7 +707,10 @@ fn remove_lease_file(root: &Path, lease_id: &LeaseId) -> Result<()> {
 
 fn write_atomic(path: &Path, bytes: &[u8], flush: bool) -> Result<()> {
     let parent = path.parent().expect("atomic target has parent");
-    fs::create_dir_all(parent).map_err(fail("create", parent))?;
+    let created = !parent.is_dir();
+    if created {
+        fs::create_dir_all(parent).map_err(fail("create", parent))?;
+    }
     let tmp = parent.join(format!(
         ".tmp-{}-{}",
         std::process::id(),
@@ -677,7 +736,38 @@ fn write_atomic(path: &Path, bytes: &[u8], flush: bool) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(fail("rename", path)(err));
     }
+    if flush {
+        if created {
+            if let Some(grandparent) = parent.parent() {
+                sync_dir(grandparent)?;
+            }
+        }
+        sync_dir(parent)?;
+    }
     Ok(())
+}
+
+fn is_stale_temp(name: &str, mtime: SystemTime, cutoff: SystemTime, grace: Duration) -> bool {
+    if grace.is_zero() || mtime < cutoff {
+        return true;
+    }
+    name.strip_prefix(".tmp-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|pid_str| pid_str.parse::<u32>().ok())
+        .is_some_and(|pid| pid != std::process::id() && !is_pid_alive(pid))
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else {
+        return false;
+    };
+    matches!(rustix::process::test_kill_process(pid), Ok(()) | Err(rustix::io::Errno::PERM))
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid == std::process::id()
 }
 
 fn sum_dir_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<u64> {
@@ -700,12 +790,21 @@ fn sum_dir_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<u64> {
 }
 
 fn remove_file_len(path: &Path) -> Result<Option<u64>> {
+    remove_file_checked(path, None)
+}
+
+fn remove_file_checked(path: &Path, older_than: Option<SystemTime>) -> Result<Option<u64>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => m,
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fail("stat", path)(e)),
     };
+    if let Some(cutoff) = older_than {
+        if meta.modified().map_err(fail("stat", path))? >= cutoff {
+            return Ok(None);
+        }
+    }
     let len = meta.len();
     match fs::remove_file(path) {
         Ok(()) => Ok(Some(len)),
@@ -1051,6 +1150,13 @@ mod tests {
             .create_staging("live-stage-worker-a", &vec![0xAAu8; 128 * 1024])
             .unwrap();
         let unleased_blob = writer.put_blob(&vec![0xCCu8; 256 * 1024]).unwrap();
+        // Age all seeded blobs past the 1-hour `GRACE` window so post-reconciliation pressure GC
+        // tests lease protection against evictable blobs (fresh-chunk grace is verified separately).
+        let aged = SystemTime::now() - GRACE - Duration::from_secs(60);
+        for obj in [&chunk0_ref, &chunk1_ref, &header_ref, &unleased_blob] {
+            let path = writer.store().object_path(&obj.sha256);
+            platform::durable::set_times(&path, fs::FileTimes::new().set_modified(aged)).unwrap();
+        }
 
         let lease_a = WorkerLeaseRecord {
             lease_id: LeaseId::new("worker-a-attempt-1").unwrap(),
@@ -1233,5 +1339,45 @@ mod tests {
         assert!(final_gc.evicted_blobs.contains(&header_ref.sha256));
         assert_eq!(restarted.budget_snapshot().unwrap().total_bytes(), 0);
         assert_eq!(host_budget.snapshot().total_allocated_bytes, 0);
+    }
+
+    #[test]
+    fn gc_preserves_fresh_chunks_inside_grace_and_sweeps_expired_chunks_and_stale_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = StoreWriter::open(dir.path(), 0).unwrap();
+        assert_eq!(writer.grace(), GRACE);
+        writer.complete_reconciliation().unwrap();
+
+        let fresh_chunk = writer.put_blob(&vec![0x11u8; 64 * 1024]).unwrap();
+        let expired_chunk = writer.put_blob(&vec![0x22u8; 64 * 1024]).unwrap();
+        let past_grace = SystemTime::now() - GRACE - Duration::from_secs(60);
+        let backdate = |p: &Path, t: SystemTime| {
+            platform::durable::set_times(p, fs::FileTimes::new().set_modified(t)).unwrap();
+        };
+        backdate(&writer.store().object_path(&expired_chunk.sha256), past_grace);
+
+        let live_pid = std::process::id();
+        let fresh_tmp = dir.path().join(LEASES_DIR).join(format!(".tmp-{live_pid}-fresh.json"));
+        let aged_tmp = dir.path().join(STAGING_DIR).join(format!(".tmp-{live_pid}-aged"));
+        let dead_tmp = dir.path().join(DERIVED_DIR).join(format!(".tmp-{}-crashed", u32::MAX));
+        fs::write(&fresh_tmp, b"in-flight").unwrap();
+        fs::write(&aged_tmp, b"abandoned-old").unwrap();
+        fs::write(&dead_tmp, b"abandoned-dead").unwrap();
+        backdate(&aged_tmp, past_grace);
+
+        let report = writer.gc(u64::MAX).unwrap();
+        assert!(writer.store().holds(&fresh_chunk) && !report.evicted_blobs.contains(&fresh_chunk.sha256));
+        assert!(!writer.store().holds(&expired_chunk) && report.evicted_blobs.contains(&expired_chunk.sha256));
+        assert!(fresh_tmp.exists() && !aged_tmp.exists() && !dead_tmp.exists());
+        assert!(report.evicted_temps.contains(&format!("{STAGING_DIR}/.tmp-{live_pid}-aged")));
+        assert!(report.evicted_temps.contains(&format!("{DERIVED_DIR}/.tmp-{}-crashed", u32::MAX)));
+
+        writer.set_grace(Duration::from_secs(120));
+        let past_custom = SystemTime::now() - Duration::from_secs(180);
+        backdate(&writer.store().object_path(&fresh_chunk.sha256), past_custom);
+        backdate(&fresh_tmp, past_custom);
+        let report2 = writer.gc(u64::MAX).unwrap();
+        assert!(report2.evicted_blobs.contains(&fresh_chunk.sha256) && !writer.store().holds(&fresh_chunk));
+        assert!(!fresh_tmp.exists() && report2.evicted_temps.contains(&format!("{LEASES_DIR}/.tmp-{live_pid}-fresh.json")));
     }
 }

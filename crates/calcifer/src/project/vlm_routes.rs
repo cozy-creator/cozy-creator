@@ -1161,6 +1161,7 @@ pub(super) async fn rewrite_prompt(
 
     let (
         backend,
+        t2i_brief,
         system,
         user,
         max_tokens,
@@ -1180,6 +1181,7 @@ pub(super) async fn rewrite_prompt(
             let ckpt = plan.checkpoint.clone();
             (
                 backend.with_override(plan.target, plan.checkpoint, plan.loras),
+                plan.t2i_brief,
                 plan.system,
                 plan.user,
                 plan.max_tokens,
@@ -1205,6 +1207,7 @@ pub(super) async fn rewrite_prompt(
             };
             (
                 backend,
+                None,
                 system,
                 user,
                 max_tokens,
@@ -1226,7 +1229,7 @@ pub(super) async fn rewrite_prompt(
     let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
     let started = std::time::Instant::now();
 
-    let chat_req = ChatRequest {
+    let mut chat_req = ChatRequest {
         system,
         user,
         images,
@@ -1245,6 +1248,9 @@ pub(super) async fn rewrite_prompt(
             Some(&project.id),
         )),
     };
+    crate::enhance_prep::run_t2i_brief_stage(&backend, t2i_brief.as_ref(), &mut chat_req)
+        .await
+        .map_err(Refusal)?;
     let vlm_stream = vlm::stream_chat(&backend, chat_req)
         .await
         .map_err(Refusal)?;
