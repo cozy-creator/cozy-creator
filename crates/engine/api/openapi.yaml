@@ -459,6 +459,16 @@ paths:
       responses:
         '202':
           description: Taken. Its items are admitted behind the answer; each shows in Status, `planning` until planned.
+  /v1/evict:
+    post:
+      summary: >-
+        Owner-only; cancels speculative ahead lists, halts in-flight load-ahead, and terminates idle GPU
+        executors/daemons without restarting the machine (ev-025).
+      operationId: evict
+      responses:
+        '200':
+          description: Idle GPU executors evicted.
+          content: {application/json: {schema: {type: object}}}
   /v1/runs/{id}/cancel:
     post:
       summary: >-
