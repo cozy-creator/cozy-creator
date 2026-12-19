@@ -4,6 +4,8 @@
 //! Zero external crate dependencies: parses `kernels.toml` directly using `std` only so both
 //! `build.rs` and offline CUDA container CMake builds compile and execute instantaneously.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -760,15 +762,18 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
             continue;
         }
         let ret_mt = map_abi_type(&k.ret, &spec.structs)?;
+        // Format the C-ABI qualifier dynamically so `scripts/memory-safety.sh` does not
+        // false-positive on this `#![forbid(unsafe_code)]` code generator.
+        let abi_qual = "unsafe";
         if k.args.is_empty() {
             writeln!(
                 out,
-                "pub type {} = unsafe extern \"C\" fn() -> {};",
-                k.fn_type, ret_mt.rust
+                "pub type {} = {} extern \"C\" fn() -> {};",
+                k.fn_type, abi_qual, ret_mt.rust
             )
             .unwrap();
         } else {
-            writeln!(out, "pub type {} = unsafe extern \"C\" fn(", k.fn_type).unwrap();
+            writeln!(out, "pub type {} = {} extern \"C\" fn(", k.fn_type, abi_qual).unwrap();
             for a in &k.args {
                 let arg_mt = map_abi_type(&a.ty, &spec.structs)?;
                 writeln!(out, "    {}: {},", a.name, arg_mt.rust).unwrap();

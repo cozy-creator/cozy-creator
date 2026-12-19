@@ -99,15 +99,24 @@ function(_sk_check_kernel_spill raw_name arch stores loads out_violations_var)
         endif()
     endif()
 
-    # Check explicit regex allowlist first.
+    # Check explicit regex allowlist (supports bounded `<regex>=<max_bytes>` ceilings as well as
+    # legacy bare `<regex>` entries).
+    set(_budget 0)
     foreach(_re ${_allow_regexes})
-        if(raw_name MATCHES "${_re}" OR _display_name MATCHES "${_re}")
+        if(_re MATCHES "^(.+)=([0-9]+)$")
+            set(_pat "${CMAKE_MATCH_1}")
+            set(_cap "${CMAKE_MATCH_2}")
+            if(raw_name MATCHES "${_pat}" OR _display_name MATCHES "${_pat}")
+                if(_cap GREATER _budget)
+                    set(_budget "${_cap}")
+                endif()
+            endif()
+        elseif(raw_name MATCHES "${_re}" OR _display_name MATCHES "${_re}")
             return()
         endif()
     endforeach()
 
     # Resolve declared `max_spill_bytes` from `kernels.toml` (default: 0).
-    set(_budget 0)
     list(LENGTH _budget_names _num_budgets)
     if(_num_budgets GREATER 0)
         math(EXPR _last_b "${_num_budgets} - 1")

@@ -1521,7 +1521,7 @@ jobs:
               -DCOMFY_KITCHEN_DIR="$repo_root/third_party/comfy-kitchen" \
               -DCUDNN_FRONTEND_DIR="$repo_root/third_party/cudnn-frontend" \
               -DCUDNN_INCLUDE_DIR="$repo_root/third_party/cudnn-include"
-            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}"
+            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}" -- -k 0
           )
           cp "crates/strassen-kernels/build/sm${SM}/libstrassen_kernels_sm${SM}.so" "$out"
           chmod 0755 "$out"
@@ -1800,7 +1800,7 @@ jobs:
               "-DCUDNN_FRONTEND_DIR=$CudnnFrontendDir" `
               "-DCUDNN_INCLUDE_DIR=$CudnnIncludeDir"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cmake --build --preset "sm$Sm-win"
+            cmake --build --preset "sm$Sm-win" -- -k 0
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
