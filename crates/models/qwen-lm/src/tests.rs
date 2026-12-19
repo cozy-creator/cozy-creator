@@ -2,17 +2,31 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cozytensors::format::{
+    ALIGN, Body as WireBody, ClassRef, Component, Config as WireConfig, Dtype as WireDtype,
+    Encoding, Header, Location, Metadata, ObjectRef, Part, Tensor as WireTensor,
+};
+use cozytensors::{DirectReaderConfig, GgmlQuant};
 use serde_json::json;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
+use strassen::graph::GraphRunOutcome;
 use strassen::tensor::DType;
+use strassen::toolkit::graph_cache::GraphLookupOutcome;
 use strassen::weights::WeightLoader;
 use strassen::{QuantLane, SmArch};
+use strassen_model::{TextEncodeRequest, TextEncoderService};
 
 use crate::config::{QwenArch, QwenLmConfig};
+use crate::cuda_decode::{
+    DecodeGenerateRequest, DecodeGraphCache, DecodeGraphKey, GgmlWeightBank, LoadedWeightFormat,
+    QwenDecodeSession,
+};
 use crate::gdn::{PendingGdnToken, gdn_chunk_forward, gdn_step_single_token};
+use crate::kv_cache::{DeviceKvCache, KV_VMM_CHUNK_BYTES, KvCachePlan, KvDType, KvLayerRole};
 use crate::model::QwenLmModel;
 use crate::prefill::{HiddenStatePacking, PrefillExtractSpec, PrefillOnlyCtx, TePrefixKey};
 use crate::rope::build_mrope_positions;
@@ -20,6 +34,10 @@ use crate::state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
     GrammarState, PenaltyHistogram, SamplingParams, StateMachineError, StrictJsonGrammar,
     VerifyTokenOutputs, ple_ngram_hash, sample_canonical,
+};
+use crate::te_service::{
+    ChatTemplateMode, DeterministicHashTokenizer, NativeTextEncoderConfig,
+    NativeTextEncoderService,
 };
 use crate::vision::{VisionPatchBatch, VisionPrefillInjection, VisionTower};
 
@@ -911,4 +929,747 @@ fn cr417_canonical_sampling_matches_drafted_vs_undrafted_with_same_seed() {
         verified_tokens, undrafted_tokens,
         "canonical sampling with (seed, abs_pos) must be identical with drafting on vs off"
     );
+}
+
+// --------------------------------------------------------------------------- cr-401 M2B Runtime
+
+fn make_ggml_wire_tensor(
+    key: &str,
+    quant: GgmlQuant,
+    shape: Vec<u64>,
+    offset: u64,
+) -> (WireTensor, usize, usize) {
+    let row_elems = *shape.last().expect("non-empty shape");
+    let block = quant.block_size();
+    let struct_bytes = quant.struct_bytes();
+    let blocks_per_row = row_elems / block;
+    let lead: Vec<u64> = shape[..shape.len() - 1].to_vec();
+    let total_rows: u64 = lead.iter().product();
+    let data_bytes = (total_rows * blocks_per_row * struct_bytes) as usize;
+    let tail_bytes = quant.row_tail_bytes(row_elems).unwrap_or(0) as usize;
+    let mut part_shape = lead;
+    part_shape.push(blocks_per_row);
+    part_shape.push(struct_bytes);
+
+    let wire = WireTensor {
+        key: key.into(),
+        dtype: WireDtype::F16,
+        shape,
+        body: WireBody::Encoded {
+            encoding: Encoding::ggml(quant),
+            parts: vec![Part {
+                role: "blocks".into(),
+                dtype: WireDtype::U8,
+                shape: part_shape,
+                chunk: 0,
+                offset,
+                length: data_bytes as u64,
+            }],
+        },
+    };
+    (wire, data_bytes, data_bytes + tail_bytes)
+}
+
+#[test]
+fn m2b_ggml_weight_bank_validates_row_tail_padding_moe_stride_and_direct_reader() {
+    let engine = cpu_engine();
+    let ctx = cpu_ctx(&engine);
+    let mut bank = GgmlWeightBank::new();
+
+    // 1. Validate all 6 canonical GGML quant variants (`ne0 = 256` requires non-zero 512-elem row tail!).
+    for &quant in GgmlQuant::ALL {
+        let key = format!("model.layers.0.proj_{}.weight", quant.scheme_name());
+        let (wire, data_bytes, alloc_bytes) = make_ggml_wire_tensor(&key, quant, vec![4, 256], 0);
+        assert!(
+            alloc_bytes > data_bytes,
+            "{quant:?} ne0=256 must require non-zero 512-elem row tail"
+        );
+
+        // Non-zero byte inside the 512-element row tail MUST fail loudly!
+        let mut bad_tail = vec![0u8; alloc_bytes];
+        bad_tail[..data_bytes].fill(0x5A);
+        bad_tail[data_bytes] = 0x01;
+        assert!(
+            bank.register_ggml_tensor(&ctx, &wire, &bad_tail).is_err(),
+            "{quant:?}: non-zero row tail must be rejected"
+        );
+
+        // Truncated buffer missing row tail MUST fail loudly!
+        assert!(
+            bank.register_ggml_tensor(&ctx, &wire, &bad_tail[..data_bytes])
+                .is_err(),
+            "{quant:?}: truncated buffer without row tail must be rejected"
+        );
+
+        // Properly zeroed row tail succeeds and preserves exact placement & >=512B device guard tail.
+        bad_tail[data_bytes..alloc_bytes].fill(0);
+        bank.register_ggml_tensor(&ctx, &wire, &bad_tail).unwrap();
+        let (dev_t, gtype, placement) = bank
+            .get_ggml_matrix(&key, 4, 256)
+            .unwrap()
+            .expect("registered GGML matrix");
+        assert_eq!(gtype, crate::ggml_quant_to_type(quant));
+        assert_eq!(placement.data_bytes as usize, data_bytes);
+        assert_eq!(placement.alloc_bytes as usize, alloc_bytes);
+        assert!(dev_t.byte_len() >= alloc_bytes);
+        assert!(dev_t.byte_len() >= data_bytes + 512);
+    }
+
+    // 2. Unaligned `ne0 = 300` for Q4K (block_size = 256) MUST fail loudly.
+    let bad_wire = WireTensor {
+        key: "bad.q4k.weight".into(),
+        dtype: WireDtype::F16,
+        shape: vec![4, 300],
+        body: WireBody::Encoded {
+            encoding: Encoding::ggml(GgmlQuant::Q4K),
+            parts: vec![Part {
+                role: "blocks".into(),
+                dtype: WireDtype::U8,
+                shape: vec![4, 1, 144],
+                chunk: 0,
+                offset: 0,
+                length: 4 * 144,
+            }],
+        },
+    };
+    assert!(bank.register_ggml_tensor(&ctx, &bad_wire, &vec![0u8; 4096]).is_err());
+
+    // 3. Stacked 3D MoE expert tensor `[E=4, N=16, K=256]` validates uniform expert stride (`tfs-315` Q4).
+    let (moe_wire, moe_data, moe_alloc) = make_ggml_wire_tensor(
+        "model.layers.0.mlp.experts.gate_proj.weight",
+        GgmlQuant::Q4K,
+        vec![4, 16, 256],
+        0,
+    );
+    let mut moe_bytes = vec![0u8; moe_alloc];
+    for (i, b) in moe_bytes[..moe_data].iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    bank.register_ggml_tensor(&ctx, &moe_wire, &moe_bytes).unwrap();
+    let (_moe_t, _moe_ty, moe_pl) = bank
+        .get_ggml_moe_stack("model.layers.0.mlp.experts.gate_proj.weight", 4, 16, 256)
+        .unwrap()
+        .expect("registered stacked MoE tensor");
+    let stack = moe_pl.moe_experts.expect("MoE expert stack metadata");
+    assert_eq!(stack.expert_count, 4);
+    assert_eq!(stack.rows_per_expert, 16);
+    assert_eq!(stack.expert_stride_bytes, 16 * 144);
+    assert_eq!(stack.expert_stride_blocks, 16);
+
+    // 4. End-to-end `cozytensors::DirectReader` streaming load (GGML Q4K + Plain BF16, zero GGUF transcoding).
+    let (q4k_wire, q4k_data, _q4k_alloc) =
+        make_ggml_wire_tensor("model.layers.0.self_attn.q_proj.weight", GgmlQuant::Q4K, vec![8, 512], 0);
+    let plain_offset = (q4k_data as u64).next_multiple_of(ALIGN);
+    let plain_bytes_len = 16usize * 2; // BF16 [16]
+    let plain_wire = WireTensor {
+        key: "model.layers.0.input_layernorm.weight".into(),
+        dtype: WireDtype::BF16,
+        shape: vec![16],
+        body: WireBody::Data(Location {
+            chunk: 0,
+            offset: plain_offset,
+            length: plain_bytes_len as u64,
+        }),
+    };
+
+    let chunk_len = (plain_offset as usize + plain_bytes_len).next_multiple_of(ALIGN as usize);
+    let mut chunk_data = vec![0u8; chunk_len];
+    for (i, b) in chunk_data[..q4k_data].iter_mut().enumerate() {
+        *b = ((i * 7 + 3) % 253) as u8;
+    }
+    for i in 0..16usize {
+        let bf16_one = 0x3F80u16.to_le_bytes();
+        let off = plain_offset as usize + i * 2;
+        chunk_data[off..off + 2].copy_from_slice(&bf16_one);
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("qwen_lm_m2b_direct_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let chunk_file = tmp_dir.join("chunk0.bin");
+    std::fs::write(&chunk_file, &chunk_data).unwrap();
+
+    let header = Header::new(
+        vec![ObjectRef::of(&chunk_data)],
+        None,
+        vec![Component {
+            name: "llm".into(),
+            class: ClassRef::new("cozy", "1", "Qwen3"),
+            config: WireConfig::new(),
+            tensors: vec![q4k_wire, plain_wire],
+            assets: BTreeMap::new(),
+            config_file: None,
+        }],
+        Metadata::new(),
+    )
+    .unwrap();
+
+    let streamed_bank = GgmlWeightBank::load_from_cozytensors_header(
+        &ctx,
+        &header,
+        "llm",
+        |idx| {
+            assert_eq!(idx, 0);
+            Ok(chunk_file.clone())
+        },
+        DirectReaderConfig {
+            threads: 2,
+            window_bytes: 64 * 1024,
+            direct_io: false,
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(streamed_bank.len(), 2);
+    let loaded_q = streamed_bank
+        .get("model.layers.0.self_attn.q_proj.weight")
+        .unwrap();
+    assert!(matches!(loaded_q.format, LoadedWeightFormat::Ggml { quant: GgmlQuant::Q4K, .. }));
+    let dev_q_bytes = ctx.to_host_bytes(&loaded_q.tensor).unwrap();
+    assert_eq!(&dev_q_bytes[..q4k_data], &chunk_data[..q4k_data]);
+    assert!(dev_q_bytes[q4k_data..].iter().all(|&b| b == 0));
+
+    let loaded_norm = streamed_bank
+        .get("model.layers.0.input_layernorm.weight")
+        .unwrap();
+    assert_eq!(
+        loaded_norm.format,
+        LoadedWeightFormat::Plain { dtype: DType::Bf16 }
+    );
+    let norm_f32 = ctx.to_host_f32(&loaded_norm.tensor).unwrap();
+    assert_eq!(norm_f32, vec![1.0_f32; 16]);
+}
+
+#[test]
+fn m2b_kv_cache_plan_fixed_va_codecs_sliding_window_and_gemma4_shared_kv() {
+    let engine = cpu_engine();
+    let ctx = cpu_ctx(&engine);
+
+    // 1. All 5 vendored `fattn-vec` KV storage codecs round-trip accurately at `head_dim = 64`.
+    let head_dim = 64usize;
+    let sample_row: Vec<f32> = (0..head_dim)
+        .map(|i| ((i as f32) * 0.27 - 1.1).sin() * 2.5)
+        .collect();
+    for (dtype, max_err) in [
+        (KvDType::F16, 0.01_f32),
+        (KvDType::Bf16, 0.03_f32),
+        (KvDType::Q8_0, 0.04_f32),
+        (KvDType::Q4_0, 0.45_f32),
+        (KvDType::Fp8E4m3, 0.25_f32),
+    ] {
+        let encoded = dtype.encode_f32_row(&sample_row).unwrap();
+        assert_eq!(encoded.len(), dtype.row_bytes(head_dim).unwrap());
+        let decoded = dtype.decode_row_to_f32(&encoded, head_dim).unwrap();
+        assert_eq!(decoded.len(), head_dim);
+        let worst = sample_row
+            .iter()
+            .zip(&decoded)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            worst <= max_err,
+            "KvDType::{dtype:?} round-trip max err {worst} > {max_err}"
+        );
+    }
+
+    // 2. Gemma4 shared-KV aliasing (4 layers: 0=SWA, 1=Full, 2=alias->0, 3=alias->1) + SWA ring!
+    let g4_cfg = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+    let plan = KvCachePlan::from_config(&g4_cfg, KvDType::F16, 300, 4, 1).unwrap();
+    assert_eq!(plan.kv_capacity, 384); // align_up(300, 128)
+    assert_eq!(plan.owned_slot_count(), 2); // ONLY layers 0 & 1 own VRAM; 2 & 3 alias!
+    assert!(plan.saved_by_shared_kv_bytes > 0);
+    assert!(plan.saved_by_sliding_window_bytes > 0);
+    assert!(matches!(plan.layers[2].role, KvLayerRole::Aliased { source_layer: 0, kv_slot_idx: 0 }));
+    assert!(matches!(plan.layers[3].role, KvLayerRole::Aliased { source_layer: 1, kv_slot_idx: 1 }));
+    // Layer 0 has sliding_window=4 -> physical_capacity=128 (< 384), wraps modulo 128!
+    let swa_slot = plan.slot_for_layer(0).unwrap();
+    assert_eq!(swa_slot.physical_capacity, 128);
+    assert_eq!(swa_slot.physical_slot_for(130).unwrap(), 2);
+    assert_eq!(swa_slot.visible_range(10), 6..10);
+
+    // 3. Fixed-VA stability + 2 MiB VMM chunk growth + device KV_max/causal-mask update!
+    let mut kv = DeviceKvCache::allocate(&ctx, plan).unwrap();
+    let initial_va_fp = kv.va_fingerprint();
+    assert_eq!(kv.layer_va_anchors(0), kv.layer_va_anchors(2));
+    assert_eq!(kv.layer_va_anchors(1), kv.layer_va_anchors(3));
+    assert_ne!(kv.layer_va_anchors(0), kv.layer_va_anchors(1));
+
+    // Write into owned layer 0 at pos 5; aliased layer 2 MUST read back identical K/V!
+    let k0: Vec<f32> = (0..16).map(|i| (i as f32) * 0.125).collect();
+    let v0: Vec<f32> = (0..16).map(|i| -1.0 + (i as f32) * 0.25).collect();
+    kv.scatter_kv_token(&ctx, 0, 5, &k0, &v0).unwrap();
+    let (rk2, rv2) = kv.read_kv_f32(&ctx, 2, 5).unwrap();
+    assert_eq!(rk2, k0);
+    assert_eq!(rv2, v0);
+
+    // Grow seq_len 1 -> 129 -> 256 and roll back to 64: VA fingerprint MUST NEVER MOVE!
+    for &len in &[1usize, 64, 129, 256] {
+        kv.update_seq_len(&ctx, len).unwrap();
+        kv.refresh_kv_max_on_device(&ctx, 1).unwrap();
+        assert_eq!(
+            kv.va_fingerprint(),
+            initial_va_fp,
+            "KV base VA must never change as seq_len grows to {len}"
+        );
+        let growth = kv.plan().vmm_growth_plan(len);
+        assert_eq!(growth.active_physical_bytes, growth.active_chunks_2m * KV_VMM_CHUNK_BYTES);
+        assert!(growth.active_physical_bytes <= growth.total_reserved_va_bytes);
+
+        let kv_max_bytes = ctx.to_host_bytes(&kv.d_kv_max).unwrap();
+        let kv_max_0 = i32::from_le_bytes([
+            kv_max_bytes[0],
+            kv_max_bytes[1],
+            kv_max_bytes[2],
+            kv_max_bytes[3],
+        ]);
+        let expected_aligned = (len.div_ceil(128) * 128) as i32;
+        assert_eq!(kv_max_0, expected_aligned);
+    }
+    kv.truncate(&ctx, 64).unwrap();
+    assert_eq!(kv.seq_len(), 64);
+    assert_eq!(kv.va_fingerprint(), initial_va_fp);
+}
+
+#[test]
+fn m2b_decode_graph_key_zero_recapture_across_seq_growth_and_key_discrimination() {
+    let engine = cpu_engine();
+    let mut ctx = cpu_ctx(&engine);
+    let q3_cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
+    let plan = KvCachePlan::from_config(&q3_cfg, KvDType::F16, 256, 4, 1).unwrap();
+    let mut kv = DeviceKvCache::allocate(&ctx, plan).unwrap();
+    let mut cache = DecodeGraphCache::new(4, true);
+
+    let base_key = DecodeGraphKey {
+        model_id: 777,
+        batch_m: 1,
+        kv_capacity: kv.kv_capacity(),
+        has_mtp: false,
+        kv_dtype: KvDType::F16,
+        workspace_va_fingerprint: kv.va_fingerprint(),
+        scratch_gen: ctx.engine().graph_scratch_generation(),
+    };
+
+    // Simulate 12 decode tokens where `seq_len` grows 1..=12:
+    // Step 1 -> Warmup (cache Captured), Step 2 -> Captured (cache Hit), Steps 3..=12 -> Replayed (cache Hit)!
+    // ZERO graph invalidations or re-captures across the entire sequence growth!
+    for seq_len in 1..=12usize {
+        ctx.begin_step();
+        kv.update_seq_len(&ctx, seq_len).unwrap();
+        let step_key = DecodeGraphKey {
+            workspace_va_fingerprint: kv.va_fingerprint(),
+            ..base_key
+        };
+        assert_eq!(step_key, base_key);
+
+        let out = cache
+            .run_whole_token_graph(&mut ctx, &step_key, |c| kv.refresh_kv_max_on_device(c, 1))
+            .unwrap();
+        match seq_len {
+            1 => {
+                assert!(matches!(out.cache_outcome, GraphLookupOutcome::Captured { .. }));
+                assert_eq!(out.step_outcome, GraphRunOutcome::Warmup);
+            }
+            2 => {
+                assert!(matches!(out.cache_outcome, GraphLookupOutcome::Hit { .. }));
+                assert_eq!(out.step_outcome, GraphRunOutcome::Captured);
+            }
+            _ => {
+                assert!(matches!(out.cache_outcome, GraphLookupOutcome::Hit { .. }));
+                assert_eq!(out.step_outcome, GraphRunOutcome::Replayed);
+            }
+        }
+    }
+    let st = cache.stats();
+    assert_eq!(st.cache.captures, 1);
+    assert_eq!(st.cache.hits, 11);
+    assert_eq!(st.step.warmups, 1);
+    assert_eq!(st.step.captures, 1);
+    assert_eq!(st.step.replays, 10);
+    assert_eq!(st.step.invalidations, 0);
+
+    // Distinct `batch_m`, `kv_capacity`, `has_mtp`, `kv_dtype`, or `model_id` MUST produce distinct keys!
+    let k_base = base_key.to_graph_key().unwrap();
+    let variants = [
+        DecodeGraphKey { batch_m: 4, ..base_key },
+        DecodeGraphKey { kv_capacity: 512, ..base_key },
+        DecodeGraphKey { has_mtp: true, ..base_key },
+        DecodeGraphKey { kv_dtype: KvDType::Q8_0, ..base_key },
+        DecodeGraphKey { model_id: 778, ..base_key },
+    ];
+    for v in variants {
+        let kv_key = v.to_graph_key().unwrap();
+        assert_ne!(kv_key, k_base);
+        assert_ne!(kv_key.fingerprint(), k_base.fingerprint());
+    }
+}
+
+#[test]
+fn m2b_e2e_dense_qwen3_greedy_and_seeded_mtp_speculative_decode_matches_undrafted() {
+    let (engine, model) = load_tiny_model(QwenArch::Qwen3, 2026);
+    let mut ctx = cpu_ctx(&engine);
+    let prompt = [3u32, 7, 11, 15];
+
+    for sampling in [
+        SamplingParams::default(), // greedy
+        SamplingParams {
+            temperature: 0.75,
+            top_k: 8,
+            top_p: 0.9,
+            presence_penalty: 0.6,
+            frequency_penalty: 0.2,
+            seed: 0x1234_5678_9ABC_DEF0,
+        },
+    ] {
+        // 1. Undrafted reference (`SingleStepOverlap`).
+        let mut ref_sess = QwenDecodeSession::new(
+            &ctx,
+            &model,
+            "q3-ref",
+            101,
+            DecodeStepMode::SingleStepOverlap,
+            KvDType::F16,
+            128,
+            None,
+            true,
+        )
+        .unwrap();
+        let ref_va = ref_sess.kv_cache.va_fingerprint();
+        let ref_out = ref_sess
+            .generate(
+                &mut ctx,
+                &model,
+                None,
+                &prompt,
+                &DecodeGenerateRequest {
+                    max_new_tokens: 7,
+                    sampling,
+                    eos_token_id: None,
+                    stop_sequence: None,
+                    draft_override: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(ref_out.generated_tokens.len(), 7);
+        assert_eq!(ref_sess.kv_cache.va_fingerprint(), ref_va);
+        assert_eq!(ref_out.graph_stats.step.invalidations, 0);
+
+        // 2. Speculative MTP (`HostSyncMtp { draft_len: 3 }`) with mixed exact + deliberately wrong
+        //    drafts exercising 0, 1, 2, and 3 acceptance counts!
+        let g = &ref_out.generated_tokens;
+        let mixed_drafts = vec![
+            vec![(g[0] + 1) % 64, 1, 2],       // 0 accepted (reject at pos 0 -> bonus g[0])
+            vec![g[1], g[2], (g[3] + 1) % 64], // 2 accepted + bonus g[3] (commits 3 tokens!)
+            vec![g[4], g[5], g[6]],            // remaining tokens accepted!
+        ];
+        let mut mtp_sess = QwenDecodeSession::new(
+            &ctx,
+            &model,
+            "q3-mtp",
+            101,
+            DecodeStepMode::HostSyncMtp { draft_len: 3 },
+            KvDType::F16,
+            128,
+            None,
+            true,
+        )
+        .unwrap();
+        let mtp_va = mtp_sess.kv_cache.va_fingerprint();
+        let mtp_out = mtp_sess
+            .generate(
+                &mut ctx,
+                &model,
+                None,
+                &prompt,
+                &DecodeGenerateRequest {
+                    max_new_tokens: 7,
+                    sampling,
+                    eos_token_id: None,
+                    stop_sequence: None,
+                    draft_override: Some(mixed_drafts),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(mtp_out.generated_tokens, ref_out.generated_tokens);
+        assert!(mtp_out.total_accepted_drafts >= 2);
+        assert!(mtp_out.total_rejected_drafts >= 1);
+        assert_eq!(mtp_sess.kv_cache.va_fingerprint(), mtp_va);
+
+        // Verify bit-identical `cr-417` DecodeStateMachine state when not overrun!
+        if !mtp_sess.session.decode.is_overrun() {
+            assert_bit_identical_decode_states(
+                &mtp_sess.session.decode,
+                &ref_sess.session.decode,
+                "qwen3_mtp_vs_undrafted",
+            );
+        }
+    }
+}
+
+#[test]
+fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
+    let (engine, model) = load_tiny_model(QwenArch::Qwen4Exp, 4040);
+    let mut ctx = cpu_ctx(&engine);
+    let prompt = [1u32, 4, 9];
+    let eos = 2u32;
+
+    // 1. Undrafted Qwen4Exp (GDN + QSA + MoE + PLE + MTP) constrained to `StrictJsonGrammar`!
+    let mut ref_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "q4-ref",
+        401,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::Bf16,
+        128,
+        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        true,
+    )
+    .unwrap();
+    let ref_out = ref_sess
+        .generate(
+            &mut ctx,
+            &model,
+            None,
+            &prompt,
+            &DecodeGenerateRequest {
+                max_new_tokens: 16,
+                sampling: SamplingParams::default(),
+                eos_token_id: Some(eos),
+                stop_sequence: None,
+                draft_override: None,
+            },
+        )
+        .unwrap();
+
+    // Must produce an exact 10-token valid StrictJsonGrammar sequence ending with EOS=2!
+    assert_eq!(ref_out.generated_tokens.len(), 10);
+    assert_eq!(ref_out.generated_tokens[0], StrictJsonGrammar::LBRACE);
+    assert_eq!(ref_out.generated_tokens[1], StrictJsonGrammar::KEY_A);
+    assert_eq!(ref_out.generated_tokens[2], StrictJsonGrammar::COLON);
+    assert!(matches!(
+        ref_out.generated_tokens[3],
+        StrictJsonGrammar::NUM_1 | StrictJsonGrammar::NUM_2
+    ));
+    assert_eq!(ref_out.generated_tokens[4], StrictJsonGrammar::COMMA);
+    assert_eq!(ref_out.generated_tokens[5], StrictJsonGrammar::KEY_B);
+    assert_eq!(ref_out.generated_tokens[6], StrictJsonGrammar::COLON);
+    assert!(matches!(
+        ref_out.generated_tokens[7],
+        StrictJsonGrammar::BOOL_TRUE | StrictJsonGrammar::BOOL_FALSE
+    ));
+    assert_eq!(ref_out.generated_tokens[8], StrictJsonGrammar::RBRACE);
+    assert_eq!(ref_out.generated_tokens[9], eos);
+    assert!(ref_out.stopped_on_eos);
+    assert!(ref_sess.session.decode.grammar.as_ref().unwrap().is_stopped());
+
+    // 2. Speculative MTP (`HostSyncMtp { draft_len: 4 }`) on Qwen4Exp + `StrictJsonGrammar`
+    //    with adversarial drafts (including wrong values, forbidden tokens, AND EOS to stress
+    //    `scan_eos` rollback safety + QSA pool invalidation at pos 4 and 8 + GDN/PLE replay!).
+    let adversarial_drafts = vec![
+        vec![55, 56, 57, eos], // overridden by ff_tokens `[LBRACE, KEY_A, COLON]`!
+        vec![eos, 59, 60, 61], // rejected at pos 3 (NUM_1|NUM_2) -> bonus + rollback!
+        vec![50, 51, 52, 53],  // overridden by ff_tokens `[COMMA, KEY_B, COLON]`!
+        vec![eos, eos, 62, 63], // rejected at pos 7 (BOOL) + scan_eos guard!
+        vec![StrictJsonGrammar::RBRACE, eos, 42, 43], // final RBRACE + EOS!
+    ];
+    let mut mtp_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "q4-mtp",
+        401,
+        DecodeStepMode::HostSyncMtp { draft_len: 4 },
+        KvDType::Bf16,
+        128,
+        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        true,
+    )
+    .unwrap();
+    let mtp_va_before = mtp_sess.kv_cache.va_fingerprint();
+    let mtp_out = mtp_sess
+        .generate(
+            &mut ctx,
+            &model,
+            None,
+            &prompt,
+            &DecodeGenerateRequest {
+                max_new_tokens: 16,
+                sampling: SamplingParams::default(),
+                eos_token_id: Some(eos),
+                stop_sequence: None,
+                draft_override: Some(adversarial_drafts),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(mtp_out.generated_tokens, ref_out.generated_tokens);
+    assert!(mtp_out.stopped_on_eos);
+    assert!(mtp_out.total_accepted_drafts >= 4);
+    assert_eq!(mtp_sess.kv_cache.va_fingerprint(), mtp_va_before);
+
+    // Full `cr-417` atomic state (KV, GDN state_s & conv, QSA indexer & pooled keys, PLE conv &
+    // window, MTP KV + indexer + pending_h, penalty histogram, grammar) MUST be BIT-IDENTICAL!
+    assert_bit_identical_decode_states(
+        &mtp_sess.session.decode,
+        &ref_sess.session.decode,
+        "qwen4exp_json_mtp_vs_undrafted",
+    );
+
+    // 3. Prefix snapshot capture (at mid-sequence after prompt + 4 tokens) & restore into a brand
+    //    new `QwenDecodeSession` -> continue to EOS and verify bit-identical final state!
+    let mut split_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "q4-split",
+        401,
+        DecodeStepMode::HostSyncMtp { draft_len: 3 },
+        KvDType::Bf16,
+        128,
+        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        true,
+    )
+    .unwrap();
+    let mut logits = split_sess.prefill_prompt(&ctx, &model, None, &prompt).unwrap();
+    // Run one speculative step (`ff_tokens` commits `{ "a" : NUM` = 4 tokens at once!).
+    let (step0, next_l) = split_sess
+        .step_from_logits(&mut ctx, &model, None, &logits, SamplingParams::default(), Some(eos), None)
+        .unwrap();
+    assert_eq!(step0.committed_tokens.len(), 4);
+    logits = next_l;
+    let snap_key = sample_chat_prefix_key(split_sess.session.decode.output_stream.clone());
+    let snap = split_sess.capture_prefix_snapshot(snap_key).unwrap();
+    assert_eq!(snap.gdn_layers[0].n_keep, 0); // Must flush before snapshot!
+
+    let mut restored_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "q4-restored",
+        401,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::Bf16,
+        128,
+        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        true,
+    )
+    .unwrap();
+    let restored_va = restored_sess.kv_cache.va_fingerprint();
+    restored_sess.restore_prefix_snapshot(&ctx, &snap).unwrap();
+    assert_eq!(restored_sess.kv_cache.va_fingerprint(), restored_va);
+    // Sync grammar cursor on the restored session to the 4 committed completion tokens.
+    restored_sess
+        .session
+        .decode
+        .grammar
+        .as_mut()
+        .unwrap()
+        .commit_tokens(&step0.committed_tokens)
+        .unwrap();
+
+    let mut cur_logits = logits;
+    loop {
+        let (s, nl) = restored_sess
+            .step_from_logits(
+                &mut ctx,
+                &model,
+                None,
+                &cur_logits,
+                SamplingParams::default(),
+                Some(eos),
+                None,
+            )
+            .unwrap();
+        cur_logits = nl;
+        if s.hit_eos {
+            break;
+        }
+    }
+    restored_sess.session.decode.flush_recurrent().unwrap();
+    assert_bit_identical_decode_states(
+        &restored_sess.session.decode,
+        &ref_sess.session.decode,
+        "qwen4exp_prefix_restore_continuation",
+    );
+}
+
+#[test]
+fn m2b_native_text_encoder_service_implements_trait_with_zero_chat_kv_mutation() {
+    let (engine, model_raw) = load_tiny_model(QwenArch::Qwen35, 8080);
+    let model = Arc::new(model_raw);
+    let mut ctx = cpu_ctx(&engine);
+
+    // 1. Start an active `QwenDecodeSession` sharing the EXACT same `Arc<QwenLmModel>`!
+    let mut chat_sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "chat-isolated",
+        909,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        128,
+        None,
+        true,
+    )
+    .unwrap();
+    let _gen = chat_sess
+        .generate(
+            &mut ctx,
+            &model,
+            None,
+            &[2, 5, 9],
+            &DecodeGenerateRequest {
+                max_new_tokens: 3,
+                ..DecodeGenerateRequest::default()
+            },
+        )
+        .unwrap();
+    let chat_key = sample_chat_prefix_key(chat_sess.session.decode.output_stream.clone());
+    let chat_snap_before = chat_sess.capture_prefix_snapshot(chat_key.clone()).unwrap();
+    let kv_seq_before = chat_sess.kv_cache.seq_len();
+    let kv_va_before = chat_sess.kv_cache.va_fingerprint();
+
+    // 2. Construct `NativeTextEncoderService` as a `Box<dyn TextEncoderService>` over the SAME model!
+    let tokenizer = Arc::new(
+        DeterministicHashTokenizer::new(model.config.vocab_size).with_padding(0, false),
+    );
+    let te_cfg = NativeTextEncoderConfig {
+        chat_template: ChatTemplateMode::QwenChatMl {
+            default_system_prompt: Some("Describe visual details.".into()),
+        },
+        include_pooled_last_token: true,
+        ..NativeTextEncoderConfig::default()
+    };
+    let svc: Box<dyn TextEncoderService> = Box::new(NativeTextEncoderService::new(
+        Arc::clone(&engine),
+        Arc::clone(&model),
+        tokenizer,
+        te_cfg,
+    ));
+    assert!(svc.supports_layer_extraction());
+
+    // Default encode request.
+    let req_default = TextEncodeRequest::new("a red fox in snowy mountains", 64);
+    let out1 = svc.encode(&req_default).unwrap();
+    let out2 = svc.encode(&req_default).unwrap();
+    assert_eq!(out1, out2, "NativeTextEncoderService must be deterministic");
+    assert_eq!(out1.shape[0], 1);
+    assert_eq!(out1.shape[1], out1.token_count);
+    assert_eq!(out1.shape[2], model.config.hidden_size);
+    assert_finite_and_nonzero(&out1.hidden_states, "native_te_default");
+    assert_eq!(
+        out1.pooled.as_ref().map(Vec::len),
+        Some(model.config.hidden_size)
+    );
+
+    // Multi-layer extraction with BOTH positive and negative Python-style layer indices!
+    let req_layers =
+        TextEncodeRequest::new("cyberpunk skyline at dusk", 64).with_layer_indices(vec![0, -2, -1]);
+    let out_layers = svc.encode(&req_layers).unwrap();
+    assert_eq!(out_layers.shape[2], 3 * model.config.hidden_size);
+    assert_finite_and_nonzero(&out_layers.hidden_states, "native_te_multilayer");
+
+    // 3. Active chat session KV cache + `DecodeStateMachine` are 100% UNTOUCHED!
+    let chat_snap_after = chat_sess.capture_prefix_snapshot(chat_key).unwrap();
+    assert_eq!(chat_snap_before, chat_snap_after);
+    assert_eq!(chat_sess.kv_cache.seq_len(), kv_seq_before);
+    assert_eq!(chat_sess.kv_cache.va_fingerprint(), kv_va_before);
 }

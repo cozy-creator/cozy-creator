@@ -15,16 +15,27 @@
 //! - [`state_machine`]: Exact `cr-417` [`DecodeStateMachine`] & [`ChatSessionState`] covering
 //!   atomic rollback across KV, GDN + conv replay, QSA indexer + pooled keys, PLE conv + n-gram
 //!   window, MTP KV + indexer + `pending_h`, constrained grammar masks, and canonical sampling.
+//! - [`kv_cache`]: Device-resident fixed-VA VMM KV cache ([`KvCachePlan`], [`DeviceKvCache`])
+//!   with 2 MiB chunk growth, `F16`/`BF16`/`Q8_0`/`Q4_0`/`FP8` storage, Gemma4 shared-KV aliasing,
+//!   and sliding-window ring indexing (`cr-401` M2B).
+//! - [`cuda_decode`]: Canonical GGML quantized weight bank ([`GgmlWeightBank`]), whole-token CUDA
+//!   Graph decode cache ([`DecodeGraphKey`], [`DecodeGraphCache`]), and [`QwenDecodeSession`]
+//!   driving dense Qwen3.x + full hybrid Qwen4Exp directly onto `cr-417` [`DecodeStateMachine`].
+//! - [`te_service`]: Zero-overhead in-process [`NativeTextEncoderService`] implementing
+//!   [`strassen_model::TextEncoderService`] strictly isolated from chat KV state.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
 pub mod config;
+pub mod cuda_decode;
 pub mod gdn;
+pub mod kv_cache;
 pub mod model;
 pub mod prefill;
 pub mod rope;
 pub mod state_machine;
+pub mod te_service;
 pub mod vision;
 
 #[cfg(test)]
@@ -34,7 +45,18 @@ pub use config::{
     LayerAttentionKind, LayerFfnKind, MropeLayout, MtpConfig, PleConfig, QwenArch, QwenLmConfig,
     VisionTowerConfig,
 };
+pub use cuda_decode::{
+    DecodeGenerateOutput, DecodeGenerateRequest, DecodeGraphBuffers, DecodeGraphCache,
+    DecodeGraphKey, DecodeGraphRunOutcome, DecodeGraphStats, DecodeStepSummary, GgmlWeightBank,
+    IncrementalForwardOutput, LoadedWeight, LoadedWeightFormat, QwenDecodeSession,
+    decode_state_config_from_model, forward_incremental_batch, ggml_quant_to_type,
+    predict_mtp_draft_tokens, prefill_hidden_states_cuda, record_cuda_whole_token_decode_graph,
+};
 pub use gdn::{GatedDeltaNetLayer, GdnSpec, PendingGdnToken, causal_conv1d_silu_step, gdn_chunk_forward, gdn_step_single_token};
+pub use kv_cache::{
+    DeviceKvCache, KV_CAPACITY_ALIGN, KV_VMM_CHUNK_BYTES, KvCachePlan, KvDType, KvLayerPlan,
+    KvLayerRole, KvSlotSpec, KvVmmGrowthPlan,
+};
 pub use model::{
     DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeExpertWeights, MoeMlpLayer,
     PleLayerProjection, QsaAttentionLayer, QwenDecoderLayer, QwenLmModel,
@@ -49,6 +71,10 @@ pub use state_machine::{
     PenaltyHistogram, PleConvHistory, PleTokenWindow, PrefixSnapshot, QsaIndexerState,
     SamplingParams, StateMachineError, StateResult, StrictJsonGrammar, TokenMask, VerifyOutcome,
     VerifyTokenOutputs, ple_ngram_hash, sample_canonical,
+};
+pub use te_service::{
+    ChatTemplateMode, DeterministicHashTokenizer, NativeTextEncoderConfig,
+    NativeTextEncoderService, PromptTokenizer, StrassenTokenizerAdapter, TokenizedPrompt,
 };
 pub use vision::{
     QwenPatchMerger, QwenVisionBlock, QwenVisionTower, VisionEncodeOutput, VisionPatchBatch,
