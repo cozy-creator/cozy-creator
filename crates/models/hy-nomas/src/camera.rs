@@ -403,10 +403,11 @@ pub fn generate_wasd_poses(
 }
 
 /// High-level camera trajectory input for one Hy-Nomas generation turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum CameraTrajectory {
     /// Text-only turn: camera `ActionModule` is masked (`has_camera_mask = false`).
+    #[default]
     None,
     /// Built-in cinematic camera preset.
     Preset { preset: CameraPreset },
@@ -414,12 +415,6 @@ pub enum CameraTrajectory {
     Wasd { input: WasdCameraInput },
     /// Explicit per-frame 4×4 row-major c2w extrinsic matrices.
     Extrinsics { poses: Vec<CameraExtrinsics> },
-}
-
-impl Default for CameraTrajectory {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl CameraTrajectory {

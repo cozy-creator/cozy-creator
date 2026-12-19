@@ -14,6 +14,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn;
+use strassen::noise::Noise;
 use strassen::tensor::{DType, Tensor};
 use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
@@ -39,6 +40,7 @@ pub const HY_NOMAS_GRAPH_SLOT_NAMESPACE: u16 = 0x484E;
 ///
 /// Defaults to [`Self::PixelUmm`] (matching upstream `tencent/Hy-Nomas`); [`Self::DcAeV`]
 /// remains available as an explicit option.
+#[allow(clippy::large_enum_variant)]
 pub enum HyNomasVideoDecoder {
     /// Optional Apache/MIT-clean `DC-AE-V` (`f32t4c32`) decoder.
     DcAeV(DcaeVDecoder),
@@ -214,6 +216,23 @@ pub struct HyNomasTurnResult {
     pub decoder_kind: DecoderKind,
 }
 
+/// Initial latent noise PRNG selection for Hy-Nomas (`cr-402` / `cr-420`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HyNomasNoiseSource {
+    /// Existing SplitMix64 + Box-Muller PRNG (default, preserving exact legacy parity).
+    #[default]
+    SplitMix64Legacy,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
+    TorchCpu,
+}
+
+/// Optional parity-oracle tap snapshots captured during [`HyNomasPipeline::generate_turn_with_taps`].
+#[derive(Debug, Clone, Default)]
+pub struct HyNomasParityTaps {
+    pub v_step0: Option<(Vec<usize>, Vec<f32>)>,
+    pub latent_final: Option<(Vec<usize>, Vec<f32>)>,
+}
+
 /// Complete Hy-Nomas interactive world-model pipeline.
 pub struct HyNomasPipeline {
     pub engine: Arc<Engine>,
@@ -227,6 +246,7 @@ pub struct HyNomasPipeline {
     pub attention_policy: AttentionPolicy,
     pub loras: Option<Arc<LoraSet>>,
     pub yield_gate: Option<Arc<StepYieldGate>>,
+    pub noise_source: HyNomasNoiseSource,
     pub graph: StepGraph,
 }
 
@@ -259,6 +279,7 @@ impl HyNomasPipeline {
             attention_policy: AttentionPolicy::default(),
             loras: None,
             yield_gate: None,
+            noise_source: HyNomasNoiseSource::SplitMix64Legacy,
             graph: StepGraph::with_slot_namespace(enable_graphs, HY_NOMAS_GRAPH_SLOT_NAMESPACE),
         }
     }
@@ -321,6 +342,28 @@ impl HyNomasPipeline {
     /// Return the pipeline-level [`StepYieldGate`], if attached.
     pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
         self.yield_gate.as_ref()
+    }
+
+    /// Select initial latent noise PRNG (`SplitMix64Legacy` default vs `TorchCpu` parity).
+    pub fn set_noise_source(&mut self, source: HyNomasNoiseSource) {
+        self.noise_source = source;
+    }
+
+    /// Replace the active video decoder backend on a warm pipeline without reloading the DiT.
+    pub fn set_decoder(&mut self, decoder: HyNomasVideoDecoder) {
+        self.decoder = decoder;
+    }
+
+    /// Replace or attach the optional `DC-AE-V` I2V reference encoder on a warm pipeline.
+    pub fn set_dcae_encoder(&mut self, encoder: Option<DcaeVEncoder>) {
+        self.dcae_encoder = encoder;
+    }
+
+    fn sample_latent_noise(&self, seed: u64, len: usize) -> Vec<f32> {
+        match self.noise_source {
+            HyNomasNoiseSource::SplitMix64Legacy => sample_gaussian_f32(seed, len),
+            HyNomasNoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(len),
+        }
     }
 
     /// Create a fresh multi-turn interactive session matching this pipeline's DiT & KV settings.
@@ -475,7 +518,19 @@ impl HyNomasPipeline {
         session: &mut HyNomasSession,
         params: &HyNomasTurnParams,
         cond: &HyNomasConditioning,
+        callback: Option<&mut dyn HyNomasCallback>,
+    ) -> Result<HyNomasTurnResult> {
+        self.generate_turn_with_taps(session, params, cond, callback, None)
+    }
+
+    /// Generate one segment turn with optional [`HyNomasParityTaps`] capture (`cr-420`).
+    pub fn generate_turn_with_taps(
+        &mut self,
+        session: &mut HyNomasSession,
+        params: &HyNomasTurnParams,
+        cond: &HyNomasConditioning,
         mut callback: Option<&mut dyn HyNomasCallback>,
+        mut parity_taps: Option<&mut HyNomasParityTaps>,
     ) -> Result<HyNomasTurnResult> {
         let s_comp = self.decoder.spatial_compression();
         let t_comp = self.decoder.temporal_compression();
@@ -543,7 +598,7 @@ impl HyNomasPipeline {
 
         // 1. Sample deterministic initial Gaussian noise latents in FP32 and keep resident on device.
         let num_lat_elems = c_lat * t_lat * h_lat * w_lat;
-        let init_latents_f32 = sample_gaussian_f32(params.seed, num_lat_elems);
+        let init_latents_f32 = self.sample_latent_noise(params.seed, num_lat_elems);
         let mut latents_dev = ctx.from_host_f32(&init_latents_f32, lat_shape)?;
         let mut lat_in_buf = ctx.alloc_persistent(lat_shape, self.compute_dtype)?;
 
@@ -590,6 +645,12 @@ impl HyNomasPipeline {
                 Some(&mut session.kv_cache),
                 Some(&mut self.graph),
             )?;
+            if step == 0
+                && let Some(taps) = parity_taps.as_deref_mut()
+            {
+                let v0 = ctx.to_host_f32(&v_pred)?;
+                taps.v_step0 = Some((lat_shape.to_vec(), v0));
+            }
             ctx.scope(|s| {
                 let v_f32 = nn::to_dtype(s, &v_pred, DType::F32)?;
                 nn::euler_step_in_place(s, &mut latents_dev, &v_f32, dt)
@@ -621,6 +682,9 @@ impl HyNomasPipeline {
 
         // Single host readback after all denoising steps complete.
         let latents_f32 = ctx.to_host_f32(&latents_dev)?;
+        if let Some(taps) = parity_taps {
+            taps.latent_final = Some((lat_shape.to_vec(), latents_f32.clone()));
+        }
 
         // 3. Post-segment noised KV cache write (`cache_noise_sigma = 0.206897`, `t = 206.897`).
         if params.update_kv_cache {

@@ -233,8 +233,8 @@ fn samplers_unipc_flash_and_dev_euler_behave_accurately() {
 
     // Exact linear trajectory check for UniPC-bh2: if x_t = (1 - sigma) * x0 + sigma * eps,
     // then `flow = eps - x0 = (x_t - x0) / sigma`, so predicting exact `flow` recovers `x0`!
-    let x0_true = vec![0.25_f32, -0.5, 0.75, -0.1];
-    let eps = vec![1.0_f32, -1.5, 0.5, 2.0];
+    let x0_true = [0.25_f32, -0.5, 0.75, -0.1];
+    let eps = [1.0_f32, -1.5, 0.5, 2.0];
     let mut unipc = UniPCSampler::new(10, 3.0);
     let s0 = unipc.sigmas[0];
     let mut z: Vec<f32> = x0_true
@@ -543,7 +543,7 @@ fn area_resize_preserves_bright_constant_rgb_values() {
     let src = RgbImage::new(64, 64, data).unwrap();
     let resized = crate::area_resize(&src, 128.0, 32).unwrap();
     assert_eq!((resized.width, resized.height), (128, 128));
-    for (px_idx, px) in resized.data.chunks_exact(3).enumerate() {
+    for (px_idx, px) in resized.data.as_chunks::<3>().0.iter().enumerate() {
         for c in 0..3 {
             let diff = i16::from(px[c]) - i16::from(expected[c]);
             assert!(

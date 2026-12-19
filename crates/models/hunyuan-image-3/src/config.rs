@@ -8,6 +8,8 @@ use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
+use strassen::tensor::DType;
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -727,6 +729,167 @@ impl ResolutionGroup {
     }
 }
 
+/// Default denoising steps for Hunyuan-Image-3 (`8` for Distil / turbo, `50` for Instruct).
+pub const fn default_steps(turbo: bool) -> usize {
+    if turbo {
+        HUNYUAN_DISTIL_STEPS
+    } else {
+        HUNYUAN_INSTRUCT_STEPS
+    }
+}
+
+/// Default guidance scale for Hunyuan-Image-3 (`2.5`).
+pub const fn default_guidance() -> f32 {
+    HUNYUAN_DEFAULT_GUIDANCE
+}
+
+/// Parse an aspect ratio string (`"16:9"`, `"4x3"`) into scaled `(rw, rh)` integers for
+/// [`ResolutionGroup::get_target_size`].
+pub fn parse_aspect_ratio_wh(raw: &str) -> std::result::Result<(usize, usize), String> {
+    let trimmed = raw.trim();
+    let (w_s, h_s) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('x'))
+        .ok_or_else(|| format!("invalid `aspect_ratio` {raw:?} (expected `W:H`)"))?;
+    let w: f64 = w_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` width in {raw:?}"))?;
+    let h: f64 = h_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Err(format!("`aspect_ratio` {raw:?} must be positive"));
+    }
+    let scale = 1000.0;
+    Ok((
+        (w * scale).round().max(1.0) as usize,
+        (h * scale).round().max(1.0) as usize,
+    ))
+}
+
+/// Resolve expected output `(width, height)` for `Hunyuan-Image-3` given optional `aspect_ratio`
+/// and `megapixels` (`0.25..=16.0`, default `4.0` MP, Owner decision 2026-12-18).
+pub fn resolve_hunyuan_image_3_size(
+    aspect_ratio: Option<&str>,
+    megapixels: Option<f64>,
+) -> std::result::Result<(u32, u32), String> {
+    let rg = ResolutionGroup::hunyuan_1024();
+    let (base_w, base_h) = match aspect_ratio {
+        Some(ar) => {
+            let (rw, rh) = parse_aspect_ratio_wh(ar)?;
+            rg.get_target_size(rw, rh)
+        }
+        None => (1024, 1024),
+    };
+    let mp = megapixels.unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS);
+    if !mp.is_finite() || mp <= 0.0 {
+        return Err("`megapixels` must be finite and positive".into());
+    }
+    let clamped = mp.clamp(
+        crate::pipeline::HUNYUAN_MIN_MEGAPIXELS,
+        crate::pipeline::HUNYUAN_MAX_MEGAPIXELS,
+    );
+    if clamped > crate::pipeline::HUNYUAN_HIRES_THRESHOLD_MP {
+        let (hw, hh) = crate::pipeline::compute_hires_canvas_size(base_w, base_h, clamped, 16);
+        return Ok((hw as u32, hh as u32));
+    }
+    Ok((base_w as u32, base_h as u32))
+}
+
+/// Build a Stage-1 [`DryRunTape`] for one Hunyuan-Image-3 MoE decoder layer, explicitly modeling
+/// the 64-expert MoE dynamic active-expert upper bound (`DynamicBound::MaxActiveExperts`, `cr-415`
+/// D1) and persistent KV cache so values-free dry runs never undercount worst-case expert routing.
+pub fn build_hunyuan_step_tape(
+    cfg: &HunyuanImage3Config,
+    batch: u32,
+    total_seq_tokens: usize,
+) -> DryRunTape {
+    let b = batch.max(1) as usize;
+    let seq = total_seq_tokens.max(1);
+    let b_seq = b.saturating_mul(seq);
+    let d = cfg.hidden_size;
+    let q_heads = cfg.num_attention_heads;
+    let kv_heads = cfg.num_key_value_heads;
+    let hd = cfg.attention_head_dim;
+    let ff = cfg.moe_intermediate_size;
+    let topk = cfg.moe_topk.max(1);
+    let max_active_experts = b_seq.saturating_mul(topk).min(cfg.num_experts.max(1));
+
+    // Worst-case per-expert activation + streamed BF16 expert weight slab bytes
+    // (gate_and_up `[2*ff, d]` + down `[d, ff]` + per-expert SwiGLU scratch).
+    let avg_tokens_per_expert = (b_seq.saturating_mul(topk)).div_ceil(max_active_experts.max(1));
+    let expert_weight_bytes = (3u64)
+        .saturating_mul(ff as u64)
+        .saturating_mul(d as u64)
+        .saturating_mul(2);
+    let expert_act_bytes = (avg_tokens_per_expert as u64)
+        .saturating_mul((2 * ff + d) as u64)
+        .saturating_mul(2);
+    let bytes_per_expert = expert_weight_bytes.saturating_add(expert_act_bytes);
+
+    let mut tape = DryRunTape::new("hunyuan_moe_decoder_layer");
+    tape.record_op(
+        TapeOp::new("input_rmsnorm", vec![vec![b_seq, d]], vec![vec![b_seq, d]], DType::Bf16)
+            .with_release_after(4),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "qkv_proj_gqa_sdpa",
+            vec![vec![b_seq, d]],
+            vec![
+                vec![b, seq, q_heads, hd],
+                vec![b, seq, kv_heads, hd],
+                vec![b, seq, kv_heads, hd],
+            ],
+            DType::Bf16,
+        )
+        .with_release_after(2),
+    );
+    tape.record_op(
+        TapeOp::new("o_proj_residual", vec![vec![b_seq, q_heads * hd]], vec![vec![b_seq, d]], DType::Bf16)
+            .with_release_after(4),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "shared_mlp_swiglu",
+            vec![vec![b_seq, d]],
+            vec![vec![b_seq, 2 * ff], vec![b_seq, d]],
+            DType::Bf16,
+        )
+        .with_release_after(4),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "moe_routed_experts",
+            vec![vec![b_seq, d]],
+            vec![vec![b_seq, d]],
+            DType::Bf16,
+        )
+        .with_dynamic_bound(DynamicBound::MaxActiveExperts {
+            routed_experts: topk,
+            max_active_experts,
+            bytes_per_expert,
+        })
+        .with_release_after(4),
+    );
+
+    // Persistent KV cache across all layers (`2 * num_layers * B * seq * kv_heads * hd * BF16`)
+    // plus FP32 latent buffer.
+    let kv_bytes = (cfg.num_hidden_layers as u64)
+        .saturating_mul(b as u64)
+        .saturating_mul(seq as u64)
+        .saturating_mul(kv_heads as u64)
+        .saturating_mul(hd as u64)
+        .saturating_mul(4);
+    let latent_bytes = (seq as u64)
+        .saturating_mul(cfg.vae.latent_channels as u64)
+        .saturating_mul(4);
+    tape.set_persistent_bytes(kv_bytes.saturating_add(latent_bytes));
+    tape
+}
+
 /// Structural heuristic identifying a `HunyuanImage3ForCausalMM` component in `cozytensors/1`.
 pub fn looks_like_hunyuan_image_3_component(component: &Component) -> bool {
     if component
@@ -810,12 +973,12 @@ impl DitArchitecture for HunyuanImage3Model {
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
         let patch_px = self.config.vae_downsample_factor.0 as u32 * self.config.patch_size as u32;
-        let seq = geom.total_sequence_tokens(patch_px.max(1)) as u64;
-        let hidden = self.config.hidden_size as u64;
-        let batch = geom.batch.max(1) as u64;
-        // Hidden states + KV cache + MoE gather/scatter workspace (conservative BF16 estimate).
-        let base = batch * seq * hidden * 2 * 12;
-        base.max(256 * 1024 * 1024)
+        let seq = geom.total_sequence_tokens(patch_px.max(1));
+        let tape = build_hunyuan_step_tape(&self.config, geom.batch.max(1), seq);
+        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        plan.activation_peak_bytes
+            .saturating_add(plan.dynamic_bound_peak_bytes)
+            .saturating_add(plan.persistent_state_bytes)
     }
 
     fn block_graph_spec(

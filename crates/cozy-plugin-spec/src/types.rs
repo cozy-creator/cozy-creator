@@ -841,6 +841,8 @@ pub struct PromptReference {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+    pub placement_box: Option<Vec<f64>>,
 }
 
 /// Structured prompt input: prompt text plus optional ordered staged media references.
@@ -902,6 +904,7 @@ impl PromptInput {
                                     media,
                                     role: None,
                                     description: None,
+                                    placement_box: None,
                                 });
                                 continue;
                             }
@@ -941,6 +944,7 @@ impl PromptInput {
                                         media,
                                         role: None,
                                         description: None,
+                                        placement_box: None,
                                     });
                                 }
                                 serde_json::Value::Object(r_obj) => {
@@ -1046,6 +1050,15 @@ fn parse_prompt_reference_obj(
 ) -> Result<Option<PromptReference>, SchemaError> {
     let explicit_kind = match r_obj.remove("type").or_else(|| r_obj.remove("kind")) {
         None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let norm = serde_json::Value::String(s.trim().to_ascii_lowercase());
+            Some(serde_json::from_value::<MediaKind>(norm).map_err(|e| {
+                SchemaError::InvalidType {
+                    field: ref_field.to_owned(),
+                    message: format!("invalid prompt reference `type`: {e}"),
+                }
+            })?)
+        }
         Some(v) => Some(serde_json::from_value::<MediaKind>(v).map_err(|e| {
             SchemaError::InvalidType {
                 field: ref_field.to_owned(),
@@ -1117,6 +1130,32 @@ fn parse_prompt_reference_obj(
             });
         }
     };
+    let placement_box = match r_obj.remove("box") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(vals)) => {
+            let mut coords = Vec::with_capacity(vals.len());
+            for (i, item) in vals.into_iter().enumerate() {
+                let f = item.as_f64().ok_or_else(|| SchemaError::InvalidType {
+                    field: format!("{ref_field}.box[{i}]"),
+                    message: "box coordinate must be a finite number".to_owned(),
+                })?;
+                if !f.is_finite() {
+                    return Err(SchemaError::NonFiniteNumber {
+                        field: format!("{ref_field}.box[{i}]"),
+                        value: f,
+                    });
+                }
+                coords.push(f);
+            }
+            Some(coords)
+        }
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: format!("{ref_field}.box"),
+                message: format!("expected box coordinate array, got {}", json_type_name(&other)),
+            });
+        }
+    };
     if let Some((unknown, _)) = r_obj.into_iter().next() {
         return Err(SchemaError::InvalidType {
             field: ref_field.to_owned(),
@@ -1128,5 +1167,6 @@ fn parse_prompt_reference_obj(
         media,
         role,
         description,
+        placement_box,
     }))
 }

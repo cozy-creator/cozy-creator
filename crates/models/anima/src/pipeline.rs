@@ -9,10 +9,13 @@ use std::sync::atomic::AtomicBool;
 use strassen_components::vae::qwen_image::{QwenImage21Vae, RowStripConfig};
 use strassen::adapter::{AttentionPolicy, LoraSet};
 use strassen::ctx::StepCtx;
+use strassen::diffusion::{CfgArgs, cfg_blend_f32_or_bf16, img2img_init};
 use strassen::engine::Engine;
 use strassen::nn;
+use strassen::noise::Noise;
 use strassen::graph::StepGraph;
 use strassen::tensor::{DType, Layout, Tensor};
+use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_components::fixture::DeterministicNormalRng;
 use strassen_media::image::{
@@ -171,6 +174,23 @@ pub struct AnimaOutput {
     pub cancelled: bool,
 }
 
+/// Initial latent noise PRNG selection for Anima (`cr-402` / `cr-420`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimaNoiseSource {
+    /// Existing [`DeterministicNormalRng`] PRNG (default, preserving exact legacy parity).
+    #[default]
+    DeterministicNormalLegacy,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
+    TorchCpu,
+}
+
+/// Optional parity-oracle tap snapshots captured during [`AnimaPipeline::generate_with_taps`].
+#[derive(Debug, Clone, Default)]
+pub struct AnimaParityTaps {
+    pub v_step0: Option<(Vec<usize>, Vec<f32>)>,
+    pub latent_final: Option<(Vec<usize>, Vec<f32>)>,
+}
+
 /// End-to-end executable Anima Base 1.0 pipeline on `strassen::v1`.
 #[derive(Debug)]
 pub struct AnimaPipeline {
@@ -183,6 +203,8 @@ pub struct AnimaPipeline {
     /// Batch `[cond, uncond]` into a single `B = 2` DiT pass on CFG steps whenever positive and
     /// negative conditioning tensors match in shape/dtype and FBCache is disabled (default `true`).
     pub batched_cfg: bool,
+    pub yield_gate: Option<Arc<StepYieldGate>>,
+    pub noise_source: AnimaNoiseSource,
 }
 
 impl AnimaPipeline {
@@ -199,6 +221,8 @@ impl AnimaPipeline {
             attn_policy: AttentionPolicy::auto(),
             graphs_enabled: true,
             batched_cfg: true,
+            yield_gate: None,
+            noise_source: AnimaNoiseSource::DeterministicNormalLegacy,
         }
     }
 
@@ -229,6 +253,31 @@ impl AnimaPipeline {
     pub fn with_batched_cfg(mut self, enabled: bool) -> Self {
         self.batched_cfg = enabled;
         self
+    }
+
+    /// Attach a Tier 2 cooperative [`StepYieldGate`] checked between denoise steps.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`].
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Select initial latent noise PRNG (`DeterministicNormalLegacy` default vs `TorchCpu` parity).
+    pub fn set_noise_source(&mut self, source: AnimaNoiseSource) {
+        self.noise_source = source;
+    }
+
+    fn sample_latent_noise(&self, seed: u64, len: usize) -> Vec<f32> {
+        match self.noise_source {
+            AnimaNoiseSource::DeterministicNormalLegacy => {
+                DeterministicNormalRng::new(seed).next_gaussian_vec(len)
+            }
+            AnimaNoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(len),
+        }
     }
 
     /// Spatial pixel stride required by VAE + Cosmos patchify (`vae_scale_factor * patch_size`).
@@ -280,6 +329,37 @@ impl AnimaPipeline {
         pos_t5_ids: &[u32],
         neg_inputs: Option<(&[u8], usize, &[u32])>,
         cancel_flag: Option<Arc<AtomicBool>>,
+        on_step: F,
+    ) -> Result<AnimaOutput>
+    where
+        F: FnMut(usize, usize),
+    {
+        self.generate_with_taps(
+            engine,
+            params,
+            pos_qwen_bf16,
+            pos_qwen_seq,
+            pos_t5_ids,
+            neg_inputs,
+            cancel_flag,
+            None,
+            on_step,
+        )
+    }
+
+    /// Execute T2I, img2img, or rectified-flow feathered inpainting with optional
+    /// [`AnimaParityTaps`] capture (`cr-420`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_taps<F>(
+        &mut self,
+        engine: Arc<Engine>,
+        params: &AnimaGenerateParams,
+        pos_qwen_bf16: &[u8],
+        pos_qwen_seq: usize,
+        pos_t5_ids: &[u32],
+        neg_inputs: Option<(&[u8], usize, &[u32])>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut parity_taps: Option<&mut AnimaParityTaps>,
         mut on_step: F,
     ) -> Result<AnimaOutput>
     where
@@ -355,7 +435,7 @@ impl AnimaPipeline {
 
         // 3. Build schedule & initialize strict-FP32 latents (T2I, img2img, or feathered inpaint).
         let full_schedule = AnimaSchedule::new(params.steps, params.shift);
-        let noise_f32 = DeterministicNormalRng::new(params.seed).next_gaussian_vec(lat_numel);
+        let noise_f32 = self.sample_latent_noise(params.seed, lat_numel);
 
         struct InpaintLatentHeld {
             image_latents: Tensor,
@@ -375,12 +455,8 @@ impl AnimaPipeline {
             let image_latents = self.encode_start_image_f32(&ctx, start, lat_c, lat_h, lat_w)?;
             let strength = start.strength.clamp(1e-4, 1.0);
             let sched = full_schedule.slice_for_strength(strength);
-            let sigma0 = sched.sigmas()[0] as f32;
-            let init: Vec<f32> = image_latents
-                .iter()
-                .zip(noise_f32.iter())
-                .map(|(&img, &n)| (1.0 - sigma0) * img + sigma0 * n)
-                .collect();
+            let mut init = vec![0.0_f32; noise_f32.len()];
+            img2img_init(&image_latents, &noise_f32, sched.sigmas()[0], &mut init)?;
 
             let feather_cfg = InpaintFeatherConfig {
                 grow_px: inp.grow_px,
@@ -429,12 +505,8 @@ impl AnimaPipeline {
             let image_latents = self.encode_start_image_f32(&ctx, start, lat_c, lat_h, lat_w)?;
             let strength = start.strength.clamp(1e-4, 1.0);
             let sched = full_schedule.slice_for_strength(strength);
-            let sigma0 = sched.sigmas()[0] as f32;
-            let init: Vec<f32> = image_latents
-                .iter()
-                .zip(noise_f32.iter())
-                .map(|(&img, &n)| (1.0 - sigma0) * img + sigma0 * n)
-                .collect();
+            let mut init = vec![0.0_f32; noise_f32.len()];
+            img2img_init(&image_latents, &noise_f32, sched.sigmas()[0], &mut init)?;
             (sched, init)
         } else {
             (full_schedule, noise_f32)
@@ -493,8 +565,11 @@ impl AnimaPipeline {
             None
         };
 
-        // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint).
+        // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint
+        //    + Tier 2 StepYieldGate on every step).
         let _plan_guard = ctx.engine().denoise_plan_guard();
+        let yield_gate = self.yield_gate.clone();
+        let _yield_loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
         for i in 0..total_steps {
             if let Some(ref flag) = cancel_flag
                 && flag.load(std::sync::atomic::Ordering::Relaxed)
@@ -543,13 +618,29 @@ impl AnimaPipeline {
                     false,
                 )?;
                 let g = params.guidance_scale;
-                ctx.scope(|s| {
-                    let mut diff = nn::to_dtype(s, &out_b2.narrow(0, 0, 1)?, DType::F32)?;
-                    let mut pred = nn::to_dtype(s, &out_b2.narrow(0, 1, 1)?, DType::F32)?;
-                    nn::euler_step_in_place(s, &mut diff, &pred, -1.0)?;
-                    nn::euler_step_in_place(s, &mut pred, &diff, g)?;
-                    nn::euler_step_in_place(s, &mut latents_dev, &pred, dt)
+                let capture_v0 = i == 0 && parity_taps.is_some();
+                let v0_host = ctx.scope(|s| {
+                    let cond_f32 = nn::to_dtype(s, &out_b2.narrow(0, 0, 1)?, DType::F32)?;
+                    let uncond_f32 = nn::to_dtype(s, &out_b2.narrow(0, 1, 1)?, DType::F32)?;
+                    let pred = cfg_blend_f32_or_bf16(
+                        s,
+                        CfgArgs {
+                            cond: &cond_f32,
+                            uncond: &uncond_f32,
+                            scale: g,
+                        },
+                    )?;
+                    let v0 = if capture_v0 {
+                        Some(s.to_host_f32(&pred)?)
+                    } else {
+                        None
+                    };
+                    nn::euler_step_in_place(s, &mut latents_dev, &pred, dt)?;
+                    Ok(v0)
                 })?;
+                if let (Some(v0), Some(taps)) = (v0_host, parity_taps.as_deref_mut()) {
+                    taps.v_step0 = Some((vec![1, lat_c, lat_h, lat_w], v0));
+                }
             } else {
                 ctx.scope(|s| {
                     let lat_bf16 = nn::to_dtype(s, &latents_dev, DType::Bf16)?;
@@ -604,20 +695,43 @@ impl AnimaPipeline {
                     let cond_buf = cond_f32_buf
                         .as_ref()
                         .expect("allocated when !use_batched_cfg && neg_embeds.is_some()");
-                    ctx.scope(|s| {
-                        let mut pred = s.alloc([1, lat_c, lat_h, lat_w], DType::F32)?;
+                    let capture_v0 = i == 0 && parity_taps.is_some();
+                    let v0_host = ctx.scope(|s| {
                         let uncond_f32 = nn::to_dtype(s, &uncond_out, DType::F32)?;
-                        nn::copy_into(s, cond_buf, &mut pred)?;
-                        nn::euler_step_in_place(s, &mut pred, &uncond_f32, -1.0)?;
-                        nn::scale_in_place(s, &mut pred, g)?;
-                        nn::add_in_place(s, &mut pred, &uncond_f32)?;
-                        nn::euler_step_in_place(s, &mut latents_dev, &pred, dt)
+                        let pred = cfg_blend_f32_or_bf16(
+                            s,
+                            CfgArgs {
+                                cond: cond_buf,
+                                uncond: &uncond_f32,
+                                scale: g,
+                            },
+                        )?;
+                        let v0 = if capture_v0 {
+                            Some(s.to_host_f32(&pred)?)
+                        } else {
+                            None
+                        };
+                        nn::euler_step_in_place(s, &mut latents_dev, &pred, dt)?;
+                        Ok(v0)
                     })?;
+                    if let (Some(v0), Some(taps)) = (v0_host, parity_taps.as_deref_mut()) {
+                        taps.v_step0 = Some((vec![1, lat_c, lat_h, lat_w], v0));
+                    }
                 } else {
-                    ctx.scope(|s| {
+                    let capture_v0 = i == 0 && parity_taps.is_some();
+                    let v0_host = ctx.scope(|s| {
                         let cond_f32 = nn::to_dtype(s, &cond_out, DType::F32)?;
-                        nn::euler_step_in_place(s, &mut latents_dev, &cond_f32, dt)
+                        let v0 = if capture_v0 {
+                            Some(s.to_host_f32(&cond_f32)?)
+                        } else {
+                            None
+                        };
+                        nn::euler_step_in_place(s, &mut latents_dev, &cond_f32, dt)?;
+                        Ok(v0)
                     })?;
+                    if let (Some(v0), Some(taps)) = (v0_host, parity_taps.as_deref_mut()) {
+                        taps.v_step0 = Some((vec![1, lat_c, lat_h, lat_w], v0));
+                    }
                 }
             }
 
@@ -641,10 +755,33 @@ impl AnimaPipeline {
             }
 
             on_step(i + 1, total_steps);
+
+            if let Some(ref gate) = yield_gate
+                && i + 1 < total_steps
+            {
+                let allow_plan_activate = !graphs_active || i >= 1;
+                let eng = Arc::clone(&engine);
+                let loras_ref = Arc::clone(&self.loras);
+                gate.maybe_yield_at_step_boundary_with(
+                    i,
+                    cancel_flag.as_deref(),
+                    &mut self.transformer,
+                    |transformer| {
+                        eng.sync_compute()?;
+                        transformer.suspend_vmm_plans();
+                        Ok(eng.reclaim_own_vmm_weights() as u64)
+                    },
+                    |transformer| transformer.resume_vmm_plans(&loras_ref, allow_plan_activate),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
 
         // Single host readback after all denoising steps complete.
         let latents_f32 = ctx.to_host_f32(&latents_dev)?;
+        if let Some(taps) = parity_taps {
+            taps.latent_final = Some((vec![1, lat_c, lat_h, lat_w], latents_f32.clone()));
+        }
 
         // 5. Decode denoised latents via QwenImageRgb VAE (adaptive untiled with row-strip OOM fallback).
         drop(_plan_guard);

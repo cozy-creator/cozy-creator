@@ -24,6 +24,7 @@ pub mod conditioner;
 pub mod config;
 pub mod model;
 pub mod pipeline;
+pub mod plugin;
 
 pub use conditioner::AnimaTextConditioner;
 pub use config::{
@@ -36,14 +37,19 @@ pub use config::{
     ANIMA_MIN_MEGAPIXELS, ANIMA_MIN_STEPS, ANIMA_NUM_TRAIN_TIMESTEPS, ANIMA_PATCH_PX,
     ANIMA_SCHEDULER_SHIFT, ANIMA_SIZE_GRID, ANIMA_TRANSFORMER_COMPONENT,
     ANIMA_VAE_EXPECTED_TENSORS, AnimaConfig, AnimaModel, AnimaTextConditionerConfig,
-    anima_quantizable_for_lane, anima_vae_config, looks_like_anima_component,
-    looks_like_anima_conditioner_component,
+    anima_quantizable_for_lane, anima_vae_config, build_anima_step_tape, default_guidance,
+    default_steps, looks_like_anima_component, looks_like_anima_conditioner_component,
+    resolve_anima_size,
 };
 pub use model::{
     CosmosTransformer3DModel, FirstBlockCacheState, build_cosmos_3d_rope,
     patchify_cosmos_latents, unpatchify_cosmos_latents,
 };
 pub use pipeline::{
-    AnimaGenerateParams, AnimaInpaintInput, AnimaOutput, AnimaPipeline, AnimaSchedule,
-    AnimaStartImage, AnimaVae, cfg_active_at_step,
+    AnimaGenerateParams, AnimaInpaintInput, AnimaNoiseSource, AnimaOutput, AnimaParityTaps,
+    AnimaPipeline, AnimaSchedule, AnimaStartImage, AnimaVae, cfg_active_at_step,
+};
+pub use plugin::{
+    AnimaGenerateInputs, AnimaGenerateInputsFields, AnimaImageInputs, AnimaImageInputsFields,
+    AnimaLoraSpec, AnimaPlugin, AnimaSession, anima_text_encode_request, build_anima_graph_key,
 };

@@ -9,6 +9,8 @@ use strassen::QuantLane;
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
+use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -618,6 +620,143 @@ pub fn hidream_o1_tensor_quantizable(key: &str) -> bool {
             || key.ends_with(".mlp.up_proj.weight"))
 }
 
+/// Default denoising steps for HiDream-O1 (`28` for Dev/turbo, `50` for Full).
+pub const fn default_steps(turbo: bool) -> usize {
+    if turbo {
+        HIDREAM_O1_DEV_STEPS
+    } else {
+        HIDREAM_O1_FULL_STEPS
+    }
+}
+
+/// Default guidance scale for HiDream-O1 (`0.0` for Dev/turbo, `5.0` for Full).
+pub const fn default_guidance(turbo: bool) -> f32 {
+    if turbo {
+        0.0
+    } else {
+        HIDREAM_O1_DEFAULT_GUIDANCE
+    }
+}
+
+/// Parse an aspect ratio string (`"16:9"` or positive float `"1.5"`) into a finite positive `W / H` ratio.
+pub fn parse_aspect_ratio_f64(raw: &str) -> std::result::Result<f64, String> {
+    let s = raw.trim();
+    if let Some((w_str, h_str)) = s.split_once(':') {
+        let w: f64 = w_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid `aspect_ratio` {s:?}"))?;
+        let h: f64 = h_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid `aspect_ratio` {s:?}"))?;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(format!("invalid `aspect_ratio` {s:?}"));
+        }
+        return Ok(w / h);
+    }
+    let f: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` {s:?}"))?;
+    if !f.is_finite() || f <= 0.0 {
+        return Err(format!("invalid `aspect_ratio` {s:?}"));
+    }
+    Ok(f)
+}
+
+/// Resolve default T2I `(width, height)` for HiDream-O1 given optional `aspect_ratio` and `megapixels`.
+pub fn resolve_hidream_o1_size(
+    aspect_ratio: Option<&str>,
+    megapixels: Option<f64>,
+) -> std::result::Result<(u32, u32), String> {
+    let ratio = match aspect_ratio {
+        Some(ar) if !ar.trim().is_empty() => Some(parse_aspect_ratio_f64(ar)?),
+        _ => None,
+    };
+    Ok(crate::layout::t2i_default_size(ratio, megapixels))
+}
+
+/// Build a Stage-1 [`DryRunTape`] for one HiDream-O1 pixel-space UiT decoder layer, explicitly
+/// modeling Full HiDream-O1's limited-interval CFG regime transition (`DynamicBound::RegimeTransition`
+/// — 2-branch CFG prefix/KV for first 80% of steps vs 1-branch tail, `cr-415` D1).
+pub fn build_hidream_o1_step_tape(
+    cfg: &HiDreamO1Config,
+    batch: u32,
+    height: u32,
+    width: u32,
+    text_tokens: u32,
+    ref_tokens: u32,
+) -> DryRunTape {
+    let patch = cfg.patch_size.max(1) as u32;
+    let img_tokens = ((height.div_ceil(patch)) as usize)
+        .saturating_mul((width.div_ceil(patch)) as usize)
+        .max(1);
+    let denoise_seq = 1usize
+        .saturating_add(img_tokens)
+        .saturating_add(ref_tokens as usize);
+    let b = batch.max(1) as usize;
+    let b_seq = b.saturating_mul(denoise_seq);
+    let d = cfg.text.hidden_size;
+    let q_dim = cfg.text.q_dim();
+    let kv_dim = cfg.text.kv_dim();
+    let ff = cfg.text.intermediate_size;
+    let prefix_tokens = (text_tokens.max(64)) as usize;
+
+    // Persistent cached causal prefix KV across all 36 layers for branch 0 (cond), plus
+    // dynamic RegimeTransition extra bytes for the 2nd CFG branch during the guided interval.
+    let single_branch_kv_bytes = (cfg.text.num_hidden_layers as u64)
+        .saturating_mul(prefix_tokens as u64)
+        .saturating_mul(kv_dim as u64)
+        .saturating_mul(4); // K + V BF16
+    let patch_buf_bytes = (img_tokens as u64)
+        .saturating_mul(cfg.patch_dim() as u64)
+        .saturating_mul(4);
+
+    let mut tape = DryRunTape::new("hidream_o1_uit_decoder_layer");
+    tape.record_op(
+        TapeOp::new(
+            "qkv_proj_gqa_mrope",
+            vec![vec![b_seq, d]],
+            vec![vec![b_seq, q_dim], vec![b_seq, kv_dim], vec![b_seq, kv_dim]],
+            DType::Bf16,
+        )
+        .with_release_after(2),
+    );
+    let mut attn_op = TapeOp::new(
+        "gqa_sdpa_static_prefix",
+        vec![vec![b_seq, q_dim]],
+        vec![vec![b_seq, q_dim]],
+        DType::Bf16,
+    )
+    .with_release_after(3);
+    if cfg.variant != HiDreamO1Variant::Dev {
+        let transition_step =
+            (HIDREAM_O1_GUIDED * (HIDREAM_O1_FULL_STEPS as f64)).round_ties_even() as usize;
+        attn_op = attn_op.with_dynamic_bound(DynamicBound::RegimeTransition {
+            regime_name: "limited_interval_cfg_2branch".into(),
+            transition_step,
+            worst_case_batch: 2,
+            extra_bytes: single_branch_kv_bytes,
+        });
+    }
+    tape.record_op(attn_op);
+    tape.record_op(
+        TapeOp::new("o_proj_residual", vec![vec![b_seq, q_dim]], vec![vec![b_seq, d]], DType::Bf16)
+            .with_release_after(4),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "swiglu_mlp",
+            vec![vec![b_seq, d]],
+            vec![vec![b_seq, ff], vec![b_seq, ff], vec![b_seq, d]],
+            DType::Bf16,
+        )
+        .with_release_after(4),
+    );
+    tape.set_persistent_bytes(single_branch_kv_bytes.saturating_add(patch_buf_bytes));
+    tape
+}
+
 /// [`DitArchitecture`] implementation for HiDream-O1-Image (`ModelFamily::HiDreamO1`).
 #[derive(Debug, Clone)]
 pub struct HiDreamO1Model {
@@ -689,21 +828,18 @@ impl DitArchitecture for HiDreamO1Model {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let patch = self.config.patch_size as u32;
-        let img_tokens = geom.latent_tokens(patch);
-        let ref_tokens = geom.reference_tokens as usize;
-        let denoise_seq = (1 + img_tokens + ref_tokens) * (geom.batch.max(1) as usize);
-        let d = self.config.text.hidden_size as u64;
-        let ff = self.config.text.intermediate_size as u64;
-        // Hidden stream + Q/K/V/O + SwiGLU gate/up + prefix KV cache (BF16).
-        let stream_bytes = (denoise_seq as u64) * d * 2;
-        let ffn_bytes = (denoise_seq as u64) * ff * 2 * 2;
-        let kv_bytes = (self.config.text.num_hidden_layers as u64)
-            * (geom.text_tokens.max(64) as u64)
-            * (self.config.text.kv_dim() as u64)
-            * 2
-            * 2;
-        stream_bytes * 6 + ffn_bytes + kv_bytes + 64 * 1024 * 1024
+        let tape = build_hidream_o1_step_tape(
+            &self.config,
+            geom.batch.max(1),
+            geom.height,
+            geom.width,
+            geom.text_tokens,
+            geom.reference_tokens,
+        );
+        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        plan.activation_peak_bytes
+            .saturating_add(plan.dynamic_bound_peak_bytes)
+            .saturating_add(plan.persistent_state_bytes)
     }
 
     fn block_graph_spec(

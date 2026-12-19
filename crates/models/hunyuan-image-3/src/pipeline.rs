@@ -10,9 +10,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use strassen::adapter::LoraSet;
+use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
 use strassen::nn::{
     cat, contiguous, copy_into, euler_step_in_place, scatter_rows_in_place, to_dtype,
 };
+use strassen::noise::Noise;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -154,12 +156,12 @@ pub fn accumulate_tiled_velocity_f64(
 ) {
     let hw = h * w;
     let thw = th * tw;
-    for ty in 0..th {
+    for (ty, &wy_val) in wy.iter().enumerate().take(th) {
         let gy = y0 + ty;
-        let wy_f = f64::from(wy[ty]);
-        for tx in 0..tw {
+        let wy_f = f64::from(wy_val);
+        for (tx, &wx_val) in wx.iter().enumerate().take(tw) {
             let gx = x0 + tx;
-            let wt = wy_f * f64::from(wx[tx]);
+            let wt = wy_f * f64::from(wx_val);
             let dst_p = gy * w + gx;
             let src_p = ty * tw + tx;
             w_acc[dst_p] += wt;
@@ -994,6 +996,23 @@ fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
     Ok(dst)
 }
 
+/// Initial latent noise PRNG source for Hunyuan-Image-3 (`cr-402` / `cr-420`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HunyuanNoiseSource {
+    /// Existing SplitMix64 + Box-Muller [`SeededRng`] (default, preserving exact legacy parity).
+    #[default]
+    SplitMix64Legacy,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
+    TorchCpu,
+}
+
+/// Optional parity-oracle tap snapshots captured during [`HunyuanImage3Pipeline::paint_with_hires_taps`].
+#[derive(Debug, Clone, Default)]
+pub struct HunyuanParityTaps {
+    pub v_step0: Option<(Vec<usize>, Vec<f32>)>,
+    pub latent_final: Option<(Vec<usize>, Vec<f32>)>,
+}
+
 /// Complete `Hunyuan-Image-3` pure-Rust Strassen pipeline holding:
 /// - `transformer`: pinned `decoder_dense` + `ExpertBank` (2,048 per-expert regions) + stage-scoped `wte`/`lm_head`
 /// - `image_heads`: stage-scoped `UNetDown`/`UNetUp`/`TimestepEmbedder`s
@@ -1012,6 +1031,7 @@ pub struct HunyuanImage3Pipeline {
     pub special_tokens: Option<HunyuanSpecialTokens>,
     loras: Option<Arc<LoraSet>>,
     yield_gate: Option<Arc<StepYieldGate>>,
+    noise_source: HunyuanNoiseSource,
     variant_name: String,
     engine: Option<Arc<Engine>>,
 }
@@ -1044,6 +1064,7 @@ impl HunyuanImage3Pipeline {
             special_tokens: None,
             loras: None,
             yield_gate: None,
+            noise_source: HunyuanNoiseSource::SplitMix64Legacy,
             variant_name,
             engine: None,
         })
@@ -1105,6 +1126,18 @@ impl HunyuanImage3Pipeline {
     /// Return the pipeline-level [`StepYieldGate`], if attached.
     pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
         self.yield_gate.as_ref()
+    }
+
+    /// Select the initial latent noise PRNG (`SplitMix64Legacy` default vs `TorchCpu` parity).
+    pub fn set_noise_source(&mut self, source: HunyuanNoiseSource) {
+        self.noise_source = source;
+    }
+
+    fn sample_latent_noise(&self, seed: u64, len: usize) -> Vec<f32> {
+        match self.noise_source {
+            HunyuanNoiseSource::SplitMix64Legacy => SeededRng::new(seed).randn_f32(len),
+            HunyuanNoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(len),
+        }
     }
 
     /// Cooperative Tier 2 step-boundary yield point (`xs-262`). Every `HunyuanImage3Transformer`
@@ -1276,7 +1309,7 @@ impl HunyuanImage3Pipeline {
 
     /// Stage 1: Autoregressive think-then-recaption (`bot_task = "think_recaption"`), optionally
     /// predicting the output aspect-ratio index when `pick_size == true`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn think(
         &self,
         ctx: &StepCtx,
@@ -1285,10 +1318,41 @@ impl HunyuanImage3Pipeline {
         seed: u64,
         pick_size: bool,
         max_new_tokens: usize,
+        on_token: impl FnMut(usize),
+    ) -> Result<(String, Option<(usize, usize)>, RoutingStats)> {
+        self.think_with_sampling(
+            ctx,
+            prompt,
+            refs,
+            seed,
+            pick_size,
+            max_new_tokens,
+            true,
+            HUNYUAN_THINK_TEMPERATURE,
+            HUNYUAN_THINK_TOP_K,
+            HUNYUAN_THINK_TOP_P,
+            on_token,
+        )
+    }
+
+    /// Stage 1 with explicit `(thinking, temperature, top_k, top_p)` sampling parameters.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn think_with_sampling(
+        &self,
+        ctx: &StepCtx,
+        prompt: &str,
+        refs: &[EncodedReferenceImage],
+        seed: u64,
+        pick_size: bool,
+        max_new_tokens: usize,
+        thinking: bool,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
         mut on_token: impl FnMut(usize),
     ) -> Result<(String, Option<(usize, usize)>, RoutingStats)> {
         let (tokenizer, sp) = self.require_tokenizer()?;
-        let seq = build_multimodal_sequence(
+        let mut seq = build_multimodal_sequence(
             tokenizer,
             sp,
             &self.config,
@@ -1299,6 +1363,12 @@ impl HunyuanImage3Pipeline {
             SequenceMode::Think,
             false,
         )?;
+        if !thinking
+            && let Some(last) = seq.cond_tokens.last_mut()
+            && *last == sp.think_id
+        {
+            *last = sp.recaption_id;
+        }
 
         let prompt_len = seq.cond_tokens.len();
         let max_len = prompt_len + max_new_tokens + 8;
@@ -1374,9 +1444,9 @@ impl HunyuanImage3Pipeline {
             stage_proc.apply(last_token, &mut scores);
             let next_tok = sample_next_token(
                 &mut scores,
-                HUNYUAN_THINK_TEMPERATURE,
-                HUNYUAN_THINK_TOP_K,
-                HUNYUAN_THINK_TOP_P,
+                temperature,
+                top_k,
+                top_p,
                 &mut rng,
             );
             generated.push(next_tok);
@@ -1419,7 +1489,11 @@ impl HunyuanImage3Pipeline {
             &generated[..]
         };
         let cot_decoded = tokenizer.decode(cot_slice, false);
-        let cot = format!("<think>{cot_decoded}");
+        let cot = if thinking {
+            format!("<think>{cot_decoded}")
+        } else {
+            format!("<recaption>{cot_decoded}")
+        };
 
         let picked_size = if pick_size {
             generated
@@ -1536,6 +1610,37 @@ impl HunyuanImage3Pipeline {
         steps: usize,
         guidance: f32,
         seed: u64,
+        on_step: impl FnMut(usize, usize, f64),
+    ) -> Result<(Vec<u8>, usize, usize, RoutingStats)> {
+        self.paint_with_hires_taps(
+            ctx,
+            prompt,
+            refs,
+            cot,
+            size,
+            target_megapixels,
+            steps,
+            guidance,
+            seed,
+            None,
+            on_step,
+        )
+    }
+
+    /// Stage 3/4 paint entrypoint with optional [`HunyuanParityTaps`] recording (`cr-420`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_with_hires_taps(
+        &self,
+        ctx: &StepCtx,
+        prompt: &str,
+        refs: &[EncodedReferenceImage],
+        cot: Option<&str>,
+        size: (usize, usize),
+        target_megapixels: Option<f64>,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
+        mut parity_taps: Option<&mut HunyuanParityTaps>,
         mut on_step: impl FnMut(usize, usize, f64),
     ) -> Result<(Vec<u8>, usize, usize, RoutingStats)> {
         let (tokenizer, sp) = self.require_tokenizer()?;
@@ -1628,8 +1733,7 @@ impl HunyuanImage3Pipeline {
         )?;
 
         // Initial Gaussian latents `[1, C, lat_h, lat_w]` in FP32 (matching PyTorch scheduler precision).
-        let mut rng = SeededRng::new(seed);
-        let init_noise = rng.randn_f32(lat_c * lat_h * lat_w);
+        let init_noise = self.sample_latent_noise(seed, lat_c * lat_h * lat_w);
         let mut latents_f32 = ctx.from_host_f32(&init_noise, [1, lat_c, lat_h, lat_w])?;
 
         // Build base prefix embeddings once and persist so `wte` + ref scratch is freed before step 0!
@@ -1762,16 +1866,26 @@ impl HunyuanImage3Pipeline {
                     let chunks = pred_f32.chunk(2, 0)?;
                     let pred_cond = chunks[0].contiguous(s)?;
                     let pred_uncond = chunks[1].contiguous(s)?;
-                    // `pred = pred_uncond + guidance * (pred_cond - pred_uncond)` in FP32.
+                    // Named `CfgArgs` blend (`uncond + guidance * (cond - uncond)`) in strict FP32.
                     let c_vals = s.to_host_f32(&pred_cond)?;
                     let u_vals = s.to_host_f32(&pred_uncond)?;
-                    let blended: Vec<f32> = u_vals
-                        .iter()
-                        .zip(c_vals.iter())
-                        .map(|(&u, &c)| u + guidance * (c - u))
-                        .collect();
+                    let mut blended = vec![0.0_f32; c_vals.len()];
+                    cfg_blend_slice_f32(
+                        CfgArgs {
+                            cond: &c_vals,
+                            uncond: &u_vals,
+                            scale: guidance,
+                        },
+                        &mut blended,
+                    )?;
                     s.from_host_f32(&blended, [1, lat_c, lat_h, lat_w])?
                 };
+                if step_idx == 0
+                    && let Some(taps) = parity_taps.as_deref_mut()
+                {
+                    let v0 = s.to_host_f32(&v_pred)?;
+                    taps.v_step0 = Some((vec![1, lat_c, lat_h, lat_w], v0));
+                }
 
                 euler_step_in_place(s, &mut latents_f32, &v_pred, scheduler.dt(step_idx))?;
                 Ok(())
@@ -1795,6 +1909,10 @@ impl HunyuanImage3Pipeline {
         ctx.engine().release_ephemeral_buffers();
 
         // Stage 4: Stage-scoped 3D VAE decode of Pass-1 (1 MP -> RGB u8 HWC).
+        if let Some(taps) = parity_taps {
+            let lat_vals = ctx.to_host_f32(&latents_f32)?;
+            taps.latent_final = Some((vec![1, lat_c, lat_h, lat_w], lat_vals));
+        }
         let dec_f32 = ctx.scope(|s| {
             let lat_final_bf16 = to_dtype(s, &latents_f32, DType::Bf16)?;
             let decoded = self.vae_decoder.decode(s, &lat_final_bf16)?;
@@ -1978,8 +2096,7 @@ impl HunyuanImage3Pipeline {
         )?;
 
         // Forward-noise upscaled latent `z_{t_start} = (1 - t_start) * z_0_up + t_start * eps`.
-        let mut rng_hi = SeededRng::new(seed.wrapping_add(PASS2_SEED_SALT));
-        let eps_hi = rng_hi.randn_f32(lat_c * hi_lat_h * hi_lat_w);
+        let eps_hi = self.sample_latent_noise(seed.wrapping_add(PASS2_SEED_SALT), lat_c * hi_lat_h * hi_lat_w);
         let t0 = sched_hi.sigmas[0];
         let one_minus_t0 = 1.0 - t0;
         let z_init: Vec<f32> = z0_up_host
@@ -2139,11 +2256,15 @@ impl HunyuanImage3Pipeline {
                     let pred_uncond = chunks[1].contiguous(s)?;
                     let c_vals = s.to_host_f32(&pred_cond)?;
                     let u_vals = s.to_host_f32(&pred_uncond)?;
-                    let mut blended: Vec<f32> = u_vals
-                        .iter()
-                        .zip(c_vals.iter())
-                        .map(|(&u, &c)| u + guidance * (c - u))
-                        .collect();
+                    let mut blended = vec![0.0_f32; c_vals.len()];
+                    cfg_blend_slice_f32(
+                        CfgArgs {
+                            cond: &c_vals,
+                            uncond: &u_vals,
+                            scale: guidance,
+                        },
+                        &mut blended,
+                    )?;
                     if lambda > 0.0 {
                         let z_t_host = s.to_host_f32(&latents_f32)?;
                         blended = hiflow_guide_velocity_host_f32(
@@ -2348,8 +2469,7 @@ impl HunyuanImage3Pipeline {
         })?;
 
         // Forward-noise full 4 MP latent `z_{t_start} = (1 - t_start) * z_0_up + t_start * eps`.
-        let mut rng_hi = SeededRng::new(seed.wrapping_add(PASS2_SEED_SALT));
-        let eps_hi = rng_hi.randn_f32(lat_c * hi_lat_h * hi_lat_w);
+        let eps_hi = self.sample_latent_noise(seed.wrapping_add(PASS2_SEED_SALT), lat_c * hi_lat_h * hi_lat_w);
         let t0 = sched_hi.sigmas[0];
         let one_minus_t0 = 1.0 - t0;
         let mut latents_host: Vec<f32> = z0_up_host
@@ -2506,11 +2626,16 @@ impl HunyuanImage3Pipeline {
                             let pred_uncond = chunks[1].contiguous(s)?;
                             let c_vals = s.to_host_f32(&pred_cond)?;
                             let u_vals = s.to_host_f32(&pred_uncond)?;
-                            Ok(u_vals
-                                .iter()
-                                .zip(c_vals.iter())
-                                .map(|(&u, &c)| u + guidance * (c - u))
-                                .collect())
+                            let mut blended = vec![0.0_f32; c_vals.len()];
+                            cfg_blend_slice_f32(
+                                CfgArgs {
+                                    cond: &c_vals,
+                                    uncond: &u_vals,
+                                    scale: guidance,
+                                },
+                                &mut blended,
+                            )?;
+                            Ok(blended)
                         }
                     })?;
 
@@ -2592,6 +2717,18 @@ impl HunyuanImage3Pipeline {
         &self,
         ctx: &StepCtx,
         opts: &HunyuanGenerateOptions,
+        on_token: impl FnMut(usize),
+        on_step: impl FnMut(usize, usize, f64),
+    ) -> Result<HunyuanGenerateOutput> {
+        self.generate_image_with_taps(ctx, opts, None, on_token, on_step)
+    }
+
+    /// Execute the full 3-stage pipeline with optional [`HunyuanParityTaps`] capture (`cr-420`).
+    pub fn generate_image_with_taps(
+        &self,
+        ctx: &StepCtx,
+        opts: &HunyuanGenerateOptions,
+        parity_taps: Option<&mut HunyuanParityTaps>,
         mut on_token: impl FnMut(usize),
         mut on_step: impl FnMut(usize, usize, f64),
     ) -> Result<HunyuanGenerateOutput> {
@@ -2630,7 +2767,7 @@ impl HunyuanImage3Pipeline {
             }
         };
 
-        let (rgb, width, height, denoise_routing) = self.paint_with_hires(
+        let (rgb, width, height, denoise_routing) = self.paint_with_hires_taps(
             ctx,
             &rendered_prompt,
             &refs,
@@ -2640,6 +2777,7 @@ impl HunyuanImage3Pipeline {
             opts.steps,
             opts.guidance,
             opts.seed,
+            parity_taps,
             &mut on_step,
         )?;
         let caption = extract_recaption(cot.as_deref(), &rendered_prompt);

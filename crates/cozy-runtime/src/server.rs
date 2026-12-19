@@ -34,13 +34,10 @@ use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
-use crate::anima_app::AnimaRequestExtras;
 use crate::dispatch::{ResolvedModel, resolve_model};
 use crate::face_identity_app::{FaceIdentityBindings, extract_face_identity_bindings};
 use crate::fibo2_app::Fibo2RequestExtras;
-use crate::hidream_o1_app::HiDreamO1RequestExtras;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
-use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
     CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, SharedLlmClientCache,
@@ -9501,12 +9498,9 @@ pub(crate) fn parse_generation_params(
         let area = (clamped_mp * 1_048_576.0).round() as u32;
         fibo_2::BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
     } else if family == ModelFamily::Anima {
-        crate::anima_app::resolve_anima_size(aspect_ratio.as_deref(), explicit_megapixels)?
+        anima::resolve_anima_size(aspect_ratio.as_deref(), explicit_megapixels)?
     } else if family == ModelFamily::HiDreamO1 {
-        crate::hidream_o1_app::resolve_hidream_o1_size(
-            aspect_ratio.as_deref(),
-            explicit_megapixels,
-        )?
+        hidream_o1::resolve_hidream_o1_size(aspect_ratio.as_deref(), explicit_megapixels)?
     } else if family == ModelFamily::Flux2 {
         let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
@@ -9548,10 +9542,7 @@ pub(crate) fn parse_generation_params(
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
     } else if family == ModelFamily::HunyuanImage3 {
-        crate::hunyuan_image_3_app::resolve_hunyuan_image_3_size(
-            aspect_ratio.as_deref(),
-            explicit_megapixels,
-        )?
+        hunyuan_image_3::resolve_hunyuan_image_3_size(aspect_ratio.as_deref(), explicit_megapixels)?
     } else {
         match aspect_ratio.as_deref() {
             Some(ar) => resolve_aspect_ratio(ar)?,
@@ -9640,9 +9631,9 @@ pub(crate) fn parse_generation_params(
             ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
-            ModelFamily::Anima => AnimaRequestExtras::default_steps(),
-            ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(true),
-            ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(true),
+            ModelFamily::Anima => anima::default_steps(),
+            ModelFamily::HiDreamO1 => hidream_o1::default_steps(true),
+            ModelFamily::HunyuanImage3 => hunyuan_image_3::default_steps(true),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 8,
         }
@@ -9655,9 +9646,9 @@ pub(crate) fn parse_generation_params(
             ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
-            ModelFamily::Anima => AnimaRequestExtras::default_steps(),
-            ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(false),
-            ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(false),
+            ModelFamily::Anima => anima::default_steps(),
+            ModelFamily::HiDreamO1 => hidream_o1::default_steps(false),
+            ModelFamily::HunyuanImage3 => hunyuan_image_3::default_steps(false),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 28,
         }
@@ -9686,9 +9677,9 @@ pub(crate) fn parse_generation_params(
         ModelFamily::MossImage => moss_image::MOSS_DEFAULT_GUIDANCE,
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_guidance(),
-        ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
-        ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_guidance(turbo),
-        ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_guidance(),
+        ModelFamily::Anima => anima::default_guidance(),
+        ModelFamily::HiDreamO1 => hidream_o1::default_guidance(turbo),
+        ModelFamily::HunyuanImage3 => hunyuan_image_3::default_guidance(),
         ModelFamily::QwenImage2 => 1.0,
         ModelFamily::PH3Image => 1.0,
         _ => 4.0,

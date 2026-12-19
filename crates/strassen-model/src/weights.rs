@@ -178,4 +178,11 @@ impl WeightSlots {
     pub fn slot_names(&self) -> Vec<&str> {
         self.slots.keys().map(String::as_str).collect()
     }
+
+    /// Iterate over all bound `(slot_name, &Arc<Checkpoint>)` pairs in deterministic key order.
+    pub fn checkpoints(&self) -> impl Iterator<Item = (&str, &Arc<Checkpoint>)> {
+        self.slots
+            .iter()
+            .filter_map(|(k, v)| v.checkpoint.as_ref().map(|ck| (k.as_str(), ck)))
+    }
 }

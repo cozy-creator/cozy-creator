@@ -140,7 +140,7 @@ impl HiDreamDenoiseHeads {
             sin_vals.push(arg.sin());
         }
         let mut out = Vec::with_capacity(self.timestep_frequencies * 2);
-        for v in cos_vals.into_iter().chain(sin_vals.into_iter()) {
+        for v in cos_vals.into_iter().chain(sin_vals) {
             out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
         out

@@ -117,6 +117,14 @@ impl PluginRegistry {
             .expect("built-in Kandinsky6Plugin registration must never collide");
         reg.register(steppe_h3_video::SteppeH3VideoPlugin::new())
             .expect("built-in SteppeH3VideoPlugin registration must never collide");
+        reg.register(hunyuan_image_3::HunyuanImage3Plugin::new())
+            .expect("built-in HunyuanImage3Plugin registration must never collide");
+        reg.register(hy_nomas::HyNomasPlugin::new())
+            .expect("built-in HyNomasPlugin registration must never collide");
+        reg.register(hidream_o1::HiDreamO1Plugin::new())
+            .expect("built-in HiDreamO1Plugin registration must never collide");
+        reg.register(anima::AnimaPlugin::new())
+            .expect("built-in AnimaPlugin registration must never collide");
         reg
     }
 
@@ -471,7 +479,7 @@ pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenSta
         gemma4_all_layers: req.all_layers_count,
         packing: req.packing.clone(),
         hf_hidden_state_index: req.hf_hidden_state_index,
-        include_final_norm: false,
+        include_final_norm: req.include_final_norm,
         pre_final_norm: req.pre_final_norm,
         concat_layers: req.concat_layers,
         add_special_tokens: req.add_special_tokens,
@@ -531,6 +539,14 @@ impl<'a> LlmClientTextEncoder<'a> {
 
 impl TextEncoderService for LlmClientTextEncoder<'_> {
     fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
+        if req.empty_prompt_zeros
+            && req.prompt.is_empty()
+            && self.precomputed_override.is_none()
+            && self.cfg.precomputed_safetensors.is_none()
+        {
+            let dim = req.expected_hidden_dim.unwrap_or(1024);
+            return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
+        }
         let query = try_text_encode_request_to_llm_query(req)?;
         let hs = resolve_hidden_states_cached(
             &self.cfg,
@@ -1059,16 +1075,6 @@ impl PluginHost {
                     || active_dit.header().component("video_vae").is_some())
                 .then(|| Arc::clone(&active_dit))
             });
-            let needs_vae = spec
-                .slots
-                .iter()
-                .any(|slot| slot.components.contains(&"vae"));
-            if needs_vae && vae_source.is_none() {
-                return Err(Error::Config(format!(
-                    "{} checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models",
-                    spec.title
-                )));
-            }
 
             let clip_ckpt = bind
                 .active_slots()
@@ -1166,30 +1172,118 @@ impl PluginHost {
                 load_ctx.quant_policy.clone(),
             )
             .with_flag("variant", bind.variant_name);
+            let mut explicit_companion_shas: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             if let Some(ref ck) = bind.connectors_checkpoint {
                 warm_key = warm_key.with_companion("connectors", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             if let Some(ref ck) = bind.latent_upsampler_checkpoint {
                 warm_key = warm_key.with_companion("latent_upsampler", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             if let Some(ref ck) = latent_upscaler_ckpt {
                 warm_key = warm_key.with_companion("latent_upscaler", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             if let Some(ref ck) = bind.audio_vae_checkpoint {
                 warm_key = warm_key.with_companion("audio_vae", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             if let Some(ref ck) = bind.vocoder_checkpoint {
                 warm_key = warm_key.with_companion("vocoder", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             if let Some(ref ck) = clip_ckpt {
                 warm_key = warm_key.with_companion("clip", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             if let Some(ref ck) = tok2_ckpt {
                 warm_key = warm_key.with_companion("tokenizer_2", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
+            }
+            // Key any additional non-LoRA companion weight checkpoints (e.g. `text_conditioner`,
+            // `decoder`) deterministically so swapping a companion invalidates the warm cache
+            // while LoRA swaps continue hitting the resident base runner (0 base weight reload).
+            let mut companion_keys: Vec<(String, String)> = Vec::new();
+            for (slot_name, ck) in bind.active_slots() {
+                let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+                if Arc::ptr_eq(ck, &active_dit)
+                    || ck.id().sha256 == active_dit.id().sha256
+                    || vae_source
+                        .as_ref()
+                        .is_some_and(|v| ck.id().sha256 == v.id().sha256)
+                    || explicit_companion_shas.contains(&ck.id().sha256)
+                    || matches!(leaf, "full" | "model")
+                    || crate::server::is_optional_companion_slot(slot_name)
+                    || crate::lora_slots::checkpoint_is_lora_only(ck)
+                {
+                    continue;
+                }
+                companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
+            }
+            companion_keys.sort();
+            companion_keys.dedup();
+            for (comp_slot, comp_sha) in companion_keys {
+                warm_key = warm_key.with_companion(comp_slot, comp_sha);
             }
             for (tag_k, tag_v) in &call.invocation.session_key_tags {
                 warm_key = warm_key.with_flag(tag_k, tag_v);
             }
+
+            let populate_weight_slots = |weights: &mut strassen_model::WeightSlots| {
+                weights.insert_checkpoint(
+                    "transformer",
+                    Arc::clone(&active_dit),
+                    Some("transformer".to_owned()),
+                );
+                if let Some(ref vae_ckpt) = vae_source {
+                    let vae_comp = if vae_ckpt.header().component("vae").is_some() {
+                        "vae"
+                    } else {
+                        "video_vae"
+                    };
+                    weights.insert_checkpoint(
+                        "vae",
+                        Arc::clone(vae_ckpt),
+                        Some(vae_comp.to_owned()),
+                    );
+                }
+                populate_companions(weights);
+                for (slot_name, ck) in bind.active_slots() {
+                    if slot_name != "transformer"
+                        && slot_name != "vae"
+                        && weights.checkpoint(slot_name).is_none()
+                    {
+                        weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
+                    }
+                    // Also index non-primary, non-LoRA companion checkpoints by their unique
+                    // component names (e.g. `"text_conditioner"`, `"decoder"`) when unoccupied.
+                    if !Arc::ptr_eq(ck, &active_dit)
+                        && !crate::lora_slots::checkpoint_is_lora_only(ck)
+                    {
+                        for comp in ck.header().components() {
+                            if comp.name != "transformer"
+                                && comp.name != "vae"
+                                && weights.checkpoint(&comp.name).is_none()
+                            {
+                                weights.insert_checkpoint(
+                                    comp.name.clone(),
+                                    Arc::clone(ck),
+                                    Some(comp.name.clone()),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(ref tok) = bind.tokenizer {
+                    weights.insert_resource("tokenizer", Arc::clone(tok));
+                }
+                if let Some(ref tok2) = bind.tokenizer_2 {
+                    weights.insert_resource("tokenizer_2", Arc::clone(tok2));
+                }
+                weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
+            };
 
             let session_key_tags = call.invocation.session_key_tags.clone();
             let mut lease = warm_cache.acquire_typed_lease(
@@ -1218,32 +1312,13 @@ impl PluginHost {
                         load_ctx.vram_cap_bytes,
                     )?;
                     let mut load_weights = strassen_model::WeightSlots::new();
-                    load_weights.insert_checkpoint(
-                        "transformer",
-                        Arc::clone(&active_dit),
-                        Some("transformer".to_owned()),
-                    );
-                    if let Some(ref vae_ckpt) = vae_source {
-                        let vae_comp = if vae_ckpt.header().component("vae").is_some() {
-                            "vae"
-                        } else {
-                            "video_vae"
-                        };
-                        load_weights.insert_checkpoint(
-                            "vae",
-                            Arc::clone(vae_ckpt),
-                            Some(vae_comp.to_owned()),
-                        );
-                    }
-                    populate_companions(&mut load_weights);
+                    populate_weight_slots(&mut load_weights);
                     for (tag_k, tag_v) in &session_key_tags {
                         load_weights.insert_resource(
                             format!("session_tag:{tag_k}"),
                             Arc::new(tag_v.clone()),
                         );
                     }
-                    load_weights
-                        .insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
                     let session = plugin
                         .load_session(engine, &load_weights)
                         .map_err(model_error_to_strassen)?;
@@ -1254,20 +1329,8 @@ impl PluginHost {
             // Build per-invoke WeightSlots, attaching companion checkpoints and pooled Flux2Vae
             // when the VAE component is AutoencoderKLFlux2 (0s cross-model VAE reuse).
             let mut run_weights = strassen_model::WeightSlots::new();
-            run_weights.insert_checkpoint(
-                "transformer",
-                Arc::clone(&active_dit),
-                Some("transformer".to_owned()),
-            );
-            populate_companions(&mut run_weights);
-            run_weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
+            populate_weight_slots(&mut run_weights);
             if let Some(ref vae_ckpt) = vae_source {
-                let vae_comp = if vae_ckpt.header().component("vae").is_some() {
-                    "vae"
-                } else {
-                    "video_vae"
-                };
-                run_weights.insert_checkpoint("vae", Arc::clone(vae_ckpt), Some(vae_comp.to_owned()));
                 let is_flux2_vae = vae_ckpt
                     .component("vae")
                     .ok()
@@ -1311,9 +1374,10 @@ impl PluginHost {
                 }
             }
 
-            // Hot-swap transformer LoRAs on the warm session without reloading base weights.
-            // Combines `Load.models` + per-invoke `Invoke.sources` (needed for companion adapters
-            // like `edit_lora`, control LoRAs, and `turbo_lora`) gated by `call.invocation.lora_activations`.
+            // Hot-swap model LoRAs across any component (`transformer`, `model`, `text_conditioner`)
+            // on the warm session without reloading base weights. Combines `Load.models` + per-invoke
+            // `Invoke.sources` (needed for companion adapters like `edit_lora`, control LoRAs, and
+            // `turbo_lora`) gated by `call.invocation.lora_activations`.
             let is_ltx25 = bind.model.family() == ModelFamily::Ltx25;
             let invoke_sources = bind.open_invoke_source_checkpoints()?;
             let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
@@ -1368,7 +1432,7 @@ impl PluginHost {
                     lease.active_ltx25_non_ic_loras = Arc::new(non_ic);
                     Arc::new(combined)
                 } else {
-                    crate::lora_slots::load_transformer_lora_set(spec.title, &lora_slots)?
+                    crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?
                 };
                 lease
                     .session
@@ -2480,5 +2544,99 @@ mod tests {
             .resolve_prepared_inputs("moss-image", &mut missing_up, &BTreeMap::new())
             .expect_err("unstaged ref must return NotStaged");
         assert!(matches!(err, ResolvePreparedError::NotStaged(ref e) if e.reference == "missing-moss-ref"));
+    }
+
+    #[test]
+    fn default_builtin_routes_wave2b_image_dits_and_validates_live_manifests() {
+        let host = PluginHost::default_builtin();
+
+        for (query, expected_id) in [
+            ("hunyuan-image-3", "_/hunyuan-image-3"),
+            ("_/hunyuan-image-3", "_/hunyuan-image-3"),
+            ("hy-nomas", "_/hy-nomas"),
+            ("_/hynomas", "_/hy-nomas"),
+            ("hidream-o1", "_/hidream-o1"),
+            ("_/hidream_o1", "_/hidream-o1"),
+            ("anima", "_/anima"),
+            ("_/anima", "_/anima"),
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_route(query),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                ),
+                "expected `{query}` to route to plugin `{expected_id}`"
+            );
+        }
+
+        // Validate real built-in `cozy.package/1` manifests for all 4 Wave 2B plugins.
+        for pkg_name in ["hunyuan-image-3", "hy-nomas", "hidream-o1", "anima"] {
+            let builtin = api::builtins::all()
+                .into_iter()
+                .find(|b| b.shown() == pkg_name)
+                .unwrap_or_else(|| panic!("built-in package `{pkg_name}` exists"));
+            let doc = builtin.interface_value();
+            host.registry()
+                .validate_package_interface(pkg_name, &doc)
+                .unwrap_or_else(|e| {
+                    panic!("real built-in `{pkg_name}` manifest failed validation: {e}")
+                });
+        }
+
+        // Verify Hy-Nomas & Anima `TextEncodeRequest` -> `LlmHiddenStateQuery` parity.
+        let hn_req = hy_nomas::hy_nomas_text_encode_request("A mountain lake", 0, Some(3584));
+        let hn_q = text_encode_request_to_llm_query(&hn_req);
+        let hn_expected = LlmHiddenStateQuery::hy_nomas("A mountain lake", 0, Some(3584));
+        assert_eq!(hn_q.prompt, hn_expected.prompt);
+        assert_eq!(hn_q.layers, hn_expected.layers);
+        assert_eq!(hn_q.max_layer, hn_expected.max_layer);
+        assert_eq!(hn_q.drop_idx, hn_expected.drop_idx);
+        assert_eq!(hn_q.max_length, hn_expected.max_length);
+        assert_eq!(hn_q.include_final_norm, hn_expected.include_final_norm);
+        assert_eq!(hn_q.hf_hidden_state_index, hn_expected.hf_hidden_state_index);
+
+        let an_req = anima::anima_text_encode_request("1girl, sakura", Some(1024));
+        let an_q = text_encode_request_to_llm_query(&an_req);
+        let an_expected = LlmHiddenStateQuery::anima_qwen3("1girl, sakura", Some(1024));
+        assert_eq!(an_q.prompt, an_expected.prompt);
+        assert_eq!(an_q.include_final_norm, an_expected.include_final_norm);
+        assert_eq!(an_q.add_special_tokens, an_expected.add_special_tokens);
+        assert_eq!(an_q.parse_special, an_expected.parse_special);
+        assert_eq!(an_q.max_length, an_expected.max_length);
+
+        // Verify `empty_prompt_zeros` returns `[1, D]` BF16 zeros without hitting cozy-llama.
+        let te = LlmClientTextEncoder::new(LlmClientConfig::default(), None, None, "Anima");
+        let empty_out = te
+            .encode(&anima::anima_text_encode_request("", Some(32)))
+            .unwrap();
+        assert_eq!(empty_out.shape, vec![1, 32]);
+        assert!(empty_out.to_bf16_bytes().iter().all(|&b| b == 0));
+
+        // Verify retired fields are refused across Hunyuan-Image-3 and Anima.
+        let meta = HostPrepareMeta {
+            application: "test:app",
+            variant_name: "default",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        assert!(
+            host.prepare_request(
+                "hunyuan-image-3",
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &meta,
+            )
+            .is_err()
+        );
+        assert!(
+            host.prepare_request(
+                "anima",
+                "generate",
+                &json!({"prompt": "hi", "reference_strength": 0.5}),
+                &meta,
+            )
+            .is_err()
+        );
     }
 }

@@ -33,6 +33,7 @@ pub mod dit;
 pub mod kv_cache;
 pub mod pipeline;
 pub mod pixelumm;
+pub mod plugin;
 
 #[cfg(test)]
 mod tests;
@@ -56,8 +57,9 @@ pub use config::{
     HY_NOMAS_ROTATION_SCALE, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_SYSTEM_PROMPT_DROP_IDX,
     HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HY_NOMAS_TEXT_EMBED_DIM,
     HY_NOMAS_TRANSLATION_SCALE, HyNomasConfig, HyNomasModel,
-    HyNomasPromptSpec, HyNomasVariant, hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt,
-    hy_nomas_format_qwen_prompt, hy_nomas_tensor_lane, looks_like_hy_nomas_component,
+    HyNomasPromptSpec, HyNomasVariant, build_hy_nomas_step_tape, hy_nomas_distilled_sigmas,
+    hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt, hy_nomas_tensor_lane,
+    looks_like_hy_nomas_component, resolve_hy_nomas_canvas,
 };
 pub use dcae_v::{DcaeV, DcaeVConfig, DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig};
 pub use dit::{HyNomasDiT, HyNomasForwardInput};
@@ -65,10 +67,16 @@ pub use kv_cache::{
     ArchivedSegment, HyNomasKvCache, KvCacheConfig, KvStorageDtype, temporal_context_frame_indices,
 };
 pub use pipeline::{
-    HyNomasCallback, HyNomasConditioning, HyNomasPipeline, HyNomasSession, HyNomasTurnParams,
-    HyNomasTurnResult, HyNomasVideoDecoder, encode_rgb_frames_to_mp4,
+    HyNomasCallback, HyNomasConditioning, HyNomasNoiseSource, HyNomasParityTaps, HyNomasPipeline,
+    HyNomasSession, HyNomasTurnParams, HyNomasTurnResult, HyNomasVideoDecoder,
+    encode_rgb_frames_to_mp4,
 };
 pub use pixelumm::{
     PIXELUMM_DENOISING_STEPS, PIXELUMM_TUBE_DIM, PIXELUMM_TUBELET, PixelUmmConfig,
     PixelUmmDecoder, PixelUmmTileLayout,
+};
+pub use plugin::{
+    BoundedSessionPool, HY_NOMAS_MAX_WARM_SESSIONS, HyNomasGenerateInputs,
+    HyNomasGenerateInputsFields, HyNomasPlugin, HyNomasPluginSession, build_hy_nomas_graph_key,
+    hy_nomas_text_encode_request,
 };

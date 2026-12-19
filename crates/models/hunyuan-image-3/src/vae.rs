@@ -788,12 +788,12 @@ impl HunyuanVaeEncoder {
                         s.to_host_f32(&tile_lat)
                     })?;
 
-                    for ty in 0..th {
+                    for (ty, &wy_val) in wy_vec.iter().enumerate().take(th) {
                         let gy = y0 + ty;
-                        let wy = f64::from(wy_vec[ty]);
-                        for tx in 0..tw {
+                        let wy = f64::from(wy_val);
+                        for (tx, &wx_val) in wx_vec.iter().enumerate().take(tw) {
                             let gx = x0 + tx;
-                            let wx = f64::from(wx_vec[tx]);
+                            let wx = f64::from(wx_val);
                             let wt = wy * wx;
                             wsum[gy * w_lat + gx] += wt;
                             for bi in 0..b {
@@ -1190,12 +1190,12 @@ impl HunyuanVaeDecoder {
                         s.to_host_f32(&tile_rgb)
                     })?;
 
-                    for py in 0..tile_ph {
+                    for (py, &wy_val) in wy_vec.iter().enumerate().take(tile_ph) {
                         let gy = py0 + py;
-                        let wy = f64::from(wy_vec[py]);
-                        for px in 0..tile_pw {
+                        let wy = f64::from(wy_val);
+                        for (px, &wx_val) in wx_vec.iter().enumerate().take(tile_pw) {
                             let gx = px0 + px;
-                            let wx = f64::from(wx_vec[px]);
+                            let wx = f64::from(wx_val);
                             let wt = wy * wx;
                             wsum[gy * out_w + gx] += wt;
                             for bi in 0..b {

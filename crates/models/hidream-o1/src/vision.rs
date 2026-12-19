@@ -161,15 +161,15 @@ pub fn fast_pos_embed_interpolate(
 
         // First compute interpolated grid in (h, w, D), then emit in merge order for each t.
         let mut grid_emb = vec![0.0_f32; h * w * hidden_size];
-        for r in 0..h {
-            let hf = h_idxs[r].floor() as usize;
+        for (r, &h_idx) in h_idxs.iter().enumerate().take(h) {
+            let hf = h_idx.floor() as usize;
             let hc = (hf + 1).min(max_idx);
-            let dh = (h_idxs[r] - (hf as f64)) as f32;
+            let dh = (h_idx - (hf as f64)) as f32;
             let one_m_dh = 1.0 - dh;
-            for c in 0..w {
-                let wf = w_idxs[c].floor() as usize;
+            for (c, &w_idx) in w_idxs.iter().enumerate().take(w) {
+                let wf = w_idx.floor() as usize;
                 let wc = (wf + 1).min(max_idx);
-                let dw = (w_idxs[c] - (wf as f64)) as f32;
+                let dw = (w_idx - (wf as f64)) as f32;
                 let one_m_dw = 1.0 - dw;
 
                 let w00 = one_m_dh * one_m_dw;
