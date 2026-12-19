@@ -48,41 +48,13 @@ pub fn writer_for_store(
 }
 
 /// Read a tensor's logical bytes from a [`store::Checkpoint`], decoding encoded tensors via the
-/// offline CPU reference decoder in `tensorfs-tools`.
+/// pure-Rust reference decoder in [`cozytensors::format::decode`].
 pub fn decode_checkpoint_tensor(
     ck: &store::Checkpoint,
     component: &str,
     key: &str,
 ) -> store::Result<Vec<u8>> {
-    let tensor = ck.tensor(component, key)?;
-    let read_loc = |at: &format::Location| -> store::Result<Vec<u8>> {
-        let mut buf = vec![0u8; at.length as usize];
-        ck.bytes_into(at, &mut buf)?;
-        Ok(buf)
-    };
-    match &tensor.body {
-        format::Body::Data(at) => read_loc(at),
-        format::Body::Encoded { encoding, parts } => {
-            let mut raw = Vec::with_capacity(parts.len());
-            for p in parts {
-                raw.push((p.role.as_str(), &p.dtype, p.shape.as_slice(), read_loc(&p.at())?));
-            }
-            let map: std::collections::BTreeMap<&str, format::PartBytes<'_>> = raw
-                .iter()
-                .map(|(role, dtype, shape, bytes)| {
-                    (
-                        *role,
-                        format::PartBytes {
-                            dtype,
-                            shape,
-                            bytes: bytes.as_slice(),
-                        },
-                    )
-                })
-                .collect();
-            Ok(format::decode::decode(&tensor.dtype, &tensor.shape, encoding, &map)?)
-        }
-    }
+    ck.read(component, key)
 }
 
 /// A streaming writer's upload: each object to `stream` as it seals, the commit into repo `name` in lane `lane`.

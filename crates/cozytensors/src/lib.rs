@@ -1,5 +1,6 @@
-//! `cozytensors`: read-only, zero-network, zero-async runtime format, canonical [`ExecLayout`]
-//! validator, CAS checkpoint reader, and [`DirectReader`] (`tfs-315`).
+//! `cozytensors`: read-only, zero-network, zero-async runtime format, pure-Rust CPU reference
+//! decoders (`format::decode`), canonical [`ExecLayout`] validator, CAS checkpoint reader, and
+//! [`DirectReader`] (`tfs-315`).
 //!
 //! Intentionally contains ZERO HTTP (`reqwest`/`rustls`), ZERO async (`tokio`), ZERO quantizers
 //! (`faer`/`rayon`/`pulp`), and ZERO unsafe code (`#![forbid(unsafe_code)]`).
@@ -27,8 +28,9 @@ pub use exec_layout::{
 };
 pub use format::{
     Body, ClassRef, Component, Config, ConfigValue, Dtype, Encoding, GlobalScale, GroupDescriptor,
-    Header, Location, Metadata, Model, NibbleOrder, ObjectRef, Part, Pipeline, Provenance, Release,
-    ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor, Tree, Value,
+    Header, Location, Metadata, Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline,
+    Provenance, Release, ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor,
+    Tree, Value,
 };
 pub use host_budget::{
     HostBudgetDenied, HostBudgetSnapshot, HostCreditBreakdown, HostCreditKind, HostCreditLease,

@@ -5472,9 +5472,13 @@ mod tests {
             dtype: Dtype::BF16,
             shape: vec![12, 16],
             body: Body::Encoded {
-                encoding: Encoding {
-                    scheme: scheme.into(),
-                    params: BTreeMap::new(),
+                encoding: if scheme == "int8.convrot" {
+                    Encoding::int8_convrot(16)
+                } else {
+                    Encoding {
+                        scheme: scheme.into(),
+                        params: BTreeMap::new(),
+                    }
                 },
                 parts: vec![
                     Part {

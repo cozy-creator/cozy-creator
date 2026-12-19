@@ -3,7 +3,7 @@
 
 use super::{Ctx, Shape};
 use crate::format::Result;
-pub use cozytensors::format::ScaleLayout;
+pub use crate::format::ScaleLayout;
 
 /// Where element `(i, j)` finds its scale `s(i, j)`.
 #[derive(Debug, Clone)]

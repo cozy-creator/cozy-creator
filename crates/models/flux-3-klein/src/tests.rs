@@ -248,7 +248,8 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
             };
             cursor += s_len;
             let mut params = Metadata::new();
-            params.insert("block".into(), Value::Int(128));
+            params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+            params.insert("rotation_size".into(), Value::Int(256));
             TfTensor {
                 key: exp.key,
                 dtype: Dtype::BF16,

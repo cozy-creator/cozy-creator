@@ -26,7 +26,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::failure::{fail, Kind, Result};
-use crate::format::{self, Body, PartBytes};
 
 /// Output format supported by [`materialize_checkpoint`].
 #[derive(Clone, Copy, Debug)]
@@ -35,39 +34,10 @@ pub enum Format {
     Cozytensors,
 }
 
-/// Decode a tensor from a session [`Component`] into its logical dtype bytes using the CPU
-/// reference decoder in [`crate::format::decode`].
+/// Decode a tensor from a session [`Component`] into its logical dtype bytes using the pure-Rust
+/// reference decoder in [`cozytensors::format::decode`].
 pub fn read_decoded(component: &Component, key: &str) -> Result<Vec<u8>> {
-    let tensor = component
-        .tensors()
-        .iter()
-        .find(|t| t.key == key)
-        .ok_or_else(|| crate::Failure {
-            kind: Kind::NotFound,
-            detail: format!("no tensor {}/{}", component.name(), key),
-        })?;
-    let (encoding, bytes, stored) = match (component.read(key)?, &tensor.body) {
-        (Read::Plain(bytes), _) => return Ok(bytes),
-        (
-            Read::Encoded {
-                encoding, parts, ..
-            },
-            Body::Encoded { parts: stored, .. },
-        ) => (encoding, parts, stored),
-        _ => unreachable!("a read follows the tensor's body"),
-    };
-    let views: BTreeMap<&str, PartBytes<'_>> = stored
-        .iter()
-        .map(|p| {
-            let view = PartBytes {
-                dtype: &p.dtype,
-                shape: &p.shape,
-                bytes: &bytes[&p.role],
-            };
-            (p.role.as_str(), view)
-        })
-        .collect();
-    Ok(format::decode(&tensor.dtype, &tensor.shape, &encoding, &views)?)
+    component.read_decoded(key)
 }
 
 /// Losslessly repack `source` into `client`'s store using block-scoped 64 MiB aligned slabs

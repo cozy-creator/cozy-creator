@@ -18,7 +18,7 @@ const ENCODE_IMPL_FILES: &[&str] = &[
     "../../vendor/faer/TENSORFS-PATCH.json",
     "../../vendor/faer/src/linalg/svd/mod.rs",
     "src/format/encode/elem.rs",
-    "src/format/decode/elem.rs",
+    "../cozytensors/src/format/decode/elem.rs",
 ];
 
 const QUANTIZE_IMPL_FILES: &[&str] = &[
@@ -27,13 +27,13 @@ const QUANTIZE_IMPL_FILES: &[&str] = &[
     "src/session/quantize_bf16.rs",
     "src/session/writer.rs",
     "src/writer.rs",
-    "src/format/decode/elem.rs",
-    "src/format/decode/mod.rs",
-    "src/format/decode/plan.rs",
-    "src/format/decode/fp8.rs",
-    "src/format/decode/int8.rs",
-    "src/format/decode/affine.rs",
-    "src/format/decode/grid.rs",
+    "../cozytensors/src/format/decode/elem.rs",
+    "../cozytensors/src/format/decode/mod.rs",
+    "../cozytensors/src/format/decode/plan.rs",
+    "../cozytensors/src/format/decode/fp8.rs",
+    "../cozytensors/src/format/decode/int8.rs",
+    "../cozytensors/src/format/decode/affine.rs",
+    "../cozytensors/src/format/decode/grid.rs",
 ];
 
 fn main() {

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use super::{fail, file as file_layout, folder, invalid, Error, ReadOnlyStore, Result};
 use crate::direct::read_file_exact_at;
 use crate::format::{
-    self, is_header, Body, Component, Header, Location, ObjectRef, Pipeline, TableIndex, Tensor,
-    Value as FormatValue, CHUNKS_DIR, TABLE_INDEX_PATH,
+    self, decode, is_header, Body, Component, Header, Location, ObjectRef, PartBytes, Pipeline,
+    TableIndex, Tensor, Value as FormatValue, CHUNKS_DIR, TABLE_INDEX_PATH,
 };
 use crate::sha256::{hex as sha256_hex, Sha256};
 
@@ -400,6 +400,41 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// Read a tensor's logical bytes in its declared dtype; encoded tensors go through the
+    /// pure-Rust reference decoder ([`crate::format::decode`]).
+    pub fn read(&self, component: &str, key: &str) -> Result<Vec<u8>> {
+        let tensor = self.tensor(component, key)?;
+        let raw = |at: &Location| -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; at.length as usize];
+            self.bytes_into(at, &mut buf)?;
+            Ok(buf)
+        };
+        match &tensor.body {
+            Body::Data(at) => raw(at),
+            Body::Encoded { encoding, parts } => {
+                let bytes = parts
+                    .iter()
+                    .map(|p| raw(&p.at()))
+                    .collect::<Result<Vec<_>>>()?;
+                let views: BTreeMap<&str, PartBytes<'_>> = parts
+                    .iter()
+                    .zip(&bytes)
+                    .map(|(p, b)| {
+                        (
+                            p.role.as_str(),
+                            PartBytes {
+                                dtype: &p.dtype,
+                                shape: &p.shape,
+                                bytes: b,
+                            },
+                        )
+                    })
+                    .collect();
+                Ok(decode(&tensor.dtype, &tensor.shape, encoding, &views)?)
+            }
+        }
+    }
+
     /// Deterministic SHA-256 fingerprint over the sorted weighted tensors of `component`.
     pub fn component_weights_fingerprint(&self, component: &str) -> Result<String> {
         component_weights_fingerprint_header(&self.header, component)
@@ -656,5 +691,243 @@ mod tests {
         fck.bytes_into(&loc_a, &mut fbuf).unwrap();
         assert_eq!(&fbuf, &chunk0[..16]);
         assert_eq!(fck.asset("model", "tokenizer.json").unwrap(), tok_bytes);
+    }
+
+    #[test]
+    fn reads_and_decodes_int8_convrot_rowwise_fp8_nvfp4_and_ggml_pure_rust() {
+        use crate::exec_layout::GgmlQuant;
+        use crate::format::{Encoding, GlobalScale, NibbleOrder, Part, ScaleLayout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(store_root.join("format"), format!("{STORE_FORMAT_STR}\n")).unwrap();
+
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut cursor = 0usize;
+        let mut put = |bytes: &[u8]| -> (u64, u64) {
+            cursor = (cursor + 4095) & !4095;
+            let start = cursor;
+            chunk[start..start + bytes.len()].copy_from_slice(bytes);
+            cursor += bytes.len();
+            (start as u64, bytes.len() as u64)
+        };
+
+        // 1. int8.convrot [2, 4] (rotation_size=4) -> F32
+        let convrot_w: [i8; 8] = [10, 20, 30, 40, -4, 8, -12, 16];
+        let convrot_w_bytes: Vec<u8> = convrot_w.iter().map(|&v| v as u8).collect();
+        let convrot_s_bytes: Vec<u8> = [0.25f32, 0.5f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let (cw_off, cw_len) = put(&convrot_w_bytes);
+        let (cs_off, cs_len) = put(&convrot_s_bytes);
+
+        // 2. int8.rowwise [2, 2] -> F32
+        let i8_w: [u8; 4] = [2i8 as u8, -3i8 as u8, 4i8 as u8, -5i8 as u8];
+        let i8_s: Vec<u8> = [0.5f32, 2.0f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let (iw_off, iw_len) = put(&i8_w);
+        let (is_off, is_len) = put(&i8_s);
+
+        // 3. fp8.rowwise [1, 4] -> F32 (E4M3: 0x38=1.0, 0x40=2.0, 0x44=3.0, 0x48=4.0)
+        let fp8_w: [u8; 4] = [0x38, 0x40, 0x44, 0x48];
+        let fp8_s = 0.5f32.to_le_bytes();
+        let (fw_off, fw_len) = put(&fp8_w);
+        let (fs_off, fs_len) = put(&fp8_s);
+
+        // 4. nvfp4 [1, 16] -> F32 (8 bytes of 0x21 => [0.5, 1.0] * 8, scale=1.0 (0x38), scale_2=2.0)
+        let nv_w = [0x21u8; 8];
+        let nv_s = [0x38u8; 1];
+        let nv_s2 = 2.0f32.to_le_bytes();
+        let (nw_off, nw_len) = put(&nv_w);
+        let (ns_off, ns_len) = put(&nv_s);
+        let (ns2_off, ns2_len) = put(&nv_s2);
+
+        // 5. ggml.q8_0 [1, 32] -> F32 (d=1.0 in F16 = 0x3c00, qs = -16..16)
+        let mut q8_block = Vec::with_capacity(34);
+        q8_block.extend_from_slice(&0x3c00u16.to_le_bytes());
+        for i in 0..32i8 {
+            q8_block.push((i - 16) as u8);
+        }
+        let (gw_off, gw_len) = put(&q8_block);
+
+        chunk.truncate((cursor + 4095) & !4095);
+        let chunk_ref = write_blob(&store_root, &chunk);
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1", "Toy"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "convrot.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 4],
+                    body: Body::Encoded {
+                        encoding: Encoding::int8_convrot(4),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![2, 4],
+                                chunk: 0,
+                                offset: cw_off,
+                                length: cw_len,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![2],
+                                chunk: 0,
+                                offset: cs_off,
+                                length: cs_len,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "i8row.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 2],
+                    body: Body::Encoded {
+                        encoding: Encoding::int8_rowwise(),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![2, 2],
+                                chunk: 0,
+                                offset: iw_off,
+                                length: iw_len,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![2],
+                                chunk: 0,
+                                offset: is_off,
+                                length: is_len,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "fp8row.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 4],
+                    body: Body::Encoded {
+                        encoding: Encoding::fp8_rowwise(),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::F8_E4M3,
+                                shape: vec![1, 4],
+                                chunk: 0,
+                                offset: fw_off,
+                                length: fw_len,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![1],
+                                chunk: 0,
+                                offset: fs_off,
+                                length: fs_len,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "nvfp4.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 16],
+                    body: Body::Encoded {
+                        encoding: Encoding::nvfp4(
+                            GlobalScale::Multiply,
+                            NibbleOrder::LowFirst,
+                            ScaleLayout::RowMajor,
+                        ),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::F4,
+                                shape: vec![1, 16],
+                                chunk: 0,
+                                offset: nw_off,
+                                length: nw_len,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F8_E4M3,
+                                shape: vec![1, 1],
+                                chunk: 0,
+                                offset: ns_off,
+                                length: ns_len,
+                            },
+                            Part {
+                                role: "scale_2".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![1],
+                                chunk: 0,
+                                offset: ns2_off,
+                                length: ns2_len,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "q8_0.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: gw_off,
+                            length: gw_len,
+                        }],
+                    },
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = write_blob(&store_root, &header.to_cbor().unwrap());
+        let tree = Tree::of("int8", header_ref, &BTreeMap::new()).unwrap();
+        let tree_ref = write_blob(&store_root, &tree.to_json().unwrap());
+
+        let ro = ReadOnlyStore::open(&store_root).unwrap();
+        let ck = ro.at_checkpoint(&tree_ref).unwrap();
+
+        let to_f32s = |bytes: Vec<u8>| -> Vec<f32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        assert_eq!(
+            to_f32s(ck.read("model", "convrot.weight").unwrap()),
+            vec![2.5, 5.0, 7.5, 10.0, -6.0, 8.0, -2.0, 4.0]
+        );
+        assert_eq!(
+            to_f32s(ck.read("model", "i8row.weight").unwrap()),
+            vec![1.0, -1.5, 8.0, -10.0]
+        );
+        assert_eq!(
+            to_f32s(ck.read("model", "fp8row.weight").unwrap()),
+            vec![0.5, 1.0, 1.5, 2.0]
+        );
+        let expected_nvfp4: Vec<f32> = (0..8).flat_map(|_| [1.0f32, 2.0f32]).collect();
+        assert_eq!(to_f32s(ck.read("model", "nvfp4.weight").unwrap()), expected_nvfp4);
+        let expected_q8: Vec<f32> = (0..32i8).map(|i| f32::from(i - 16)).collect();
+        assert_eq!(to_f32s(ck.read("model", "q8_0.weight").unwrap()), expected_q8);
     }
 }

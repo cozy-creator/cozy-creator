@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use super::decode::PartBytes;
-use super::{Dtype, Encoding, Error, Result, Value};
+use super::{Dtype, Encoding, Error, Result};
 
 pub(crate) mod affine;
 pub mod elem;
@@ -169,17 +169,6 @@ fn reserve<T>(length: usize, label: &str) -> Result<Vec<T>> {
     Ok(values)
 }
 
-/// An `Encoding` from its scheme and params.
-pub(crate) fn encoding(scheme: &str, params: &[(&str, Value)]) -> Encoding {
-    Encoding {
-        scheme: scheme.into(),
-        params: params
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect(),
-    }
-}
-
 fn part(
     role: &str,
     dtype: Dtype,
@@ -221,7 +210,7 @@ mod tests {
             "../../vendor/faer/TENSORFS-PATCH.json",
             "../../vendor/faer/src/linalg/svd/mod.rs",
             "src/format/encode/elem.rs",
-            "src/format/decode/elem.rs",
+            "../cozytensors/src/format/decode/elem.rs",
         ] {
             let bytes = std::fs::read(root.join(rel)).unwrap();
             expected.update(&(bytes.len() as u64).to_le_bytes());
