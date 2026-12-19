@@ -38,10 +38,8 @@ if(NOT "${_out}" STREQUAL "")
     message(STATUS "${_out}")
 endif()
 if(NOT "${_err}" STREQUAL "")
-    # Print stderr diagnostics without altering exit status unless compiler or spill gate fails.
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E echo "${_err}"
-    )
+    # Print stderr diagnostics directly (avoids Windows 32 KiB CreateProcess limit on large ptxas logs).
+    message("${_err}")
 endif()
 
 if(NOT _rc EQUAL 0)

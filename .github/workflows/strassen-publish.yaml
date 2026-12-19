@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Strassen release tag (strassen-v* or strassen-rc-*, e.g. strassen-v0.29.0) or 'dry-run' for artifacts only"
+        description: "Strassen release tag (strassen-v* or strassen-rc-*, e.g. strassen-v0.29.0), 'dry-run' (all artifacts), or 'dry-run-sidecars' (CUDA sidecars only)"
         required: true
         default: dry-run
         type: string
@@ -61,6 +61,7 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       publishing: ${{ steps.resolve.outputs.publishing }}
+      sidecars_only: ${{ steps.resolve.outputs.sidecars_only }}
       version: ${{ steps.resolve.outputs.version }}
       sm_arches: ${{ steps.resolve.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
@@ -102,11 +103,15 @@ jobs:
           INPUT_REUSE_SIDECARS_FROM: ${{ inputs.reuse_sidecars_from }}
         run: |
           set -euo pipefail
+          sidecars_only="false"
           if [ "$EVENT_NAME" = "push" ]; then
             tag="$REF_NAME"
             reuse_sidecars_from=""
           else
-            if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
+            if [ "$INPUT_TAG" = "dry-run-sidecars" ]; then
+              tag=""
+              sidecars_only="true"
+            elif [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
               tag="$INPUT_TAG"
             else
               tag=""
@@ -275,6 +280,7 @@ jobs:
           {
             echo "tag=$tag"
             echo "publishing=$publishing"
+            echo "sidecars_only=$sidecars_only"
             echo "version=$version"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
@@ -392,6 +398,7 @@ jobs:
   build-llama-linux:
     name: llama (${{ matrix.name }})
     needs: [plan]
+    if: ${{ needs.plan.outputs.sidecars_only != 'true' }}
     runs-on: ${{ matrix.runner }}
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
@@ -663,7 +670,7 @@ jobs:
   build-native-linux:
     name: native (${{ matrix.name }})
     needs: [plan, build-llama-linux]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-llama-linux.result == 'success' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.sidecars_only != 'true' && needs.build-llama-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -843,6 +850,7 @@ jobs:
   build-native-desktop:
     name: native (${{ matrix.name }})
     needs: [plan]
+    if: ${{ needs.plan.outputs.sidecars_only != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 90 }}
     permissions:
@@ -1993,7 +2001,7 @@ jobs:
   publish:
     name: checksums & release
     needs: [plan, build-native-linux, build-native-desktop, package-sidecars-linux, package-sidecars-windows, reuse-sidecars]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-native-linux.result == 'success' && needs.build-native-desktop.result == 'success' && ((needs.package-sidecars-linux.result == 'success' && needs.package-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.package-sidecars-linux.result == 'skipped' && needs.package-sidecars-windows.result == 'skipped')) }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.sidecars_only != 'true' && needs.build-native-linux.result == 'success' && needs.build-native-desktop.result == 'success' && ((needs.package-sidecars-linux.result == 'success' && needs.package-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.package-sidecars-linux.result == 'skipped' && needs.package-sidecars-windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
