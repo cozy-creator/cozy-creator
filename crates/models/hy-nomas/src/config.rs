@@ -8,6 +8,8 @@ use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
+use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -658,6 +660,118 @@ pub fn hy_nomas_tensor_lane(requested: QuantLane, key: &str) -> QuantLane {
     requested
 }
 
+/// Resolve Hy-Nomas canvas dimensions from an optional `aspect_ratio` or `first_frame` via
+/// [`strassen_media::fit::video_canvas`] (`cr-357`).
+pub fn resolve_hy_nomas_canvas(
+    aspect: Option<(f64, f64)>,
+    first_frame: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let rule = strassen_media::fit::VideoCanvasRule::new(
+        strassen_media::fit::SizeRule::new(HY_NOMAS_SPATIAL_COMPRESSION, 64, HY_NOMAS_MAX_SIDE),
+        HY_NOMAS_DEFAULT_WIDTH,
+        HY_NOMAS_DEFAULT_HEIGHT,
+    );
+    strassen_media::fit::video_canvas(rule, aspect, first_frame)
+}
+
+/// Build a Stage-1 [`DryRunTape`] for one Hy-Nomas `MMDoubleStreamBlock` + `ActionModule` step,
+/// explicitly declaring [`DynamicBound::KvGrowthBound`] for the persistent 54-layer multi-turn
+/// sliding-window KV cache (`past_frames` history + active segment).
+pub fn build_hy_nomas_step_tape(
+    cfg: &HyNomasConfig,
+    batch: u32,
+    frames: u32,
+    height: u32,
+    width: u32,
+    text_tokens: u32,
+) -> DryRunTape {
+    let b = batch.max(1) as usize;
+    let lat_h = ((height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
+    let lat_w = ((width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
+    let lat_t = ((frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
+    let img_tokens = lat_t.saturating_mul(lat_h).saturating_mul(lat_w);
+    let txt_tokens = (text_tokens as usize).clamp(1, HY_NOMAS_MAX_TEXT_TOKENS);
+    let total = img_tokens.saturating_add(txt_tokens);
+    let b_img = b.saturating_mul(img_tokens);
+    let b_txt = b.saturating_mul(txt_tokens);
+    let b_total = b.saturating_mul(total);
+    let d = cfg.hidden_size;
+    let ff = cfg.mlp_hidden_size;
+    let heads = cfg.num_heads;
+    let hd = cfg.head_dim;
+    let cam_d = cfg.camera_attention_dim;
+
+    // 54-layer persistent KV cache growth bound across turns: K+V BF16 across all layers.
+    let hist_tokens = cfg
+        .past_frames
+        .saturating_mul(lat_h)
+        .saturating_mul(lat_w);
+    let max_kv_tokens = hist_tokens.saturating_add(total);
+    let bytes_per_kv_token = (cfg.num_layers as u64)
+        .saturating_mul(b as u64)
+        .saturating_mul(heads as u64)
+        .saturating_mul(hd as u64)
+        .saturating_mul(4); // K + V in BF16 (2 bytes each)
+
+    let mut tape = DryRunTape::new("hy_nomas_double_stream_action_step");
+    tape.record_op(
+        TapeOp::new(
+            "img_txt_adaln_qkv",
+            vec![vec![b_img, d], vec![b_txt, d]],
+            vec![
+                vec![b_total, d],
+                vec![b_total, d],
+                vec![b_total, d],
+            ],
+            DType::Bf16,
+        )
+        .with_release_after(2),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "joint_kv_sdpa",
+            vec![vec![b, total, heads, hd]],
+            vec![vec![b_total, d]],
+            DType::Bf16,
+        )
+        .with_dynamic_bound(DynamicBound::KvGrowthBound {
+            initial_tokens: total,
+            max_tokens: max_kv_tokens,
+            bytes_per_token: bytes_per_kv_token,
+        })
+        .with_release_after(3),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "img_txt_mlp",
+            vec![vec![b_total, d]],
+            vec![vec![b_total, ff], vec![b_total, d]],
+            DType::Bf16,
+        )
+        .with_release_after(4),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "se3_action_module",
+            vec![vec![b_img, d]],
+            vec![vec![b_img, cam_d], vec![b_img, d]],
+            DType::Bf16,
+        )
+        .with_release_after(4),
+    );
+
+    // Persistent FP32 denoised latent `[B, C, T_lat, H_lat, W_lat]` + text conditioning.
+    let latent_bytes = (b as u64)
+        .saturating_mul(cfg.in_channels as u64)
+        .saturating_mul(img_tokens as u64)
+        .saturating_mul(4);
+    let text_bytes = (b_txt as u64)
+        .saturating_mul(cfg.text_embed_dim as u64)
+        .saturating_mul(2);
+    tape.set_persistent_bytes(latent_bytes.saturating_add(text_bytes));
+    tape
+}
+
 /// [`DitArchitecture`] implementation for `HyNomasTransformer3DModel` (`ModelFamily::HyNomas`).
 #[derive(Debug, Clone)]
 pub struct HyNomasModel {
@@ -735,17 +849,18 @@ impl DitArchitecture for HyNomasModel {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let lat_h = (geom.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1) as u64;
-        let lat_w = (geom.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1) as u64;
-        let lat_t = (geom.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1) as u64;
-        let img_tokens = lat_t * lat_h * lat_w;
-        let txt_tokens = (geom.text_tokens as u64).min(HY_NOMAS_MAX_TEXT_TOKENS as u64);
-        let total = (img_tokens + txt_tokens) * (geom.batch.max(1) as u64);
-        let d = self.config.hidden_size as u64;
-        let ff = self.config.mlp_hidden_size as u64;
-        // Activation scratch + transient dequantized KV prefix (`past_frames` history).
-        let kv_hist = (self.config.past_frames as u64) * lat_h * lat_w * d * 2 * 2;
-        total * d * 2 * 8 + total * ff * 2 + kv_hist + 64 * 1024 * 1024
+        let tape = build_hy_nomas_step_tape(
+            &self.config,
+            geom.batch.max(1),
+            geom.frames.max(HY_NOMAS_TEMPORAL_COMPRESSION),
+            geom.height,
+            geom.width,
+            geom.text_tokens,
+        );
+        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        plan.activation_peak_bytes
+            .saturating_add(plan.dynamic_bound_peak_bytes)
+            .saturating_add(plan.persistent_state_bytes)
     }
 
     fn block_graph_spec(

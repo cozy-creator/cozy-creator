@@ -219,6 +219,18 @@ impl<'a> RunCtx<'a> {
         self.work_dir.as_deref()
     }
 
+    /// Alias for [`Self::with_work_dir`] for intermediate container muxing.
+    pub fn with_scratch_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.work_dir = Some(dir.into());
+        self
+    }
+
+    /// Alias for [`Self::work_dir`].
+    #[inline]
+    pub fn scratch_dir(&self) -> Option<&Path> {
+        self.work_dir.as_deref()
+    }
+
     /// Strassen execution engine backing this invocation.
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
@@ -280,6 +292,24 @@ impl<'a> RunCtx<'a> {
             self.local_session.as_deref_mut()
         };
         (sess, self.sink, &mut self.tap_recorder)
+    }
+
+    /// Mutably borrow `step_ctx`, `session`, and the progress `sink` disjointly so pipelines
+    /// with step callbacks can stream live progress without holding `&mut RunCtx`.
+    #[inline]
+    pub fn run_parts_mut(
+        &mut self,
+    ) -> (
+        &mut StepCtx,
+        Option<&mut dyn ModelSession>,
+        &mut dyn RunProgressSink,
+    ) {
+        let sess = if let Some(s) = self.session.as_deref_mut() {
+            Some(s)
+        } else {
+            self.local_session.as_deref_mut()
+        };
+        (&mut self.step_ctx, sess, self.sink)
     }
 
     /// Named weight slots & shared sub-model resources bound for this invocation.

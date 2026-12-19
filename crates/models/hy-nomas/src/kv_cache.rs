@@ -157,12 +157,12 @@ impl Int8QuantizedKv {
         let mut q = vec![0i8; expected];
         let mut scales = vec![0.0f32; n_rows];
 
-        for r in 0..n_rows {
+        for (r, scale_slot) in scales.iter_mut().enumerate().take(n_rows) {
             let base = r * head_dim;
             let row = &data[base..base + head_dim];
             let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-            scales[r] = scale;
+            *scale_slot = scale;
             let inv = 1.0 / scale;
             for d in 0..head_dim {
                 // Rust's `f32::round` is round-half-away-from-zero, matching `int8_kv_cache.py`.
@@ -347,6 +347,7 @@ pub struct ArchivedSegment {
 
 /// Active per-layer KV history materialized for fast attention reads on the current turn.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 enum ActiveLayerBuffer {
     Empty,
     Float {
@@ -458,12 +459,8 @@ impl HyNomasKvCache {
         self.global_frame_counter = 0;
         self.active_token_len = 0;
         self.active_frame_ids.clear();
-        for buf in &mut self.active_layers {
-            *buf = ActiveLayerBuffer::Empty;
-        }
-        for st in &mut self.staging_layers {
-            *st = None;
-        }
+        self.active_layers.fill(ActiveLayerBuffer::Empty);
+        self.staging_layers.fill(None);
         self.archive.clear();
         self.active_gpu_dirty = false;
         self.buffer_generation = next_kv_buffer_gen();
@@ -687,9 +684,7 @@ impl HyNomasKvCache {
 
         if selected_frames.is_empty() || self.archive.is_empty() {
             self.active_token_len = 0;
-            for buf in &mut self.active_layers {
-                *buf = ActiveLayerBuffer::Empty;
-            }
+            self.active_layers.fill(ActiveLayerBuffer::Empty);
             return Ok(());
         }
 
@@ -736,9 +731,7 @@ impl HyNomasKvCache {
 
         self.active_token_len = total_tokens;
         if total_tokens == 0 {
-            for buf in &mut self.active_layers {
-                *buf = ActiveLayerBuffer::Empty;
-            }
+            self.active_layers.fill(ActiveLayerBuffer::Empty);
             return Ok(());
         }
 

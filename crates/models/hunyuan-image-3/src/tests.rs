@@ -464,10 +464,8 @@ fn hybrid_segment_attention_matches_explicit_4d_mask_reference() {
 
     // Brute-force explicit 4D mask reference.
     let mut mask = vec![vec![false; seq]; seq];
-    for i in 0..seq {
-        for j in 0..=i {
-            mask[i][j] = true;
-        }
+    for (i, row) in mask.iter_mut().enumerate().take(seq) {
+        row[..=i].fill(true);
     }
     for sl in [3..6, 7..10] {
         for i in sl.clone() {

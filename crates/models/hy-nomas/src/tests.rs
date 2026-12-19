@@ -346,7 +346,7 @@ fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
     assert!(late_gap <= early_gap, "gamma=2.0 must concentrate density on recent frames");
 
     // 2. Verify INT8 per-(batch, token, head) quantization accuracy & byte reduction.
-    let vals = deterministic_vec(1 * 6 * 4 * 16, 123, 2.0);
+    let vals = deterministic_vec(6 * 4 * 16, 123, 2.0);
     let q = Int8QuantizedKv::quantize(&vals, 1, 6, 4, 16).unwrap();
     let dq = q.dequantize();
     let max_err = vals
@@ -597,7 +597,7 @@ fn pixelumm_split_norm_mrope_3x3_local_attn_and_cosine_temporal_overlap() {
         cfg.rope_theta_t,
         cfg.rope_theta_hw,
     );
-    let mut q = deterministic_vec(1 * 8 * 2 * cfg.head_dim, 501, 2.0);
+    let mut q = deterministic_vec(8 * 2 * cfg.head_dim, 501, 2.0);
     let ones = vec![1.0_f32; cfg.head_dim / 2];
     apply_split_fp32_qk_norm_and_mrope_cpu_ref(
         &mut q,

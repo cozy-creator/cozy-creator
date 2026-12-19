@@ -22,6 +22,7 @@ pub mod config;
 pub mod layout;
 pub mod model;
 pub mod pipeline;
+pub mod plugin;
 pub mod sampling;
 pub mod vision;
 
@@ -41,7 +42,8 @@ pub use config::{
     HIDREAM_O1_SUBJECT_SHIFT, HIDREAM_O1_T_EPS, HIDREAM_O1_TMS_TOKEN, HIDREAM_O1_UNCONDITIONAL,
     HIDREAM_O1_UNUSED_LM_HEAD_KEY, HIDREAM_O1_VISION_END_TOKEN, HIDREAM_O1_VISION_START_TOKEN,
     HiDreamO1Config, HiDreamO1Model, HiDreamO1TextConfig, HiDreamO1Variant, HiDreamO1VisionConfig,
-    hidream_o1_tensor_quantizable, looks_like_hidream_o1_component,
+    build_hidream_o1_step_tape, default_guidance, default_steps, hidream_o1_tensor_quantizable,
+    looks_like_hidream_o1_component, parse_aspect_ratio_f64, resolve_hidream_o1_size,
 };
 pub use layout::{
     HiDreamSequence, LAYOUT_COLOURS, NormalizedBox, PixelBox, PlacedReference, PreparedLayout,
@@ -52,7 +54,15 @@ pub use layout::{
     rgb_image_to_patch_rows, t2i_default_size,
 };
 pub use model::{HiDreamDenoiseHeads, HiDreamEmbedTokens, HiDreamLayer, HiDreamO1Weights};
-pub use pipeline::{HiDreamO1GenerateOutput, HiDreamO1GenerateParams, HiDreamO1Pipeline};
+pub use pipeline::{
+    HiDreamNoiseSource, HiDreamO1GenerateOutput, HiDreamO1GenerateParams, HiDreamO1Pipeline,
+    HiDreamParityTaps, build_branch_graph_key,
+};
+pub use plugin::{
+    HiDreamGenerateInputs, HiDreamGenerateInputsFields, HiDreamGenerateTurboInputs,
+    HiDreamGenerateTurboInputsFields, HiDreamO1Plugin, HiDreamO1Session,
+    build_hidream_o1_graph_key,
+};
 pub use sampling::{
     DEV_TIMESTEPS, DevEulerSampler, FlashSampler, HiDreamRng, HiDreamSampler,
     HiDreamSamplerRecipe, UniPCSampler, unipc_schedule,

@@ -6,18 +6,23 @@
 //! cached causal prefix K/V per branch, and per-branch [`StepGraph`] CUDA graph capture.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
 use strassen::engine::Engine;
 use strassen::QuantLane;
+use strassen::graph::StepGraph;
+use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::nn::{RopeLayout, RopeTable, add_in_place, cat, copy_into};
+use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::internal::tokenizer::Tokenizer;
-use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
+use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_media::image::{RgbImage, encode_png_rgb};
 #[cfg(feature = "cuda")]
@@ -120,6 +125,23 @@ struct CachedPrefix {
 type LazyVisionLoader =
     Box<dyn Fn(&HiDreamO1Config) -> Result<PinnedModule<Qwen3VlVision>> + Send + Sync>;
 
+/// Initial pixel-space noise PRNG selection for HiDream-O1 (`cr-402` / `cr-420`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HiDreamNoiseSource {
+    /// Upstream `HiDreamRng(seed + 1)` PRNG (default, preserving exact legacy parity).
+    #[default]
+    HiDreamRngLegacy,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
+    TorchCpu,
+}
+
+/// Optional parity-oracle tap snapshots captured during [`HiDreamO1Pipeline::generate_with_taps`].
+#[derive(Debug, Clone, Default)]
+pub struct HiDreamParityTaps {
+    pub v_step0: Option<(Vec<usize>, Vec<f32>)>,
+    pub latent_final: Option<(Vec<usize>, Vec<f32>)>,
+}
+
 /// End-to-end pure-Rust HiDream-O1-Image pipeline (CPU & CUDA).
 pub struct HiDreamO1Pipeline {
     engine: Arc<Engine>,
@@ -131,6 +153,10 @@ pub struct HiDreamO1Pipeline {
     attn_policy: AttentionPolicy,
     use_graphs: bool,
     scratch_bytes: usize,
+    yield_gate: Option<Arc<StepYieldGate>>,
+    cancel_token: Option<Arc<AtomicBool>>,
+    noise_source: HiDreamNoiseSource,
+    instance_id: u64,
 }
 
 impl HiDreamO1Pipeline {
@@ -150,6 +176,10 @@ impl HiDreamO1Pipeline {
             attn_policy: AttentionPolicy::default(),
             use_graphs,
             scratch_bytes: 64 * 1024 * 1024,
+            yield_gate: None,
+            cancel_token: None,
+            noise_source: HiDreamNoiseSource::HiDreamRngLegacy,
+            instance_id: 0,
         }
     }
 
@@ -231,6 +261,26 @@ impl HiDreamO1Pipeline {
 
     pub fn set_attn_policy(&mut self, policy: AttentionPolicy) {
         self.attn_policy = policy;
+    }
+
+    /// Attach or clear a Tier 2 cooperative [`StepYieldGate`] checked on every denoise step.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Attach or clear a shared cancellation token polled during step-boundary yield pauses.
+    pub fn set_cancel_token(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel_token = cancel;
+    }
+
+    /// Select initial noise PRNG (`HiDreamRngLegacy` default vs `TorchCpu` parity).
+    pub fn set_noise_source(&mut self, source: HiDreamNoiseSource) {
+        self.noise_source = source;
+    }
+
+    /// Bind a session instance ID hashed into per-branch structural [`GraphKey`]s.
+    pub fn set_instance_id(&mut self, id: u64) {
+        self.instance_id = id;
     }
 
     pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {
@@ -390,6 +440,17 @@ impl HiDreamO1Pipeline {
     pub fn generate(
         &mut self,
         params: &HiDreamO1GenerateParams,
+        on_step: impl FnMut(usize, usize),
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<HiDreamO1GenerateOutput> {
+        self.generate_with_taps(params, None, on_step, is_cancelled)
+    }
+
+    /// Execute end-to-end HiDream-O1 generation with optional [`HiDreamParityTaps`] capture (`cr-420`).
+    pub fn generate_with_taps(
+        &mut self,
+        params: &HiDreamO1GenerateParams,
+        mut parity_taps: Option<&mut HiDreamParityTaps>,
         mut on_step: impl FnMut(usize, usize),
         is_cancelled: impl Fn() -> bool,
     ) -> Result<HiDreamO1GenerateOutput> {
@@ -512,14 +573,18 @@ impl HiDreamO1Pipeline {
             None
         };
 
-        // 7. Initial noise (`seed + 1`, scaled by `recipe.noise_scale()`, CHW -> patch rows).
+        // 7. Initial noise (`seed + 1` legacy or `Noise::torch_cpu` parity, scaled by `recipe.noise_scale()`).
         let mut rng = HiDreamRng::from_seed(params.seed);
         let scale = recipe.noise_scale();
-        let init_chw: Vec<f32> = rng
-            .randn_f32(3 * (height as usize) * (width as usize))
-            .into_iter()
-            .map(|v| v * scale)
-            .collect();
+        let raw_noise = match self.noise_source {
+            HiDreamNoiseSource::HiDreamRngLegacy => {
+                rng.randn_f32(3 * (height as usize) * (width as usize))
+            }
+            HiDreamNoiseSource::TorchCpu => {
+                Noise::torch_cpu(params.seed).randn_f32(3 * (height as usize) * (width as usize))
+            }
+        };
+        let init_chw: Vec<f32> = raw_noise.into_iter().map(|v| v * scale).collect();
         let init_rows_f32 = chw_to_patch_rows(&init_chw, height as usize, width as usize, patch)?;
         // Upstream casts initial noise to BF16 before step 0 (`z = to_rows(noise[0].to(bf16))`).
         let mut z_bf16_bytes: Vec<u8> = init_rows_f32
@@ -552,16 +617,32 @@ impl HiDreamO1Pipeline {
         let mut x0_buf = ctx.alloc_persistent([1, n_target, patch_dim], DType::Bf16)?;
 
         // One `StepGraph` per prefix branch with distinct `slot_namespace` (cond = 0, uncond = 1)
-        // so live CUDA graph slots never collide in `GraphSlotTable::resolve`.
+        // keyed by complete structural [`GraphKey`] (`cr-416`, zero manual geometry hashing).
         let mut step_graphs = make_branch_step_graphs(self.use_graphs, prefixes.len());
+        let attn_hash = hash_attention_policy(&self.attn_policy);
         let branch_ghs: Vec<u64> = prefixes
             .iter()
             .enumerate()
-            .map(|(b_idx, p)| geometry_hash(&[b_idx, 1, denoise_seq, p.prefix_len, d]))
+            .map(|(b_idx, p)| {
+                build_branch_graph_key(
+                    self.instance_id,
+                    b_idx,
+                    params.turbo,
+                    p.prefix_len,
+                    n_target,
+                    n_refs,
+                    d,
+                    attn_hash,
+                )
+                .fingerprint()
+            })
             .collect();
 
-        // 8. Stage 2: Denoising loop.
+        // 8. Stage 2: Denoising loop with cooperative `StepYieldGate` on every step.
         let _plan_guard = self.engine.denoise_plan_guard();
+        let yield_gate = self.yield_gate.clone();
+        let cancel_token = self.cancel_token.clone();
+        let _yield_loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
         let mut steps_executed = 0usize;
         for (step_idx, &step_t_int) in timesteps.iter().enumerate() {
             if is_cancelled() {
@@ -638,16 +719,27 @@ impl HiDreamO1Pipeline {
                 velocities.push(vel);
             }
 
-            // CFG blend & negated flow (`-velocity`) into sampler.
-            let neg_flow: Vec<f32> = if velocities.len() == 2 {
-                velocities[0]
-                    .iter()
-                    .zip(velocities[1].iter())
-                    .map(|(&vc, &vu)| -(vu + guidance * (vc - vu)))
-                    .collect()
+            // Named CFG blend (`CfgArgs`, never positional) & negated flow (`-velocity`) into sampler.
+            let guided_vel: Vec<f32> = if velocities.len() == 2 {
+                let mut blended = vec![0.0_f32; velocities[0].len()];
+                cfg_blend_slice_f32(
+                    CfgArgs {
+                        cond: &velocities[0],
+                        uncond: &velocities[1],
+                        scale: guidance,
+                    },
+                    &mut blended,
+                )?;
+                blended
             } else {
-                velocities[0].iter().map(|&v| -v).collect()
+                velocities.swap_remove(0)
             };
+            if step_idx == 0
+                && let Some(taps) = parity_taps.as_deref_mut()
+            {
+                taps.v_step0 = Some((vec![1, n_target, patch_dim], guided_vel.clone()));
+            }
+            let neg_flow: Vec<f32> = guided_vel.iter().map(|&v| -v).collect();
 
             let z_next_f32 = sampler.step(step_idx, &neg_flow, &z_f32, &mut rng)?;
             // Upstream casts `z` back to BF16 between steps.
@@ -662,6 +754,30 @@ impl HiDreamO1Pipeline {
 
             steps_executed += 1;
             on_step(step_idx + 1, total_steps);
+
+            if let Some(ref gate) = yield_gate
+                && step_idx + 1 < total_steps
+            {
+                let allow_plan_activate = !self.use_graphs || step_idx >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    cancel_token.as_deref(),
+                    &mut self.weights.layers,
+                    |layers| {
+                        engine.sync_compute()?;
+                        layers.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |layers| layers.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
+        }
+        drop(_yield_loop_guard);
+
+        if let Some(taps) = parity_taps {
+            taps.latent_final = Some((vec![1, n_target, patch_dim], z_f32.clone()));
         }
 
         // 9. Unpatch pixel-space output directly into RGB8 & PNG (no VAE!).
@@ -681,6 +797,67 @@ impl HiDreamO1Pipeline {
             cancelled: false,
         })
     }
+}
+
+/// Build a structural [`GraphKey`] (`cr-416`) for one HiDream-O1 denoise branch.
+#[allow(clippy::too_many_arguments)]
+pub fn build_branch_graph_key(
+    instance_id: u64,
+    branch_idx: usize,
+    turbo: bool,
+    prefix_len: usize,
+    n_target: usize,
+    n_refs: usize,
+    hidden_size: usize,
+    attn_policy_hash: u64,
+) -> GraphKey {
+    let tag = match (turbo, branch_idx) {
+        (true, _) => "dev_distilled",
+        (false, 0) => "full_cond",
+        (false, _) => "full_uncond",
+    };
+    let mut segs = vec![
+        RefSegmentMeta {
+            role_tag: 1,
+            token_len: prefix_len,
+            start_offset: 0,
+        },
+        RefSegmentMeta {
+            role_tag: 2,
+            token_len: n_target,
+            start_offset: prefix_len + 1,
+        },
+    ];
+    if n_refs > 0 {
+        segs.push(RefSegmentMeta {
+            role_tag: 3,
+            token_len: n_refs,
+            start_offset: prefix_len + 1 + n_target,
+        });
+    }
+    segs.push(RefSegmentMeta {
+        role_tag: 0x4844_0000 | (branch_idx as u32),
+        token_len: hidden_size,
+        start_offset: 0,
+    });
+    let regime = ExecutionRegime::new(tag).with_segments(segs);
+    GraphKey::builder(0, branch_idx as u16)
+        .model_instance_id(instance_id)
+        .regime(&regime)
+        .attention_policy_hash(attn_policy_hash)
+        .build()
+}
+
+fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let repr = format!("{policy:?}");
+    let mut h = FNV_OFFSET;
+    for &b in repr.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
 }
 
 /// Construct per-branch [`StepGraph`] instances with distinct `slot_namespace` (`0, 1, ...`)

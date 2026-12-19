@@ -1481,7 +1481,6 @@ mod tests {
         use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
         use tensorfs::store::Store;
 
-        use crate::anima_app::{AnimaLoraSource, anima_adapter_keys, build_anima_warm_key};
         use crate::birefnet_app::build_birefnet_warm_key;
         use crate::fibo2_app::{build_fibo2_warm_key, fibo2_adapter_keys};
         use crate::krea2_app::build_krea2_warm_key;
@@ -1811,24 +1810,15 @@ mod tests {
         );
         assert_ne!(fibo2_adapter_keys(&fibo_l1), fibo2_adapter_keys(&fibo_l2));
 
-        // Anima LoRA swap & strength tweak hit resident base WarmRunnerKey while adapter keys differ!
-        let anima_l1 = vec![AnimaLoraSource::Checkpoint {
-            slot_name: "style".into(),
-            sha256: ck_a.id().sha256.clone(),
-            checkpoint: Arc::clone(&ck_a),
-            strength: 1.0,
-        }];
-        let anima_l2 = vec![AnimaLoraSource::Checkpoint {
-            slot_name: "style".into(),
-            sha256: ck_a.id().sha256.clone(),
-            checkpoint: Arc::clone(&ck_a),
-            strength: 0.5,
-        }];
-        assert_eq!(
-            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l1, QuantPolicy::auto()),
-            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l2, QuantPolicy::auto()),
-        );
-        assert_ne!(anima_adapter_keys(&anima_l1), anima_adapter_keys(&anima_l2));
+        // Generic companion-key + adapter-key decoupling for migrated plugins (e.g. Anima).
+        let anima_k1 = WarmRunnerKey::new(ModelFamily::Anima, 0, "p", "v", QuantPolicy::auto())
+            .with_companion("text_conditioner", "c1");
+        let anima_k2 = WarmRunnerKey::new(ModelFamily::Anima, 0, "p", "v", QuantPolicy::auto())
+            .with_companion("text_conditioner", "c2");
+        assert_ne!(anima_k1, anima_k2);
+        let a_l1 = WarmAdapterKey::new("style", ck_a.id().sha256.clone(), "lora", 1.0);
+        let a_l2 = WarmAdapterKey::new("style", ck_a.id().sha256.clone(), "lora", 0.5);
+        assert_ne!(a_l1, a_l2);
         assert_ne!(
             build_sdxl_warm_key(0, 16 << 30, "p", "v", Some("te1-a"), Some("te2"), false, QuantPolicy::auto()),
             build_sdxl_warm_key(0, 16 << 30, "p", "v", Some("te1-b"), Some("te2"), false, QuantPolicy::auto()),

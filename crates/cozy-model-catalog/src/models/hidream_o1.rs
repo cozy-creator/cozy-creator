@@ -8,7 +8,7 @@ use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS,
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default = "", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default = "", alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default, max_length = 10, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"default\":\"\",\"name\":\"name\",\"type\":\"str\",\"wire\":\"optional\"},{\"default\":null,\"name\":\"box\",\"type\":{\"union\":[\"null\",{\"list\":\"float\"}]},\"wire\":\"optional\"}]}}")]
     pub pictures: Vec<Value>,
@@ -16,9 +16,9 @@ pub struct GenerateInput {
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -29,7 +29,7 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler.")]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default = "", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default = "", alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default, max_length = 10, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"default\":\"\",\"name\":\"name\",\"type\":\"str\",\"wire\":\"optional\"},{\"default\":null,\"name\":\"box\",\"type\":{\"union\":[\"null\",{\"list\":\"float\"}]},\"wire\":\"optional\"}]}}")]
     pub pictures: Vec<Value>,

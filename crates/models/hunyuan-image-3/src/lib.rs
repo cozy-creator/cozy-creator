@@ -18,6 +18,7 @@
 pub mod config;
 pub mod moe_transformer;
 pub mod pipeline;
+pub mod plugin;
 pub mod siglip2;
 pub mod unet_proj;
 pub mod vae;
@@ -31,7 +32,8 @@ pub use config::{
     HUNYUAN_MAX_PICTURES, HUNYUAN_THINK_TEMPERATURE, HUNYUAN_THINK_TOP_K, HUNYUAN_THINK_TOP_P,
     HunyuanImage3Config, HunyuanImage3Model, LightProjectorConfig, Resolution, ResolutionGroup,
     SIGLIP2_UNUSED_HEAD_KEYS, Siglip2Config, UNUSED_VISION_HEAD_KEYS, Vae3dConfig,
-    looks_like_hunyuan_image_3_component,
+    build_hunyuan_step_tape, default_guidance, default_steps,
+    looks_like_hunyuan_image_3_component, parse_aspect_ratio_wh, resolve_hunyuan_image_3_size,
 };
 pub use moe_transformer::{
     AttnSegment, HUNYUAN_ROPE_NTK_ALPHA, HUNYUAN_ROPE_NTK_BETA, HunyuanDecoderDense,
@@ -46,10 +48,16 @@ pub use pipeline::{
     HUNYUAN_HIRES_INSTRUCT_T_START, HUNYUAN_HIRES_THRESHOLD_MP, HUNYUAN_HIRES_TILE_LATENT,
     HUNYUAN_HIRES_TILE_OVERLAP_LATENT, HUNYUAN_HIRES_TILED_HIFLOW_LAMBDA0, HUNYUAN_MAX_MEGAPIXELS,
     HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_TILED_THRESHOLD_MP, HunyuanGenerateOptions,
-    HunyuanGenerateOutput, HunyuanImage3Pipeline, HunyuanPictureInput, HunyuanSpecialTokens,
-    SeededRng, SequenceMode, StageTransitionProcessor, UNIFIED_SYSTEM_PROMPT_EN,
-    accumulate_tiled_velocity_f64, build_multimodal_sequence, compute_hires_canvas_size,
-    extract_chw_tile, extract_recaption, sample_next_token,
+    HunyuanGenerateOutput, HunyuanImage3Pipeline, HunyuanNoiseSource, HunyuanParityTaps,
+    HunyuanPictureInput, HunyuanSpecialTokens, SeededRng, SequenceMode, StageTransitionProcessor,
+    UNIFIED_SYSTEM_PROMPT_EN, accumulate_tiled_velocity_f64, build_multimodal_sequence,
+    compute_hires_canvas_size, extract_chw_tile, extract_recaption, sample_next_token,
+};
+pub use plugin::{
+    HunyuanGenerateInputs, HunyuanGenerateInputsFields, HunyuanGenerateTurboInputs,
+    HunyuanGenerateTurboInputsFields, HunyuanImage3Plugin, HunyuanImage3Session,
+    HunyuanImageInputs, HunyuanImageInputsFields, HunyuanThinkInputs, HunyuanThinkInputsFields,
+    build_hunyuan_graph_key, resolve_hunyuan_effective_target_size,
 };
 pub use siglip2::{
     LightProjector, Siglip2EncoderLayer, Siglip2PreprocessedImage, Siglip2VisionInner,

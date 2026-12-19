@@ -8,16 +8,16 @@ use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS,
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.")]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 3, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
-    #[cozy(default, max_length = 3, type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
+    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
     pub pictures: Vec<Value>,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
-    #[cozy(ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     pub seed: Option<u64>,
 }
@@ -25,16 +25,16 @@ pub struct GenerateTurboInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 3, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
-    #[cozy(default, max_length = 3, type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
+    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
     pub pictures: Vec<Value>,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
-    #[cozy(ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     pub seed: Option<u64>,
 }
@@ -42,7 +42,7 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).")]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -61,7 +61,7 @@ pub struct ThinkInput {
     #[cozy(staged_media(image), default, max_items = 3)]
     pub images: Vec<StagedMedia>,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(default = 2048, ge = 1)]
+    #[cozy(default = 2048, ge = 1, alias = "max_new_tokens")]
     pub max_tokens: i64,
     #[cozy(default = true)]
     pub thinking: bool,

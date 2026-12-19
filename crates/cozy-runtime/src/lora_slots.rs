@@ -219,7 +219,12 @@ pub fn extract_plugin_lora_slots<'a>(
             1.0
         };
 
-        if resolve_lora_component(ck).is_none() {
+        let has_lora = resolve_lora_component(ck).is_some()
+            || ck.header().components().iter().any(|c| {
+                c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+                    || c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+            });
+        if !has_lora {
             if explicit_activation.is_some() {
                 let comp_names: Vec<&str> = ck
                     .header()
@@ -294,6 +299,76 @@ pub fn extract_transformer_lora_slots<'a>(
         };
         let has_lora = tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
             || tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some());
+        if !has_lora {
+            continue;
+        }
+        out.push((slot_name.to_owned(), Arc::clone(ck), 1.0));
+    }
+
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.id().sha256.cmp(&b.1.id().sha256))
+            .then_with(|| canonical_f32_bits(a.2).cmp(&canonical_f32_bits(b.2)))
+    });
+    out
+}
+
+/// Returns `true` when `checkpoint` contains ONLY LoRA adapter tensors (or a composed adapter
+/// view) and no base model weight tensors. Used by `PluginHost` to avoid baking hot-swappable
+/// LoRA slots into `WarmRunnerKey` while still keying non-LoRA companion checkpoints
+/// (e.g. `text_conditioner`, `decoder`).
+pub fn checkpoint_is_lora_only(checkpoint: &Checkpoint) -> bool {
+    let mut saw_lora = false;
+    for comp in checkpoint.header().components() {
+        if comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET) {
+            saw_lora = true;
+            continue;
+        }
+        for t in &comp.tensors {
+            if parse_lora_key(&t.key).is_some() {
+                saw_lora = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_lora
+}
+
+/// Extract active LoRA slots across ANY component (`"transformer"`, `"model"`,
+/// `"text_conditioner"`, etc.) for generic [`crate::plugin_host::PluginHost`] execution.
+pub fn extract_model_lora_slots<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<(String, Arc<Checkpoint>, f32)> {
+    let primary_sha = &primary_checkpoint.id().sha256;
+    let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
+
+    if primary_checkpoint
+        .header()
+        .component("transformer")
+        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    {
+        out.push((
+            "__composed_view__".to_owned(),
+            Arc::clone(primary_checkpoint),
+            1.0,
+        ));
+    }
+
+    for (slot_name, ck) in slots {
+        let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+        if Arc::ptr_eq(ck, primary_checkpoint)
+            || &ck.id().sha256 == primary_sha
+            || matches!(leaf, "full" | "model")
+            || crate::server::is_optional_companion_slot(slot_name)
+        {
+            continue;
+        }
+        let has_lora = ck.header().components().iter().any(|c| {
+            c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+                || c.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+        });
         if !has_lora {
             continue;
         }
@@ -684,6 +759,180 @@ pub fn load_transformer_lora_set(
         };
         for (idx, mut adapter) in adapters.into_iter().enumerate() {
             // Globally distinct `adapter.name` so `Engine::lora_cache` never collides across slots.
+            adapter.name = if idx == 0 && !adapter.name.starts_with("composed:") {
+                format!("{slot_name}:{sha}")
+            } else {
+                format!("{slot_name}:{sha}:{idx}:{}", adapter.name)
+            };
+            set.push(adapter);
+        }
+    }
+    Ok(Arc::new(set))
+}
+
+/// Load a standalone LoRA checkpoint whose factor tensors live in any component(s)
+/// (`"transformer"`, `"model"`, `"text_conditioner"`, etc.).
+fn load_standalone_multi_component_lora(
+    checkpoint: &Checkpoint,
+    model_label: &str,
+    adapter_name: &str,
+    strength: f32,
+) -> Result<LoraAdapter> {
+    if !strength.is_finite() {
+        return Err(Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?}: non-finite strength {strength}"
+        )));
+    }
+
+    struct Partial {
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+        dora_mag: Option<Vec<f32>>,
+        format: LoraFormat,
+    }
+
+    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    let mut config_alpha: Option<f32> = None;
+
+    for comp in checkpoint.header().components() {
+        let comp_name = comp.name.as_str();
+        if config_alpha.is_none() {
+            let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
+                .unwrap_or_else(|_| Value::Object(Default::default()));
+            config_alpha = cfg_json
+                .get("lora_alpha")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .or_else(|| {
+                    for asset_name in [
+                        "adapter_config.json",
+                        "transformer/adapter_config.json",
+                        "model/adapter_config.json",
+                    ] {
+                        if let Ok(bytes) = checkpoint.asset(comp_name, asset_name)
+                            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                            && let Some(a) = val.get("lora_alpha").and_then(Value::as_f64)
+                        {
+                            return Some(a as f32);
+                        }
+                    }
+                    None
+                });
+        }
+
+        for t in &comp.tensors {
+            let Some(parsed) = parse_lora_key(&t.key) else {
+                continue;
+            };
+            let raw = checkpoint
+                .read(comp_name, &t.key)
+                .map_err(|e| Error::Weights(format!("read {comp_name}/{}: {e}", t.key)))?;
+            let vals = decode_lora_tensor_f32(t.dtype.name(), &raw)
+                .map_err(|e| Error::Weights(format!("decode {}: {e}", t.key)))?;
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let entry = partials.entry(parsed.target_module).or_insert(Partial {
+                down: None,
+                up: None,
+                alpha: None,
+                dora_mag: None,
+                format: parsed.format,
+            });
+            match parsed.role {
+                LoraTensorRole::Down => entry.down = Some((shape, vals)),
+                LoraTensorRole::Up => entry.up = Some((shape, vals)),
+                LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
+                LoraTensorRole::DoraMagnitude => {
+                    entry.dora_mag = Some(vals);
+                    entry.format = LoraFormat::Dora;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if partials.is_empty() {
+        return Err(Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?}: checkpoint has no recognized LoRA factors"
+        )));
+    }
+
+    let mut layers = Vec::with_capacity(partials.len());
+    let mut adapter_format = LoraFormat::DiffusersLora;
+    for (target, p) in partials {
+        let (down_shape, down) = p.down.ok_or_else(|| {
+            Error::Weights(format!(
+                "{model_label} LoRA {adapter_name:?} target {target:?} has no stored lora_A/lora_down factor"
+            ))
+        })?;
+        let (up_shape, up) = p.up.ok_or_else(|| {
+            Error::Weights(format!(
+                "{model_label} LoRA {adapter_name:?} target {target:?} has no stored lora_B/lora_up factor"
+            ))
+        })?;
+        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
+            return Err(Error::Weights(format!(
+                "{model_label} LoRA {adapter_name:?} target {target:?} has invalid factor shapes down={down_shape:?} up={up_shape:?}"
+            )));
+        }
+        let (rank, in_features) = (down_shape[0], down_shape[1]);
+        let out_features = up_shape[0];
+        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        let layer_fmt = if p.dora_mag.is_some() {
+            adapter_format = LoraFormat::Dora;
+            LoraFormat::Dora
+        } else {
+            p.format
+        };
+        layers.push(LoraLayerDelta::new(
+            target,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            down,
+            up,
+            p.dora_mag,
+            layer_fmt,
+        )?);
+    }
+
+    Ok(LoraAdapter::from_layers(
+        adapter_name.to_owned(),
+        adapter_format,
+        strength,
+        layers,
+    ))
+}
+
+/// Generic multi-component LoRA loader for [`crate::plugin_host::PluginHost`] supporting composed
+/// `model_adapters.json` views AND standalone checkpoints across `"transformer"`, `"model"`,
+/// `"text_conditioner"`, etc.
+pub fn load_model_lora_set(
+    model_label: &str,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
+) -> Result<Arc<LoraSet>> {
+    if lora_slots.is_empty() {
+        return Ok(LoraSet::empty_arc());
+    }
+    let mut set = LoraSet::empty();
+    for (slot_name, ck, strength) in lora_slots {
+        let sha = &ck.id().sha256;
+        let is_composed = ck
+            .header()
+            .component("transformer")
+            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET));
+        let adapters = if is_composed {
+            load_composed_view_loras(ck, model_label, *strength)?
+        } else {
+            vec![load_standalone_multi_component_lora(
+                ck,
+                model_label,
+                slot_name.as_str(),
+                *strength,
+            )?]
+        };
+        for (idx, mut adapter) in adapters.into_iter().enumerate() {
             adapter.name = if idx == 0 && !adapter.name.starts_with("composed:") {
                 format!("{slot_name}:{sha}")
             } else {

@@ -68,9 +68,12 @@ pub struct TextEncodeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hidden_dim: Option<usize>,
     /// Leading prefix tokens dropped after encoding (e.g., Qwen-Image `drop_idx = 34` / `64`,
-    /// Kandinsky 6 Qwen2.5-VL `drop_idx = 129`).
+    /// Kandinsky 6 Qwen2.5-VL `drop_idx = 129`, Hy-Nomas `drop_idx = 108`).
     #[serde(default)]
     pub drop_idx: usize,
+    /// Whether the final RMSNorm (`result_norm`) is applied to the extracted hidden states.
+    #[serde(default)]
+    pub include_final_norm: bool,
     /// Extract hidden states before the final RMSNorm instead of after it (`FinalNorm`).
     #[serde(default)]
     pub pre_final_norm: bool,
@@ -86,6 +89,10 @@ pub struct TextEncodeRequest {
     /// Optional hidden-state packing strategy (e.g. `"gemma_interleaved"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packing: Option<String>,
+    /// When `true` and `prompt` is empty (with no precomputed override), return a `[1, expected_dim]`
+    /// all-zero hidden state without hitting the remote LLM service.
+    #[serde(default)]
+    pub empty_prompt_zeros: bool,
 }
 
 impl TextEncodeRequest {
@@ -104,11 +111,13 @@ impl TextEncodeRequest {
             parse_special: false,
             expected_hidden_dim: None,
             drop_idx: 0,
+            include_final_norm: false,
             pre_final_norm: false,
             qwen3vl_mode: None,
             images: Vec::new(),
             all_layers_count: None,
             packing: None,
+            empty_prompt_zeros: false,
         }
     }
 
@@ -163,6 +172,11 @@ impl TextEncodeRequest {
         self
     }
 
+    pub fn with_include_final_norm(mut self, include: bool) -> Self {
+        self.include_final_norm = include;
+        self
+    }
+
     pub fn with_drop_idx(mut self, drop_idx: usize) -> Self {
         self.drop_idx = drop_idx;
         self
@@ -180,6 +194,11 @@ impl TextEncodeRequest {
 
     pub fn with_images(mut self, images: Vec<TextEncodeRgbImage>) -> Self {
         self.images = images;
+        self
+    }
+
+    pub fn with_empty_prompt_zeros(mut self, empty_zeros: bool) -> Self {
+        self.empty_prompt_zeros = empty_zeros;
         self
     }
 }

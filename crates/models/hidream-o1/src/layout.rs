@@ -851,10 +851,15 @@ pub fn build_interleaved_mrope_cos_sin(
 
     let mut cos_out = Vec::with_capacity(seq_len * half);
     let mut sin_out = Vec::with_capacity(seq_len * half);
-    for t in 0..seq_len {
-        let p0 = positions[0][t] as f32;
-        let p1 = positions[1][t] as f32;
-        let p2 = positions[2][t] as f32;
+    for ((&p0_raw, &p1_raw), &p2_raw) in positions[0]
+        .iter()
+        .zip(positions[1].iter())
+        .zip(positions[2].iter())
+        .take(seq_len)
+    {
+        let p0 = p0_raw as f32;
+        let p1 = p1_raw as f32;
+        let p2 = p2_raw as f32;
         for (i, &inv_i) in inv.iter().enumerate() {
             let p = if i % 3 == 1 && i < h_limit {
                 p1

@@ -419,8 +419,8 @@ pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
 
                 // 1. Split FP32 RMSNorm: [:half_d] with norm_t, [half_d:] with norm_hw.
                 let mut ss_t = 0.0_f64;
-                for i in 0..half_d {
-                    let v = f64::from(slice[i]);
+                for &val in &slice[..half_d] {
+                    let v = f64::from(val);
                     ss_t += v * v;
                 }
                 let inv_t = (1.0_f64 / ((ss_t / (half_d as f64)) + eps64).sqrt()) as f32;

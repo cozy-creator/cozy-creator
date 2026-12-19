@@ -10,8 +10,11 @@ use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
+use strassen::tensor::DType;
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
+use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
 use tensorfs::format::Component;
 
 /// Primary denoiser component name in `cozytensors/1` checkpoints.
@@ -756,6 +759,147 @@ pub fn looks_like_anima_conditioner_component(component: &Component) -> bool {
         && has("blocks.0.self_attn.q_proj.weight")
 }
 
+/// Default denoising steps for Anima (`30`).
+pub const fn default_steps() -> usize {
+    ANIMA_DEFAULT_STEPS
+}
+
+/// Default guidance scale for Anima (`4.5`).
+pub const fn default_guidance() -> f32 {
+    ANIMA_DEFAULT_GUIDANCE
+}
+
+/// Resolve Anima's native canvas size on a 32px grid within `1.0..=4.0 MP` (default `4.0` MP,
+/// Owner decision 2026-12-18) and `<= 3840` per side (`max_size = [128, 240, 240]`).
+pub fn resolve_anima_size(
+    aspect_ratio: Option<&str>,
+    megapixels: Option<f64>,
+) -> std::result::Result<(u32, u32), String> {
+    let mp = megapixels
+        .unwrap_or(ANIMA_DEFAULT_MEGAPIXELS)
+        .clamp(ANIMA_MIN_MEGAPIXELS, ANIMA_MAX_MEGAPIXELS);
+    let (rw, rh) = match aspect_ratio {
+        Some(ar) if !ar.trim().is_empty() => parse_aspect_pair(ar).map_err(|e| e.to_string())?,
+        _ => (1.0, 1.0),
+    };
+    let ratio = rw / rh;
+    if !(1.0 / 16.0..=16.0).contains(&ratio) {
+        return Err(format!(
+            "Anima aspect_ratio {rw}:{rh} out of supported 1:16..16:1 range"
+        ));
+    }
+    let spec = AspectGridSpec {
+        grid: ANIMA_SIZE_GRID,
+        min_side: ANIMA_SIZE_GRID,
+        max_side: ANIMA_MAX_SIDE,
+        min_megapixels: ANIMA_MIN_MEGAPIXELS,
+        max_megapixels: ANIMA_MAX_MEGAPIXELS,
+        min_aspect: 1.0 / 16.0,
+        max_aspect: 16.0,
+    };
+    spec.validate().map_err(|e| e.to_string())?;
+    let target_area = mp * BINARY_MEGAPIXEL;
+    let g = f64::from(ANIMA_SIZE_GRID);
+    let mut scale = (target_area / (rw * rh)).sqrt();
+    let max_side_f = f64::from(ANIMA_MAX_SIDE);
+    if rw * scale > max_side_f {
+        scale = max_side_f / rw;
+    }
+    if rh * scale > max_side_f {
+        scale = max_side_f / rh;
+    }
+    let w = ((((rw * scale) / g).round_ties_even() as u32) * ANIMA_SIZE_GRID)
+        .clamp(ANIMA_SIZE_GRID, ANIMA_MAX_SIDE);
+    let h = ((((rh * scale) / g).round_ties_even() as u32) * ANIMA_SIZE_GRID)
+        .clamp(ANIMA_SIZE_GRID, ANIMA_MAX_SIDE);
+    Ok((w, h))
+}
+
+/// Build a Stage-1 [`DryRunTape`] for one Anima `CosmosTransformer3DModel` denoise step,
+/// explicitly modeling Anima's step-4 batch-1 -> batch-2 CFG interval transition
+/// (`DynamicBound::RegimeTransition`, `cr-415` D1) so VRAM planning always accounts for the
+/// `B = 2` batched CFG regime from step 0.
+pub fn build_anima_step_tape(
+    cfg: &AnimaConfig,
+    batch: u32,
+    height: u32,
+    width: u32,
+    text_tokens: u32,
+    cfg_interval_start: f64,
+    total_steps: usize,
+) -> DryRunTape {
+    let b = batch.max(1) as usize;
+    let img_tokens = ((height.div_ceil(ANIMA_PATCH_PX)) as usize)
+        .saturating_mul((width.div_ceil(ANIMA_PATCH_PX)) as usize)
+        .max(1);
+    let txt_tokens = (text_tokens as usize).max(ANIMA_MIN_CONDITIONER_SEQ_LEN);
+    let b_img = b.saturating_mul(img_tokens);
+    let b_txt = b.saturating_mul(txt_tokens);
+    let d = cfg.hidden_size();
+    let ff = cfg.ff_inner_dim();
+
+    // Canonical step-4 transition (`int(0.15 * 30) == 4`) from `B = 1` unguided to `B = 2`
+    // batched `[cond, uncond]` CFG.
+    let transition_step = ((cfg_interval_start.clamp(0.0, 1.0)) * (total_steps.max(1) as f64)) as usize;
+    let extra_b2_act_bytes = (img_tokens as u64)
+        .saturating_mul((4 * d + 2 * ff) as u64)
+        .saturating_mul(2)
+        .saturating_add(
+            (txt_tokens as u64)
+                .saturating_mul((3 * d) as u64)
+                .saturating_mul(2),
+        );
+
+    let mut tape = DryRunTape::new("anima_cosmos_block_step");
+    tape.record_op(
+        TapeOp::new(
+            "self_attn_qkv_rope3d",
+            vec![vec![b_img, d]],
+            vec![vec![b_img, d], vec![b_img, d], vec![b_img, d]],
+            DType::Bf16,
+        )
+        .with_dynamic_bound(DynamicBound::RegimeTransition {
+            regime_name: "batched_cfg_b2".into(),
+            transition_step,
+            worst_case_batch: 2,
+            extra_bytes: extra_b2_act_bytes,
+        })
+        .with_release_after(2),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "cross_attn_text",
+            vec![vec![b_img, d], vec![b_txt, cfg.text_embed_dim]],
+            vec![vec![b_img, d], vec![b_txt, d], vec![b_txt, d]],
+            DType::Bf16,
+        )
+        .with_release_after(3),
+    );
+    tape.record_op(
+        TapeOp::new(
+            "gelu_erf_ffn",
+            vec![vec![b_img, d]],
+            vec![vec![b_img, ff], vec![b_img, d]],
+            DType::Bf16,
+        )
+        .with_release_after(4),
+    );
+
+    // Persistent FP32 latent `[1, C, H_lat, W_lat]` + B=2 BF16 staging + `[2, S_txt, D]` embeddings.
+    let lat_h = (height / 8).max(1) as u64;
+    let lat_w = (width / 8).max(1) as u64;
+    let latent_bytes = (cfg.in_channels as u64)
+        .saturating_mul(lat_h)
+        .saturating_mul(lat_w)
+        .saturating_mul(4 + 4); // FP32 latent + B=2 BF16 staging
+    let embeds_bytes = (2u64)
+        .saturating_mul(txt_tokens as u64)
+        .saturating_mul(cfg.text_embed_dim as u64)
+        .saturating_mul(2);
+    tape.set_persistent_bytes(latent_bytes.saturating_add(embeds_bytes));
+    tape
+}
+
 /// Architecture wrapper implementing [`DitArchitecture`] for `ModelFamily::Anima`.
 #[derive(Debug, Clone)]
 pub struct AnimaModel {
@@ -810,15 +954,19 @@ impl DitArchitecture for AnimaModel {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let tokens = geom.latent_tokens(ANIMA_PATCH_PX).max(1) as u64;
-        let text_tokens = (geom.text_tokens as u64).max(ANIMA_MIN_CONDITIONER_SEQ_LEN as u64);
-        let d = self.config.hidden_size() as u64;
-        let ff = self.config.ff_inner_dim() as u64;
-        let batch = (geom.batch.max(1)) as u64;
-        // Hidden + QKV + FFN + attention scratch in BF16 (2 B) with safety margin.
-        let main_bytes = batch * tokens * (8 * d + 2 * ff) * 2;
-        let text_bytes = batch * text_tokens * (4 * d) * 2;
-        main_bytes + text_bytes + 32 * 1024 * 1024
+        let tape = build_anima_step_tape(
+            &self.config,
+            geom.batch.max(1),
+            geom.height,
+            geom.width,
+            geom.text_tokens,
+            ANIMA_DEFAULT_CFG_INTERVAL_START,
+            ANIMA_DEFAULT_STEPS,
+        );
+        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        plan.activation_peak_bytes
+            .saturating_add(plan.dynamic_bound_peak_bytes)
+            .saturating_add(plan.persistent_state_bytes)
     }
 
     fn block_graph_spec(

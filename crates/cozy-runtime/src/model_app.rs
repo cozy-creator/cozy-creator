@@ -1190,25 +1190,22 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with the remaining 18 unmigrated `ModelApp`
+    /// Build the default runtime registry populated with the remaining 12 unmigrated `ModelApp`
     /// families while migrated Strassen v1 `ModelPlugin`s (`flux3-klein`, `flux2`, `moss-image`,
-    /// `cr-406`) are served FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
+    /// `ltx25`, `kandinsky-6`, `steppe-h3-video`, `hunyuan-image-3`, `hy-nomas`, `hidream-o1`,
+    /// `anima`) are served FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
         reg.register(crate::upscale_dat2_app::UpscaleDat2App);
         reg.register(crate::face_identity_app::FaceIdentityApp);
         reg.register(crate::sdxl_app::SdxlApp);
-        reg.register(crate::anima_app::AnimaApp);
         reg.register(crate::fibo2_app::Fibo2App);
-        reg.register(crate::hidream_o1_app::HiDreamO1App);
         reg.register(crate::qwen_image_2_app::QwenImage2App);
-        reg.register(crate::hunyuan_image_3_app::HunyuanImage3App);
         reg.register(crate::ideogram_4_6_app::Ideogram46App);
         reg.register(crate::krea2_app::Krea2App);
         reg.register(crate::p_h3_image_app::PH3ImageApp);
         reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
-        reg.register(crate::hy_nomas_app::HyNomasApp);
         reg.register(crate::minimax_h3_app::MinimaxH3App);
         reg.register(crate::relayvsr_app::RelayVsrApp);
         reg
@@ -2040,16 +2037,12 @@ mod tests {
             "upscale-dat2",
             "face-identity",
             "sdxl",
-            "anima",
             "fibo-2",
-            "hidream-o1",
             "qwen-image-2",
-            "hunyuan-image-3",
             "ideogram-4-6",
             "krea2",
             "p-h3-image",
             "minimax-h3-image",
-            "hy-nomas",
             "minimax-h3",
             "relay-vsr",
         ];
@@ -2057,7 +2050,17 @@ mod tests {
         for fam in expected_legacy_families {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
         }
-        for migrated in ["flux3-klein", "flux2", "moss-image", "ltx25", "kandinsky-6"] {
+        for migrated in [
+            "flux3-klein",
+            "flux2",
+            "moss-image",
+            "ltx25",
+            "kandinsky-6",
+            "hunyuan-image-3",
+            "hy-nomas",
+            "hidream-o1",
+            "anima",
+        ] {
             assert!(
                 plugins.registry().contains(migrated) && !reg.contains(migrated),
                 "{migrated} must be served exclusively by PluginRegistry (legacy *_app.rs deleted)"
@@ -2180,7 +2183,9 @@ mod tests {
         );
 
         // 2. Diffusion Wave 2A families: verify host envelope accepted, unknown refused,
-        //    and DenoiseGeometry populated cleanly.
+        //    and DenoiseGeometry populated cleanly (routed via `PluginHost` for migrated
+        //    `anima` & `hidream-o1`, and `AppRegistry` for legacy families).
+        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
         let cases: &[(&str, &str, &str, &str, u32)] = &[
             ("sdxl", "sdxl:app", "sdxl-base-1.0", "generate", sdxl::SDXL_DEFAULT_TEXT_TOKENS),
             ("anima", "anima:app", "anima-base-28l-2048d", "generate", strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET),
@@ -2197,7 +2202,6 @@ mod tests {
             ),
         ];
         for &(family, app_name, variant, ep, expected_txt_tokens) in cases {
-            let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
             let meta = PrepareMeta {
                 application: app_name,
                 variant_name: variant,
@@ -2213,19 +2217,31 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-            let prep = app
-                .parse_prepared(ep, &payload, &staged, &meta)
-                .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+            let (geometry, err) = if plugin_host.registry().contains(family) {
+                let prep = plugin_host
+                    .prepare_request(family, ep, &payload, &meta)
+                    .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+                let err = plugin_host
+                    .prepare_request(family, ep, &json!({"prompt": "hi", "rogue_field": 123}), &meta)
+                    .err()
+                    .unwrap_or_else(|| panic!("{family} must reject unknown field"));
+                (prep.geometry, err)
+            } else {
+                let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
+                let prep = app
+                    .parse_prepared(ep, &payload, &staged, &meta)
+                    .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+                let err = app
+                    .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
+                    .err()
+                    .unwrap_or_else(|| panic!("{family} must reject unknown field"));
+                (prep.geometry, err)
+            };
             assert_eq!(
-                prep.geometry,
+                geometry,
                 Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(expected_txt_tokens)),
                 "{family} DenoiseGeometry mismatch"
             );
-
-            let err = app
-                .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
-                .err()
-                .unwrap_or_else(|| panic!("{family} must reject unknown field"));
             assert!(
                 err.contains("rogue_field") || err.contains("unknown field"),
                 "{family} unexpected unknown-field error: {err}"
@@ -2362,8 +2378,8 @@ mod tests {
             ),
         ];
 
+        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
         for &(family, app_name, variant, ep, expected_txt_tokens, expects_t2i_pre_encode) in cases {
-            let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
             let meta = PrepareMeta {
                 application: app_name,
                 variant_name: variant,
@@ -2379,40 +2395,63 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-            let prep = app
-                .parse_prepared(ep, &payload, &staged, &meta)
-                .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+            let (geometry, has_pre_encode, err, ku_err) = if plugin_host.registry().contains(family)
+            {
+                let prep = plugin_host
+                    .prepare_request(family, ep, &payload, &meta)
+                    .unwrap_or_else(|e| {
+                        panic!("{family} rejected valid payload + host envelope: {e}")
+                    });
+                let err = plugin_host
+                    .prepare_request(family, ep, &json!({"prompt": "hi", "rogue_field": 123}), &meta)
+                    .err()
+                    .unwrap_or_else(|| panic!("{family} must reject unknown field"));
+                let ku_err = plugin_host
+                    .prepare_request(
+                        family,
+                        ep,
+                        &json!({"prompt": "hi", "keep_unchanged": true}),
+                        &meta,
+                    )
+                    .err()
+                    .unwrap_or_else(|| panic!("{family} must refuse retired keep_unchanged"));
+                (prep.geometry, prep.pre_encode_query.is_some(), err, ku_err)
+            } else {
+                let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
+                let prep = app
+                    .parse_prepared(ep, &payload, &staged, &meta)
+                    .unwrap_or_else(|e| {
+                        panic!("{family} rejected valid payload + host envelope: {e}")
+                    });
+                let err = app
+                    .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
+                    .err()
+                    .unwrap_or_else(|| panic!("{family} must reject unknown field"));
+                let ku_err = app
+                    .parse_prepared(
+                        ep,
+                        &json!({"prompt": "hi", "keep_unchanged": true}),
+                        &staged,
+                        &meta,
+                    )
+                    .err()
+                    .unwrap_or_else(|| panic!("{family} must refuse retired keep_unchanged"));
+                (prep.geometry, prep.pre_encode_query.is_some(), err, ku_err)
+            };
             assert_eq!(
-                prep.geometry,
+                geometry,
                 Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(expected_txt_tokens)),
                 "{family} DenoiseGeometry mismatch"
             );
             assert_eq!(
-                prep.pre_encode_query.is_some(),
+                has_pre_encode,
                 expects_t2i_pre_encode,
                 "{family} T2I pre_encode_query mismatch"
             );
-
-            // Arbitrary unknown field is refused loudly.
-            let err = app
-                .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
-                .err()
-                .unwrap_or_else(|| panic!("{family} must reject unknown field"));
             assert!(
                 err.contains("rogue_field") || err.contains("unknown field"),
                 "{family} unexpected unknown-field error: {err}"
             );
-
-            // Rule #2 retired `keep_unchanged` refusal preserved across all 6 families.
-            let ku_err = app
-                .parse_prepared(
-                    ep,
-                    &json!({"prompt": "hi", "keep_unchanged": true}),
-                    &staged,
-                    &meta,
-                )
-                .err()
-                .unwrap_or_else(|| panic!("{family} must refuse retired keep_unchanged"));
             assert!(
                 ku_err.contains("<edit:name>"),
                 "{family} expected retired keep_unchanged message, got: {ku_err}"
@@ -2627,9 +2666,9 @@ mod tests {
             .expect("relay-vsr must reject unknown field");
         assert!(rvsr_err.contains("rogue_field") || rvsr_err.contains("unknown field"));
 
-        // 2. Hy-Nomas (`hy-nomas`): accepts HOST_ENVELOPE_FIELDS, refuses unknown fields,
-        //    computes DenoiseGeometry::video, and clamps oversized width/height (`cl-1384`).
-        let hn = reg.get("hy-nomas").expect("hy-nomas registered");
+        // 2. Hy-Nomas (`hy-nomas`, migrated to `PluginHost`): accepts HOST_ENVELOPE_FIELDS,
+        //    refuses unknown fields, computes DenoiseGeometry::video, and clamps oversized width/height (`cl-1384`).
+        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
         let hn_meta = PrepareMeta {
             application: "hy_nomas:app",
             variant_name: "hy-nomas",
@@ -2649,34 +2688,33 @@ mod tests {
                 .unwrap()
                 .insert((*field).into(), json!(null));
         }
-        let hn_prep = hn
-            .parse_prepared("generate", &hn_payload, &staged, &hn_meta)
-            .expect("hy-nomas oversized width clamp parse_prepared");
-        let hn_req = hn_prep
-            .request
-            .downcast_ref::<crate::hy_nomas_app::HyNomasRequest>()
-            .expect("HyNomasRequest");
+        let hn_prep = plugin_host
+            .prepare_request("hy-nomas", "generate", &hn_payload, &hn_meta)
+            .expect("hy-nomas oversized width clamp prepare_request");
+        let hn_w = hn_prep.features["width"].as_u64().unwrap() as u32;
+        let hn_h = hn_prep.features["height"].as_u64().unwrap() as u32;
+        let hn_frames = hn_prep.features["num_frames"].as_u64().unwrap() as u32;
         assert!(
-            hn_req.width <= 4096 && hn_req.height <= 4096 && !hn_req.warnings.is_empty(),
-            "hy-nomas must clamp oversized 6000x1080 dimensions to <=4096 with warning; got {}x{} warnings={:?}",
-            hn_req.width,
-            hn_req.height,
-            hn_req.warnings
+            hn_w <= 4096 && hn_h <= 4096 && !hn_prep.adjustments.is_empty(),
+            "hy-nomas must clamp oversized 6000x1080 dimensions to <=4096 with adjustment; got {}x{} adjustments={:?}",
+            hn_w,
+            hn_h,
+            hn_prep.adjustments
         );
         assert_eq!(
             hn_prep.geometry,
-            Some(DenoiseGeometry::video(hn_req.width, hn_req.height, hn_req.num_frames))
+            Some(DenoiseGeometry::video(hn_w, hn_h, hn_frames))
         );
-        let hn_err = hn
-            .parse_prepared(
+        let hn_err = plugin_host
+            .prepare_request(
+                "hy-nomas",
                 "generate",
                 &json!({"prompt": "hi", "rogue_field": true}),
-                &staged,
                 &hn_meta,
             )
             .err()
             .expect("hy-nomas must reject unknown field");
-        assert!(hn_err.contains("rogue_field") || hn_err.contains("unknown field"));
+        assert!(hn_err.contains("rogue_field") || hn_err.contains("unknown"));
 
         // 3. Kandinsky 6 (`kandinsky-6`) — migrated onto Strassen v1 `ModelPlugin` (`cr-408` Wave 3B):
         //    supports `generate` & `upscale`, enforces HOST_ENVELOPE_FIELDS & strict unknown-field refusal.

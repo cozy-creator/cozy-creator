@@ -16,12 +16,14 @@
 //!   `(p_h=2, p_w=2, p_t=1, C=16)` → `[B, 16, H_lat, W_lat]`.
 //! - Optional First-Block Cache (FBCache, default OFF).
 
+use strassen::adapter::LoraSet;
 use strassen::ctx::StepCtx;
+use strassen::graph::StepGraph;
+use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::nn::{
     self, AttnSpec, Attention, GateMode, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
     RopeTable,
 };
-use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 use strassen::{Error, Result};
@@ -693,6 +695,20 @@ impl CosmosTransformer3DModel {
         })
     }
 
+    /// Suspend VMM block prefetch plans before a Tier 2 step-boundary yield (`xs-262`).
+    pub fn suspend_vmm_plans(&mut self) {
+        self.blocks.deactivate_plan();
+    }
+
+    /// Resume VMM block prefetch plans after a Tier 2 step-boundary yield (`xs-262`).
+    pub fn resume_vmm_plans(
+        &mut self,
+        loras: &std::sync::Arc<LoraSet>,
+        allow_plan_activate: bool,
+    ) -> Result<()> {
+        self.blocks.resume_plan(loras, allow_plan_activate)
+    }
+
     /// Forward pass for a single image frame:
     /// - `latents_nchw`: `[B, in_channels, H_lat, W_lat]` BF16
     /// - `timestep`: normalized flow-matching sigma in `[0, 1]` (already `/ num_train_timesteps`)
@@ -772,9 +788,35 @@ impl CosmosTransformer3DModel {
             Ok((hidden, temb, embedded_timestep_silu))
         })?;
 
-        // 2. Run 28 streamed transformer blocks (with optional First-Block Cache).
+        // 2. Run 28 streamed transformer blocks (with optional First-Block Cache) keyed by
+        // structural [`GraphKey`] (`cr-416`, zero manual geometry hashing).
         let use_fb = fb_cache.as_ref().is_some_and(|c| c.threshold > 0.0);
-        let geom_hash = geometry_hash(&[batch, img_tokens, txt_tokens, d]);
+        let tag = if batch >= 2 {
+            "batched_cfg_b2"
+        } else {
+            "unguided_b1"
+        };
+        let regime = ExecutionRegime::new(tag).with_segments(vec![
+            RefSegmentMeta {
+                role_tag: 1,
+                token_len: img_tokens,
+                start_offset: 0,
+            },
+            RefSegmentMeta {
+                role_tag: 2,
+                token_len: txt_tokens,
+                start_offset: img_tokens,
+            },
+            RefSegmentMeta {
+                role_tag: 0x414E_0000 | (batch as u32),
+                token_len: d,
+                start_offset: 0,
+            },
+        ]);
+        let geom_hash = GraphKey::builder(0, batch as u16)
+            .regime(&regime)
+            .build()
+            .fingerprint();
 
         if !use_fb {
             self.blocks

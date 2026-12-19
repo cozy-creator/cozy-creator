@@ -14,16 +14,12 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod anima_app;
 pub mod birefnet_app;
 mod cli;
 pub mod dispatch;
 pub mod edit_frame;
 pub mod face_identity_app;
 pub mod fibo2_app;
-pub mod hidream_o1_app;
-pub mod hunyuan_image_3_app;
-pub mod hy_nomas_app;
 pub mod ideogram_4_6_app;
 pub mod krea2_app;
 pub mod llm_client;
