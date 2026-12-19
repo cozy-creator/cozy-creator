@@ -32,6 +32,7 @@
 #include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -233,45 +234,9 @@ static __global__ void strassen_ggml_set_kv_max_kernel(
 // ============================================================================
 
 __device__ __forceinline__ uint8_t strassen_f32_to_fp8_e4m3fn(float v) {
-    const uint32_t raw_bits = __float_as_uint(v);
-    if ((raw_bits & 0x7FFFFFFFu) > 0x7F800000u) {
-        return 0x7Fu;
-    }
-    const uint8_t sign = static_cast<uint8_t>((raw_bits >> 24) & 0x80u);
-    const float a = fminf(fabsf(v), 448.0f);
-    if (a == 0.0f) {
-        return sign;
-    }
-    const uint32_t bits = __float_as_uint(a);
-    const int32_t exp_f32 = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
-    const uint32_t mant_f32 = bits & 0x007FFFFFu;
-    const int32_t exp_fp8 = exp_f32 + 7;
-    if (exp_fp8 <= 0) {
-        int32_t m = static_cast<int32_t>(roundf(a * 512.0f));
-        if (m < 0) {
-            m = 0;
-        } else if (m > 7) {
-            m = 7;
-        }
-        return static_cast<uint8_t>(sign | static_cast<uint8_t>(m));
-    }
-    if (exp_fp8 >= 15) {
-        uint32_t m = (mant_f32 + 0x00080000u) >> 20;
-        if (m > 6u) {
-            m = 6u;
-        }
-        return static_cast<uint8_t>(sign | (15u << 3) | m);
-    }
-    uint32_t e = static_cast<uint32_t>(exp_fp8);
-    uint32_t m = (mant_f32 + 0x00080000u) >> 20;
-    if (m >= 8u) {
-        m = 0u;
-        e += 1u;
-        if (e >= 15u) {
-            return static_cast<uint8_t>(sign | (15u << 3) | 6u);
-        }
-    }
-    return static_cast<uint8_t>(sign | (e << 3) | (m & 0x07u));
+    // E4M3FN uses exponent 15 for finite values up to 448. Canonicalize both NaN signs.
+    if (isnan(v)) return 0x7fu;
+    return __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
 }
 
 __global__ void __launch_bounds__(128) strassen_ggml_kv_scatter_dense_kernel(
@@ -667,9 +632,8 @@ __global__ void __launch_bounds__(256) strassen_ggml_rms_norm_q8_1_kernel(
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
             }
             const float d = amax / 127.0f;
-            const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
-            const int32_t q =
-                (d > 0.0f) ? __float2int_rn(fminf(fmaxf(y * inv_d, -127.0f), 127.0f)) : 0;
+            // Match b13235 quantize.cu: divide once, ties away from zero.
+            const int32_t q = d > 0.0f ? static_cast<int32_t>(roundf(y / d)) : 0;
 
             int32_t q_sum = q;
 #pragma unroll
@@ -793,9 +757,8 @@ __global__ void __launch_bounds__(256) strassen_ggml_add_rms_norm_q8_1_kernel(
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
             }
             const float d = amax / 127.0f;
-            const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
-            const int32_t q =
-                (d > 0.0f) ? __float2int_rn(fminf(fmaxf(y * inv_d, -127.0f), 127.0f)) : 0;
+            // Match b13235 quantize.cu: divide once, ties away from zero.
+            const int32_t q = d > 0.0f ? static_cast<int32_t>(roundf(y / d)) : 0;
 
             int32_t q_sum = q;
 #pragma unroll
