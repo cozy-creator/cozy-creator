@@ -3215,7 +3215,7 @@ mod tests {
     #[test]
     fn ltx25_video_vae_keys_and_shapes_match_tensorfs_family_170_of_170() {
         let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs/families/ltx-2-5.json"))
+            serde_json::from_str(include_str!("../../../tensorfs-tools/families/ltx-2-5.json"))
                 .expect("valid ltx-2-5.json family spec");
         let keys_arr = family_json["components"]["vae"]["keys"]
             .as_array()
@@ -3604,7 +3604,7 @@ mod tests {
     #[test]
     fn from_component_matches_real_ltx25_bf16_inspect_json_vae_config() {
         let inspect: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tensorfs/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json"
+            "../../../tensorfs-tools/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json"
         ))
         .expect("valid lightricks-ltx-2.5-0.1.0-bf16.inspect.json");
         let vae_entry = inspect["components"]

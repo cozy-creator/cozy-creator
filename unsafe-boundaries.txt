@@ -39,14 +39,6 @@ crates/strassen/src/cuda_ffi.rs
 crates/strassen/src/metal_ffi.rs
 crates/strassen/src/nccl_ffi.rs
 crates/tensorfs/src/fetch/mod.rs
-crates/tensorfs/src/io/host.rs
-crates/tensorfs/src/io/mod.rs
-crates/tensorfs/src/io/plan.rs
-crates/tensorfs/src/io/source.rs
-crates/tensorfs/src/raw.rs
-crates/tensorfs/src/session/checkpoint.rs
-crates/tensorfs/src/session/file.rs
-crates/tensorfs/src/store/checkpoint.rs
 crates/tensorfs/src/store/mod.rs
 crates/varena/src/backend.rs
 crates/varena/src/ledger/table.rs

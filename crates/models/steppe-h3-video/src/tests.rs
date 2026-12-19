@@ -73,7 +73,7 @@ fn deterministic_latents(n: usize, seed: u32) -> Vec<f32> {
 // `crates/tensorfs/families/steppe-h3-video.json` for BOTH 377-tensor (`4step`) and 373-tensor (`base`)!
 #[test]
 fn manifest_matches_tensorfs_family_4step_and_base() {
-    let fam = tensorfs::family::families()
+    let fam = tensorfs_tools::family::families()
         .iter()
         .find(|f| f.name == "steppe-h3-video")
         .expect("steppe-h3-video family registered in tensorfs");

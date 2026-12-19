@@ -24,7 +24,7 @@ use crate::model::{
     joint_position_ids, reference_position_ids, text_position_ids, timestep_sinusoidal_bf16,
 };
 
-const FAMILY_JSON: &str = include_str!("../../../tensorfs/families/flux-3-klein.json");
+const FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/flux-3-klein.json");
 
 fn tiny_config(flow_map: bool) -> Flux3KleinConfig {
     Flux3KleinConfig {
@@ -215,7 +215,7 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
 
     // Offline header inspection via DitArchitecture
     fn align_chunk(offset: u64) -> u64 {
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         (offset + align - 1) & !(align - 1)
     }
     let model = Flux3KleinModel::distilled();

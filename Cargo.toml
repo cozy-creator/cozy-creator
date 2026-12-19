@@ -16,6 +16,7 @@ members = [
     "crates/cozy-plugin-spec",
     "crates/cozy-runtime",
     "crates/cozy-wasm-host",
+    "crates/cozytensors",
     "crates/engine",
     "crates/executor-api",
     "crates/llm",
@@ -50,6 +51,7 @@ members = [
     "crates/strassen-kernels/codegen",
     "crates/strassen-media",
     "crates/tensorfs",
+    "crates/tensorfs-tools",
     "crates/varena",
 ]
 
@@ -73,6 +75,7 @@ cozy-model-catalog = { path = "crates/cozy-model-catalog" }
 cozy-package = { path = "crates/cozy-package" }
 cozy-plugin-spec = { path = "crates/cozy-plugin-spec" }
 cozy-wasm-host = { path = "crates/cozy-wasm-host", default-features = false }
+cozytensors = { path = "crates/cozytensors" }
 executor-api = { path = "crates/executor-api" }
 needs = { path = "crates/needs" }
 # Only `signal` unless a member asks for `seams` or `fetch`: varena links nothing else.
@@ -85,6 +88,7 @@ strassen-kernels = { path = "crates/strassen-kernels", default-features = false 
 strassen-media = { path = "crates/strassen-media" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
+tensorfs-tools = { path = "crates/tensorfs-tools" }
 # Pure-CPU `ledger` by default; GPU crates opt into `cuda` (+ `kernel-fork-guard`).
 varena = { path = "crates/varena", default-features = false }
 

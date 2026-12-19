@@ -21,11 +21,9 @@ use executor_api::{Event, Frame, TensorFSOptions, write_frame};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use tensorfs::format::{Provenance, Value as TfsValue};
-use tensorfs::quantize::{SchemeSpec, SelectionOptions, select_tensors_with_policy};
-use tensorfs::{
-    Checkpoint, Client, Component, Config, ConversionControl, Kind, Open, Quantization,
-    QuantizeTensor, WriterOptions,
-};
+use tensorfs::{Checkpoint, Client, Component, Config, Kind, Open};
+use tensorfs_tools::quantize::{SchemeSpec, SelectionOptions, select_tensors_with_policy};
+use tensorfs_tools::{ConversionControl, Quantization, QuantizeTensor, WriterOptions, open_writer};
 
 /// Normalized request parameters for the `quantize` entrypoint (`cozy model quantize`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,7 +357,7 @@ fn parse_recipes(package_interface: Option<&JsonValue>) -> Result<Vec<RecipeEntr
 }
 
 #[cfg(test)]
-pub(crate) use tensorfs::quantize::glob_match;
+pub(crate) use tensorfs_tools::quantize::glob_match;
 
 struct SelectedRecipe {
     entry: RecipeEntry,
@@ -641,12 +639,14 @@ pub fn execute<W: Write + Send>(
     let total_tensors = selected.tensors.len() as u64;
     let recipe_name = selected.entry.name.clone();
 
-    let mut tfs_writer = output_client
-        .writer(WriterOptions {
+    let mut tfs_writer = open_writer(
+        &output_client,
+        WriterOptions {
             base: Some(&source),
             ..WriterOptions::default()
-        })
-        .map_err(|e| format!("create tensorfs writer: {e}"))?;
+        },
+    )
+    .map_err(|e| format!("create tensorfs writer: {e}"))?;
 
     let source_header_id = source.id().id();
     tfs_writer
@@ -865,7 +865,7 @@ mod tests {
         })
         .unwrap();
         let source_ckpt = rt.block_on(async {
-            let mut w = client.writer(WriterOptions::default()).unwrap();
+            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
                 let mut tr = w
                     .component(
@@ -1162,7 +1162,7 @@ mod tests {
         .unwrap();
 
         let source_ckpt = rt.block_on(async {
-            let mut w = client.writer(WriterOptions::default()).unwrap();
+            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
                 let mut model = w
                     .component(
@@ -1444,7 +1444,7 @@ mod tests {
         })
         .unwrap();
         let ckpt = rt.block_on(async {
-            let mut w = client.writer(WriterOptions::default()).unwrap();
+            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
                 let mut te = w
                     .component(
@@ -1512,7 +1512,7 @@ mod tests {
         // 1. Real HiDream-O1 layout: `Qwen3VLForConditionalGeneration` + diffusion keys
         //    (`model.x_embedder.proj1.weight`, etc.) must not be treated as a cozy-llama component.
         let hidream_ckpt = rt.block_on(async {
-            let mut w = client.writer(WriterOptions::default()).unwrap();
+            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
                 let mut model = w
                     .component(
@@ -1543,7 +1543,7 @@ mod tests {
         // 2. Minimal synthetic checkpoint without diffusion keys still succeeds via
         //    `hidream-o1`'s builtin `HiDreamO1` recipe class exemption.
         let minimal_ckpt = rt.block_on(async {
-            let mut w = client.writer(WriterOptions::default()).unwrap();
+            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
                 let mut model = w
                     .component(
@@ -1632,7 +1632,7 @@ mod tests {
         .unwrap();
 
         let ckpt = rt.block_on(async {
-            let mut w = client.writer(WriterOptions::default()).unwrap();
+            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
                 let mut model = w
                     .component(

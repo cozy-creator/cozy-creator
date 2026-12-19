@@ -78,4 +78,9 @@ impl Endpoint {
     pub async fn resolve(&self, model_id: &str, release: Option<&str>, lane: Option<&str>, hardware: &fetch::Hardware) -> Result<fetch::Resolved> {
         self.inner.resolve(model_id, release, lane, hardware).await.map_err(from_native)
     }
+
+    #[doc(hidden)]
+    pub fn inner_arc(&self) -> Arc<fetch::Endpoint> {
+        Arc::clone(&self.inner)
+    }
 }

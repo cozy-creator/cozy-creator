@@ -19,6 +19,7 @@ cuda = ["strassen-kernels/cuda", "varena/cuda", "dep:libloading"]
 metal = ["strassen-kernels/metal", "varena/metal", "dep:libloading"]
 
 [dependencies]
+cozytensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strassen-kernels = { workspace = true, default-features = false }

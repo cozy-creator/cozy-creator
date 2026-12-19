@@ -217,7 +217,7 @@ fn dense_local_attention_ref(
 #[test]
 fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers() {
     let headers_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tensorfs/vectors/relayvsr-headers");
+        .join("../../tensorfs-tools/vectors/relayvsr-headers");
     let wan_hdr = read_safetensors_header(&headers_dir.join("wan.safetensors.header"));
     let flash_hdr = read_safetensors_header(&headers_dir.join("flash.safetensors.header"));
 
@@ -741,7 +741,7 @@ fn is_wan_block_linear_weight(key: &str) -> bool {
 #[test]
 fn relayvsr_int8_convrot_header_spec_and_auto_quant_policy() {
     let headers_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tensorfs/vectors/relayvsr-headers");
+        .join("../../tensorfs-tools/vectors/relayvsr-headers");
     let wan_hdr = read_safetensors_header(&headers_dir.join("wan.safetensors.header"));
     assert_eq!(wan_hdr.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
 

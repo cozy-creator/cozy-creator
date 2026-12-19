@@ -1,0 +1,49 @@
+[package]
+name = "tensorfs-tools"
+description = "Offline TensorFS ETL, model converters, families, CPU decoders/quantizers, repacker, exporter, and `tfs` CLI"
+version = "0.29.0-dev"
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tfs"
+path = "src/bin/tfs/main.rs"
+
+[features]
+default = []
+# SVDQ rank-32 factorization (`svdq_fit`) and parallel ggml quantization: pulls in faer/rayon/pulp/rand*.
+# Intentionally NOT enabled by default so `cozy` / `cozy-runtime` / `engine` never link faer/pulp!
+svdq = ["dep:faer", "dep:rayon", "dep:pulp", "dep:rand", "dep:rand_chacha", "dep:rand_distr"]
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+cozytensors.workspace = true
+platform = { workspace = true, features = ["seams"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+tensorfs = { workspace = true, features = ["net"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Optional SVDQ fitter dependencies (feature = "svdq" only).
+faer = { version = "=0.24.4", path = "../../vendor/faer", default-features = false, features = ["std", "linalg"], optional = true }
+rayon = { version = "1.12.0", optional = true }
+pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3"], optional = true }
+rand = { version = "=0.9.5", default-features = false, features = ["std"], optional = true }
+rand_chacha = { version = "=0.9.0", default-features = false, features = ["std"], optional = true }
+rand_distr = { version = "=0.5.1", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "thread"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

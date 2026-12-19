@@ -99,7 +99,7 @@ fn synthetic_rgb(w: usize, h: usize, seed: u8) -> RgbImage {
 #[test]
 fn manifest_matches_tensorfs_family_758_keys_and_skips_lm_head() {
     let family_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tensorfs/families/hidream-o1.json");
+        .join("../../tensorfs-tools/families/hidream-o1.json");
     let raw = std::fs::read_to_string(&family_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", family_path.display()));
     let doc: Value = serde_json::from_str(&raw).expect("valid hidream-o1.json");

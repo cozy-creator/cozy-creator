@@ -938,7 +938,7 @@ mod tests {
 
         // Verify bijective match against `crates/tensorfs/families/anima.json`.
         let family_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tensorfs/families/anima.json");
+            .join("../../tensorfs-tools/families/anima.json");
         if family_path.is_file() {
             let root: Value =
                 serde_json::from_str(&std::fs::read_to_string(&family_path).unwrap()).unwrap();

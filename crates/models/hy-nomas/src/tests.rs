@@ -38,7 +38,7 @@ use crate::pixelumm::{
     pixelumm_unpatchify,
 };
 
-const HY_NOMAS_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/hy-nomas.json");
+const HY_NOMAS_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/hy-nomas.json");
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;

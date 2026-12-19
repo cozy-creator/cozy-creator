@@ -11653,7 +11653,7 @@ mod tests {
     use flux_2::Flux2Model;
 
     fn align_chunk(offset: u64) -> u64 {
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         (offset + align - 1) & !(align - 1)
     }
 
@@ -12175,7 +12175,7 @@ mod tests {
 
     fn build_header_cbor_for_dit(arch: &dyn strassen::internal::models::DitArchitecture) -> Vec<u8> {
         let mut cursor = 0u64;
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         let mut tensors = Vec::new();
         for exp in arch.expected_tensors() {
             cursor = (cursor + align - 1) & !(align - 1);
@@ -12217,7 +12217,7 @@ mod tests {
         manifest: &strassen::weights::WeightManifest,
     ) -> Vec<u8> {
         let mut cursor = 0u64;
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         let mut tensors = Vec::new();
         for w in &manifest.weights {
             cursor = (cursor + align - 1) & !(align - 1);
@@ -13093,7 +13093,7 @@ mod tests {
 
         // Companion `lbh-123-ai/h3-latent-upscaler` checkpoint with `"upscaler"` component.
         let upscaler_ck_path = dir.path().join("h3-latent-upscaler.cozytensors");
-        let up_align = tensorfs::format::layout::ALIGN;
+        let up_align = tensorfs::format::ALIGN;
         let up_len = tensorfs::format::Dtype::BF16
             .byte_len(&[16, 16, 3, 3, 3])
             .unwrap();

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value as Json;
-use tensorfs::format::decode::elem;
+use tensorfs_tools::format::decode::elem;
 use tensorfs::format::{Body, Component, Dtype, Location, Tensor};
 use tensorfs::store::Checkpoint;
 
@@ -3407,7 +3407,7 @@ fn infer_text_hidden_from_gguf_kv(component: &Component) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::ffi::gguf_type;
-    use tensorfs::format::decode::bf16 as f32_to_bf16;
+    use tensorfs_tools::format::decode::bf16 as f32_to_bf16;
     use tensorfs::format::{ClassRef, Config, Encoding, Header, ObjectRef, Part};
     use tensorfs::store::Store;
 
@@ -4340,8 +4340,8 @@ mod tests {
             .iter()
             .zip(lora_qkv.bytes.as_chunks::<2>().0.iter())
         {
-            let bv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*b_pair));
-            let lv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*l_pair));
+            let bv = tensorfs_tools::format::decode::elem::f16(u16::from_le_bytes(*b_pair));
+            let lv = tensorfs_tools::format::decode::elem::f16(u16::from_le_bytes(*l_pair));
             assert!(
                 ((lv - bv) - 0.5).abs() < 1e-2,
                 "expected +0.5 LoRA delta on vision qkv, got base={bv}, lora={lv}"
@@ -4532,8 +4532,8 @@ mod tests {
             .iter()
             .zip(view_mm0.bytes.as_chunks::<2>().0.iter())
         {
-            let bv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*b_pair));
-            let vv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*v_pair));
+            let bv = tensorfs_tools::format::decode::elem::f16(u16::from_le_bytes(*b_pair));
+            let vv = tensorfs_tools::format::decode::elem::f16(u16::from_le_bytes(*v_pair));
             assert!(
                 ((vv - bv) - 0.5).abs() < 1e-2,
                 "expected +0.5 composed LoRA delta on mm.0.weight, got base={bv}, view={vv}"

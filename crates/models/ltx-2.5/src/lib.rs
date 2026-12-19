@@ -1364,7 +1364,7 @@ mod tests {
     #[test]
     fn ltx25_22b_keys_and_shapes_match_tensorfs_family_100_percent() {
         let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs/families/ltx-2-5.json"))
+            serde_json::from_str(include_str!("../../../tensorfs-tools/families/ltx-2-5.json"))
                 .expect("valid ltx-2-5.json family spec");
         let keys_arr = family_json["components"]["transformer"]["keys"]
             .as_array()

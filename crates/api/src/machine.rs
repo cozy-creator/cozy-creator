@@ -47,7 +47,7 @@ pub fn dev_source_file(name: &str) -> bool {
         | "crates/strassen-kernels/kernels.toml" | "crates/strassen-kernels/UPSTREAM-PINS.toml"
         | "crates/strassen-kernels/TOOLCHAIN-PINS.toml" | "crates/strassen-kernels/kernel-pins.toml"
         | "crates/strassen-kernels/CMakeLists.txt" | "crates/strassen-kernels/CMakePresets.json"
-        | "crates/tensorfs/keeps.json"
+        | "crates/tensorfs-tools/keeps.json" | "crates/tensorfs/spec/selection.json"
         | "scripts/ci/kernel-spill-allowlist.txt"
         | "vendor/faer/TENSORFS-PATCH.json")
     {
@@ -60,8 +60,8 @@ pub fn dev_source_file(name: &str) -> bool {
         return true;
     }
     if name.ends_with(".json") {
-        return ["crates/tensorfs/converters/", "crates/tensorfs/families/",
-            "crates/tensorfs/orders/", "crates/tensorfs/src/import/"].iter().any(|root| name.starts_with(root));
+        return ["crates/tensorfs-tools/converters/", "crates/tensorfs-tools/families/",
+            "crates/tensorfs-tools/orders/", "crates/tensorfs-tools/src/import/"].iter().any(|root| name.starts_with(root));
     }
     (name.starts_with("crates/") || name.starts_with("vendor/"))
         && (name.ends_with("/Cargo.toml") || name.rsplit_once('.').is_some_and(|(_, ext)|

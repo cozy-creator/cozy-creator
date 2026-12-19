@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+use cozytensors::format::{Body, Dtype, Header, Location, Tensor};
+use cozytensors::ExecLayout;
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Dtype, Header, Location, Tensor};
 use tensorfs::store::Checkpoint;
 use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats, parse_chunk_sha256};
 
@@ -992,32 +993,54 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
     }
 }
 
-/// Detect the quantization lane from a `tensorfs::format::Tensor`.
+/// Detect and strictly validate the canonical quantization lane from a `cozytensors::format::Tensor`.
+///
+/// Enforces [`cozytensors::ExecLayout::validate_canonical`] so non-canonical wire encodings (such as
+/// ComfyUI NVFP4 with `nibble_order="high_first"` or `scale_layout="cublas_128x4"`, or
+/// compressed-tensors `global_scale="divide"`) fail loudly instead of silently corrupting inference.
 pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
-    match &tensor.body {
-        Body::Data(_) => match tensor.dtype {
-            Dtype::BF16 => Ok(QuantLane::Bf16),
-            Dtype::F16 => Ok(QuantLane::Fp16),
-            Dtype::F32 => Ok(QuantLane::Bf16), // small f32 buffers (e.g. norms/bn) ride in unquantized lane
-            Dtype::I64 | Dtype::I32 => Ok(QuantLane::Bf16), // integer index/counter buffers (e.g. relative_position_index, bn.num_batches_tracked) ride verbatim in unquantized lane
-            Dtype::F8_E4M3 | Dtype::F8_E5M2 => Ok(QuantLane::Fp8Tensorwise),
-            ref other => Err(Error::Weights(format!(
-                "tensor {:?}: unsupported plain dtype {other}",
-                tensor.key
-            ))),
-        },
-        Body::Encoded { encoding, .. } => match encoding.scheme.as_str() {
-            "int8.convrot" => Ok(QuantLane::Int8ConvRot),
-            "fp8.rowwise" => Ok(QuantLane::Fp8Rowwise),
-            "fp8.tensorwise" => Ok(QuantLane::Fp8Tensorwise),
-            "nvfp4" => Ok(QuantLane::Nvfp4),
-            "svdq.nvfp4" => Ok(QuantLane::SvdqNvfp4),
-            "w4a8.convrot" => Ok(QuantLane::W4A8ConvRot),
-            other => Err(Error::Weights(format!(
-                "tensor {:?}: unsupported quantization scheme {other:?}",
-                tensor.key
-            ))),
-        },
+    if let Body::Encoded { encoding, parts } = &tensor.body
+        && encoding.scheme == "fp8.tensorwise"
+    {
+        if !encoding.params.is_empty() {
+            return Err(Error::Weights(format!(
+                "tensor {:?}: fp8.tensorwise forbids params, found {:?}",
+                tensor.key, encoding.params
+            )));
+        }
+        for req_role in ["weight", "scale"] {
+            if !parts.iter().any(|p| p.role == req_role) {
+                return Err(Error::Weights(format!(
+                    "tensor {:?}: encoding fp8.tensorwise missing required part role {req_role:?}",
+                    tensor.key
+                )));
+            }
+        }
+        return Ok(QuantLane::Fp8Tensorwise);
+    }
+
+    match ExecLayout::validate_canonical(tensor).map_err(|e| Error::Weights(e.to_string()))? {
+        ExecLayout::Plain(Dtype::BF16) => Ok(QuantLane::Bf16),
+        ExecLayout::Plain(Dtype::F16) => Ok(QuantLane::Fp16),
+        // small f32 buffers (e.g. norms/bn) ride in unquantized lane
+        ExecLayout::Plain(Dtype::F32) => Ok(QuantLane::Bf16),
+        // integer index/counter buffers (e.g. relative_position_index, bn.num_batches_tracked) ride verbatim in unquantized lane
+        ExecLayout::Plain(Dtype::I64 | Dtype::I32) => Ok(QuantLane::Bf16),
+        ExecLayout::Plain(Dtype::F8_E4M3 | Dtype::F8_E5M2) => Ok(QuantLane::Fp8Tensorwise),
+        ExecLayout::Plain(other) => Err(Error::Weights(format!(
+            "tensor {:?}: unsupported plain dtype {other}",
+            tensor.key
+        ))),
+        ExecLayout::Int8ConvRot => Ok(QuantLane::Int8ConvRot),
+        ExecLayout::Fp8Rowwise => Ok(QuantLane::Fp8Rowwise),
+        ExecLayout::Nvfp4 => Ok(QuantLane::Nvfp4),
+        ExecLayout::SvdqNvfp4 => Ok(QuantLane::SvdqNvfp4),
+        ExecLayout::W4a8ConvRot => Ok(QuantLane::W4A8ConvRot),
+        ExecLayout::Ggml(quant) => Err(Error::Weights(format!(
+            "tensor {:?}: {} is a cozy-llama GGML lane, not a Strassen DiT lane",
+            tensor.key,
+            quant.scheme_name()
+        ))),
     }
 }
 
@@ -1082,7 +1105,8 @@ impl ResolvedModelWeights {
     }
 
     /// Repack all pinned and block regions for GPU execution: keeps plain BF16/FP16 tensors
-    /// verbatim, keeps native `int8.convrot` (`weight` I8 + `scale` F32) tensors verbatim when
+    /// verbatim, keeps native `ExecLayout::Ggml` (`blocks`) tensors verbatim (`tfs-315` Q4),
+    /// keeps native `int8.convrot` (`weight` I8 + `scale` F32) tensors verbatim when
     /// `allow_int8_convrot` is true, and repacks any other encoded tensors as decoded logical BF16.
     pub fn repack_for_execution(&self, allow_int8_convrot: bool) -> Self {
         let repack_layout = |layout: &BlockRegionLayout| -> BlockRegionLayout {
@@ -1090,7 +1114,12 @@ impl ResolvedModelWeights {
                 .tensors
                 .iter()
                 .map(|t| {
-                    if (t.parts.len() == 1 && t.parts[0].role.is_empty())
+                    let is_plain = t.parts.len() == 1 && t.parts[0].role.is_empty();
+                    let is_ggml_blocks = t.parts.len() == 1
+                        && t.parts[0].role == "blocks"
+                        && t.parts[0].dtype.eq_ignore_ascii_case("u8");
+                    if is_plain
+                        || is_ggml_blocks
                         || (allow_int8_convrot && t.lane == QuantLane::Int8ConvRot)
                     {
                         t.clone()
@@ -1563,6 +1592,14 @@ fn pack_region(
             cursor = align_up_256(cursor);
             part.region_offset = cursor;
             cursor = cursor.saturating_add(part.length);
+            // Reserve the zeroed 512-element row tail (`GGML_MATRIX_ROW_PADDING`) past GGML
+            // `blocks` tensors so ggml-cuda MMQ/MMVQ never read past the allocation or into a
+            // neighboring tensor (`tfs-315` Q4).
+            if part.role == "blocks" && part.dtype.eq_ignore_ascii_case("u8") {
+                if let Some(tail) = ggml_part_row_tail_bytes(&t.logical_shape, &part.shape) {
+                    cursor = cursor.saturating_add(tail);
+                }
+            }
         }
     }
 
@@ -1582,6 +1619,30 @@ fn pack_region(
         dominant_lane,
         tensors,
     }
+}
+
+/// Derive the required zeroed 512-element row tail (`GGML_MATRIX_ROW_PADDING`) for a GGML
+/// `blocks` part whose shape is `[lead..., ne0 / block_size, struct_bytes]`.
+fn ggml_part_row_tail_bytes(logical_shape: &[u64], part_shape: &[u64]) -> Option<u64> {
+    let &ne0 = logical_shape.last()?;
+    if ne0 == 0 || part_shape.len() < 2 {
+        return None;
+    }
+    let blocks_per_row = part_shape[part_shape.len() - 2];
+    let struct_bytes = part_shape[part_shape.len() - 1];
+    if blocks_per_row == 0 || ne0 % blocks_per_row != 0 {
+        return None;
+    }
+    let block_size = ne0 / blocks_per_row;
+    let rem = ne0 % cozytensors::GGML_MATRIX_ROW_PADDING;
+    if rem == 0 {
+        return Some(0);
+    }
+    let pad_elems = cozytensors::GGML_MATRIX_ROW_PADDING - rem;
+    if pad_elems % block_size != 0 {
+        return None;
+    }
+    (pad_elems / block_size).checked_mul(struct_bytes)
 }
 
 /// One contiguous byte span streamed directly from a TensorFS chunk file into a target
@@ -5414,7 +5475,7 @@ mod tests {
     }
 
     fn align_chunk(offset: u64) -> u64 {
-        let align = tensorfs::format::layout::ALIGN;
+        let align = cozytensors::format::ALIGN;
         (offset + align - 1) & !(align - 1)
     }
 
@@ -5562,6 +5623,7 @@ mod tests {
                     params.insert("block_size".into(), Value::Int(16));
                     params.insert("global_scale".into(), Value::Str("multiply".into()));
                     params.insert("nibble_order".into(), Value::Str("low_first".into()));
+                    params.insert("scale_layout".into(), Value::Str("row_major".into()));
                     Tensor {
                         key: exp.key,
                         dtype: Dtype::BF16,
@@ -5614,6 +5676,10 @@ mod tests {
                         length: s_len,
                     };
                     cursor += s_len;
+                    let mut params = Metadata::new();
+                    params.insert("group_size".into(), Value::Int(16));
+                    params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+                    params.insert("rotation_size".into(), Value::Int(256));
                     Tensor {
                         key: exp.key,
                         dtype: Dtype::BF16,
@@ -5621,7 +5687,7 @@ mod tests {
                         body: Body::Encoded {
                             encoding: Encoding {
                                 scheme: "w4a8.convrot".into(),
-                                params: Metadata::new(),
+                                params,
                             },
                             parts: vec![w_part, gs_part, s_part],
                         },
@@ -5697,6 +5763,36 @@ mod tests {
         let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
         let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
         assert!(err.to_string().contains("scale_2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn refuses_non_canonical_comfyui_and_divide_nvfp4_params() {
+        let model = TestDitArch { blocks: 4 };
+        for (param_key, bad_val, expect_substr) in [
+            ("nibble_order", "high_first", "high_first"),
+            ("scale_layout", "cublas_128x4", "cublas_128x4"),
+            ("global_scale", "divide", "divide"),
+        ] {
+            let header = make_test_header_for_lane(&model, QuantLane::Nvfp4);
+            let mut comp = header.component("transformer").unwrap().clone();
+            let target = comp
+                .tensors
+                .iter_mut()
+                .find(|t| t.key == "blocks.0.attn.to_q.weight")
+                .unwrap();
+            if let Body::Encoded { encoding, .. } = &mut target.body {
+                encoding
+                    .params
+                    .insert(param_key.into(), Value::Str(bad_val.into()));
+            }
+            let bad =
+                Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
+            let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+            assert!(
+                err.to_string().contains(expect_substr),
+                "expected {expect_substr} refusal for {param_key}={bad_val}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -5956,7 +6052,10 @@ mod tests {
                     body: Body::Encoded {
                         encoding: Encoding {
                             scheme: "int8.convrot".into(),
-                            params: BTreeMap::new(),
+                            params: BTreeMap::from([
+                                ("rotation".into(), Value::Str("kron_regular_h4".into())),
+                                ("rotation_size".into(), Value::Int(4)),
+                            ]),
                         },
                         parts: vec![
                             Part {
@@ -7743,5 +7842,114 @@ mod tests {
         assert_eq!(cache.clear(), 12 * mib);
         assert_eq!(budget.used_bytes(), 0);
         assert_eq!(registry.total_pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn ggml_repack_keeps_blocks_verbatim_reserves_512_elem_tail_and_dit_refuses_ggml() {
+        use cozytensors::{Encoding, GgmlQuant, Part, Tensor};
+
+        // 1. Community GGUF diffusion checkpoints remain refused on Strassen's DiT lane resolver.
+        for &quant in GgmlQuant::ALL {
+            let cols = 512u64;
+            let blocks = cols / quant.block_size();
+            let len = 4 * blocks * quant.struct_bytes();
+            let tensor = Tensor {
+                key: format!("blocks.0.attn.to_q.weight.{}", quant.scheme_name()),
+                dtype: Dtype::BF16,
+                shape: vec![4, cols],
+                body: Body::Encoded {
+                    encoding: Encoding::ggml(quant),
+                    parts: vec![Part {
+                        role: "blocks".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4, blocks, quant.struct_bytes()],
+                        chunk: 0,
+                        offset: 0,
+                        length: len,
+                    }],
+                },
+            };
+            let err = quant_lane_from_tensor(&tensor).unwrap_err();
+            assert!(
+                err.to_string().contains("not a Strassen DiT lane"),
+                "diffusion DiT path must keep GGML out until owner rules, got: {err}"
+            );
+        }
+
+        // 2. `repack_for_execution` keeps GGML `blocks` tensors verbatim (never decoding to BF16)
+        //    and `pack_region` reserves the exact 512-element zeroed row tail (`510 B` for q8_0
+        //    at ne0=544, where varena's 256 B alignment alone would leave an insufficient gap).
+        let q8_len = 4 * 17 * 34; // 2312 B; tail = (512 - 32)/32 * 34 = 510 B -> end 2822 -> align 3072
+        let ggml_tensor = BoundTensor {
+            key: "blk.0.ffn_down.weight".into(),
+            logical_dtype: "f16".into(),
+            logical_shape: vec![4, 544],
+            lane: QuantLane::Bf16,
+            stored_bytes: q8_len,
+            logical_bytes: 4 * 544 * 2,
+            parts: vec![BoundPart {
+                role: "blocks".into(),
+                dtype: "U8".into(),
+                shape: vec![4, 17, 34],
+                region_offset: 0,
+                length: q8_len,
+                chunk: 3,
+                chunk_offset: 4096,
+            }],
+        };
+        let neighbor_norm = BoundTensor {
+            key: "blk.0.ffn_norm.weight".into(),
+            logical_dtype: "f32".into(),
+            logical_shape: vec![544],
+            lane: QuantLane::Bf16,
+            stored_bytes: 544 * 4,
+            logical_bytes: 544 * 4,
+            parts: vec![BoundPart {
+                role: String::new(),
+                dtype: "F32".into(),
+                shape: vec![544],
+                region_offset: 0,
+                length: 544 * 4,
+                chunk: 3,
+                chunk_offset: 8192,
+            }],
+        };
+        let block = pack_region(
+            "blk.0",
+            BlockGroupKind::StreamedBlock,
+            vec![ggml_tensor.clone(), neighbor_norm],
+        );
+        // Gap between ggml tensor end (2312) and neighbor start MUST be >= 510 B!
+        let ggml_end = block.tensors[0].parts[0].region_offset + block.tensors[0].parts[0].length;
+        let neighbor_start = block.tensors[1].parts[0].region_offset;
+        assert!(
+            neighbor_start - ggml_end >= 510,
+            "expected >= 510 B zeroed tail gap, got {}",
+            neighbor_start - ggml_end
+        );
+        assert_eq!(neighbor_start, align_up_256(q8_len + 510));
+
+        let resolved = ResolvedModelWeights {
+            component: "model".into(),
+            dominant_lane: QuantLane::Bf16,
+            total_tensors: 2,
+            total_stored_bytes: block.raw_stored_bytes,
+            total_logical_bytes: block.logical_bytes,
+            pinned: pack_region("pinned", BlockGroupKind::PinnedShared, vec![]),
+            blocks: vec![block],
+        };
+        for allow_int8 in [false, true] {
+            let repacked = resolved.repack_for_execution(allow_int8);
+            let t0 = &repacked.blocks[0].tensors[0];
+            assert_eq!(t0.parts.len(), 1);
+            assert_eq!(t0.parts[0].role, "blocks", "repack_for_execution must keep GGML verbatim");
+            assert_eq!(t0.parts[0].length, q8_len);
+            assert_eq!(t0.parts[0].chunk, 3);
+            assert_eq!(t0.parts[0].chunk_offset, 4096);
+            assert_eq!(
+                repacked.blocks[0].tensors[1].parts[0].region_offset,
+                align_up_256(q8_len + 510)
+            );
+        }
     }
 }

@@ -1588,7 +1588,7 @@ mod tests {
     #[test]
     fn canonical_vocoder_with_bwe_manifest_exact_1227_bijection_with_inspect_json() {
         let inspect: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tensorfs/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json"
+            "../../../tensorfs-tools/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json"
         ))
         .expect("valid lightricks-ltx-2.5-0.1.0-bf16.inspect.json");
 
@@ -1695,7 +1695,7 @@ mod tests {
 
         // Cross-check identical 1,227/1,227 bijection against `crates/tensorfs/families/ltx-2-5.json`.
         let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs/families/ltx-2-5.json"))
+            serde_json::from_str(include_str!("../../../tensorfs-tools/families/ltx-2-5.json"))
                 .expect("valid ltx-2-5.json family spec");
         let family_map: BTreeMap<String, Vec<u64>> = family_json["components"]["vocoder"]["keys"]
             .as_array()

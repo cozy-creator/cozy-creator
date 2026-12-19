@@ -24,6 +24,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tensorfs = { workspace = true, features = ["net"] }
+tensorfs-tools.workspace = true
 
 [lints]
 workspace = true

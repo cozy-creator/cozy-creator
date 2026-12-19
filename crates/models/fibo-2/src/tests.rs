@@ -24,7 +24,7 @@ use crate::model::{
     fibo2_joint_rope_positions, patchify_nchw, unpatchify_to_nchw,
 };
 
-const FIBO2_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/fibo-2.json");
+const FIBO2_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/fibo-2.json");
 
 #[test]
 fn canonical_783_tensor_manifest_is_bijective_with_fibo2_family_json() {

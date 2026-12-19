@@ -2208,7 +2208,7 @@ mod tests {
     use crate::vae::{VaeConfig, VaeDecoder, VaeDecoderModel, VaeVariant, flux2_unpatchify_bn_f32};
 
     fn load_family_keys(family: &str, component: &str) -> BTreeMap<String, Vec<u64>> {
-        let path = format!("{}/../../tensorfs/families/{family}.json", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../../tensorfs-tools/families/{family}.json", env!("CARGO_MANIFEST_DIR"));
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
         let spec: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let mut map = BTreeMap::new();

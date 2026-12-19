@@ -18,15 +18,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use tensorfs::format::decode::ggml::Type as GgmlType;
-use tensorfs::format::decode::{self, PartMetadata};
+use tensorfs_tools::format::decode::ggml::Type as GgmlType;
+use tensorfs_tools::format::decode::{self, PartMetadata};
 use tensorfs::format::{Body, Component, Dtype, Location, Part, Tensor};
-use tensorfs::gguf_names;
+use tensorfs_tools::gguf_names;
 use tensorfs::store::Checkpoint;
 
 use crate::ffi::{gguf_type, GgufTypeId};
 
-pub use tensorfs::gguf_names::UpstreamToGguf;
+pub use tensorfs_tools::gguf_names::UpstreamToGguf;
 
 /// Maximum tensor rank supported by ggml (`GGML_MAX_DIMS`).
 pub const GGML_MAX_DIMS: usize = 4;
@@ -838,7 +838,7 @@ pub struct TruncationSummary {
 }
 
 /// Map a HuggingFace Transformers tensor key to its canonical `llama.cpp` GGUF tensor name
-/// (and optional Q/K row-permutation KV suffix) for `arch` using `tensorfs::gguf_names`.
+/// (and optional Q/K row-permutation KV suffix) for `arch` using `tensorfs_tools::gguf_names`.
 pub fn map_hf_tensor_to_gguf(arch: &str, hf_key: &str) -> Option<UpstreamToGguf> {
     if let Some(mapped) = gguf_names::map_upstream_to_gguf(arch, hf_key) {
         return Some(mapped);
@@ -1578,16 +1578,54 @@ impl GgufMetadataPlan {
                     ck.tensor(component_name, key)
                         .or_else(|_| ck.tensor(comp, key))?
                 };
+                // Single source of truth (`tfs-315` Q4): cross-check `.gguf.json`'s declared
+                // `row.ty` against the header tensor's own encoding / dtype so a stale `.gguf.json`
+                // can never silently mis-type same-block-size formats (e.g. `q4_0` vs `iq4_nl`).
                 let loc = match (&tensor.body, role.as_str()) {
-                    (Body::Data(at), "") => *at,
-                    (Body::Encoded { parts, .. }, wanted) => parts
-                        .iter()
-                        .find(|p| p.role == wanted)
-                        .map(tensorfs::format::Part::at)
-                        .ok_or_else(|| LoadError::UnsupportedEncoding {
-                            tensor: row.name.clone(),
-                            detail: format!("{comp}/{key} missing part `{wanted}`"),
-                        })?,
+                    (Body::Data(at), "") => {
+                        let expected_plain = match ty.name {
+                            "f32" => tensor.dtype == tensorfs::format::Dtype::F32,
+                            "f16" => tensor.dtype == tensorfs::format::Dtype::F16,
+                            "bf16" => tensor.dtype == tensorfs::format::Dtype::BF16,
+                            "f64" => tensor.dtype == tensorfs::format::Dtype::F64,
+                            "i8" => tensor.dtype == tensorfs::format::Dtype::I8,
+                            "i16" => tensor.dtype == tensorfs::format::Dtype::I16,
+                            "i32" => tensor.dtype == tensorfs::format::Dtype::I32,
+                            "i64" => tensor.dtype == tensorfs::format::Dtype::I64,
+                            "f8_e4m3" => tensor.dtype == tensorfs::format::Dtype::F8_E4M3,
+                            _ => false,
+                        };
+                        if !expected_plain {
+                            return Err(LoadError::UnsupportedEncoding {
+                                tensor: row.name.clone(),
+                                detail: format!(
+                                    "{comp}/{key} plain dtype {} disagrees with .gguf.json type `{}`",
+                                    tensor.dtype, ty.name
+                                ),
+                            });
+                        }
+                        *at
+                    }
+                    (Body::Encoded { encoding, parts }, wanted) => {
+                        let expected_scheme = format!("ggml.{}", ty.name);
+                        if encoding.scheme != expected_scheme {
+                            return Err(LoadError::UnsupportedEncoding {
+                                tensor: row.name.clone(),
+                                detail: format!(
+                                    "{comp}/{key} header encoding `{}` disagrees with .gguf.json type `{}`",
+                                    encoding.scheme, ty.name
+                                ),
+                            });
+                        }
+                        parts
+                            .iter()
+                            .find(|p| p.role == wanted)
+                            .map(tensorfs::format::Part::at)
+                            .ok_or_else(|| LoadError::UnsupportedEncoding {
+                                tensor: row.name.clone(),
+                                detail: format!("{comp}/{key} missing part `{wanted}`"),
+                            })?
+                    }
                     _ => {
                         return Err(LoadError::UnsupportedEncoding {
                             tensor: row.name.clone(),
@@ -4977,7 +5015,7 @@ fn decode_scales_f32(dtype: &Dtype, scale_bytes: &[u8]) -> Option<Vec<f32>> {
 }
 
 /// Exact in-place Kronecker regular `H_4` Hadamard transform (`kron_regular_h4` in
-/// `tensorfs::format::decode::plan`), operating on a single `rotation_size`-element `i32` block.
+/// `tensorfs_tools::format::decode::plan`), operating on a single `rotation_size`-element `i32` block.
 #[inline]
 fn kron_regular_h4_in_place(x: &mut [i32]) {
     let mut stride = 1usize;
@@ -8650,9 +8688,9 @@ mod tests {
         shape: &[u64],
         logical_dtype: &Dtype,
         values: &[f32],
-    ) -> Vec<tensorfs::format::encode::OwnedPart> {
-        use tensorfs::format::decode::PartBytes;
-        use tensorfs::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
+    ) -> Vec<tensorfs_tools::format::encode::OwnedPart> {
+        use tensorfs_tools::format::decode::PartBytes;
+        use tensorfs_tools::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
 
         let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let encoding = Encoding::fp8_rowwise();
@@ -9113,7 +9151,7 @@ mod tests {
     fn fp8_rowwise_fused_q8_0_is_bit_identical_to_generic_decode_and_pack() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let align = tensorfs::format::layout::ALIGN as usize;
+        let align = tensorfs::format::ALIGN as usize;
 
         // Exercise both single-threaded (<4096 blocks) and multi-threaded (>=4096 blocks) paths,
         // both F8_E4M3 and F8_E5M2 codes, F32/BF16/F16 scales, and BF16/F32 logical dtypes!
@@ -9245,7 +9283,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let align = tensorfs::format::layout::ALIGN as usize;
+        let align = tensorfs::format::ALIGN as usize;
 
         enum CaseKind {
             Rowwise,
@@ -10978,8 +11016,8 @@ mod tests {
     #[test]
     fn qwen35moe_hf_plan_maps_fused_experts_squeezes_f32_gates_transforms_ssm_and_skips_mtp() {
         use serde_json::json;
-        use tensorfs::format::decode::PartBytes;
-        use tensorfs::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
+        use tensorfs_tools::format::decode::PartBytes;
+        use tensorfs_tools::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
         use tensorfs::format::Encoding;
 
         let dir = tempfile::tempdir().unwrap();
@@ -11424,8 +11462,8 @@ mod tests {
     #[test]
     fn qwen35moe_split_experts_coalesce_bf16_int8_convrot_w4a8_convrot_and_logical_fallback() {
         use serde_json::json;
-        use tensorfs::format::decode::PartBytes;
-        use tensorfs::format::encode::{
+        use tensorfs_tools::format::decode::PartBytes;
+        use tensorfs_tools::format::encode::{
             quantize_measured, Input, CONVROT_STRATEGY, FP8_ROWWISE_STRATEGY, W4A8_STRATEGY,
         };
         use tensorfs::format::Encoding;
@@ -12018,9 +12056,9 @@ mod tests {
         shape: &[u64],
         logical_dtype: &Dtype,
         values: &[f32],
-    ) -> (Encoding, Vec<tensorfs::format::encode::OwnedPart>) {
-        use tensorfs::format::decode::PartBytes;
-        use tensorfs::format::encode::{GGML_REF_STRATEGY, Input, quantize_measured};
+    ) -> (Encoding, Vec<tensorfs_tools::format::encode::OwnedPart>) {
+        use tensorfs_tools::format::decode::PartBytes;
+        use tensorfs_tools::format::encode::{GGML_REF_STRATEGY, Input, quantize_measured};
 
         let ty = GgmlType::by_name(ggml_name).expect("known ggml type");
         let encoding = ty.encoding();

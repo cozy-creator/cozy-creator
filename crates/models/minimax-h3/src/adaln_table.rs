@@ -23,7 +23,7 @@ use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use tensorfs::format::{ObjectRef, TABLE_INDEX_FORMAT, TableEntry};
 use tensorfs::sha256::{Sha256, hex, hex_digest};
 use tensorfs::store::Checkpoint;
-use tensorfs::tables::attach_side_file_to_dir;
+use tensorfs_tools::tables::attach_side_file_to_dir;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
 use crate::plates::decode_float_bytes;
@@ -949,7 +949,7 @@ mod tests {
         Body, ClassRef, Component, Config, Dtype as TfsDtype, Header, Location, Metadata,
         Tensor as TfsTensor,
     };
-    use tensorfs::tables::verify_repo_dir;
+    use tensorfs_tools::tables::verify_repo_dir;
 
     use super::*;
     use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Modulation, MinimaxH3Variant};
@@ -1231,7 +1231,7 @@ mod tests {
         let parsed_layout = AdalnTableLayout::from_config_json(&meta_val).unwrap();
         assert_eq!(parsed_layout, bundle.tables.layout);
 
-        // Write bundle atomically into repo_dir and verify end-to-end with `tensorfs::tables::verify_repo_dir`!
+        // Write bundle atomically into repo_dir and verify end-to-end with `tensorfs_tools::tables::verify_repo_dir`!
         let _idx_obj = bundle.write_to_repo_dir(&repo_dir).unwrap();
         let report = verify_repo_dir(&repo_dir).expect("verify_repo_dir must pass");
         assert_eq!(report.entries.len(), 1);

@@ -31,7 +31,7 @@ use crate::{
     load_moss_loras_from_checkpoint, pixel_box, resolve_moss_edit_dimensions,
 };
 
-const MOSS_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/moss.json");
+const MOSS_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/moss.json");
 
 fn tiny_config(uncond_skip_layers: Vec<usize>) -> MossImageConfig {
     MossImageConfig {

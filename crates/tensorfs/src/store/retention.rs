@@ -43,7 +43,8 @@ pub struct Hold {
 }
 
 impl Hold {
-    pub(crate) fn new(store: &Store, digests: impl IntoIterator<Item = String>) -> Result<Arc<Hold>> {
+    #[doc(hidden)]
+    pub fn new(store: &Store, digests: impl IntoIterator<Item = String>) -> Result<Arc<Hold>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let _fence = acquire(store)?;
         loop {
@@ -69,7 +70,8 @@ impl Hold {
     }
 
     /// The short fence over reading metadata and holding what it names.
-    pub(crate) fn acquire(&self) -> Result<Fence> {
+    #[doc(hidden)]
+    pub fn acquire(&self) -> Result<Fence> {
         acquire(&self.store)
     }
 
@@ -116,7 +118,8 @@ impl Drop for Hold {
 /// Held shared by whoever reads metadata and then holds or uses what it names; exclusive by a
 /// collection: upkeep skips while any is held; one that bytes wait on waits for them (`collect_fence`).
 #[derive(Debug)]
-pub(crate) struct Fence {
+#[doc(hidden)]
+pub struct Fence {
     _file: File,
     held: Arc<AtomicUsize>,
 }
@@ -174,13 +177,15 @@ pub(super) fn fence_file(store: &Store) -> Result<File> {
     opened.map_err(fail("open", &path))
 }
 
-pub(crate) fn acquire(store: &Store) -> Result<Fence> {
+#[doc(hidden)]
+pub fn acquire(store: &Store) -> Result<Fence> {
     let file = fence_file(store)?;
     file.lock_shared().map_err(fail("lock", &store.root))?;
     Ok(Fence::new(&store.root, file))
 }
 
-pub(crate) fn try_collect(store: &Store) -> Result<Option<Fence>> {
+#[doc(hidden)]
+pub fn try_collect(store: &Store) -> Result<Option<Fence>> {
     let file = fence_file(store)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(Fence::new(&store.root, file))),
@@ -426,6 +431,25 @@ impl Store {
         for model in self.refs()?.iter().filter(|r| local(r) && removed_ref.is_none_or(|name| !r.name.eq_ignore_ascii_case(name))) {
             for tree in model.roots() {
                 self.closure(tree)?.into_iter().for_each(|o| root(o.sha256, 0));
+            }
+        }
+        // Durable worker/attempt leases persisted by `StoreWriter` (`<root>/leases/*.json`)
+        // remain active GC roots even across daemon restarts (`tfs-316`).
+        for lease in super::writer_daemon::load_durable_leases(&self.root)?.into_values() {
+            for sha in lease.content_shas {
+                root(sha, 0);
+            }
+            for model_sha in lease.model_ids {
+                root(model_sha.clone(), 0);
+                if let Ok(meta) = fs::metadata(self.object_path(&model_sha)) {
+                    let obj = ObjectRef {
+                        sha256: model_sha,
+                        length: meta.len(),
+                    };
+                    if let Ok(closure) = self.closure(&obj) {
+                        closure.into_iter().for_each(|o| root(o.sha256, 0));
+                    }
+                }
             }
         }
         Ok(roots)

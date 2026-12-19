@@ -486,7 +486,7 @@ mod tests {
 
         // Verify exact key + shape bijection against `crates/tensorfs/families/minimax-h3.json`.
         let json_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tensorfs/families/minimax-h3.json");
+            .join("../../tensorfs-tools/families/minimax-h3.json");
         assert!(
             json_path.exists(),
             "expected minimax-h3.json at {}",

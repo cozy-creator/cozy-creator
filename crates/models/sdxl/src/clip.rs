@@ -1420,7 +1420,7 @@ mod tests {
     use super::*;
 
     fn load_sdxl_family_keys(component: &str) -> BTreeMap<String, Vec<u64>> {
-        let path = format!("{}/../../tensorfs/families/sdxl.json", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../../tensorfs-tools/families/sdxl.json", env!("CARGO_MANIFEST_DIR"));
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
         let spec: Value = serde_json::from_str(&raw).unwrap();
         let mut map = BTreeMap::new();

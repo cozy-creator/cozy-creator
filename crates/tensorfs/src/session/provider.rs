@@ -32,7 +32,8 @@ impl TokenProvider for Bearer {
     }
 }
 
-pub(super) struct NativeProvider(pub Arc<dyn TokenProvider>);
+#[doc(hidden)]
+pub struct NativeProvider(pub Arc<dyn TokenProvider>);
 
 fn request<'a>(native: &crate::fetch::token::Request<'a>) -> Request<'a> {
     Request {
@@ -68,7 +69,8 @@ fn native_error(error: Failure) -> crate::err::Refusal {
 /// Keep the public diagnostic verbatim across the private transport adapter.
 /// The shared legacy conversion supplies the family, but its presentation-only
 /// code prefix must not become part of a consumer's original callback detail.
-pub(super) fn from_native(error: crate::err::Refusal) -> Failure {
+#[doc(hidden)]
+pub fn from_native(error: crate::err::Refusal) -> Failure {
     let detail = error.detail.clone();
     Failure {
         detail,

@@ -32,8 +32,7 @@ use super::token::{s3_base, Request, TokenProvider};
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::{is_digest, model_name, Header, ObjectRef, Model, Tree};
 use crate::sha256::hex_digest;
-use crate::store::{self, Checkpoint, Store};
-use crate::writer::{Upload, Writer};
+use crate::store::Store;
 
 /// The most bytes a document or an answer may have.
 const DOCUMENT_BYTES: usize = 16 << 20;
@@ -360,7 +359,8 @@ impl Endpoint {
     }
 
     /// Whether the endpoint holds `object`.
-    pub(crate) async fn has(&self, object: &ObjectRef) -> Result<bool> {
+    #[doc(hidden)]
+    pub async fn has(&self, object: &ObjectRef) -> Result<bool> {
         match &self.at {
             At::Dir(..) => self.store()?.reuse(object).map_err(crate::store::Error::refusal),
             At::Http(base) => {
@@ -466,7 +466,8 @@ impl Endpoint {
 
     /// One authorized exchange at `key` under an HTTP endpoint (`None` for a directory): its
     /// status, headers and body. What the conformance suite checks servers with.
-    pub(crate) async fn raw(&self, method: &str, key: &str, headers: Vec<(String, String)>, body: Option<Bytes>) -> Result<Option<(u16, HeaderMap, Vec<u8>)>> {
+    #[doc(hidden)]
+    pub async fn raw(&self, method: &str, key: &str, headers: Vec<(String, String)>, body: Option<Bytes>) -> Result<Option<(u16, HeaderMap, Vec<u8>)>> {
         let At::Http(base) = &self.at else { return Ok(None) };
         let url = format!("{base}/{key}");
         let payload = body.as_ref().map(|b| hex_digest(b));
@@ -827,7 +828,7 @@ impl std::fmt::Debug for Stream {
 const IN_FLIGHT: usize = 4;
 
 impl Stream {
-    pub(crate) fn new(endpoint: Arc<Endpoint>, runtime: tokio::runtime::Handle) -> Stream {
+    pub fn new(endpoint: Arc<Endpoint>, runtime: tokio::runtime::Handle) -> Stream {
         Stream {
             endpoint,
             runtime,
@@ -847,7 +848,7 @@ impl Stream {
     }
 
     /// Queues an admitted object without copying its bytes into an upload buffer.
-    pub(crate) fn put_stored(&self, store: &Store, object: &ObjectRef) -> Result<()> {
+    pub fn put_stored(&self, store: &Store, object: &ObjectRef) -> Result<()> {
         if !self.sent.lock().unwrap().insert(object.clone()) {
             return Ok(());
         }
@@ -897,7 +898,7 @@ impl Stream {
 
     /// A writer's commit: its `header`, sent after what it cites, in lane `lane` beside `files`,
     /// recorded as one of model `name`'s commits: its tree.
-    pub(crate) fn commit(&self, name: &str, lane: &str, header: Vec<u8>, files: &BTreeMap<String, ObjectRef>) -> Result<(ObjectRef, Tree)> {
+    pub fn commit(&self, name: &str, lane: &str, header: Vec<u8>, files: &BTreeMap<String, ObjectRef>) -> Result<(ObjectRef, Tree)> {
         self.flush()?;
         let header = self.put(header)?;
         let tree = Tree::of(lane, header, files).map_err(|e| Refusal { code: Code::KEY_GRAMMAR, detail: e.to_string() })?;
@@ -992,36 +993,6 @@ fn refusal(reply: &Reply, what: &str) -> Refusal {
     let named = if named.is_empty() { String::new() } else { format!(" {named}") };
     let detail = if detail.is_null() { String::new() } else { format!(" {detail}") };
     Refusal { code, detail: format!("{what} {}: {}{named}: {message}{detail}", shown(&reply.url), reply.status) }
-}
-
-/// A streaming writer's upload: each object to `stream` as it seals, the commit into repo `name` in lane `lane`.
-#[derive(Debug)]
-struct Streamed {
-    stream: Arc<Stream>,
-    name: String,
-    lane: String,
-}
-
-impl Upload for Streamed {
-    fn sealed(&self, store: &Store, object: &ObjectRef) -> Result<()> {
-        self.stream.put_stored(store, object)
-    }
-
-    fn commit(&self, header: Vec<u8>, repo: &BTreeMap<String, ObjectRef>) -> Result<Tree> {
-        self.stream.commit(&self.name, &self.lane, header, repo).map(|(_, tree)| tree)
-    }
-}
-
-/// A writer of `store` whose objects go to `stream` as they seal and whose commit (the header with
-/// its repo files, in lane `lane`) becomes one of repo `name`'s there. The local checkpoint commits
-/// first and remains available when the upload fails. With `key`, it resumes.
-pub(crate) fn streaming_writer(store: &Store, stream: Arc<Stream>, name: &str, lane: &str, base: Option<&Checkpoint>, key: Option<&str>) -> store::Result<Writer> {
-    if !crate::format::label(lane) {
-        return Err(crate::format::Error::Invalid(format!("lane {lane:?} is not a label")).into());
-    }
-    let mut writer = crate::writer(store, base, key)?;
-    writer.uploading(Arc::new(Streamed { stream, name: name.to_owned(), lane: lane.to_owned() }));
-    Ok(writer)
 }
 
 /// Parses a local directory endpoint from either a `file://` URL or an absolute filesystem path

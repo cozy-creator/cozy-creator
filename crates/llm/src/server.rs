@@ -4910,7 +4910,7 @@ mod tests {
     #[test]
     fn load_map_release_round_trips_real_tensorfs_ggml_checkpoint() {
         use executor_api::{Binding, Level};
-        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs_tools::format::decode::ggml::Type as GgmlType;
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5172,7 +5172,7 @@ mod tests {
         use std::time::Duration;
 
         use executor_api::{Event, Kind};
-        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs_tools::format::decode::ggml::Type as GgmlType;
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
         };
@@ -5512,7 +5512,7 @@ mod tests {
     #[cfg(not(feature = "llama"))]
     #[test]
     fn cross_platform_ipc_encode_hidden_states_and_multimodal_generate() {
-        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs_tools::format::decode::ggml::Type as GgmlType;
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
         };
@@ -7136,7 +7136,7 @@ mod tests {
     #[test]
     fn qwen_vlm_ipc_ask_batched_caption_and_write_roundtrip() {
         use crate::engine::GenerationStats;
-        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs_tools::format::decode::ggml::Type as GgmlType;
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
         };

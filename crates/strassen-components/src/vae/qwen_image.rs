@@ -3759,7 +3759,7 @@ mod tests {
     #[test]
     fn manifest_bijection_238_tensors_matches_qwen_image_2_family_100_percent() {
         let (class_name, canonical) =
-            parse_family_vae_keys(include_str!("../../../tensorfs/families/qwen-image-2.json"));
+            parse_family_vae_keys(include_str!("../../../tensorfs-tools/families/qwen-image-2.json"));
         assert_eq!(class_name, "AutoencoderKLQwenImage21");
         assert_eq!(canonical.len(), QWEN2_EXPECTED_VAE_TENSORS);
 
@@ -3799,7 +3799,7 @@ mod tests {
     #[test]
     fn manifest_bijection_194_tensors_matches_krea_2_rgb_qwen_image_vae() {
         let (class_name, canonical) =
-            parse_family_vae_keys(include_str!("../../../tensorfs/families/krea-2.json"));
+            parse_family_vae_keys(include_str!("../../../tensorfs-tools/families/krea-2.json"));
         assert_eq!(class_name, "AutoencoderKLQwenImage");
         assert_eq!(canonical.len(), QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS);
 

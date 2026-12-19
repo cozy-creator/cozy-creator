@@ -1173,7 +1173,7 @@ impl Runs {
                 let read = publisher.store().read(&header).map_err(|e| e.to_string())
                     .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
                     .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
-                let cut = tensorfs::import::base::only(&read, &kept).map_err(|e| refused("model_components_refused", e.to_string()))?;
+                let cut = tensorfs_tools::import::base::only(&read, &kept).map_err(|e| refused("model_components_refused", e.to_string()))?;
                 let bytes = cut.to_cbor().map_err(|e| refused("model_components_refused", e.to_string()))?;
                 header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_components_refused", e.to_string()))?;
                 let from = if choice.source.is_empty() { choice.model.clone() } else { choice.source.clone() };
@@ -1187,7 +1187,7 @@ impl Runs {
                 }
                 // Its header and tree only: what the composition keeps stays the Hub's objects.
                 let on = self.present(actor, id, spec, base, true, observe, stoppable)?;
-                let record = tensorfs::import::base::Base {
+                let record = tensorfs_tools::import::base::Base {
                     model: base.model.clone(),
                     release: on.row["release"].as_str().unwrap_or_default().to_owned(),
                     lane: on.row["lane"].as_str().unwrap_or_default().to_owned(),
@@ -1213,17 +1213,17 @@ impl Runs {
                     ]);
                     let (own, theirs) = (read(&header)?, read(&on.header)?);
                     let source = row["checkpoint"].take();
-                    if tensorfs::family::Facts::of(&own).is_some_and(|facts| facts.lora) {
+                    if tensorfs_tools::family::Facts::of(&own).is_some_and(|facts| facts.lora) {
                         // A LoRA is never filled from its base: its base names the family its `adapter` record says
                         // its factors fit (xs-183), and nothing else of it changes.
-                        let family = tensorfs::family::family_of(&theirs).ok_or_else(|| {
+                        let family = tensorfs_tools::family::family_of(&theirs).ok_or_else(|| {
                             refused("model_compose_refused", format!("{} verifies as no family, so it names none for {}", base.model, choice.model))
                         })?;
-                        let adapters = tensorfs::family::unrecorded_adapters(&own, &family);
+                        let adapters = tensorfs_tools::family::unrecorded_adapters(&own, &family);
                         if adapters.is_empty() {
                             observe(&format!("{} records nothing new of {family}", choice.model), 0, 0);
                         } else {
-                            let complete = tensorfs::family::with_adapters(&own, &adapters).map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                            let complete = tensorfs_tools::family::with_adapters(&own, &adapters).map_err(|e| refused("model_compose_refused", e.to_string()))?;
                             let bytes = complete.to_cbor().map_err(|e| refused("model_compose_refused", e.to_string()))?;
                             header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_compose_refused", e.to_string()))?;
                             let shown: std::collections::BTreeMap<&String, String> =
@@ -1231,7 +1231,7 @@ impl Runs {
                             row["adapter"] = json!(shown);
                         }
                     } else {
-                        let made = tensorfs::import::base::inherit(&own, &header, &theirs, from)
+                        let made = tensorfs_tools::import::base::inherit(&own, &header, &theirs, from)
                             .map_err(|e| refused("model_compose_refused", format!("{} on {}: {e}", choice.model, base.model)))?;
                         match made {
                             Some((complete, took)) => {
@@ -1246,7 +1246,7 @@ impl Runs {
                     row["source_checkpoint"] = source;
                     row["checkpoint"] = json!(header.id());
                 } else {
-                    let composed = tensorfs::import::base::on_base(publisher.store(), &on.header, &header, names, &record)
+                    let composed = tensorfs_tools::import::base::on_base(publisher.store(), &on.header, &header, names, &record)
                         .map_err(|e| refused("model_compose_refused", e.to_string()))?;
                     row["base"] = on.row;
                     row["source_checkpoint"] = row["checkpoint"].take();
@@ -1275,7 +1275,7 @@ impl Runs {
                 let read = publisher.store().read(&header).map_err(|e| e.to_string())
                     .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
                     .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
-                let with = tensorfs::import::base::with_assets(&read, &added)
+                let with = tensorfs_tools::import::base::with_assets(&read, &added)
                     .map_err(|e| refused("model_add_invalid", e.to_string()))?;
                 let bytes = with.to_cbor().map_err(|e| refused("model_add_invalid", e.to_string()))?;
                 header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_add_invalid", e.to_string()))?;

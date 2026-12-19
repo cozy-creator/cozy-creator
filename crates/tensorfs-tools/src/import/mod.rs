@@ -1,0 +1,1489 @@
+//! Convert: sources become one canonical model in the D10 layout (normalize at ingest).
+//!
+//! 1. List and pin each source, and select what the model is built from (`remote`).
+//! 2. Land each remote member's header into `<tmp>/import/<id>/`, never the store: a large
+//!    safetensors file only its header (by range), every other member whole. Resumable, since
+//!    `<id>` is the pinned selection's digest, and locked (`<id>.lock`) while one convert uses
+//!    it. Local members are read where they are. Steps 3–4 and the family check read only these
+//!    headers and, by range, the few bytes they need, so a source that is refused is refused
+//!    before its bulk downloads.
+//! 3. Fold quantized carriers into encoded tensors, by their producer's declaration
+//!    (`carriers`). Recognize from safetensors headers alone: a built-in table claims a group
+//!    when its key set is the table's, and a table whose layout headers cannot tell only when the
+//!    file declares one of its producers (`engine`). A layout nothing recognizes is refused unless
+//!    the caller names [`engine::AS_IS`], which stores every group as it is.
+//! 4. Map every other file ([`layout`]): `model_index.json` becomes the pipeline, a component's
+//!    config its structured config, the other run files in its folder its assets; README,
+//!    LICENSE, images, code and docs stay repo files. A table's pinned reference supplies the
+//!    configs and tokenizers the source lacks (recorded as `filled`).
+//! 5. Check the planned model against its family ([`verify`], [`crate::family`]).
+//! 6. Land the rest of every member (the downloads resume from the headers), convert row by row
+//!    into the [`Sink`], then delete the tmp area. A mostly-BF16 component's stray F32 tensors are stored as BF16
+//!    unless its class's published rule keeps them ([`keep`]).
+//!
+//! A GGUF file is one component of its own (`gguf`).
+
+mod compose;
+pub mod base;
+pub(crate) mod carriers;
+pub(crate) mod engine;
+pub(crate) mod experts;
+pub mod gguf;
+mod keep;
+pub(crate) mod lora;
+pub(crate) mod order;
+pub mod remote;
+pub(crate) mod source;
+pub(crate) mod verify;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::err::{refuse, Code, Refusal, Result};
+use crate::format::{
+    ClassRef, Config, ConfigValue, Dtype, Encoding, Metadata, Pipeline, Value,
+    CONFIG_FILE,
+};
+use crate::store::Error;
+use crate::writer::{Data, PartData, Source, Writer};
+
+pub(crate) use engine::{tables, AS_IS};
+pub use engine::tables_digest;
+pub(crate) use order::constructor_order;
+pub use remote::Access;
+
+/// One stored part of an output tensor, `data` yielding exactly its bytes.
+pub(crate) struct Part<'a> {
+    /// `""` for a plain tensor's one part.
+    pub role: &'a str,
+    pub dtype: &'a Dtype,
+    pub shape: &'a [u64],
+    pub data: &'a mut dyn Read,
+}
+
+/// Where a convert's output goes: the writer, or anything that takes a D10 model.
+pub(crate) trait Sink {
+    /// The pipeline, each component's class, config and assets, and the repo files; before any
+    /// tensor.
+    fn begin(&mut self, layout: &Layout) -> Result<()>;
+    /// One tensor: plain (no encoding, one part) or encoded (its parts in order).
+    fn put(
+        &mut self,
+        component: &str,
+        key: &str,
+        dtype: &Dtype,
+        shape: &[u64],
+        encoding: Option<&Encoding>,
+        parts: Vec<Part>,
+    ) -> Result<()>;
+    /// Commits with the header's loading metadata ([`Imported::metadata`]), telling `progress`
+    /// the bytes it lays out ([`Writer::commit_with`]).
+    fn commit(&mut self, metadata: Metadata, progress: &dyn Fn(u64, u64)) -> Result<()>;
+}
+
+/// A convert writes through the writer; tensors an interrupted convert journaled are skipped.
+impl Sink for Writer {
+    fn begin(&mut self, layout: &Layout) -> Result<()> {
+        if let Some(p) = &layout.pipeline {
+            self.pipeline(p.class.clone(), p.config.clone());
+        }
+        for c in &layout.components {
+            let config_file = c.config_file.as_deref();
+            let mut w = (self.component(&c.name, c.class.clone(), c.config.clone(), config_file))
+                .map_err(Error::refusal)?;
+            for (name, bytes) in &c.assets {
+                w.asset(name, bytes).map_err(Error::refusal)?;
+            }
+        }
+        for (path, bytes) in &layout.files {
+            self.repo_file(path, bytes).map_err(Error::refusal)?;
+        }
+        Ok(())
+    }
+
+    fn put(
+        &mut self,
+        component: &str,
+        key: &str,
+        dtype: &Dtype,
+        shape: &[u64],
+        encoding: Option<&Encoding>,
+        parts: Vec<Part>,
+    ) -> Result<()> {
+        if self.has(component, key) {
+            return Ok(());
+        }
+        let mut parts = parts.into_iter().map(|p| PartData {
+            role: p.role.to_owned(),
+            dtype: p.dtype.clone(),
+            shape: p.shape.to_vec(),
+            data: Source::Read(p.data),
+        });
+        let data = match encoding {
+            Some(encoding) => Data::Encoded {
+                encoding: encoding.clone(),
+                parts: parts.collect(),
+            },
+            None => Data::Plain(parts.next().expect("a plain tensor's part").data),
+        };
+        (self.get(component).put(key, dtype, shape, data)).map_err(Error::refusal)
+    }
+
+    fn commit(&mut self, metadata: Metadata, progress: &dyn Fn(u64, u64)) -> Result<()> {
+        for (key, value) in metadata {
+            self.set_metadata(&key, value);
+        }
+        Writer::commit_with(self, progress).map(drop).map_err(Error::refusal)
+    }
+}
+
+/// What a component's folder held besides weights.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Folder {
+    pub name: String,
+    pub class: ClassRef,
+    pub config: Config,
+    /// The config's file name when it isn't `config.json`.
+    pub config_file: Option<String>,
+    /// Run files by path relative to the folder, byte-exact.
+    pub assets: BTreeMap<String, Vec<u8>>,
+}
+
+/// A source's non-weight files in the D10 layout.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Layout {
+    pub pipeline: Option<Pipeline>,
+    /// Header order: components with tensors in construction order, then the rest by name.
+    pub components: Vec<Folder>,
+    /// Model files by path, byte-exact; never inside the cozytensors.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// What `model_index.json` holds: the pipeline.
+pub(crate) const PIPELINE_FILE: &str = "model_index.json";
+/// A Diffusers modular pipeline's index: a repo file whose entries name component folders.
+pub(crate) const MODULAR_INDEX: &str = "modular_model_index.json";
+/// The component of a model without a pipeline, whose folder is the root.
+pub(crate) const ROOT_COMPONENT: &str = "model";
+/// A folder's config file: the first of these it holds.
+const CONFIGS: [&str; 5] = [
+    CONFIG_FILE,
+    "scheduler_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "tokenizer_config.json",
+];
+
+/// Header metadata: the pinned source (a list when there are several).
+pub(crate) const SOURCE: &str = "source";
+/// Header metadata: run data a pinned reference supplied, `{from, files, note}`.
+pub(crate) const FILLED: &str = "filled";
+/// Header metadata: how the source's layout was read ([`SourceFormat`]).
+pub(crate) const SOURCE_FORMAT: &str = "source_format";
+/// The header metadata key of each component's source safetensors `__metadata__`
+/// (`{component: {key: value}}`), which export writes back.
+pub(crate) const FILE_METADATA: &str = "safetensors_metadata";
+
+/// `__metadata__` keys that declare a quantized carrier, which the encodings now state.
+const DECLARATIONS: [&str; 2] = ["_quantization_metadata", "quantization_config"];
+
+/// How a source's layout was read: what converted it, and what chose that.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourceFormat {
+    /// What converted it, each table with the producer that let recognition choose it
+    /// (`h3.lora (musubi-tuner)`), `peft.lora`, `gguf.<arch>`; [`AS_IS`] when kept as it is;
+    /// none for the source's own Diffusers or Transformers layout.
+    pub formats: Vec<String>,
+    /// The format the caller named.
+    pub asked: Option<String>,
+    /// What detection alone finds, when the caller named something else.
+    pub detected: Option<String>,
+}
+
+impl SourceFormat {
+    /// The record a header's [`SOURCE_FORMAT`] metadata holds.
+    pub fn read(metadata: &Metadata) -> Option<SourceFormat> {
+        let Some(Value::Map(m)) = metadata.get(SOURCE_FORMAT) else { return None };
+        let text = |k: &str| match m.get(k) {
+            Some(Value::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let formats = match m.get("formats") {
+            Some(Value::List(l)) => l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+            _ => vec![],
+        };
+        Some(SourceFormat { formats, asked: text("asked"), detected: text("detected") })
+    }
+
+    fn value(&self) -> Value {
+        let mut m = BTreeMap::from([(
+            "formats".to_owned(),
+            Value::List(self.formats.iter().map(|f| Value::Str(f.clone())).collect()),
+        )]);
+        for (k, v) in [("asked", &self.asked), ("detected", &self.detected)] {
+            if let Some(v) = v {
+                m.insert(k.to_owned(), Value::Str(v.clone()));
+            }
+        }
+        Value::Map(m)
+    }
+}
+
+/// `detected h3.lora (musubi-tuner)`, `h3.lora, as asked`, or `detected sdxl.lora; using h3.lora
+/// as asked`.
+impl std::fmt::Display for SourceFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let formats = match self.formats.as_slice() {
+            [] => "its own Diffusers or Transformers layout".to_owned(),
+            some => some.join(", "),
+        };
+        match (&self.asked, &self.detected) {
+            (None, _) => write!(f, "detected {formats}"),
+            (Some(_), None) => write!(f, "{formats}, as asked"),
+            (Some(_), Some(detected)) => write!(f, "detected {detected}; using {formats} as asked"),
+        }
+    }
+}
+
+/// What a convert reports; the header's metadata comes from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Imported {
+    pub format: SourceFormat,
+    /// The pinned sources.
+    pub sources: Vec<String>,
+    /// Each pinned reference that supplied run data the source lacks, with the paths.
+    pub filled: Vec<(String, Vec<String>)>,
+    /// Each component's source safetensors `__metadata__` (LoRA training fields, `format`, …).
+    pub file_metadata: BTreeMap<String, BTreeMap<String, String>>,
+    /// The family it was verified as, if any.
+    pub family: Option<crate::family::Record>,
+    /// Each LoRA component's base, by the LoRA component.
+    pub adapters: BTreeMap<String, crate::family::Adapter>,
+    /// What the family check found, a line each.
+    pub notes: Vec<String>,
+    /// What no format read, kept with its keys as they are: why, source by source.
+    pub unread: Vec<String>,
+}
+
+impl Imported {
+    /// The header's loading metadata: `source`, `source_format`, `filled`, each component's
+    /// `__metadata__`, and the verified `family` and `adapter`s.
+    pub(crate) fn metadata(&self) -> Metadata {
+        let text = |s: &str| Value::Str(s.to_owned());
+        let texts = |l: &[String]| Value::List(l.iter().map(|s| text(s)).collect());
+        let one = |mut l: Vec<Value>| match l.len() {
+            1 => l.remove(0),
+            _ => Value::List(l),
+        };
+        let mut out = Metadata::new();
+        out.insert(
+            SOURCE.into(),
+            one(self.sources.iter().map(|s| text(s)).collect()),
+        );
+        out.insert(SOURCE_FORMAT.into(), self.format.value());
+        let filled = (self.filled.iter()).map(|(from, files)| {
+            Value::Map(BTreeMap::from([
+                ("from".to_owned(), text(from)),
+                ("files".to_owned(), texts(files)),
+                (
+                    "note".to_owned(),
+                    text("run data the source lacks, from a pinned reference"),
+                ),
+            ]))
+        });
+        if !self.filled.is_empty() {
+            out.insert(FILLED.into(), one(filled.collect()));
+        }
+        if !self.file_metadata.is_empty() {
+            let strings = |m: &BTreeMap<String, String>| {
+                Value::Map(m.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+            };
+            let by_component = (self.file_metadata.iter()).map(|(c, m)| (c.clone(), strings(m)));
+            out.insert(FILE_METADATA.into(), Value::Map(by_component.collect()));
+        }
+        // What the loader reads to say why a construction cannot use it.
+        if self.format.formats.iter().any(|f| f == AS_IS) {
+            out.insert("normalized".into(), Value::Bool(false));
+            out.insert("converters".into(), texts(&self.unread));
+        }
+        if let Some(family) = &self.family {
+            out.insert(crate::family::FAMILY.into(), family.value());
+        }
+        if !self.adapters.is_empty() {
+            out.insert(crate::family::ADAPTER.into(), crate::family::Adapter::value_all(&self.adapters));
+        }
+        out
+    }
+}
+
+/// One import: its sources, how to convert them, where to stage, and how to report and stop.
+pub struct Request<'a> {
+    pub sources: &'a [String],
+    /// The format to convert with ([`AS_IS`]: none); required for a table whose layout headers
+    /// cannot tell from another's when the source declares none of its producers. Absent: detected.
+    pub converter: Option<&'a str>,
+    /// The source's Diffusers weights variant (`fp16`), when a folder has several.
+    pub source_variant: Option<&'a str>,
+    /// The component a LoRA was trained on, as its uploader says (`--trained-on`).
+    pub trained_on: Option<&'a str>,
+    pub access: &'a Access,
+    /// The store's tmp directory.
+    pub tmp: &'a Path,
+    pub progress: &'a (dyn Fn(&str, u64, u64) + Sync),
+    /// Asked before members/tensors and while network work is pending. True stops before
+    /// finalization begins; an already-started commit cannot be undone.
+    pub stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+fn stopped(req: &Request) -> Result<()> {
+    remote::Scope::new(req.access, req.stop).check()
+}
+
+fn digest(parts: &[&str]) -> String {
+    crate::sha256::hex_digest(parts.join("\n").as_bytes())
+}
+
+/// Lands `members` under `area`: `(path, local file)` pairs.
+fn land(
+    members: &[remote::Member],
+    area: &Path,
+    req: &Request<'_>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let access = remote::Scope::new(req.access, req.stop);
+    let progress = req.progress;
+    let total = members.iter().filter_map(|m| m.length).sum();
+    let mut done = 0;
+    let mut out = Vec::new();
+    // Bytes are told as they land, at most once a tick: a large member is never silent.
+    let mut told = std::time::Instant::now();
+    for m in members {
+        access.check()?;
+        progress("downloading", done, total);
+        access.check()?;
+        let mut landed = |bytes| {
+            if told.elapsed() >= std::time::Duration::from_millis(250) {
+                told = std::time::Instant::now();
+                progress("downloading", done + bytes, total);
+            }
+        };
+        out.push((m.path.clone(), access.land(m, &area.join(&m.path), &mut landed)?));
+        done += m.length.unwrap_or(0);
+    }
+    progress("downloading", done, total);
+    access.check()?;
+    Ok(out)
+}
+
+/// A remote safetensors file larger than this lands only its header before the family check.
+const HEADER_FIRST: u64 = 64 << 20;
+
+fn header_first(m: &remote::Member) -> bool {
+    matches!(m.at, remote::At::Remote { .. })
+        && m.path.ends_with(".safetensors")
+        && m.length.is_some_and(|l| l > HEADER_FIRST)
+}
+
+/// Each member as the scan reads it, landed under `area`: a large remote safetensors file only
+/// its header (the prefix its download later resumes from, by range), every other member whole.
+fn heads(members: &[remote::Member], area: &Path, req: &Request<'_>) -> Result<Vec<source::Head>> {
+    let whole: Vec<remote::Member> = members.iter().filter(|m| !header_first(m)).cloned().collect();
+    let landed: BTreeMap<String, PathBuf> = land(&whole, area, req)?.into_iter().collect();
+    let mut out = Vec::new();
+    for (n, m) in members.iter().enumerate() {
+        stopped(req)?;
+        let remote = matches!(m.at, remote::At::Remote { .. }).then(|| m.clone());
+        let local = match landed.get(&m.path) {
+            Some(local) => local.clone(),
+            None => {
+                (req.progress)("reading headers", n as u64, members.len() as u64);
+                header_prefix(m, &area.join(&m.path), req)?
+            }
+        };
+        let length = match (header_first(m), m.length) {
+            (true, Some(length)) => length,
+            _ => std::fs::metadata(&local).map_err(|e| crate::err::classify_io(format!("read {}", local.display()), e))?.len(),
+        };
+        out.push(source::Head { path: m.path.clone(), local, length, remote });
+    }
+    Ok(out)
+}
+
+/// A remote safetensors file's first bytes at `dest`, through its header: what is there already
+/// is kept, the rest of the header read by range.
+fn header_prefix(m: &remote::Member, dest: &Path, req: &Request<'_>) -> Result<PathBuf> {
+    use std::io::Write as _;
+    let io = |e| crate::err::classify_io(format!("write {}", dest.display()), e);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dest).map_err(io)?;
+    let mut have = file.metadata().map_err(io)?.len();
+    let mut fetch = |to: u64, have: &mut u64| -> Result<()> {
+        if *have < to {
+            let bytes = remote::read_range(m, *have, to, req.access)?;
+            file.write_all(&bytes).map_err(io)?;
+            *have = to;
+        }
+        Ok(())
+    };
+    fetch(8, &mut have)?;
+    let mut prefix = [0u8; 8];
+    std::fs::File::open(dest).and_then(|mut f| f.read_exact(&mut prefix)).map_err(io)?;
+    let n = u64::from_le_bytes(prefix);
+    if n > 100 << 20 || m.length.is_some_and(|l| 8 + n > l) {
+        return refuse(Code::CARRIER_GEOMETRY, format!("{}: header length {n} outside the file", m.path));
+    }
+    fetch(8 + n, &mut have)?;
+    Ok(dest.to_path_buf())
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(f, _)| f)
+}
+
+fn name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, n)| n)
+}
+
+fn join(folder: &str, path: &str) -> String {
+    match folder {
+        "" => path.to_owned(),
+        f => format!("{f}/{path}"),
+    }
+}
+
+fn is_gguf(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".gguf")
+}
+
+/// Library versions by library, as configs record them.
+pub(crate) type Versions = BTreeMap<String, String>;
+
+/// Lands `docs` (a pinned reference's) and adds each at `into/<path>` where `files` has none;
+/// the paths added. Every library version a landed config records joins `versions`.
+fn fill(
+    docs: &[remote::Member],
+    into: &str,
+    area: &Path,
+    req: &Request,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    versions: &mut Versions,
+) -> Result<Vec<String>> {
+    let mut added = Vec::new();
+    for (path, local) in land(docs, area, req)? {
+        let path = join(into, &path);
+        let bytes = std::fs::read(&local)
+            .map_err(|e| crate::err::classify_io(format!("read {path}"), e))?;
+        if let Ok(config) = serde_json::from_slice::<Config>(&bytes) {
+            for (library, version) in recorded(&config) {
+                versions.entry(library).or_insert(version);
+            }
+        }
+        if !files.contains_key(&path) {
+            files.insert(path.clone(), bytes);
+            added.push(path);
+        }
+    }
+    Ok(added)
+}
+
+/// The configs, tokenizers and license at the root of the repository a GGUF names as its
+/// source, added in the GGUF's folder `into` where the source has none: the pinned reference
+/// and the paths added.
+fn gguf_documents(
+    reference: &str,
+    into: &str,
+    req: &Request,
+    area: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    versions: &mut Versions,
+) -> Result<(String, Vec<String>)> {
+    let listing = remote::Scope::new(req.access, req.stop).list(&remote::parse(reference)?)?;
+    let pin = listing.pinned.clone();
+    let read = |m: &remote::Member| remote::Scope::new(req.access, req.stop).read_small(m);
+    let docs: Vec<remote::Member> = remote::select(listing, None, remote::Files::Configs, &read)?
+        .into_iter()
+        .filter(|m| !remote::weights(&m.path) && folder(&m.path).is_empty())
+        .collect();
+    let added = fill(&docs, into, &area.join("gguf-reference"), req, files, versions)?;
+    Ok((pin, added))
+}
+
+/// The model's files: every non-weight file of the source, byte-exact at its path, except a
+/// converted folder's `config.json` (the foreign layout's, unless its table keeps it); each
+/// table's reference (its index, the produced components' configs and the asset folders) where
+/// the source has none; the tables' inline files. With each reference that filled some, and the
+/// paths, and the library versions the references record.
+type Documents = (BTreeMap<String, Vec<u8>>, Vec<(String, Vec<String>)>, Versions);
+
+fn documents(
+    set: &source::SourceSet,
+    recognized: &engine::Recognized,
+    planned: &[engine::Planned],
+    req: &Request,
+    area: &Path,
+) -> Result<Documents> {
+    let tables = tables();
+    let converted: Vec<&str> = (recognized.claims.iter())
+        .filter(|c| !tables[c.table].keep_config)
+        .map(|c| set.groups[c.group].folder.as_str())
+        .collect();
+    let raw: Vec<usize> = recognized
+        .tables
+        .iter()
+        .flat_map(|t| &tables[*t].components)
+        .flat_map(|c| &c.rows)
+        .filter_map(|r| match &r.source {
+            engine::Src::Raw(raw) => set.find_raw(&raw.sha256, raw.length).map(|(f, _)| f),
+            engine::Src::Key(_) => None,
+        })
+        .collect();
+    let mut files = BTreeMap::new();
+    for p in &set.plain {
+        let foreign = converted.contains(&folder(&p.path)) && name(&p.path) == CONFIG_FILE;
+        if !raw.contains(&p.file) && !foreign && !is_gguf(&p.path) {
+            files.insert(p.path.clone(), set.read_plain(p)?);
+        }
+    }
+    let produced: Vec<&str> = planned.iter().map(|p| p.component.as_str()).collect();
+    let (mut filled, mut versions) = (Vec::new(), Versions::new());
+    for t in &recognized.tables {
+        let table = &tables[*t];
+        if let Some(reference) = &table.reference {
+            let listing =
+                remote::Scope::new(req.access, req.stop).list(&remote::parse(reference)?)?;
+            let pin = listing.pinned.clone();
+            let read = |m: &remote::Member| remote::Scope::new(req.access, req.stop).read_small(m);
+            let selected = remote::select(listing, None, remote::Files::Configs, &read)?;
+            let weighted: Vec<&str> = selected
+                .iter()
+                .filter(|m| remote::weights(&m.path))
+                .map(|m| folder(&m.path))
+                .collect();
+            let docs: Vec<remote::Member> = selected
+                .iter()
+                .filter(|m| {
+                    let f = folder(&m.path);
+                    !remote::weights(&m.path)
+                        && (f.is_empty() || produced.contains(&f) || !weighted.contains(&f))
+                })
+                .cloned()
+                .collect();
+            let added = fill(&docs, "", &area.join("reference"), req, &mut files, &mut versions)?;
+            if !added.is_empty() {
+                filled.push((pin, added));
+            }
+        }
+        for (path, doc) in &table.files {
+            files.insert(path.clone(), serde_json::to_vec(doc).expect("a JSON value"));
+        }
+    }
+    for c in &recognized.claims {
+        let Some(field) = &tables[c.table].components[c.component].config_from else { continue };
+        let group = &set.groups[c.group];
+        let path = format!("{}/{CONFIG_FILE}", c.name);
+        let Some(text) = group.metadata.get(field) else {
+            return refuse(Code::MISSING_FIELD, format!("{}: no `{field}` in its metadata, which holds {}'s config", group.label(), c.name));
+        };
+        parse_config(&path, text.as_bytes())?;
+        files.insert(path, text.as_bytes().to_vec());
+    }
+    Ok((files, filled, versions))
+}
+
+/// Maps a source's non-weight `files` to D10 for the components `tensored` (in construction
+/// order):
+/// - `model_index.json` is the pipeline: class `diffusers` `_class_name`, config the parsed JSON.
+///   Each entry `name: [library, Class]` is a component in folder `name`, tensors or not
+///   (schedulers, tokenizers, processors), of that library and class as written; a component
+///   it names no class for has the unknown class.
+/// - Without one, a Diffusers modular pipeline's [`MODULAR_INDEX`] (a repo file) names its
+///   component folders the same way, tensors or not.
+/// - Without either, a component named [`ROOT_COMPONENT`] owns the root (a Transformers folder,
+///   or a root config beside other components: the model's own config).
+/// - Without a pipeline, a component's class is its config's ([`config_class`]).
+/// - A pair's library is its package for a dotted module path, and `diffusers` for a Diffusers
+///   pipeline module (`stable_diffusion`) ([`class_of`]). A class's version is its own config's
+///   for its library (`_diffusers_version`, `transformers_version`), else one another config of
+///   the model records for that library, else `reference`'s (the converter's pinned reference
+///   configs), else `""`.
+/// - In a component's folder, the first of [`CONFIGS`] is its config, and the other run files
+///   ([`run_data`]) its assets.
+/// - Every other file is a repo file. A component with no tensors, config or assets is none.
+pub(crate) fn layout(
+    mut files: BTreeMap<String, Vec<u8>>,
+    tensored: &[String],
+    reference: &Versions,
+) -> Result<Layout> {
+    let mut pipeline = match files.remove(PIPELINE_FILE) {
+        Some(bytes) => {
+            let config = parse_config(PIPELINE_FILE, &bytes)?;
+            let class = (config.get("_class_name").and_then(ConfigValue::as_str))
+                .map_or_else(ClassRef::default, |c| ClassRef::new("diffusers", "", c));
+            Some(Pipeline { class, config })
+        }
+        None => None,
+    };
+    let listed: BTreeMap<String, ClassRef> = (pipeline.iter())
+        .flat_map(|p| &p.config)
+        .filter(|(name, _)| !name.starts_with('_'))
+        .filter_map(|(name, row)| match row.as_array()?.as_slice() {
+            [library, class, ..] => Some((
+                name.clone(),
+                ClassRef::new(library.as_str()?, "", class.as_str()?),
+            )),
+            _ => None,
+        })
+        .collect();
+    let modular = match (&pipeline, files.get(MODULAR_INDEX)) {
+        (None, Some(bytes)) => remote::index_folders(bytes)?,
+        _ => Vec::new(),
+    };
+    let mut names = tensored.to_vec();
+    let rest: BTreeSet<&String> = listed.keys().chain(&modular).filter(|n| !tensored.contains(n)).collect();
+    names.extend(rest.into_iter().cloned());
+    let root_config = !files.contains_key(MODULAR_INDEX) && CONFIGS.iter().any(|c| files.contains_key(*c));
+    let root_data = files.keys().any(|p| run_data(p) && !names.iter().any(|n| p.starts_with(&format!("{n}/"))));
+    let root = (names.is_empty() || names.iter().any(|n| n == ROOT_COMPONENT) || root_config || root_data)
+        && !files.keys().any(|p| p.starts_with("model/"));
+    if root && !names.iter().any(|n| n == ROOT_COMPONENT) {
+        names.push(ROOT_COMPONENT.into());
+    }
+    let mut components = Vec::new();
+    let owners = names.clone();
+    for name in names {
+        let at = if root && name == ROOT_COMPONENT {
+            ""
+        } else {
+            name.as_str()
+        };
+        let inside = |p: &str| match at {
+            "" => Some(p.to_owned()).filter(|p| !owners.iter().any(|other| other != ROOT_COMPONENT && p.starts_with(&format!("{other}/")))),
+            f => (p.strip_prefix(f)?.strip_prefix('/')).map(str::to_owned),
+        };
+        let mine: Vec<(String, String)> = (files.keys())
+            .filter_map(|p| Some((p.clone(), inside(p)?)))
+            .filter(|(_, rel)| run_data(rel))
+            .collect();
+        let mut assets: BTreeMap<String, Vec<u8>> = (mine.into_iter())
+            .map(|(path, rel)| (rel, files.remove(&path).expect("listed")))
+            .collect();
+        let file = CONFIGS.iter().find(|c| assets.contains_key(**c));
+        let config = match file {
+            Some(f) => parse_config(&join(at, f), &assets.remove(*f).expect("found"))?,
+            None => Config::new(),
+        };
+        if file.is_none() && assets.is_empty() && !tensored.contains(&name) {
+            continue;
+        }
+        let class = match (&pipeline, file) {
+            (Some(_), _) => listed.get(&name).cloned().unwrap_or_default(),
+            (None, Some(f)) => config_class(f, &config),
+            (None, None) => ClassRef::default(),
+        };
+        components.push(Folder {
+            class,
+            name,
+            config,
+            config_file: file.filter(|f| **f != CONFIG_FILE).map(|f| f.to_string()),
+            assets,
+        });
+    }
+    let mut versions = Versions::new();
+    let configs = pipeline.iter().map(|p| &p.config).chain(components.iter().map(|c| &c.config));
+    for (library, version) in configs.flat_map(recorded).chain(reference.clone()) {
+        versions.entry(library).or_insert(version);
+    }
+    let pipeline_read = pipeline.is_some();
+    let classes = (pipeline.iter_mut().map(|p| (&mut p.class, &p.config)))
+        .chain(components.iter_mut().map(|c| (&mut c.class, &c.config)));
+    for (class, config) in classes.filter(|(class, _)| !class.is_unknown()) {
+        let model = class_of(&class.library, &class.name, &versions, pipeline_read);
+        let mut own = recorded(config).filter(|(library, _)| *library == model.library);
+        let version = own.next().map_or(model.version, |(_, version)| version);
+        *class = ClassRef { version, ..model };
+    }
+    Ok(Layout {
+        pipeline,
+        components,
+        files,
+    })
+}
+
+/// A class from its library and name, at the version `versions` (the model's: its configs'
+/// records, then the converter reference's) holds for that library, else `""`. An empty library
+/// is the unknown class.
+///
+/// Only a Diffusers `model_index.json` pair (`model_index`) is reinterpreted: a dotted module
+/// path is its top-level package (`minimax_h3.pipeline` is `minimax_h3`), and a library that is
+/// not installed (`diffusers`, `transformers`, or one `versions` holds) is a Diffusers pipeline
+/// module (`stable_diffusion`, `kandinsky`), so `diffusers`. Any other source keeps its library
+/// as written: an unknown library never becomes `diffusers`.
+pub(crate) fn class_of(library: &str, name: &str, versions: &Versions, model_index: bool) -> ClassRef {
+    let installed = matches!(library, "diffusers" | "transformers") || versions.contains_key(library);
+    let library = match (model_index, library.split_once('.')) {
+        _ if library.is_empty() => return ClassRef::default(),
+        (true, Some((package, _))) => package,
+        (true, None) if !installed => "diffusers",
+        _ => library,
+    };
+    ClassRef::new(library, versions.get(library).map_or("", String::as_str), name)
+}
+
+/// The library versions a config records: `_<library>_version` or `<library>_version` keys
+/// (`_diffusers_version`, `transformers_version`).
+fn recorded(config: &Config) -> impl Iterator<Item = (String, String)> + '_ {
+    config.iter().filter_map(|(key, value)| {
+        let library = key.strip_suffix("_version")?;
+        let library = library.strip_prefix('_').unwrap_or(library);
+        Some((library.to_owned(), value.as_str()?.to_owned())).filter(|(l, v)| !l.is_empty() && !v.is_empty())
+    })
+}
+
+/// The lane an import is labelled: its main dtype or scheme by stored bytes (`bf16`,
+/// `fp8.rowwise`), `files` when it has no tensors.
+pub(crate) fn main_lane<'a>(
+    tensors: impl Iterator<Item = (&'a Dtype, Option<&'a Encoding>, u64)>,
+) -> String {
+    let mut bytes: BTreeMap<String, u64> = BTreeMap::new();
+    for (dtype, encoding, n) in tensors {
+        let name = encoding.map_or_else(|| dtype.name().to_ascii_lowercase(), |e| e.scheme.clone());
+        *bytes.entry(name).or_default() += n;
+    }
+    (bytes.into_iter().max_by_key(|(_, n)| *n)).map_or_else(|| "files".to_owned(), |(name, _)| name)
+}
+
+/// Run data: a file a component loads or runs with (tokenizers and their vocabularies,
+/// generation and preprocessor configs, chat templates). Docs, code and images are not.
+fn run_data(path: &str) -> bool {
+    let lower = name(path).to_ascii_lowercase();
+    let doc = ["readme", "license", "licence", "notice", "copying"];
+    !doc.iter().any(|d| lower.starts_with(d))
+        && ![PIPELINE_FILE, MODULAR_INDEX].contains(&lower.as_str())
+        && !lower.starts_with('.')
+        && ![".md", ".rst", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".mp3", ".wav",
+            ".py", ".pyc", ".so", ".dll", ".dylib", ".sh", ".js", ".ts", ".html", ".css"]
+            .iter()
+            .any(|e| lower.ends_with(e))
+}
+
+/// A source collection is not a model identity. Shards already form one group; multiple
+/// groups need a pipeline's explicit component relationship, or one model table that lays
+/// out every group as its components (RelayVSR's two files), and independent adapters need
+/// an individual selection even when their architectures and tensor keys are identical.
+fn one_model(set: &source::SourceSet, recognized: &engine::Recognized, tables: &[engine::Table]) -> Result<()> {
+    if set.groups.len() <= 1 { return Ok(()) }
+    if let ([table], []) = (recognized.tables.as_slice(), recognized.unclaimed.as_slice()) {
+        if tables[*table].lora.is_none() { return Ok(()) }
+    }
+    let labels = || set.groups.iter().map(source::Group::label).collect::<Vec<_>>().join(", ");
+    let adapters = set.groups.iter().filter(|g| g.tensors.keys().any(|key|
+        lora::peft_key(key).is_some_and(|key| key.contains(".lora_A")) || key.contains(".lora_down"))).count();
+    let indexes: Vec<_> = set.plain.iter().filter(|p| [PIPELINE_FILE, MODULAR_INDEX].contains(&name(&p.path))).collect();
+    let mut relationship = false;
+    for index in indexes {
+        let folders = remote::index_folders(&set.read_plain(index)?)?;
+        let base = folder(&index.path);
+        let mut seen = BTreeSet::new();
+        if set.groups.iter().all(|g| {
+            let relative = if base.is_empty() { Some(g.folder.as_str()) } else { g.folder.strip_prefix(&format!("{base}/")) };
+            relative.is_some_and(|relative| folders.iter().any(|f| f == relative)) && seen.insert(&g.folder)
+        }) {
+            relationship = true;
+            break;
+        }
+    }
+    if adapters > 1 || !relationship {
+        return refuse(Code::MISSING_FIELD, format!(
+            "source has multiple model selections: {}. Select one weight file or indexed checkpoint by its path; independent models and LoRAs need separate destination models", labels()));
+    }
+    Ok(())
+}
+
+/// A config file as structured JSON: floats and `null` kept.
+fn parse_config(path: &str, bytes: &[u8]) -> Result<Config> {
+    serde_json::from_slice(bytes).map_err(|e| Refusal {
+        code: Code::MALFORMED_JSON,
+        detail: format!("{path}: {e}"),
+    })
+}
+
+/// A component's class without a pipeline, from its config file: Transformers'
+/// `architectures[0]`, Diffusers' `_class_name`, a tokenizer config's `tokenizer_class`; the
+/// unknown class when it names none. [`layout`] adds the version.
+fn config_class(file: &str, config: &Config) -> ClassRef {
+    let text = |key: &str| config.get(key).and_then(ConfigValue::as_str);
+    let first = (config.get("architectures").and_then(ConfigValue::as_array))
+        .and_then(|a| a.first()?.as_str());
+    match (first, text("_class_name"), text("tokenizer_class")) {
+        (Some(c), _, _) => ClassRef::new("transformers", "", c),
+        (_, Some(c), _) => ClassRef::new("diffusers", "", c),
+        (_, _, Some(c)) if file == "tokenizer_config.json" => ClassRef::new("transformers", "", c),
+        _ => ClassRef::default(),
+    }
+}
+
+/// Imports `req` into a committed cozytensors in `store`: (its header, the source's repo files). With
+/// `key`, an interrupted import resumes: the tensors its journal holds are not converted again.
+pub fn into_store(store: &crate::store::Store, req: &Request, key: Option<&str>) -> Result<(crate::format::ObjectRef, std::collections::BTreeMap<String, crate::format::ObjectRef>)> {
+    if req.sources.len() != 1 && req.sources.iter().any(|s| s.split(['?', '#']).next().is_some_and(|s| s.ends_with(".cozytensors"))) {
+        return refuse(Code::MISSING_FIELD, "select exactly one native .cozytensors checkpoint; combining native artifacts requires an explicit composition");
+    }
+    if let [source] = req.sources {
+        let spec = remote::parse(source)?;
+        let native = match &spec {
+            remote::Spec::Local(path) => path.is_file() && path.extension().is_some_and(|e| e == "cozytensors"),
+            remote::Spec::Hf { path, .. } => path.ends_with(".cozytensors"),
+            remote::Spec::Url(url) => url.split(['?', '#']).next().is_some_and(|p| p.ends_with(".cozytensors")),
+            _ => false,
+        };
+        if native {
+            if req.converter.is_some() || req.source_variant.is_some() || req.trained_on.is_some() {
+                return refuse(Code::MISSING_FIELD, "a native .cozytensors checkpoint is admitted unchanged; converter, source variant and trained-on options do not apply");
+            }
+            let access = remote::Scope::new(req.access, req.stop);
+            access.check()?;
+            let (path, downloaded, _lock) = match &spec {
+                remote::Spec::Local(path) => (path.clone(), false, None),
+                _ => {
+                    let listing = access.list(&spec)?;
+                    let mut selected = listing.members.iter().filter(|m| m.path.ends_with(".cozytensors") && (listing.root.is_empty() || listing.root == m.path));
+                    let Some(member) = selected.next().filter(|_| selected.next().is_none()) else {
+                        return refuse(Code::MISSING_FIELD, "select one complete .cozytensors file by its source path");
+                    };
+                    let dest = req.tmp.join("checkpoint-files").join(format!("{}.cozytensors", digest(&[&listing.pinned, &member.path])));
+                    std::fs::create_dir_all(dest.parent().expect("staging directory")).map_err(|e| crate::err::classify_io("create native checkpoint staging", e))?;
+                    let lock = platform::lock::LockFile::new(dest.with_extension("lock")).lock(platform::lock::Kind::Exclusive)
+                        .map_err(|e| crate::err::classify_io("lock native checkpoint staging", std::io::Error::other(e.to_string())))?;
+                    let mut progress = |done| (req.progress)("downloading checkpoint", done, member.length.unwrap_or(0));
+                    (access.land(member, &dest, &mut progress)?, true, Some(lock))
+                }
+            };
+            let tree = store.admit_file(&path, "model").map_err(Error::refusal)?;
+            access.check()?;
+            let header = store.tree(&tree).map_err(Error::refusal)?.header().map_err(|e| Error::Format(e).refusal())?.1.clone();
+            if downloaded { std::fs::remove_file(&path).map_err(|e| crate::err::classify_io("remove native checkpoint staging", e))?; }
+            return Ok((header, BTreeMap::new()));
+        }
+    }
+    let mut writer = crate::writer_for_store(store, None, key).map_err(crate::store::Error::refusal)?;
+    convert(req, &mut writer)?;
+    let header = writer.committed().cloned().expect("an import commits");
+    Ok((header, writer.repo_files().clone()))
+}
+
+pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
+    let progress = req.progress;
+    stopped(req)?;
+    progress("resolving", 0, 0);
+    stopped(req)?;
+    let mut pinned = Vec::new();
+    let mut members: Vec<remote::Member> = Vec::new();
+    for raw in req.sources {
+        let listing = remote::Scope::new(req.access, req.stop).list(&remote::parse(raw)?)?;
+        pinned.push(listing.pinned.clone());
+        let read = |m: &remote::Member| remote::Scope::new(req.access, req.stop).read_small(m);
+        let ggufs: Vec<String> = (listing.members.iter()).map(|m| m.path.clone()).filter(|p| is_gguf(p)).collect();
+        // One model's folder deeper in its repository is its component, named by its last part (`models/image_encoder`
+        // is `image_encoder`, as a top folder `vae` is `vae`); a file is its folder's.
+        let above = format!("{}/", folder(if listing.exact { folder(&listing.root) } else { listing.root.as_str() }));
+        let mut selected = remote::select(listing, req.source_variant, remote::Files::All, &read)?;
+        if let (true, Some(taken)) = (ggufs.len() > 1, selected.iter().find(|m| is_gguf(&m.path))) {
+            let others = ggufs.iter().filter(|p| **p != taken.path).map(String::as_str).collect::<Vec<_>>().join(", ");
+            progress(&format!("warning: {} GGUF files: taking {}. Name another by its path to take it instead: {others}", ggufs.len(), taken.path), 0, 0);
+        }
+        for m in &mut selected {
+            m.path = m.path.strip_prefix(above.as_str()).unwrap_or(&m.path).to_owned();
+        }
+        for m in selected {
+            match members.iter().find(|o| o.path == m.path) {
+                None => members.push(m),
+                Some(o) if o.sha256.is_some() && o.sha256 == m.sha256 => {}
+                Some(_) if remote::weights(&m.path) => {
+                    return refuse(
+                        Code::DUPLICATE_KEY,
+                        format!("two sources both hold {} with other bytes", m.path),
+                    );
+                }
+                Some(_) => progress(&format!("warning: two sources both hold {}: keeping the first", m.path), 0, 0),
+            }
+        }
+    }
+    let id = digest(&[
+        &pinned.join("\n"),
+        req.source_variant.unwrap_or(""),
+        req.converter.unwrap_or(""),
+    ]);
+    let area = req.tmp.join("import").join(&id[..32]);
+    std::fs::create_dir_all(req.tmp.join("import"))
+        .map_err(|e| crate::err::classify_io("create the import area", e))?;
+    // One convert of a selection at a time: the kernel's lock, released when this ends.
+    let _area = platform::lock::LockFile::new(area.with_extension("lock"))
+        .lock(platform::lock::Kind::Exclusive)
+        .map_err(|e| {
+            crate::err::classify_io("lock the import area", std::io::Error::other(e.to_string()))
+        })?;
+    stopped(req)?;
+    let heads = heads(&members, &area.join("source"), req)?;
+    stopped(req)?;
+    let mut set = source::SourceSet::scan(&heads)?;
+    set.access = Some(req.access.clone());
+    // What folding and normalizing read of a file only its header is here holds: small integer
+    // tensors (markers, stated shapes) and scalars (LoRA alphas).
+    let small = |t: &source::Tensor| t.len <= 64 << 10;
+    let read = |t: &source::Tensor| t.shape.is_empty() || matches!(t.dtype, Dtype::U8 | Dtype::I32 | Dtype::I64);
+    set.read_ahead(|_, t| small(t) && read(t))?;
+    let as_is = req.converter == Some(AS_IS);
+    // Transformers' stacked experts, one tensor per expert (`experts`), before any table reads the keys.
+    let mut split = false;
+    if !as_is {
+        carriers::fold(&mut set)?;
+        let experts = experts::split(&mut set)?;
+        if let Some(warning) = experts.warning() {
+            progress(&warning, 0, 0);
+        }
+        split = experts.any;
+    }
+
+    let tables = tables();
+    let recognized = engine::recognize(&set, tables, req.converter)?;
+    one_model(&set, &recognized, tables)?;
+    // What detection alone finds, to tell a caller who named something else.
+    let detected = req.converter.and_then(|asked| {
+        let found = engine::recognize(&set, tables, None).ok()?;
+        let names: Vec<&str> = found.tables.iter().map(|t| tables[*t].name.as_str()).collect();
+        (!names.is_empty() && names != [asked]).then(|| found.formats(tables).join(", "))
+    });
+    let mut formats = match as_is {
+        true => vec![AS_IS.to_owned()],
+        false => recognized.formats(tables),
+    };
+    formats.extend(split.then(|| experts::FORMAT.to_owned()));
+    // The source's own Diffusers or Transformers layout is canonical by definition.
+    let canonical = set.plain.iter().any(|p| {
+        let (folder, name) = p.path.rsplit_once('/').unwrap_or(("", &p.path));
+        name.ends_with(PIPELINE_FILE)
+            || (name == CONFIG_FILE && set.groups.iter().any(|g| g.folder == folder))
+    });
+
+    let ggufs: Vec<&source::Plain> = set.plain.iter().filter(|p| is_gguf(&p.path)).collect();
+    let component = |f: &str, stem: &str| {
+        let groups = set.groups.iter().filter(|o| o.folder == f).count();
+        let shared = groups + ggufs.iter().filter(|p| folder(&p.path) == f).count() > 1;
+        match (f, shared) {
+            ("", false) => ROOT_COMPONENT.to_string(),
+            ("", true) => stem.to_owned(),
+            (f, false) => f.to_string(),
+            (f, true) => format!("{f}/{stem}"),
+        }
+    };
+    let identity = |g: &source::Group| component(&g.folder, &g.stem);
+    let mut ignored = Vec::new();
+    let mut planned = engine::plan(&set, tables, &recognized, &identity, &mut ignored)?;
+    let (mut files, mut filled, mut versions) = documents(&set, &recognized, &planned, req, &area)?;
+    let sources: BTreeMap<String, &source::Group> = (recognized.claims.iter())
+        .map(|c| (c.name.clone(), &set.groups[c.group]))
+        .chain((recognized.unclaimed.iter()).map(|g| (identity(&set.groups[*g]), &set.groups[*g])))
+        .collect();
+    let mut adapters = match as_is {
+        true => BTreeMap::new(),
+        false => {
+            let mut tabled: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for c in &recognized.claims {
+                let carried = &tables[c.table].components[c.component].modules_to_save;
+                tabled.entry(c.name.clone()).or_default().extend(carried.iter().cloned());
+            }
+            lora::normalize(&mut planned, &sources, &tabled, &mut files, &set)?
+        }
+    };
+    // An adapter nothing can apply is refused, never stored for nothing: another LyCORIS kind, or kohya's
+    // flattened names no table maps.
+    for g in recognized.unclaimed.iter().filter(|_| !as_is) {
+        let group = &set.groups[*g];
+        if let Some(why) = lora::unusable(group) {
+            let near = engine::closest(group, tables);
+            let near = if near.is_empty() { String::new() } else { format!("; nearest {}", near.join(", ")) };
+            return refuse(Code::ADAPTER_TARGET_UNSUPPORTED, format!(
+                "{}: {why}{near}. Keep it unconverted (--source-format {AS_IS}) only for code that reads it raw",
+                group.label()));
+        }
+    }
+    // A PEFT adapter's keys are its base model's module names: canonical once unwrapped.
+    let peft = |g: &usize| adapters.get(&identity(&set.groups[*g])).is_some_and(|a| a.stated);
+    if !as_is && recognized.unclaimed.iter().any(peft) {
+        formats.push("peft.lora".into());
+    }
+    // What no format reads: a layout the runtime cannot use.
+    let mut unknown: Vec<String> = Vec::new();
+    if !canonical {
+        for g in recognized.unclaimed.iter().filter(|g| !peft(g)) {
+            let group = &set.groups[*g];
+            unknown.push(match engine::closest(group, tables).as_slice() {
+                [] => format!("{}: no format knows any of its keys", group.label()),
+                near => format!("{}: nearest {}", group.label(), near.join(", ")),
+            });
+        }
+    }
+    let mut ggufs_planned = Vec::new();
+    for p in &ggufs {
+        let file = name(&p.path);
+        let component = component(folder(&p.path), &file[..file.len() - ".gguf".len()]);
+        let local = &set.files[p.file];
+        let opened = File::open(local)
+            .map_err(|e| crate::err::classify_io(format!("open {}", local.display()), e))?;
+        let plan = gguf::plan(&gguf::read(&opened)?, &component)?;
+        if !plan.normalized {
+            let arch = plan.arch.as_deref().unwrap_or("no stated architecture");
+            unknown.push(format!("{}: GGUF of {arch}, whose names no table maps", p.path));
+        }
+        formats.extend(plan.arch.as_ref().map(|a| format!("gguf.{a}")));
+        let record = serde_json::to_vec(&plan.meta).expect("the record serializes");
+        files.insert(format!("{}.json", p.path), record);
+        if let Some(reference) = &plan.reference {
+            let into = folder(&p.path);
+            let (pin, added) = gguf_documents(reference, into, req, &area, &mut files, &mut versions)?;
+            filled.extend((!added.is_empty()).then_some((pin, added)));
+        }
+        ggufs_planned.push((p.file, component, plan));
+    }
+    // Paul, 09-28: a layout no format reads is stored as it is, never refused here. A package that
+    // reads its keys raw can use it; one that cannot says so when it loads.
+    if !unknown.is_empty() && !as_is {
+        let built_in: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+        progress(
+            &format!(
+                "warning: no format reads this layout, so its keys are kept as they are, and only code that \
+                 reads them raw can use it: {}. Name a format to see what the source lacks (--source-format \
+                 <format>; built in: {})",
+                unknown.join("; "),
+                built_in.join(", ")
+            ),
+            0,
+            0,
+        );
+        formats.push(AS_IS.to_owned());
+    }
+    let mut tensored: Vec<String> = Vec::new();
+    let names = (planned.iter().map(|p| &p.component)).chain(ggufs_planned.iter().map(|g| &g.1));
+    for name in names {
+        if !tensored.contains(name) {
+            tensored.push(name.clone());
+        }
+    }
+    stopped(req)?;
+    let mut layout = layout(files, &tensored, &versions)?;
+    for folder in &mut layout.components {
+        if let Some(adapter) = adapters.remove(&folder.name) {
+            (folder.config, folder.config_file) = (adapter.config, Some(lora::ADAPTER_CONFIG.into()));
+        }
+    }
+    progress("checking its family", 0, 0);
+    let checked = match as_is {
+        true => verify::Checked::default(),
+        false => verify::check(&mut verify::Input {
+            set: &set,
+            tables,
+            recognized: &recognized,
+            planned: &mut planned,
+            layout: &layout,
+            sources: &sources,
+            gguf: !ggufs_planned.is_empty(),
+            trained_on: req.trained_on,
+            pinned: &pinned,
+        })?,
+    };
+    set.forget_read_ahead();
+    // What it was verified as, for the run's record.
+    for note in &checked.notes {
+        progress(&format!("family: {note}"), 0, 0);
+    }
+    for note in &ignored {
+        progress(note, 0, 0);
+    }
+    // A mostly-BF16 component's stray F32 as BF16, unless its class's published rule keeps it (`keep`).
+    if let Some(note) = (!as_is).then(|| keep::narrow(&mut planned, &layout.components)).flatten() {
+        progress(&note, 0, 0);
+    }
+    stopped(req)?;
+    // Nothing refused: the bulk lands, each download resuming from its header.
+    let rest: Vec<remote::Member> = members.iter().filter(|m| header_first(m)).cloned().collect();
+    land(&rest, &area.join("source"), req)?;
+    stopped(req)?;
+    sink.begin(&layout)?;
+    let opened: Vec<File> = set
+        .files
+        .iter()
+        .map(|f| {
+            File::open(f).map_err(|e| crate::err::classify_io(format!("open {}", f.display()), e))
+        })
+        .collect::<Result<_>>()?;
+    let gguf_tensors: usize = ggufs_planned.iter().map(|(_, _, p)| p.tensors.len()).sum();
+    let total = (planned.len() + gguf_tensors) as u64;
+    for (n, p) in planned.iter().enumerate() {
+        stopped(req)?;
+        progress("converting", n as u64, total);
+        stopped(req)?;
+        let what = format!("{}/{}", p.component, p.key);
+        let mut readers = (p.parts.iter())
+            .map(|part| {
+                engine::TensorReader::new(&opened[part.read.file], &part.read, what.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let parts = (p.parts.iter().zip(&mut readers))
+            .map(|(part, reader)| Part {
+                role: &part.role,
+                dtype: &part.dtype,
+                shape: &part.shape,
+                data: reader,
+            })
+            .collect();
+        stopped(req)?;
+        sink.put(
+            &p.component,
+            &p.key,
+            &p.dtype,
+            &p.shape,
+            p.encoding.as_ref(),
+            parts,
+        )?;
+    }
+    let mut n = planned.len() as u64;
+    for (file, component, plan) in &ggufs_planned {
+        for o in &plan.tensors {
+            stopped(req)?;
+            progress("converting", n, total);
+            n += 1;
+            let mut readers: Vec<gguf::Ranges> = (o.parts.iter())
+                .map(|part| gguf::Ranges::new(&opened[*file], &part.ranges))
+                .collect();
+            let parts = (o.parts.iter().zip(&mut readers))
+                .map(|(part, reader)| Part {
+                    role: part.role,
+                    dtype: &part.dtype,
+                    shape: &part.shape,
+                    data: reader,
+                })
+                .collect();
+            let encoding = o.encoding.as_ref();
+            stopped(req)?;
+            sink.put(component, &o.key, &o.dtype, &o.shape, encoding, parts)?;
+        }
+    }
+    let mut file_metadata: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let named = (recognized.claims.iter())
+        .map(|c| (c.name.clone(), c.group))
+        .chain(
+            recognized
+                .unclaimed
+                .iter()
+                .map(|g| (identity(&set.groups[*g]), *g)),
+        );
+    for (component, g) in named {
+        let kept = (set.groups[g].metadata.iter())
+            .filter(|(k, _)| !DECLARATIONS.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()));
+        file_metadata.entry(component).or_default().extend(kept);
+    }
+    file_metadata.retain(|_, m| !m.is_empty());
+    let imported = Imported {
+        format: SourceFormat {
+            formats,
+            asked: req.converter.map(str::to_owned),
+            detected,
+        },
+        sources: pinned,
+        filled,
+        file_metadata,
+        family: checked.family,
+        adapters: checked.adapters,
+        notes: checked.notes,
+        unread: unknown,
+    };
+    // Reports completed conversion before publication: even the final progress callback
+    // can refuse without committing a header. This is the final cooperative cancellation
+    // boundary. Once commit starts, a
+    // dropped future cannot promise to undo the writer's atomic finalization.
+    progress("imported", total, total);
+    stopped(req)?;
+    sink.commit(imported.metadata(), &|done, total| progress("committing", done, total))?;
+    drop(opened);
+    match std::fs::remove_dir_all(&area) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(crate::err::classify_io(
+                format!("remove {}", area.display()),
+                e,
+            ));
+        }
+        _ => {}
+    }
+    Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::{convert, Access, Layout, Part, Request, Sink, AS_IS};
+    use crate::err::{Code, Result};
+    use crate::format::{Dtype, Encoding, Metadata};
+
+    fn safetensors(begin: u64, end: u64, payload: &[u8]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::Builder::new()
+            .suffix(".safetensors")
+            .tempfile()
+            .unwrap();
+        let head =
+            serde_json::json!({"w": {"dtype": "U8", "shape": [1], "data_offsets": [begin, end]}})
+                .to_string();
+        file.write_all(&(head.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(head.as_bytes()).unwrap();
+        file.write_all(payload).unwrap();
+        file
+    }
+
+    #[derive(Default)]
+    struct Collected {
+        bytes: Vec<u8>,
+        committed: bool,
+        layout: Option<Layout>,
+    }
+
+    impl Sink for Collected {
+        fn begin(&mut self, layout: &Layout) -> Result<()> {
+            self.layout = Some(layout.clone());
+            Ok(())
+        }
+
+        fn put(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &Dtype,
+            _: &[u64],
+            _: Option<&Encoding>,
+            parts: Vec<Part>,
+        ) -> Result<()> {
+            for part in parts {
+                part.data.read_to_end(&mut self.bytes).unwrap();
+            }
+            Ok(())
+        }
+
+        fn commit(&mut self, _: Metadata, _: &dyn Fn(u64, u64)) -> Result<()> {
+            self.committed = true;
+            Ok(())
+        }
+    }
+
+    fn weights(path: &std::path::Path, keys: &[&str], value: u8) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let head: std::collections::BTreeMap<_, _> = keys.iter().enumerate().map(|(i, key)| (*key,
+            serde_json::json!({"dtype":"U8", "shape":[1], "data_offsets":[i,i+1]}))).collect();
+        let head = serde_json::to_vec(&head).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&(head.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&head).unwrap();
+        file.write_all(&vec![value; keys.len()]).unwrap();
+    }
+
+    fn import_local(path: &std::path::Path, sink: &mut Collected) -> Result<super::Imported> {
+        let tmp = tempfile::tempdir().unwrap();
+        convert(&Request {
+            sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
+            trained_on: None, access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+        }, sink)
+    }
+
+    #[test]
+    fn model_selection_refuses_twelve_independent_loras_and_imports_only_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..12 { weights(&dir.path().join(format!("adapter-{i}.safetensors")), &["layer.lora_A.weight", "layer.lora_B.weight"], i); }
+        let mut sink = Collected::default();
+        let error = import_local(dir.path(), &mut sink).unwrap_err();
+        assert!(error.detail.contains("multiple model selections"));
+        assert!(error.detail.contains("adapter-11"));
+        assert!(!sink.committed);
+        assert!(sink.bytes.is_empty());
+        import_local(&dir.path().join("adapter-7.safetensors"), &mut sink).unwrap();
+        assert_eq!(sink.bytes, [7,7]);
+        assert_eq!(sink.layout.unwrap().components.iter().filter(|c| c.name == "model").count(), 1);
+    }
+
+    #[test]
+    fn model_selection_keeps_pipeline_and_indexed_shards_together() {
+        let pipeline = tempfile::tempdir().unwrap();
+        weights(&pipeline.path().join("transformer/model.safetensors"), &["w"], 7);
+        weights(&pipeline.path().join("vae/model.safetensors"), &["w"], 9);
+        std::fs::write(pipeline.path().join("model_index.json"), br#"{"_class_name":"FixturePipeline","transformer":["fixture","Transformer"],"vae":["fixture","VAE"]}"#).unwrap();
+        let mut sink = Collected::default();
+        import_local(pipeline.path(), &mut sink).unwrap();
+        assert_eq!(sink.bytes, [7,9]);
+        assert_eq!(sink.layout.unwrap().components.len(), 2);
+
+        let shards = tempfile::tempdir().unwrap();
+        weights(&shards.path().join("model-00001-of-00002.safetensors"), &["a"], 3);
+        weights(&shards.path().join("model-00002-of-00002.safetensors"), &["b"], 4);
+        std::fs::write(shards.path().join("model.safetensors.index.json"), br#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#).unwrap();
+        let mut sink = Collected::default();
+        import_local(shards.path(), &mut sink).unwrap();
+        assert_eq!(sink.bytes, [3,4]);
+        assert_eq!(sink.layout.unwrap().components.len(), 1);
+    }
+
+    #[test]
+    fn model_selection_accepts_alternative_pipeline_indexes_for_the_selected_components() {
+        let pipeline = tempfile::tempdir().unwrap();
+        weights(&pipeline.path().join("transformer/model.safetensors"), &["w"], 7);
+        weights(&pipeline.path().join("vae/model.safetensors"), &["w"], 9);
+        let index = br#"{"_class_name":"FixturePipeline","transformer":["fixture","Transformer"],"vae":["fixture","VAE"]}"#;
+        std::fs::write(pipeline.path().join("model_index.json"), index).unwrap();
+        std::fs::write(pipeline.path().join("modular_model_index.json"), index).unwrap();
+        std::fs::create_dir(pipeline.path().join("FL2VA")).unwrap();
+        std::fs::write(pipeline.path().join("FL2VA/model_index.json"), br#"{"transformer":["fixture","OtherView"]}"#).unwrap();
+        let mut sink = Collected::default();
+        import_local(pipeline.path(), &mut sink).unwrap();
+        assert_eq!(sink.bytes, [7, 9]);
+        let layout = sink.layout.unwrap();
+        assert_eq!(layout.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>(), ["transformer", "vae"]);
+    }
+
+    #[test]
+    fn model_data_keeps_nested_tokenizers_and_unfamiliar_assets_in_header() {
+        let files = std::collections::BTreeMap::from([
+            ("config.json".into(), br#"{"architectures":["Fixture"],"width":2}"#.to_vec()),
+            ("tokenizer/custom.vocab".into(), b"hello 0".to_vec()),
+            ("tokenizer/spiece.spm".into(), vec![0,1,2]),
+            ("tokenizer/template.custom".into(), b"{{input}}".to_vec()),
+            ("README.md".into(), b"docs".to_vec()),
+            ("LICENSE".into(), b"attribution".to_vec()),
+            ("preview.webp".into(), b"preview".to_vec()),
+        ]);
+        let layout = super::layout(files, &["model".into()], &Default::default()).unwrap();
+        let model = &layout.components[0];
+        assert_eq!(model.config["width"].as_u64(), Some(2));
+        assert_eq!(model.assets["tokenizer/custom.vocab"], b"hello 0");
+        assert_eq!(model.assets["tokenizer/spiece.spm"], [0,1,2]);
+        assert_eq!(model.assets["tokenizer/template.custom"], b"{{input}}");
+        assert_eq!(layout.files.len(), 3);
+    }
+
+    #[test]
+    fn latent_upscaler_import_carries_its_learned_normalization() {
+        let table = super::tables().iter().find(|table| table.name == "h3.latent_upscaler").unwrap();
+        let files = table.files.iter().map(|(path, config)| (path.clone(), serde_json::to_vec(config).unwrap())).collect();
+        let layout = super::layout(files, &["upscaler".into()], &Default::default()).unwrap();
+        let root = layout.components.iter().find(|component| component.name == "model").unwrap();
+        let normalization = root.config["latent_normalization"].as_object().unwrap();
+        assert_eq!(normalization["enabled"].as_bool(), Some(true));
+        let mean = normalization["mean"].as_array().unwrap();
+        let std = normalization["std"].as_array().unwrap();
+        assert_eq!(mean.len(), 24);
+        assert_eq!(std.len(), 24);
+        assert!(mean.iter().all(|value| value.as_f64().is_some_and(f64::is_finite)));
+        assert!(std.iter().all(|value| value.as_f64().is_some_and(|value| value.is_finite() && value > 0.0)));
+    }
+
+    #[test]
+    fn native_checkpoint_import_preserves_identity_without_conversion_or_source_cache() {
+        use std::io::{Seek, Write};
+        use crate::format::{Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.cozytensors");
+        let weights: Vec<u8> = [1f32, 2., 3., 4.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tokenizer = br#"{"model":{"vocab":{"hello":0}}}"#.to_vec();
+        let component = Component {
+            name: "model".into(),
+            class: ClassRef::new("fixture", "1", "Linear"),
+            config: serde_json::from_str(r#"{"in_features":2,"out_features":2}"#).unwrap(),
+            tensors: vec![Tensor {
+                key: "weight".into(),
+                dtype: Dtype::F32,
+                shape: vec![2, 2],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: weights.len() as u64,
+                }),
+            }],
+            assets: std::collections::BTreeMap::from([
+                ("tokenizer.json".into(), ObjectRef::of(&tokenizer)),
+                ("same.json".into(), ObjectRef::of(&tokenizer)),
+            ]),
+            ..Default::default()
+        };
+        let header = Header::new(
+            vec![ObjectRef::of(&weights)],
+            None,
+            vec![component],
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let bytes = header.to_cbor().unwrap();
+        let (objects, _) = crate::store::file::layout(&header, bytes.len() as u64).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&bytes).unwrap();
+        for (offset, object) in &objects {
+            let cursor = file.stream_position().unwrap();
+            file.write_all(&vec![0; (*offset - cursor) as usize])
+                .unwrap();
+            file.write_all(if *object == ObjectRef::of(&weights) {
+                &weights
+            } else {
+                &tokenizer
+            })
+            .unwrap();
+        }
+        drop(file);
+
+        let store = crate::store::Store::open(dir.path().join("fresh-store")).unwrap();
+        let sources = [path.display().to_string()];
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,
+            access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
+        let (id, ancillary) = super::into_store(&store, &request, Some("native-import")).unwrap();
+        assert_eq!(id, crate::format::ObjectRef::of(&header.to_cbor().unwrap()));
+        assert!(ancillary.is_empty());
+        std::fs::remove_file(path).unwrap();
+        let checkpoint = store.checkpoint(&id).unwrap();
+        assert_eq!(checkpoint.read("model", "weight").unwrap(), weights);
+        assert_eq!(checkpoint.asset("model", "tokenizer.json").unwrap(), tokenizer);
+    }
+
+    #[test]
+    fn converter_refuses_wrapped_header_bytes_and_keeps_valid_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let access = Access::default();
+        for (file, valid) in [
+            (safetensors(u64::MAX - 32, u64::MAX - 31, &[]), false),
+            (safetensors(0, 1, &[7]), true),
+        ] {
+            let sources = [file.path().display().to_string()];
+            let request = Request {
+                sources: &sources,
+                converter: Some(AS_IS),
+                source_variant: None,
+                trained_on: None,
+                access: &access,
+                tmp: tmp.path(),
+                progress: &|_, _, _| {},
+                stop: None,
+            };
+            let mut sink = Collected::default();
+            let result = convert(&request, &mut sink);
+            if valid {
+                result.unwrap();
+                assert!(sink.committed);
+                assert_eq!(sink.bytes, [7]);
+            } else {
+                assert_eq!(result.unwrap_err().code, Code::CARRIER_GEOMETRY);
+                assert!(!sink.committed);
+                assert!(sink.bytes.is_empty());
+            }
+        }
+    }
+}

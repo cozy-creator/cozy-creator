@@ -114,8 +114,8 @@ pipeline  = [] / [class, config]
 class     = [library, version, name]
 component = [name, class, config, tensors: [* tensor], assets: {* path => object}, ? config_file]
 config    = {* name => config-value}
-tensor    = [key, dtype, shape, 0, location]                 ; plain
-          / [key, dtype, shape, encoding_index, [+ part]]    ; encoded, index ≥ 1
+tensor    = [key, dtype, shape, 0, location, ? group_id]                 ; plain
+          / [key, dtype, shape, encoding_index, [+ part], ? group_id]    ; encoded, index ≥ 1
 part      = [role, dtype, shape, location]
 location  = [chunk_index, offset, length]
 ```
@@ -182,9 +182,11 @@ location  = [chunk_index, offset, length]
 - Component names MUST be segments (they name folders on export) and unique. Tensor keys MUST be non-empty and unique
   within their component; they are the state-dict names within the component. Roles MUST be non-empty and unique
   within their tensor.
-- A **tensor** has a key, a logical dtype (§5) and shape (non-negative integers; `[]` is a scalar). A plain tensor's
-  bytes are at its location. An encoded tensor's parts, each with its own dtype, shape and location, become the
-  tensor through its encoding.
+- A **tensor** has a key, a logical dtype (§5) and shape (non-negative integers; `[]` is a scalar), and an optional
+  trailing `group_id` (`uint`, `0..=2^32−1`, omitted when unset). `group_id` records the tensor's pack-time logical
+  block or isolation group identity independently of physical chunk and transfer-window boundaries (§10). A plain
+  tensor's bytes are at its location. An encoded tensor's parts, each with its own dtype, shape and location, become
+  the tensor through its encoding.
 - A **location** `[chunk_index, offset, length]` names bytes in the chunks. The range starts at `offset` in
   `chunks[chunk_index]` and, when `length` exceeds the rest of the chunk, continues at offset 0 of the following chunks
   in list order. For every location with `length > 0`, a reader MUST refuse the header unless `chunk_index` is in
@@ -799,19 +801,23 @@ wrong JSON type. Whitespace between tokens is allowed. A writer MUST produce the
 
 ## 10. Chunks (informative)
 
-Readers need only locations. Writers SHOULD lay tensors out by this rule, which keeps objects few (16–64 MiB),
-shares unchanged large tensors between a model's commits, and aligns every part for direct I/O:
+Readers need only locations (and, when streaming by logical unit, optional pack-time `group_id` metadata). Writers
+SHOULD lay tensors out by this rule, which aligns slabs for direct I/O (`O_DIRECT`), caps physical chunks and transfer
+windows at `<= 64 MiB`, and separates **logical block/group identity** from physical transfer windows:
 
 1. **Order.** Parts in header order (components, their tensors, each tensor's parts); the layout never reorders.
-2. **Standalone.** A part of 16 MiB (2^24 bytes) or more is its own chunk(s), split every 64 MiB from its first byte.
-   Its objects depend only on its bytes, so an unchanged large tensor dedupes across lanes and versions.
-3. **Packs.** Smaller parts are packed in order, each at a 4 KiB-aligned offset (zero padding). The open pack closes
-   before a part when the part belongs to another component; when the pack holds 16 MiB or more and the part's block
-   differs from the previous part's; or when the part would end past 64 MiB. A part's **block** is its key up to and
-   including the last dot-separated segment made only of digits (`transformer_blocks.12.attn.to_q.weight` →
-   `transformer_blocks.12`; none → empty). A pack's chunk index is assigned when it opens. Standalone parts do not
-   close the open pack.
-4. Chunks never span components. Zero-length parts take no space.
+2. **Alignment.** Every chunk slab and every part start offset is a multiple of 4 KiB (`4096` bytes, zero padding) so
+   `O_DIRECT` positioned reads require zero read-modify-write bounce copies; intra-slab GPU kernel bindings align to
+   256 bytes or wider as required by the target layout.
+3. **Logical group identity independent of `<= 64 MiB` transfer windows.** Each tensor may carry an explicit pack-time
+   logical `group_id: Option<u32>` (§4) identifying its logical block or selectively-skippable group (replacing runtime
+   string-prefix heuristics). Two tensors with different components or different logical group identities MUST NOT share
+   a chunk, so selective downloads and block-scoped streaming never pull unrelated bytes. **Logical group size is NOT
+   capped at 64 MiB**: whenever a logical group's cumulative bytes exceed `64 MiB`, it spills contiguously onto offset
+   `0` of consecutive `<= 64 MiB` chunks and streams cleanly across multiple `<= 64 MiB` physical transfer windows
+   without violating this specification.
+4. **Standalone reuse.** Only explicit pre-existing standalone objects (such as reused grid chunks) split every `64 MiB`
+   into dedicated chunks. Zero-length parts take no space. Chunks never span components.
 
 The chunk concatenation is not a safetensors file (padding); export rebuilds one.
 

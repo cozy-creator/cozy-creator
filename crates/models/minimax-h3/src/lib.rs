@@ -2135,7 +2135,7 @@ mod tests {
     #[test]
     fn minimax_h3_keys_and_shapes_match_tensorfs_family_100_percent() {
         let family_json: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tensorfs/families/minimax-h3.json"
+            "../../../tensorfs-tools/families/minimax-h3.json"
         ))
         .expect("valid minimax-h3.json family spec");
         let keys_arr = family_json["components"]["transformer"]["keys"]
