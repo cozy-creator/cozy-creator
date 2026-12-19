@@ -19,7 +19,11 @@ use tensorfs::{Failure, Kind, Result};
 use tensorfs::failure::fail;
 use tensorfs::format::{Body, ClassRef, ObjectRef, Tree};
 use tensorfs::store::Store;
-use tensorfs::{fetch, Checkpoint, Client, Config, Convert, Download, Format, Open, Ref, Selection};
+use tensorfs::{fetch, Checkpoint, Client, Config, Download, Open, Ref, Selection};
+use tensorfs_tools::{
+    conform as tools_conform, convert_to_cozytensors, export, import, materialize_checkpoint,
+    Convert, Format,
+};
 
 const VERBS: &[&str] = &[
     "import <source>... [--converter <c>] [--source-variant <v>] [--name local/<name>]",
@@ -284,12 +288,12 @@ async fn run(args: &Args) -> Done {
                 source_variant: args.get("source-variant"),
                 progress: Some(&progress),
             };
-            let ck = client.convert_to_cozytensors(&sources, &options).await?;
+            let ck = convert_to_cozytensors(&client, &sources, &options).await?;
             if let Some(name) = args.get("name") {
                 let tree = ck.tree().expect("a conversion names its tree").clone();
                 name_locally(&root, &Store::open(&root)?, name, &tree).await?;
             }
-            let format = tensorfs::import::SourceFormat::read(ck.metadata()).map(|f| f.to_string()).unwrap_or_default();
+            let format = import::SourceFormat::read(ck.metadata()).map(|f| f.to_string()).unwrap_or_default();
             Ok(Some((Json::Object(identity(&ck)), format!("converted sha256:{} ({format})", ck.id().sha256))))
         }
         ["download", reference] => {
@@ -312,12 +316,12 @@ async fn run(args: &Args) -> Done {
             ck.download(&Download::default()).await?;
             let files: Vec<String> = match (args.on("safetensors"), args.on("gguf"), args.on("decode")) {
                 (true, false, decode) => {
-                    ck.materialize(dir, Format::Safetensors, decode).await?;
+                    materialize_checkpoint(&ck, dir, Format::Safetensors, decode).await?;
                     listing(dir)?
                 }
-                (false, true, false) => tensorfs::export::gguf(&Store::open(&root)?.checkpoint(ck.id())?, dir)?,
+                (false, true, false) => export::gguf(&Store::open(&root)?.checkpoint(ck.id())?, dir)?,
                 (false, false, false) => {
-                    ck.materialize(dir, Format::Cozytensors, false).await?;
+                    materialize_checkpoint(&ck, dir, Format::Cozytensors, false).await?;
                     listing(dir)?
                 }
                 _ => return Ok(None),
@@ -493,12 +497,12 @@ async fn conform(url: &str, write: bool, token_env: Option<&str>, json: bool) ->
     let client = fetch::Client::new(policy);
     let cases = async {
         let endpoint = std::sync::Arc::new(fetch::Endpoint::new(&client, url, token)?);
-        fetch::conform::endpoint(endpoint, &client, write, &scratch).await
+        tools_conform::endpoint(endpoint, &client, write, &scratch).await
     }
     .await;
     let _ = fs::remove_dir_all(&scratch);
     let cases = cases.map_err(Failure::from)?;
-    let mark = |c: &fetch::conform::Case| match (c.ok, c.must) {
+    let mark = |c: &tools_conform::Case| match (c.ok, c.must) {
         (None, _) => "n/a ",
         (Some(true), _) => "pass",
         (Some(false), true) => "FAIL",

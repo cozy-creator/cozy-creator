@@ -4,28 +4,21 @@
 //! component children own their sources and retention, independently of the Client.
 
 mod checkpoint;
-mod convert;
 mod endpoint;
 mod file;
 mod provider;
-#[cfg(feature = "quantize")]
-mod quantize;
 mod remote;
 mod load;
 pub use load::{LoadPlan, LoadTicket, LoadOutcome, LoadPolicy, LoadProgress, Ready};
 mod selection;
-mod writer;
 
 pub use crate::fetch::Landed as Fetched;
 pub use checkpoint::{Checkpoint, Component, Read, ReadInto};
-pub use convert::{ConversionControl, Convert, ConvertProgress};
-#[cfg(feature = "quantize")]
-pub use quantize::{FitDetails, Normalization, NormalizationResult, NormalizeBf16Tensor, Quantization, QuantizationResult, QuantizedTensor, QuantizeFit, QuantizeTensor, quantization_implementation};
 pub use endpoint::Endpoint;
 pub use file::CheckpointFile;
 pub use provider::{bearer, Boxed, HeaderMap, Request, TokenProvider};
-pub use writer::{ComponentWriter, Writer, WriterOptions};
-pub use writer::{PartData};
+#[doc(hidden)]
+pub use provider::{from_native, NativeProvider};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -185,6 +178,16 @@ impl Client {
         })
     }
 
+    #[doc(hidden)]
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    #[doc(hidden)]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// One path for a plain folder, local identity, digest, or remote model.
     /// Lazy opens return metadata only; eager opens await this checkpoint's bytes.
     pub async fn open(&self, name_or_path: &str, options: &Open) -> Result<Checkpoint> {
@@ -334,32 +337,6 @@ impl Client {
         Ok(uploaded.checkpoint)
     }
 
-    /// Losslessly repack `source` into this client's store using block-scoped 64 MiB aligned
-    /// slabs (pure CPU, zero GPU, zero decoding or re-quantization), verifying bit-exact
-    /// per-tensor and per-asset SHA-256 parity before committing the new header.
-    pub async fn repack(
-        &self,
-        source: &Checkpoint,
-        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
-    ) -> Result<(Checkpoint, crate::repack::RepackReport)> {
-        source.download(&Download::default()).await?;
-        let raw_src = source.stored();
-        let report = match progress {
-            Some(cb) => crate::repack::repack_checkpoint_with_progress(&self.store, &raw_src, cb)?,
-            None => crate::repack::repack_checkpoint(&self.store, &raw_src)?,
-        };
-        let raw_dst = self.store.checkpoint(&report.header)?;
-        let ck = Checkpoint::managed(
-            raw_dst,
-            None,
-            None,
-            None,
-            Vec::new(),
-            self.store.clone(),
-        )?;
-        Ok((ck, report))
-    }
-
     /// Publish an already-admitted checkpoint header in this store as a new commit of `reference`
     /// on lane `lane` (works for both `local/<name>` and remote `<org>/<name>`).
     pub async fn publish_checkpoint(
@@ -471,7 +448,8 @@ impl Client {
     }
 }
 
-fn io_failure(context: impl fmt::Display, error: std::io::Error) -> Failure {
+#[doc(hidden)]
+pub fn io_failure(context: impl fmt::Display, error: std::io::Error) -> Failure {
     Failure {
         kind: if error.kind() == std::io::ErrorKind::NotFound {
             Kind::NotFound
@@ -480,11 +458,4 @@ fn io_failure(context: impl fmt::Display, error: std::io::Error) -> Failure {
         },
         detail: format!("{context}: {error}"),
     }
-}
-
-/// Output supported by the existing serializer.
-#[derive(Clone, Copy, Debug)]
-pub enum Format {
-    Safetensors,
-    Cozytensors,
 }

@@ -32,7 +32,7 @@ use crate::{
 };
 
 fn family_json_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tensorfs/families/krea-2.json")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tensorfs-tools/families/krea-2.json")
 }
 
 fn load_family_component_keys(component_name: &str) -> Vec<(String, Vec<u64>)> {

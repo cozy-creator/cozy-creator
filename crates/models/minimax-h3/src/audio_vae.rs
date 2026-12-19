@@ -2167,7 +2167,7 @@ mod tests {
     #[test]
     fn canonical_audio_vae_manifest_matches_minimax_h3_json_1087_keys() {
         let json_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tensorfs/families/minimax-h3.json");
+            .join("../../tensorfs-tools/families/minimax-h3.json");
         let raw = std::fs::read_to_string(&json_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", json_path.display()));
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");

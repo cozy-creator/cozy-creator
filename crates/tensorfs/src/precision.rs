@@ -431,8 +431,9 @@ fn family(kind: &str) -> (&'static str, u32) {
 
 #[cfg(test)]
 mod tests {
-    use crate::format::{Body, Component, Dtype, Header, Location, ObjectRef, Part, Tensor};
-    use crate::format::decode::ggml::Type as GgmlType;
+    use std::collections::BTreeMap;
+
+    use crate::format::{Body, Component, Dtype, Encoding, Header, Location, ObjectRef, Part, Tensor, Value};
 
     use super::{
         Profile, bits, cuda_arch_specs, cuda_supports_bf16, cuda_supports_family,
@@ -455,19 +456,32 @@ mod tests {
     }
 
     fn ggml_tensor(key: &str, ggml_name: &str, rows: u64, cols: u64) -> Tensor {
-        let ty = GgmlType::by_name(ggml_name).expect("known ggml type");
-        let blocks = cols / ty.block;
-        let length = rows * blocks * ty.size;
+        let (block, size) = match ggml_name {
+            "q8_0" => (32u64, 34u64),
+            "q5_0" => (32, 22),
+            "q4_k" => (256, 144),
+            "q5_k" => (256, 176),
+            "q6_k" => (256, 210),
+            "mxfp4" => (32, 17),
+            other => panic!("unexpected test ggml type {other}"),
+        };
+        let blocks = cols / block;
+        let length = rows * blocks * size;
+        let mut params = BTreeMap::new();
+        params.insert("block_size".into(), Value::Int(i128::from(block)));
         Tensor {
             key: key.into(),
             dtype: Dtype::BF16,
             shape: vec![rows, cols],
             body: Body::Encoded {
-                encoding: ty.encoding(),
+                encoding: Encoding {
+                    scheme: format!("ggml.{ggml_name}"),
+                    params,
+                },
                 parts: vec![Part {
                     role: "blocks".into(),
                     dtype: Dtype::U8,
-                    shape: vec![rows, blocks, ty.size],
+                    shape: vec![rows, blocks, size],
                     chunk: 0,
                     offset: 0,
                     length,

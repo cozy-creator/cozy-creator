@@ -868,7 +868,7 @@ pub fn into_store(store: &crate::store::Store, req: &Request, key: Option<&str>)
             return Ok((header, BTreeMap::new()));
         }
     }
-    let mut writer = crate::writer(store, None, key).map_err(crate::store::Error::refusal)?;
+    let mut writer = crate::writer_for_store(store, None, key).map_err(crate::store::Error::refusal)?;
     convert(req, &mut writer)?;
     let header = writer.committed().cloned().expect("an import commits");
     Ok((header, writer.repo_files().clone()))
@@ -1387,9 +1387,60 @@ mod tests {
 
     #[test]
     fn native_checkpoint_import_preserves_identity_without_conversion_or_source_cache() {
+        use std::io::{Seek, Write};
+        use crate::format::{Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor};
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("native.cozytensors");
-        let (header, weights, tokenizer, _) = crate::store::file::tests::complete(&path);
+        let weights: Vec<u8> = [1f32, 2., 3., 4.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tokenizer = br#"{"model":{"vocab":{"hello":0}}}"#.to_vec();
+        let component = Component {
+            name: "model".into(),
+            class: ClassRef::new("fixture", "1", "Linear"),
+            config: serde_json::from_str(r#"{"in_features":2,"out_features":2}"#).unwrap(),
+            tensors: vec![Tensor {
+                key: "weight".into(),
+                dtype: Dtype::F32,
+                shape: vec![2, 2],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: weights.len() as u64,
+                }),
+            }],
+            assets: std::collections::BTreeMap::from([
+                ("tokenizer.json".into(), ObjectRef::of(&tokenizer)),
+                ("same.json".into(), ObjectRef::of(&tokenizer)),
+            ]),
+            ..Default::default()
+        };
+        let header = Header::new(
+            vec![ObjectRef::of(&weights)],
+            None,
+            vec![component],
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let bytes = header.to_cbor().unwrap();
+        let (objects, _) = crate::store::file::layout(&header, bytes.len() as u64).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&bytes).unwrap();
+        for (offset, object) in &objects {
+            let cursor = file.stream_position().unwrap();
+            file.write_all(&vec![0; (*offset - cursor) as usize])
+                .unwrap();
+            file.write_all(if *object == ObjectRef::of(&weights) {
+                &weights
+            } else {
+                &tokenizer
+            })
+            .unwrap();
+        }
+        drop(file);
+
         let store = crate::store::Store::open(dir.path().join("fresh-store")).unwrap();
         let sources = [path.display().to_string()];
         let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,

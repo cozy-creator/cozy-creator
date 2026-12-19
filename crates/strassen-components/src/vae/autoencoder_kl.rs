@@ -3284,7 +3284,7 @@ mod tests {
 
     fn load_family_vae_keys(family: &str) -> BTreeMap<String, Vec<u64>> {
         let path = format!(
-            "{}/../tensorfs/families/{family}.json",
+            "{}/../tensorfs-tools/families/{family}.json",
             env!("CARGO_MANIFEST_DIR")
         );
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));

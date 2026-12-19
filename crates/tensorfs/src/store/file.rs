@@ -9,12 +9,12 @@ use super::{fail, invalid, Result, Store};
 use crate::format::{Header, ObjectRef, Tree};
 
 /// Read only the first CBOR item. Its definite lengths frame the header independently of payload.
-pub(crate) fn header(path: &Path) -> Result<(File, Vec<u8>, Header)> {
+pub fn header(path: &Path) -> Result<(File, Vec<u8>, Header)> {
     Ok(cozytensors::store::file::header(path)?)
 }
 
 /// Physical and logical files have exactly the same layout (spec §11).
-pub(crate) fn layout(
+pub fn layout(
     header: &Header,
     extent: u64,
 ) -> crate::format::Result<(Vec<(u64, ObjectRef)>, u64)> {

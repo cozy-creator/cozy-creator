@@ -2335,7 +2335,7 @@ mod tests {
     fn perceiver_resampler_and_70_site_ip_adapter_biject_100_percent_with_tensorfs_and_h94_header() {
         // 1. Exact bijection against banked raw `h94/ip-adapter-plus_sdxl_vit-h.safetensors.header` (191 keys)!
         let hdr_path = format!(
-            "{}/../../tensorfs/vectors/ip-adapter-headers/ip-adapter-plus_sdxl_vit-h.safetensors.header",
+            "{}/../../tensorfs-tools/vectors/ip-adapter-headers/ip-adapter-plus_sdxl_vit-h.safetensors.header",
             env!("CARGO_MANIFEST_DIR")
         );
         let raw_hdr = read_safetensors_header(&hdr_path);
@@ -2387,7 +2387,7 @@ mod tests {
 
         // 2. Exact bijection against `crates/tensorfs/converters/ipadapter.sdxl.json` (55 + 140 keys)!
         let conv_path = format!(
-            "{}/../../tensorfs/converters/ipadapter.sdxl.json",
+            "{}/../../tensorfs-tools/converters/ipadapter.sdxl.json",
             env!("CARGO_MANIFEST_DIR")
         );
         let conv_json: Value =

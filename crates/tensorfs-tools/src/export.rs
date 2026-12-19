@@ -426,7 +426,9 @@ fn write_file_temp(
         for e in entries {
             match &e.bytes {
                 Bytes::Stored(at) => stored(ck, at, &mut out)?,
-                Bytes::Decoded(key) => out.write_all(&ck.read(component, key)?)?,
+                Bytes::Decoded(key) => {
+                    out.write_all(&crate::decode_checkpoint_tensor(ck, component, key)?)?
+                }
             }
         }
         out.flush()?;

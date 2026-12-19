@@ -4,12 +4,12 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::failure::{fail, Kind, Result};
-use crate::format::{self, Body, ObjectRef, PartBytes};
+use crate::failure::{fail, Failure, Kind, Result};
+use crate::format::{self, Body, ObjectRef};
 use crate::store::retention::Hold;
 use crate::store::{Checkpoint as Stored, Store};
 
-use super::{remote::Remote, Download, Fetched, Format, Ref, Selection};
+use super::{remote::Remote, Download, Fetched, Ref, Selection};
 
 struct LocalRepo {
     root: PathBuf,
@@ -27,6 +27,16 @@ struct Data {
     _extra: Option<Arc<Hold>>,
 }
 
+fn fetch_runtime() -> Result<Arc<tokio::runtime::Runtime>> {
+    crate::fetch::runtime().map_err(|error| {
+        let detail = error.detail.clone();
+        Failure {
+            detail,
+            ..Failure::from(error)
+        }
+    })
+}
+
 // Scope a synchronous miss to a driver independent of the blocked caller.
 // A Tokio worker may itself belong to TensorFS's two-worker runtime. Joining
 // work on that same runtime can park its last worker. A LocalSet can also
@@ -38,7 +48,7 @@ where
 {
     use tokio::runtime::{Builder, Handle, RuntimeFlavor};
     let Ok(caller) = Handle::try_current() else {
-        return crate::raw::block_on(work);
+        return fetch_runtime()?.block_on(work);
     };
     if caller.runtime_flavor() == RuntimeFlavor::CurrentThread
         && remote.is_some_and(|source| {
@@ -50,7 +60,7 @@ where
         return fail(Kind::Unsupported,
             "a synchronous network read would block the current-thread runtime; await checkpoint.ensure(&[selection]) before reading");
     }
-    let driver = crate::raw::runtime()?;
+    let driver = fetch_runtime()?;
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new().name("tensorfs-read".into())
             .spawn_scoped(scope, move || {
@@ -204,11 +214,29 @@ impl Checkpoint {
         Self { data, components }
     }
 
-    pub(super) fn stored(&self) -> &Stored {
+    #[doc(hidden)]
+    pub fn from_managed(
+        raw: Stored,
+        named: Option<Ref>,
+        tree: Option<ObjectRef>,
+        extra: Vec<ObjectRef>,
+        store: Store,
+    ) -> Result<Self> {
+        Self::managed(raw, named, tree, None, extra, store)
+    }
+
+    #[doc(hidden)]
+    pub fn stored(&self) -> &Stored {
         &self.data.raw
     }
 
-    pub(super) fn header_bytes(&self) -> Arc<[u8]> {
+    #[doc(hidden)]
+    pub fn store(&self) -> &Store {
+        &self.data.store
+    }
+
+    #[doc(hidden)]
+    pub fn header_bytes(&self) -> Arc<[u8]> {
         self.data.header_bytes.clone()
     }
 
@@ -323,47 +351,8 @@ impl Checkpoint {
         super::selection::objects(&self.data.raw, selection)
     }
 
-    /// Download the checkpoint and known repository files, then write an explicit directory.
-    /// `decode` writes each encoded tensor in its logical dtype (safetensors only); otherwise
-    /// the stored encoding is kept.
-    pub async fn materialize(&self, dir: &Path, format: Format, decode: bool) -> Result<PathBuf> {
-        if matches!(format, Format::Cozytensors) && decode {
-            return fail(Kind::Invalid, "decode requires the safetensors format");
-        }
-        let runtime =
-            tokio::runtime::Handle::try_current().map_err(|error| crate::failure::Failure {
-                kind: Kind::Unsupported,
-                detail: format!("materialize requires a Tokio runtime: {error}"),
-            })?;
-        match fs::metadata(dir) {
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(super::io_failure(
-                    dir.display(),
-                    std::io::Error::from(std::io::ErrorKind::AlreadyExists),
-                ));
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(super::io_failure(dir.display(), error));
-            }
-            _ => {}
-        }
-        self.prepare_export().await?;
-        let (checkpoint, dir) = (self.clone(), dir.to_path_buf());
-        let worker = runtime.spawn_blocking(move || -> Result<PathBuf> {
-            fs::create_dir_all(&dir).map_err(|error| super::io_failure(dir.display(), error))?;
-            match format {
-                Format::Safetensors => checkpoint.export_to(&dir, decode),
-                Format::Cozytensors => checkpoint.export_cozytensors(&dir),
-            }?;
-            Ok(dir)
-        });
-        match worker.await {
-            Ok(result) => result,
-            Err(error) => fail(Kind::Io, format!("export worker failed: {error}")),
-        }
-    }
-
-    async fn prepare_export(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub async fn prepare_export(&self) -> Result<()> {
         let mut objects = self.wanted(&Selection::All)?;
         if let Some(tree) = &self.data.tree {
             objects.extend(
@@ -383,7 +372,8 @@ impl Checkpoint {
         Ok(())
     }
 
-    fn export_paths(&self) -> Result<BTreeMap<String, PathBuf>> {
+    #[doc(hidden)]
+    pub fn export_paths(&self) -> Result<BTreeMap<String, PathBuf>> {
         // Serialization follows the explicit export operation's async preparation.
         if let Some(missing) = self.missing(&Selection::All)?.first() {
             return fail(
@@ -408,33 +398,14 @@ impl Checkpoint {
         Ok(repo)
     }
 
-    pub(super) fn export_to(&self, dir: &Path, decode: bool) -> Result<Vec<String>> {
-        let repo = self.export_paths()?;
-        crate::export::safetensors(&self.data.raw, &repo, dir, decode)
-    }
-
-    /// Export selected tensor `keys` from `component` into a single canonical `.safetensors` file
-    /// at `dest` (atomically replaced), verifying the written bytes with
-    /// [`crate::tables::inspect_side_file_bytes`] before publishing.
-    ///
-    /// Requires the chunks spanning `keys` to already be resident locally (call
-    /// [`Checkpoint::download`] with [`Selection::Tensors`] first).
-    pub fn export_safetensors_selected(
-        &self,
-        component: &str,
-        keys: &[String],
-        dest: &Path,
-        decode: bool,
-    ) -> Result<crate::tables::SideFileSummary> {
-        crate::export::safetensors_selected(&self.data.raw, component, keys, dest, decode)
-    }
-
-    pub(super) fn fetch_exact_blocking(&self, objects: &[ObjectRef]) -> Result<()> {
+    #[doc(hidden)]
+    pub fn fetch_exact_blocking(&self, objects: &[ObjectRef]) -> Result<()> {
         let want = Download::default();
         blocking_fetch(self.data.remote.as_ref(), self.fetch_objects_exact(objects, &want)).map(drop)
     }
 
-    pub(crate) async fn fetch_objects_exact(
+    #[doc(hidden)]
+    pub async fn fetch_objects_exact(
         &self,
         objects: &[ObjectRef],
         want: &Download<'_>,
@@ -468,27 +439,6 @@ impl Checkpoint {
         }
         self.fetch_list(selected.into_values().collect(), want)
             .await
-    }
-
-    pub(super) fn export_cozytensors(&self, dir: &Path) -> Result<Vec<String>> {
-        let repo = self.export_paths()?;
-        let repo_objects = match &self.data.tree {
-            Some(tree) => self
-                .data
-                .store
-                .tree(tree)?
-                .repo_files()
-                .map(|(p, r)| (p.to_owned(), r.clone()))
-                .collect(),
-            None => BTreeMap::new(),
-        };
-        crate::export::cozytensors(
-            &self.data.raw,
-            &repo,
-            &repo_objects,
-            dir,
-            &self.data.header_bytes,
-        )
     }
 
     pub fn tree(&self) -> Option<&ObjectRef> {
@@ -577,7 +527,8 @@ impl Component {
             .expect("component validated against an immutable header")
     }
 
-    pub(super) fn stored(&self) -> &Stored {
+    #[doc(hidden)]
+    pub fn stored(&self) -> &Stored {
         &self.data.raw
     }
 
@@ -620,29 +571,19 @@ impl Component {
         })
     }
 
-    /// A tensor's logical bytes in its dtype, as Python's `read(decode=True)`: an encoded
-    /// tensor goes through its scheme's reference decode.
+    /// A plain tensor's logical bytes in its dtype. Encoded tensors must be read by stored part
+    /// (`read` / `read_into` with `role`) or decoded offline via `tensorfs-tools`.
     pub fn read_decoded(&self, key: &str) -> Result<Vec<u8>> {
-        let tensor = self.data.raw.tensor(&self.name, key)?;
-        let (encoding, parts) = match (self.read(key)?, &tensor.body) {
-            (Read::Plain(bytes), _) => return Ok(bytes),
-            (
-                Read::Encoded {
-                    encoding, parts, ..
-                },
-                Body::Encoded { parts: stored, .. },
-            ) => (encoding, (parts, stored)),
-            _ => unreachable!("a read follows the tensor's body"),
-        };
-        let (bytes, stored) = parts;
-        let views = stored
-            .iter()
-            .map(|p| {
-                let view = PartBytes { dtype: &p.dtype, shape: &p.shape, bytes: &bytes[&p.role] };
-                (p.role.as_str(), view)
-            })
-            .collect();
-        Ok(format::decode(&tensor.dtype, &tensor.shape, &encoding, &views)?)
+        match self.read(key)? {
+            Read::Plain(bytes) => Ok(bytes),
+            Read::Encoded { encoding, .. } => fail(
+                Kind::Unsupported,
+                format!(
+                    "tensor {key:?} uses encoding {}; offline CPU decoding lives in `tensorfs-tools`",
+                    encoding.scheme
+                ),
+            ),
+        }
     }
 
     /// `out.len()` bytes of `key` from `offset`, as Python's `read_into`: a plain tensor's data,
@@ -786,7 +727,7 @@ mod blocking_tests {
 
     #[test]
     fn sync_miss_uses_an_independent_driver_inside_the_tensorfs_runtime() {
-        let driver = crate::raw::runtime().unwrap();
+        let driver = crate::fetch::runtime().unwrap();
         let caller = driver.handle().id();
         let actual = driver.block_on(async {
             blocking_fetch(None, async {

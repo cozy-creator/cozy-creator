@@ -8,7 +8,7 @@ use crate::format::{ClassRef, Config, Dtype, Encoding, ObjectRef, Tree, Value};
 use crate::store::Store;
 use crate::writer::{self as native, Data, Source};
 
-use super::{Checkpoint, Client, Component, Download, Endpoint, Ref, TokenProvider};
+use super::{from_native, io_failure, Checkpoint, Client, Component, Download, Endpoint, Ref, TokenProvider};
 
 /// Input for an explicitly encoded tensor, exposed by the public raw namespace.
 pub struct PartData<'a> {
@@ -66,87 +66,87 @@ fn from_writer(error: crate::store::Error) -> Failure {
             .get_ref()
             .and_then(|e| e.downcast_ref::<crate::err::Refusal>())
         {
-            return super::provider::from_native(error.clone());
+            return from_native(error.clone());
         }
     }
     error.into()
 }
 
-impl Client {
-    pub fn writer(&self, options: WriterOptions<'_>) -> Result<Writer> {
-        if options.dest.is_some() && options.model_id.is_some() {
-            return fail(
-                Kind::Invalid,
-                "a Writer names a checkpoint file or a named model",
-            );
-        }
-        let lane = match (options.lane, options.model_id) {
-            (Some(lane), Some(_)) => lane.to_owned(),
-            (None, Some(_)) => return fail(Kind::Invalid, "a model_id checkpoint names its lane"),
-            (Some(_), None) => return fail(Kind::Invalid, "a lane labels a checkpoint of a model_id upload; it needs model_id"),
-            (None, None) => String::new(),
-        };
-        let store = self.store.clone();
-        let declared = options
-            .base
-            .map(|base| {
-                base.components()
-                    .iter()
-                    .map(|c| c.name().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let base = options.base.map(Checkpoint::stored);
-        let dest = options
-            .dest
-            .map(std::path::absolute)
-            .transpose()
-            .map_err(|e| super::io_failure("writer destination", e))?;
-        let mut destination_endpoint = None;
-        let raw = if let Some(model_id) = options.model_id {
-            let reference: Ref = model_id.parse()?;
-            if reference.model_id.starts_with("sha256:") || reference.release.is_some() {
-                return fail(Kind::Invalid, "Writer model_id names a model, without a release");
-            }
-            let mut config = (*self.config).clone();
-            if let Some(token) = options.token {
-                config.token = Some(token);
-            }
-            let url = if model_id.starts_with("local/") {
-                "local"
-            } else {
-                options.endpoint.unwrap_or(&config.endpoint)
-            };
-            let endpoint = Endpoint::with_config(url, &config)?;
-            if !model_id.starts_with("local/") {
-                destination_endpoint = Some(endpoint.inner.url().to_owned());
-            }
-            let runtime = tokio::runtime::Handle::try_current().map_err(|_| Failure {
-                kind: Kind::Unsupported,
-                detail: "a streaming Writer needs the caller's active Tokio runtime".into(),
-            })?;
-            let stream = Arc::new(crate::fetch::Stream::new(endpoint.inner, runtime));
-            crate::fetch::streaming_writer(&store, stream, model_id, &lane, base, options.resume).map_err(from_writer)?
-        } else {
-            crate::writer(&store, base, options.resume).map_err(from_writer)?
-        };
-        Ok(Writer {
-            state: Arc::new(Mutex::new(State {
-                native: Some(raw),
-                committing: false,
-                committed: None,
-                declared,
-            })),
-            context: Context {
-                store,
-                base: options.base.cloned(),
-                dest,
-                lane,
-                model_id: options.model_id.map(str::to_owned),
-                endpoint: destination_endpoint,
-            },
-        })
+/// Open a session [`Writer`] against `client`'s store (or streaming upload endpoint).
+pub fn open_writer(client: &Client, options: WriterOptions<'_>) -> Result<Writer> {
+    if options.dest.is_some() && options.model_id.is_some() {
+        return fail(
+            Kind::Invalid,
+            "a Writer names a checkpoint file or a named model",
+        );
     }
+    let lane = match (options.lane, options.model_id) {
+        (Some(lane), Some(_)) => lane.to_owned(),
+        (None, Some(_)) => return fail(Kind::Invalid, "a model_id checkpoint names its lane"),
+        (Some(_), None) => return fail(Kind::Invalid, "a lane labels a checkpoint of a model_id upload; it needs model_id"),
+        (None, None) => String::new(),
+    };
+    let store = client.store().clone();
+    let declared = options
+        .base
+        .map(|base| {
+            base.components()
+                .iter()
+                .map(|c| c.name().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let base = options.base.map(Checkpoint::stored);
+    let dest = options
+        .dest
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| io_failure("writer destination", e))?;
+    let mut destination_endpoint = None;
+    let raw = if let Some(model_id) = options.model_id {
+        let reference: Ref = model_id.parse()?;
+        if reference.model_id.starts_with("sha256:") || reference.release.is_some() {
+            return fail(Kind::Invalid, "Writer model_id names a model, without a release");
+        }
+        let mut config = client.config().clone();
+        if let Some(token) = options.token {
+            config.token = Some(token);
+        }
+        let url = if model_id.starts_with("local/") {
+            "local"
+        } else {
+            options.endpoint.unwrap_or(&config.endpoint)
+        };
+        let endpoint = Endpoint::with_config(url, &config)?;
+        let endpoint_inner = endpoint.inner_arc();
+        if !model_id.starts_with("local/") {
+            destination_endpoint = Some(endpoint_inner.url().to_owned());
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| Failure {
+            kind: Kind::Unsupported,
+            detail: "a streaming Writer needs the caller's active Tokio runtime".into(),
+        })?;
+        let stream = Arc::new(crate::fetch::Stream::new(endpoint_inner, runtime));
+        crate::streaming_writer(&store, stream, model_id, &lane, base, options.resume).map_err(from_writer)?
+    } else {
+        crate::writer_for_store(&store, base, options.resume).map_err(from_writer)?
+    };
+    Ok(Writer {
+        state: Arc::new(Mutex::new(State {
+            native: Some(raw),
+            committing: false,
+            committed: None,
+            declared,
+        })),
+        context: Context {
+            store,
+            base: options.base.cloned(),
+            dest,
+            lane,
+            model_id: options.model_id.map(str::to_owned),
+            endpoint: destination_endpoint,
+        },
+    })
 }
 
 impl Context {
@@ -161,9 +161,8 @@ impl Context {
         if self.dest.is_some() {
             // A literal checkpoint contains run data only. Its returned handle has the same
             // metadata as reopening that file, without inventing a model context.
-            return Checkpoint::managed(
+            return Checkpoint::from_managed(
                 raw,
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -187,11 +186,10 @@ impl Context {
         let extra = std::iter::once(tree.clone())
             .chain(files.values().cloned())
             .collect();
-        let checkpoint = Checkpoint::managed(
+        let checkpoint = Checkpoint::from_managed(
             raw,
             named,
             Some(tree.clone()),
-            None,
             extra,
             self.store.clone(),
         )?;
@@ -210,22 +208,18 @@ impl Context {
 }
 
 impl Writer {
-    #[cfg(feature = "quantize")]
     pub(super) fn base_id(&self) -> Option<&ObjectRef> {
         self.context.base.as_ref().map(Checkpoint::id)
     }
 
-    #[cfg(feature = "quantize")]
     pub(super) fn bind_quantization(&mut self, identity: &str, selected: &[(String, String)]) -> Result<()> {
         self.with(|raw| raw.bind_quantization(identity, selected).map_err(from_writer))
     }
 
-    #[cfg(feature = "quantize")]
     pub(super) fn bind_normalization(&mut self, identity: &str, selected: &[(String, String)]) -> Result<()> {
         self.with(|raw| raw.bind_normalization(identity, selected).map_err(from_writer))
     }
 
-    #[cfg(feature = "quantize")]
     pub(super) fn scratch(&mut self) -> Result<crate::writer::Scratch> {
         self.with(|raw| raw.scratch().map_err(from_writer))
     }

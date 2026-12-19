@@ -73,7 +73,7 @@ pub(super) fn reference(input: &Input) -> Result<Quantized> {
         }
         Ok(stats)
     };
-    #[cfg(feature = "quantize")]
+    #[cfg(feature = "svdq")]
     let each: Vec<Result<QuantizationStats>> = {
         use rayon::prelude::*;
         out.par_chunks_mut(blocks * size)
@@ -81,7 +81,7 @@ pub(super) fn reference(input: &Input) -> Result<Quantized> {
             .map(encode)
             .collect()
     };
-    #[cfg(not(feature = "quantize"))]
+    #[cfg(not(feature = "svdq"))]
     let each: Vec<Result<QuantizationStats>> = out
         .chunks_mut(blocks * size)
         .enumerate()
@@ -516,6 +516,126 @@ fn q6_k(x: &[f32], y: &mut [u8]) {
             ql[k] = (q(0) & 0xF) | ((q(64) & 0xF) << 4);
             ql[k + 32] = (q(32) & 0xF) | ((q(96) & 0xF) << 4);
             qh[k] = (q(0) >> 4) | ((q(32) >> 4) << 2) | ((q(64) >> 4) << 4) | ((q(96) >> 4) << 6);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::format::{decode, Body, Encoding, Part, PartBytes, Tensor};
+    use cozytensors::{ExecLayout, GgmlQuant};
+
+    /// Deterministic one-block ramp covering signed values across `[-1.25, +1.25]`.
+    fn test_block_f32(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let centered = (i as f32) - (len as f32) * 0.5;
+                (centered / (len as f32) * 2.5) + (((i * 17) % 11) as f32 - 5.0) * 0.03
+            })
+            .collect()
+    }
+
+    #[test]
+    fn canonical_ggml_single_block_vectors_validate_exec_layout_and_roundtrip_decode() {
+        for &quant in GgmlQuant::ALL {
+            let block_len = quant.block_size() as usize;
+            let src_f32 = test_block_f32(block_len);
+            let mut src_bytes = Vec::with_capacity(block_len * 4);
+            for &v in &src_f32 {
+                src_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+
+            let shape = [1, block_len as u64];
+            let encoding = Encoding::ggml(quant);
+            let mut arrays = BTreeMap::new();
+            arrays.insert(
+                "values",
+                PartBytes {
+                    dtype: &Dtype::F32,
+                    shape: &shape,
+                    bytes: &src_bytes,
+                },
+            );
+            let input = Input {
+                dtype: &Dtype::F32,
+                shape: &shape,
+                encoding: &encoding,
+                arrays: &arrays,
+            };
+            let quantized = reference(&input).expect("ggml reference quantize succeeds");
+            assert_eq!(quantized.parts.len(), 1);
+            let blocks = &quantized.parts[0];
+            assert_eq!(blocks.role, "blocks");
+            assert_eq!(blocks.dtype, Dtype::U8);
+            assert_eq!(blocks.shape, vec![1, 1, quant.struct_bytes()]);
+            assert_eq!(blocks.bytes.len() as u64, quant.struct_bytes());
+
+            // 1. Produced wire tensor MUST pass `ExecLayout::validate_canonical` & `ggml_placement`.
+            let tensor = Tensor {
+                key: format!("blk.0.test.{}.weight", quant.scheme_name()),
+                dtype: Dtype::F32,
+                shape: vec![1, block_len as u64],
+                body: Body::Encoded {
+                    encoding: encoding.clone(),
+                    parts: vec![Part {
+                        role: blocks.role.clone(),
+                        dtype: blocks.dtype.clone(),
+                        shape: blocks.shape.clone(),
+                        chunk: 0,
+                        offset: 0,
+                        length: blocks.bytes.len() as u64,
+                    }],
+                },
+            };
+            assert_eq!(
+                ExecLayout::validate_canonical(&tensor).unwrap(),
+                ExecLayout::Ggml(quant)
+            );
+            let placement = ExecLayout::ggml_placement(&tensor).unwrap();
+            assert_eq!(placement.data_bytes, quant.struct_bytes());
+            assert_eq!(
+                placement.zeroed_tail_bytes,
+                quant.row_tail_bytes(block_len as u64).unwrap()
+            );
+
+            // 2. Reference CPU decoder produces bounded finite error matching quantized stats.
+            let mut parts = BTreeMap::new();
+            parts.insert(
+                "blocks",
+                PartBytes {
+                    dtype: &blocks.dtype,
+                    shape: &blocks.shape,
+                    bytes: &blocks.bytes,
+                },
+            );
+            let decoded_bytes =
+                decode::decode(&Dtype::F32, &[1, block_len as u64], &encoding, &parts).unwrap();
+            let decoded: Vec<f32> = decoded_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(decoded.len(), block_len);
+            let err_sq: f64 = src_f32
+                .iter()
+                .zip(&decoded)
+                .map(|(&a, &b)| {
+                    assert!(b.is_finite());
+                    f64::from(a - b).powi(2)
+                })
+                .sum();
+            let ref_sq: f64 = src_f32.iter().map(|&a| f64::from(a).powi(2)).sum();
+            let rel_frob = (err_sq / ref_sq).sqrt();
+            assert!(
+                rel_frob < 0.08,
+                "{}: unexpected high relative Frobenius error {rel_frob:.5}",
+                quant.scheme_name()
+            );
+            // Bit-identical determinism across repeated calls.
+            let quantized_again = reference(&input).unwrap();
+            assert_eq!(blocks.bytes, quantized_again.parts[0].bytes);
         }
     }
 }

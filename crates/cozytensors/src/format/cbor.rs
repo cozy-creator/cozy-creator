@@ -197,14 +197,15 @@ pub(crate) fn write(h: &Header) -> Result<Vec<u8>> {
         }
     }
     w.array(h.components().len());
-    for c in h.components() {
+    for (ci, c) in h.components().iter().enumerate() {
         w.array(5 + c.config_file.is_some() as usize);
         w.text(&c.name);
         w.class(&c.class);
         w.map(&c.config, Writer::config)?;
         w.array(c.tensors.len());
-        for t in &c.tensors {
-            w.array(5);
+        for (ti, t) in c.tensors.iter().enumerate() {
+            let group_id = h.tensor_group_id_at(ci, ti);
+            w.array(5 + usize::from(group_id.is_some()));
             w.text(&t.key);
             w.text(t.dtype.name());
             w.shape(&t.shape);
@@ -224,6 +225,9 @@ pub(crate) fn write(h: &Header) -> Result<Vec<u8>> {
                         w.location(&p.at());
                     }
                 }
+            }
+            if let Some(gid) = group_id {
+                w.uint(u64::from(gid));
             }
         }
         w.map(&c.assets, |w, r| { w.object(r); Ok(()) })?;
@@ -566,15 +570,20 @@ fn parse(bytes: &[u8]) -> Result<Header> {
     let mut cited = 0;
     let n = r.list("components")?;
     let mut components = Vec::with_capacity(room(n));
-    for _ in 0..n {
+    let mut tensor_groups = std::collections::HashMap::new();
+    for ci in 0..n {
         let mut fields = r.record(5, "a component")?;
         let name = r.text("a component name")?.to_owned();
         let class = r.class("a component class")?;
         let config = r.map(2, Reader::config)?.into_iter().collect();
-        let n = r.list("tensors")?;
-        let mut tensors = Vec::with_capacity(room(n));
-        for _ in 0..n {
-            tensors.push(tensor(&mut r, &encodings, &mut cited)?);
+        let tn = r.list("tensors")?;
+        let mut tensors = Vec::with_capacity(room(tn));
+        for ti in 0..tn {
+            let (t, group_id) = tensor(&mut r, &encodings, &mut cited)?;
+            if let Some(gid) = group_id {
+                tensor_groups.insert((ci as usize, ti as usize), gid);
+            }
+            tensors.push(t);
         }
         let assets = r.map(2, |r, _| r.object("an asset"))?;
         // Later fields follow config_file, which is then `config.json` for the default.
@@ -607,12 +616,15 @@ fn parse(bytes: &[u8]) -> Result<Header> {
     if r.at != bytes.len() {
         return invalid(format!("{} bytes after the header", bytes.len() - r.at));
     }
-    Header::new(chunks, pipeline, components, metadata)
+    let mut header = Header::new(chunks, pipeline, components, metadata)?;
+    header.set_tensor_groups_raw(tensor_groups);
+    Ok(header)
 }
 
-/// One tensor. `cited` counts the encodings cited so far: each is first cited in table order.
-fn tensor(r: &mut Reader, encodings: &[Encoding], cited: &mut usize) -> Result<Tensor> {
-    let fields = r.record(5, "a tensor")?;
+/// One tensor plus its optional pack-time logical `group_id`.
+/// `cited` counts the encodings cited so far: each is first cited in table order.
+fn tensor(r: &mut Reader, encodings: &[Encoding], cited: &mut usize) -> Result<(Tensor, Option<u32>)> {
+    let mut fields = r.record(5, "a tensor")?;
     let key = r.text("a tensor key")?.to_owned();
     let dtype = r.dtype()?;
     let shape = r.shape()?;
@@ -652,13 +664,26 @@ fn tensor(r: &mut Reader, encodings: &[Encoding], cited: &mut usize) -> Result<T
             }
         }
     };
+    // Optional trailing field 6: pack-time logical `group_id: uint` (tfs-315, spec §4 & §10).
+    let group_id = if fields > 0 {
+        fields -= 1;
+        let raw = r.uint("a tensor group_id")?;
+        let gid = u32::try_from(raw)
+            .map_err(|_| super::Error::Invalid(format!("{key}: group_id {raw} exceeds u32::MAX")))?;
+        Some(gid)
+    } else {
+        None
+    };
     r.skip(fields, 3)?;
-    Ok(Tensor {
-        key,
-        dtype,
-        shape,
-        body,
-    })
+    Ok((
+        Tensor {
+            key,
+            dtype,
+            shape,
+            body,
+        },
+        group_id,
+    ))
 }
 
 #[cfg(test)]
@@ -722,5 +747,67 @@ mod tests {
                 "expected forbidden spec §9 trailing extension {label:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn tensor_group_id_roundtrips_deterministically_through_cbor() {
+        let chunks = vec![
+            ObjectRef { sha256: "a".repeat(64), length: 64 << 20 },
+            ObjectRef { sha256: "b".repeat(64), length: 16 << 20 },
+        ];
+        let mut h = Header::new(
+            chunks,
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("cozy", "1", "DiT"),
+                tensors: vec![
+                    Tensor {
+                        key: "block.0.qkv".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![48 << 20],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 48 << 20 }),
+                    },
+                    Tensor {
+                        key: "block.0.mlp".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![24 << 20],
+                        body: Body::Data(Location { chunk: 0, offset: 48 << 20, length: 24 << 20 }),
+                    },
+                    Tensor {
+                        key: "norm_out.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 1, offset: 8 << 20, length: 4096 }),
+                    },
+                ],
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        // Untouched header has None for all tensors and roundtrips identically.
+        assert_eq!(h.tensor_group_id("transformer", "block.0.qkv"), None);
+        let bytes_without = h.to_cbor().unwrap();
+        assert_eq!(Header::from_cbor(&bytes_without).unwrap(), h);
+
+        // Assign logical group_id = 7 spanning >64 MiB (72 MiB across chunk 0 + chunk 1).
+        h.set_tensor_group_id("transformer", "block.0.qkv", Some(7)).unwrap();
+        h.set_tensor_group_id("transformer", "block.0.mlp", Some(7)).unwrap();
+        let bytes_with = h.to_cbor().unwrap();
+        assert_ne!(bytes_with, bytes_without);
+        let parsed = Header::from_cbor(&bytes_with).unwrap();
+        assert_eq!(parsed, h);
+        assert_eq!(parsed.to_cbor().unwrap(), bytes_with);
+        assert_eq!(parsed.tensor_group_id("transformer", "block.0.qkv"), Some(7));
+        assert_eq!(parsed.tensor_group_id("transformer", "block.0.mlp"), Some(7));
+        assert_eq!(parsed.tensor_group_id("transformer", "norm_out.weight"), None);
+
+        let groups = parsed.logical_groups("transformer");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].group_id, 7);
+        assert_eq!(groups[0].chunks, vec![0, 1]);
+        assert_eq!(groups[0].total_bytes, 72 << 20);
     }
 }

@@ -9,7 +9,7 @@ use std::io::Read;
 use tensorfs::Result;
 use tensorfs::format::{ClassRef, Dtype, Encoding, GlobalScale, NibbleOrder, ObjectRef, ScaleLayout};
 use tensorfs::store::Store;
-use tensorfs::writer::{Data, PartData, Source};
+use tensorfs_tools::writer::{Data, PartData, Source, Writer};
 
 pub(crate) struct Noise {
     state: u64,
@@ -233,8 +233,8 @@ const CONFIGS: [(&str, [&str; 3], &str); 2] = [
 
 /// Writes the cozytensors; its header, pinned under its digest.
 pub(crate) fn ckpt(store: &Store, blocks: u64, scale: u64, plain: bool, files: bool) -> Result<ObjectRef> {
-    let mut w = store.writer(None, None)?;
-    w.before_commit(tensorfs::family::reverify);
+    let mut w = Writer::open(store, None, None)?;
+    w.before_commit(tensorfs_tools::family::reverify);
     if files {
         for (component, [library, version, name], config) in CONFIGS {
             let config = serde_json::from_str(config).expect("a config");

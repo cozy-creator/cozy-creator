@@ -35,6 +35,10 @@ pub(crate) struct Item<'a> {
     /// True only when the part already lives in dedicated grid objects (`Source::Reuse` or a
     /// resumed legacy `At::Grid` journal entry) that cannot be repacked with neighbors.
     pub standalone: bool,
+    /// Optional pack-time logical block/group identifier (`spec/cozytensors.md` §10).
+    /// When present, logical group boundaries are driven by `group_id` independently of the
+    /// `<= 64 MiB` physical chunk transfer window cap.
+    pub group_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +53,9 @@ pub(crate) struct Plan {
 pub(crate) fn plan(items: &[Item]) -> Plan {
     let mut chunks: Vec<u64> = Vec::new();
     let mut places = vec![Location::default(); items.len()];
-    // The open pack: its chunk index, component name, block scope, and optional isolation group.
-    let mut pack: Option<(usize, &str, &str, Option<&'static str>)> = None;
+    // The open pack: its chunk index, component name, block scope, explicit logical group id,
+    // and optional isolation group.
+    let mut pack: Option<(usize, &str, &str, Option<u32>, Option<&'static str>)> = None;
 
     for (i, it) in items.iter().enumerate() {
         if it.length == 0 {
@@ -75,8 +80,13 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
 
         let block = block_of(it.key);
         let group = isolation_group(it.key);
-        let start_in_open = pack.and_then(|(c, component, last_block, last_group)| {
-            if component != it.component || last_block != block || last_group != group {
+        let start_in_open = pack.and_then(|(c, component, last_block, last_gid, last_group)| {
+            if component != it.component || last_gid != it.group_id {
+                return None;
+            }
+            // When an explicit pack-time `group_id` is declared, it defines logical block
+            // identity directly; otherwise fall back to dotted block prefix + isolation group.
+            if it.group_id.is_none() && (last_block != block || last_group != group) {
                 return None;
             }
             let start = chunks[c].next_multiple_of(ALIGN);
@@ -112,7 +122,7 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
             cur_offset = 0;
         }
 
-        pack = Some((cur_chunk, it.component, block, group));
+        pack = Some((cur_chunk, it.component, block, it.group_id, group));
     }
 
     Plan { chunks, places }
@@ -197,6 +207,7 @@ mod tests {
             key,
             length,
             standalone: false,
+            group_id: None,
         }
     }
 
@@ -397,6 +408,7 @@ mod tests {
                 key: "blocks.0.reused",
                 length: 70 * mib,
                 standalone: true,
+                group_id: None,
             },
             item("dit", "blocks.0.b", 4096),
         ];

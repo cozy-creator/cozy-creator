@@ -865,6 +865,7 @@ fn float_reader<'s>(source: &'s Checkpoint, pending: &'s Pending<'_>) -> FloatRe
     }
 }
 
+#[cfg(feature = "svdq")]
 async fn read_window(
     source: &Checkpoint,
     pending: &Pending<'_>,
@@ -1012,6 +1013,7 @@ impl FloatReader<'_> {
     }
 }
 
+#[cfg(feature = "svdq")]
 #[allow(clippy::too_many_arguments)]
 async fn read_named_part(
     source: &Checkpoint,

@@ -2203,8 +2203,8 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
-    use tensorfs::format::decode::PartBytes;
-    use tensorfs::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
+    use tensorfs_tools::format::decode::PartBytes;
+    use tensorfs_tools::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Encoding, Header, Location, Part, Tensor,
     };

@@ -1,12 +1,18 @@
 //! Completed calibration data enters the existing conversion transaction. No model callbacks.
 use super::*;
 
+#[cfg(feature = "svdq")]
 pub(super) struct PendingFit {
     component: Component,
     rows_dtype: Dtype,
     samples: usize,
     pub(super) required_buffer_bytes: usize,
     io_buffer_bytes: usize,
+}
+
+#[cfg(not(feature = "svdq"))]
+pub(super) struct PendingFit {
+    pub(super) required_buffer_bytes: usize,
 }
 
 pub(super) fn parts(rows: u64, cols: u64) -> Vec<(String, Dtype, Vec<u64>)> {
@@ -21,6 +27,19 @@ pub(super) fn parts(rows: u64, cols: u64) -> Vec<(String, Dtype, Vec<u64>)> {
     ]
 }
 
+#[cfg(not(feature = "svdq"))]
+pub(super) fn preflight(
+    _spec: &QuantizeTensor,
+    _options: &Quantization<'_>,
+    _active: bool,
+) -> Result<PendingFit> {
+    fail(
+        Kind::Unsupported,
+        "SVDQ fitting requires building `tensorfs-tools` with `--features svdq`",
+    )
+}
+
+#[cfg(feature = "svdq")]
 pub(super) fn preflight(
     spec: &QuantizeTensor,
     options: &Quantization<'_>,
@@ -119,6 +138,7 @@ pub(super) fn preflight(
     })
 }
 
+#[cfg(feature = "svdq")]
 fn floats(len: usize) -> Result<Vec<f32>> {
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|_| Failure {
@@ -128,6 +148,7 @@ fn floats(len: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+#[cfg(feature = "svdq")]
 async fn read_calibration(
     source: &Checkpoint,
     pending: &PendingFit,
@@ -181,6 +202,20 @@ async fn read_calibration(
 }
 
 impl Writer {
+    #[cfg(not(feature = "svdq"))]
+    pub(super) async fn quantize_fit(
+        &mut self,
+        _source: &Checkpoint,
+        _pending: &Pending<'_>,
+        _options: &Quantization<'_>,
+    ) -> Result<QuantizedTensor> {
+        fail(
+            Kind::Unsupported,
+            "SVDQ fitting requires building `tensorfs-tools` with `--features svdq`",
+        )
+    }
+
+    #[cfg(feature = "svdq")]
     pub(super) async fn quantize_fit(
         &mut self,
         source: &Checkpoint,

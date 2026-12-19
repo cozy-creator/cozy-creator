@@ -194,6 +194,15 @@ impl Checkpoint {
         &self.repo_files
     }
 
+    /// Strictly validate every tensor in this checkpoint against [`crate::ExecLayout::validate_header`].
+    ///
+    /// Loudly refuses non-canonical wire encodings (such as ComfyUI NVFP4 `high_first` /
+    /// `cublas_128x4` or reciprocal `divide`) on open before binding to GPU kernels (`tfs-315`, `tfs-316`).
+    pub fn validate_canonical(&self) -> Result<()> {
+        crate::ExecLayout::validate_header(&self.header)?;
+        Ok(())
+    }
+
     /// Resolve the on-disk path of chunk `index` (for `Store` and `Folder` backings).
     /// Returns [`Error::Invalid`] for embedded portable files where chunks share one file.
     pub fn chunk_path(&self, index: usize) -> Result<PathBuf> {

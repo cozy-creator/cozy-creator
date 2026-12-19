@@ -518,6 +518,7 @@ dependencies = [
  "strassen-media",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -885,6 +886,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
@@ -960,6 +962,7 @@ dependencies = [
  "strassen-media",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1629,6 +1632,7 @@ dependencies = [
  "strassen-media",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -2898,6 +2902,7 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
+ "tensorfs-tools",
  "thiserror 2.0.21",
 ]
 
@@ -4579,6 +4584,7 @@ dependencies = [
  "serde_json",
  "strassen",
  "tensorfs",
+ "tensorfs-tools",
  "thiserror 2.0.21",
 ]
 
@@ -4823,18 +4829,12 @@ dependencies = [
  "base64",
  "bytes",
  "cozytensors",
- "faer",
  "flate2",
  "futures-util",
  "jiff",
  "libc",
  "pep440_rs",
  "platform",
- "pulp",
- "rand 0.9.5",
- "rand_chacha",
- "rand_distr",
- "rayon",
  "reqwest",
  "rustix",
  "rustls",
@@ -4846,8 +4846,34 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "webpki-roots",
+]
+
+[[package]]
+name = "tensorfs-tools"
+version = "0.29.0-dev"
+dependencies = [
+ "base64",
+ "bytes",
+ "cozytensors",
+ "faer",
+ "libc",
+ "platform",
+ "pulp",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rand_distr",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

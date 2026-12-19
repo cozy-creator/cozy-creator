@@ -38,9 +38,10 @@ config-value = bool / bounded-int / tstr / float / null / [* config-value] / {* 
 ; A config is parsed JSON: its floats are finite.
 
 tensor     = plain / encoded
-plain      = [key: tstr, dtype, shape, 0, location, * any]
-encoded    = [key: tstr, dtype, shape, encoding: uint .gt 0, parts: [+ part], * any]
+plain      = [key: tstr, dtype, shape, 0, location, ? (group_id: uint, * any)]
+encoded    = [key: tstr, dtype, shape, encoding: uint .gt 0, parts: [+ part], ? (group_id: uint, * any)]
 ; key is non-empty, unique within its component. encoding i cites encodings[i - 1].
+; optional group_id (0..=2^32-1) records pack-time logical group identity independent of <= 64 MiB transfer windows.
 part       = [role: tstr .size (1..), dtype, shape, location, * any]
 ; role is unique within its tensor.
 

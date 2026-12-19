@@ -25,10 +25,9 @@ pub use fp8::FP8_ROWWISE_STRATEGY;
 pub use ggml::{GGML_REF_STRATEGY, written as ggml_written};
 pub use int8::CONVROT_STRATEGY;
 pub use nvfp4::MIN_SSE_STRATEGY;
-#[cfg(feature = "quantize")]
-pub use svdq::{
-    SVDQ_FIT_STRATEGY, svdq_fit, svdq_fit_workspace,
-};
+pub use svdq::SVDQ_FIT_STRATEGY;
+#[cfg(feature = "svdq")]
+pub use svdq::{svdq_fit, svdq_fit_workspace};
 pub use w4a8::W4A8_STRATEGY;
 
 /// What a producer encodes: the logical tensor, the target encoding and the source arrays by name.

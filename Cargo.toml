@@ -51,6 +51,7 @@ members = [
     "crates/strassen-kernels/codegen",
     "crates/strassen-media",
     "crates/tensorfs",
+    "crates/tensorfs-tools",
     "crates/varena",
 ]
 
@@ -87,6 +88,7 @@ strassen-kernels = { path = "crates/strassen-kernels", default-features = false 
 strassen-media = { path = "crates/strassen-media" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
+tensorfs-tools = { path = "crates/tensorfs-tools" }
 # Pure-CPU `ledger` by default; GPU crates opt into `cuda` (+ `kernel-fork-guard`).
 varena = { path = "crates/varena", default-features = false }
 

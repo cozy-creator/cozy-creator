@@ -1854,7 +1854,7 @@ mod tests {
     #[test]
     fn flux2_dev_keys_and_shapes_match_tensorfs_family_100_percent() {
         let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs/families/flux-2.json"))
+            serde_json::from_str(include_str!("../../../tensorfs-tools/families/flux-2.json"))
                 .expect("valid flux-2.json family spec");
         let keys_arr = family_json["components"]["transformer"]["keys"]
             .as_array()
@@ -2034,7 +2034,7 @@ mod tests {
             Tensor as TfTensor, Value,
         };
         fn align_chunk(offset: u64) -> u64 {
-            let align = tensorfs::format::layout::ALIGN;
+            let align = tensorfs::format::ALIGN;
             (offset + align - 1) & !(align - 1)
         }
         fn make_header(lane: QuantLane) -> Header {

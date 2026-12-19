@@ -21,9 +21,9 @@ use api::{
 };
 use tensorfs::{
     Endpoint,
-    family::{Facts, parts::Reads},
     format::{Header, ObjectRef},
 };
+use tensorfs_tools::family::{Facts, parts::Reads};
 
 use super::{quantize::distribution, reader};
 use crate::api::Api;

@@ -7,7 +7,7 @@ use crate::failure::{fail, Failure, Kind, Result};
 use crate::format::{Body, Tree};
 use crate::import::{self, remote::Access};
 
-use super::{provider, Checkpoint, Client};
+use super::{from_native, Checkpoint, Client, NativeProvider};
 
 /// A failing callback stops conversion before finalization starts.
 pub type ConvertProgress<'a> = dyn Fn(&str, u64, u64) -> Result<()> + Sync + 'a;
@@ -46,7 +46,6 @@ impl ConversionControl {
         (self.read_bytes.load(Ordering::Acquire), self.written_tensors.load(Ordering::Acquire), self.written_bytes.load(Ordering::Acquire))
     }
 
-    #[cfg(feature = "quantize")]
     pub(crate) async fn cancelled(&self) {
         let notified = self.notify.notified();
         tokio::pin!(notified);
@@ -119,95 +118,97 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-impl Client {
-    fn import_access(&self, control: &Control) -> Result<Access> {
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| Failure {
-            kind: Kind::Unsupported,
-            detail: "conversion needs the caller's active Tokio runtime".into(),
-        })?;
-        let token = self.config.token.clone().map(|p| {
-            Arc::new(provider::NativeProvider(p)) as Arc<dyn crate::fetch::TokenProvider>
-        });
-        Ok(Access {
-            token,
-            runtime: Some(runtime),
-            cancelled: Some(control.cancelled.clone()),
-            cancel_notify: Some(control.notify.clone()),
-            ca_der: self.config.ca_der.clone(),
-            ..Access::default()
-        })
-    }
+fn import_access(client: &Client, control: &Control) -> Result<Access> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| Failure {
+        kind: Kind::Unsupported,
+        detail: "conversion needs the caller's active Tokio runtime".into(),
+    })?;
+    let token = client.config().token.clone().map(|p| {
+        Arc::new(NativeProvider(p)) as Arc<dyn crate::fetch::TokenProvider>
+    });
+    Ok(Access {
+        token,
+        runtime: Some(runtime),
+        cancelled: Some(control.cancelled.clone()),
+        cancel_notify: Some(control.notify.clone()),
+        ca_der: client.config().ca_der.clone(),
+        ..Access::default()
+    })
+}
 
-    /// Convert into the managed store with the same native Writer, layouts and byte engine.
-    /// Callbacks may refuse until finalization starts; an atomic commit already in progress
-    /// cannot be undone by dropping its awaiting future.
-    pub async fn convert_to_cozytensors(&self, sources: &[String], options: &Convert<'_>) -> Result<Checkpoint> {
-        if sources.is_empty() {
-            return fail(Kind::Invalid, "convert needs a source");
-        }
-        let control = Arc::new(Control::default());
-        let access = self.import_access(&control)?;
-        let (sources, store) = (sources.to_owned(), self.store.clone());
-        let converter = options.converter.map(str::to_owned);
-        let source_variant = options.source_variant.map(str::to_owned);
-        let worker_control = control.clone();
-        blocking(control, options.progress, move |events| {
-            let report = |stage: &str, held, total| {
-                let (ack, wait) = mpsc::sync_channel(1);
-                if events
-                    .send(Event {
-                        stage: stage.into(),
-                        held,
-                        total,
-                        ack,
-                    })
-                    .is_err()
-                    || wait.recv().is_err()
-                {
-                    worker_control.cancel();
+/// Convert into the managed store with the same native Writer, layouts and byte engine.
+/// Callbacks may refuse until finalization starts; an atomic commit already in progress
+/// cannot be undone by dropping its awaiting future.
+pub async fn convert_to_cozytensors(
+    client: &Client,
+    sources: &[String],
+    options: &Convert<'_>,
+) -> Result<Checkpoint> {
+    if sources.is_empty() {
+        return fail(Kind::Invalid, "convert needs a source");
+    }
+    let control = Arc::new(Control::default());
+    let access = import_access(client, &control)?;
+    let (sources, store) = (sources.to_owned(), client.store().clone());
+    let converter = options.converter.map(str::to_owned);
+    let source_variant = options.source_variant.map(str::to_owned);
+    let worker_control = control.clone();
+    blocking(control, options.progress, move |events| {
+        let report = |stage: &str, held, total| {
+            let (ack, wait) = mpsc::sync_channel(1);
+            if events
+                .send(Event {
+                    stage: stage.into(),
+                    held,
+                    total,
+                    ack,
+                })
+                .is_err()
+                || wait.recv().is_err()
+            {
+                worker_control.cancel();
+            }
+        };
+        let stopped = || worker_control.stopped();
+        let tmp = store.root().join("tmp");
+        let request = import::Request {
+            sources: &sources,
+            converter: converter.as_deref(),
+            source_variant: source_variant.as_deref(),
+            trained_on: None,
+            access: &access,
+            tmp: &tmp,
+            progress: &report,
+            stop: Some(&stopped),
+        };
+        let (header, files) =
+            import::into_store(&store, &request, None).map_err(from_native)?;
+        worker_control.check()?;
+        let raw = store.checkpoint(&header)?;
+        let lane = import::main_lane(raw.header().tensors().map(|(_, tensor)| {
+            let (encoding, length) = match &tensor.body {
+                Body::Data(at) => (None, at.length),
+                Body::Encoded { encoding, parts } => {
+                    (Some(encoding), parts.iter().map(|p| p.length).sum())
                 }
             };
-            let stopped = || worker_control.stopped();
-            let tmp = store.root().join("tmp");
-            let request = import::Request {
-                sources: &sources,
-                converter: converter.as_deref(),
-                source_variant: source_variant.as_deref(),
-                trained_on: None,
-                access: &access,
-                tmp: &tmp,
-                progress: &report,
-                stop: Some(&stopped),
-            };
-            let (header, files) = import::into_store(&store, &request, None).map_err(provider::from_native)?;
-            worker_control.check()?;
-            let raw = store.checkpoint(&header)?;
-            let lane = import::main_lane(raw.header().tensors().map(|(_, tensor)| {
-                let (encoding, length) = match &tensor.body {
-                    Body::Data(at) => (None, at.length),
-                    Body::Encoded { encoding, parts } => {
-                        (Some(encoding), parts.iter().map(|p| p.length).sum())
-                    }
-                };
-                (&tensor.dtype, encoding, length)
-            }));
-            let parsed = Tree::of(&lane, header.clone(), &files)?;
-            worker_control.check()?;
-            let tree = store.put_tree(&parsed)?;
-            let extra = std::iter::once(tree.clone())
-                .chain(files.values().cloned())
-                .collect();
-            let checkpoint = Checkpoint::managed(
-                raw,
-                None,
-                Some(tree.clone()),
-                None,
-                extra,
-                store.clone(),
-            )?;
-            store.used(&tree.sha256, std::iter::once(&tree).chain(files.values()))?;
-            Ok(checkpoint)
-        })
-        .await
-    }
+            (&tensor.dtype, encoding, length)
+        }));
+        let parsed = Tree::of(&lane, header.clone(), &files)?;
+        worker_control.check()?;
+        let tree = store.put_tree(&parsed)?;
+        let extra = std::iter::once(tree.clone())
+            .chain(files.values().cloned())
+            .collect();
+        let checkpoint = Checkpoint::from_managed(
+            raw,
+            None,
+            Some(tree.clone()),
+            extra,
+            store.clone(),
+        )?;
+        store.used(&tree.sha256, std::iter::once(&tree).chain(files.values()))?;
+        Ok(checkpoint)
+    })
+    .await
 }

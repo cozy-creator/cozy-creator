@@ -14,9 +14,8 @@ use platform::durable;
 use super::retention::{self, Hold};
 use super::{fail, invalid, Error, Result, Store};
 use crate::format::{
-    self, decode, is_header, tensor_key_matches_pattern, Body, Component, Header, Location,
-    ObjectRef, PartBytes, Pipeline, TableEntry, TableIndex, Tensor, Tree, CHUNKS_DIR,
-    TABLE_INDEX_PATH,
+    self, is_header, tensor_key_matches_pattern, Body, Component, Header, Location, ObjectRef,
+    Pipeline, TableEntry, TableIndex, Tensor, Tree, CHUNKS_DIR, TABLE_INDEX_PATH,
 };
 
 pub use cozytensors::store::Selection;
@@ -976,7 +975,8 @@ impl Checkpoint {
         Ok(())
     }
 
-    /// A tensor's logical bytes, in its dtype: encoded parts go through the reference decode.
+    /// A plain tensor's logical bytes, in its dtype. Encoded tensors must be read by raw parts
+    /// (`read_part` / `DirectReader`) at runtime or decoded offline via `tensorfs-tools`.
     pub fn read(&self, component: &str, key: &str) -> Result<Vec<u8>> {
         let tensor = self.tensor(component, key)?;
         let raw = |at: &Location| {
@@ -986,25 +986,12 @@ impl Checkpoint {
         };
         match &tensor.body {
             Body::Data(at) => raw(at),
-            Body::Encoded { encoding, parts } => {
-                let bytes = parts
-                    .iter()
-                    .map(|p| raw(&p.at()))
-                    .collect::<Result<Vec<_>>>()?;
-                let views: BTreeMap<&str, PartBytes> = parts
-                    .iter()
-                    .zip(&bytes)
-                    .map(|(p, b)| {
-                        let view = PartBytes {
-                            dtype: &p.dtype,
-                            shape: &p.shape,
-                            bytes: b,
-                        };
-                        (p.role.as_str(), view)
-                    })
-                    .collect();
-                Ok(decode(&tensor.dtype, &tensor.shape, encoding, &views)?)
-            }
+            Body::Encoded { encoding, .. } => Err(Error::Format(format::Error::UnknownScheme(
+                format!(
+                    "{} (offline CPU decoding lives in `tensorfs-tools`; runtime loaders read raw parts directly)",
+                    encoding.scheme
+                ),
+            ))),
         }
     }
 }

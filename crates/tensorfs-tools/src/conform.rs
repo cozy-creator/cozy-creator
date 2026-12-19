@@ -11,8 +11,10 @@ use std::time::SystemTime;
 use bytes::Bytes;
 
 use base64::engine::{general_purpose::STANDARD, Engine as _};
-use super::endpoint::{upload_checkpoint, Endpoint, Hardware, Payload, UploadControl};
-use super::{Client, Config, Fetcher, Origin, Want};
+use crate::fetch::{
+    upload_checkpoint, Client, Config, Endpoint, Fetcher, Hardware, Origin, Payload, UploadControl,
+    Want,
+};
 use crate::err::{Code, Refusal, Result};
 use crate::format::{Config as HeaderConfig, Dtype, ObjectRef, Tree};
 use crate::sha256::hex_digest;
@@ -58,7 +60,7 @@ fn expect(cond: bool, why: impl FnOnce() -> String) -> std::result::Result<(), S
 fn fixture(scratch: &Path) -> Result<(Store, ObjectRef)> {
     let failed = crate::store::Error::refusal;
     let store = Store::open(scratch.join("fixture")).map_err(failed)?;
-    let mut w = crate::writer(&store, None, None).map_err(failed)?;
+    let mut w = crate::writer_for_store(&store, None, None).map_err(failed)?;
     let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
     let config: HeaderConfig = serde_json::from_str(r#"{"conformance":1}"#).unwrap();
     let mut c = w.component("model", Default::default(), config, None).map_err(failed)?;

@@ -29,7 +29,7 @@ use crate::{
     verify_manifest_bijection_fused,
 };
 
-const IDEOGRAM46_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/ideogram-4-6.json");
+const IDEOGRAM46_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/ideogram-4-6.json");
 
 fn tiny_config(fused_qkv: bool) -> Ideogram46Config {
     Ideogram46Config {

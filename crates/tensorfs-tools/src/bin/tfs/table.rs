@@ -14,12 +14,13 @@ use tensorfs::format::{
     ObjectRef, TableEntry, TableIndex, Tree, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
 use tensorfs::store::Store;
-use tensorfs::tables::{
+use tensorfs::{Client, Download, Failure, Kind, Ref, Result, Selection};
+use tensorfs_tools::export_safetensors_selected;
+use tensorfs_tools::tables::{
     attach_side_file_to_dir, format_bytes_human, inspect_savings_header, inspect_savings_repo_dir,
     inspect_side_file_bytes, repo_files_side_file_bytes, verify_repo_dir,
     verify_session_checkpoint, write_file_atomic,
 };
-use tensorfs::{Client, Download, Failure, Kind, Ref, Result, Selection};
 
 use crate::{object, open, Args, Done};
 
@@ -640,7 +641,7 @@ pub(crate) async fn extract(client: &Client, args: &Args, src_ref: &str) -> Done
         .await?;
 
     let out_path = Path::new(out_arg);
-    let summary = src.export_safetensors_selected(component, &matched_keys, out_path, false)?;
+    let summary = export_safetensors_selected(&src, component, &matched_keys, out_path, false)?;
 
     let meta_object = match (meta_out_arg, meta_bytes.as_ref()) {
         (Some(meta_path_str), Some(bytes)) => {

@@ -482,7 +482,6 @@ pub fn verify_store_checkpoint(checkpoint: &StoreCheckpoint) -> Result<TableVeri
 
 /// Verify an open session [`crate::Checkpoint`]'s attached `tables/index.json` (`cozy.tables/1`)
 /// and side-file tables.
-#[cfg(feature = "net")]
 pub fn verify_session_checkpoint(checkpoint: &crate::Checkpoint) -> Result<TableVerificationReport> {
     verify_against_reader(
         checkpoint.header(),
@@ -1218,48 +1217,56 @@ mod tests {
                 key: "proj_in.weight",
                 length: 4096,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "norm_out.norm.weight",
                 length: 4096,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "time_embedder.linear_1.weight",
                 length: 16_384,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "norm_out.linear.weight",
                 length: 16_384,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "transformer_blocks.0.attn.to_q.weight",
                 length: 32_768,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "transformer_blocks.0.adaln_proj.linear.weight",
                 length: 65_536,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "transformer_blocks.1.attn.to_q.weight",
                 length: 32_768,
                 standalone: false,
+                group_id: None,
             },
             Item {
                 component: "transformer",
                 key: "transformer_blocks.1.adaln_proj.linear.weight",
                 length: 65_536,
                 standalone: false,
+                group_id: None,
             },
         ];
         let p = plan(&items);

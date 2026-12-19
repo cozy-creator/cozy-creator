@@ -15,8 +15,6 @@ use platform::lock;
 use super::{fail, invalid, platform, Error, Result, Store};
 use crate::format::{Model, ObjectRef};
 
-pub(crate) use cozytensors::store::records::is_name;
-
 impl Store {
     pub(super) fn lock(&self, dir: &str) -> Result<lock::DirLock> {
         let path = self.root.join(dir);

@@ -12,9 +12,9 @@ pub mod tables;
 mod value;
 
 pub use doc::{
-    is_digest, segment, Body, ClassRef, Component, Encoding, GlobalScale, Header, Location,
-    Metadata, NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span, Tensor,
-    CONFIG_FILE,
+    is_digest, segment, Body, ClassRef, Component, Encoding, GlobalScale, GroupDescriptor, Header,
+    Location, Metadata, NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span,
+    Tensor, CONFIG_FILE,
 };
 pub use dtype::Dtype;
 pub use json::config_json;

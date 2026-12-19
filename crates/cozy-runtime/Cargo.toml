@@ -91,7 +91,8 @@ steppe-h3-video = { path = "../models/steppe-h3-video" }
 upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true
-tensorfs = { workspace = true, features = ["net", "quantize"] }
+tensorfs = { workspace = true, features = ["net"] }
+tensorfs-tools.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

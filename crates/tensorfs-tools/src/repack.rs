@@ -52,6 +52,7 @@ struct SourcePart<'a> {
     component: &'a str,
     key: &'a str,
     loc: Location,
+    group_id: Option<u32>,
 }
 
 struct DestSlice {
@@ -90,11 +91,13 @@ pub fn repack_checkpoint_with_progress(
     for comp in src_header.components() {
         for tensor in &comp.tensors {
             total_tensors += 1;
+            let group_id = src_header.tensor_group_id(&comp.name, &tensor.key);
             match &tensor.body {
                 Body::Data(loc) => parts.push(SourcePart {
                     component: comp.name.as_str(),
                     key: tensor.key.as_str(),
                     loc: *loc,
+                    group_id,
                 }),
                 Body::Encoded { parts: enc_parts, .. } => {
                     for p in enc_parts {
@@ -102,6 +105,7 @@ pub fn repack_checkpoint_with_progress(
                             component: comp.name.as_str(),
                             key: tensor.key.as_str(),
                             loc: p.at(),
+                            group_id,
                         });
                     }
                 }
@@ -116,6 +120,7 @@ pub fn repack_checkpoint_with_progress(
             key: p.key,
             length: p.loc.length,
             standalone: false,
+            group_id: p.group_id,
         })
         .collect();
     let plan = layout::plan(&items);
@@ -401,12 +406,19 @@ pub fn repack_checkpoint_with_progress(
         })
         .collect();
 
-    let new_header = Header::new(
+    let mut new_header = Header::new(
         new_chunks,
         src_header.pipeline().cloned(),
         new_components,
         src_header.metadata.clone(),
     )?;
+    for comp in src_header.components() {
+        for tensor in &comp.tensors {
+            if let Some(gid) = src_header.tensor_group_id(&comp.name, &tensor.key) {
+                new_header.set_tensor_group_id(&comp.name, &tensor.key, Some(gid))?;
+            }
+        }
+    }
 
     // 6. Pre-commit independent bit-exact SHA-256 verification: read back every tensor part
     //    from the newly admitted blobs in `dst_store` and assert bit-exact parity against
@@ -1202,10 +1214,10 @@ mod tests {
                 };
                 assert_eq!(raw_r, expected_raw[&map_key]);
             }
-            // Logical decoded bytes via `Checkpoint::read`
+            // Logical decoded bytes via `decode_checkpoint_tensor`
             assert_eq!(
-                legacy_ck.read(comp_name, &tensor.key).unwrap(),
-                repacked_ck.read(comp_name, &tensor.key).unwrap(),
+                crate::decode_checkpoint_tensor(&legacy_ck, comp_name, &tensor.key).unwrap(),
+                crate::decode_checkpoint_tensor(&repacked_ck, comp_name, &tensor.key).unwrap(),
                 "decoded read mismatch for {comp_name}/{}",
                 tensor.key
             );
@@ -1232,7 +1244,7 @@ mod tests {
         let t0 = pattern_bytes(100, 36 * mib);
         let t1 = pattern_bytes(101, 36 * mib);
         let t2 = pattern_bytes(102, 8192);
-        let mut w = store.writer(None, None).unwrap();
+        let mut w = crate::writer::Writer::open(&store, None, None).unwrap();
         {
             let mut c = w
                 .component("dit", ClassRef::default(), Config::new(), None)
@@ -1328,13 +1340,12 @@ mod tests {
         assert_eq!(report.verified_assets, 2);
         for (comp_name, tensor) in legacy_ck.header().tensors() {
             assert_eq!(
-                legacy_ck.read(comp_name, &tensor.key).unwrap(),
-                repacked_ck.read(comp_name, &tensor.key).unwrap(),
+                crate::decode_checkpoint_tensor(&legacy_ck, comp_name, &tensor.key).unwrap(),
+                crate::decode_checkpoint_tensor(&repacked_ck, comp_name, &tensor.key).unwrap(),
             );
         }
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn client_open_and_repack_reads_old_and_repacked_checkpoints_identically() {
         let dir = tempfile::tempdir().unwrap();
@@ -1355,7 +1366,10 @@ mod tests {
                 .open(&legacy_ref, &crate::Open::default())
                 .await
                 .unwrap();
-            let (opened_repacked, report) = client.repack(&opened_legacy, None).await.unwrap();
+            let (opened_repacked, report) =
+                crate::repack_checkpoint_session(&client, &opened_legacy, None)
+                    .await
+                    .unwrap();
             assert_eq!(report.verified_tensors, 10);
             assert_eq!(report.verified_parts, 11);
             assert_eq!(report.verified_assets, 2);
@@ -1382,8 +1396,8 @@ mod tests {
                         comp.name(),
                         tensor.key
                     );
-                    let a_dec = comp.read_decoded(&tensor.key).unwrap();
-                    let b_dec = repacked_comp.read_decoded(&tensor.key).unwrap();
+                    let a_dec = crate::read_decoded(&comp, &tensor.key).unwrap();
+                    let b_dec = crate::read_decoded(&repacked_comp, &tensor.key).unwrap();
                     assert_eq!(
                         a_dec, b_dec,
                         "Client::open decoded read mismatch between legacy and repacked for {}/{}",

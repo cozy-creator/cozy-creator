@@ -9956,7 +9956,7 @@ mod tests {
         let mut tensor = |key: &str, rows: usize, cols: usize, period: usize| {
             let offset = bytes
                 .len()
-                .next_multiple_of(tensorfs::format::layout::ALIGN as usize);
+                .next_multiple_of(tensorfs::format::ALIGN as usize);
             bytes.resize(offset, 0);
             for i in 0..rows * cols {
                 let val = ((i % period) as f32 - (period / 2) as f32) * 0.5;
@@ -10275,7 +10275,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("store")).unwrap();
-        let align = tensorfs::format::layout::ALIGN as usize;
+        let align = tensorfs::format::ALIGN as usize;
 
         let mut chunk_bytes = Vec::new();
         let mut push_f32_tensor = |key: &str, shape: Vec<u64>, vals: &[f32]| -> Tensor {
@@ -10504,7 +10504,7 @@ mod tests {
         //    prefix and parses `AdalnPrunedHostTables` cleanly for both turbo and non-turbo base!
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("store")).unwrap();
-        let align = tensorfs::format::layout::ALIGN as usize;
+        let align = tensorfs::format::ALIGN as usize;
         let mut chunk_bytes = Vec::new();
         let mut push_f32_tensor = |key: &str, shape: Vec<u64>, vals: &[f32]| -> Tensor {
             let pad = (align - (chunk_bytes.len() % align)) % align;

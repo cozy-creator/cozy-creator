@@ -1,5 +1,9 @@
-//! TensorFS: the cozytensors format, its store, writer and read engine; with `net` (on by default), fetch, import,
-//! model families and the Client API. Without `net` it has no network or async runtime.
+//! TensorFS: single-writer local CAS store (`StoreWriter`), durable worker leases & restart
+//! reconciliation, disk budget, LRU GC, verification, and (with `net`, on by default) Hub/S3/R2
+//! fetch, `hf_remote` HTTP helper, and the async `Client` session API (`tfs-315`, `tfs-316`).
+//!
+//! Offline ETL, model converters, families, quantizers (`faer`/`rayon`/`pulp`), repacking, export,
+//! and the `tfs` CLI live in `tensorfs-tools`. Pure zero-network runtime reading lives in `cozytensors`.
 #![deny(unreachable_pub)]
 
 // Unsafe code is denied by default and allowed only at the explicit native boundary modules.
@@ -10,24 +14,17 @@
 pub(crate) mod descriptors;
 /// Derived weights (merged LoRAs) in the OS's temporary storage, under a cap (cl-1318).
 pub mod derived;
-pub use cozytensors::{err, home, sha256, ExecLayout};
+pub use cozytensors::{direct, err, home, host_budget, sha256, ExecLayout, GgmlQuant};
 pub mod failure;
 pub use failure::{Failure, Kind, Result};
 pub mod format;
 pub use format::{
     tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
-/// Bidirectional GGUF ↔ HuggingFace tensor-name maps (`import/gguf_names.json`).
-pub mod gguf_names;
 /// A header's precision family, by the lane rule's table (spec §7).
 pub mod precision;
-/// Pure-CPU lossless checkpoint repacking into block-scoped 64 MiB aligned slabs.
-pub mod repack;
 pub mod store;
 pub use store::Selection;
-/// Side-file precomputed table verification, atomic index writing, and savings inspection (`cozy.tables/1`).
-pub mod tables;
-pub mod writer;
 /// A checkpoint's objects held to their digests.
 #[cfg(feature = "net")]
 mod verification;
@@ -35,48 +32,25 @@ mod verification;
 pub use verification::VerificationReport;
 
 #[cfg(feature = "net")]
-pub mod export;
-/// Model families: each first-party model's canonical form, verified at ingest.
-#[cfg(feature = "net")]
-pub mod family;
-#[cfg(feature = "net")]
 pub mod fetch;
+/// Lightweight remote source parser, lister, and verified downloader (`hf://`, `hf://datasets/`,
+/// `civitai://`, HTTPS, local) shared by `cli`, `engine`, and `tensorfs-tools` (`tfs-315`).
 #[cfg(feature = "net")]
-pub mod import;
-/// Advanced engine and synchronous-language integration.
-#[cfg(feature = "net")]
-pub mod raw;
+pub mod hf_remote;
 
 /// The public session API; networking uses the caller's async runtime.
 #[cfg(feature = "net")]
-mod session;
+pub mod session;
 #[cfg(feature = "net")]
 pub use session::{
-    bearer, Boxed, Checkpoint, CheckpointFile, Client, Component, ComponentWriter, Config, Convert,
-    ConversionControl, ConvertProgress, Download, Endpoint, Fetched, Format, HeaderMap, Open, Progress,
-    LoadPlan, LoadTicket, LoadOutcome, LoadPolicy, LoadProgress, Ready,
-    Read, ReadInto, Ref, Request, TokenProvider, Writer, WriterOptions,
+    bearer, Boxed, Checkpoint, CheckpointFile, Client, Component, Config, Download, Endpoint,
+    Fetched, HeaderMap, LoadOutcome, LoadPlan, LoadPolicy, LoadProgress, LoadTicket, Open,
+    Progress, Read, ReadInto, Ready, Ref, Request, TokenProvider,
 };
-#[cfg(all(feature = "net", feature = "quantize"))]
-pub mod quantize;
-#[cfg(all(feature = "net", feature = "quantize"))]
-pub use session::{
-    FitDetails, Normalization, NormalizationResult, NormalizeBf16Tensor, Quantization, QuantizationResult,
-    QuantizedTensor, QuantizeFit, QuantizeTensor, quantization_implementation,
-};
-
-/// A writer of `store` that re-verifies each family claim before it commits (every writer tensorfs makes).
-#[cfg(feature = "net")]
-pub(crate) fn writer(store: &store::Store, base: Option<&store::Checkpoint>, key: Option<&str>) -> store::Result<writer::Writer> {
-    let mut writer = store.writer(base, key)?;
-    writer.before_commit(family::reverify);
-    Ok(writer)
-}
 
 /// The on-disk store this build reads and writes, shared by every process on a machine. A
 /// change an older build would misread bumps it (`tensorfs.store/1`: trees and D10 headers).
 pub const STORE_FORMAT: u32 = 1;
 
-/// This TensorFS's version, as its Python distribution says it (PEP 440; build.rs): a release (`0.26.0`), a build of the open RC's
-/// dev line (`0.27.0.dev3298+g1a2b3c4d`), or a build of a release's commit (`0.26.0+dev.g1a2b3c4d`).
+/// This TensorFS's version (PEP 440; build.rs).
 pub const VERSION: &str = env!("TENSORFS_VERSION");

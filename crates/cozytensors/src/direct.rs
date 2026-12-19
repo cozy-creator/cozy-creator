@@ -11,7 +11,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::format::{self, is_digest, Error as FormatError};
+use crate::format::{self, is_digest, Error as FormatError, Header};
+use crate::sha256::{hex as sha256_hex, Sha256};
+
+/// Maximum physical transfer window size (64 MiB, `cozytensors/1` spec §10).
+/// Logical groups (`group_id`) may exceed this size and stream cleanly across `1..N` windows.
+pub const MAX_TRANSFER_WINDOW_BYTES: usize = 64 << 20;
 
 /// Mandatory alignment (bytes) for every [`DirectSpan`] file offset and region offset.
 pub const ALIGN_4K: u64 = format::ALIGN;
@@ -174,6 +179,74 @@ impl DirectPlan {
         }
 
         Ok(())
+    }
+
+    /// Build a validated [`DirectPlan`] for all tensors in `component` carrying pack-time
+    /// logical `group_id` (`tfs-315`, `tfs-316`).
+    ///
+    /// Logical group identity is strictly independent of `<= 64 MiB` physical chunk and transfer
+    /// window boundaries: a group larger than 64 MiB spans multiple contiguous chunks and maps
+    /// cleanly to 4 KiB-aligned [`DirectSpan`] entries covering the entire logical region.
+    pub fn from_logical_group(
+        header: &Header,
+        component: &str,
+        group_id: u32,
+    ) -> format::Result<Self> {
+        let tensors = header.group_tensors(component, group_id);
+        if tensors.is_empty() {
+            return Err(FormatError::Invalid(format!(
+                "component {component:?} has no tensors for logical group_id={group_id}"
+            )));
+        }
+        let mut spans = Vec::new();
+        let mut cursor = 0u64;
+        let mut hasher = Sha256::new();
+        hasher.update(component.as_bytes());
+        hasher.update(b":group:");
+        hasher.update(&group_id.to_le_bytes());
+
+        for tensor in tensors {
+            hasher.update(tensor.key.as_bytes());
+            for (role, loc) in tensor.locations() {
+                if loc.length == 0 {
+                    continue;
+                }
+                cursor = cursor.next_multiple_of(ALIGN_4K);
+                hasher.update(role.as_bytes());
+                for chunk_span in header.spans(&loc) {
+                    if !chunk_span.start.is_multiple_of(ALIGN_4K) {
+                        return Err(FormatError::Invalid(format!(
+                            "group_id={group_id} tensor {:?} span in chunk {} starts at unaligned offset {}",
+                            tensor.key, chunk_span.chunk, chunk_span.start
+                        )));
+                    }
+                    let chunk_ref = &header.chunks[chunk_span.chunk];
+                    hasher.update(chunk_ref.sha256.as_bytes());
+                    hasher.update(&chunk_span.start.to_le_bytes());
+                    hasher.update(&chunk_span.length.to_le_bytes());
+                    spans.push(DirectSpan {
+                        chunk: chunk_span.chunk,
+                        file_offset: chunk_span.start,
+                        region_offset: cursor,
+                        len: chunk_span.length,
+                    });
+                    cursor = cursor.checked_add(chunk_span.length).ok_or_else(|| {
+                        FormatError::Invalid("DirectPlan logical group region length overflows".into())
+                    })?;
+                    if chunk_span.length % ALIGN_4K != 0 {
+                        cursor = cursor.next_multiple_of(ALIGN_4K);
+                    }
+                }
+            }
+        }
+        let plan = Self {
+            region_len: cursor,
+            content_sha: sha256_hex(&hasher.finish()),
+            spans,
+            patches: Vec::new(),
+        };
+        plan.validate()?;
+        Ok(plan)
     }
 }
 
@@ -427,6 +500,27 @@ impl DirectReader {
     pub fn stream_into<F, S>(
         &self,
         plan: &DirectPlan,
+        chunk_path: F,
+        sink: &mut S,
+    ) -> io::Result<DirectReadStats>
+    where
+        F: FnMut(usize) -> io::Result<PathBuf>,
+        S: DeviceTransferSink + ?Sized,
+    {
+        self.stream_range_into(plan, 0, plan.region_len, chunk_path, sink)
+    }
+
+    /// Stream only the sub-range `[range_start, range_end)` of `plan` (for example, one or more
+    /// `<= 64 MiB` physical transfer windows of a `> 64 MiB` logical group) into `sink`,
+    /// opening only chunks intersecting that range.
+    ///
+    /// Preserves all [`DirectPlan`] invariants, error propagation, and `sink.finish()` retirement
+    /// fence semantics.
+    pub fn stream_range_into<F, S>(
+        &self,
+        plan: &DirectPlan,
+        range_start: u64,
+        range_end: u64,
         mut chunk_path: F,
         sink: &mut S,
     ) -> io::Result<DirectReadStats>
@@ -437,14 +531,28 @@ impl DirectReader {
         plan.validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
-        if plan.region_len == 0 || (plan.spans.is_empty() && plan.patches.is_empty()) {
+        if range_start > range_end || range_end > plan.region_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "stream range {range_start}..{range_end} out of bounds for region_len {}",
+                    plan.region_len
+                ),
+            ));
+        }
+
+        if range_start == range_end || (plan.spans.is_empty() && plan.patches.is_empty()) {
             sink.finish()?;
             return Ok(DirectReadStats::default());
         }
 
-        // Open each referenced chunk once.
+        // Open each chunk intersecting `[range_start, range_end)` once.
         let mut chunks: BTreeMap<usize, OpenedChunk> = BTreeMap::new();
         for span in &plan.spans {
+            let span_end = span.region_offset + span.len;
+            if span_end <= range_start || span.region_offset >= range_end {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(entry) = chunks.entry(span.chunk) {
                 let path = chunk_path(span.chunk)?;
                 entry.insert(OpenedChunk::open(&path, self.config.direct_io)?);
@@ -454,7 +562,7 @@ impl DirectReader {
         let window_cap = self
             .config
             .window_bytes
-            .max(ALIGN_4K as usize)
+            .clamp(ALIGN_4K as usize, MAX_TRANSFER_WINDOW_BYTES)
             & !((ALIGN_4K as usize) - 1);
         let threads = self.config.threads.max(1);
 
@@ -462,9 +570,9 @@ impl DirectReader {
         let buffered_bytes = AtomicU64::new(0);
         let mut stats = DirectReadStats::default();
 
-        let mut cursor = 0u64;
-        while cursor < plan.region_len {
-            let remaining = usize::try_from(plan.region_len - cursor).unwrap_or(usize::MAX);
+        let mut cursor = range_start;
+        while cursor < range_end {
+            let remaining = usize::try_from(range_end - cursor).unwrap_or(usize::MAX);
             let ask = remaining.min(window_cap);
 
             let (slot_id, window_len) = {
@@ -910,6 +1018,91 @@ mod tests {
         expected[8192..16384].copy_from_slice(&chunk1[0..8192]);
         expected[16384..20480].copy_from_slice(&chunk0[8192..12288]);
         expected[24576 - 200..24576 - 200 + patch_b.len()].copy_from_slice(&patch_b);
+        assert_eq!(dst, expected);
+    }
+
+    #[test]
+    fn logical_group_streams_across_multiple_chunks_and_transfer_windows() {
+        use crate::format::{Body, ClassRef, Component, Dtype, Location, Metadata, ObjectRef, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let c0: Vec<u8> = (0..(16 * 1024)).map(|i| ((i * 5 + 1) % 251) as u8).collect();
+        let c1: Vec<u8> = (0..(12 * 1024)).map(|i| ((i * 11 + 7) % 241) as u8).collect();
+        let c0_ref = ObjectRef::of(&c0);
+        let c1_ref = ObjectRef::of(&c1);
+        let c0_path = dir.path().join("c0.bin");
+        let c1_path = dir.path().join("c1.bin");
+        std::fs::write(&c0_path, &c0).unwrap();
+        std::fs::write(&c1_path, &c1).unwrap();
+
+        let mut header = Header::new(
+            vec![c0_ref, c1_ref],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("cozy", "1", "DiT"),
+                tensors: vec![
+                    // Tensor spans across chunk 0 (offset 4096..16384 = 12 KiB) + chunk 1 (0..8192 = 8 KiB) = 20 KiB.
+                    Tensor {
+                        key: "block.0.qkv".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![20 * 1024],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 4096,
+                            length: 20 * 1024,
+                        }),
+                    },
+                    Tensor {
+                        key: "block.0.norm".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location {
+                            chunk: 1,
+                            offset: 8192,
+                            length: 4096,
+                        }),
+                    },
+                ],
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        header
+            .set_tensor_group_id("transformer", "block.0.qkv", Some(42))
+            .unwrap();
+        header
+            .set_tensor_group_id("transformer", "block.0.norm", Some(42))
+            .unwrap();
+
+        let plan = DirectPlan::from_logical_group(&header, "transformer", 42).unwrap();
+        assert_eq!(plan.region_len, 24 * 1024);
+        assert_eq!(plan.spans.len(), 3);
+
+        let reader = DirectReader::new(DirectReaderConfig {
+            threads: 2,
+            window_bytes: 8192,
+            direct_io: false,
+        });
+        let paths = [c0_path, c1_path];
+        let mut dst = vec![0u8; 24 * 1024];
+        {
+            let mut sink = HostSliceSink::new(&mut dst, 8192);
+            // Stream first half [0..12288) then second half [12288..24576) separately.
+            let s1 = reader
+                .stream_range_into(&plan, 0, 12288, |i| Ok(paths[i].clone()), &mut sink)
+                .unwrap();
+            assert_eq!(s1.bytes_from_disk, 12288);
+            let s2 = reader
+                .stream_range_into(&plan, 12288, 24576, |i| Ok(paths[i].clone()), &mut sink)
+                .unwrap();
+            assert_eq!(s2.bytes_from_disk, 12288);
+        }
+        let mut expected = Vec::with_capacity(24 * 1024);
+        expected.extend_from_slice(&c0[4096..16384]);
+        expected.extend_from_slice(&c1[0..8192]);
+        expected.extend_from_slice(&c1[8192..12288]);
         assert_eq!(dst, expected);
     }
 }

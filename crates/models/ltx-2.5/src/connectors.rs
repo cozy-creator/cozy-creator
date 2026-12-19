@@ -1404,7 +1404,7 @@ mod tests {
     #[test]
     fn ltx25_connectors_keys_and_shapes_match_tensorfs_family_262_of_262() {
         let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs/families/ltx-2-5.json"))
+            serde_json::from_str(include_str!("../../../tensorfs-tools/families/ltx-2-5.json"))
                 .expect("valid ltx-2-5.json family spec");
         let keys_arr = family_json["components"]["connectors"]["keys"]
             .as_array()

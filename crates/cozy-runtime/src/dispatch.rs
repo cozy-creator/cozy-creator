@@ -968,7 +968,7 @@ mod tests {
 
     fn header_for_arch(arch: &dyn DitArchitecture) -> Header {
         let mut cursor = 0u64;
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         let mut tensors = Vec::new();
         for exp in arch.expected_tensors() {
             cursor = (cursor + align - 1) & !(align - 1);
@@ -1007,7 +1007,7 @@ mod tests {
         manifest: &WeightManifest,
     ) -> Header {
         let mut cursor = 0u64;
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         let mut tensors = Vec::new();
         for w in &manifest.weights {
             cursor = (cursor + align - 1) & !(align - 1);
@@ -1366,7 +1366,7 @@ mod tests {
 
         for (expected_family, arch) in cases {
             let mut cursor = 0u64;
-            let align = tensorfs::format::layout::ALIGN;
+            let align = tensorfs::format::ALIGN;
             let mut tensors = Vec::new();
             for exp in arch.expected_tensors() {
                 cursor = (cursor + align - 1) & !(align - 1);

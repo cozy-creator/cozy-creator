@@ -300,7 +300,7 @@ pub(crate) enum ModelSource<'a> {
 /// A source a run names: `hf://`, `civitai://`, an https URL, or a file written to this machine
 /// (`object://`, `input://`). A path on the machine is refused: no request reads a machine's files.
 pub(crate) fn named_source(source: &str) -> Result<(), Failure> {
-    let local = !source.trim().is_empty() && matches!(tensorfs::import::remote::parse(source), Ok(tensorfs::import::remote::Spec::Local(_)));
+    let local = !source.trim().is_empty() && matches!(tensorfs::hf_remote::parse(source), Ok(tensorfs::hf_remote::Spec::Local(_)));
     if local && !source.starts_with("object://") && !source.starts_with("input://") {
         return Err(("local_model_path_refused", format!(
             "{source:?} is a path on the machine, and a run never names a machine's file as a model: \
@@ -2304,7 +2304,7 @@ fn make_source(
 ) -> Result<Made, Failure> {
     let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
     let (cancelled, cancel_notify) = cancellation.as_ref().map(Stop::flag).unzip();
-    let access = tensorfs::import::Access {
+    let access = tensorfs_tools::import::Access {
         huggingface_token: bearer(&providers.huggingface),
         civitai_token: bearer(&providers.civitai),
         cancelled,
@@ -2316,18 +2316,18 @@ fn make_source(
         [one] => [Some(one.as_str())],
         _ => return Err(("model_source_failed", "Multiple conversion tables matched this model source; expected exactly one.".into())),
     };
-    let listed = tensorfs::import::remote::parse(source)
-        .and_then(|spec| tensorfs::import::remote::list(&spec, &access))
+    let listed = tensorfs_tools::import::remote::parse(source)
+        .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
         .map_err(|e| refused("model_source_failed", e))?;
-    let tables = tensorfs::import::tables_digest();
-    let families = tensorfs::family::families_digest();
+    let tables = tensorfs_tools::import::tables_digest();
+    let families = tensorfs_tools::family::families_digest();
     let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", listed.pinned, converter, tables, families, trained_on]))
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
     let made = |header: ObjectRef| {
         let read = store.read(&header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
-        let format = (read.as_ref()).and_then(|h| tensorfs::import::SourceFormat::read(&h.metadata)).map(|f| f.to_string()).unwrap_or_default();
-        let family = read.and_then(|h| tensorfs::family::summary(&h.metadata));
+        let format = (read.as_ref()).and_then(|h| tensorfs_tools::import::SourceFormat::read(&h.metadata)).map(|f| f.to_string()).unwrap_or_default();
+        let family = read.and_then(|h| tensorfs_tools::family::summary(&h.metadata));
         Made {
             model: format!("local/{name}"),
             format: family.map_or(format.clone(), |f| format!("{format}; {f}")),
@@ -2351,7 +2351,7 @@ fn make_source(
         }
         progress(stage, done, total)
     };
-    let request = tensorfs::import::Request {
+    let request = tensorfs_tools::import::Request {
         sources: &[source.to_string()],
         converter,
         source_variant: None,
@@ -2363,7 +2363,7 @@ fn make_source(
         stop: None,
     };
     let started = Instant::now();
-    let (header, files) = tensorfs::import::into_store(store, &request, Some(&name)).map_err(|e| {
+    let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
         crate::storage::transport(store, "import-failed", tensorfs::fetch::shown(source), &e.to_string());
         match stop() {
             true => canceled(),

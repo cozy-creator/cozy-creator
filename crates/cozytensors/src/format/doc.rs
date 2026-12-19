@@ -89,6 +89,23 @@ pub struct Header {
     pub metadata: Metadata,
     /// Component name → (its index, tensor key → tensor index).
     index: HashMap<String, (usize, HashMap<String, usize>)>,
+    /// Pack-time logical group assignment per `(component_idx, tensor_idx)` (`tfs-315` / `tfs-316`).
+    /// Strictly independent of `<= 64 MiB` physical chunk / transfer-window boundaries.
+    tensor_groups: HashMap<(usize, usize), u32>,
+}
+
+/// Pack-time logical tensor group descriptor (`tfs-315` / `tfs-316`).
+///
+/// A logical group identifies a set of tensors packed together by explicit `group_id` metadata
+/// (replacing hardcoded `"adaln"` / `"vision"` key-prefix heuristics). Its byte span may exceed
+/// the `64 MiB` physical transfer window cap and stream cleanly across `1..N` contiguous chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDescriptor {
+    pub group_id: u32,
+    pub component: String,
+    pub tensor_keys: Vec<String>,
+    pub chunks: Vec<usize>,
+    pub total_bytes: u64,
 }
 
 /// The recipe that wrote a lane (`metadata.provenance`, spec §4): its package and release, its
@@ -110,8 +127,19 @@ impl Provenance {
 
 impl PartialEq for Header {
     fn eq(&self, other: &Header) -> bool {
-        (&self.chunks, &self.pipeline, &self.components, &self.metadata)
-            == (&other.chunks, &other.pipeline, &other.components, &other.metadata)
+        (
+            &self.chunks,
+            &self.pipeline,
+            &self.components,
+            &self.metadata,
+            &self.tensor_groups,
+        ) == (
+            &other.chunks,
+            &other.pipeline,
+            &other.components,
+            &other.metadata,
+            &other.tensor_groups,
+        )
     }
 }
 
@@ -395,6 +423,14 @@ impl Encoding {
             ],
         )
     }
+
+    /// Canonical GGML block quantization encoding (`ggml.q8_0`, `ggml.q4_k`, `ggml.q5_k`, `ggml.q6_k`).
+    pub fn ggml(quant: crate::exec_layout::GgmlQuant) -> Encoding {
+        Self::of(
+            quant.scheme_name(),
+            &[("block_size", quant.block_size().into())],
+        )
+    }
 }
 
 /// `nvfp4 {block_size: 16, global_scale: "multiply", ...}`: params in key order.
@@ -428,6 +464,7 @@ impl Header {
             components: Vec::new(),
             metadata,
             index: HashMap::new(),
+            tensor_groups: HashMap::new(),
         };
         // rooms[i]: the bytes of chunks[i..].
         let mut rooms: Vec<u128> = header.chunks.iter().rev()
@@ -562,6 +599,92 @@ impl Header {
     pub fn position(&self, component: &str, key: &str) -> Option<(usize, usize)> {
         let (ci, keys) = self.index.get(component)?;
         Some((*ci, *keys.get(key)?))
+    }
+
+    /// Pack-time logical `group_id` assigned to `(component, key)`, if any (`tfs-315`, `tfs-316`).
+    pub fn tensor_group_id(&self, component: &str, key: &str) -> Option<u32> {
+        let pos = self.position(component, key)?;
+        self.tensor_groups.get(&pos).copied()
+    }
+
+    /// Internal lookup by `(component_idx, tensor_idx)` used by deterministic CBOR serialization.
+    pub(super) fn tensor_group_id_at(&self, component_idx: usize, tensor_idx: usize) -> Option<u32> {
+        self.tensor_groups.get(&(component_idx, tensor_idx)).copied()
+    }
+
+    /// Assign or clear the pack-time logical `group_id` for `(component, key)`.
+    ///
+    /// Logical group identity is independent of `<= 64 MiB` physical chunk/transfer windows.
+    pub fn set_tensor_group_id(
+        &mut self,
+        component: &str,
+        key: &str,
+        group_id: Option<u32>,
+    ) -> Result<()> {
+        let pos = self.position(component, key).ok_or_else(|| {
+            Error::Invalid(format!("tensor {component}/{key} does not exist in header"))
+        })?;
+        match group_id {
+            Some(gid) => {
+                self.tensor_groups.insert(pos, gid);
+            }
+            None => {
+                self.tensor_groups.remove(&pos);
+            }
+        }
+        Ok(())
+    }
+
+    /// Internal setter used by CBOR decoding after [`Header::new`] validates structure.
+    pub(super) fn set_tensor_groups_raw(&mut self, groups: HashMap<(usize, usize), u32>) {
+        self.tensor_groups = groups;
+    }
+
+    /// All tensors in `component` tagged with `group_id`, in construction order.
+    pub fn group_tensors(&self, component: &str, group_id: u32) -> Vec<&Tensor> {
+        let Some((ci, _)) = self.index.get(component) else {
+            return Vec::new();
+        };
+        self.components[*ci]
+            .tensors
+            .iter()
+            .enumerate()
+            .filter_map(|(ti, t)| {
+                (self.tensor_groups.get(&(*ci, ti)).copied() == Some(group_id)).then_some(t)
+            })
+            .collect()
+    }
+
+    /// Summarize all distinct pack-time logical groups present in `component`, sorted by `group_id`.
+    pub fn logical_groups(&self, component: &str) -> Vec<GroupDescriptor> {
+        let Some((ci, _)) = self.index.get(component) else {
+            return Vec::new();
+        };
+        let mut by_id: BTreeMap<u32, (Vec<String>, std::collections::BTreeSet<usize>, u64)> =
+            BTreeMap::new();
+        for (ti, tensor) in self.components[*ci].tensors.iter().enumerate() {
+            let Some(&gid) = self.tensor_groups.get(&(*ci, ti)) else {
+                continue;
+            };
+            let entry = by_id.entry(gid).or_default();
+            entry.0.push(tensor.key.clone());
+            for (_, loc) in tensor.locations() {
+                entry.2 = entry.2.saturating_add(loc.length);
+                for span in self.spans(&loc) {
+                    entry.1.insert(span.chunk);
+                }
+            }
+        }
+        by_id
+            .into_iter()
+            .map(|(group_id, (tensor_keys, chunks, total_bytes))| GroupDescriptor {
+                group_id,
+                component: component.to_owned(),
+                tensor_keys,
+                chunks: chunks.into_iter().collect(),
+                total_bytes,
+            })
+            .collect()
     }
 
     /// Every tensor with its component's name, in construction order.

@@ -70,18 +70,15 @@ pub struct PartData<'a> {
 }
 
 /// A temporary part file in the writer's directory, removed on drop.
-#[cfg(feature = "quantize")]
 pub struct Scratch {
     file: Option<File>,
     path: PathBuf,
 }
-#[cfg(feature = "quantize")]
 impl Scratch {
     pub fn file(&mut self) -> &mut File {
         self.file.as_mut().expect("live temporary part")
     }
 }
-#[cfg(feature = "quantize")]
 impl Drop for Scratch {
     fn drop(&mut self) {
         drop(self.file.take()); // Windows must close the file before unlinking it.
@@ -171,7 +168,6 @@ enum At {
 
 /// A conversion bound to a writer: its identity, and the tensors it selected. A journal without
 /// `quantize` still replays its lines.
-#[cfg_attr(not(feature = "quantize"), allow(dead_code))]
 struct Conversion {
     identity: String,
     normalization: bool,
@@ -273,12 +269,12 @@ pub struct ComponentWriter<'w> {
     name: String,
 }
 
-impl Store {
-    /// A writer of a new cozytensors in this store, starting from `base` when given. With `key`,
+impl Writer {
+    /// A writer of a new cozytensors in `store`, starting from `base` when given. With `key`,
     /// it resumes what an interrupted writer of that key journaled, and waits while one holds it.
     /// The committed header is cached like any other use.
-    pub fn writer(&self, base: Option<&Checkpoint>, key: Option<&str>) -> Result<Writer> {
-        let writers = self.root().join("tmp").join("writers");
+    pub fn open(store: &Store, base: Option<&Checkpoint>, key: Option<&str>) -> Result<Writer> {
+        let writers = store.root().join("tmp").join("writers");
         let name = match key {
             Some(key) if is_name(key, 200) => key.to_owned(),
             Some(key) => return Err(bad(format!("{key:?} is not a writer key"))),
@@ -289,13 +285,10 @@ impl Store {
                 format!("{ANONYMOUS}{}-{n}", std::process::id())
             }
         };
-        Writer::open(Dest::Store(self.clone()), writers.join(name), key, base)
+        Writer::open_dest(Dest::Store(store.clone()), writers.join(name), key, base)
     }
-}
 
-impl Writer {
-
-    fn open(dest: Dest, dir: PathBuf, key: Option<&str>, base: Option<&Checkpoint>) -> Result<Writer> {
+    fn open_dest(dest: Dest, dir: PathBuf, key: Option<&str>, base: Option<&Checkpoint>) -> Result<Writer> {
         let fence = fence(&dir)?;
         let _acquisition = dest.store().map(retention::acquire).transpose()?;
         let spool = open(&dir.join(SPOOL), key.is_none(), false)?;
@@ -343,19 +336,16 @@ impl Writer {
 
     /// A conversion's immutable selection owns its part of the resume journal: entries without
     /// its binding are never mistaken for its completed work.
-    #[cfg(feature = "quantize")]
     pub fn bind_quantization(&mut self, identity: &str, selected: &[(String, String)]) -> Result<()> {
         self.bind_conversion(identity, selected, false)
     }
 
-    #[cfg(feature = "quantize")]
     pub fn bind_normalization(&mut self, identity: &str, selected: &[(String, String)]) -> Result<()> {
         self.bind_conversion(identity, selected, true)
     }
 
     /// Several conversions may share one writer (a recipe encodes each component in its own call):
     /// each owns the tensors it selected, and a resumed one adopts only its own.
-    #[cfg(feature = "quantize")]
     fn bind_conversion(&mut self, identity: &str, selected: &[(String, String)], normalization: bool) -> Result<()> {
         if self.conversions.iter().any(|c| c.identity == identity && c.normalization == normalization) {
             return Ok(());
@@ -372,7 +362,6 @@ impl Writer {
 
     /// A temporary part belongs to this fenced writer's work directory. A crash
     /// leaves it to the existing writer sweep; ordinary cleanup removes it below.
-    #[cfg(feature = "quantize")]
     pub fn scratch(&self) -> Result<Scratch> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
@@ -509,6 +498,7 @@ impl Writer {
                 key: &e.key,
                 length: s.length,
                 standalone: matches!(s.at, At::Grid(_) | At::Reused(_)),
+                group_id: None,
             })
             .collect();
         let plan = layout::plan(&items);

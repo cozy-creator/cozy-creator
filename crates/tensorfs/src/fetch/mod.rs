@@ -7,7 +7,6 @@
 //! import's sources too, is asked again by one rule (`ask`).
 
 pub(crate) mod ask;
-pub mod conform;
 mod download;
 mod endpoint;
 mod grant;
@@ -26,7 +25,6 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::stream::{FuturesUnordered, TryStreamExt};
 
-pub(crate) use endpoint::streaming_writer;
 pub use endpoint::{upload_checkpoint, Endpoint, Hardware, Payload, Resolved, Stream, UploadControl, Uploaded};
 pub use grant::{Listed, Listing, Wanted};
 pub use net::{checked_dns, http, pem_roots, shown, Client, STALL};
@@ -342,7 +340,8 @@ impl Fetcher {
     }
 
     /// Resolves once nothing is queued, downloading or being written back to the volume.
-    pub(crate) async fn settled(&self) {
+    #[doc(hidden)]
+    pub async fn settled(&self) {
         self.shared.settled().await
     }
 
@@ -352,7 +351,8 @@ impl Fetcher {
     }
 
     /// The commit `tree`: its repo files, and its header with the components `want` selects.
-    pub(crate) async fn pull_tree(&self, origin: &Arc<dyn Origin>, tree: &ObjectRef, want: &Want<'_>) -> Result<Pulled> {
+    #[doc(hidden)]
+    pub async fn pull_tree(&self, origin: &Arc<dyn Origin>, tree: &ObjectRef, want: &Want<'_>) -> Result<Pulled> {
         let mut landed = self.objects(origin, std::slice::from_ref(tree), want).await?;
         let parsed = Tree::from_json(&self.read(tree).await?).map_err(|e| invalid(tree, e))?;
         let header = parsed.header().map_err(|e| invalid(tree, e))?.1.clone();

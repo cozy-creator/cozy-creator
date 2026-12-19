@@ -476,7 +476,7 @@ pub(crate) fn info(engine: &crate::execution::Engine, run: &str, detail: impl st
 pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
     if current().is_none() || source.trim().is_empty() { return Ok(()); }
     if source.starts_with("object://") || source.starts_with("input://")
-        || matches!(tensorfs::import::remote::parse(source), Ok(tensorfs::import::remote::Spec::Local(_)))
+        || matches!(tensorfs::hf_remote::parse(source), Ok(tensorfs::hf_remote::Spec::Local(_)))
     {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
             "local model-weight imports are unavailable in encrypted project execution"));

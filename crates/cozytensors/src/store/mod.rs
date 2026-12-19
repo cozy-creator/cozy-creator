@@ -97,13 +97,33 @@ pub struct ReadOnlyStore {
 }
 
 impl ReadOnlyStore {
-    /// Open an existing store root read-only, verifying its `format` marker is `tensorfs.store/1`.
+    /// Open an existing store root read-only, verifying its `format` marker is `tensorfs.store/1`
+    /// (JSON `{"format":"tensorfs.store/1"}` or bare `"tensorfs.store/1"`).
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let format_path = root.join("format");
         let text = fs::read_to_string(&format_path).map_err(fail("read", &format_path))?;
-        let found = text.trim();
-        if found != STORE_FORMAT_STR {
+        let trimmed = text.trim();
+        let found = if trimmed.starts_with('{') {
+            #[derive(serde::Deserialize)]
+            struct Record {
+                format: String,
+            }
+            serde_json::from_str::<Record>(trimmed)
+                .map(|r| r.format)
+                .map_err(|e| invalid(&format_path, format!("invalid format record: {e}")))?
+        } else {
+            trimmed.to_owned()
+        };
+        let same_major = found
+            .strip_prefix(STORE_FORMAT_STR)
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('.')
+                        .is_some_and(|m| !m.is_empty() && m.bytes().all(|c| c.is_ascii_digit()))
+            });
+        if !same_major {
             return Err(invalid(
                 &format_path,
                 format!("store format {found:?} is not {STORE_FORMAT_STR:?}"),
@@ -232,6 +252,14 @@ impl ReadOnlyStore {
             parsed,
             Default::default(),
         ))
+    }
+
+    /// Open a read-only [`Checkpoint`] by header [`ObjectRef`] and strictly enforce
+    /// [`crate::ExecLayout::validate_header`] before returning (`tfs-315`, `tfs-316`).
+    pub fn open_canonical_checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
+        let ck = self.checkpoint(header)?;
+        ck.validate_canonical()?;
+        Ok(ck)
     }
 
     /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`].

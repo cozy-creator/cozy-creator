@@ -215,7 +215,7 @@ mod tests {
         drop(source);
         std::fs::remove_dir_all(dir.path().join("source-store")).unwrap();
         let fresh = client(dir.path().join("fresh-store"));
-        let checkpoint = crate::raw::runtime().unwrap().block_on(fresh.open(path.to_str().unwrap(), &Open { local_files_only: true, ..Open::default() })).unwrap();
+        let checkpoint = crate::fetch::runtime().unwrap().block_on(fresh.open(path.to_str().unwrap(), &Open { local_files_only: true, ..Open::default() })).unwrap();
         assert_eq!(checkpoint.id(), &id);
         assert!(checkpoint.missing(&Selection::All).unwrap().is_empty());
         assert_eq!(checkpoint.component("model").unwrap().read_decoded("weight").unwrap(), weights);
@@ -234,7 +234,7 @@ mod tests {
         let thin = dir.path().join("thin.cozytensors");
         std::fs::write(&thin, header.to_cbor().unwrap()).unwrap();
         let options = Open { local_files_only: true, lazy: true, ..Open::default() };
-        let checkpoint = crate::raw::runtime().unwrap().block_on(client.open(thin.to_str().unwrap(), &options)).unwrap();
+        let checkpoint = crate::fetch::runtime().unwrap().block_on(client.open(thin.to_str().unwrap(), &options)).unwrap();
         assert!(!checkpoint.missing(&Selection::All).unwrap().is_empty());
         let dest = dir.path().join("preserved.cozytensors");
         std::fs::write(&dest, b"previous complete export").unwrap();

@@ -1222,7 +1222,7 @@ mod tests {
     }
 
     fn align_chunk(offset: u64) -> u64 {
-        let align = tensorfs::format::layout::ALIGN;
+        let align = tensorfs::format::ALIGN;
         (offset + align - 1) & !(align - 1)
     }
 

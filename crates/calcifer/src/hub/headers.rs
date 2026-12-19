@@ -20,10 +20,10 @@ use api::{
 use serde::Deserialize;
 use tensorfs::{
     Endpoint,
-    family::Facts,
     fetch::Hardware,
     format::{ClassRef, Component, Header, ObjectRef},
 };
+use tensorfs_tools::family::Facts;
 
 use super::{checkpoints, origin, quantize::distribution, reader, refusal};
 use crate::api::{Api, Refusal};

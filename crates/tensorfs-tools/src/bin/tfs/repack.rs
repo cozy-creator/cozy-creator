@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tensorfs::failure::fail;
 use tensorfs::format::label;
-use tensorfs::{Client, Format, Kind, Ref, Result};
+use tensorfs::{Client, Kind, Ref, Result};
+use tensorfs_tools::{materialize_checkpoint, repack_checkpoint_session, Format};
 
 use crate::{object, open, Args, Done};
 
@@ -92,7 +93,7 @@ pub(crate) async fn run(client: &Client, args: &Args, src_ref: &str, dst_ref: &s
         }
     };
 
-    let (repacked_ck, report) = client.repack(&src, Some(&progress)).await?;
+    let (repacked_ck, report) = repack_checkpoint_session(client, &src, Some(&progress)).await?;
 
     let (dst_desc, commit_obj) = match dst {
         Dst::File(path) => {
@@ -100,9 +101,7 @@ pub(crate) async fn run(client: &Client, args: &Args, src_ref: &str, dst_ref: &s
             (path.display().to_string(), None)
         }
         Dst::Folder(dir) => {
-            repacked_ck
-                .materialize(&dir, Format::Cozytensors, false)
-                .await?;
+            materialize_checkpoint(&repacked_ck, &dir, Format::Cozytensors, false).await?;
             (dir.display().to_string(), None)
         }
         Dst::Named(target) => {

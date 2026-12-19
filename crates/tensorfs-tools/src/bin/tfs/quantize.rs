@@ -1,4 +1,4 @@
-//! `tfs quantize`: pure-Rust checkpoint quantization over `tensorfs::Writer::quantize`.
+//! `tfs quantize`: pure-Rust checkpoint quantization over `tensorfs_tools::Writer::quantize`.
 
 use std::path::Path;
 
@@ -6,15 +6,6 @@ use tensorfs::Client;
 
 use crate::{Args, Done};
 
-#[cfg(not(feature = "quantize"))]
-pub(crate) async fn run(_client: &Client, _root: &Path, _args: &Args) -> Done {
-    tensorfs::failure::fail(
-        tensorfs::Kind::Unsupported,
-        "tfs quantize requires building with --features quantize (e.g. `cargo run -p tensorfs --bin tfs --features quantize -- quantize ...`)",
-    )
-}
-
-#[cfg(feature = "quantize")]
 mod enabled {
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -22,12 +13,13 @@ mod enabled {
     use serde_json::json;
     use tensorfs::failure::fail;
     use tensorfs::format::{label, Value};
-    use tensorfs::quantize::{
+    use tensorfs::{Checkpoint, Client, Failure, Kind, Open, Ref, Result};
+    use tensorfs_tools::quantize::{
         effective_excludes, select_tensors as select_quantize_tensors, SchemeSpec, SelectionOptions,
     };
-    use tensorfs::{
-        Checkpoint, Client, ConversionControl, Failure, Kind, Open, Quantization, QuantizeTensor,
-        Ref, Result, WriterOptions,
+    use tensorfs_tools::{
+        open_writer, quantization_implementation, ConversionControl, Quantization, QuantizeTensor,
+        WriterOptions,
     };
 
     use crate::{object, Args, Done};
@@ -153,7 +145,7 @@ mod enabled {
         root.insert("selection".into(), Value::Map(selection));
         root.insert(
             "implementation".into(),
-            Value::Str(tensorfs::quantization_implementation()),
+            Value::Str(quantization_implementation()),
         );
         Value::Map(root)
     }
@@ -242,7 +234,7 @@ mod enabled {
                 ..WriterOptions::default()
             },
         };
-        let mut writer = client.writer(writer_options)?;
+        let mut writer = open_writer(client, writer_options)?;
         writer.set_metadata(
             "native_quantization",
             provenance_metadata(
@@ -314,10 +306,11 @@ mod enabled {
 
         use tempfile::tempdir;
         use tensorfs::format::{Body, ClassRef, Dtype, Encoding, Value};
-        use tensorfs::{Client, Config, Open, Selection, WriterOptions};
+        use tensorfs::{Client, Config, Open, Selection};
+        use tensorfs_tools::{open_writer, quantization_implementation, WriterOptions};
 
         use super::run;
-        use tensorfs::quantize::{glob_match, matches_key, SchemeSpec};
+        use tensorfs_tools::quantize::{glob_match, matches_key, SchemeSpec};
         use crate::Args;
 
         fn read_safetensors_header(path: &PathBuf) -> BTreeMap<String, Vec<u64>> {
@@ -445,13 +438,15 @@ mod enabled {
                 let asset_bytes = b"relayvsr-meta-v1";
 
                 {
-                    let mut w = client
-                        .writer(WriterOptions {
+                    let mut w = open_writer(
+                        &client,
+                        WriterOptions {
                             model_id: Some("local/src-vsr"),
                             lane: Some("bf16"),
                             ..WriterOptions::default()
-                        })
-                        .expect("source writer");
+                        },
+                    )
+                    .expect("source writer");
                     {
                         let mut wan = w
                             .component(
@@ -571,7 +566,7 @@ mod enabled {
                 assert!(meta_map.contains_key("selection"));
                 assert_eq!(
                     meta_map.get("implementation").and_then(Value::as_str),
-                    Some(tensorfs::quantization_implementation().as_str())
+                    Some(quantization_implementation().as_str())
                 );
 
                 // Encoded tensors in `wan` use int8.convrot(256); untouched tensors carry over plain.
@@ -696,7 +691,7 @@ mod enabled {
                 assert_eq!(spec.name, name);
                 assert_eq!(spec.block, block);
                 assert_eq!(spec.default_lane, default_lane);
-                assert_eq!(spec.strategy, tensorfs::format::encode::GGML_REF_STRATEGY);
+                assert_eq!(spec.strategy, tensorfs_tools::format::encode::GGML_REF_STRATEGY);
                 assert_eq!(spec.encoding.scheme, name);
                 assert!(!spec.default_excludes.is_empty());
             }
@@ -735,13 +730,15 @@ mod enabled {
                 ];
 
                 {
-                    let mut w = client
-                        .writer(WriterOptions {
+                    let mut w = open_writer(
+                        &client,
+                        WriterOptions {
                             model_id: Some("local/src-vlm-moe"),
                             lane: Some("bf16"),
                             ..WriterOptions::default()
-                        })
-                        .expect("source writer");
+                        },
+                    )
+                    .expect("source writer");
                     {
                         let mut comp = w
                             .component(
@@ -908,7 +905,6 @@ mod enabled {
     }
 }
 
-#[cfg(feature = "quantize")]
 pub(crate) async fn run(client: &Client, root: &Path, args: &Args) -> Done {
     enabled::run(client, root, args).await
 }

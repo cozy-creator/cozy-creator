@@ -467,14 +467,14 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
             .next("cozy dataset clone hf://datasets/<org>/<repo> <org>/<name>")
     })?;
 
-    let spec = tensorfs::import::remote::parse(&args.source).map_err(|e| {
+    let spec = tensorfs::hf_remote::parse(&args.source).map_err(|e| {
         usage(
             "dataset_source_invalid",
             format!("invalid Hugging Face dataset source {:?}: {}", args.source, e.detail),
         )
     })?;
     let (hf_org, hf_repo) = match &spec {
-        tensorfs::import::remote::Spec::HfDataset { org, repo, .. } => {
+        tensorfs::hf_remote::Spec::HfDataset { org, repo, .. } => {
             (org.clone(), repo.clone())
         }
         _ => {
@@ -489,7 +489,7 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
     };
 
     let calcifer = ctx.calcifer().await?;
-    let mut access = tensorfs::import::Access::from_env();
+    let mut access = tensorfs::hf_remote::Access::from_env();
     if let Some(token) = &ctx.config.huggingface_token {
         let tok = token.expose().trim();
         if !tok.is_empty() {
@@ -500,7 +500,7 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
     let list_spec = spec.clone();
     let list_access = access.clone();
     let listing = tokio::task::spawn_blocking(move || {
-        tensorfs::import::remote::list(&list_spec, &list_access)
+        tensorfs::hf_remote::list(&list_spec, &list_access)
     })
     .await
     .map_err(|e| Error::new(Kind::Internal, "hf_list_join", e.to_string()))?
@@ -519,7 +519,7 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
         format!("{}/", listing.root.trim_end_matches('/'))
     };
 
-    let mut selected: Vec<(String, tensorfs::import::remote::Member)> = Vec::new();
+    let mut selected: Vec<(String, tensorfs::hf_remote::Member)> = Vec::new();
     for member in listing.members {
         let rel = if listing.exact {
             member
@@ -596,7 +596,7 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
             let stage_dl = stage_file.clone();
             let member_path = member.path.clone();
             let (sha256, length) = tokio::task::spawn_blocking(move || {
-                tensorfs::import::remote::download_verified(&member, &stage_dl, &access, &mut |_| {})
+                tensorfs::hf_remote::download_verified(&member, &stage_dl, &access, &mut |_| {})
             })
             .await
             .map_err(|e| Error::new(Kind::Internal, "hf_download_join", e.to_string()))?

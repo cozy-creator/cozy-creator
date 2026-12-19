@@ -20,19 +20,26 @@
 //!   next fetch of the object takes them up, and the object's digest judges them with the rest.
 
 pub mod checkpoint;
-pub(crate) mod file;
+#[doc(hidden)]
+pub mod file;
 mod folder;
 pub use folder::{copy_checked, files as folder_files};
 mod gc;
 pub use gc::{Collected, Evicted, RemovedModel, RetiredObjects};
 mod records;
 pub mod retention;
+mod writer_daemon;
 
 pub use checkpoint::{
     component_weights_fingerprint, wanted, wanted_components, wanted_exact, wanted_filtered,
     Checkpoint, ObjectFetcher, ResidencyPolicy, Selection,
 };
-pub(crate) use records::is_name;
+#[doc(hidden)]
+pub use cozytensors::store::records::is_name;
+pub use writer_daemon::{
+    DiskBudgetCategory, DiskBudgetSnapshot, GcReport, LeaseId, ReconciliationSummary, StoreWriter,
+    WorkerLeaseRecord, WriterState,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -151,7 +158,8 @@ impl From<cozytensors::store::Error> for Error {
 /// A result that fails with a store `Error`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) fn fail(op: &'static str, path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> Error {
+#[doc(hidden)]
+pub fn fail(op: &'static str, path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> Error {
     let path = path.into();
     move |source| match source.kind() {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Full { op, path },
@@ -407,13 +415,15 @@ impl Store {
     }
 
     /// Where the object `sha256`, a digest already checked, lives.
-    pub(crate) fn object_path(&self, sha256: &str) -> PathBuf {
+    #[doc(hidden)]
+    pub fn object_path(&self, sha256: &str) -> PathBuf {
         (self.root.join("blobs").join(&sha256[..2]).join(&sha256[2..4])).join(sha256)
     }
 
     /// The one door. Bytes written to the [`Admission`] become an object at
     /// [`Admission::finish`]; with `expect`, any other bytes are refused.
-    pub(crate) fn admit(&self, expect: Option<&ObjectRef>) -> Result<Admission> {
+    #[doc(hidden)]
+    pub fn admit(&self, expect: Option<&ObjectRef>) -> Result<Admission> {
         if let Some(expect) = expect {
             self.path(expect)?;
         }
@@ -656,7 +666,8 @@ impl Store {
         Ok(bytes)
     }
 
-    pub(crate) fn flushes(&self) -> bool {
+    #[doc(hidden)]
+    pub fn flushes(&self) -> bool {
         self.durability == Durability::Durable
     }
 
@@ -838,7 +849,8 @@ fn open_journal(path: &Path, fresh: bool) -> Result<Option<File>> {
 }
 
 /// Bytes on their way into the store. Dropped unfinished, it leaves nothing behind.
-pub(crate) struct Admission {
+#[doc(hidden)]
+pub struct Admission {
     store: Store,
     expect: Option<ObjectRef>,
     temp: PathBuf,
@@ -853,7 +865,7 @@ pub(crate) struct Admission {
 impl Admission {
     /// Flush pending temp-file data to disk before entering a retention acquisition fence so
     /// parallel admissions overlap `fdatasync` without holding the fence across disk I/O.
-    pub(crate) fn sync_data(&mut self) -> Result<()> {
+    pub fn sync_data(&mut self) -> Result<()> {
         if self.store.flushes() && !self.synced {
             let file = self
                 .file
@@ -866,7 +878,7 @@ impl Admission {
     }
 
     /// Hashes, checks, flushes and names the bytes written. Whatever the end, they stay nowhere else.
-    pub(crate) fn finish(mut self) -> Result<ObjectRef> {
+    pub fn finish(mut self) -> Result<ObjectRef> {
         let got = ObjectRef {
             length: self.length,
             sha256: hex(&std::mem::take(&mut self.hash).finish()),
