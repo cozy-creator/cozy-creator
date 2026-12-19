@@ -36,7 +36,7 @@ __device__ __forceinline__ void load_bf16x4_aligned(
 }
 
 template <bool kCached>
-__global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
+__global__ void __launch_bounds__(kThreads, 1) block_sparse_select_kernel(
     const __nv_bfloat16* __restrict__ q_c,
     const __nv_bfloat16* __restrict__ k_c,
     float* __restrict__ thresh_out,
