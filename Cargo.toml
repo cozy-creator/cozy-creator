@@ -10,7 +10,9 @@ members = [
     "crates/cozy",
     "crates/cozy-eval",
     "crates/cozy-journeys",
+    "crates/cozy-inputs-derive",
     "crates/cozy-package",
+    "crates/cozy-plugin-spec",
     "crates/cozy-runtime",
     "crates/engine",
     "crates/executor-api",
@@ -63,7 +65,9 @@ publish = false
 api = { path = "crates/api" }
 calcifer = { path = "crates/calcifer" }
 cli = { path = "crates/cli" }
+cozy-inputs-derive = { path = "crates/cozy-inputs-derive" }
 cozy-package = { path = "crates/cozy-package" }
+cozy-plugin-spec = { path = "crates/cozy-plugin-spec" }
 executor-api = { path = "crates/executor-api" }
 needs = { path = "crates/needs" }
 # Only `signal` unless a member asks for `seams` or `fetch`: varena links nothing else.
@@ -111,6 +115,8 @@ libmimalloc-sys = { version = "0.1.49", default-features = false }
 nvml-wrapper = "0.13"
 pep440_rs = { version = "0.7.3", default-features = false }
 percent-encoding = "2.3"
+proc-macro2 = "1"
+quote = "1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "http2", "json", "query", "rustls", "stream"] }
 # No prepared-statement cache: nothing calls `prepare_cached`.
@@ -127,6 +133,7 @@ serde_json = "1"
 serde_json_canonicalizer = "0.4"
 sha2 = "0.11"
 sigstore-verify = { version = "0.15", default-features = false, features = ["aws-lc-rs"] }
+syn = { version = "2", features = ["full"] }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"

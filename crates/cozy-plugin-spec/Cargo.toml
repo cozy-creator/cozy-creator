@@ -1,0 +1,19 @@
+[package]
+name = "cozy-plugin-spec"
+description = "GPU-free model specification, typed input/output contracts, and canonical cozy.package/1 manifest emission for Cozy Strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+cozy-inputs-derive = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
