@@ -14,12 +14,20 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar execution (when FP32 DAT2 kernels land).
-cuda = ["strassen/cuda"]
+cuda = ["strassen/cuda", "strassen-model/cuda"]
 
 [dependencies]
+cozy-model-catalog = { path = "../../cozy-model-catalog" }
+cozy-plugin-spec = { path = "../../cozy-plugin-spec" }
 serde.workspace = true
+serde_json.workspace = true
 strassen = { path = "../../strassen" }
 strassen-media.workspace = true
+strassen-model = { path = "../../strassen-model" }
+tensorfs = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

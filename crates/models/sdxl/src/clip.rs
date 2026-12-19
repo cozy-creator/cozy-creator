@@ -1305,20 +1305,51 @@ impl SdxlPromptEncoder {
         let mut eos_pos_2 = 0usize;
 
         ctx.scope(|s| {
-            let out_1 = self.text_encoder.forward(s, input_ids_1)?;
-            let out_2 = self.text_encoder_2.forward(s, input_ids_2)?;
-            eos_pos_2 = out_2.pooled_token_index;
+            let active_loras = s.loras();
+            let (pen_1, pen_2, pool_2, eos_2) = if active_loras.is_empty() {
+                let o1 = self.text_encoder.forward(s, input_ids_1)?;
+                let o2 = self.text_encoder_2.forward(s, input_ids_2)?;
+                (
+                    o1.penultimate_hidden_state,
+                    o2.penultimate_hidden_state,
+                    o2.pooled_output,
+                    o2.pooled_token_index,
+                )
+            } else {
+                let loras_1 = std::sync::Arc::new(
+                    scope_loras_for_clip_tower(active_loras, "text_encoder")
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?,
+                );
+                let loras_2 = std::sync::Arc::new(
+                    scope_loras_for_clip_tower(active_loras, "text_encoder_2")
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?,
+                );
+                let mut s1 = StepCtx::with_engine(std::sync::Arc::clone(s.engine()), 32 * 1024 * 1024)?
+                    .with_loras(loras_1);
+                let o1_copy = {
+                    let o1 = self.text_encoder.forward(&s1, input_ids_1)?;
+                    let mut dst = s.alloc_like(&o1.penultimate_hidden_state)?;
+                    nn::copy_into(s, &o1.penultimate_hidden_state, &mut dst)?;
+                    dst
+                };
+                s1.begin_step();
+                s1.set_loras(loras_2);
+                let (o2_pen, o2_pool, eos_2) = {
+                    let o2 = self.text_encoder_2.forward(&s1, input_ids_2)?;
+                    let mut pen = s.alloc_like(&o2.penultimate_hidden_state)?;
+                    let mut pool = s.alloc_like(&o2.pooled_output)?;
+                    nn::copy_into(s, &o2.penultimate_hidden_state, &mut pen)?;
+                    nn::copy_into(s, &o2.pooled_output, &mut pool)?;
+                    (pen, pool, o2.pooled_token_index)
+                };
+                drop(s1);
+                (o1_copy, o2_pen, o2_pool, eos_2)
+            };
+            eos_pos_2 = eos_2;
 
-            let cat_embeds = nn::cat(
-                s,
-                &[
-                    &out_1.penultimate_hidden_state,
-                    &out_2.penultimate_hidden_state,
-                ],
-                2,
-            )?;
+            let cat_embeds = nn::cat(s, &[&pen_1, &pen_2], 2)?;
             nn::copy_into(s, &cat_embeds, &mut prompt_out)?;
-            nn::copy_into(s, &out_2.pooled_output, &mut pooled_out)
+            nn::copy_into(s, &pool_2, &mut pooled_out)
         })?;
 
         Ok(SdxlEncodedPrompt {

@@ -3,7 +3,6 @@
 //! `ltx-2-5`, `qwen-image-2`, `krea-2`, `moss-image`, `relayvsr`, `sdxl`,
 //! `upscale-dat2`, `birefnet`).
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -304,16 +303,7 @@ fn try_resolve_dit_component(
 
 /// Structural heuristic identifying a Dual Aggregation Transformer v2 (`upscale-dat2`) component.
 pub fn looks_like_upscale_dat2_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let prefixed = format!("{}.{bare}", upscale_dat2::COMPONENT_NAME);
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == prefixed)
-    };
-    has("conv_first.weight")
-        && has("before_RG.1.weight")
-        && has("layers.0.blocks.0.norm1.weight")
+    upscale_dat2::looks_like_upscale_dat2_component(component)
 }
 
 /// Infer [`upscale_dat2::Dat2Config`] and tensor key prefix (`""` or `"model."`) from a
@@ -321,39 +311,13 @@ pub fn looks_like_upscale_dat2_component(component: &Component) -> bool {
 pub fn infer_dat2_config_from_component(
     component: &Component,
 ) -> Result<(upscale_dat2::Dat2Config, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let key_prefix = if shapes.contains_key("conv_first.weight") {
-        String::new()
-    } else if shapes.contains_key("model.conv_first.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(Error::Config(
-            "upscale-dat2 component is missing conv_first.weight".into(),
-        ));
-    };
-    let config = upscale_dat2::Dat2Config::from_shapes(&shapes)?;
-    Ok((config, key_prefix))
+    upscale_dat2::infer_dat2_config_from_component(component)
 }
 
 /// Structural heuristic identifying a `BiRefNet` (`Swin-L + ASPPDeformable + BiRefNetDecoder`)
 /// component.
 pub fn looks_like_birefnet_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let prefixed = format!("{}.{bare}", birefnet::COMPONENT_NAME);
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == prefixed)
-    };
-    has("bb.patch_embed.proj.weight")
-        && has("decoder.conv_out1.0.weight")
-        && has("decoder.decoder_block4.conv_in.weight")
+    birefnet::looks_like_birefnet_component(component)
 }
 
 /// Infer [`birefnet::BiRefNetConfig`] and tensor key prefix (`""` or `"model."`) from a
@@ -361,118 +325,12 @@ pub fn looks_like_birefnet_component(component: &Component) -> bool {
 pub fn infer_birefnet_config_from_component(
     component: &Component,
 ) -> Result<(birefnet::BiRefNetConfig, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let key_prefix = if shapes.contains_key("bb.patch_embed.proj.weight") {
-        String::new()
-    } else if shapes.contains_key("model.bb.patch_embed.proj.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(Error::Config(
-            "birefnet component is missing bb.patch_embed.proj.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
-    let mut cfg = birefnet::BiRefNetConfig::canonical_swin_l();
-    if let Some(pe) = get("bb.patch_embed.proj.weight")
-        && pe.len() == 4
-    {
-        cfg.embed_dim = pe[0];
-        cfg.in_channels = pe[1];
-        cfg.patch_size = pe[2];
-    }
-    if let Some(fc1) = get("bb.layers.0.blocks.0.mlp.fc1.weight")
-        && fc1.len() == 2
-        && cfg.embed_dim > 0
-    {
-        cfg.mlp_ratio = (fc1[0] as f64) / (cfg.embed_dim as f64);
-    }
-    for stage in 0..4 {
-        let mut depth = 0usize;
-        while get(&format!("bb.layers.{stage}.blocks.{depth}.norm1.weight")).is_some() {
-            depth += 1;
-        }
-        if depth > 0 {
-            cfg.depths[stage] = depth;
-        }
-        if let Some(rpb) =
-            get(&format!("bb.layers.{stage}.blocks.0.attn.relative_position_bias_table"))
-            && rpb.len() == 2
-        {
-            cfg.num_heads[stage] = rpb[1];
-            if stage == 0 {
-                let side = rpb[0].isqrt();
-                if side * side == rpb[0] && side >= 1 && (side + 1).is_multiple_of(2) {
-                    cfg.window_size = side.div_ceil(2);
-                }
-            }
-        }
-    }
-    if let Some(dec4) = get("decoder.decoder_block4.conv_in.weight")
-        && dec4.len() == 4
-    {
-        cfg.dec_inter_channels = dec4[0];
-    }
-    if let Some(aspp) =
-        get("decoder.decoder_block4.dec_att.aspp1.atrous_conv.regular_conv.weight")
-        && aspp.len() == 4
-    {
-        cfg.aspp_mid_channels = aspp[0];
-    }
-    if let Some(ipt) = get("decoder.ipt_blk1.conv1.weight")
-        && ipt.len() == 4
-    {
-        cfg.ipt_inter_channels = ipt[0];
-    }
-    if let Some(gdt) = get("decoder.gdt_convs_4.0.weight")
-        && gdt.len() == 4
-    {
-        cfg.gdt_channels = gdt[0];
-    }
-    // Scale input_size for non-canonical tiny test checkpoints when embed_dim < 64.
-    if cfg.embed_dim < 64 {
-        cfg.input_size = 32;
-    }
-
-    cfg.validate()?;
-    let audit = cfg.audit_checkpoint_keys(component.tensors.iter().map(|t| t.key.as_str()))?;
-    if !audit.missing_required.is_empty() {
-        return Err(Error::Config(format!(
-            "birefnet checkpoint is missing {} required eval tensors (first: {:?})",
-            audit.missing_required.len(),
-            audit.missing_required.first()
-        )));
-    }
-    Ok((cfg, key_prefix))
+    birefnet::infer_birefnet_config_from_component(component)
 }
 
 /// Structural heuristic identifying a native Strassen **YuNet** (`face-detailer`) component.
 pub fn looks_like_yunet_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let det_prefixed = format!("{}.{bare}", face_detailer::YUNET_COMPONENT_NAME);
-        let model_prefixed = format!("model.{bare}");
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == det_prefixed || t.key == model_prefixed)
-    };
-    has("backbone.model0.conv1.weight")
-        && has("neck.lateral_convs.0.conv1.weight")
-        && has("bbox_head.multi_level_kps.0.conv1.weight")
+    face_detailer::looks_like_yunet_component(component)
 }
 
 /// Infer [`face_detailer::YuNetConfig`] and tensor key prefix (`""`, `"face_detector."`, or
@@ -480,73 +338,12 @@ pub fn looks_like_yunet_component(component: &Component) -> bool {
 pub fn infer_yunet_config_from_component(
     component: &Component,
 ) -> Result<(face_detailer::YuNetConfig, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let det_key = format!(
-        "{}.backbone.model0.conv1.weight",
-        face_detailer::YUNET_COMPONENT_NAME
-    );
-    let key_prefix = if shapes.contains_key("backbone.model0.conv1.weight") {
-        String::new()
-    } else if shapes.contains_key(&det_key) {
-        format!("{}.", face_detailer::YUNET_COMPONENT_NAME)
-    } else if shapes.contains_key("model.backbone.model0.conv1.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(Error::Config(
-            "face_detector component is missing backbone.model0.conv1.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
-    let mut cfg = if get("backbone.model1.conv2.conv1.weight")
-        .and_then(|s| s.first().copied())
-        == Some(32)
-    {
-        face_detailer::YuNetConfig::yunet_s()
-    } else {
-        face_detailer::YuNetConfig::yunet_n()
-    };
-    let mut shared = 0usize;
-    while get(&format!(
-        "bbox_head.multi_level_share_convs.0.{shared}.conv1.weight"
-    ))
-    .is_some()
-    {
-        shared += 1;
-    }
-    cfg.shared_stacked_convs = shared;
-    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
-    Ok((cfg, key_prefix))
+    face_detailer::infer_yunet_config_from_component(component)
 }
 
 /// Structural heuristic identifying a native Strassen **ArcFace** (`face-swap`) component.
 pub fn looks_like_arcface_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let emb_prefixed = format!("{}.{bare}", face_swap::ARCFACE_COMPONENT_NAME);
-        let model_prefixed = format!("model.{bare}");
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == emb_prefixed || t.key == model_prefixed)
-    };
-    has("conv1.weight")
-        && has("layer1.0.conv1.weight")
-        && has("fc.weight")
-        && has("features.running_mean")
+    face_swap::looks_like_arcface_component(component)
 }
 
 /// Infer [`face_swap::ArcFaceConfig`] and tensor key prefix (`""`, `"face_embedder."`, or
@@ -554,110 +351,13 @@ pub fn looks_like_arcface_component(component: &Component) -> bool {
 pub fn infer_arcface_config_from_component(
     component: &Component,
 ) -> Result<(face_swap::ArcFaceConfig, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let emb_key = format!("{}.conv1.weight", face_swap::ARCFACE_COMPONENT_NAME);
-    let key_prefix = if shapes.contains_key("conv1.weight") {
-        String::new()
-    } else if shapes.contains_key(&emb_key) {
-        format!("{}.", face_swap::ARCFACE_COMPONENT_NAME)
-    } else if shapes.contains_key("model.conv1.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(Error::Config(
-            "face_embedder component is missing conv1.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
-    let mut cfg = face_swap::ArcFaceConfig::ir_se50();
-    if let Some(stem) = get("conv1.weight")
-        && stem.len() == 4
-    {
-        cfg.stem_channels = stem[0];
-    }
-    for stage in 0..4 {
-        let mut blocks = 0usize;
-        while get(&format!("layer{}.{blocks}.conv1.weight", stage + 1)).is_some() {
-            blocks += 1;
-        }
-        if blocks > 0 {
-            cfg.stage_blocks[stage] = blocks;
-        }
-        if let Some(s0) = get(&format!("layer{}.0.conv1.weight", stage + 1))
-            && s0.len() == 4
-        {
-            cfg.stage_channels[stage] = s0[0];
-        }
-    }
-    if let Some(se1) = get("layer1.0.se.fc1.weight")
-        && se1.len() == 4
-        && se1[0] > 0
-    {
-        cfg.use_se = true;
-        cfg.se_reduction = (cfg.stage_channels[0] / se1[0]).max(1);
-    } else {
-        cfg.use_se = false;
-    }
-    if let Some(fc) = get("fc.weight")
-        && fc.len() == 2
-        && cfg.stage_channels[3] > 0
-    {
-        cfg.embedding_dim = fc[0];
-        let area = fc[1] / cfg.stage_channels[3];
-        let side = area.isqrt();
-        if side > 0 && side * side == area {
-            cfg.input_size = side * 16;
-        }
-    }
-    cfg.model_name = match (cfg.stage_blocks, cfg.use_se) {
-        ([3, 13, 30, 3], false) => "arcface-ir100".to_owned(),
-        ([3, 13, 30, 3], true) => "arcface-ir-se100".to_owned(),
-        ([3, 4, 14, 3], false) => "arcface-ir50".to_owned(),
-        ([3, 4, 14, 3], true) => "arcface-ir-se50".to_owned(),
-        ([2, 2, 2, 2], false) => "arcface-r18".to_owned(),
-        ([1, 1, 1, 1], true) if cfg.stem_channels == 8 => "arcface-ir-se-tiny".to_owned(),
-        _ => cfg.model_name,
-    };
-    if let Some(name) = component
-        .config
-        .get("model_name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        cfg.model_name = name.to_owned();
-    }
-    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
-    Ok((cfg, key_prefix))
+    face_swap::infer_arcface_config_from_component(component)
 }
 
 /// Structural heuristic identifying a native Strassen **AdaIN Latent Swapper** (`face-swap`)
 /// component.
 pub fn looks_like_adain_swapper_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let swp_prefixed = format!("face_swapper.{bare}");
-        let model_prefixed = format!("model.{bare}");
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == swp_prefixed || t.key == model_prefixed)
-    };
-    has("encoder.stem.weight")
-        && has("bottleneck.0.style1.weight")
-        && has("decoder.out_conv.weight")
+    face_swap::looks_like_adain_swapper_component(component)
 }
 
 /// Infer [`face_swap::AdaInSwapperConfig`] and tensor key prefix (`""`, `"face_swapper."`, or
@@ -665,99 +365,7 @@ pub fn looks_like_adain_swapper_component(component: &Component) -> bool {
 pub fn infer_adain_swapper_config_from_component(
     component: &Component,
 ) -> Result<(face_swap::AdaInSwapperConfig, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let key_prefix = if shapes.contains_key("encoder.stem.weight") {
-        String::new()
-    } else if shapes.contains_key("face_swapper.encoder.stem.weight") {
-        "face_swapper.".to_owned()
-    } else if shapes.contains_key("model.encoder.stem.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(Error::Config(
-            "face_swapper component is missing encoder.stem.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
-    let base_channels = get("encoder.stem.weight")
-        .filter(|s| s.len() == 4)
-        .map_or(64, |s| s[0]);
-    let mut num_downsamples = 0usize;
-    let mut max_channels = base_channels;
-    while let Some(d) = get(&format!("encoder.down.{num_downsamples}.weight")) {
-        if d.len() == 4 {
-            max_channels = max_channels.max(d[0]);
-        }
-        num_downsamples += 1;
-    }
-    let mut num_adain_blocks = 0usize;
-    while get(&format!("bottleneck.{num_adain_blocks}.style1.weight")).is_some() {
-        num_adain_blocks += 1;
-    }
-    let embedding_dim = get("bottleneck.0.style1.weight")
-        .filter(|s| s.len() == 2)
-        .map_or(512, |s| s[1]);
-
-    let model_name = component
-        .config
-        .get("model_name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if !component.class.name.trim().is_empty() {
-                component.class.name.clone()
-            } else {
-                "adain-swapper".to_owned()
-            }
-        });
-    let input_size = component
-        .config
-        .get("input_size")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or_else(|| {
-            if base_channels < 32 {
-                64
-            } else if model_name.to_ascii_lowercase().contains("128") {
-                128
-            } else {
-                256
-            }
-        });
-    let align_template = if input_size == 128 {
-        face_swap::AlignTemplate::InSwapper128
-    } else {
-        face_swap::AlignTemplate::HyperSwap256
-    };
-
-    let cfg = face_swap::AdaInSwapperConfig {
-        model_name,
-        input_size,
-        align_template,
-        embedding_dim,
-        base_channels,
-        max_channels,
-        num_downsamples: num_downsamples.max(1),
-        num_adain_blocks: num_adain_blocks.max(1),
-        adain_eps: 1e-5,
-    };
-    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
-    Ok((cfg, key_prefix))
+    face_swap::infer_adain_swapper_config_from_component(component)
 }
 
 fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedModel>> {

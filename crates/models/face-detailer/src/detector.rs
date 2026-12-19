@@ -1335,3 +1335,74 @@ impl FaceDetector for YuNetDetector {
         self.model.detect_with_ctx(&ctx, image)
     }
 }
+
+/// Structural heuristic identifying a native Strassen **YuNet** (`face-detailer`) component.
+pub fn looks_like_yunet_component(component: &tensorfs::format::Component) -> bool {
+    let has = |bare: &str| {
+        let det_prefixed = format!("{YUNET_COMPONENT_NAME}.{bare}");
+        let model_prefixed = format!("model.{bare}");
+        component
+            .tensors
+            .iter()
+            .any(|t| t.key == bare || t.key == det_prefixed || t.key == model_prefixed)
+    };
+    has("backbone.model0.conv1.weight")
+        && has("neck.lateral_convs.0.conv1.weight")
+        && has("bbox_head.multi_level_kps.0.conv1.weight")
+}
+
+/// Infer [`YuNetConfig`] and tensor key prefix (`""`, `"face_detector."`, or `"model."`) from a
+/// `cozytensors/1` component.
+pub fn infer_yunet_config_from_component(
+    component: &tensorfs::format::Component,
+) -> strassen::Result<(YuNetConfig, String)> {
+    let mut shapes = std::collections::BTreeMap::new();
+    for t in &component.tensors {
+        shapes.insert(
+            t.key.clone(),
+            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
+        );
+    }
+    let det_key = format!("{YUNET_COMPONENT_NAME}.backbone.model0.conv1.weight");
+    let key_prefix = if shapes.contains_key("backbone.model0.conv1.weight") {
+        String::new()
+    } else if shapes.contains_key(&det_key) {
+        format!("{YUNET_COMPONENT_NAME}.")
+    } else if shapes.contains_key("model.backbone.model0.conv1.weight") {
+        "model.".to_owned()
+    } else {
+        return Err(strassen::Error::Config(
+            "face_detector component is missing backbone.model0.conv1.weight".into(),
+        ));
+    };
+    let get = |bare: &str| -> Option<&[usize]> {
+        if key_prefix.is_empty() {
+            shapes.get(bare).map(Vec::as_slice)
+        } else {
+            shapes
+                .get(&format!("{key_prefix}{bare}"))
+                .map(Vec::as_slice)
+        }
+    };
+
+    let mut cfg = if get("backbone.model1.conv2.conv1.weight")
+        .and_then(|s| s.first().copied())
+        == Some(32)
+    {
+        YuNetConfig::yunet_s()
+    } else {
+        YuNetConfig::yunet_n()
+    };
+    let mut shared = 0usize;
+    while get(&format!(
+        "bbox_head.multi_level_share_convs.0.{shared}.conv1.weight"
+    ))
+    .is_some()
+    {
+        shared += 1;
+    }
+    cfg.shared_stacked_convs = shared;
+    cfg.validate()
+        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    Ok((cfg, key_prefix))
+}

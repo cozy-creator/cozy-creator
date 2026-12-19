@@ -67,6 +67,7 @@ anima = { path = "../models/anima" }
 base64.workspace = true
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true
+cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 cozy-wasm-host = { workspace = true }
 platform = { workspace = true, features = ["seams-core"] }

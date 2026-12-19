@@ -118,12 +118,12 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, AppSidecarArtifact, EntrypointSchema, LoadCtx, ModelApp,
     PrepareMeta, RunCtx, Runner, strip_unconsumed_host_fields,
 };
-use crate::orbit_app::{
+use crate::orbit_plugin::{
     ORBIT_FIELDS, OrbitRequest, is_orbit_request, parse_orbit_wire_request,
     resolve_orbit_orb360_lora_checkpoint_from_binding,
 };
 #[cfg(feature = "cuda")]
-use crate::orbit_app::{orbit_output_to_app_outputs, require_orbit_orb360_lora_path_from_binding};
+use crate::orbit_plugin::{orbit_output_to_app_outputs, require_orbit_orb360_lora_path_from_binding};
 use crate::server::{send_progress_frame, send_stage_frame, send_stage_frame_with_phase};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
@@ -9407,7 +9407,7 @@ impl ModelApp for MinimaxH3App {
                     orbit_req.orb360_lora_path =
                         Some(require_orbit_orb360_lora_path_from_binding(bind, work_dir.path())?);
                     let ulysses = ctx.ulysses_runtime();
-                    let orbit_out = crate::orbit_app::run_orbit_on_warm_runner(
+                    let orbit_out = crate::orbit_plugin::run_orbit_on_warm_runner(
                         &request_id,
                         &orbit_req,
                         &checkpoints,
@@ -9874,17 +9874,63 @@ mod tests {
         let err = raw_req.resolve_inputs(&StagedInputs::empty()).unwrap_err();
         assert_eq!(err.code(), executor_api::INPUT_NOT_STAGED_CODE);
 
-        // Also verify `SdxlRequestExtras::resolve_inputs`.
-        let mut sdxl_ex = crate::sdxl_app::SdxlRequestExtras::from_payload(
-            &json!({ "init_image": "asset:img-ref", "strength": 0.6 }),
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        sdxl_ex.resolve_inputs(&inputs).unwrap();
-        assert_eq!(
-            sdxl_ex.init_image,
-            Some(MediaSource::Staged(PathBuf::from("/spool/in/hero.png")))
+        // Also verify `SdxlPlugin` staged `init_image` resolution via `PluginHost`.
+        let host = crate::plugin_host::PluginHost::default_builtin();
+        let meta = PrepareMeta {
+            application: "sdxl:app",
+            variant_name: "sdxl",
+            block_count: 0,
+            residency_mode: Some(json!("resident")),
+            output_schema: None,
+        };
+        let mut sdxl_call = host
+            .prepare_request(
+                "sdxl",
+                "generate",
+                &json!({ "prompt": "castle", "init_image": "asset:img-ref", "strength": 0.6 }),
+                &meta,
+            )
+            .unwrap();
+        let mut invoke_inputs = std::collections::BTreeMap::new();
+        invoke_inputs.insert(
+            "asset:img-ref".to_owned(),
+            executor_api::InputFile {
+                local: PathBuf::from("/spool/in/hero.png"),
+                media_type: "image/png".to_owned(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+                length: 256,
+                order: 0,
+            },
         );
+        host.resolve_prepared_inputs("sdxl", &mut sdxl_call, &invoke_inputs)
+            .unwrap();
+        // Raw filesystem path must be refused immediately at prepare time.
+        let raw_err = host
+            .prepare_request(
+                "sdxl",
+                "generate",
+                &json!({ "prompt": "steal", "init_image": "/etc/passwd", "strength": 0.6 }),
+                &meta,
+            )
+            .err()
+            .expect("raw filesystem path must be rejected");
+        assert!(
+            raw_err.contains("raw filesystem paths are forbidden") || raw_err.contains("/etc/passwd"),
+            "unexpected raw path error: {raw_err}"
+        );
+        // Unstaged valid media ref must fail with `NotStaged` during staged input resolution.
+        let mut unstaged_call = host
+            .prepare_request(
+                "sdxl",
+                "generate",
+                &json!({ "prompt": "castle", "init_image": "asset:missing-ref", "strength": 0.6 }),
+                &meta,
+            )
+            .unwrap();
+        let err = host
+            .resolve_prepared_inputs("sdxl", &mut unstaged_call, &std::collections::BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(err, crate::model_app::ResolvePreparedError::NotStaged(_)));
     }
 
     fn build_tiny_plate_lora_safetensors(dim: usize, rank: usize, scale_val: f32) -> Vec<u8> {
@@ -12694,7 +12740,7 @@ mod tests {
             variant: "minimax-h3-fl2va".into(),
             key_prefix: String::new(),
         };
-        let face_id = crate::face_identity_app::FaceIdentityBindings::default();
+        let face_id = face_swap::FaceIdentityBindings::default();
         let empty_unbound_set = BTreeSet::new();
         let empty_invoke_unbound = BTreeMap::new();
         let empty_sources = BTreeMap::new();

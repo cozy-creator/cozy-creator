@@ -62,7 +62,8 @@ pub use detector::{
     BatchNorm2d, Conv4LayerBlock, ConvDPUnit, ConvHead, DetectedFace, FaceDetector,
     InputColorOrder, TFPN, YUNET_COMPONENT_NAME, YUNET_DIVISOR, YUNET_MODEL_ID, YUNET_STRIDES,
     YuNet, YuNetBackbone, YuNetConfig, YuNetDetector, YuNetHead, YuNetLevelOutput,
-    YuNetPreprocess, YuNetRawOutputs, YuNetVariant, bbox_iou, decode_yunet_outputs, nms_faces,
+    YuNetPreprocess, YuNetRawOutputs, YuNetVariant, bbox_iou, decode_yunet_outputs,
+    infer_yunet_config_from_component, looks_like_yunet_component, nms_faces,
     preprocess_yunet_input,
 };
 pub use matcher::{

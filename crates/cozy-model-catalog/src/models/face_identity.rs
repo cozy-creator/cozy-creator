@@ -5,7 +5,7 @@ use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, Promp
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "extract_faces", summary = "Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected).")]
 pub struct ExtractFacesInput {
-    #[cozy(staged_media(image), default)]
+    #[cozy(staged_media(image), default, alias = "reference_images", alias = "sources", alias = "images")]
     pub references: Vec<StagedMedia>,
     #[cozy(default = 2, range(1..=8), advanced)]
     pub max_crops_per_reference: i64,
@@ -20,9 +20,9 @@ pub struct ExtractFacesInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "refine_faces", summary = "Detect, match, and refine faces in an image against supplied reference portraits.")]
 pub struct RefineFacesInput {
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "target", alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(staged_media(image), default)]
+    #[cozy(staged_media(image), default, alias = "reference_images", alias = "sources", alias = "images")]
     pub references: Vec<StagedMedia>,
     #[cozy(default = 0.45, gt = 0.0, le = 1.0)]
     pub strength: f64,
@@ -33,9 +33,9 @@ pub struct RefineFacesInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "swap_face", summary = "Swap and lock matched reference identities onto detected faces with occlusion-aware blending.")]
 pub struct SwapFaceInput {
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "target", alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "reference_images", alias = "sources", alias = "images")]
     pub references: Vec<StagedMedia>,
     #[cozy(default = 1.0, gt = 0.0, le = 1.0)]
     pub strength: f64,

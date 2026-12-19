@@ -35,7 +35,7 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
 use crate::dispatch::{ResolvedModel, resolve_model};
-use crate::face_identity_app::{FaceIdentityBindings, extract_face_identity_bindings};
+use face_swap::{FaceIdentityBindings, extract_face_identity_bindings};
 use crate::llm_client::{
     CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, SharedLlmClientCache,
     extract_checkpoint_digest,
@@ -61,7 +61,7 @@ use crate::model_need::{
 };
 use crate::worker_state::WorkerState;
 #[cfg(test)]
-use crate::orbit_app::OrbitRequest;
+use crate::orbit_plugin::OrbitRequest;
 #[cfg(test)]
 use crate::p_h3_image_app::PH3ImageRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
@@ -3326,11 +3326,23 @@ impl ExecutorSession {
         if let Some(ref doc) = construction_interface
             && let Some(fam) = doc.get("family").and_then(Value::as_str)
         {
-            if self.plugin_host.registry().contains(fam) {
+            let is_orbit_doc = construction_application
+                .to_ascii_lowercase()
+                .contains("orbit")
+                || doc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id == "_/orbit" || id == "orbit")
+                || doc
+                    .get("application")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("orbit"));
+            let plugin_lookup = if is_orbit_doc { "orbit" } else { fam };
+            if self.plugin_host.registry().contains(plugin_lookup) {
                 if let Err(detail) = self
                     .plugin_host
                     .registry()
-                    .validate_package_interface(fam, doc)
+                    .validate_package_interface(plugin_lookup, doc)
                 {
                     return refusal("load", "manifest_field_unsupported", &detail);
                 }
@@ -3742,11 +3754,23 @@ impl ExecutorSession {
                 .and_then(Value::as_str)
                 .is_none_or(|f| f == family.as_str())
         {
-            if self.plugin_host.registry().contains(family.as_str()) {
+            let is_orbit_doc = construction_application
+                .to_ascii_lowercase()
+                .contains("orbit")
+                || doc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id == "_/orbit" || id == "orbit")
+                || doc
+                    .get("application")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("orbit"));
+            let plugin_lookup = if is_orbit_doc { "orbit" } else { family.as_str() };
+            if self.plugin_host.registry().contains(plugin_lookup) {
                 if let Err(detail) = self
                     .plugin_host
                     .registry()
-                    .validate_package_interface(family.as_str(), doc)
+                    .validate_package_interface(plugin_lookup, doc)
                 {
                     return refusal("load", "manifest_field_unsupported", &detail);
                 }
@@ -4070,8 +4094,22 @@ impl ExecutorSession {
         let empty_staged = crate::media_io::StagedInputs::empty();
 
         // Strassen v1 `ModelPlugin` registry dispatch FIRST (`cr-406`, `cr-419` Option (a)),
-        // falling back cleanly to legacy `AppRegistry` for not-yet-migrated families.
-        if self.plugin_host.registry().contains(family.as_str()) {
+        // including cross-package workflow plugins such as `_/orbit` on MiniMax-H3, falling
+        // back cleanly to legacy `AppRegistry` for not-yet-migrated families.
+        let plugin_lookup = if family == ModelFamily::MinimaxH3
+            && crate::orbit_plugin::is_orbit_request(
+                construction_app,
+                &prep.entrypoint,
+                &prep.payload.0,
+            )
+        {
+            Some("orbit")
+        } else if self.plugin_host.registry().contains(family.as_str()) {
+            Some(family.as_str())
+        } else {
+            None
+        };
+        if let Some(plugin_lookup) = plugin_lookup {
             let meta = PrepareMeta {
                 application: construction_app,
                 variant_name: &variant,
@@ -4080,7 +4118,7 @@ impl ExecutorSession {
                 output_schema: Some(&output_schema),
             };
             let prep_call = match self.plugin_host.prepare_request(
-                family.as_str(),
+                plugin_lookup,
                 &prep.entrypoint,
                 &prep.payload.0,
                 &meta,
@@ -6024,8 +6062,9 @@ impl ExecutorSession {
         if let Some(loaded) = self.constructions.get(&invoke.construction) {
             match &mut prepared_app.call {
                 PreparedCallKind::Plugin(plugin_call) => {
+                    let plugin_id = plugin_call.plugin_id;
                     if let Err(err) = self.plugin_host.resolve_prepared_inputs(
-                        loaded.family().as_str(),
+                        plugin_id,
                         plugin_call,
                         &invoke.inputs,
                     ) {
@@ -6524,17 +6563,19 @@ impl ExecutorSession {
                 run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
             }
             let app_res = match prepared_call {
-                PreparedCallKind::Plugin(plugin_call) => self
-                    .plugin_host
-                    .execute_prepared(
-                        family.as_str(),
-                        &binding,
-                        &loaded.warm_runner,
-                        plugin_call,
-                        &load_ctx,
-                        &mut run_ctx,
-                    )
-                    .map_err(map_strassen_invoke_err),
+                PreparedCallKind::Plugin(plugin_call) => {
+                    let plugin_id = plugin_call.plugin_id;
+                    self.plugin_host
+                        .execute_prepared(
+                            plugin_id,
+                            &binding,
+                            &loaded.warm_runner,
+                            plugin_call,
+                            &load_ctx,
+                            &mut run_ctx,
+                        )
+                        .map_err(map_strassen_invoke_err)
+                }
                 PreparedCallKind::LegacyApp(typed_req) => match self.app_registry.get(family.as_str()) {
                     Some(app) => app
                         .invoke_erased(
@@ -8422,7 +8463,7 @@ fn resolve_orbit_orb360_lora_path(
     let Some(ck) = lora_ck else {
         return Ok(None);
     };
-    let bytes = crate::orbit_app::extract_orb360_lora_safetensors(&ck)
+    let bytes = crate::orbit_plugin::extract_orb360_lora_safetensors(&ck)
         .map_err(map_strassen_invoke_err)?;
     let out_path = work_dir.join("orb360_lora.safetensors");
     fs::write(&out_path, &bytes).map_err(|e| {
@@ -9397,10 +9438,10 @@ pub(crate) fn parse_generation_params(
     };
     if family == ModelFamily::Sdxl && ep_upscale {
         if prompt.trim().is_empty() {
-            prompt = crate::sdxl_app::SDXL_UPSCALE_PROMPT.to_owned();
+            prompt = sdxl::SDXL_UPSCALE_PROMPT.to_owned();
         }
         if negative_prompt.trim().is_empty() {
-            negative_prompt = crate::sdxl_app::SDXL_UPSCALE_NEGATIVE.to_owned();
+            negative_prompt = sdxl::SDXL_UPSCALE_NEGATIVE.to_owned();
         }
     }
     let mut adjustments: Vec<Value> = Vec::new();
@@ -9535,7 +9576,7 @@ pub(crate) fn parse_generation_params(
     } else if family == ModelFamily::Sdxl {
         let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { default_image_mp });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
+        sdxl::resolve_sdxl_size(rw, rh, target_mp)?
     } else if family == ModelFamily::HunyuanImage3 {
         hunyuan_image_3::resolve_hunyuan_image_3_size(aspect_ratio.as_deref(), explicit_megapixels)?
     } else {
@@ -12588,8 +12629,8 @@ mod tests {
         assert_eq!(sdxl_up.steps, 30);
         assert!((sdxl_up.guidance_scale - 7.0).abs() < 1e-6);
         assert_eq!((sdxl_up.width, sdxl_up.height), (2880, 2880));
-        assert_eq!(sdxl_up.prompt, crate::sdxl_app::SDXL_UPSCALE_PROMPT);
-        assert_eq!(sdxl_up.negative_prompt, crate::sdxl_app::SDXL_UPSCALE_NEGATIVE);
+        assert_eq!(sdxl_up.prompt, sdxl::SDXL_UPSCALE_PROMPT);
+        assert_eq!(sdxl_up.negative_prompt, sdxl::SDXL_UPSCALE_NEGATIVE);
 
         let sdxl_16mp = parse_generation_params(&json!({"megapixels": 16}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!((sdxl_16mp.width, sdxl_16mp.height), (4096, 4096));

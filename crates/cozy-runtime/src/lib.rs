@@ -14,11 +14,9 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod birefnet_app;
 mod cli;
 pub mod dispatch;
 pub mod edit_frame;
-pub mod face_identity_app;
 pub mod llm_client;
 pub mod lora_slots;
 pub mod media_io;
@@ -26,17 +24,14 @@ pub mod minimax_h3_app;
 pub mod minimax_h3_image_app;
 pub mod model_app;
 pub(crate) mod model_need;
-pub mod orbit_app;
+pub mod orbit_plugin;
 pub mod p_h3_image_app;
 pub mod plugin_host;
 pub mod pre_encode;
 pub mod quantize;
-pub mod relayvsr_app;
-pub mod sdxl_app;
 pub mod server;
 pub mod stage_memo;
 pub mod ulysses_runtime;
-pub mod upscale_dat2_app;
 pub mod gpu_residency;
 pub mod warm_cache;
 pub mod worker_state;

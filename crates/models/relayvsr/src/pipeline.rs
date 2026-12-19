@@ -321,7 +321,7 @@ pub fn frame_rgb8_to_padded_tensor(
                 let g_row = &mut g_plane[dst_off..dst_off + row_bytes];
                 let b_row = &mut b_plane[dst_off..dst_off + row_bytes];
 
-                for (x, px) in src_row.chunks_exact(3).enumerate() {
+                for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
                     let o = x * 2;
                     let rb = lut[px[0] as usize];
                     let gb = lut[px[1] as usize];
@@ -379,7 +379,7 @@ pub fn frame_rgb8_to_padded_tensor(
                 let g_row = &mut g_plane[dst_off..dst_off + out_w];
                 let b_row = &mut b_plane[dst_off..dst_off + out_w];
 
-                for (x, px) in src_row.chunks_exact(3).enumerate() {
+                for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
                     r_row[x] = lut[px[0] as usize];
                     g_row[x] = lut[px[1] as usize];
                     b_row[x] = lut[px[2] as usize];
@@ -531,16 +531,16 @@ fn download_tensor_as_f32_par(ctx: &StepCtx, tensor: &Tensor) -> Result<Vec<f32>
         out.par_chunks_mut(4096)
             .zip(raw.par_chunks_exact(4096 * 2))
             .for_each(|(dst, src)| {
-                for (d, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
-                    *d = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                for (d, pair) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                    *d = bf16_bits_to_f32(u16::from_le_bytes(*pair));
                 }
             });
         let rem_start = (n / 4096) * 4096;
         for (d, pair) in out[rem_start..]
             .iter_mut()
-            .zip(raw[rem_start * 2..].chunks_exact(2))
+            .zip(raw[rem_start * 2..].as_chunks::<2>().0)
         {
-            *d = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+            *d = bf16_bits_to_f32(u16::from_le_bytes(*pair));
         }
         Ok(out)
     } else {
@@ -577,8 +577,8 @@ fn pack_hwc_bf16_to_rgb_canvas(
         .zip(hwc_bf16_bytes.par_chunks_exact(src_row_bytes))
         .for_each(|(dst_row, src_row)| {
             let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
-            for (d, pair) in dst_slice.iter_mut().zip(src_row.chunks_exact(2)) {
-                *d = lut[u16::from_le_bytes([pair[0], pair[1]]) as usize];
+            for (d, pair) in dst_slice.iter_mut().zip(src_row.as_chunks::<2>().0) {
+                *d = lut[u16::from_le_bytes(*pair) as usize];
             }
         });
     RgbFrame::new(canvas.0, canvas.1, rgb)

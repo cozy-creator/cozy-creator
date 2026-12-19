@@ -43,8 +43,9 @@ use crate::media_io::{
     parse_sha256_digest,
 };
 use crate::model_app::{
-    AppBinding, AppOutputs, LoadCtx, PrepareMeta as HostPrepareMeta, ResolvePreparedError,
-    RunCtx as HostRunCtx, Runner, strip_unconsumed_host_fields_with_adjustments,
+    AppBinding, AppImageItem, AppOutputs, LoadCtx, PrepareMeta as HostPrepareMeta,
+    ResolvePreparedError, RunCtx as HostRunCtx, Runner,
+    strip_unconsumed_host_fields_with_adjustments,
 };
 use crate::server::{GeneratedImage, OutputSchema, send_progress_frame};
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
@@ -133,6 +134,18 @@ impl PluginRegistry {
             .expect("built-in Fibo2Plugin registration must never collide");
         reg.register(krea_2::Krea2Plugin::new())
             .expect("built-in Krea2Plugin registration must never collide");
+        reg.register(sdxl::SdxlPlugin::new())
+            .expect("built-in SdxlPlugin registration must never collide");
+        reg.register(birefnet::BiRefNetPlugin::new())
+            .expect("built-in BiRefNetPlugin registration must never collide");
+        reg.register(face_swap::FaceIdentityPlugin::new())
+            .expect("built-in FaceIdentityPlugin registration must never collide");
+        reg.register(upscale_dat2::UpscaleDat2Plugin::new())
+            .expect("built-in UpscaleDat2Plugin registration must never collide");
+        reg.register(relayvsr::RelayVsrPlugin::new())
+            .expect("built-in RelayVsrPlugin registration must never collide");
+        reg.register(crate::orbit_plugin::OrbitPlugin::new())
+            .expect("built-in OrbitPlugin registration must never collide");
         reg
     }
 
@@ -158,11 +171,15 @@ impl PluginRegistry {
 
         // Pre-validate all lookup keys (canonical id, short slug, family slug, aliases, plus any
         // companion ModelSpecs sharing this plugin family) atomically.
+        // Cross-package workflow plugins (e.g. `_/orbit` sharing `family: "minimax-h3"` and
+        // calling `minimax-h3/ref2va_segment`) do NOT claim their delegated `spec.family` slug
+        // so the base model family continues resolving to its own plugin/app.
         let mut keys = Vec::with_capacity(4 + spec.aliases.len() * 2);
         let mut push_spec_keys = |s: &'static ModelSpec| {
+            let is_cross_package_workflow = s.entrypoints.iter().any(|ep| !ep.calls.is_empty());
             keys.push(s.id.to_owned());
             keys.push(normalize_lookup_key(s.id));
-            if !s.family.trim().is_empty() {
+            if !is_cross_package_workflow && !s.family.trim().is_empty() {
                 keys.push(s.family.trim().to_owned());
                 keys.push(normalize_lookup_key(s.family));
             }
@@ -1127,6 +1144,41 @@ impl PluginHost {
                 .ok_or_else(|| Error::Config(format!("no ModelPlugin registered for `{id_or_family}`")))?;
             let spec = plugin.plugin_spec();
 
+            // Pure cross-package workflow plugins (e.g. `_/orbit` delegating to warm MiniMax-H3)
+            // reuse the delegated model's warm cache via their dedicated host bridge.
+            if spec.id == "_/orbit" {
+                #[cfg(feature = "cuda")]
+                {
+                    let (model_out, emitted_images, emitted_videos, meta, cancelled) =
+                        crate::orbit_plugin::execute_orbit_prepared(
+                            bind,
+                            warm_cache,
+                            call.invocation,
+                            load_ctx,
+                            run_ctx,
+                        )?;
+                    if cancelled {
+                        return Ok(AppOutputs::Cancelled {
+                            peak_vram_bytes: meta.peak_vram_bytes,
+                        });
+                    }
+                    let peak_vram_bytes = meta.peak_vram_bytes;
+                    return convert_plugin_output(
+                        model_out,
+                        emitted_images,
+                        emitted_videos,
+                        meta,
+                        peak_vram_bytes,
+                    );
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    return Err(Error::Unsupported(
+                        "Orbit requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+                    ));
+                }
+            }
+
             let turbo = call.invocation.turbo
                 || call
                     .features
@@ -1270,6 +1322,10 @@ impl PluginHost {
                 warm_key = warm_key.with_companion("vocoder", &ck.id().sha256);
                 explicit_companion_shas.insert(ck.id().sha256.clone());
             }
+            if let Some(ref ck) = bind.flash_vsr_checkpoint {
+                warm_key = warm_key.with_companion("flash", &ck.id().sha256);
+                explicit_companion_shas.insert(ck.id().sha256.clone());
+            }
             if let Some(ref ck) = clip_ckpt {
                 warm_key = warm_key.with_companion("clip", &ck.id().sha256);
                 explicit_companion_shas.insert(ck.id().sha256.clone());
@@ -1279,11 +1335,27 @@ impl PluginHost {
                 explicit_companion_shas.insert(ck.id().sha256.clone());
             }
             // Key any additional non-LoRA companion weight checkpoints (e.g. `text_conditioner`,
-            // `decoder`) deterministically so swapping a companion invalidates the warm cache
-            // while LoRA swaps continue hitting the resident base runner (0 base weight reload).
+            // `decoder`, `text_encoder`, `face_detector`/`face_embedder`/`face_swapper`)
+            // deterministically so swapping a companion invalidates the warm cache while LoRA
+            // swaps continue hitting the resident base runner (0 base weight reload).
             let mut companion_keys: Vec<(String, String)> = Vec::new();
             for (slot_name, ck) in bind.active_slots() {
                 let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+                let force_base_companion = matches!(
+                    leaf,
+                    "text_encoder"
+                        | "text_encoder_2"
+                        | "flash"
+                        | "face_detector"
+                        | "detector"
+                        | "detection"
+                        | "face_embedder"
+                        | "embedder"
+                        | "recognition"
+                        | "face_swapper"
+                        | "swapper"
+                ) || ck.header().component("text_encoder").is_some()
+                    || ck.header().component("text_encoder_2").is_some();
                 if Arc::ptr_eq(ck, &active_dit)
                     || ck.id().sha256 == active_dit.id().sha256
                     || vae_source
@@ -1291,7 +1363,7 @@ impl PluginHost {
                         .is_some_and(|v| ck.id().sha256 == v.id().sha256)
                     || explicit_companion_shas.contains(&ck.id().sha256)
                     || matches!(leaf, "full" | "model")
-                    || crate::server::is_optional_companion_slot(slot_name)
+                    || (!force_base_companion && crate::server::is_optional_companion_slot(slot_name))
                     || crate::lora_slots::checkpoint_is_lora_only(ck)
                 {
                     continue;
@@ -1313,6 +1385,7 @@ impl PluginHost {
                     Arc::clone(&active_dit),
                     Some("transformer".to_owned()),
                 );
+                weights.insert_checkpoint("model", Arc::clone(&active_dit), None);
                 if let Some(ref vae_ckpt) = vae_source {
                     let vae_comp = if vae_ckpt.header().component("vae").is_some() {
                         "vae"
@@ -1325,10 +1398,16 @@ impl PluginHost {
                         Some(vae_comp.to_owned()),
                     );
                 }
+                if let Some(ref flash_ck) = bind.flash_vsr_checkpoint {
+                    weights.insert_checkpoint(
+                        "flash",
+                        Arc::clone(flash_ck),
+                        Some("flash".to_owned()),
+                    );
+                }
                 populate_companions(weights);
                 for (slot_name, ck) in bind.active_slots() {
-                    if slot_name != "transformer"
-                        && slot_name != "vae"
+                    if !matches!(slot_name, "transformer" | "model" | "vae" | "flash")
                         && weights.checkpoint(slot_name).is_none()
                     {
                         weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
@@ -1339,8 +1418,7 @@ impl PluginHost {
                         && !crate::lora_slots::checkpoint_is_lora_only(ck)
                     {
                         for comp in ck.header().components() {
-                            if comp.name != "transformer"
-                                && comp.name != "vae"
+                            if !matches!(comp.name.as_str(), "transformer" | "model" | "vae" | "flash")
                                 && weights.checkpoint(&comp.name).is_none()
                             {
                                 weights.insert_checkpoint(
@@ -1359,6 +1437,7 @@ impl PluginHost {
                     weights.insert_resource("tokenizer_2", Arc::clone(tok2));
                 }
                 weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
+                weights.insert_resource("vram_budget_bytes", Arc::new(load_ctx.vram_budget_bytes));
             };
 
             let session_key_tags = call.invocation.session_key_tags.clone();
@@ -1450,12 +1529,19 @@ impl PluginHost {
                 }
             }
 
-            // Hot-swap model LoRAs across any component (`transformer`, `model`, `text_conditioner`)
-            // on the warm session without reloading base weights. Combines `Load.models` + per-invoke
-            // `Invoke.sources` (needed for companion adapters like `edit_lora`, control LoRAs, and
-            // `turbo_lora`) gated by `call.invocation.lora_activations`.
+            // Hot-swap model LoRAs across any component (`transformer`, `unet`, `model`,
+            // `text_conditioner`, `text_encoder`, `text_encoder_2`) on the warm session without
+            // reloading base weights. Combines `Load.models` + per-invoke `Invoke.sources` gated
+            // by `call.invocation.lora_activations`.
             let is_ltx25 = bind.model.family() == ModelFamily::Ltx25;
             let invoke_sources = bind.open_invoke_source_checkpoints()?;
+            for (slot_name, ck) in &invoke_sources {
+                if !matches!(slot_name.as_str(), "transformer" | "model" | "vae" | "flash")
+                    && run_weights.checkpoint(slot_name).is_none()
+                {
+                    run_weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
+                }
+            }
             let bound_adapter_slots: Vec<strassen_model::AdapterCheckpointSlot> = bind
                 .active_slots()
                 .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
@@ -1483,7 +1569,7 @@ impl PluginHost {
                 strassen_model::ACTIVE_LORA_SLOTS_RESOURCE_KEY,
                 Arc::new(active_lora_slot_names),
             );
-            // Hot-swap generic transformer LoRAs on warm sessions that delegate adapter loading to
+            // Hot-swap generic model LoRAs on warm sessions that delegate adapter loading to
             // the host (`!handles_own_adapters()`).
             if !lease.session.handles_own_adapters() {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
@@ -1638,6 +1724,7 @@ impl PluginHost {
                 };
                 let empty_staged = PluginStagedInputs::new();
                 let tap_recorder = strassen_model::TapRecorder::new(taps_enabled);
+                let active_loras = Arc::clone(&lease.active_loras);
                 let mut plugin_ctx = PluginRunCtx::new(
                     Arc::clone(&primary_engine),
                     step_ctx,
@@ -1651,6 +1738,7 @@ impl PluginHost {
                 )
                 .with_session(&mut *lease.session)
                 .with_work_dir(work_dir.path().to_path_buf())
+                .with_loras(active_loras)
                 .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone());
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
@@ -1747,9 +1835,24 @@ fn convert_plugin_output(
                 ))
             })?;
             let format = map_plugin_image_format(artifact.format);
-            let references = convert_bound_references(meta.references);
             let width = img.artifact.width;
             let height = img.artifact.height;
+            if meta.single_image_result {
+                let media_type = match artifact.format {
+                    PluginImageFormat::Png => "image/png",
+                    PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
+                };
+                return Ok(AppOutputs::SingleImage {
+                    bytes: img.bytes,
+                    media_type,
+                    width,
+                    height,
+                    has_alpha: meta.has_alpha,
+                    extra_doc_fields: meta.extra_doc_fields,
+                    peak_vram_bytes,
+                });
+            }
+            let references = convert_bound_references(meta.references);
             let seed = img.artifact.seed.or(artifact.seed).unwrap_or(meta.seed);
             let prompt = if !meta.prompt.is_empty() {
                 meta.prompt
@@ -1826,6 +1929,31 @@ fn convert_plugin_output(
             })
         }
         ModelOutput::Multi { artifacts } => {
+            if meta.image_collection_result {
+                let media_type = emitted_images
+                    .first()
+                    .map(|i| match i.artifact.format {
+                        PluginImageFormat::Png => "image/png",
+                        PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
+                    })
+                    .unwrap_or("image/png");
+                let mut per_meta = meta.per_image_meta.into_iter();
+                let images = emitted_images
+                    .into_iter()
+                    .map(|img| AppImageItem {
+                        bytes: img.bytes,
+                        width: img.artifact.width,
+                        height: img.artifact.height,
+                        extra_fields: per_meta.next().unwrap_or_default(),
+                    })
+                    .collect();
+                return Ok(AppOutputs::ImageCollection {
+                    images,
+                    media_type,
+                    extra_doc_fields: meta.extra_doc_fields,
+                    peak_vram_bytes,
+                });
+            }
             if emitted_images.is_empty() {
                 return Err(Error::Config(format!(
                     "ModelPlugin returned Multi ({} artifacts) without emitting image bytes",
@@ -2104,7 +2232,7 @@ mod tests {
         }
 
         // Unmigrated models still fall back cleanly to `ModelFamily`.
-        for legacy in ["sdxl", "minimax-h3"] {
+        for legacy in ["minimax-h3", "minimax-h3-image", "p-h3-image"] {
             assert!(
                 matches!(host.resolve_route(legacy), Some(DispatchRoute::LegacyFamily(_))),
                 "expected unmigrated `{legacy}` to stay on LegacyFamily"
@@ -2759,5 +2887,188 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_builtin_routes_wave4_unet_vision_upscalers_and_orbit_and_validates_manifests() {
+        let host = PluginHost::default_builtin();
+
+        // 1. All 6 Wave 4 models route to their Strassen v1 ModelPlugin FIRST.
+        let expected_routes = [
+            ("sdxl", "_/sdxl"),
+            ("_/sdxl", "_/sdxl"),
+            ("birefnet", "_/birefnet"),
+            ("bi-ref-net", "_/birefnet"),
+            ("face-identity", "_/face-identity"),
+            ("face-swap", "_/face-identity"),
+            ("upscale-dat2", "_/upscale-models"),
+            ("upscale-models", "_/upscale-models"),
+            ("relayvsr", "_/relayvsr"),
+            ("relay-vsr", "_/relayvsr"),
+            ("orbit", "_/orbit"),
+            ("_/orbit", "_/orbit"),
+        ];
+        for (query, canonical_id) in expected_routes {
+            assert!(
+                matches!(
+                    host.resolve_route(query),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == canonical_id
+                ),
+                "expected `{query}` to route to plugin `{canonical_id}`"
+            );
+        }
+
+        // Cross-package workflow `orbit` MUST NOT hijack `minimax-h3`!
+        assert!(matches!(
+            host.resolve_route("minimax-h3"),
+            Some(DispatchRoute::LegacyFamily(ModelFamily::MinimaxH3))
+        ));
+
+        // 2. Validate every real built-in `cozy.package/1` manifest from `api::builtins`.
+        for (pkg_name, lookup_key) in [
+            ("sdxl", "sdxl"),
+            ("birefnet", "bi-ref-net"),
+            ("face-identity", "face-identity"),
+            ("upscale-models", "upscale-dat2"),
+            ("relayvsr", "relay-vsr"),
+            ("orbit", "orbit"),
+        ] {
+            let builtin = api::builtins::find(pkg_name)
+                .unwrap_or_else(|| panic!("built-in `{pkg_name}` package must exist"));
+            host.registry()
+                .validate_package_interface(lookup_key, &builtin.interface_value())
+                .unwrap_or_else(|e| panic!("manifest validation failed for `{pkg_name}`: {e}"));
+        }
+
+        // 3. Prepare + resolve_prepared_inputs + strict unknown/retired rejection across all 6.
+        let meta = HostPrepareMeta {
+            application: "sdxl:app",
+            variant_name: "sdxl",
+            block_count: 13,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let sdxl_prep = host
+            .prepare_request(
+                "sdxl",
+                "generate",
+                &json!({"prompt": "alpine lake", "steps": 25, "edit_frame": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
+                &meta,
+            )
+            .expect("sdxl prepare_request");
+        assert_eq!(sdxl_prep.features["steps"], json!(25));
+        assert!(
+            !sdxl_prep
+                .adjustments
+                .iter()
+                .any(|a| a["field"] == "edit_frame")
+        );
+        let sdxl_faceid_err = host
+            .prepare_request("sdxl", "generate", &json!({"prompt": "hi", "faceid": false}), &meta)
+            .err()
+            .expect("sdxl must refuse retired faceid key");
+        assert!(sdxl_faceid_err.contains("FaceID"));
+        assert!(
+            host.prepare_request("sdxl", "generate", &json!({"prompt": "hi", "rogue_sdxl": 1}), &meta)
+                .is_err()
+        );
+
+        // BiRefNet prepare + missing staged ref -> NotStaged.
+        let mut br_call = host
+            .prepare_request(
+                "bi-ref-net",
+                "remove_background",
+                &json!({"image": {"file": "missing-birefnet"}, "output_mode": "rgba", "output_format": "png"}),
+                &meta,
+            )
+            .expect("birefnet prepare_request");
+        assert!(matches!(
+            host.resolve_prepared_inputs("bi-ref-net", &mut br_call, &BTreeMap::new()),
+            Err(ResolvePreparedError::NotStaged(_))
+        ));
+
+        // Upscale DAT2 prepare + unknown field refusal.
+        assert!(
+            host.prepare_request(
+                "upscale-dat2",
+                "upscale_image",
+                &json!({"image": {"file": "img0"}, "resolution": "2160p"}),
+                &meta,
+            )
+            .is_ok()
+        );
+        assert!(
+            host.prepare_request(
+                "upscale-dat2",
+                "upscale_image",
+                &json!({"image": {"file": "img0"}, "bogus": 1}),
+                &meta,
+            )
+            .is_err()
+        );
+
+        // Face Identity prepare across all 3 entrypoints.
+        assert!(
+            host.prepare_request(
+                "face-identity",
+                "extract_faces",
+                &json!({"image": {"file": "img0"}}),
+                &meta,
+            )
+            .is_ok()
+        );
+        assert!(
+            host.prepare_request(
+                "face-identity",
+                "refine_faces",
+                &json!({"image": {"file": "img0"}, "references": [{"file": "ref0"}]}),
+                &meta,
+            )
+            .is_ok()
+        );
+        assert!(
+            host.prepare_request(
+                "face-identity",
+                "swap_face",
+                &json!({"image": {"file": "img0"}, "references": [{"file": "ref0"}]}),
+                &meta,
+            )
+            .is_ok()
+        );
+
+        // RelayVSR prepare + missing video -> NotStaged.
+        let mut rvsr_call = host
+            .prepare_request(
+                "relay-vsr",
+                "upscale",
+                &json!({"video": {"file": "missing-vid"}, "resolution": "1080p", "window_size": 16}),
+                &meta,
+            )
+            .expect("relayvsr prepare_request");
+        assert!(matches!(
+            host.resolve_prepared_inputs("relay-vsr", &mut rvsr_call, &BTreeMap::new()),
+            Err(ResolvePreparedError::NotStaged(_))
+        ));
+
+        // Orbit prepare + missing subject -> NotStaged.
+        let mut orbit_call = host
+            .prepare_request(
+                "orbit",
+                "orbit",
+                &json!({
+                    "instructions": {
+                        "text": "turn around <hero>",
+                        "references": [{"key": "hero", "type": "image", "file": "missing-orbit"}]
+                    },
+                    "seed": 42
+                }),
+                &meta,
+            )
+            .expect("orbit prepare_request");
+        assert_eq!(orbit_call.plugin_id, "_/orbit");
+        assert!(matches!(
+            host.resolve_prepared_inputs("orbit", &mut orbit_call, &BTreeMap::new()),
+            Err(ResolvePreparedError::NotStaged(_))
+        ));
     }
 }

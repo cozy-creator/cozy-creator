@@ -97,6 +97,10 @@ pub struct RunArtifactMeta {
     pub guidance_scale: f32,
     pub seed: u64,
     pub format: ImageFormat,
+    pub has_alpha: bool,
+    pub single_image_result: bool,
+    pub image_collection_result: bool,
+    pub per_image_meta: Vec<BTreeMap<String, Value>>,
     pub references: Vec<BoundReferenceRecord>,
     pub peak_vram_bytes: u64,
     pub adjustments: Vec<Value>,
@@ -176,6 +180,18 @@ impl<'a> RunCtx<'a> {
         }
     }
 
+    /// Attach a host-managed temporary scratch working directory for video/audio muxing.
+    pub fn with_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
+        self.work_dir = Some(work_dir.into());
+        self
+    }
+
+    /// Borrow the host-managed scratch working directory, if attached.
+    #[inline]
+    pub fn work_dir(&self) -> Option<&Path> {
+        self.work_dir.as_deref()
+    }
+
     /// Attach a warm host-managed [`ModelSession`].
     pub fn with_session(mut self, session: &'a mut dyn ModelSession) -> Self {
         self.session = Some(session);
@@ -205,18 +221,6 @@ impl<'a> RunCtx<'a> {
     pub fn with_max_output_bytes(mut self, max_output_bytes: u64) -> Self {
         self.max_output_bytes = max_output_bytes;
         self
-    }
-
-    /// Attach a host-managed temporary scratch directory for streaming media muxing.
-    pub fn with_work_dir(mut self, work_dir: PathBuf) -> Self {
-        self.work_dir = Some(work_dir);
-        self
-    }
-
-    /// Optional host-managed temporary scratch directory for streaming media muxing.
-    #[inline]
-    pub fn work_dir(&self) -> Option<&Path> {
-        self.work_dir.as_deref()
     }
 
     /// Alias for [`Self::with_work_dir`] for intermediate container muxing.

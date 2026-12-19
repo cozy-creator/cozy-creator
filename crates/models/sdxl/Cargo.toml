@@ -14,21 +14,26 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / varena VMM execution for UNet & Conv2d VAE.
-cuda = ["strassen/cuda", "strassen-components/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-model/cuda"]
 # Real Apple Silicon Metal / MPS execution for SDXL UNet & Conv2d VAE.
-metal = ["strassen/metal", "strassen-components/metal"]
+metal = ["strassen/metal", "strassen-components/metal", "strassen-model/metal"]
 
 [dependencies]
+cozy-model-catalog = { path = "../../cozy-model-catalog" }
+cozy-plugin-spec = { path = "../../cozy-plugin-spec" }
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
+strassen-model = { path = "../../strassen-model" }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
