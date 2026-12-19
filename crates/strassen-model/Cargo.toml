@@ -1,0 +1,28 @@
+[package]
+name = "strassen-model"
+description = "Acyclic model-author execution traits (ModelPlugin, RunCtx, DenoiseLoop, SlotPool, LatentRgbPreviewer, and cr-420 parity oracle) with zero cozy-runtime dependency"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "strassen_model"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda"]
+metal = ["strassen/metal"]
+
+[dependencies]
+cozy-plugin-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../strassen" }
+strassen-media.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

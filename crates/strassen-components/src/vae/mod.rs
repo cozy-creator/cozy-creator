@@ -11,6 +11,8 @@
 pub mod autoencoder_kl;
 pub mod qwen_image;
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub use autoencoder_kl::gpu;
 pub use autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae, ReferencePrepPlan, VaeConfig, VaeDecoder,
     VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeExpectedTensor, VaeTileConfig, VaeVariant,
