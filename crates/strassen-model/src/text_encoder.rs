@@ -58,14 +58,30 @@ impl TextEncodeRgbImage {
     }
 }
 
-/// Ordered multimodal reference entry passed to vision-language text encoders (e.g. Qwen-Image 2.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered RGB8 video clip frames attached to a multimodal VLM [`TextEncodeRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextEncodeVideoClip {
+    pub frames: Vec<TextEncodeRgbImage>,
+    pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fps: Option<f64>,
+    pub sample_fps: f64,
+    pub temporal_patch: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamps_sec: Option<Vec<f64>>,
+}
+
+/// Ordered multimodal reference entry passed to vision-language text encoders (e.g. Qwen-Image 2.1,
+/// MiniMax-H3 Qwen3-VL `Ref2va` / `Fl2va` / `MinimaxH3Image` / `PH3Image`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextEncodeRefMedia {
+    Audio,
     Image(TextEncodeRgbImage),
+    Video(TextEncodeVideoClip),
 }
 /// Model-agnostic text-encoding request issued by a [`crate::ModelPlugin`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextEncodeRequest {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,7 +104,8 @@ pub struct TextEncodeRequest {
     /// decoder layer output indexing (`false`).
     #[serde(default)]
     pub hf_hidden_state_index: bool,
-    /// When `true`, also append post-final-norm hidden states after `layer_indices`.
+    /// When `true`, also append post-final-RMSNorm hidden states after `layer_indices` (used by
+    /// `p-h3-image` Qwen3-VL-4B `[12, 18, 24, 30]` + post-final-norm layer `35`).
     #[serde(default)]
     pub include_final_norm: bool,
     /// When `true`, capture the last transformer block's raw pre-final-RMSNorm output
@@ -363,6 +380,30 @@ pub trait TextEncoderService: Send + Sync {
             out.push(self.encode(req)?);
         }
         Ok(out)
+    }
+
+    /// Encode `req` returning both hidden states and per-token modality tags (`1 = text`,
+    /// `0 = vision`).
+    fn encode_with_tags(&self, req: &TextEncodeRequest) -> Result<(TextEncodeOutput, Vec<u8>)> {
+        let out = self.encode(req)?;
+        let n = out.token_count;
+        Ok((out, vec![1u8; n]))
+    }
+
+    /// Encode `req` returning `(output, token_tags)` while streaming stage updates (e.g.
+    /// `"loading text encoder (...)"`, `"encoding prompt"`) into `on_stage`.
+    fn encode_with_tags_and_stage(
+        &self,
+        req: &TextEncodeRequest,
+        _on_stage: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(TextEncodeOutput, Vec<u8>)> {
+        self.encode_with_tags(req)
+    }
+
+    /// Returns `true` when the text encoder executes on a GPU disjoint from `dit_device`, allowing
+    /// concurrent TE + VAE reference encoding without contending for the same GPU.
+    fn is_disjoint_from_device(&self, _dit_device: i32) -> bool {
+        false
     }
 
     /// Whether this backend supports multi-layer hidden-state extraction (`layer_indices`).

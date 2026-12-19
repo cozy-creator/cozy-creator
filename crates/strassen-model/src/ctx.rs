@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,18 +13,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cozy_plugin_spec::{ImageArtifact, ImageFormat, StagedInputs, VideoArtifact};
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
+use strassen::engine::ProcessGroup;
 use strassen::{Engine, StepCtx, StepYieldGate};
 
 use crate::error::{ModelError, Result};
 use crate::oracle::{OracleReport, TapRecorder, TapSample};
 use crate::plugin::ModelSession;
 use crate::preview::PreviewFrame;
-use crate::text_encoder::{NullTextEncoder, TextEncoderService};
+use crate::text_encoder::{NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 use crate::weights::WeightSlots;
 
 /// Host callback sink for progress reporting and live RGB preview frames.
 pub trait RunProgressSink: Send {
     fn on_stage(&mut self, _stage: &str) {}
+    /// Notify the host of a stage transition with an explicit phase hint (e.g. `"peak_decode"`).
+    fn on_stage_with_phase(&mut self, stage: &str, _phase: Option<&str>) {
+        self.on_stage(stage);
+    }
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>);
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Whether the host currently wants live RGB previews emitted during denoising.
@@ -80,6 +86,75 @@ pub struct EmittedVideo {
     pub bytes: Vec<u8>,
 }
 
+/// Companion sidecar binary artifact spooled alongside an emitted video or image output
+/// (e.g. MiniMax-H3 `AVContext` v3 `tensor-av_context.safetensors` or OTIO timeline sidecar).
+#[derive(Debug, Clone)]
+pub struct EmittedSidecar {
+    pub output_id: String,
+    pub ref_name: String,
+    pub spool_filename: String,
+    pub kind: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+    pub extra_fields: BTreeMap<String, Value>,
+}
+
+/// Host-injected VRAM relief callback used prior to peak-VRAM VAE decode and on recoverable OOM
+/// retries so model crates never invoke host VRAM reclamation APIs directly (`cr-368`, `cr-402`).
+pub trait VramReliever: Send + Sync {
+    /// Release ephemeral GPU scratch buffers and trim allocator caches without evicting warm weights.
+    fn release_ephemera(&self, engine: &Engine);
+
+    /// Staged pre-decode / OOM-retry relief targeting at least `min_free_bytes` free VRAM on
+    /// `engine`'s device (`force_aggressive = true` also evicts idle text encoders / VMM pages).
+    fn relieve_for_decode(&self, engine: &Engine, min_free_bytes: u64, force_aggressive: bool);
+}
+
+/// Host-injected multi-GPU Ulysses Sequence Parallelism driver (`cr-396`, `cr-408`).
+///
+/// Decouples model plugins from `cozy-runtime::ulysses_runtime` while preserving persistent
+/// per-GPU rank worker threads, cached NCCL cliques, lockstep `StepYieldGate` preemption,
+/// RAII revocation on error/cancel/panic, and DiT-only warm follower caching on GPUs `1..P-1`.
+pub trait UlyssesDriver: Send + Sync {
+    /// Ordered target CUDA device ordinals for this invocation (rank 0 is index 0).
+    fn target_devices(&self) -> &[i32];
+
+    /// Optional linked NCCL version integer for the active clique, if already warm.
+    fn nccl_version(&self) -> Option<i32> {
+        None
+    }
+
+    /// Kick off asynchronous follower warmup on `devices[1..]` overlapping rank-0 text/reference
+    /// encoding. Dropping the returned guard cancels & joins any in-flight warmup cleanly.
+    fn kickoff_follower_warmup(
+        &self,
+        warmup_fn: Box<dyn Fn(i32, &AtomicBool) + Send + Sync>,
+    ) -> Box<dyn Any + Send>;
+
+    /// Execute rank 0 on the calling thread (`rank0_fn`) concurrently with follower ranks `1..P-1`
+    /// on persistent per-GPU worker threads (`follower_fn`), binding `yield_gate` to `world_size`
+    /// lockstep ranks and revoking the NCCL clique immediately on error, panic, or cancel.
+    fn run_gang(
+        &self,
+        cancel: Arc<AtomicBool>,
+        yield_gate: Option<Arc<StepYieldGate>>,
+        rank0_fn: &mut dyn FnMut(i32, Arc<ProcessGroup>) -> Result<()>,
+        follower_fn: Arc<dyn Fn(usize, i32, Arc<ProcessGroup>) -> Result<()> + Send + Sync>,
+    ) -> Result<()>;
+
+    /// Run `f` against a cached DiT-only follower [`ModelSession`] on `device` keyed by `key_tag`.
+    /// On cache miss, invokes `build(engine)` with a freshly constructed CUDA [`Engine`] on `device`.
+    fn with_follower_session(
+        &self,
+        device: i32,
+        key_tag: &str,
+        build: &mut dyn FnMut(Arc<Engine>) -> Result<Box<dyn ModelSession>>,
+        f: &mut dyn FnMut(&mut dyn ModelSession) -> Result<()>,
+    ) -> Result<()>;
+
+    /// Release scratch and detached `ProcessGroup` handles across follower sessions after error/cancel.
+    fn release_follower_scratch(&self);
+}
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundReferenceRecord {
@@ -108,6 +183,7 @@ pub struct RunArtifactMeta {
     pub model_override: Option<String>,
     pub video_fields: BTreeMap<String, Value>,
     pub extra_doc_fields: BTreeMap<String, Value>,
+    pub warnings: Vec<Value>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -137,7 +213,10 @@ pub struct RunCtx<'a> {
     total_emitted_bytes: u64,
     emitted_images: Vec<EmittedImage>,
     emitted_videos: Vec<EmittedVideo>,
+    emitted_sidecars: Vec<EmittedSidecar>,
     work_dir: Option<PathBuf>,
+    vram_reliever: Option<&'a dyn VramReliever>,
+    ulysses_driver: Option<Arc<dyn UlyssesDriver>>,
     run_meta: RunArtifactMeta,
 }
 
@@ -175,7 +254,10 @@ impl<'a> RunCtx<'a> {
             total_emitted_bytes: 0,
             emitted_images: Vec::new(),
             emitted_videos: Vec::new(),
+            emitted_sidecars: Vec::new(),
             work_dir: None,
+            vram_reliever: None,
+            ulysses_driver: None,
             run_meta: RunArtifactMeta::default(),
         }
     }
@@ -235,6 +317,29 @@ impl<'a> RunCtx<'a> {
         self.work_dir.as_deref()
     }
 
+    /// Attach a host-owned VRAM relief callback for pre-decode headroom guards & OOM retries.
+    pub fn with_vram_reliever(mut self, reliever: &'a dyn VramReliever) -> Self {
+        self.vram_reliever = Some(reliever);
+        self
+    }
+
+    /// Attach a host-owned multi-GPU Ulysses driver when executing across multiple GPUs.
+    pub fn with_ulysses_driver(mut self, driver: Arc<dyn UlyssesDriver>) -> Self {
+        self.ulysses_driver = Some(driver);
+        self
+    }
+
+    /// Optional host-owned VRAM reliever for pre-decode headroom guards & OOM retries.
+    #[inline]
+    pub fn vram_reliever(&self) -> Option<&'a dyn VramReliever> {
+        self.vram_reliever
+    }
+
+    /// Optional host-owned multi-GPU Ulysses driver.
+    #[inline]
+    pub fn ulysses_driver(&self) -> Option<&Arc<dyn UlyssesDriver>> {
+        self.ulysses_driver.as_ref()
+    }
     /// Strassen execution engine backing this invocation.
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
@@ -316,6 +421,33 @@ impl<'a> RunCtx<'a> {
         (&mut self.step_ctx, sess, self.sink)
     }
 
+    /// Temporarily detach the active [`ModelSession`] so a plugin can pass `&mut dyn ModelSession`
+    /// and `&mut RunCtx` side-by-side to execution helpers, restoring the session unconditionally
+    /// even if `f` returns an error or unwinds.
+    pub fn with_session_split<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn ModelSession, &mut RunCtx<'_>) -> R,
+    ) -> Option<R> {
+        if let Some(sess) = self.session.take() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *sess, self)));
+            self.session = Some(sess);
+            match res {
+                Ok(v) => Some(v),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        } else if let Some(mut sess) = self.local_session.take() {
+            let res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *sess, self)));
+            self.local_session = Some(sess);
+            match res {
+                Ok(v) => Some(v),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        } else {
+            None
+        }
+    }
+
     /// Named weight slots & shared sub-model resources bound for this invocation.
     #[inline]
     pub fn weights(&self) -> &WeightSlots {
@@ -326,6 +458,50 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn text_encoder(&self) -> &dyn TextEncoderService {
         self.text_encoder
+    }
+
+    /// Disjointly borrow the [`TextEncoderService`] and [`RunProgressSink`] (enables overlapping
+    /// text encoding with reference media decoding/VAE encoding inside `std::thread::scope`).
+    #[inline]
+    pub fn text_encoder_and_sink_mut(
+        &mut self,
+    ) -> (&'a dyn TextEncoderService, &mut dyn RunProgressSink) {
+        (self.text_encoder, &mut *self.sink)
+    }
+
+    /// Encode `req` via the wired [`TextEncoderService`] while forwarding live stage updates
+    /// (e.g. `"loading text encoder (...)"`, `"encoding prompt"`) directly into the progress sink.
+    pub fn encode_text_with_tags_staged(
+        &mut self,
+        req: &TextEncodeRequest,
+    ) -> Result<(TextEncodeOutput, Vec<u8>)> {
+        let te = self.text_encoder;
+        let sink = &mut *self.sink;
+        te.encode_with_tags_and_stage(req, &mut |stage| sink.on_stage(stage))
+    }
+
+    /// Release ephemeral buffers on `engine` via the host [`VramReliever`] (or `engine` directly
+    /// when running in an offline harness).
+    pub fn release_ephemera_on(&self, engine: &Engine) {
+        if let Some(reliever) = self.vram_reliever {
+            reliever.release_ephemera(engine);
+        } else {
+            engine.release_ephemeral_buffers();
+        }
+    }
+
+    /// Request staged pre-decode or OOM-retry VRAM relief on `engine` via the host [`VramReliever`].
+    pub fn relieve_vram_for_decode(
+        &self,
+        engine: &Engine,
+        min_free_bytes: u64,
+        force_aggressive: bool,
+    ) {
+        if let Some(reliever) = self.vram_reliever {
+            reliever.relieve_for_decode(engine, min_free_bytes, force_aggressive);
+        } else {
+            engine.release_ephemeral_buffers();
+        }
     }
 
     /// Resolved staged input media registry for this invocation.
@@ -402,6 +578,17 @@ impl<'a> RunCtx<'a> {
     /// Notify the progress sink that execution has entered `stage` (e.g. `"denoising"`, `"decoding"`).
     pub fn set_stage(&mut self, stage: &str) {
         self.sink.on_stage(stage);
+    }
+
+    /// Notify the progress sink that execution has entered `stage` with an explicit host phase
+    /// (e.g. `set_stage_phase("decoding", "peak_decode")`).
+    pub fn set_stage_phase(&mut self, stage: &str, phase: &str) {
+        self.sink.on_stage_with_phase(stage, Some(phase));
+    }
+
+    /// Record a structured warning/adjustment to attach to the host run record.
+    pub fn warn(&mut self, warning: Value) {
+        self.run_meta.warnings.push(warning);
     }
 
     /// Emit 1-based step progress `(step, total)`.
@@ -532,6 +719,21 @@ impl<'a> RunCtx<'a> {
         std::mem::take(&mut self.emitted_videos)
     }
 
+    /// Record a companion sidecar binary artifact (e.g. `AVContext` v3 or OTIO timeline).
+    pub fn emit_sidecar(&mut self, sidecar: EmittedSidecar) {
+        self.emitted_sidecars.push(sidecar);
+    }
+
+    /// Inspect all companion sidecar artifacts emitted during this run.
+    #[inline]
+    pub fn emitted_sidecars(&self) -> &[EmittedSidecar] {
+        &self.emitted_sidecars
+    }
+
+    /// Drain all companion sidecar artifacts emitted during this run.
+    pub fn take_emitted_sidecars(&mut self) -> Vec<EmittedSidecar> {
+        std::mem::take(&mut self.emitted_sidecars)
+    }
     /// Structured run metadata recorded by the plugin for the host's result manifest.
     #[inline]
     pub fn run_meta(&self) -> &RunArtifactMeta {

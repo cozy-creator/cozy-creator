@@ -1190,18 +1190,16 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with the final 3 unmigrated H3 `ModelApp`
-    /// families while all 20 migrated Strassen v1 `ModelPlugin`s (`flux3-klein`, `flux2`,
-    /// `moss-image`, `ltx25`, `kandinsky-6`, `steppe-h3-video`, `hunyuan-image-3`, `hy-nomas`,
-    /// `hidream-o1`, `anima`, `qwen-image-2`, `ideogram-4-6`, `fibo-2` + `rmbg-3`, `krea2`,
-    /// `sdxl`, `bi-ref-net`, `face-identity`, `upscale-dat2`, `relay-vsr`, `orbit`) are served
-    /// FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
+    /// Build the default legacy runtime registry (now empty: **0 legacy apps!**).
+    ///
+    /// All 23 non-LLM model families (`flux3-klein`, `flux2`, `moss-image`, `ltx25`,
+    /// `kandinsky-6`, `steppe-h3-video`, `hunyuan-image-3`, `hy-nomas`, `hidream-o1`, `anima`,
+    /// `qwen-image-2`, `ideogram-4-6`, `fibo-2` + `rmbg-3`, `krea2`, `sdxl`, `bi-ref-net`,
+    /// `face-identity`, `upscale-dat2`, `relay-vsr`, `orbit`, `minimax-h3`, `minimax-h3-image`,
+    /// `p-h3-image`) are served by [`crate::plugin_host::PluginHost::default_builtin`].
+    /// `AppRegistry` remains until Wave 5 (`cr-410`) deletes the legacy `ModelApp` scaffolding.
     pub fn default_builtin() -> Self {
-        let mut reg = Self::new();
-        reg.register(crate::p_h3_image_app::PH3ImageApp);
-        reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
-        reg.register(crate::minimax_h3_app::MinimaxH3App);
-        reg
+        Self::new()
     }
 
     /// Register a [`ModelApp`] keyed by `A::FAMILY`.
@@ -2018,11 +2016,7 @@ mod tests {
     fn default_builtin_registry_validates_every_builtin_manifest_file_for_registered_families() {
         let reg = AppRegistry::default_builtin();
         let plugins = crate::plugin_host::PluginHost::default_builtin();
-        let expected_legacy_families = [
-            "p-h3-image",
-            "minimax-h3-image",
-            "minimax-h3",
-        ];
+        let expected_legacy_families: [&str; 0] = [];
         assert_eq!(reg.families().len(), expected_legacy_families.len());
         for fam in expected_legacy_families {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
@@ -2048,6 +2042,9 @@ mod tests {
             "upscale-dat2",
             "relay-vsr",
             "orbit",
+            "minimax-h3",
+            "minimax-h3-image",
+            "p-h3-image",
         ] {
             assert!(
                 plugins.registry().contains(migrated) && !reg.contains(migrated),
@@ -2379,7 +2376,7 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-            let (geometry, has_pre_encode, err, ku_err) = if plugins.registry().contains(family) {
+            let (geometry, has_pre_encode, rogue_err, ku_err) = if plugins.registry().contains(family) {
                 let prep = plugins
                     .prepare_request(family, ep, &payload, &meta)
                     .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
@@ -2423,8 +2420,8 @@ mod tests {
                 "{family} T2I pre_encode_query mismatch"
             );
             assert!(
-                err.contains("rogue_field") || err.contains("unknown field"),
-                "{family} unexpected unknown-field error: {err}"
+                rogue_err.contains("rogue_field") || rogue_err.contains("unknown field"),
+                "{family} unexpected unknown-field error: {rogue_err}"
             );
             assert!(
                 ku_err.contains("<edit:name>"),
@@ -2545,8 +2542,8 @@ mod tests {
             .expect("moss guidance_scale feature");
         assert!((moss_g - 4.0).abs() < 1e-6);
 
-        // 5. P-H3-Image & Minimax-H3-Image: preserve `edit_frame` and report `parallel_degrees`.
-        let ph3 = reg.get("p-h3-image").expect("p-h3-image registered");
+        // 5. P-H3-Image & Minimax-H3-Image (migrated Strassen v1 `ModelPlugin`s): preserve
+        //    `edit_frame` and report `parallel_degrees`.
         let ph3_meta = PrepareMeta {
             application: "p_h3_image:app",
             variant_name: "p-h3-image",
@@ -2554,25 +2551,29 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let ph3_prep = ph3
-            .parse_prepared(
+        let ph3_prep = plugins
+            .prepare_request(
+                "p-h3-image",
                 "generate",
                 &json!({
                     "prompt": "sunlit botanical garden",
                     "edit_frame": {"x": 0.0, "y": 0.0, "w": 0.8, "h": 0.8}
                 }),
-                &staged,
                 &ph3_meta,
             )
             .expect("p-h3-image edit_frame");
         let ph3_req = ph3_prep
+            .invocation
             .request
-            .downcast_ref::<crate::p_h3_image_app::PH3ImageRequest>()
-            .expect("PH3ImageRequest");
+            .downcast_ref::<minimax_h3::NormalizedPH3ImageRequest>()
+            .expect("NormalizedPH3ImageRequest");
         assert!(ph3_req.edit_frame.is_some());
 
-        let mh3 = reg.get("minimax-h3-image").expect("minimax-h3-image registered");
-        assert_eq!(mh3.info().parallel_degrees, &[1, 2, 4, 8]);
+        let mh3_plugin = plugins
+            .registry()
+            .resolve("minimax-h3-image")
+            .expect("minimax-h3-image registered on PluginRegistry");
+        assert_eq!(mh3_plugin.parallel_degrees(), &[1, 2, 4, 8]);
         let mh3_meta = PrepareMeta {
             application: "minimax_h3_image:app",
             variant_name: "minimax-h3-image",
@@ -2580,21 +2581,22 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let mh3_prep = mh3
-            .parse_prepared(
+        let mh3_prep = plugins
+            .prepare_request(
+                "minimax-h3-image",
                 "generate",
                 &json!({
                     "prompt": "editorial fashion studio shot",
                     "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.6}
                 }),
-                &staged,
                 &mh3_meta,
             )
             .expect("minimax-h3-image edit_frame");
         let mh3_req = mh3_prep
+            .invocation
             .request
-            .downcast_ref::<crate::minimax_h3_image_app::MinimaxH3ImageRequest>()
-            .expect("MinimaxH3ImageRequest");
+            .downcast_ref::<minimax_h3::NormalizedMinimaxH3ImageRequest>()
+            .expect("NormalizedMinimaxH3ImageRequest");
         assert!(mh3_req.edit_frame.is_some());
     }
 
@@ -2790,7 +2792,7 @@ mod tests {
             .expect("ltx25 must reject unknown field");
         assert!(ltx_err.contains("rogue_field") || ltx_err.contains("unknown field"));
 
-        // 5. MiniMax-H3 (`minimax-h3`) + Orbit (`orbit:app` sharing `minimax-h3`):
+        // 5. MiniMax-H3 (`minimax-h3`) + Orbit (`orbit:app` sharing `minimax-h3`) via `PluginHost`:
         //    - T2VA populates `pre_encode_query` and reports `minimax-h3-fl2va`
         //    - Ref2VA skips `pre_encode_query` and overrides `variant_name` to `minimax-h3-ref2va`
         //    - Upscale skips `pre_encode_query`
@@ -2798,8 +2800,12 @@ mod tests {
         //      `pre_encode_query`, overrides `variant_name` to `minimax-h3-ref2va`, and populates
         //      ORBIT_GENERATED_FRAMES geometry
         //    - Legacy Python diagnostic helpers (`latent_upscale`, etc.) are refused explicitly.
-        let h3 = reg.get("minimax-h3").expect("minimax-h3 registered");
-        assert_eq!(h3.info().parallel_degrees, &[1, 2, 4, 7, 8]);
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
+        let h3_plugin = plugins
+            .registry()
+            .resolve("minimax-h3")
+            .expect("minimax-h3 registered on PluginRegistry");
+        assert_eq!(h3_plugin.parallel_degrees(), &[1, 2, 4, 7, 8]);
         let h3_meta = PrepareMeta {
             application: "minimax_h3:app",
             variant_name: "minimax-h3-fl2va",
@@ -2817,20 +2823,21 @@ mod tests {
                 .unwrap()
                 .insert((*field).into(), json!(null));
         }
-        let h3_t2va_prep = h3
-            .parse_prepared("generate", &h3_t2va_payload, &staged, &h3_meta)
-            .expect("minimax-h3 T2VA parse_prepared");
+        let h3_t2va_prep = plugins
+            .prepare_request("minimax-h3", "generate", &h3_t2va_payload, &h3_meta)
+            .expect("minimax-h3 T2VA prepare_request");
         assert!(
             h3_t2va_prep.pre_encode_query.is_some(),
             "minimax-h3 pure T2VA must populate pre_encode_query"
         );
         assert_eq!(
-            h3_t2va_prep.variant_name.as_deref(),
+            h3_t2va_prep.invocation.variant_override.as_deref(),
             Some("minimax-h3-fl2va")
         );
 
-        let h3_ref_prep = h3
-            .parse_prepared(
+        let h3_ref_prep = plugins
+            .prepare_request(
+                "minimax-h3",
                 "generate",
                 &json!({
                     "prompt": {
@@ -2838,40 +2845,39 @@ mod tests {
                         "references": [{"kind": "image", "file": {"asset": "r1"}, "label": "hero"}]
                     }
                 }),
-                &staged,
                 &h3_meta,
             )
-            .expect("minimax-h3 Ref2VA parse_prepared");
+            .expect("minimax-h3 Ref2VA prepare_request");
         assert!(
             h3_ref_prep.pre_encode_query.is_none(),
             "minimax-h3 Ref2VA with references must skip opportunistic pre_encode_query"
         );
         assert_eq!(
-            h3_ref_prep.variant_name.as_deref(),
+            h3_ref_prep.invocation.variant_override.as_deref(),
             Some("minimax-h3-ref2va")
         );
 
-        let h3_up_prep = h3
-            .parse_prepared(
+        let h3_up_prep = plugins
+            .prepare_request(
+                "minimax-h3",
                 "upscale",
                 &json!({"video": {"asset": "v0"}, "resolution": "2k"}),
-                &staged,
                 &h3_meta,
             )
-            .expect("minimax-h3 upscale parse_prepared");
+            .expect("minimax-h3 upscale prepare_request");
         assert!(h3_up_prep.pre_encode_query.is_none());
 
-        let h3_diag_err = h3
-            .parse_prepared("latent_upscale", &json!({}), &staged, &h3_meta)
+        let h3_diag_err = plugins
+            .prepare_request("minimax-h3", "latent_upscale", &json!({}), &h3_meta)
             .err()
             .expect("minimax-h3 must explicitly refuse legacy latent_upscale helper");
         assert!(h3_diag_err.contains("latent_upscale"));
 
-        let h3_err = h3
-            .parse_prepared(
+        let h3_err = plugins
+            .prepare_request(
+                "minimax-h3",
                 "generate",
                 &json!({"prompt": "hi", "rogue_field": 7}),
-                &staged,
                 &h3_meta,
             )
             .err()
@@ -2895,23 +2901,23 @@ mod tests {
                 .unwrap()
                 .insert((*field).into(), json!(null));
         }
-        let orbit_prep = h3
-            .parse_prepared("orbit", &orbit_payload, &staged, &orbit_meta)
-            .expect("orbit parse_prepared via minimax-h3");
+        let orbit_prep = plugins
+            .prepare_request("minimax-h3", "orbit", &orbit_payload, &orbit_meta)
+            .expect("orbit prepare_request via minimax-h3 plugin");
         assert!(orbit_prep.pre_encode_query.is_none());
         assert_eq!(
-            orbit_prep.variant_name.as_deref(),
+            orbit_prep.invocation.variant_override.as_deref(),
             Some("minimax-h3-ref2va")
         );
         assert!(matches!(
             orbit_prep.geometry,
             Some(ref g) if g.frames == minimax_h3::ORBIT_GENERATED_FRAMES && g.reference_tokens == 1
         ));
-        let orbit_err = h3
-            .parse_prepared(
+        let orbit_err = plugins
+            .prepare_request(
+                "minimax-h3",
                 "orbit",
                 &json!({"image": {"asset": "img-0"}, "rogue_field": 3}),
-                &staged,
                 &orbit_meta,
             )
             .err()

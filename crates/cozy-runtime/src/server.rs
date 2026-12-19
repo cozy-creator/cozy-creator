@@ -48,10 +48,6 @@ use crate::llm_client::{
     soft_unload_verified_freed_with_rpc, terminate_shared_daemon_pid,
 };
 use crate::media_io::ImageFormat;
-#[cfg(test)]
-use crate::minimax_h3_app::{MinimaxH3Request, MinimaxH3UpscaleRequest};
-#[cfg(test)]
-use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
 use crate::model_app::{
     AppBinding, AppOutputs, AppRegistry, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
     RunPolicies,
@@ -62,8 +58,6 @@ use crate::model_need::{
 use crate::worker_state::WorkerState;
 #[cfg(test)]
 use crate::orbit_plugin::OrbitRequest;
-#[cfg(test)]
-use crate::p_h3_image_app::PH3ImageRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -603,27 +597,6 @@ impl LoadedConstruction {
 impl Drop for LoadedConstruction {
     fn drop(&mut self) {
         self.clear_warm_runner(false);
-    }
-}
-
-/// Resolve the user-facing MiniMax-H3 variant name for the active `Invoke` trunk so `Ref2va`
-/// errors and spool outputs report `"minimax-h3-ref2va"` instead of the construction's default
-/// `"minimax-h3-fl2va"` label.
-pub(crate) fn minimax_h3_active_variant_name_pub(
-    fallback: &str,
-    trunk: minimax_h3::MinimaxH3Variant,
-) -> String {
-    minimax_h3_active_variant_name(fallback, trunk)
-}
-
-fn minimax_h3_active_variant_name(
-    fallback: &str,
-    trunk: minimax_h3::MinimaxH3Variant,
-) -> String {
-    match trunk {
-        minimax_h3::MinimaxH3Variant::Fl2va => "minimax-h3-fl2va".to_owned(),
-        minimax_h3::MinimaxH3Variant::Ref2va => "minimax-h3-ref2va".to_owned(),
-        minimax_h3::MinimaxH3Variant::Custom => fallback.to_owned(),
     }
 }
 
@@ -8223,91 +8196,6 @@ fn probe_cuda_runtime_ready(
 
 /// H3 edit modes are per-invoke Weights parameters, not persistent construction slots.
 /// Only the requested parameter may supply the adapter, even on a warm construction.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn resolve_h3_plate_lora_from_binding(
-    bind: &AppBinding<'_>,
-    mode: Option<minimax_h3::plates::PlateMode>,
-    has_explicit_plate_lora: bool,
-) -> Result<Option<Arc<Checkpoint>>> {
-    fn normalize_digest(raw: &str) -> &str {
-        let trimmed = raw.trim();
-        trimmed.strip_prefix("sha256:").unwrap_or(trimmed)
-    }
-
-    let Some(mode) = mode else { return Ok(None) };
-    let slot = mode.as_str();
-    let full = format!("edit.models.{slot}");
-    if let Some((code, reason)) = bind
-        .invoke_unbound
-        .get(slot)
-        .or_else(|| bind.invoke_unbound.get(&full))
-    {
-        return Err(Error::Weights(format!(
-            "H3 edit adapter {slot:?} is unbound ({code}): {reason}"
-        )));
-    }
-    let digest = match (
-        bind.invoke_sources.get(slot).map(|s| normalize_digest(s)),
-        bind.invoke_sources.get(&full).map(|s| normalize_digest(s)),
-    ) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(Error::Weights(format!(
-                "conflicting H3 edit adapter sources for {slot:?}"
-            )));
-        }
-        (Some(d), _) | (_, Some(d)) => d,
-        _ if has_explicit_plate_lora => return Ok(None),
-        _ => {
-            return Err(Error::Weights(format!(
-                "missing H3 edit adapter source {slot:?}"
-            )));
-        }
-    };
-    if !tensorfs::format::is_digest(digest) {
-        return Err(Error::Weights(format!(
-            "invalid H3 edit adapter digest for {slot:?}"
-        )));
-    }
-    let mut candidate_stores: Vec<PathBuf> = Vec::new();
-    let mut push_store = |p: &Path| {
-        if !p.as_os_str().is_empty()
-            && p.is_dir()
-            && p.join("format").is_file()
-            && !candidate_stores.iter().any(|existing| existing == p)
-        {
-            candidate_stores.push(p.to_path_buf());
-        }
-    };
-    for p in bind.slot_store_paths.values().copied().flatten() {
-        push_store(p);
-    }
-    if let Some(inv_store) = bind.invoke_store {
-        push_store(inv_store);
-    }
-    if let Some(root) = bind.store_root {
-        push_store(root);
-    }
-    let mut last_error = "no TensorFS store available".to_owned();
-    for path in candidate_stores {
-        match Store::open(&path).and_then(|store| store.checkpoint_by_digest(digest)) {
-            Ok(ck) => {
-                let ck = if let Some(ref fetcher) = bind.object_fetcher {
-                    ck.with_fetcher(Arc::clone(fetcher))
-                } else {
-                    ck
-                };
-                return Ok(Some(Arc::new(ck)));
-            }
-            Err(err) => last_error = err.to_string(),
-        }
-    }
-    Err(Error::Weights(format!(
-        "could not open H3 edit adapter {slot:?} (sha256:{digest}): {last_error}"
-    )))
-}
-
-/// H3 edit modes are per-invoke Weights parameters, not persistent construction slots.
-/// Only the requested parameter may supply the adapter, even on a warm construction.
 #[cfg(test)]
 fn resolve_h3_plate_lora(
     invoke: &executor_api::Invoke,
@@ -8378,7 +8266,7 @@ fn select_minimax_h3_checkpoints(
     loaded: &LoadedConstruction,
     invoke: &executor_api::Invoke,
     trunk: minimax_h3::MinimaxH3Variant,
-) -> crate::minimax_h3_app::MinimaxH3Checkpoints {
+) -> minimax_h3::plugin_video_exec::MinimaxH3Checkpoints {
     let find_slot = |leaf: &str| -> Option<Arc<Checkpoint>> {
         loaded
             .slots
@@ -8422,7 +8310,7 @@ fn select_minimax_h3_checkpoints(
     } else {
         loaded.audio_vae_checkpoint.clone()
     };
-    crate::minimax_h3_app::MinimaxH3Checkpoints {
+    minimax_h3::plugin_video_exec::MinimaxH3Checkpoints {
         primary: Some(primary),
         plate_lora: None,
         video_vae,
@@ -8840,12 +8728,6 @@ fn create_unique_work_dir(base: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-/// Crate-internal wrapper for spool directory validation (reused by `minimax_h3_app`).
-pub(crate) fn validate_spool_dir_pub(spool: &Path) -> io::Result<()> {
-    validate_spool_dir(spool)
-}
-
-/// Crate-internal wrapper for symlink-checked spool writes (reused by `minimax_h3_app`).
 /// Validate `invoke.spool` before creating or writing any artifact: reject empty paths,
 /// `..` parent traversals, and symlinks (matching TensorD's `O_NOFOLLOW` spool custody).
 fn validate_spool_dir(spool: &Path) -> io::Result<()> {
@@ -12993,14 +12875,18 @@ mod tests {
             .get("req-h3-up-1")
             .expect("prepared upscale entry");
         let up_req = match &prepared.call {
-            PreparedCallKind::LegacyApp(req) => match req
-                .downcast_ref::<crate::minimax_h3_app::MinimaxH3AppRequest>()
-                .expect("MinimaxH3AppRequest populated")
+            PreparedCallKind::Plugin(call) => match call
+                .invocation
+                .request
+                .downcast_ref::<minimax_h3::MinimaxH3PreparedRequest>()
+                .expect("MinimaxH3PreparedRequest populated")
             {
-                crate::minimax_h3_app::MinimaxH3AppRequest::Upscale(req) => req,
-                other => panic!("expected MinimaxH3AppRequest::Upscale, got {other:?}"),
+                minimax_h3::MinimaxH3PreparedRequest::Upscale(req) => req,
+                other => panic!("expected MinimaxH3PreparedRequest::Upscale, got {other:?}"),
             },
-            PreparedCallKind::Plugin(_) => panic!("expected LegacyApp for minimax-h3 upscale"),
+            PreparedCallKind::LegacyApp(_) => {
+                panic!("expected Plugin for migrated minimax-h3 upscale")
+            }
         };
         assert_eq!(
             up_req.resolution,
@@ -13566,16 +13452,72 @@ mod tests {
             Some("A red fox standing in fresh powder snow")
         );
 
-        let h3 = MinimaxH3Request::from_payload(&calcifer_payload, "generate", &empty)
-            .expect("MiniMax-H3 must accept Calcifer structured prompt");
+        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
+        let h3_empty_staged = cozy_plugin_spec::StagedInputs::new();
+        let h3 = minimax_h3::MinimaxH3Request::from_payload(
+            &calcifer_payload,
+            "generate",
+            &h3_empty_staged,
+        )
+        .expect("MiniMax-H3 must accept Calcifer structured prompt");
         assert_eq!(h3.prompt, "A red fox standing in fresh powder snow");
 
-        let h3_img = MinimaxH3ImageRequest::from_payload(&calcifer_payload, "generate", &empty)
+        let h3_img_meta = PrepareMeta {
+            application: "minimax_h3_image:app",
+            variant_name: "minimax-h3-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let h3_img_call = plugin_host
+            .prepare_request(
+                "minimax-h3-image",
+                "generate",
+                &json!({
+                    "prompt": {
+                        "references": [],
+                        "text": "A red fox standing in fresh powder snow"
+                    },
+                    "aspect_ratio": "1:1",
+                    "seed": 42
+                }),
+                &h3_img_meta,
+            )
             .expect("MiniMax-H3-Image must accept Calcifer structured prompt");
+        let h3_img = h3_img_call
+            .invocation
+            .request
+            .downcast_ref::<minimax_h3::NormalizedMinimaxH3ImageRequest>()
+            .unwrap();
         assert_eq!(h3_img.prompt, "A red fox standing in fresh powder snow");
 
-        let ph3 = PH3ImageRequest::from_payload(&calcifer_payload, "generate", &empty)
+        let ph3_meta = PrepareMeta {
+            application: "p_h3_image:app",
+            variant_name: "p-h3-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let ph3_call = plugin_host
+            .prepare_request(
+                "p-h3-image",
+                "generate",
+                &json!({
+                    "prompt": {
+                        "references": [],
+                        "text": "A red fox standing in fresh powder snow"
+                    },
+                    "aspect_ratio": "1:1",
+                    "seed": 42
+                }),
+                &ph3_meta,
+            )
             .expect("P-H3-Image must accept Calcifer structured prompt");
+        let ph3 = ph3_call
+            .invocation
+            .request
+            .downcast_ref::<minimax_h3::NormalizedPH3ImageRequest>()
+            .unwrap();
         assert_eq!(ph3.prompt, "A red fox standing in fresh powder snow");
 
         // Real Pass 7 `_/minimax-h3/upscale` payload + `Invoke.inputs` digest resolution.
@@ -13592,8 +13534,9 @@ mod tests {
                 "type": "video"
             }
         });
-        let mut up_req = MinimaxH3UpscaleRequest::from_payload(&upscale_payload, &empty)
-            .expect("MiniMax-H3 upscale must parse real Calcifer payload");
+        let mut up_req =
+            minimax_h3::MinimaxH3UpscaleRequest::from_payload(&upscale_payload, &h3_empty_staged)
+                .expect("MiniMax-H3 upscale must parse real Calcifer payload");
         let mut invoke_inputs = BTreeMap::new();
         invoke_inputs.insert(
             "video.file".into(),
@@ -13605,12 +13548,12 @@ mod tests {
                 order: 0,
             },
         );
-        let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke_inputs);
-        up_req.resolve_inputs(&staged_inputs).unwrap();
+        let staged_inputs = crate::plugin_host::staged_inputs_from_invoke(&invoke_inputs);
+        up_req.resolve_staged(&staged_inputs).unwrap();
         assert_eq!(up_req.prompt, "A barista pouring latte art");
         assert_eq!(
             up_req.video,
-            crate::minimax_h3_app::MediaSource::Staged(PathBuf::from("/spool/inputs/000-video.file"))
+            minimax_h3::MediaSource::Staged(PathBuf::from("/spool/inputs/000-video.file"))
         );
 
         // Truly invalid non-string / non-object prompts are still refused.
@@ -13621,9 +13564,9 @@ mod tests {
                 .prepare_request("ltx25", "generate", &bad, &ltx_meta)
                 .is_err()
         );
-        assert!(MinimaxH3Request::from_payload(&bad, "generate", &empty).is_err());
-        assert!(MinimaxH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
-        assert!(PH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
+        assert!(minimax_h3::MinimaxH3Request::from_payload(&bad, "generate", &h3_empty_staged).is_err());
+        assert!(plugin_host.prepare_request("minimax-h3-image", "generate", &bad, &h3_img_meta).is_err());
+        assert!(plugin_host.prepare_request("p-h3-image", "generate", &bad, &ph3_meta).is_err());
     }
 
     #[test]
@@ -14628,6 +14571,7 @@ mod tests {
     #[test]
     fn minimax_h3_active_variant_name_reports_ref2va_trunk_on_invoke_errors() {
         use minimax_h3::MinimaxH3Variant;
+        use minimax_h3::checkpoints::minimax_h3_active_variant_name;
 
         assert_eq!(
             minimax_h3_active_variant_name("minimax-h3-fl2va", MinimaxH3Variant::Ref2va),

@@ -19,21 +19,15 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
-#[cfg(feature = "cuda")]
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(feature = "cuda")]
-use std::sync::atomic::AtomicBool;
-#[cfg(feature = "cuda")]
-use std::time::Instant;
 
 use cozy_model_catalog::models::orbit::{OrbitInput, OrbitInputFields, SPEC as ORBIT_SPEC};
 use cozy_plugin_spec::{
     InputFieldSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs as PluginStagedInputs,
     StagedMedia,
 };
+use minimax_h3::checkpoints::fit_cover_center_crop_rgb8;
 use minimax_h3::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitBackdrop, OrbitLoopMode,
     OrbitOrchestrationPlan, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config,
@@ -41,7 +35,8 @@ use minimax_h3::orbit::{
 };
 use minimax_h3::ref2va::within_ratio;
 use minimax_h3::{
-    CanvasSize, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, resolve_canvas_size,
+    CanvasSize, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, MinimaxH3Request,
+    resolve_canvas_size,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,30 +45,14 @@ use strassen::plan::{DryRunTape, DynamicBound, TapeOp};
 use strassen::tensor::DType;
 use strassen::{Error, Result};
 use strassen_media::image::decode_image_file_rgb;
-use strassen_media::mux::{Mp4Reader, Mp4StreamWriter};
+use strassen_media::mux::Mp4StreamWriter;
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult,
     RunCtx as PluginRunCtx, WeightSlots,
 };
 
-#[cfg(feature = "cuda")]
-use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
-use crate::minimax_h3_app::{MinimaxH3Request, fit_cover_center_crop_rgb8};
-#[cfg(feature = "cuda")]
-use crate::minimax_h3_app::{
-    MinimaxH3App, MinimaxH3AppRequest, MinimaxH3Checkpoints, WarmMinimaxH3Runner,
-    execute_minimax_h3_on_warm_runner, select_minimax_h3_checkpoints_from_binding,
-};
-use crate::model_app::{AppBinding, AppOutputs, strip_unconsumed_host_fields};
-#[cfg(feature = "cuda")]
-use crate::model_app::{LoadCtx, ModelApp, RunCtx as HostRunCtx, Runner, WarmModelAppRunner};
-#[cfg(feature = "cuda")]
-use crate::server::send_progress_frame;
-#[cfg(feature = "cuda")]
-use crate::ulysses_runtime::UlyssesRuntime;
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::model_app::strip_unconsumed_host_fields;
 
 /// Resource key in [`WeightSlots`] carrying an injectable [`OrbitHostBridge`] for
 /// [`OrbitPlugin`].
@@ -550,66 +529,7 @@ pub fn build_orbit_h3_request(
 pub fn extract_orb360_lora_safetensors(
     checkpoint: &tensorfs::store::Checkpoint,
 ) -> Result<Vec<u8>> {
-    const PREFERRED_COMPONENTS: &[&str] = &[
-        "lora",
-        "orb360",
-        "adapter",
-        "transformer_ref",
-        "transformer",
-        "model",
-    ];
-    let comp = PREFERRED_COMPONENTS
-        .iter()
-        .find_map(|name| {
-            checkpoint
-                .component(name)
-                .ok()
-                .filter(|c| !c.tensors.is_empty())
-        })
-        .or_else(|| {
-            checkpoint
-                .components()
-                .iter()
-                .find(|c| !c.tensors.is_empty())
-        })
-        .ok_or_else(|| {
-            Error::Weights("orb360 LoRA checkpoint contains no tensor components".into())
-        })?;
-
-    let mut header = BTreeMap::<String, Value>::new();
-    let mut payload = Vec::new();
-    let mut cursor = 0usize;
-    for tensor in &comp.tensors {
-        if header.contains_key(&tensor.key) {
-            return Err(Error::Weights(format!(
-                "duplicate tensor key `{}` in orb360 LoRA component `{}`",
-                tensor.key, comp.name
-            )));
-        }
-        let raw = checkpoint
-            .read(&comp.name, &tensor.key)
-            .map_err(|e| Error::Weights(format!("read orb360 {}.{}: {e}", comp.name, tensor.key)))?;
-        let start = cursor;
-        cursor = cursor
-            .checked_add(raw.len())
-            .ok_or_else(|| Error::Weights("orb360 LoRA safetensors payload overflow".into()))?;
-        header.insert(
-            tensor.key.clone(),
-            json!({
-                "dtype": tensor.dtype.name(),
-                "shape": tensor.shape,
-                "data_offsets": [start, cursor],
-            }),
-        );
-        payload.extend_from_slice(&raw);
-    }
-
-    let header_bytes = serde_json::to_vec(&header)?;
-    let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
-    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(&header_bytes);
-    out.extend_from_slice(&payload);
-    Ok(out)
+    minimax_h3::checkpoints::extract_orb360_lora_safetensors(checkpoint)
 }
 
 fn mux_silent_orbit_mp4(
@@ -677,21 +597,6 @@ fn trim_frames_and_mux_orbit_loop(
     let loop_bytes = &frames_rgb[..loop_frame_count * frame_bytes];
     let mp4_bytes = mux_silent_orbit_mp4(work_dir, width, height, loop_bytes, loop_frame_count)?;
     Ok((mp4_bytes, loop_frame_count, seam_psnr_db))
-}
-
-/// Decode an MP4 generated by MiniMax-H3 into contiguous RGB8 frames.
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) fn decode_h3_mp4_frames(
-    work_dir: &Path,
-    raw_mp4_bytes: &[u8],
-) -> Result<(u32, u32, Vec<u8>, usize)> {
-    let raw_mp4_path = work_dir.join("orbit_raw_h3.mp4");
-    fs::write(&raw_mp4_path, raw_mp4_bytes)?;
-    let probe = Mp4Reader::probe(&raw_mp4_path)
-        .map_err(|e| Error::Kernel(format!("orbit probe generated MP4: {e}")))?;
-    let decoded = Mp4Reader::read_video_frames_rgb8(&raw_mp4_path, 0, None)
-        .map_err(|e| Error::Kernel(format!("orbit read generated frames: {e}")))?;
-    Ok((probe.width, probe.height, decoded.data, decoded.frame_count))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -777,182 +682,6 @@ impl<'de> Deserialize<'de> for OrbitRequest {
         parse_orbit_wire_request(&sanitized, "orbit", &StagedInputs::empty())
             .map_err(serde::de::Error::custom)
     }
-}
-
-/// Locate and open the bound `matlowai/orb360` LoRA checkpoint from [`AppBinding`].
-pub(crate) fn resolve_orbit_orb360_lora_checkpoint_from_binding(
-    bind: &AppBinding<'_>,
-) -> Result<Arc<tensorfs::store::Checkpoint>> {
-    let source_slots = bind.open_invoke_source_checkpoints()?;
-    let is_orb_slot = |k: &str| {
-        matches!(
-            k.rsplit('.').next().unwrap_or(k),
-            "lora" | "orb360" | "orb360_lora"
-        )
-    };
-    source_slots
-        .iter()
-        .find(|(k, _)| is_orb_slot(k))
-        .map(|(_, ck)| Arc::clone(ck))
-        .or_else(|| {
-            bind.active_slots()
-                .find(|(k, _)| is_orb_slot(k))
-                .map(|(_, ck)| Arc::clone(ck))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "orbit GPU execution requires a bound `matlowai/orb360` LoRA (`Invoke.sources[\"lora\"]` or `loaded.slots[\"lora\"]`); refusing to silently render a non-orbit video"
-                    .into(),
-            )
-        })
-}
-
-/// Resolve and require the `matlowai/orb360` LoRA path for live GPU orbit execution from
-/// [`AppBinding`].
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-pub(crate) fn require_orbit_orb360_lora_path_from_binding(
-    bind: &AppBinding<'_>,
-    work_dir: &Path,
-) -> Result<PathBuf> {
-    let lora_ck = resolve_orbit_orb360_lora_checkpoint_from_binding(bind)?;
-    let bytes = extract_orb360_lora_safetensors(&lora_ck)?;
-    let out_path = work_dir.join("orb360_lora.safetensors");
-    fs::write(&out_path, &bytes).map_err(|e| {
-        Error::Io(io::Error::other(format!(
-            "failed to write extracted orb360 LoRA safetensors {}: {e}",
-            out_path.display()
-        )))
-    })?;
-    Ok(out_path)
-}
-
-/// Convert a completed [`OrbitOutput`] into unified [`AppOutputs::Video`].
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn orbit_output_to_app_outputs(
-    active_variant_name: String,
-    out: OrbitOutput,
-) -> AppOutputs {
-    if out.cancelled {
-        return AppOutputs::Cancelled {
-            peak_vram_bytes: out.peak_vram_bytes,
-        };
-    }
-    let orbit_meta = orbit_metadata_json();
-    let mut video_fields = BTreeMap::new();
-    video_fields.insert("num_frames".into(), json!(out.loop_frames));
-    video_fields.insert("fps".into(), json!(24));
-    video_fields.insert("has_audio".into(), json!(false));
-    video_fields.insert("keyframe_interval".into(), json!(1));
-    video_fields.insert("seed".into(), json!(out.seed));
-    video_fields.insert("metadata".into(), orbit_meta.clone());
-
-    let mut extra_doc_fields = BTreeMap::new();
-    extra_doc_fields.insert("orbit".into(), orbit_meta["orbit"].clone());
-    extra_doc_fields.insert("backdrop".into(), json!(out.backdrop.as_str()));
-    extra_doc_fields.insert(
-        "loop_mode".into(),
-        json!(match out.loop_mode {
-            OrbitLoopMode::Pinned => "pinned",
-            OrbitLoopMode::Bridged => "bridged",
-        }),
-    );
-    extra_doc_fields.insert("seam_psnr_db".into(), json!(out.seam_psnr_db));
-    extra_doc_fields.insert("caption".into(), json!(out.caption));
-    extra_doc_fields.insert("seed".into(), json!(out.seed));
-
-    AppOutputs::Video {
-        bytes: out.mp4_bytes,
-        media_type: "video/mp4",
-        width: out.width,
-        height: out.height,
-        model_override: Some(active_variant_name),
-        video_fields,
-        sidecars: Vec::new(),
-        extra_doc_fields,
-        peak_vram_bytes: out.peak_vram_bytes,
-    }
-}
-
-/// Live CUDA GPU execution for `orbit` over an already-leased [`WarmMinimaxH3Runner`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_orbit_on_warm_runner<W: Write + Send + ?Sized>(
-    request_id: &str,
-    req: &OrbitRequest,
-    checkpoints: &MinimaxH3Checkpoints,
-    warm: &mut WarmMinimaxH3Runner,
-    target_devices: &[i32],
-    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<OrbitOutput> {
-    let ((sw, sh, srgb), plan) = prepare_orbit_plan(req)?;
-    let h3_req = build_orbit_h3_request(req, &plan, &srgb, sw, sh)?;
-    let h3_out = execute_minimax_h3_on_warm_runner(
-        request_id,
-        &h3_req,
-        checkpoints,
-        warm,
-        target_devices,
-        ulysses_runtime,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        sidecar_path,
-        llm_cfg,
-        llm_cache,
-        None,
-        work_dir,
-        Arc::clone(&cancel_flag),
-        writer,
-    )?;
-    if h3_out.cancelled {
-        return Ok(OrbitOutput {
-            mp4_bytes: Vec::new(),
-            width: h3_req.width,
-            height: h3_req.height,
-            loop_frames: plan.loop_frames,
-            backdrop: plan.backdrop,
-            loop_mode: req.loop_mode,
-            seam_psnr_db: 0.0,
-            caption: plan.caption,
-            seed: req.seed,
-            cancelled: true,
-            peak_vram_bytes: h3_out.peak_vram_bytes,
-        });
-    }
-
-    let (w, h, frames_rgb, frame_count) = decode_h3_mp4_frames(work_dir, &h3_out.mp4_bytes)?;
-    let mux_t0 = Instant::now();
-    let (mp4_bytes, loop_frame_count, seam_psnr_db) = trim_frames_and_mux_orbit_loop(
-        work_dir,
-        w,
-        h,
-        &frames_rgb,
-        frame_count,
-        req.loop_mode,
-    )?;
-    let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
-    send_progress_frame(writer, request_id, "muxing", 1, 1, mux_ms, 100)?;
-
-    Ok(OrbitOutput {
-        mp4_bytes,
-        width: w,
-        height: h,
-        loop_frames: loop_frame_count as u32,
-        backdrop: plan.backdrop,
-        loop_mode: req.loop_mode,
-        seam_psnr_db,
-        caption: plan.caption,
-        seed: req.seed,
-        cancelled: false,
-        peak_vram_bytes: h3_out.peak_vram_bytes,
-    })
 }
 
 // ============================================================================
@@ -1291,242 +1020,49 @@ impl OrbitPlugin {
             bridge.generate(orbit_req, plan, srgb, sw, sh, work_dir)
         })
     }
-
-    /// Execute a prepared Orbit invocation with a caller-supplied borrowed frame generator
-    /// (used by [`execute_orbit_prepared`] on live CUDA runs).
-    #[cfg(feature = "cuda")]
-    pub(crate) fn run_prepared_with_generator<F>(
-        &self,
-        ctx: &mut PluginRunCtx<'_>,
-        prepared: PreparedInvocation,
-        generator: F,
-    ) -> ModelResult<ModelOutput>
-    where
-        F: FnOnce(
-            &OrbitRequest,
-            &OrbitOrchestrationPlan,
-            &[u8],
-            u32,
-            u32,
-            &Path,
-        ) -> ModelResult<GeneratedOrbitFrames>,
-    {
-        let req = prepared
-            .request
-            .downcast::<NormalizedOrbitRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput("mismatched prepared inputs type for orbit".into())
-            })?;
-        self.execute_normalized_with(ctx, *req, generator)
-    }
 }
 
-#[cfg(feature = "cuda")]
-struct OrbitPlaceholderRunner;
-
-#[cfg(feature = "cuda")]
-impl Runner for OrbitPlaceholderRunner {
-    fn engines(&self) -> Vec<Arc<Engine>> {
-        Vec::new()
-    }
-
-    fn supports_host_ram_demotion(&self) -> bool {
-        false
-    }
-
-    fn release_scratch(&mut self) {}
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
-        self
-    }
-}
-
-/// Live CUDA GPU execution bridge for [`OrbitPlugin`] invoked from `PluginHost::execute_prepared`.
-///
-/// Leases the warm [`WarmMinimaxH3Runner`] from `warm_cache` (reusing the exact same warm
-/// MiniMax-H3 Ref2VA weights across `minimax-h3` and `orbit` invocations), extracts
-/// `matlowai/orb360` LoRA from `bind`, and executes [`OrbitPlugin::run_prepared_with_generator`].
-#[cfg(feature = "cuda")]
-pub(crate) fn execute_orbit_prepared(
-    bind: &AppBinding<'_>,
-    warm_cache: &ConstructionWarmCache,
-    invocation: PreparedInvocation,
-    load_ctx: &LoadCtx<'_>,
-    run_ctx: &mut HostRunCtx<'_>,
-) -> Result<(
-    ModelOutput,
-    Vec<strassen_model::EmittedImage>,
-    Vec<strassen_model::EmittedVideo>,
-    strassen_model::RunArtifactMeta,
-    bool,
-)> {
-    let policies = run_ctx.policies().clone();
-    let target_devices = run_ctx.target_devices();
-    let effective_devices: Vec<i32> = if target_devices.is_empty() {
-        vec![policies.device]
-    } else {
-        target_devices.to_vec()
-    };
-    let llm_cfg = run_ctx
-        .llm_cfg()
-        .ok_or_else(|| Error::Config("orbit RunCtx missing llm_cfg".into()))?
-        .clone();
-    let llm_cache = run_ctx.llm_cache();
-    let ulysses = run_ctx.ulysses_runtime();
-    let work_dir = run_ctx.create_work_dir()?;
-    let request_id = run_ctx.request_id().to_owned();
-    let cancel_flag = run_ctx.cancel_token();
-    let fallback_variant = bind.variant_name.to_owned();
-
-    let checkpoints =
-        select_minimax_h3_checkpoints_from_binding(bind, minimax_h3::MinimaxH3Variant::Ref2va);
-    let orb360_lora_path = require_orbit_orb360_lora_path_from_binding(bind, work_dir.path())?;
-    let active_variant = crate::server::minimax_h3_active_variant_name_pub(
-        &fallback_variant,
-        minimax_h3::MinimaxH3Variant::Ref2va,
-    );
-
-    // Build the exact same `WarmRunnerKey` as `MinimaxH3App` for `Orbit` (Ref2VA trunk).
-    let dummy_key_req = MinimaxH3AppRequest::Orbit(Box::new(OrbitRequest {
-        subject: ImageInputSource::Ref {
-            field: "subject".into(),
-            value: String::new(),
-        },
-        subject_mention: "subject".into(),
-        instructions: String::new(),
-        loop_mode: OrbitLoopMode::Pinned,
-        width: H3_DEFAULT_WIDTH,
-        height: H3_DEFAULT_HEIGHT,
-        explicit_dimensions: false,
-        seed: 42,
-        turbo: true,
-        orb360_lora_path: None,
-        aspect_ratio: None,
-    }));
-    let warm_key = MinimaxH3App::key(bind, &dummy_key_req, load_ctx);
-    let mut h3_lease = warm_cache.acquire_typed_lease(
-        warm_key.clone(),
-        |r| {
-            let WarmRunner::ModelApp(boxed) = r;
-            let any_box: Box<dyn Any + Send> = boxed.0.into_any();
-            match any_box.downcast::<WarmMinimaxH3Runner>() {
-                Ok(runner) => Ok(*runner),
-                Err(other) => {
-                    drop(other);
-                    Err(WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(
-                        OrbitPlaceholderRunner,
-                    )))))
-                }
-            }
-        },
-        |runner| WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(runner)))),
-        |ev_dev| {
-            let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
-        },
-        || MinimaxH3App::load(bind, &warm_key, load_ctx),
-    )?;
-
-    let engine = Engine::cpu(strassen::SmArch::Sm90);
-    let step_ctx = strassen::ctx::StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024)?;
-    let empty_weights = WeightSlots::new();
-    let fallback_te = strassen_model::NullTextEncoder;
-    let empty_staged = PluginStagedInputs::new();
-    let mut noop_sink = strassen_model::NoopProgressSink;
-    let taps_enabled = std::env::var_os("COZY_ORACLE_TAPS")
-        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
-    let mut plugin_ctx = PluginRunCtx::new(
-        engine,
-        step_ctx,
-        &empty_weights,
-        &fallback_te,
-        &empty_staged,
-        &mut noop_sink,
-        strassen_model::TapRecorder::new(taps_enabled),
-        None,
-        Arc::clone(&cancel_flag),
-    )
-    .with_work_dir(work_dir.path());
-
-    let mux_t0 = Instant::now();
-    let mut was_cancelled = false;
-    let run_res = OrbitPlugin::new().run_prepared_with_generator(
-        &mut plugin_ctx,
-        invocation,
-        |orbit_req, plan, srgb, sw, sh, wd| {
-            let mut req_with_lora = orbit_req.clone();
-            req_with_lora.orb360_lora_path = Some(orb360_lora_path.clone());
-            let h3_req = build_orbit_h3_request(&req_with_lora, plan, srgb, sw, sh)?;
-            let h3_out = execute_minimax_h3_on_warm_runner(
-                &request_id,
-                &h3_req,
-                &checkpoints,
-                &mut *h3_lease,
-                &effective_devices,
-                ulysses.clone(),
-                policies.vram_budget_bytes,
-                policies.vram_cap_bytes,
-                &policies.sidecar_path,
-                &llm_cfg,
-                llm_cache,
-                None,
-                wd,
-                Arc::clone(&cancel_flag),
-                run_ctx.writer_mut(),
-            )?;
-            if h3_out.cancelled {
-                was_cancelled = true;
-                return Err(ModelError::Cancelled);
-            }
-            let (w, h, frames_rgb, frame_count) = decode_h3_mp4_frames(wd, &h3_out.mp4_bytes)?;
-            Ok(GeneratedOrbitFrames {
-                width: w,
-                height: h,
-                frames_rgb,
-                frame_count,
-                peak_vram_bytes: h3_out.peak_vram_bytes,
-                model_override: Some(active_variant.clone()),
-            })
-        },
-    );
-
-    let meta = plugin_ctx.run_meta().clone();
-    let emitted_images = plugin_ctx.take_emitted_images();
-    let emitted_videos = plugin_ctx.take_emitted_videos();
-    drop(plugin_ctx);
-
-    let result = match run_res {
-        Ok(out) => {
-            let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
-            let _ = send_progress_frame(
-                run_ctx.writer_mut(),
-                &request_id,
-                "muxing",
-                1,
-                1,
-                mux_ms,
-                100,
-            );
-            Ok((out, emitted_images, emitted_videos, meta, false))
-        }
-        Err(ModelError::Cancelled) if was_cancelled || cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
-            Ok((
-                ModelOutput::Multi {
-                    artifacts: Vec::new(),
-                },
-                Vec::new(),
-                Vec::new(),
-                meta,
-                true,
+/// Convert a prepared & staged-resolved [`OrbitPlugin`] [`PreparedInvocation`] into a
+/// [`minimax_h3::MinimaxH3Plugin`] `orbit` [`PreparedInvocation`] so live GPU execution
+/// delegates directly onto `MinimaxH3Plugin` (sharing its warm Ref2VA `MinimaxH3Session`,
+/// Ulysses multi-rank driver, VRAM reliever, and `orb360` LoRA extraction).
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub(crate) fn orbit_prepared_to_minimax_h3_invocation(
+    mut invocation: PreparedInvocation,
+) -> Result<PreparedInvocation> {
+    let req = invocation
+        .request
+        .downcast::<NormalizedOrbitRequest>()
+        .map_err(|_| Error::Config("mismatched prepared inputs type for orbit".into()))?;
+    let subject_path = req
+        .subject
+        .resolved()
+        .and_then(|r| r.path())
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "orbit subject `{}` is not resolved to a local file",
+                req.subject.id()
             ))
-        }
-        Err(err) => Err(Error::Config(err.to_string())),
+        })?
+        .to_path_buf();
+    let h3_orbit = minimax_h3::OrbitRequest {
+        subject: minimax_h3::MediaSource::Staged(subject_path),
+        subject_mention: req.subject_mention,
+        instructions: req.instructions,
+        loop_mode: req.loop_mode,
+        width: req.width,
+        height: req.height,
+        explicit_dimensions: req.explicit_dimensions,
+        seed: req.seed,
+        turbo: req.turbo,
+        orb360_lora_path: None,
+        aspect_ratio: req.aspect_ratio,
     };
-    h3_lease.finish_result(&result);
-    result
+    invocation.entrypoint = "orbit".to_owned();
+    invocation.request = Box::new(minimax_h3::MinimaxH3PreparedRequest::Orbit(Box::new(
+        h3_orbit,
+    )));
+    Ok(invocation)
 }
 
 impl ModelPlugin for OrbitPlugin {
@@ -1831,7 +1367,7 @@ mod tests {
         assert_eq!(h3_req.num_frames, ORBIT_GENERATED_FRAMES);
         assert_eq!(h3_req.references.len(), 1);
         assert_eq!(h3_req.target_trunk(), minimax_h3::MinimaxH3Variant::Ref2va);
-        assert_eq!(h3_req.qwen3vl_mode(), crate::llm_client::Qwen3VlMode::Ref2va);
+        assert_eq!(h3_req.qwen3vl_mode_str(), "ref2va");
         assert!(h3_req.first_frame.is_some());
         assert!(h3_req.last_frame.is_some());
         assert!(h3_req.effective_prompt.contains("ORB360_CW."));

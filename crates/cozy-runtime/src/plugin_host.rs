@@ -13,6 +13,8 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
+#[cfg(feature = "cuda")]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -22,32 +24,47 @@ use cozy_plugin_spec::{
     SchemaError, StagedInputs as PluginStagedInputs,
 };
 use serde_json::Value;
+#[cfg(feature = "cuda")]
+use strassen::adapter::QuantPolicy;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet};
 use strassen::engine::Engine;
+#[cfg(feature = "cuda")]
+use strassen::engine::ProcessGroup;
+#[cfg(feature = "cuda")]
+use strassen::StepYieldGate;
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_model::{
-    ErasedModelPlugin, ModelError, ModelPlugin, ModelSession, PrepareMeta as PluginPrepareMeta,
-    PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink, TextEncodeOutput,
-    TextEncodeRequest, TextEncoderService,
+    EmittedSidecar, EmittedVideo, ErasedModelPlugin, ModelError, ModelPlugin, ModelSession,
+    PrepareMeta as PluginPrepareMeta, PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink,
+    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService, VramReliever,
 };
+#[cfg(feature = "cuda")]
+use strassen_model::UlyssesDriver;
 use thiserror::Error;
 
 use crate::dispatch::ModelFamily;
 use crate::llm_client::{
     CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia,
-    LlmRgbImage, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
-    resolve_hidden_states_f32_cached, resolve_hidden_states_with_client,
+    LlmRgbImage, LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
+    resolve_hidden_states_cached_with_stage, resolve_hidden_states_f32_cached,
+    resolve_hidden_states_with_client,
 };
 use crate::media_io::{
     BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
     parse_sha256_digest,
 };
 use crate::model_app::{
-    AppBinding, AppImageItem, AppOutputs, LoadCtx, PrepareMeta as HostPrepareMeta,
+    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, LoadCtx,
+    PrepareMeta as HostPrepareMeta,
     ResolvePreparedError, RunCtx as HostRunCtx, Runner,
     strip_unconsumed_host_fields_with_adjustments,
 };
-use crate::server::{GeneratedImage, OutputSchema, send_progress_frame};
+use crate::server::{
+    GeneratedImage, OutputSchema, send_progress_frame, send_stage_frame,
+    send_stage_frame_with_phase,
+};
+#[cfg(feature = "cuda")]
+use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::model_app::WarmModelAppRunner;
@@ -146,6 +163,12 @@ impl PluginRegistry {
             .expect("built-in RelayVsrPlugin registration must never collide");
         reg.register(crate::orbit_plugin::OrbitPlugin::new())
             .expect("built-in OrbitPlugin registration must never collide");
+        reg.register(minimax_h3::MinimaxH3Plugin::new())
+            .expect("built-in MinimaxH3Plugin registration must never collide");
+        reg.register(minimax_h3::MinimaxH3ImagePlugin::new())
+            .expect("built-in MinimaxH3ImagePlugin registration must never collide");
+        reg.register(minimax_h3::PH3ImagePlugin::new())
+            .expect("built-in PH3ImagePlugin registration must never collide");
         reg
     }
 
@@ -297,11 +320,16 @@ impl PluginRegistry {
                         .iter()
                         .find_map(|cs| cs.entrypoint(ep_name).map(|ep| (*cs, ep)))
                 });
-            let Some((spec, ep_spec)) = resolved_ep else {
+            let wire_fields = plugin.wire_fields_for_entrypoint(ep_name);
+            if resolved_ep.is_none() && wire_fields.is_none() {
                 return Err(format!(
                     "manifest for plugin `{}` declares unknown entrypoint `{ep_name}`",
                     primary_spec.id
                 ));
+            }
+            let (spec, ep_spec) = match resolved_ep {
+                Some((s, e)) => (s, Some(e)),
+                None => (primary_spec, None),
             };
 
             let mut declared_fields: Vec<String> = Vec::new();
@@ -322,9 +350,12 @@ impl PluginRegistry {
                 }
             }
 
+            let ep_retired = ep_spec.map(|e| e.retired_fields).unwrap_or(&[]);
+            let accepted_fields = wire_fields
+                .or_else(|| ep_spec.map(|e| e.fields))
+                .unwrap_or(&[]);
             for field_name in &declared_fields {
-                if let Some(retired) = ep_spec
-                    .retired_fields
+                if let Some(retired) = ep_retired
                     .iter()
                     .chain(spec.retired_fields.iter())
                     .find(|r| r.name == field_name)
@@ -334,9 +365,6 @@ impl PluginRegistry {
                         spec.id, retired.reason
                     ));
                 }
-                let accepted_fields = plugin
-                    .wire_fields_for_entrypoint(ep_name)
-                    .unwrap_or(ep_spec.fields);
                 let accepted = accepted_fields
                     .iter()
                     .any(|f| f.name == field_name || f.aliases.contains(&field_name.as_str()));
@@ -381,7 +409,7 @@ pub struct WarmPluginRunner {
     session: Box<dyn ModelSession>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_loras: Arc<LoraSet>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     active_ltx25_ic_meta: ltx_2_5::Ltx25IcLoraMetadata,
@@ -497,6 +525,69 @@ fn parse_qwen3vl_mode(raw: &str) -> Option<Qwen3VlMode> {
     }
 }
 
+fn convert_text_encode_ref_media(media: &TextEncodeRefMedia) -> LlmRefMedia {
+    match media {
+        TextEncodeRefMedia::Audio => LlmRefMedia::Audio,
+        TextEncodeRefMedia::Image(img) => LlmRefMedia::Image(LlmRgbImage {
+            width: img.width,
+            height: img.height,
+            rgb: img.rgb.clone(),
+            id: img.id.clone(),
+        }),
+        TextEncodeRefMedia::Video(vid) => LlmRefMedia::Video(LlmVideoClip {
+            frames: vid
+                .frames
+                .iter()
+                .map(|f| LlmRgbImage {
+                    width: f.width,
+                    height: f.height,
+                    rgb: f.rgb.clone(),
+                    id: f.id.clone(),
+                })
+                .collect(),
+            has_audio: vid.has_audio,
+            source_fps: vid.source_fps,
+            sample_fps: vid.sample_fps,
+            temporal_patch: vid.temporal_patch,
+            timestamps_sec: vid.timestamps_sec.clone(),
+        }),
+    }
+}
+
+/// Returns `true` iff `cozy-llama`'s configured `devices` list is non-empty and every target is
+/// known to be disjoint from `engine_device` (CPU/Metal or a different CUDA ordinal).
+pub(crate) fn llm_devices_disjoint_from_cuda_ordinal(devices: &str, engine_device: i32) -> bool {
+    let trimmed = devices.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_entry = false;
+    for raw in trimmed.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        saw_entry = true;
+        let lower = tok.to_ascii_lowercase();
+        if lower == "cpu" || lower == "metal" || lower.starts_with("metal:") {
+            continue;
+        }
+        let parsed_ordinal = if let Some(rest) = lower.strip_prefix("cuda:") {
+            rest.trim().parse::<i32>().ok().filter(|&d| d >= 0)
+        } else if lower == "cuda" {
+            Some(0)
+        } else {
+            lower.parse::<i32>().ok().filter(|&d| d >= 0)
+        };
+        match parsed_ordinal {
+            Some(ord) if ord == engine_device => return false,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    saw_entry
+}
+
 /// Convert a generic [`TextEncodeRequest`] from any `ModelPlugin` into `cozy-runtime`'s
 /// [`LlmHiddenStateQuery`] for live `cozy-llama` hidden-state extraction and pre-encode overlap.
 pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenStateQuery {
@@ -513,14 +604,7 @@ pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenSta
     let references: Vec<LlmRefMedia> = req
         .references
         .iter()
-        .map(|r| match r {
-            strassen_model::TextEncodeRefMedia::Image(img) => LlmRefMedia::Image(LlmRgbImage {
-                width: img.width,
-                height: img.height,
-                rgb: img.rgb.clone(),
-                id: img.id.clone(),
-            }),
-        })
+        .map(convert_text_encode_ref_media)
         .collect();
     LlmHiddenStateQuery {
         prompt: req.prompt.clone(),
@@ -560,8 +644,38 @@ fn try_text_encode_request_to_llm_query(
         llm_img.id = img.id.clone();
         images.push(llm_img);
     }
+    let mut references = Vec::with_capacity(req.references.len());
+    for r in &req.references {
+        match r {
+            TextEncodeRefMedia::Audio => references.push(LlmRefMedia::Audio),
+            TextEncodeRefMedia::Image(img) => {
+                let mut llm_img = LlmRgbImage::new(img.width, img.height, img.rgb.clone())
+                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                llm_img.id = img.id.clone();
+                references.push(LlmRefMedia::Image(llm_img));
+            }
+            TextEncodeRefMedia::Video(vid) => {
+                let mut frames = Vec::with_capacity(vid.frames.len());
+                for f in &vid.frames {
+                    let mut llm_f = LlmRgbImage::new(f.width, f.height, f.rgb.clone())
+                        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                    llm_f.id = f.id.clone();
+                    frames.push(llm_f);
+                }
+                references.push(LlmRefMedia::Video(LlmVideoClip {
+                    frames,
+                    has_audio: vid.has_audio,
+                    source_fps: vid.source_fps,
+                    sample_fps: vid.sample_fps,
+                    temporal_patch: vid.temporal_patch,
+                    timestamps_sec: vid.timestamps_sec.clone(),
+                }));
+            }
+        }
+    }
     let mut q = text_encode_request_to_llm_query(req);
     q.images = images;
+    q.references = references;
     Ok(q)
 }
 
@@ -638,6 +752,63 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
         );
         out.image_pad_mask = hs.image_pad_mask;
         Ok(out)
+    }
+
+    fn encode_with_tags(
+        &self,
+        req: &TextEncodeRequest,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        let query = try_text_encode_request_to_llm_query(req)?;
+        let hs = resolve_hidden_states_cached(
+            &self.cfg,
+            self.cache,
+            self.precomputed_override,
+            &query,
+            &self.label,
+        )
+        .map_err(|e| match e {
+            Error::Cancelled => ModelError::Cancelled,
+            other => ModelError::TextEncoder(other.to_string()),
+        })?;
+        Ok((
+            TextEncodeOutput::from_bf16(hs.hidden_states_bf16, hs.seq_len, hs.hidden_dim),
+            hs.token_tags,
+        ))
+    }
+
+    fn encode_with_tags_and_stage(
+        &self,
+        req: &TextEncodeRequest,
+        on_stage: &mut (dyn FnMut(&str) + Send),
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        let query = try_text_encode_request_to_llm_query(req)?;
+        let hs = resolve_hidden_states_cached_with_stage(
+            &self.cfg,
+            self.cache,
+            self.precomputed_override,
+            &query,
+            &self.label,
+            on_stage,
+        )
+        .map_err(|e| match e {
+            Error::Cancelled => ModelError::Cancelled,
+            other => ModelError::TextEncoder(other.to_string()),
+        })?;
+        Ok((
+            TextEncodeOutput::from_bf16(hs.hidden_states_bf16, hs.seq_len, hs.hidden_dim),
+            hs.token_tags,
+        ))
+    }
+
+    fn is_disjoint_from_device(&self, engine_device: i32) -> bool {
+        let eff = self.cfg.with_env_defaults();
+        if self.precomputed_override.is_some()
+            || eff.precomputed_safetensors.is_some()
+            || eff.allow_synthetic_fallback
+        {
+            return true;
+        }
+        llm_devices_disjoint_from_cuda_ordinal(&eff.devices, engine_device)
     }
 
     fn encode_batch(
@@ -816,6 +987,34 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     fn on_stage(&mut self, stage: &str) {
         self.stage = stage.to_owned();
         self.last_at = Instant::now();
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        if let Err(err) = send_stage_frame(&mut self.writer, &self.request_id, stage) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
+    }
+
+    fn on_stage_with_phase(&mut self, stage: &str, phase: Option<&str>) {
+        self.stage = stage.to_owned();
+        self.last_at = Instant::now();
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        let res = match phase {
+            Some("peak_decode") => send_stage_frame_with_phase(
+                &mut self.writer,
+                &self.request_id,
+                stage,
+                executor_api::StagePhase::PeakDecode,
+            ),
+            _ => send_stage_frame(&mut self.writer, &self.request_id, stage),
+        };
+        if let Err(err) = res {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
     }
 
     fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
@@ -843,6 +1042,142 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 
     fn wants_previews(&self) -> bool {
         self.previews_enabled
+    }
+}
+
+/// Host [`VramReliever`] adapter forwarding model-plugin pre-decode / OOM VRAM relief through
+/// `cozy-runtime::media_io` (and `vram_authority`).
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+struct HostVramReliever<'a> {
+    llm_cache: Option<&'a SharedLlmClientCache>,
+}
+
+impl VramReliever for HostVramReliever<'_> {
+    fn release_ephemera(&self, engine: &Engine) {
+        crate::media_io::release_engine_ephemera_only(engine);
+    }
+
+    fn relieve_for_decode(&self, engine: &Engine, min_free_bytes: u64, force_aggressive: bool) {
+        crate::media_io::reclaim_vram_for_vae_decode(
+            engine,
+            min_free_bytes,
+            self.llm_cache,
+            force_aggressive,
+        );
+    }
+}
+
+/// Host [`UlyssesDriver`] adapter bridging `UlyssesRuntime` + `FollowerDitRunner::Plugin` onto
+/// any migrated multi-GPU `ModelPlugin` (`minimax-h3`, `minimax-h3-image`, etc.).
+#[cfg(feature = "cuda")]
+struct HostUlyssesDriver {
+    runtime: Arc<UlyssesRuntime>,
+    family: ModelFamily,
+    target_devices: Vec<i32>,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: PathBuf,
+    quant_policy: QuantPolicy,
+}
+
+#[cfg(feature = "cuda")]
+impl UlyssesDriver for HostUlyssesDriver {
+    fn target_devices(&self) -> &[i32] {
+        &self.target_devices
+    }
+
+    fn nccl_version(&self) -> Option<i32> {
+        self.runtime.nccl_version_for(&self.target_devices)
+    }
+
+    fn kickoff_follower_warmup(
+        &self,
+        warmup_fn: Box<dyn Fn(i32, &AtomicBool) + Send + Sync>,
+    ) -> Box<dyn Any + Send> {
+        Box::new(
+            self.runtime
+                .kickoff_follower_warmup(&self.target_devices, move |dev, abort| {
+                    warmup_fn(dev, abort);
+                }),
+        )
+    }
+
+    fn run_gang(
+        &self,
+        cancel: Arc<AtomicBool>,
+        yield_gate: Option<Arc<StepYieldGate>>,
+        rank0_fn: &mut dyn FnMut(i32, Arc<ProcessGroup>) -> strassen_model::Result<()>,
+        follower_fn: Arc<
+            dyn Fn(usize, i32, Arc<ProcessGroup>) -> strassen_model::Result<()> + Send + Sync,
+        >,
+    ) -> strassen_model::Result<()> {
+        self.runtime
+            .run_rank0_and_followers_with_yield_gate(
+                &self.target_devices,
+                cancel,
+                yield_gate,
+                |dev, pg| rank0_fn(dev, pg).map_err(model_error_to_strassen),
+                move |rank, dev, pg| follower_fn(rank, dev, pg).map_err(model_error_to_strassen),
+            )
+            .map_err(ModelError::Strassen)
+    }
+
+    fn with_follower_session(
+        &self,
+        device: i32,
+        key_tag: &str,
+        build: &mut dyn FnMut(Arc<Engine>) -> strassen_model::Result<Box<dyn ModelSession>>,
+        f: &mut dyn FnMut(&mut dyn ModelSession) -> strassen_model::Result<()>,
+    ) -> strassen_model::Result<()> {
+        let cache = self.runtime.follower_warm_cache(device, self.family);
+        let f_key = WarmRunnerKey::new(
+            self.family,
+            device,
+            key_tag,
+            "dit_only",
+            self.quant_policy.clone(),
+        );
+        let (existing, evicted_dev) = cache.take_matching_or_evict(&f_key);
+        if let Some(ev_dev) = evicted_dev {
+            let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
+        }
+        let mut runner = match existing {
+            Some(FollowerDitRunner::Plugin { engine, session }) => {
+                FollowerDitRunner::Plugin { engine, session }
+            }
+            Some(other) => {
+                drop(other);
+                let _ = crate::gpu_residency::reclaim_after_eviction(device);
+                let engine = build_plugin_engine(device, &self.sidecar_path, self.vram_cap_bytes)
+                    .map_err(ModelError::Strassen)?;
+                let session = build(Arc::clone(&engine))?;
+                FollowerDitRunner::Plugin { engine, session }
+            }
+            None => {
+                let engine = build_plugin_engine(device, &self.sidecar_path, self.vram_cap_bytes)
+                    .map_err(ModelError::Strassen)?;
+                let session = build(Arc::clone(&engine))?;
+                FollowerDitRunner::Plugin { engine, session }
+            }
+        };
+        let res = match &mut runner {
+            FollowerDitRunner::Plugin { session, .. } => f(&mut **session),
+            _ => unreachable!("FollowerDitRunner::Plugin constructed above"),
+        };
+        if res.is_ok() {
+            cache.insert(f_key, runner);
+        } else if matches!(res, Err(ModelError::Cancelled)) {
+            runner.release_scratch();
+            cache.insert(f_key, runner);
+        } else {
+            drop(runner);
+            let _ = crate::gpu_residency::reclaim_after_eviction(device);
+        }
+        res
+    }
+
+    fn release_follower_scratch(&self) {
+        self.runtime
+            .release_follower_scratch_on_devices(&self.target_devices);
     }
 }
 
@@ -1015,7 +1350,14 @@ impl PluginHost {
         let obj = normalized
             .as_object()
             .ok_or_else(|| format!("request payload for `{}` must be a JSON object", spec.id))?;
-        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
+        let effective_entrypoint = if spec.family == "minimax-h3"
+            && crate::orbit_plugin::is_orbit_request(meta.application, entrypoint, &normalized)
+        {
+            "orbit"
+        } else {
+            entrypoint
+        };
 
         // Strip unconsumed host envelope fields with explicit adjustment warnings while retaining
         // `profile`/`attention_backend`/`attention_kernel` as host-consumed, plus any host-envelope
@@ -1025,13 +1367,13 @@ impl PluginHost {
         // `#[derive(ModelInputs)]` parser.
         let mut consumed_host_fields: Vec<&str> =
             vec!["profile", "attention_backend", "attention_kernel"];
-        let ep_lookup = if entrypoint.is_empty() {
+        let ep_lookup = if effective_entrypoint.is_empty() {
             spec.entrypoints
                 .first()
                 .map(|e| e.name)
-                .unwrap_or(entrypoint)
+                .unwrap_or(effective_entrypoint)
         } else {
-            entrypoint
+            effective_entrypoint
         };
         if let Some(ep_fields) = plugin
             .wire_fields_for_entrypoint(ep_lookup)
@@ -1056,7 +1398,7 @@ impl PluginHost {
             &normalized,
             &consumed_host_fields,
             id_or_family,
-            entrypoint,
+            effective_entrypoint,
         );
         if let Some(map) = sanitized.as_object_mut() {
             map.remove("profile");
@@ -1072,19 +1414,26 @@ impl PluginHost {
             single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
         };
         let mut invocation = plugin
-            .prepare_wire(entrypoint, sanitized, &plugin_meta)
+            .prepare_wire(effective_entrypoint, sanitized, &plugin_meta)
             .map_err(|e| e.to_string())?;
+        let default_profile = plugin.default_profile_for_prepared(&invocation);
+        let (profile, attention_backend) =
+            crate::parse_inference_profile_and_attention_with_default(obj, default_profile)?;
         let pre_encode_query = invocation
             .text_pre_encode
             .as_ref()
             .map(text_encode_request_to_llm_query);
-        let features = invocation.features.clone();
+        let mut features = invocation.features.clone();
+        features.insert("profile".into(), Value::from(profile.as_str()));
+        if let Some(backend) = attention_backend {
+            features.insert("attention_backend".into(), Value::from(backend.as_str()));
+        }
         let geometry = invocation.geometry;
         adjustments.append(&mut invocation.adjustments);
 
         Ok(PreparedPluginCall {
             plugin_id: spec.id,
-            entrypoint: entrypoint.to_owned(),
+            entrypoint: effective_entrypoint.to_owned(),
             invocation,
             profile,
             attention_backend,
@@ -1145,38 +1494,24 @@ impl PluginHost {
             let spec = plugin.plugin_spec();
 
             // Pure cross-package workflow plugins (e.g. `_/orbit` delegating to warm MiniMax-H3)
-            // reuse the delegated model's warm cache via their dedicated host bridge.
+            // reuse the delegated model's warm cache, Ulysses driver, VRAM reliever, and LoRA
+            // pipeline by converting to a `minimax-h3/orbit` invocation and delegating directly.
             if spec.id == "_/orbit" {
-                #[cfg(feature = "cuda")]
-                {
-                    let (model_out, emitted_images, emitted_videos, meta, cancelled) =
-                        crate::orbit_plugin::execute_orbit_prepared(
-                            bind,
-                            warm_cache,
-                            call.invocation,
-                            load_ctx,
-                            run_ctx,
-                        )?;
-                    if cancelled {
-                        return Ok(AppOutputs::Cancelled {
-                            peak_vram_bytes: meta.peak_vram_bytes,
-                        });
-                    }
-                    let peak_vram_bytes = meta.peak_vram_bytes;
-                    return convert_plugin_output(
-                        model_out,
-                        emitted_images,
-                        emitted_videos,
-                        meta,
-                        peak_vram_bytes,
-                    );
-                }
-                #[cfg(not(feature = "cuda"))]
-                {
-                    return Err(Error::Unsupported(
-                        "Orbit requires a CUDA build (`cozy-runtime --features cuda`)".into(),
-                    ));
-                }
+                let mut h3_call = call;
+                h3_call.plugin_id = "_/minimax-h3";
+                h3_call.entrypoint = "orbit".to_owned();
+                h3_call.invocation =
+                    crate::orbit_plugin::orbit_prepared_to_minimax_h3_invocation(
+                        h3_call.invocation,
+                    )?;
+                return self.execute_prepared(
+                    "minimax-h3",
+                    bind,
+                    warm_cache,
+                    h3_call,
+                    load_ctx,
+                    run_ctx,
+                );
             }
 
             let turbo = call.invocation.turbo
@@ -1188,7 +1523,8 @@ impl PluginHost {
             let (active_dit, active_vae) = bind.select_dit_and_vae(turbo);
             let vae_source = active_vae.or_else(|| {
                 (active_dit.header().component("vae").is_some()
-                    || active_dit.header().component("video_vae").is_some())
+                    || active_dit.header().component("video_vae").is_some()
+                    || active_dit.header().component("vae_decoder").is_some())
                 .then(|| Arc::clone(&active_dit))
             });
 
@@ -1273,111 +1609,10 @@ impl PluginHost {
                 }
             };
 
-            let vae_warm_tag = match vae_source.as_ref() {
-                Some(src) => {
-                    let is_flux2_vae = src
-                        .component("vae")
-                        .ok()
-                        .and_then(|comp| {
-                            strassen_components::vae::VaeConfig::from_component(comp).ok()
-                        })
-                        .is_some_and(|cfg| {
-                            cfg.variant == strassen_components::vae::VaeVariant::Flux2
-                        });
-                    if is_flux2_vae {
-                        SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src).warm_key_tag()
-                    } else {
-                        src.id().sha256.clone()
-                    }
-                }
-                None => String::new(),
-            };
-            let mut warm_key = WarmRunnerKey::new(
-                bind.model.family(),
-                load_ctx.device,
-                &active_dit.id().sha256,
-                &vae_warm_tag,
-                load_ctx.quant_policy.clone(),
-            )
-            .with_flag("variant", bind.variant_name);
-            let mut explicit_companion_shas: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
-            if let Some(ref ck) = bind.connectors_checkpoint {
-                warm_key = warm_key.with_companion("connectors", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = bind.latent_upsampler_checkpoint {
-                warm_key = warm_key.with_companion("latent_upsampler", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = latent_upscaler_ckpt {
-                warm_key = warm_key.with_companion("latent_upscaler", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = bind.audio_vae_checkpoint {
-                warm_key = warm_key.with_companion("audio_vae", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = bind.vocoder_checkpoint {
-                warm_key = warm_key.with_companion("vocoder", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = bind.flash_vsr_checkpoint {
-                warm_key = warm_key.with_companion("flash", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = clip_ckpt {
-                warm_key = warm_key.with_companion("clip", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            if let Some(ref ck) = tok2_ckpt {
-                warm_key = warm_key.with_companion("tokenizer_2", &ck.id().sha256);
-                explicit_companion_shas.insert(ck.id().sha256.clone());
-            }
-            // Key any additional non-LoRA companion weight checkpoints (e.g. `text_conditioner`,
-            // `decoder`, `text_encoder`, `face_detector`/`face_embedder`/`face_swapper`)
-            // deterministically so swapping a companion invalidates the warm cache while LoRA
-            // swaps continue hitting the resident base runner (0 base weight reload).
-            let mut companion_keys: Vec<(String, String)> = Vec::new();
-            for (slot_name, ck) in bind.active_slots() {
-                let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
-                let force_base_companion = matches!(
-                    leaf,
-                    "text_encoder"
-                        | "text_encoder_2"
-                        | "flash"
-                        | "face_detector"
-                        | "detector"
-                        | "detection"
-                        | "face_embedder"
-                        | "embedder"
-                        | "recognition"
-                        | "face_swapper"
-                        | "swapper"
-                ) || ck.header().component("text_encoder").is_some()
-                    || ck.header().component("text_encoder_2").is_some();
-                if Arc::ptr_eq(ck, &active_dit)
-                    || ck.id().sha256 == active_dit.id().sha256
-                    || vae_source
-                        .as_ref()
-                        .is_some_and(|v| ck.id().sha256 == v.id().sha256)
-                    || explicit_companion_shas.contains(&ck.id().sha256)
-                    || matches!(leaf, "full" | "model")
-                    || (!force_base_companion && crate::server::is_optional_companion_slot(slot_name))
-                    || crate::lora_slots::checkpoint_is_lora_only(ck)
-                {
-                    continue;
-                }
-                companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
-            }
-            companion_keys.sort();
-            companion_keys.dedup();
-            for (comp_slot, comp_sha) in companion_keys {
-                warm_key = warm_key.with_companion(comp_slot, comp_sha);
-            }
-            for (tag_k, tag_v) in &call.invocation.session_key_tags {
-                warm_key = warm_key.with_flag(tag_k, tag_v);
-            }
+            // Open per-invoke `Invoke.sources` upfront so `validate_before_load`, `warm_session_key`,
+            // `load_session_for`, and `run_prepared` all see the complete bound checkpoint set.
+            let invoke_sources = bind.open_invoke_source_checkpoints()?;
+            let session_key_tags = call.invocation.session_key_tags.clone();
 
             let populate_weight_slots = |weights: &mut strassen_model::WeightSlots| {
                 weights.insert_checkpoint(
@@ -1386,11 +1621,18 @@ impl PluginHost {
                     Some("transformer".to_owned()),
                 );
                 weights.insert_checkpoint("model", Arc::clone(&active_dit), None);
+                weights.insert_checkpoint(
+                    "primary",
+                    Arc::clone(&bind.primary_checkpoint),
+                    None,
+                );
                 if let Some(ref vae_ckpt) = vae_source {
                     let vae_comp = if vae_ckpt.header().component("vae").is_some() {
                         "vae"
-                    } else {
+                    } else if vae_ckpt.header().component("video_vae").is_some() {
                         "video_vae"
+                    } else {
+                        "vae_decoder"
                     };
                     weights.insert_checkpoint(
                         "vae",
@@ -1405,9 +1647,16 @@ impl PluginHost {
                         Some("flash".to_owned()),
                     );
                 }
+                if let Some(ref ck) = bind.pdd8_checkpoint {
+                    weights.insert_checkpoint("pdd8", Arc::clone(ck), None);
+                    weights.insert_checkpoint("turbo_lora", Arc::clone(ck), None);
+                }
+                if let Some(ref ck) = bind.regenerate_lora_checkpoint {
+                    weights.insert_checkpoint("regenerate_lora", Arc::clone(ck), None);
+                }
                 populate_companions(weights);
                 for (slot_name, ck) in bind.active_slots() {
-                    if !matches!(slot_name, "transformer" | "model" | "vae" | "flash")
+                    if !matches!(slot_name, "transformer" | "model" | "primary" | "vae" | "flash")
                         && weights.checkpoint(slot_name).is_none()
                     {
                         weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
@@ -1418,8 +1667,10 @@ impl PluginHost {
                         && !crate::lora_slots::checkpoint_is_lora_only(ck)
                     {
                         for comp in ck.header().components() {
-                            if !matches!(comp.name.as_str(), "transformer" | "model" | "vae" | "flash")
-                                && weights.checkpoint(&comp.name).is_none()
+                            if !matches!(
+                                comp.name.as_str(),
+                                "transformer" | "model" | "primary" | "vae" | "flash"
+                            ) && weights.checkpoint(&comp.name).is_none()
                             {
                                 weights.insert_checkpoint(
                                     comp.name.clone(),
@@ -1430,6 +1681,18 @@ impl PluginHost {
                         }
                     }
                 }
+                for (slot_name, ck) in &invoke_sources {
+                    weights.insert_checkpoint(
+                        format!("invoke_source.{slot_name}"),
+                        Arc::clone(ck),
+                        None,
+                    );
+                    if !matches!(slot_name.as_str(), "transformer" | "model" | "primary" | "vae" | "flash")
+                        && weights.checkpoint(slot_name).is_none()
+                    {
+                        weights.insert_checkpoint(slot_name.clone(), Arc::clone(ck), None);
+                    }
+                }
                 if let Some(ref tok) = bind.tokenizer {
                     weights.insert_resource("tokenizer", Arc::clone(tok));
                 }
@@ -1438,9 +1701,168 @@ impl PluginHost {
                 }
                 weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
                 weights.insert_resource("vram_budget_bytes", Arc::new(load_ctx.vram_budget_bytes));
+                weights.insert_resource(
+                    minimax_h3::plugin_video_exec::H3_VARIANT_NAME_RESOURCE_KEY,
+                    Arc::new(bind.variant_name.to_owned()),
+                );
+                weights.insert_resource(
+                    minimax_h3::plugin_video_exec::H3_INVOKE_UNBOUND_RESOURCE_KEY,
+                    Arc::new(bind.invoke_unbound.clone()),
+                );
+                if let Some(cap) = load_ctx.vram_cap_bytes {
+                    weights.insert_resource(
+                        minimax_h3::plugin_video_exec::H3_VRAM_CAP_RESOURCE_KEY,
+                        Arc::new(cap),
+                    );
+                }
+                for (tag_k, tag_v) in &session_key_tags {
+                    weights.insert_resource(
+                        format!("session_tag:{tag_k}"),
+                        Arc::new(tag_v.clone()),
+                    );
+                }
             };
 
-            let session_key_tags = call.invocation.session_key_tags.clone();
+            let mut load_weights = strassen_model::WeightSlots::new();
+            populate_weight_slots(&mut load_weights);
+
+            // Run fast pre-load validation BEFORE warm-cache lookup or GPU weight allocation!
+            plugin
+                .validate_before_load(&call.invocation, &load_weights)
+                .map_err(model_error_to_strassen)?;
+
+            let warm_spec = plugin.warm_session_key(&call.invocation, &load_weights, call.profile);
+            let warm_key = if let Some(ref spec_key) = warm_spec {
+                let primary_sha = spec_key
+                    .primary_sha
+                    .as_deref()
+                    .unwrap_or(&active_dit.id().sha256);
+                let vae_tag = spec_key.vae_tag.as_deref().unwrap_or("");
+                let mut key = WarmRunnerKey::new(
+                    bind.model.family(),
+                    load_ctx.device,
+                    primary_sha,
+                    vae_tag,
+                    load_ctx.quant_policy.clone(),
+                );
+                for (fk, fv) in &spec_key.extra_flags {
+                    key = key.with_flag(fk.as_str(), fv.as_str());
+                }
+                for (tag_k, tag_v) in &session_key_tags {
+                    key = key.with_flag(tag_k, tag_v);
+                }
+                key
+            } else {
+                let vae_warm_tag = match vae_source.as_ref() {
+                    Some(src) => {
+                        let is_flux2_vae = src
+                            .component("vae")
+                            .ok()
+                            .and_then(|comp| {
+                                strassen_components::vae::VaeConfig::from_component(comp).ok()
+                            })
+                            .is_some_and(|cfg| {
+                                cfg.variant == strassen_components::vae::VaeVariant::Flux2
+                            });
+                        if is_flux2_vae {
+                            SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src)
+                                .warm_key_tag()
+                        } else {
+                            src.id().sha256.clone()
+                        }
+                    }
+                    None => String::new(),
+                };
+                let mut key = WarmRunnerKey::new(
+                    bind.model.family(),
+                    load_ctx.device,
+                    &active_dit.id().sha256,
+                    &vae_warm_tag,
+                    load_ctx.quant_policy.clone(),
+                )
+                .with_flag("variant", bind.variant_name);
+                let mut explicit_companion_shas: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                if let Some(ref ck) = bind.connectors_checkpoint {
+                    key = key.with_companion("connectors", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = bind.latent_upsampler_checkpoint {
+                    key = key.with_companion("latent_upsampler", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = latent_upscaler_ckpt {
+                    key = key.with_companion("latent_upscaler", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = bind.audio_vae_checkpoint {
+                    key = key.with_companion("audio_vae", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = bind.vocoder_checkpoint {
+                    key = key.with_companion("vocoder", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = bind.flash_vsr_checkpoint {
+                    key = key.with_companion("flash", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = clip_ckpt {
+                    key = key.with_companion("clip", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                if let Some(ref ck) = tok2_ckpt {
+                    key = key.with_companion("tokenizer_2", &ck.id().sha256);
+                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                }
+                // Key any additional non-LoRA companion weight checkpoints (e.g. `text_conditioner`,
+                // `decoder`, `text_encoder`, `face_detector`/`face_embedder`/`face_swapper`)
+                // deterministically so swapping a companion invalidates the warm cache while LoRA
+                // swaps continue hitting the resident base runner (0 base weight reload).
+                let mut companion_keys: Vec<(String, String)> = Vec::new();
+                for (slot_name, ck) in bind.active_slots() {
+                    let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+                    let force_base_companion = matches!(
+                        leaf,
+                        "text_encoder"
+                            | "text_encoder_2"
+                            | "flash"
+                            | "face_detector"
+                            | "detector"
+                            | "detection"
+                            | "face_embedder"
+                            | "embedder"
+                            | "recognition"
+                            | "face_swapper"
+                            | "swapper"
+                    ) || ck.header().component("text_encoder").is_some()
+                        || ck.header().component("text_encoder_2").is_some();
+                    if Arc::ptr_eq(ck, &active_dit)
+                        || ck.id().sha256 == active_dit.id().sha256
+                        || vae_source
+                            .as_ref()
+                            .is_some_and(|v| ck.id().sha256 == v.id().sha256)
+                        || explicit_companion_shas.contains(&ck.id().sha256)
+                        || matches!(leaf, "full" | "model")
+                        || (!force_base_companion
+                            && crate::server::is_optional_companion_slot(slot_name))
+                        || crate::lora_slots::checkpoint_is_lora_only(ck)
+                    {
+                        continue;
+                    }
+                    companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
+                }
+                companion_keys.sort();
+                companion_keys.dedup();
+                for (comp_slot, comp_sha) in companion_keys {
+                    key = key.with_companion(comp_slot, comp_sha);
+                }
+                for (tag_k, tag_v) in &session_key_tags {
+                    key = key.with_flag(tag_k, tag_v);
+                }
+                key
+            };
+
             let mut lease = warm_cache.acquire_typed_lease(
                 warm_key,
                 |r| {
@@ -1466,16 +1888,8 @@ impl PluginHost {
                         load_ctx.sidecar_path,
                         load_ctx.vram_cap_bytes,
                     )?;
-                    let mut load_weights = strassen_model::WeightSlots::new();
-                    populate_weight_slots(&mut load_weights);
-                    for (tag_k, tag_v) in &session_key_tags {
-                        load_weights.insert_resource(
-                            format!("session_tag:{tag_k}"),
-                            Arc::new(tag_v.clone()),
-                        );
-                    }
                     let session = plugin
-                        .load_session(engine, &load_weights)
+                        .load_session_for(engine, &load_weights, warm_spec.as_ref())
                         .map_err(model_error_to_strassen)?;
                     Ok(WarmPluginRunner::new(session))
                 },
@@ -1483,8 +1897,7 @@ impl PluginHost {
 
             // Build per-invoke WeightSlots, attaching companion checkpoints and pooled Flux2Vae
             // when the VAE component is AutoencoderKLFlux2 (0s cross-model VAE reuse).
-            let mut run_weights = strassen_model::WeightSlots::new();
-            populate_weight_slots(&mut run_weights);
+            let mut run_weights = load_weights;
             if let Some(ref vae_ckpt) = vae_source {
                 let is_flux2_vae = vae_ckpt
                     .component("vae")
@@ -1534,14 +1947,6 @@ impl PluginHost {
             // reloading base weights. Combines `Load.models` + per-invoke `Invoke.sources` gated
             // by `call.invocation.lora_activations`.
             let is_ltx25 = bind.model.family() == ModelFamily::Ltx25;
-            let invoke_sources = bind.open_invoke_source_checkpoints()?;
-            for (slot_name, ck) in &invoke_sources {
-                if !matches!(slot_name.as_str(), "transformer" | "model" | "vae" | "flash")
-                    && run_weights.checkpoint(slot_name).is_none()
-                {
-                    run_weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
-                }
-            }
             let bound_adapter_slots: Vec<strassen_model::AdapterCheckpointSlot> = bind
                 .active_slots()
                 .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
@@ -1570,8 +1975,8 @@ impl PluginHost {
                 Arc::new(active_lora_slot_names),
             );
             // Hot-swap generic model LoRAs on warm sessions that delegate adapter loading to
-            // the host (`!handles_own_adapters()`).
-            if !lease.session.handles_own_adapters() {
+            // the host (`!manages_own_adapters() && !handles_own_adapters()`).
+            if !plugin.manages_own_adapters() && !lease.session.handles_own_adapters() {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
                 if lease.active_adapters != requested_adapters {
                     let t_swap = Instant::now();
@@ -1677,13 +2082,14 @@ impl PluginHost {
             let text_encoder = llm_cfg.map(|cfg| {
                 LlmClientTextEncoder::new(cfg, llm_cache, precomputed_override, spec.title)
             });
+            let vram_reliever = HostVramReliever { llm_cache };
+            let work_dir = run_ctx.create_work_dir()?;
 
             let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
             let taps_enabled = std::env::var_os("COZY_ORACLE_TAPS")
                 .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
-            let work_dir = run_ctx.create_work_dir()?;
 
             let policies = run_ctx.policies().clone();
             let target_devices = run_ctx.target_devices();
@@ -1691,6 +2097,21 @@ impl PluginHost {
                 vec![policies.device]
             } else {
                 target_devices.to_vec()
+            };
+            #[cfg(feature = "cuda")]
+            let ulysses_driver: Option<Arc<dyn UlyssesDriver>> = if effective_devices.len() > 1 {
+                run_ctx.ulysses_runtime().map(|runtime| {
+                    Arc::new(HostUlyssesDriver {
+                        runtime,
+                        family: bind.model.family(),
+                        target_devices: effective_devices.clone(),
+                        vram_cap_bytes: load_ctx.vram_cap_bytes,
+                        sidecar_path: load_ctx.sidecar_path.to_path_buf(),
+                        quant_policy: load_ctx.quant_policy.clone(),
+                    }) as Arc<dyn UlyssesDriver>
+                })
+            } else {
+                None
             };
             let _follower_warmup_guard = if effective_devices.len() > 1
                 && let Some(ulysses) = run_ctx.ulysses_runtime()
@@ -1711,12 +2132,17 @@ impl PluginHost {
                 None
             };
 
-            let mut progress_sink =
-                IpcRunProgressSink::new(&request_id, run_ctx.writer_mut(), Arc::clone(&cancel_token));
-
+            let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
-                let step_ctx =
-                    strassen::ctx::StepCtx::with_engine(Arc::clone(&primary_engine), 16 * 1024 * 1024)?;
+                let mut progress_sink = IpcRunProgressSink::new(
+                    &request_id,
+                    run_ctx.writer_mut(),
+                    Arc::clone(&cancel_token),
+                );
+                let step_ctx = strassen::ctx::StepCtx::with_engine(
+                    Arc::clone(&primary_engine),
+                    16 * 1024 * 1024,
+                )?;
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
                     Some(enc) => enc,
@@ -1739,12 +2165,19 @@ impl PluginHost {
                 .with_session(&mut *lease.session)
                 .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
-                .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone());
+                .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone())
+                .with_vram_reliever(&vram_reliever);
+                #[cfg(feature = "cuda")]
+                if let Some(ref drv) = ulysses_driver {
+                    plugin_ctx = plugin_ctx.with_ulysses_driver(Arc::clone(drv));
+                }
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
-                let meta = plugin_ctx.run_meta().clone();
+                let mut meta = plugin_ctx.run_meta().clone();
                 let emitted_images = plugin_ctx.take_emitted_images();
                 let emitted_videos = plugin_ctx.take_emitted_videos();
+                let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
+                run_warnings = std::mem::take(&mut meta.warnings);
                 drop(plugin_ctx);
 
                 let mut peak_vram_bytes = meta.peak_vram_bytes;
@@ -1764,6 +2197,7 @@ impl PluginHost {
                             model_out,
                             emitted_images,
                             emitted_videos,
+                            emitted_sidecars,
                             meta,
                             peak_vram_bytes,
                         ),
@@ -1771,6 +2205,9 @@ impl PluginHost {
                     }
                 }
             };
+            for w in run_warnings {
+                run_ctx.warn(w);
+            }
 
             lease.finish_result(&exec_outcome);
             exec_outcome
@@ -1822,7 +2259,8 @@ impl PluginHost {
 fn convert_plugin_output(
     model_out: ModelOutput,
     emitted_images: Vec<strassen_model::EmittedImage>,
-    emitted_videos: Vec<strassen_model::EmittedVideo>,
+    emitted_videos: Vec<EmittedVideo>,
+    emitted_sidecars: Vec<EmittedSidecar>,
     meta: strassen_model::RunArtifactMeta,
     peak_vram_bytes: u64,
 ) -> Result<AppOutputs> {
@@ -1916,6 +2354,18 @@ fn convert_plugin_output(
             extra_doc_fields
                 .entry("fps".into())
                 .or_insert_with(|| Value::from(vid.artifact.fps));
+            let sidecars = emitted_sidecars
+                .into_iter()
+                .map(|s| AppSidecarArtifact {
+                    output_id: s.output_id,
+                    ref_name: s.ref_name,
+                    spool_filename: s.spool_filename,
+                    kind: s.kind,
+                    media_type: s.media_type,
+                    bytes: s.bytes,
+                    extra_fields: s.extra_fields,
+                })
+                .collect();
             Ok(AppOutputs::Video {
                 bytes: vid.bytes,
                 media_type: "video/mp4",
@@ -1923,7 +2373,7 @@ fn convert_plugin_output(
                 height,
                 model_override: meta.model_override,
                 video_fields,
-                sidecars: Vec::new(),
+                sidecars,
                 extra_doc_fields,
                 peak_vram_bytes,
             })
@@ -2231,11 +2681,18 @@ mod tests {
             );
         }
 
-        // Unmigrated models still fall back cleanly to `ModelFamily`.
-        for legacy in ["minimax-h3", "minimax-h3-image", "p-h3-image"] {
+        // Wave 3C H3 family plugins route through `PluginRegistry` FIRST (0 legacy apps left!).
+        for (query, expected_id) in [
+            ("minimax-h3", "_/minimax-h3"),
+            ("minimax-h3-image", "_/minimax-h3-image"),
+            ("p-h3-image", "_/p-h3-image"),
+        ] {
             assert!(
-                matches!(host.resolve_route(legacy), Some(DispatchRoute::LegacyFamily(_))),
-                "expected unmigrated `{legacy}` to stay on LegacyFamily"
+                matches!(
+                    host.resolve_route(query),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                ),
+                "expected `{query}` to route to plugin `{expected_id}`"
             );
         }
 
@@ -2890,6 +3347,179 @@ mod tests {
     }
 
     #[test]
+    fn default_builtin_routes_h3_family_plugins_and_validates_live_manifests() {
+        let host = PluginHost::default_builtin();
+
+        // 1. All three H3 plugins route through `PluginRegistry` FIRST.
+        for (key, expected_id) in [
+            ("minimax-h3", "_/minimax-h3"),
+            ("_/minimax-h3", "_/minimax-h3"),
+            ("_/minimaxh3", "_/minimax-h3"),
+            ("minimax-h3-image", "_/minimax-h3-image"),
+            ("_/minimax-h3-image", "_/minimax-h3-image"),
+            ("p-h3-image", "_/p-h3-image"),
+            ("_/p-h3-image", "_/p-h3-image"),
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_route(key),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                ),
+                "expected `{key}` to route to `{expected_id}`"
+            );
+        }
+
+        // Validate REAL built-in `cozy.package/1` manifests for all 4 packages (incl. `orbit`!).
+        for (pkg_name, family_key) in [
+            ("minimax-h3", "minimax-h3"),
+            ("orbit", "minimax-h3"),
+            ("minimax-h3-image", "minimax-h3-image"),
+            ("p-h3-image", "p-h3-image"),
+        ] {
+            let builtin = api::builtins::find(pkg_name)
+                .unwrap_or_else(|| panic!("built-in `{pkg_name}` package must exist"));
+            host.registry()
+                .validate_package_interface(family_key, &builtin.interface_value())
+                .unwrap_or_else(|e| {
+                    panic!("real built-in `{pkg_name}` manifest failed validation: {e}")
+                });
+        }
+
+        // 2. MiniMax-H3 default profile is `Fast` (Owner decision 2026-12-11), `quality: "full"` -> `Quality`,
+        //    `quality: "draft"` -> `Aggressive`, explicit `profile` overrides, Orbit routes cleanly!
+        let h3_meta = HostPrepareMeta {
+            application: "h3:app",
+            variant_name: "minimax-h3-fl2va",
+            block_count: 50,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let h3_t2va = host
+            .prepare_request(
+                "minimax-h3",
+                "generate",
+                &json!({"prompt": "lantern drifting over harbor", "duration_s": 5}),
+                &h3_meta,
+            )
+            .expect("minimax-h3 T2VA prepare_request must succeed");
+        assert_eq!(h3_t2va.profile, InferenceProfile::Fast);
+        assert!(h3_t2va.pre_encode_query.is_some());
+        assert_eq!(
+            h3_t2va.invocation.variant_override.as_deref(),
+            Some("minimax-h3-fl2va")
+        );
+
+        let h3_full = host
+            .prepare_request(
+                "minimax-h3",
+                "generate",
+                &json!({"prompt": "lantern drifting over harbor", "quality": "full"}),
+                &h3_meta,
+            )
+            .unwrap();
+        assert_eq!(h3_full.profile, InferenceProfile::Quality);
+
+        let h3_override = host
+            .prepare_request(
+                "minimax-h3",
+                "generate",
+                &json!({"prompt": "lantern", "quality": "full", "profile": "aggressive"}),
+                &h3_meta,
+            )
+            .unwrap();
+        assert_eq!(h3_override.profile, InferenceProfile::Aggressive);
+
+        let orbit_meta = HostPrepareMeta {
+            application: "orbit:app",
+            variant_name: "minimax-h3-fl2va",
+            block_count: 50,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let orbit_prep = host
+            .prepare_request(
+                "minimax-h3",
+                "generate",
+                &json!({"image": {"asset": "img-0"}, "instructions": "smooth 360 orbit"}),
+                &orbit_meta,
+            )
+            .expect("orbit prepare_request via minimax-h3 plugin must succeed");
+        assert_eq!(orbit_prep.entrypoint, "orbit");
+        assert!(orbit_prep.pre_encode_query.is_none());
+        assert_eq!(
+            orbit_prep.invocation.variant_override.as_deref(),
+            Some("minimax-h3-ref2va")
+        );
+
+        // 3. MiniMax-H3-Image & P-H3-Image consume `edit_frame`, default to `Quality`, refuse `keep_unchanged`.
+        let mh3_meta = HostPrepareMeta {
+            application: "minimax_h3_image:app",
+            variant_name: "minimax-h3-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mh3_prep = host
+            .prepare_request(
+                "minimax-h3-image",
+                "generate",
+                &json!({
+                    "prompt": "editorial fashion studio shot",
+                    "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.6}
+                }),
+                &mh3_meta,
+            )
+            .expect("minimax-h3-image prepare_request with edit_frame must succeed");
+        assert_eq!(mh3_prep.profile, InferenceProfile::Quality);
+        assert!(!mh3_prep.adjustments.iter().any(|a| a["field"] == "edit_frame"));
+        assert!(
+            host.prepare_request(
+                "minimax-h3-image",
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &mh3_meta,
+            )
+            .is_err()
+        );
+
+        let ph3_meta = HostPrepareMeta {
+            application: "p_h3_image:app",
+            variant_name: "p-h3-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let ph3_prep = host
+            .prepare_request(
+                "p-h3-image",
+                "generate",
+                &json!({
+                    "prompt": "sunlit botanical garden",
+                    "edit_frame": {"x": 0.0, "y": 0.0, "w": 0.8, "h": 0.8}
+                }),
+                &ph3_meta,
+            )
+            .expect("p-h3-image prepare_request with edit_frame must succeed");
+        assert_eq!(ph3_prep.profile, InferenceProfile::Quality);
+        assert!(!ph3_prep.adjustments.iter().any(|a| a["field"] == "edit_frame"));
+        let ph3_q = ph3_prep
+            .pre_encode_query
+            .as_ref()
+            .expect("p-h3-image T2I pre_encode_query must be populated");
+        assert!(ph3_q.include_final_norm, "p-h3-image must preserve include_final_norm=true");
+        assert_eq!(ph3_q.layers, vec![12, 18, 24, 30]);
+        assert!(
+            host.prepare_request(
+                "p-h3-image",
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &ph3_meta,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn default_builtin_routes_wave4_unet_vision_upscalers_and_orbit_and_validates_manifests() {
         let host = PluginHost::default_builtin();
 
@@ -2921,7 +3551,7 @@ mod tests {
         // Cross-package workflow `orbit` MUST NOT hijack `minimax-h3`!
         assert!(matches!(
             host.resolve_route("minimax-h3"),
-            Some(DispatchRoute::LegacyFamily(ModelFamily::MinimaxH3))
+            Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == "_/minimax-h3"
         ));
 
         // 2. Validate every real built-in `cozy.package/1` manifest from `api::builtins`.
@@ -3070,5 +3700,207 @@ mod tests {
             host.resolve_prepared_inputs("orbit", &mut orbit_call, &BTreeMap::new()),
             Err(ResolvePreparedError::NotStaged(_))
         ));
+    }
+
+    #[test]
+    fn h3_llm_devices_disjoint_overlap_gate() {
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("", 0));
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("   ", 0));
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("cuda:0", 0));
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("cuda", 0));
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("0", 0));
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("cuda:1,cuda:0", 0));
+        assert!(!llm_devices_disjoint_from_cuda_ordinal("unknown", 0));
+
+        assert!(llm_devices_disjoint_from_cuda_ordinal("cpu", 0));
+        assert!(llm_devices_disjoint_from_cuda_ordinal("metal", 0));
+        assert!(llm_devices_disjoint_from_cuda_ordinal("metal:0", 0));
+        assert!(llm_devices_disjoint_from_cuda_ordinal("cuda:1", 0));
+        assert!(llm_devices_disjoint_from_cuda_ordinal("cuda", 1));
+        assert!(llm_devices_disjoint_from_cuda_ordinal("cuda:1,cuda:2", 0));
+        assert!(llm_devices_disjoint_from_cuda_ordinal("1", 0));
+    }
+
+    #[test]
+    fn ph3_32gb_te_coresidency_and_reclaim_policy() {
+        let mib = 1024u64 * 1024;
+        let gib = 1024 * mib;
+
+        // Co-residency on 32 GB RTX 5090 (`32_607 MiB`): P-H3-Image (19 GiB DiT + 1.1 GiB VAE +
+        // 0.2 GiB activations = 20.3 GiB) + Qwen3-VL-4B (4.6 GiB weights / 6.5 GiB live NVML)
+        // MUST stay co-resident on 32 GB even with 1.3 GiB live free, and MUST reclaim on 24 GB!
+        let total_5090 = 32_607 * mib;
+        let total_4090 = 24 * gib;
+        let ph3_verified_peak = 20_787 * mib; // ~20.3 GiB (19 GiB DiT + 1.1 GiB VAE + 0.2 GiB act)
+        let ph3_weights = 20_582 * mib; // ~20.1 GiB
+        let post_te_5090 =
+            crate::server::post_te_required_headroom_bytes(ph3_verified_peak, ph3_weights, total_5090);
+        assert!(
+            post_te_5090 <= ph3_verified_peak + gib,
+            "post-TE headroom must use lean <= 1 GiB margin, got {} MiB",
+            post_te_5090 / mib
+        );
+        let te_4b_weights = 4_710 * mib; // 4.6 GiB
+        let te_4b_nvml = 6_656 * mib; // 6.5 GiB including KV/compute/ctx
+        assert!(
+            !crate::llm_client::should_reclaim_te_after_encode(
+                post_te_5090,
+                te_4b_weights,
+                total_5090,
+                Some(3_500 * mib),
+                ph3_weights,
+            ),
+            "P-H3-Image (19 GB) + Qwen3-VL-4B (4.6 GB) MUST stay co-resident on 32 GB RTX 5090"
+        );
+        assert!(
+            !crate::llm_client::should_reclaim_te_after_encode(
+                post_te_5090,
+                te_4b_nvml,
+                total_5090,
+                Some(1_331 * mib),
+                ph3_verified_peak,
+            ),
+            "P-H3-Image + Qwen3-VL-4B (6.5 GiB NVML) MUST stay co-resident on 32 GB even at 1.3 GiB live free"
+        );
+        let post_te_4090 =
+            crate::server::post_te_required_headroom_bytes(ph3_verified_peak, ph3_weights, total_4090);
+        assert!(
+            crate::llm_client::should_reclaim_te_after_encode(
+                post_te_4090,
+                te_4b_weights,
+                total_4090,
+                Some(1_500 * mib),
+                ph3_weights,
+            ),
+            "P-H3-Image (20.3 GiB) + Qwen3-VL-4B (4.6 GiB) MUST reclaim TE on tight 24 GB RTX 4090"
+        );
+
+        // `should_preserve_matching_te`: cold invoke MUST NOT preserve TE when `te_vram == 0`
+        // (unknown footprint), MUST preserve on 32 GB when authoritative TE + model fits, and
+        // MUST reclaim on 24 GB cold when TE + model does not fit!
+        assert!(
+            !crate::server::should_preserve_matching_te(true, false, post_te_5090, 0, total_5090),
+            "cold invoke with te_vram == 0 must not blindly preserve TE"
+        );
+        assert!(
+            crate::server::should_preserve_matching_te(
+                true,
+                false,
+                post_te_5090,
+                te_4b_nvml,
+                total_5090
+            ),
+            "cold invoke on 32 GB must preserve matching Qwen3-VL-4B when model + TE fits"
+        );
+        assert!(
+            !crate::server::should_preserve_matching_te(
+                true,
+                false,
+                post_te_4090,
+                te_4b_weights,
+                total_4090
+            ),
+            "cold invoke on 24 GB must not preserve matching TE when model + TE exceeds usable VRAM"
+        );
+        assert!(
+            !crate::server::should_preserve_matching_te(
+                false,
+                true,
+                post_te_5090,
+                te_4b_weights,
+                total_5090
+            ),
+            "non-matching TE must never be preserved"
+        );
+        assert!(
+            crate::server::should_preserve_matching_te(true, true, post_te_5090, 0, total_5090),
+            "warm GPU-resident incoming model may preserve matching TE until post-TE reclaim check"
+        );
+    }
+
+    #[test]
+    fn ph3_image_transformer_lora_slots_extract_key_and_load_cleanly() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let d = 8usize;
+        let r = 2usize;
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
+        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
+        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
+
+        let make_ck = |comp: Component| {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let r_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r_ref.sha256).unwrap())
+        };
+
+        let base_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("h3", "1", "MinimaxH3Transformer"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "transformer_blocks.0.attn.to_q.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+        let lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("h3.lora", "1", "PH3StyleLora"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        let slots = crate::lora_slots::extract_transformer_lora_slots(
+            &base_ck,
+            [("generate.models.style_lora", &lora_ck)],
+        );
+        assert_eq!(slots.len(), 1);
+        let keys = crate::lora_slots::transformer_adapter_keys(&slots);
+        assert_eq!(keys.len(), 1);
+        assert_ne!(keys, crate::lora_slots::transformer_adapter_keys(&[]));
+
+        let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", &slots).unwrap();
+        assert_eq!(lora_set.len(), 1);
+        assert!(!lora_set.is_empty());
     }
 }

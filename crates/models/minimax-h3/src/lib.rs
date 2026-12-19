@@ -31,6 +31,7 @@
 
 pub mod adaln_table;
 pub mod audio_vae;
+pub mod checkpoints;
 pub mod continuation;
 pub mod image_h3;
 pub mod mux;
@@ -39,6 +40,12 @@ pub mod p_h3_image;
 pub mod pdd;
 pub mod plates;
 pub mod plugin;
+pub mod plugin_image;
+pub mod plugin_p_h3;
+pub mod plugin_video_exec;
+pub mod plugin_video_req;
+#[cfg(test)]
+mod plugin_video_tests;
 pub mod ref2va;
 pub mod regenerate;
 pub mod runner;
@@ -53,6 +60,19 @@ pub use plugin::{
     TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_V_STEP0, TAP_V_STEP4_SPARSE, TAP_VIDEO_FRAMES,
     build_h3_dry_run_tape, build_h3_graph_key, build_ref_segments_from_entries,
     build_ref_segments_from_geometry, build_ref_segments_from_plan, h3_default_workspace_resolver,
+};
+pub use plugin_image::{
+    MinimaxH3ImageInputs, MinimaxH3ImagePlugin, MinimaxH3ImageSession,
+    NormalizedMinimaxH3ImageRequest,
+};
+pub use plugin_p_h3::{
+    NormalizedPH3ImageRequest, PH3ImageGenerateInputs, PH3ImagePlugin, PH3ImageSession,
+    PH3ImageUpscaleInputs,
+};
+pub use plugin_video_exec::{MinimaxH3Checkpoints, MinimaxH3FollowerSession, MinimaxH3Session};
+pub use plugin_video_req::{
+    H3LoraRequest, H3ReferenceInput, MediaSource, MinimaxH3PreparedRequest, MinimaxH3Request,
+    MinimaxH3UpscaleRequest, OrbitRequest,
 };
 
 pub use continuation::{

@@ -1,0 +1,830 @@
+//! Migrated MiniMax-H3 video/upscale/orbit unit tests preserving 100% of original invariants
+//! from deleted `crates/cozy-runtime/src/minimax_h3_app.rs` (`cr-408` Wave 3C, Rule #5).
+
+#![forbid(unsafe_code)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+use serde_json::{Value, json};
+use strassen::adapter::{AttentionBackend, InferenceProfile};
+use strassen::SmArch;
+use strassen_model::{ErasedModelPlugin, ModelPlugin, PrepareMeta, WeightSlots};
+use tensorfs::format::{
+    Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+    Tensor as TfTensor,
+};
+use tensorfs::sha256::digest as sha256_digest;
+use tensorfs::store::{Checkpoint, Store};
+
+use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey, h3_trunk_need_set};
+use crate::plates::{H3AdapterKind, PlateMode};
+use crate::plugin::MinimaxH3Plugin;
+use crate::plugin_video_exec::{
+    BoundH3Plate, build_h3_adapter_stack, build_h3_adapter_stack_for_trunk,
+    minimax_h3_adapter_keys, resolve_upscale_draft_hw,
+};
+use crate::plugin_video_req::{
+    H3LoraRequest, MediaSource, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
+};
+use crate::ref2va::RefKind;
+use crate::regenerate::{Regenerate2kPlan, RegeneratePreset, RegenerateResolution};
+use crate::{MinimaxH3Variant, frames_for_duration};
+
+fn make_staged(entries: &[(&str, MediaKind, &str)]) -> StagedInputs {
+    let mut s = StagedInputs::new();
+    for &(id, kind, path) in entries {
+        s.insert(ResolvedStagedMedia::from_path(id, kind, PathBuf::from(path)));
+    }
+    s
+}
+
+fn build_tiny_plate_lora_safetensors(dim: usize, rank: usize, scale_val: f32) -> Vec<u8> {
+    let a_vals: Vec<f32> = (0..rank * dim)
+        .map(|i| (((i % 7) as f32) - 3.0) * scale_val)
+        .collect();
+    let b_vals: Vec<f32> = (0..dim * rank)
+        .map(|i| (((i % 5) as f32) - 2.0) * scale_val)
+        .collect();
+    let alpha_val = [rank as f32];
+
+    let mut a_bytes = Vec::with_capacity(a_vals.len() * 4);
+    for v in a_vals {
+        a_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut b_bytes = Vec::with_capacity(b_vals.len() * 4);
+    for v in b_vals {
+        b_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut alpha_bytes = Vec::with_capacity(4);
+    for v in alpha_val {
+        alpha_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let o0 = 0usize;
+    let o1 = o0 + a_bytes.len();
+    let o2 = o1 + b_bytes.len();
+    let o3 = o2 + alpha_bytes.len();
+
+    let header = json!({
+        "transformer_blocks.0.attn.to_q.lora_A.weight": {
+            "dtype": "F32",
+            "shape": [rank, dim],
+            "data_offsets": [o0, o1]
+        },
+        "transformer_blocks.0.attn.to_q.lora_B.weight": {
+            "dtype": "F32",
+            "shape": [dim, rank],
+            "data_offsets": [o1, o2]
+        },
+        "transformer_blocks.0.attn.to_q.alpha": {
+            "dtype": "F32",
+            "shape": [1],
+            "data_offsets": [o2, o3]
+        }
+    });
+    let header_bytes = serde_json::to_vec(&header).unwrap();
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + o3);
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&a_bytes);
+    out.extend_from_slice(&b_bytes);
+    out.extend_from_slice(&alpha_bytes);
+    out
+}
+
+fn tiny_h3_plate_checkpoints(dir: &Path, dim: usize) -> (Checkpoint, Checkpoint) {
+    let store = Store::open(dir).unwrap();
+    let mut bytes = Vec::new();
+    let mut tensor = |key: &str, rows: usize, cols: usize, period: usize| {
+        let offset = bytes
+            .len()
+            .next_multiple_of(tensorfs::format::ALIGN as usize);
+        bytes.resize(offset, 0);
+        for i in 0..rows * cols {
+            let val = ((i % period) as f32 - (period / 2) as f32) * 0.5;
+            bytes.extend_from_slice(&((val.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        TfTensor {
+            key: format!("transformer_blocks.0.attn.to_q.{key}"),
+            dtype: TfDtype::BF16,
+            shape: vec![rows as u64, cols as u64],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: offset as u64,
+                length: (2 * rows * cols) as u64,
+            }),
+        }
+    };
+    let target = tensor("weight", dim, dim, 1);
+    let a = tensor("lora_A.weight", 4, dim, 7);
+    let b = tensor("lora_B.weight", dim, 4, 5);
+    let obj = store.put_bytes(&bytes).unwrap();
+    let checkpoint = |name: &str, config, tensors| {
+        let component = Component {
+            name: name.to_owned(),
+            class: ClassRef::new("", "", ""),
+            config,
+            tensors,
+            ..Default::default()
+        };
+        let header =
+            Header::new(vec![obj.clone()], None, vec![component], Metadata::new()).unwrap();
+        let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        store.checkpoint_by_digest(&id.sha256).unwrap()
+    };
+    let mut config = Config::new();
+    config.insert("lora_alpha".into(), json!(4));
+    config.insert("r".into(), json!(4));
+    (
+        checkpoint("transformer_ref", Config::new(), vec![target]),
+        checkpoint("transformer", config, vec![a, b]),
+    )
+}
+
+#[test]
+fn parse_minimax_h3_request_all_modes_and_audio_only_refusal() {
+    let empty_inputs = StagedInputs::new();
+
+    // 1. T2VA default canvas (1344x768, 5s -> 124 aligned frames), turbo=true default (8 steps).
+    let t2va = MinimaxH3Request::from_payload(
+        &json!({ "prompt": "a quiet mountain lake at dusk" }),
+        "generate",
+        &empty_inputs,
+    )
+    .unwrap();
+    assert_eq!((t2va.width, t2va.height), (1344, 768));
+    assert_eq!(t2va.num_frames, frames_for_duration(5).unwrap());
+    assert_eq!(t2va.steps, 8);
+    assert!(t2va.turbo);
+    assert_eq!(t2va.qwen3vl_mode_str(), "t2va");
+    assert_eq!(t2va.target_trunk(), MinimaxH3Variant::Fl2va);
+
+    let t2va_full = MinimaxH3Request::from_payload(
+        &json!({ "prompt": "a quiet mountain lake at dusk", "turbo": false }),
+        "generate",
+        &empty_inputs,
+    )
+    .unwrap();
+    assert!(!t2va_full.turbo);
+    assert_eq!(t2va_full.steps, 30);
+
+    // 2. Ref2VA (image + video + audio refs).
+    let ref2va = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "the character from <Picture 1> sings in <Video 1>",
+            "image_references": ["image_references.0"],
+            "video_references": [{"file": "video_references.0", "has_audio": true}],
+            "audio_references": ["audio_references.0"],
+            "aspect_ratio": "1:1",
+            "duration_s": 3,
+            "seed": 99
+        }),
+        "generate",
+        &empty_inputs,
+    )
+    .unwrap();
+    assert_eq!(ref2va.references.len(), 3);
+    assert_eq!(ref2va.references[0].kind, RefKind::Image);
+    assert_eq!(ref2va.references[1].kind, RefKind::Video);
+    assert_eq!(ref2va.references[2].kind, RefKind::Audio);
+    assert_eq!((ref2va.width, ref2va.height), (768, 768));
+    assert_eq!(ref2va.qwen3vl_mode_str(), "ref2va");
+    assert_eq!(ref2va.target_trunk(), MinimaxH3Variant::Ref2va);
+
+    // 3. All 5 plate edit modes with exact-case trigger injection & guide_video requirement.
+    let plate_cases = [
+        ("character_swap", PlateMode::CharacterSwap),
+        ("head_swap", PlateMode::HeadSwap),
+        ("style_transfer", PlateMode::StyleTransfer),
+        ("vfx_edit", PlateMode::VfxEdit),
+        ("motion_transfer", PlateMode::MotionTransfer),
+    ];
+    for (name, expected_mode) in plate_cases {
+        let missing = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "edit scene", "plate": name }),
+            "edit",
+            &empty_inputs,
+        );
+        assert!(missing.is_err(), "plate {name} without guide_video must fail");
+
+        let req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "replace protagonist with <Picture 1>",
+                "edit_mode": name,
+                "guide_video": "/tmp/plate.mp4",
+                "images": ["/tmp/char.png"]
+            }),
+            "edit",
+            &empty_inputs,
+        )
+        .unwrap();
+        assert_eq!(req.plate, Some(expected_mode));
+        let expected_trigger = expected_mode.spec().trigger;
+        assert!(
+            req.effective_prompt.contains(&expected_trigger),
+            "plate {name} missing exact-case trigger {expected_trigger:?}"
+        );
+        assert!(!expected_mode.spec().qwen_sees_plate);
+        assert_eq!(req.target_trunk(), MinimaxH3Variant::Ref2va);
+    }
+
+    // 4. AVContext v3 continuation + retake + PDD-8 Turbo (request JSON `loras` ignored).
+    let cont_retake = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "continue tracking shot",
+            "av_context": { "file": "av_context", "carry_frames": 39, "carry_audio": true },
+            "retake": [1.5, 3.5],
+            "source_video": "source_video",
+            "turbo": true,
+            "loras": [{"name": "film-grain", "path": "/etc/passwd", "strength": 0.75}]
+        }),
+        "generate_turbo",
+        &empty_inputs,
+    )
+    .unwrap();
+    assert!(cont_retake.turbo);
+    assert_eq!(cont_retake.steps, 8);
+    assert_eq!(cont_retake.continuation.as_ref().unwrap().carry_frames, 39);
+    assert_eq!(cont_retake.retake.as_ref().unwrap().start_s, 1.5);
+    assert_eq!(cont_retake.retake.as_ref().unwrap().end_s, 3.5);
+    assert!(cont_retake.loras.is_empty());
+
+    // 5. Audio-only Ref2VA MUST be refused loudly.
+    let audio_only = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "only audio ref",
+            "audio_references": ["/tmp/song.wav"]
+        }),
+        "generate",
+        &empty_inputs,
+    );
+    assert!(audio_only.is_err());
+    assert!(audio_only.unwrap_err().contains("audio-only"));
+}
+
+#[test]
+fn h3_duplicate_plate_adapter_refused_and_legacy_generate_edit_mode_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let dim = 16usize;
+    let (primary, plate_ck) = tiny_h3_plate_checkpoints(dir.path(), dim);
+    let local_plate = dir.path().join("local-plate.safetensors");
+    std::fs::write(&local_plate, build_tiny_plate_lora_safetensors(dim, 4, 0.5)).unwrap();
+
+    let plate = BoundH3Plate {
+        mode: PlateMode::MotionTransfer,
+        checkpoint: &plate_ck,
+        primary: &primary,
+    };
+
+    let mut dup_req = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "follow",
+            "plate": "guide.mp4",
+            "edit": "motion_transfer",
+            "turbo": false
+        }),
+        "edit",
+        &StagedInputs::new(),
+    )
+    .unwrap();
+    dup_req.loras.push(H3LoraRequest {
+        name: "local-plate".into(),
+        path: Some(local_plate.clone()),
+        model_ref: None,
+        strength: 1.0,
+        kind: H3AdapterKind::Plate(PlateMode::MotionTransfer),
+    });
+    let err = build_h3_adapter_stack_for_trunk(
+        &dup_req,
+        dup_req.target_trunk(),
+        None,
+        None,
+        None,
+        None,
+        Some(plate),
+    )
+    .err()
+    .expect("duplicate plate adapter must be refused");
+    assert!(err.to_string().contains("duplicate H3 edit adapter"));
+
+    // Legacy `generate` + `edit_mode` with internally attached plate adapter remains supported.
+    let mut legacy_req = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "follow",
+            "edit_mode": "motion_transfer",
+            "guide_video": "guide.mp4",
+            "turbo": false
+        }),
+        "generate",
+        &StagedInputs::new(),
+    )
+    .unwrap();
+    legacy_req.loras.push(H3LoraRequest {
+        name: "local-plate".into(),
+        path: Some(local_plate),
+        model_ref: None,
+        strength: 1.0,
+        kind: H3AdapterKind::Plate(PlateMode::MotionTransfer),
+    });
+    let built = build_h3_adapter_stack(&legacy_req, None, None).unwrap();
+    assert_eq!(built.applied_names, ["local-plate"]);
+    assert_eq!(built.lora_set.as_deref().unwrap().adapters().len(), 1);
+}
+
+#[test]
+fn minimax_h3_adapter_keys_distinguish_plate_and_turbo_transitions() {
+    let empty = StagedInputs::new();
+    let mk_req = |payload: Value, ep: &str| {
+        MinimaxH3Request::from_payload(&payload, ep, &empty).unwrap()
+    };
+    let req_turbo = mk_req(json!({ "prompt": "scene", "turbo": true }), "generate");
+    let req_turbo_motion = mk_req(
+        json!({
+            "prompt": "scene",
+            "plate": "guide.mp4",
+            "edit": "motion_transfer",
+            "turbo": true
+        }),
+        "edit",
+    );
+    let req_turbo_style = mk_req(
+        json!({
+            "prompt": "scene",
+            "plate": "guide.mp4",
+            "edit": "style_transfer",
+            "turbo": true
+        }),
+        "edit",
+    );
+    let req_base_motion = mk_req(
+        json!({
+            "prompt": "scene",
+            "plate": "guide.mp4",
+            "edit": "motion_transfer",
+            "turbo": false
+        }),
+        "edit",
+    );
+
+    let k_turbo_0 = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        None,
+        &req_turbo,
+    );
+    let k_turbo_motion = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        Some("motion-sha-1"),
+        &req_turbo_motion,
+    );
+    let k_turbo_style = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        Some("style-sha-1"),
+        &req_turbo_style,
+    );
+    let k_base_motion = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        Some("motion-sha-1"),
+        &req_base_motion,
+    );
+    let k_turbo_1 = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        None,
+        &req_turbo,
+    );
+
+    assert_ne!(k_turbo_0, k_turbo_motion);
+    assert_ne!(k_turbo_motion, k_turbo_style);
+    assert_ne!(k_turbo_style, k_base_motion);
+    assert_ne!(k_base_motion, k_turbo_1);
+    assert_eq!(k_turbo_0, k_turbo_1);
+
+    let k_turbo_motion_v2 = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        Some("motion-sha-2"),
+        &req_turbo_motion,
+    );
+    assert_ne!(k_turbo_motion, k_turbo_motion_v2);
+
+    let mut req_with_user = req_turbo_motion.clone();
+    req_with_user.loras.push(H3LoraRequest {
+        name: "user-style".into(),
+        path: None,
+        model_ref: Some("cozy/user@1.0".into()),
+        strength: 0.5,
+        kind: H3AdapterKind::User,
+    });
+    let k_stack = minimax_h3_adapter_keys(
+        MinimaxH3Variant::Ref2va,
+        Some("pdd8-sha"),
+        None,
+        Some("motion-sha-1"),
+        &req_with_user,
+    );
+    assert_eq!(k_stack.len(), 3);
+    assert_eq!(k_stack[0].kind, "pdd8_overlay");
+    assert_eq!(k_stack[1].kind, "plate_lora");
+    assert_eq!(k_stack[1].name, "motion_transfer");
+    assert_eq!(k_stack[2].name, "user-style");
+}
+
+#[test]
+fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
+    // Upscale draft sizing keeps resizer hops <= 4x.
+    let draft_1440 = resolve_upscale_draft_hw(272, 480, RegenerateResolution::R1440p);
+    assert_eq!(draft_1440, (768, 1344));
+    let plan_1440 = Regenerate2kPlan::build(
+        7,
+        draft_1440,
+        RegenerateResolution::R1440p,
+        0.7,
+        RegeneratePreset::Standard,
+    )
+    .unwrap();
+    assert_eq!(plan_1440.computed_hw, (1440, 2560));
+    assert_eq!(plan_1440.upscale_passes_latent_hw, vec![(90, 160)]);
+    assert_eq!(
+        resolve_upscale_draft_hw(480, 272, RegenerateResolution::R1440p),
+        (1344, 768)
+    );
+    assert_eq!(
+        resolve_upscale_draft_hw(64, 64, RegenerateResolution::R768p),
+        (64, 64)
+    );
+
+    // Owner decision (2026-12-11): default profile is Fast (4+4 Sol on Turbo, 10+20 on Regular).
+    let inputs = StagedInputs::new();
+    let default_req =
+        MinimaxH3Request::from_payload(&json!({"prompt": "cinematic neon"}), "generate", &inputs)
+            .unwrap();
+    assert_eq!(default_req.profile, InferenceProfile::Fast);
+    let pol_4090 = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
+    assert_eq!(pol_4090.backend, AttentionBackend::BlockSparseInt8Mma);
+    assert_eq!(pol_4090.dense_first_steps, 4);
+
+    let full_req = MinimaxH3Request::from_payload(
+        &json!({"prompt": "cinematic neon", "quality": "full"}),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(full_req.profile, InferenceProfile::Quality);
+    let draft_req = MinimaxH3Request::from_payload(
+        &json!({"prompt": "cinematic neon", "quality": "draft"}),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(draft_req.profile, InferenceProfile::Aggressive);
+
+    let up_def = MinimaxH3UpscaleRequest::from_payload(
+        &json!({"video": "vid0", "prompt": "neon"}),
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(up_def.profile, InferenceProfile::Fast);
+    assert_eq!(
+        up_def.resolve_attention_policy(SmArch::Sm120).unwrap().dense_first_steps,
+        1
+    );
+
+    // Retired backends refused loudly.
+    for retired in [
+        "flash-attn3-fp8",
+        "sageattention-fp16pv",
+        "flashinfer-bf16-fp8",
+        "sol-bf16-pv",
+    ] {
+        let err = MinimaxH3Request::from_payload(
+            &json!({"prompt": "neon", "attention_backend": retired}),
+            "generate",
+            &inputs,
+        )
+        .expect_err("retired attention_backend must fail loudly");
+        assert!(err.contains("retired"), "expected retired error for {retired}: {err}");
+    }
+
+    // Beats + aspect ratio not transposed + explicit steps disables turbo.
+    let req_9_16 = MinimaxH3Request::from_payload(
+        &json!({
+            "summary": {"text": "Neon rain in Tokyo"},
+            "beats": [
+                {"duration": 4, "description": {"text": "Wide shot of wet crosswalk"}},
+                {"duration": 3, "description": {"text": "Close-up of ripples in a puddle"}}
+            ],
+            "aspect_ratio": "9:16"
+        }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!((req_9_16.width, req_9_16.height), (768, 1344));
+    assert_eq!(req_9_16.duration_s, 7);
+    assert!(req_9_16.prompt.contains("summary:\nNeon rain in Tokyo"));
+    assert!(req_9_16.prompt.contains("[Shot 1] Wide shot of wet crosswalk"));
+    assert!(req_9_16.prompt.contains("At 00:04.000, Close-up of ripples in a puddle"));
+
+    let explicit_steps = MinimaxH3Request::from_payload(
+        &json!({ "prompt": "misty cedar ridge", "turbo": true, "steps": 50 }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert!(!explicit_steps.turbo);
+    assert_eq!(explicit_steps.steps, 50);
+
+    // Video edit role classifies as anchor video plate and excludes from Qwen refs.
+    let staged_edit = make_staged(&[
+        ("summary.references.0.file", MediaKind::Video, "/spool/plate.mp4"),
+        ("summary.references.1.file", MediaKind::Image, "/spool/hero.png"),
+    ]);
+    let edit_role_req = MinimaxH3Request::from_payload(
+        &json!({
+            "summary": {
+                "text": "Turn <clip> into twilight with <hero>",
+                "references": [
+                    { "key": "clip", "type": "video", "file": "summary.references.0.file", "role": "edit" },
+                    { "key": "hero", "type": "image", "file": "summary.references.1.file", "role": "reference" }
+                ]
+            },
+            "duration": 5.0
+        }),
+        "generate",
+        &staged_edit,
+    )
+    .unwrap();
+    assert_eq!(
+        edit_role_req.guide_video,
+        Some(MediaSource::Staged(PathBuf::from("/spool/plate.mp4")))
+    );
+    assert_eq!(edit_role_req.references.len(), 1);
+    assert_eq!(edit_role_req.references[0].kind, RefKind::Image);
+
+    // Pickup with cached latents + decoder attention pin.
+    let staged_pickup = make_staged(&[
+        ("pickup.take.file", MediaKind::Video, "/spool/prev.mp4"),
+        ("pickup.take.latents", MediaKind::Image, "/spool/prev_ctx.safetensors"),
+    ]);
+    let pickup_req = MinimaxH3Request::from_payload(
+        &json!({
+            "summary": "The runner leaps across the rooftop",
+            "pickup": {
+                "take": {
+                    "file": "pickup.take.file",
+                    "latents": "pickup.take.latents",
+                    "own": true
+                },
+                "out_frame": 124,
+                "beats_from": 5.0
+            },
+            "carried_frames": 39,
+            "attention_backend": "int8-mma"
+        }),
+        "generate",
+        &staged_pickup,
+    )
+    .unwrap();
+    assert_eq!(pickup_req.target_trunk(), MinimaxH3Variant::Ref2va);
+    assert!(pickup_req.continuation.is_some());
+    assert_eq!(
+        pickup_req
+            .resolve_decoder_attention_policy(SmArch::Sm120)
+            .unwrap()
+            .backend,
+        AttentionBackend::Int8Mma
+    );
+}
+
+#[test]
+fn minimax_h3_plugin_warm_session_key_and_validate_before_load_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("store")).unwrap();
+    let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
+        let obj = store.put_bytes(tag).unwrap();
+        let comps: Vec<Component> = comp_names
+            .iter()
+            .map(|name| Component {
+                name: (*name).into(),
+                class: ClassRef::new("test", "1", "Comp"),
+                config: Config::default(),
+                tensors: vec![TfTensor {
+                    key: "w".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![1],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 2,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            })
+            .collect();
+        let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+        let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+    };
+
+    let fl2va_only = make_ckpt(b"fl2va-01", &["transformer", "vae"]);
+    let ref2va_only = make_ckpt(b"ref2va-2", &["ref2va", "vae"]);
+    let audio_ck = make_ckpt(b"audio-03", &["audio_vae"]);
+    let pdd8_ck = make_ckpt(b"pdd8--04", &["lora"]);
+    let orb360_ck = make_ckpt(b"orb36-05", &["lora"]);
+
+    let make_weights = |primary: Arc<Checkpoint>,
+                        audio_vae: Option<Arc<Checkpoint>>,
+                        pdd8: Option<Arc<Checkpoint>>,
+                        extra: &[(&str, Arc<Checkpoint>)]| {
+        let mut w = WeightSlots::new();
+        w.insert_checkpoint("primary", Arc::clone(&primary), Some("transformer".into()));
+        w.insert_checkpoint("transformer", Arc::clone(&primary), Some("transformer".into()));
+        w.insert_checkpoint("vae", primary, Some("vae".into()));
+        if let Some(a) = audio_vae {
+            w.insert_checkpoint("audio_vae", a, Some("audio_vae".into()));
+        }
+        if let Some(p) = pdd8 {
+            w.insert_checkpoint("pdd8", p, None);
+        }
+        for (k, ck) in extra {
+            w.insert_checkpoint(*k, Arc::clone(ck), None);
+        }
+        w
+    };
+
+    let plugin = MinimaxH3Plugin::new();
+    let meta = PrepareMeta::default();
+    let gen_fl2va = plugin
+        .prepare_wire("generate", json!({"prompt": "wind over alpine ridge", "turbo": true}), &meta)
+        .unwrap();
+    let gen_fl2va_no_turbo = plugin
+        .prepare_wire("generate", json!({"prompt": "wind over alpine ridge", "turbo": false}), &meta)
+        .unwrap();
+    let gen_ref2va = plugin
+        .prepare_wire(
+            "generate",
+            json!({
+                "prompt": {
+                    "text": "subject <r:hero> walking",
+                    "references": [{"kind": "image", "file": {"asset": "r1"}, "label": "hero"}]
+                },
+                "turbo": false
+            }),
+            &meta,
+        )
+        .unwrap();
+    let edit_plate = plugin
+        .prepare_wire(
+            "edit",
+            json!({
+                "prompt": "add falling cherry blossoms",
+                "edit": "vfx_edit",
+                "plate": {"asset": "v0"},
+                "turbo": false
+            }),
+            &meta,
+        )
+        .unwrap();
+    let upscale_req = plugin
+        .prepare_wire("upscale", json!({"video": {"asset": "v0"}, "resolution": "1080p"}), &meta)
+        .unwrap();
+    let orbit_req = plugin
+        .prepare_wire(
+            "orbit",
+            json!({"image": {"asset": "img0"}, "instructions": "smooth 360 orbit"}),
+            &meta,
+        )
+        .unwrap();
+
+    // P1-2a: When `audio_vae` IS bound, FL2VA `generate` and `upscale` produce identical WarmSessionKeySpec.
+    let w_audio = make_weights(
+        Arc::clone(&fl2va_only),
+        Some(Arc::clone(&audio_ck)),
+        Some(Arc::clone(&pdd8_ck)),
+        &[],
+    );
+    let k_gen_audio = ModelPlugin::warm_session_key(&plugin, &gen_fl2va, &w_audio, InferenceProfile::Fast).unwrap();
+    let k_up_audio = ModelPlugin::warm_session_key(&plugin, &upscale_req, &w_audio, InferenceProfile::Fast).unwrap();
+    assert_eq!(k_gen_audio, k_up_audio);
+    assert!(!k_gen_audio.extra_flags.contains_key("require_audio_vae"));
+
+    // P1-2b: When `audio_vae` is NOT bound, `generate` ("1") vs `upscale` ("0") disambiguate cleanly.
+    let w_no_audio = make_weights(Arc::clone(&fl2va_only), None, Some(Arc::clone(&pdd8_ck)), &[]);
+    let k_gen_no = ModelPlugin::warm_session_key(&plugin, &gen_fl2va, &w_no_audio, InferenceProfile::Fast).unwrap();
+    let k_up_no = ModelPlugin::warm_session_key(&plugin, &upscale_req, &w_no_audio, InferenceProfile::Fast).unwrap();
+    assert_ne!(k_gen_no, k_up_no);
+    assert_eq!(k_gen_no.extra_flags.get("require_audio_vae").map(String::as_str), Some("1"));
+    assert_eq!(k_up_no.extra_flags.get("require_audio_vae").map(String::as_str), Some("0"));
+
+    // P1-1: `requested_trunk` stays distinct from `effective_trunk`.
+    let k_ref_fb = ModelPlugin::warm_session_key(&plugin, &gen_ref2va, &w_audio, InferenceProfile::Fast).unwrap();
+    assert_eq!(k_ref_fb.extra_flags.get("effective_trunk").map(String::as_str), Some("Fl2va"));
+    assert_eq!(k_ref_fb.extra_flags.get("requested_trunk").map(String::as_str), Some("Ref2va"));
+
+    // P2-1: `validate_before_load` fails fast on missing pdd8, plate LoRA, orb360 LoRA, or upscale trunk.
+    let w_no_pdd8 = make_weights(Arc::clone(&fl2va_only), Some(Arc::clone(&audio_ck)), None, &[]);
+    assert!(ModelPlugin::validate_before_load(&plugin, &gen_fl2va, &w_no_pdd8).is_err());
+    assert!(ModelPlugin::validate_before_load(&plugin, &gen_fl2va_no_turbo, &w_no_pdd8).is_ok());
+    let plate_err = ModelPlugin::validate_before_load(&plugin, &edit_plate, &w_audio)
+        .expect_err("edit plate without bound adapter must fail fast");
+    assert!(plate_err.to_string().contains("vfx_edit"));
+    assert!(ModelPlugin::validate_before_load(&plugin, &orbit_req, &w_audio).is_err());
+
+    let w_orbit_ok = make_weights(
+        Arc::clone(&fl2va_only),
+        Some(Arc::clone(&audio_ck)),
+        Some(Arc::clone(&pdd8_ck)),
+        &[("orbit.models.lora", Arc::clone(&orb360_ck))],
+    );
+    assert!(ModelPlugin::validate_before_load(&plugin, &orbit_req, &w_orbit_ok).is_ok());
+
+    let w_ref2va_only = make_weights(
+        Arc::clone(&ref2va_only),
+        Some(Arc::clone(&audio_ck)),
+        Some(Arc::clone(&pdd8_ck)),
+        &[],
+    );
+    let up_err = ModelPlugin::validate_before_load(&plugin, &upscale_req, &w_ref2va_only)
+        .expect_err("upscale without FL2VA transformer must fail fast");
+    assert!(up_err.to_string().contains("transformer"));
+    assert!(ModelPlugin::validate_before_load(&plugin, &upscale_req, &w_audio).is_ok());
+
+    // Sanity check `h3_trunk_need_set` returns None when no side-file AdaLN index is present.
+    assert!(h3_trunk_need_set(&fl2va_only, "transformer").unwrap().is_none());
+    let _ = OrbitRequest::from_payload(
+        &json!({"image": {"asset": "img0"}, "instructions": "orbit"}),
+        "orbit",
+        &StagedInputs::new(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn h3_reference_memo_lru_eviction_key_sensitivity_and_non_finite_guard() {
+    let make_key = |vae: &str, width: u32, pixels: &[u8]| H3ReferenceMemoKey {
+        vae_identity: vae.to_owned(),
+        device_kind: "cuda",
+        encoder_dtype: "bf16",
+        num_frames: 1,
+        height: 64,
+        width,
+        v_channels: 24,
+        seed: 42,
+        pixels_sha256: sha256_digest(pixels),
+    };
+
+    let mut memo = H3ReferenceMemo::new(2, 32);
+    let k1 = make_key("vae_a:vae", 64, &[1, 2, 3]);
+    let k2 = make_key("vae_a:vae", 64, &[4, 5, 6]);
+    let k3 = make_key("vae_b:vae", 64, &[1, 2, 3]);
+    let k4 = make_key("vae_a:vae", 96, &[1, 2, 3]);
+
+    assert!(memo.get(&k1).is_none());
+    assert_eq!(memo.stats(), (0, 1));
+
+    // Non-finite latents must never enter the memo.
+    memo.insert(k1.clone(), [1, 24, 1, 2, 2], vec![0.0, f32::NAN, 1.0, 2.0]);
+    assert_eq!(memo.len(), 0);
+    assert_eq!(memo.total_bytes(), 0);
+
+    memo.insert(k1.clone(), [1, 24, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    memo.insert(k2.clone(), [1, 24, 1, 2, 2], vec![5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(memo.len(), 2);
+    assert_eq!(memo.total_bytes(), 32);
+
+    assert_eq!(memo.get(&k1), Some(([1, 24, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0])));
+    assert!(memo.get_if_present(&k3).is_none());
+    assert_eq!(memo.stats(), (1, 1));
+    assert!(memo.get(&k4).is_none());
+    assert_eq!(memo.stats(), (1, 2));
+
+    // Inserting k3 evicts LRU k2 while retaining MRU k1.
+    memo.insert(k3.clone(), [1, 24, 1, 2, 2], vec![9.0, 10.0, 11.0, 12.0]);
+    assert_eq!(memo.len(), 2);
+    assert_eq!(memo.total_bytes(), 32);
+    assert!(memo.get_if_present(&k2).is_none());
+    assert_eq!(
+        memo.get_if_present(&k1),
+        Some(([1, 24, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]))
+    );
+    assert_eq!(
+        memo.get_if_present(&k3),
+        Some(([1, 24, 1, 2, 2], vec![9.0, 10.0, 11.0, 12.0]))
+    );
+}

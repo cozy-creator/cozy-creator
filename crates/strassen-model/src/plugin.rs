@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cozy_plugin_spec::{InputFieldSpec, ModelInputs, ModelOutput, ModelSpec, StagedInputs};
 use serde_json::Value;
-use strassen::adapter::LoraSet;
+use strassen::adapter::{InferenceProfile, LoraSet};
 use strassen::{DenoiseGeometry, Engine};
 
 use crate::ctx::RunCtx;
@@ -133,6 +133,35 @@ impl std::fmt::Debug for PreparedInvocation {
     }
 }
 
+/// Optional warm session cache key overrides returned by [`ModelPlugin::warm_session_key`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmSessionKeySpec {
+    pub primary_sha: Option<String>,
+    pub vae_tag: Option<String>,
+    pub extra_flags: BTreeMap<String, String>,
+}
+
+impl WarmSessionKeySpec {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_primary_sha(mut self, sha: impl Into<String>) -> Self {
+        self.primary_sha = Some(sha.into());
+        self
+    }
+
+    pub fn with_vae_tag(mut self, tag: impl Into<String>) -> Self {
+        self.vae_tag = Some(tag.into());
+        self
+    }
+
+    pub fn with_flag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_flags.insert(key.into(), value.into());
+        self
+    }
+}
+
 /// Strongly-typed model execution contract implemented by every migrated model crate.
 pub trait ModelPlugin: Send + Sync {
     /// Single-source-of-truth `#[derive(ModelInputs)]` schema type for the primary entrypoint.
@@ -140,6 +169,23 @@ pub trait ModelPlugin: Send + Sync {
 
     /// Canonical static specification (`slug`, aliases, entrypoints, slots, canvas/prompting).
     fn spec(&self) -> &'static ModelSpec;
+
+    /// Supported multi-GPU parallel degrees for this plugin (defaults to `self.spec().parallel_degrees`).
+    fn parallel_degrees(&self) -> &'static [usize] {
+        self.spec().parallel_degrees
+    }
+
+    /// Default [`InferenceProfile`] used when the caller did not specify an explicit `profile`
+    /// or `attention_kernel` override (defaults to [`InferenceProfile::Quality`]).
+    fn default_profile_for_prepared(&self, _prepared: &PreparedInvocation) -> InferenceProfile {
+        InferenceProfile::Quality
+    }
+
+    /// Returns `true` when this plugin manages its own internal adapter stack (e.g. MiniMax-H3
+    /// PDD-8 / Plate / ORB360 / user LoRAs) instead of using `PluginHost`'s generic `set_loras`.
+    fn manages_own_adapters(&self) -> bool {
+        false
+    }
 
     /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint` (including any runtime/wire-only
     /// compatibility fields flattened onto the plugin's `#[derive(ModelInputs)]` contract).
@@ -159,6 +205,25 @@ pub trait ModelPlugin: Send + Sync {
     /// Execute one validated primary-entrypoint invocation against `ctx`.
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput>;
 
+    /// Fast pre-load validation hook executed BEFORE warm cache lookup or GPU weight allocation.
+    fn validate_before_load(
+        &self,
+        _prepared: &PreparedInvocation,
+        _weights: &WeightSlots,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional warm cache key specification overriding primary SHA, VAE tag, or extra flags.
+    fn warm_session_key(
+        &self,
+        _prepared: &PreparedInvocation,
+        _weights: &WeightSlots,
+        _profile: InferenceProfile,
+    ) -> Option<WarmSessionKeySpec> {
+        None
+    }
+
     /// Construct a resident warm [`ModelSession`] for reuse across invokes on the same device &
     /// checkpoint set. Stateless plugins inherit the default [`StatelessSession`].
     fn load_session(
@@ -167,6 +232,16 @@ pub trait ModelPlugin: Send + Sync {
         _weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
         Ok(Box::new(StatelessSession::new(engine)))
+    }
+
+    /// Construct a resident warm [`ModelSession`] with access to the resolved [`WarmSessionKeySpec`].
+    fn load_session_for(
+        &self,
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        _key: Option<&WarmSessionKeySpec>,
+    ) -> Result<Box<dyn ModelSession>> {
+        self.load_session(engine, weights)
     }
 
     /// Validate and prepare a wire payload for `entrypoint` before staged files arrive.
@@ -245,6 +320,15 @@ pub trait ErasedModelPlugin: Send + Sync {
     /// Static model specification.
     fn plugin_spec(&self) -> &'static ModelSpec;
 
+    /// Supported multi-GPU parallel degrees.
+    fn parallel_degrees(&self) -> &'static [usize];
+
+    /// Default inference profile for a prepared invocation when caller did not override `profile`.
+    fn default_profile_for_prepared(&self, prepared: &PreparedInvocation) -> InferenceProfile;
+
+    /// Whether this plugin manages its own adapter stack internally.
+    fn manages_own_adapters(&self) -> bool;
+
     /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint`.
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]>;
 
@@ -253,11 +337,34 @@ pub trait ErasedModelPlugin: Send + Sync {
         &[]
     }
 
+    /// Pre-load validation executed BEFORE warm cache lookup or GPU weight allocation.
+    fn validate_before_load(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+    ) -> Result<()>;
+
+    /// Optional warm cache key override specification.
+    fn warm_session_key(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+        profile: InferenceProfile,
+    ) -> Option<WarmSessionKeySpec>;
+
     /// Construct a resident warm [`ModelSession`] from `engine` and `weights`.
     fn load_session(
         &self,
         engine: Arc<Engine>,
         weights: &WeightSlots,
+    ) -> Result<Box<dyn ModelSession>>;
+
+    /// Construct a resident warm [`ModelSession`] with access to the resolved [`WarmSessionKeySpec`].
+    fn load_session_for(
+        &self,
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        key: Option<&WarmSessionKeySpec>,
     ) -> Result<Box<dyn ModelSession>>;
 
     /// Validate and prepare a wire payload before staged inputs arrive (`PrepareRequest`).
@@ -296,6 +403,18 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         ModelPlugin::spec(self)
     }
 
+    fn parallel_degrees(&self) -> &'static [usize] {
+        ModelPlugin::parallel_degrees(self)
+    }
+
+    fn default_profile_for_prepared(&self, prepared: &PreparedInvocation) -> InferenceProfile {
+        ModelPlugin::default_profile_for_prepared(self, prepared)
+    }
+
+    fn manages_own_adapters(&self) -> bool {
+        ModelPlugin::manages_own_adapters(self)
+    }
+
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         ModelPlugin::wire_fields_for_entrypoint(self, entrypoint)
     }
@@ -304,12 +423,38 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         ModelPlugin::companion_specs(self)
     }
 
+    fn validate_before_load(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        ModelPlugin::validate_before_load(self, prepared, weights)
+    }
+
+    fn warm_session_key(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+        profile: InferenceProfile,
+    ) -> Option<WarmSessionKeySpec> {
+        ModelPlugin::warm_session_key(self, prepared, weights, profile)
+    }
+
     fn load_session(
         &self,
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
         ModelPlugin::load_session(self, engine, weights)
+    }
+
+    fn load_session_for(
+        &self,
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        key: Option<&WarmSessionKeySpec>,
+    ) -> Result<Box<dyn ModelSession>> {
+        ModelPlugin::load_session_for(self, engine, weights, key)
     }
 
     fn prepare_wire(
