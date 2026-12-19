@@ -46,6 +46,7 @@ cuda = [
     "moss-image/cuda",
     "ltx-2-5/cuda",
     "qwen-image-2/cuda",
+    "qwen-lm/cuda",
     "relayvsr/cuda",
     "sdxl/cuda",
     "steppe-h3-video/cuda",
@@ -91,6 +92,7 @@ ltx-2-5 = { path = "../models/ltx-2.5" }
 minimax-h3 = { path = "../models/minimax-h3" }
 moss-image = { path = "../models/moss-image" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
+qwen-lm = { path = "../models/qwen-lm" }
 relayvsr = { path = "../models/relayvsr" }
 sdxl = { path = "../models/sdxl" }
 steppe-h3-video = { path = "../models/steppe-h3-video" }

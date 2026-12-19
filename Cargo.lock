@@ -975,6 +975,7 @@ dependencies = [
  "moss-image",
  "platform",
  "qwen-image-2",
+ "qwen-lm",
  "relayvsr",
  "sdxl",
  "serde",

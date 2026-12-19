@@ -69,6 +69,16 @@ use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunnerKey};
 
+#[path = "native_te_adapter.rs"]
+pub mod native_te_adapter;
+
+pub use native_te_adapter::{
+    HybridTextEncoder, NativeTeCacheKey, NativeTeEligibility, NativeTeFallbackReason,
+    NativeTeSourceKind, ResolvedNativeTeSource, SharedNativeTeCache, TeParityMetrics,
+    evaluate_native_te_eligibility, is_native_te_arch_eligible, resolve_native_te_source,
+    te_parity_diff,
+};
+
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
 #[derive(Debug, Error)]
 pub enum PluginHostError {
@@ -708,11 +718,14 @@ pub fn inspect_checkpoint(
 /// Warm plugin runner wrapping any [`ModelSession`] inside `ConstructionWarmCache`.
 ///
 /// Tracks `active_adapters` so runtime LoRA hot-swaps happen in-place on the warm session with
-/// zero base-weight reload. Field declaration order is safety-critical: `step_ctx` drops BEFORE
-/// `session` (which owns `Engine`) so scratch slabs release while the CUDA context is live.
+/// zero base-weight reload. Field declaration order is safety-critical: `step_ctx` and
+/// `native_te_cache` drop BEFORE `session` (which owns `Engine`) so scratch slabs and resident
+/// in-process native TE weights release while the CUDA context is live.
 pub struct WarmPluginRunner {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     step_ctx: Option<strassen::ctx::StepCtx>,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    native_te_cache: SharedNativeTeCache,
     session: Box<dyn ModelSession>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
@@ -728,6 +741,7 @@ impl WarmPluginRunner {
     pub fn new(session: Box<dyn ModelSession>) -> Self {
         Self {
             step_ctx: None,
+            native_te_cache: SharedNativeTeCache::new(),
             session,
             active_adapters: Vec::new(),
             active_loras: LoraSet::empty_arc(),
@@ -759,6 +773,7 @@ impl WarmPluginRunner {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn demote(&mut self) {
         self.step_ctx = None;
+        self.native_te_cache.clear();
         self.session.demote();
     }
 }
@@ -1320,10 +1335,12 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 }
 
 /// Host [`VramReliever`] adapter forwarding model-plugin pre-decode / OOM VRAM relief through
-/// `cozy-runtime::media_io` (and `vram_authority`).
+/// `cozy-runtime::media_io` (and `vram_authority`), releasing resident in-process native TE
+/// weights first whenever tight VRAM headroom requires reclamation before VAE decode.
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 struct HostVramReliever<'a> {
     llm_cache: Option<&'a SharedLlmClientCache>,
+    native_te_cache: Option<&'a SharedNativeTeCache>,
 }
 
 impl VramReliever for HostVramReliever<'_> {
@@ -1332,6 +1349,20 @@ impl VramReliever for HostVramReliever<'_> {
     }
 
     fn relieve_for_decode(&self, engine: &Engine, min_free_bytes: u64, force_aggressive: bool) {
+        if let Some(te_cache) = self.native_te_cache {
+            let vram_tight = force_aggressive
+                || (min_free_bytes > 0
+                    && engine
+                        .mem_info()
+                        .is_some_and(|(used, total)| total.saturating_sub(used) < min_free_bytes));
+            if vram_tight && te_cache.clear() {
+                tracing::info!(
+                    min_free_bytes,
+                    force_aggressive,
+                    "HostVramReliever evicted cached native TE weights ahead of VAE decode"
+                );
+            }
+        }
         crate::media_io::reclaim_vram_for_vae_decode(
             engine,
             min_free_bytes,
@@ -2336,10 +2367,26 @@ impl PluginHost {
             let _incoming_engine_guard = llm_cache
                 .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&primary_engine)));
 
+            let native_te_cache = lease.native_te_cache.clone();
+            let bound_te_checkpoints: Vec<(&str, &Arc<tensorfs::store::Checkpoint>)> = bind
+                .active_slots()
+                .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
+                .collect();
             let text_encoder = llm_cfg.map(|cfg| {
-                LlmClientTextEncoder::new(cfg, llm_cache, precomputed_override, spec.title)
+                HybridTextEncoder::new(
+                    Arc::clone(&primary_engine),
+                    cfg,
+                    llm_cache,
+                    Some(&native_te_cache),
+                    precomputed_override,
+                    &bound_te_checkpoints,
+                    spec.title,
+                )
             });
-            let vram_reliever = HostVramReliever { llm_cache };
+            let vram_reliever = HostVramReliever {
+                llm_cache,
+                native_te_cache: Some(&native_te_cache),
+            };
             let work_dir = run_ctx.create_work_dir()?;
 
             let request_id = run_ctx.request_id().to_owned();

@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{add_in_place, cat, contiguous, scatter_rows_in_place, to_dtype};
@@ -214,6 +216,15 @@ impl PrefillOnlyCtx {
         if let Some(cap) = spec.early_exit_layer {
             needed_layers = needed_layers.min(cap).min(total_layers);
         }
+        for target in &target_layers {
+            if let ResolvedTarget::LayerOut(idx) = *target
+                && idx >= needed_layers
+            {
+                return Err(Error::Config(format!(
+                    "PrefillOnlyCtx requested layer l_out-{idx} exceeds early_exit_layer/needed_layers={needed_layers}"
+                )));
+            }
+        }
 
         // 1. Embed token IDs into `[1, seq_len, hidden_size]`.
         let mut h = model.embed_tokens_forward(ctx, token_ids)?;
@@ -241,17 +252,19 @@ impl PrefillOnlyCtx {
             }
         }
 
-        let mut captured: Vec<(String, Tensor)> = Vec::new();
-        if target_layers
+        let captured_embedding: Option<Tensor> = if target_layers
             .iter()
             .any(|t| matches!(t, ResolvedTarget::Embedding))
         {
-            captured.push(("embedding".into(), contiguous(ctx, &h)?));
-        }
+            Some(contiguous(ctx, &h)?)
+        } else {
+            None
+        };
 
         // 3. Run transformer layers `0..needed_layers` strictly on scratch arena (no chat KV!).
         let mut shared_kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; total_layers];
         let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
+        let mut captured_layers: BTreeMap<usize, Tensor> = BTreeMap::new();
 
         for layer_idx in 0..needed_layers {
             let layer = &model.layers[layer_idx];
@@ -291,24 +304,47 @@ impl PrefillOnlyCtx {
                 .iter()
                 .any(|t| matches!(t, ResolvedTarget::LayerOut(idx) if *idx == layer_idx))
             {
-                captured.push((format!("l_out-{layer_idx}"), contiguous(ctx, &h)?));
+                captured_layers.insert(layer_idx, contiguous(ctx, &h)?);
             }
         }
 
-        // 4. Optional pre-final-norm capture (`l_out-{last}`) and/or post-final-RMSNorm capture.
+        // 4. Assemble captured layers in EXACT requested order (preserving arbitrary positive,
+        //    negative, or descending layer orderings) plus optional pre-final-norm / final-norm.
+        let captured_final_norm: Option<Tensor> = if spec.include_final_norm
+            || target_layers
+                .iter()
+                .any(|t| matches!(t, ResolvedTarget::FinalNorm))
+        {
+            Some(crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?)
+        } else {
+            None
+        };
+
+        let mut captured: Vec<(String, Tensor)> = Vec::with_capacity(target_layers.len() + 1);
+        for target in &target_layers {
+            match *target {
+                ResolvedTarget::Embedding => {
+                    if let Some(ref emb) = captured_embedding {
+                        captured.push(("embedding".into(), emb.clone()));
+                    }
+                }
+                ResolvedTarget::LayerOut(idx) => {
+                    if let Some(t) = captured_layers.get(&idx) {
+                        captured.push((format!("l_out-{idx}"), t.clone()));
+                    }
+                }
+                ResolvedTarget::FinalNorm => {
+                    if let Some(ref normed) = captured_final_norm {
+                        captured.push(("result_norm".into(), normed.clone()));
+                    }
+                }
+            }
+        }
         if spec.pre_final_norm && needed_layers > 0 {
             let label = format!("l_out-{}", needed_layers - 1);
             if !captured.iter().any(|(l, _)| l == &label) {
                 captured.push((label, contiguous(ctx, &h)?));
             }
-        }
-        if spec.include_final_norm
-            || target_layers
-                .iter()
-                .any(|t| matches!(t, ResolvedTarget::FinalNorm))
-        {
-            let normed = crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?;
-            captured.push(("result_norm".into(), normed));
         }
         if captured.is_empty() {
             captured.push((
@@ -338,23 +374,7 @@ impl PrefillOnlyCtx {
         }
 
         // 6. Pack extracted layers into `hidden_states`.
-        let hidden_states = match spec.packing {
-            HiddenStatePacking::Separate => per_layer_states
-                .last()
-                .expect("non-empty captured states")
-                .1
-                .clone(),
-            HiddenStatePacking::ConcatLastDim | HiddenStatePacking::GemmaInterleaved => {
-                if per_layer_states.len() == 1 {
-                    per_layer_states[0].1.clone()
-                } else {
-                    let refs: Vec<&Tensor> = per_layer_states.iter().map(|(_, t)| t).collect();
-                    // Both `ConcatLastDim` and `GemmaInterleaved` have shape `[1, S, L * D]`
-                    // where token `t` holds `[layer_0[t], layer_1[t], ..., layer_{L-1}[t]]`!
-                    cat(ctx, &refs, 2)?
-                }
-            }
-        };
+        let hidden_states = pack_hidden_states(ctx, &per_layer_states, spec.packing)?;
 
         let image_pad_mask = full_image_pad_mask[spec.drop_prefix_tokens..].to_vec();
         Ok(PrefillOutput {
@@ -364,6 +384,52 @@ impl PrefillOnlyCtx {
             effective_layers_executed: needed_layers,
             image_pad_mask,
         })
+    }
+}
+
+/// Pack extracted per-layer hidden states `[1, S, D]` according to [`HiddenStatePacking`]:
+/// - [`HiddenStatePacking::Separate`]: returns the last layer `[1, S, D]`.
+/// - [`HiddenStatePacking::ConcatLastDim`]: `[1, S, L * D]` with layout `(t, l, d)`
+///   (`out[t * (L * D) + l * D + d] = layer[l][t * D + d]`).
+/// - [`HiddenStatePacking::GemmaInterleaved`]: `[1, S, D * L]` with layout `(t, d, l)`
+///   (`out[t * (D * L) + d * L + l] = layer[l][t * D + d]`), matching `cozy-llama`'s
+///   `pack_gemma_hidden_states_raw` and Diffusers LTX-2.5 / Ideogram 4.6 bit-for-bit!
+pub(crate) fn pack_hidden_states(
+    ctx: &StepCtx,
+    per_layer_states: &[(String, Tensor)],
+    packing: HiddenStatePacking,
+) -> Result<Tensor> {
+    if per_layer_states.is_empty() {
+        return Err(Error::Config("no hidden states captured".into()));
+    }
+    match packing {
+        HiddenStatePacking::Separate => Ok(per_layer_states
+            .last()
+            .expect("non-empty captured states")
+            .1
+            .clone()),
+        HiddenStatePacking::ConcatLastDim => {
+            if per_layer_states.len() == 1 {
+                Ok(per_layer_states[0].1.clone())
+            } else {
+                let refs: Vec<&Tensor> = per_layer_states.iter().map(|(_, t)| t).collect();
+                cat(ctx, &refs, 2)
+            }
+        }
+        HiddenStatePacking::GemmaInterleaved => {
+            let num_layers = per_layer_states.len();
+            if num_layers == 1 {
+                return Ok(per_layer_states[0].1.clone());
+            }
+            let seq_len = per_layer_states[0].1.dim(1)?;
+            let hidden_dim = per_layer_states[0].1.dim(2)?;
+            let refs: Vec<&Tensor> = per_layer_states.iter().map(|(_, t)| t).collect();
+            // `[1, S, L * D]` -> `[1, S, L, D]` -> transpose(2, 3) -> `[1, S, D, L]` -> `[1, S, D * L]`
+            let stacked = cat(ctx, &refs, 2)?;
+            let as_4d = stacked.view([1, seq_len, num_layers, hidden_dim])?;
+            let interleaved_4d = contiguous(ctx, &as_4d.transpose(2, 3)?)?;
+            interleaved_4d.view([1, seq_len, hidden_dim * num_layers])
+        }
     }
 }
 
@@ -410,4 +476,125 @@ fn resolve_target_layers(
         out.push(ResolvedTarget::FinalNorm);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strassen::engine::Engine;
+    use strassen::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+
+    use super::*;
+    use crate::config::{QwenArch, QwenLmConfig};
+
+    fn tiny_qwen3() -> (Arc<Engine>, QwenLmModel) {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
+        let model = loader
+            .pinned_group("qwen3_prefill_test", |g| QwenLmModel::load(cfg, g))
+            .unwrap()
+            .into_inner();
+        (engine, model)
+    }
+
+    #[test]
+    fn prefill_preserves_exact_requested_layer_ordering() {
+        let (engine, model) = tiny_qwen3();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let te = PrefillOnlyCtx::new();
+        let tokens = [3u32, 8, 11, 4];
+        let d = model.config.hidden_size;
+
+        let asc = te
+            .encode_hidden_states(&ctx, &model, &tokens, None, &PrefillExtractSpec::layers_concat(vec![0, 2]))
+            .unwrap();
+        let desc = te
+            .encode_hidden_states(&ctx, &model, &tokens, None, &PrefillExtractSpec::layers_concat(vec![2, 0]))
+            .unwrap();
+
+        assert_eq!(asc.per_layer_states[0].0, "l_out-0");
+        assert_eq!(asc.per_layer_states[1].0, "l_out-2");
+        assert_eq!(desc.per_layer_states[0].0, "l_out-2");
+        assert_eq!(desc.per_layer_states[1].0, "l_out-0");
+
+        let asc_v = ctx.to_host_f32(&asc.hidden_states).unwrap();
+        let desc_v = ctx.to_host_f32(&desc.hidden_states).unwrap();
+        for tok in 0..tokens.len() {
+            let a0 = &asc_v[tok * 2 * d..tok * 2 * d + d];
+            let a1 = &asc_v[tok * 2 * d + d..(tok + 1) * 2 * d];
+            let d0 = &desc_v[tok * 2 * d..tok * 2 * d + d];
+            let d1 = &desc_v[tok * 2 * d + d..(tok + 1) * 2 * d];
+            assert_eq!(a0, d1, "token {tok}: asc[0] (l_out-0) must equal desc[1]");
+            assert_eq!(a1, d0, "token {tok}: asc[1] (l_out-2) must equal desc[0]");
+        }
+    }
+
+    #[test]
+    fn gemma_interleaved_packing_matches_upstream_element_for_element() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024).unwrap();
+        let s = 2usize;
+        let d = 3usize;
+        // 3 distinct layers of shape [1, S=2, D=3] with unmistakable values `100*l + 10*t + dim`.
+        let mut layers = Vec::new();
+        let mut raw_layers: Vec<Vec<f32>> = Vec::new();
+        for l in 0..3usize {
+            let mut vals = Vec::with_capacity(s * d);
+            for t in 0..s {
+                for dim in 0..d {
+                    vals.push((l * 100 + t * 10 + dim) as f32);
+                }
+            }
+            let tensor = ctx.from_host_f32(&vals, [1, s, d]).unwrap();
+            layers.push((format!("l_out-{l}"), tensor));
+            raw_layers.push(vals);
+        }
+
+        let concat = pack_hidden_states(&ctx, &layers, HiddenStatePacking::ConcatLastDim).unwrap();
+        let inter = pack_hidden_states(&ctx, &layers, HiddenStatePacking::GemmaInterleaved).unwrap();
+        assert_eq!(concat.shape(), &[1, s, 3 * d]);
+        assert_eq!(inter.shape(), &[1, s, 3 * d]);
+
+        let concat_v = ctx.to_host_f32(&concat).unwrap();
+        let inter_v = ctx.to_host_f32(&inter).unwrap();
+        assert_ne!(concat_v, inter_v, "GemmaInterleaved must interleave by (d, l), not concat (l, d)");
+
+        // Reference formula matching `crates/llm/src/engine.rs::pack_gemma_hidden_states_raw`:
+        // `out[t * (D * L) + d * L + l] = layer[l][t * D + d]`.
+        let l_cnt = 3usize;
+        for t in 0..s {
+            for dim in 0..d {
+                for l in 0..l_cnt {
+                    let expected = raw_layers[l][t * d + dim];
+                    let got = inter_v[t * (d * l_cnt) + dim * l_cnt + l];
+                    assert_eq!(
+                        got, expected,
+                        "mismatch at (t={t}, d={dim}, l={l}): got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_layers_plus_final_norm_appends_result_norm_last() {
+        let (engine, model) = tiny_qwen3();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let te = PrefillOnlyCtx::new();
+        let tokens = [1u32, 2, 3];
+        let spec = PrefillExtractSpec {
+            extract_layers: vec![0, 1],
+            include_final_norm: true,
+            output_dtype: DType::F32,
+            ..PrefillExtractSpec::default()
+        };
+        let out = te.encode_hidden_states(&ctx, &model, &tokens, None, &spec).unwrap();
+        let labels: Vec<&str> = out.per_layer_states.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["l_out-0", "l_out-1", "result_norm"]);
+        assert_eq!(out.hidden_states.shape(), &[1, 3, 3 * model.config.hidden_size]);
+        assert_eq!(out.hidden_states.dtype(), DType::F32);
+    }
 }
