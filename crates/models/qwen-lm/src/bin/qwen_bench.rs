@@ -3647,4 +3647,24 @@ mod tests {
             assert!(val.get(key).is_some(), "missing qualify JSON field {key}");
         }
     }
+
+    #[test]
+    fn d3_nonfinite_values_never_pass_parity() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(compute_parity_metrics(&[value], &[0.0]).is_err());
+            assert!(compute_parity_metrics(&[0.0], &[value]).is_err());
+        }
+    }
+
+    #[test]
+    fn d3_cpu_smoke_cannot_qualify() {
+        let Command::Qualify(args) = parse_args(&s(&[
+            "qualify", "--model", "synthetic:qwen3", "--ctx-short", "8",
+            "--ctx-long", "16", "--max-tokens", "4", "--warmup", "1",
+            "--cpu", "--llama-cpp-tok-s", "0.0001",
+        ])).unwrap() else { panic!() };
+        let report = run_qualify(&args).unwrap();
+        assert!(!report.all_gates_passed);
+        assert!(!report.d3_selector_decision.meets_d3_gate);
+    }
 }

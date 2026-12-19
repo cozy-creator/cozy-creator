@@ -4441,3 +4441,11 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
         LlmBackendChoice::NativeStrassen
     );
 }
+
+#[test]
+fn d3_defaults_require_proof() {
+    let selector = crate::NativeLlmSelector::default();
+    for cell in selector.cells().values() {
+        assert_eq!(cell.backend, crate::LlmBackendChoice::CozyLlamaFallback, "{cell:?}");
+    }
+}
