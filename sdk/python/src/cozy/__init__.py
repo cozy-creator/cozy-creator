@@ -21,6 +21,19 @@ from .errors import (
     CozyRunFailedError,
     CozyUnavailableError,
 )
+from . import models
+from .models import (
+    ALL_TARGETS,
+    MODEL_SPECS,
+    MediaInput,
+    ModelOutputKind,
+    ModelRuntimeKind,
+    ModelSpecMeta,
+    ModelTarget,
+    PromptInput,
+    PromptObject,
+    PromptReference,
+)
 from .sse import SseFrame, iter_sse_frames
 from .types import (
     ArtifactRef,
@@ -99,7 +112,7 @@ def default_client() -> CozyClient:
 
 def run(
     target: str,
-    inputs: Mapping[str, InputValue] | None = None,
+    inputs: Mapping[str, object] | None = None,
     *,
     project: str | None = None,
     on: str | Sequence[str] | None = None,
@@ -253,6 +266,7 @@ def prefetch(
 
 
 __all__ = [
+    "ALL_TARGETS",
     "ArtifactRef",
     "CozyAuthError",
     "CozyClient",
@@ -272,11 +286,20 @@ __all__ = [
     "LineageGuide",
     "LineagePrompting",
     "LineageRecommended",
+    "MODEL_SPECS",
+    "MediaInput",
+    "ModelOutputKind",
+    "ModelRuntimeKind",
+    "ModelSpecMeta",
+    "ModelTarget",
     "OutputItem",
     "ParsedTarget",
     "PrefetchResult",
     "Progress",
     "ProjectInfo",
+    "PromptInput",
+    "PromptObject",
+    "PromptReference",
     "ReleaseResult",
     "ReleasedLease",
     "RewriteDeltaCallback",
@@ -298,6 +321,7 @@ __all__ = [
     "discover_connection",
     "guide",
     "iter_sse_frames",
+    "models",
     "normalize_target",
     "parse_target",
     "prefetch",

@@ -1440,7 +1440,7 @@ class CozyClient:
                 )
         return fallback
 
-    def _collect_paths(self, value: InputValue, out: list[Path]) -> None:
+    def _collect_paths(self, value: object, out: list[Path]) -> None:
         if isinstance(value, (Path, os.PathLike)):
             out.append(Path(value))
             return
@@ -1456,7 +1456,7 @@ class CozyClient:
 
     def _prepare_value(
         self,
-        value: InputValue,
+        value: object,
         *,
         project: str | None,
         preheld: Mapping[Path, list[tuple[int, int]]] | None = None,
@@ -1524,7 +1524,7 @@ class CozyClient:
     def run(
         self,
         target: str,
-        inputs: Mapping[str, InputValue] | None = None,
+        inputs: Mapping[str, object] | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -1560,7 +1560,7 @@ class CozyClient:
                 remedy="Pass `project=...`, set COZY_PROJECT, configure `project_dir`, or create a project with `cozy new`.",
             )
 
-        merged_inputs: dict[str, InputValue] = {}
+        merged_inputs: dict[str, object] = {}
         if inputs is not None:
             for k, v in inputs.items():
                 merged_inputs[k] = v

@@ -820,6 +820,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cozy-codegen"
+version = "0.29.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde_json",
+]
+
+[[package]]
 name = "cozy-eval"
 version = "0.29.0-dev"
 dependencies = [
