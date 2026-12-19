@@ -15,7 +15,7 @@
 //!    publishing corrupt answer-end prefix snapshots.
 //! 4. **Constrained decoding with MTP (`GrammarState`):** computes per-draft masks via tentative
 //!    consumption and rollback, NEVER tentatively consumes EOS (preventing `llguidance` `scan_eos`
-//!    rollback off-by-one), supports `ff_tokens`, and maintains `grammar.committed_len == pos`.
+//!    rollback off-by-one), supports `ff_tokens`, and counts only committed non-EOS completion tokens.
 //! 5. **Canonical sampling under speculation (`sample_canonical`):** canonical order
 //!    (logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max keyed by
 //!    `(seed, abs_pos)`), committing penalty histograms on accepted tokens only.
@@ -57,6 +57,10 @@ pub enum StateMachineError {
     VerifyBatchWidthMismatch { got: usize, expected: usize },
     #[error("pending rollback is single-use and was already consumed for this ubatch")]
     RollbackAlreadyUsed,
+    #[error("grammar matcher failed: {0}")]
+    Grammar(String),
+    #[error("grammar matcher cancelled")]
+    GrammarCancelled,
     #[error("grammar matcher rejected token {token}: {reason}")]
     GrammarRejected { token: u32, reason: String },
     #[error("cannot decode further: sequence is in Overrun state (host_pos={host_pos})")]
@@ -648,260 +652,8 @@ impl TokenMask {
     }
 }
 
-/// Constrained-decoding grammar matcher contract (modeled after `llguidance` Matcher API,
-/// `q3-state-machines.md` Finding 4).
-pub trait GrammarMatcher: std::fmt::Debug {
-    fn vocab_size(&self) -> usize;
-    fn eos_token(&self) -> u32;
-    fn compute_mask_or_eos(&self) -> TokenMask;
-    fn consume_token(&mut self, token: u32) -> StateResult<()>;
-    fn rollback(&mut self, n: usize) -> StateResult<()>;
-    fn compute_ff_tokens(&self) -> Vec<u32>;
-    fn is_stopped(&self) -> bool;
-    fn committed_len(&self) -> usize;
-    fn box_clone(&self) -> Box<dyn GrammarMatcher>;
-}
-
-/// Deterministic strict-JSON token grammar matcher for CPU verification of `cr-417` MTP + grammar
-/// rollback, `ff_tokens`, and the `llguidance` `scan_eos` / `rollback` hazard!
-///
-/// Grammar accepted (fixed tiny test vocabulary):
-/// `LBRACE` `{` -> `KEY_A` `"a"` -> `COLON` `:` -> (`NUM_1` `1` | `NUM_2` `2`) -> `COMMA` `,` ->
-/// `KEY_B` `"b"` -> `COLON` `:` -> (`BOOL_TRUE` `true` | `BOOL_FALSE` `false`) -> `RBRACE` `}` -> `EOS`.
-///
-/// Mirrors `llguidance`'s exact `scan_eos` nuance: consuming `EOS` marks `stopped = true` WITHOUT
-/// pushing to `consumed_tokens`, so naively calling `rollback(n)` after tentatively consuming EOS
-/// WOULD pop a real token — proving our [`GrammarState`] guard catches the hazard!
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StrictJsonGrammar {
-    pub vocab_size: usize,
-    pub eos_id: u32,
-    consumed_tokens: Vec<u32>,
-    stopped: bool,
-}
-
-impl StrictJsonGrammar {
-    pub const LBRACE: u32 = 10;
-    pub const KEY_A: u32 = 11;
-    pub const COLON: u32 = 12;
-    pub const NUM_1: u32 = 13;
-    pub const NUM_2: u32 = 14;
-    pub const COMMA: u32 = 15;
-    pub const KEY_B: u32 = 16;
-    pub const BOOL_TRUE: u32 = 17;
-    pub const BOOL_FALSE: u32 = 18;
-    pub const RBRACE: u32 = 19;
-
-    pub fn new(vocab_size: usize, eos_id: u32) -> Self {
-        Self {
-            vocab_size,
-            eos_id,
-            consumed_tokens: Vec::new(),
-            stopped: false,
-        }
-    }
-
-    fn allowed_at_step(&self) -> Vec<u32> {
-        if self.stopped {
-            return vec![self.eos_id];
-        }
-        match self.consumed_tokens.len() {
-            0 => vec![Self::LBRACE],
-            1 => vec![Self::KEY_A],
-            2 => vec![Self::COLON],
-            3 => vec![Self::NUM_1, Self::NUM_2],
-            4 => vec![Self::COMMA],
-            5 => vec![Self::KEY_B],
-            6 => vec![Self::COLON],
-            7 => vec![Self::BOOL_TRUE, Self::BOOL_FALSE],
-            8 => vec![Self::RBRACE],
-            _ => vec![self.eos_id],
-        }
-    }
-}
-
-impl GrammarMatcher for StrictJsonGrammar {
-    fn vocab_size(&self) -> usize {
-        self.vocab_size
-    }
-
-    fn eos_token(&self) -> u32 {
-        self.eos_id
-    }
-
-    fn compute_mask_or_eos(&self) -> TokenMask {
-        let mut allowed = vec![false; self.vocab_size];
-        for tok in self.allowed_at_step() {
-            if (tok as usize) < self.vocab_size {
-                allowed[tok as usize] = true;
-            }
-        }
-        TokenMask { allowed }
-    }
-
-    fn consume_token(&mut self, token: u32) -> StateResult<()> {
-        let allowed = self.allowed_at_step();
-        if !allowed.contains(&token) {
-            return Err(StateMachineError::GrammarRejected {
-                token,
-                reason: format!("expected one of {allowed:?} at step {}", self.consumed_tokens.len()),
-            });
-        }
-        if token == self.eos_id {
-            // Mirrors llguidance `scan_eos`: EOS stops the matcher without pushing into `llm_tokens`.
-            self.stopped = true;
-        } else {
-            self.consumed_tokens.push(token);
-        }
-        Ok(())
-    }
-
-    fn rollback(&mut self, n: usize) -> StateResult<()> {
-        if n > self.consumed_tokens.len() {
-            return Err(StateMachineError::GrammarRejected {
-                token: 0,
-                reason: format!(
-                    "rollback({n}) underflows consumed_tokens len {}",
-                    self.consumed_tokens.len()
-                ),
-            });
-        }
-        let new_len = self.consumed_tokens.len() - n;
-        self.consumed_tokens.truncate(new_len);
-        self.stopped = false;
-        Ok(())
-    }
-
-    fn compute_ff_tokens(&self) -> Vec<u32> {
-        if self.stopped {
-            return Vec::new();
-        }
-        // Forced structural sequence when only one token is legal (`:` after `"a"`, or `,"b":`).
-        match self.consumed_tokens.len() {
-            0 => vec![Self::LBRACE, Self::KEY_A, Self::COLON],
-            1 => vec![Self::KEY_A, Self::COLON],
-            2 => vec![Self::COLON],
-            4 => vec![Self::COMMA, Self::KEY_B, Self::COLON],
-            5 => vec![Self::KEY_B, Self::COLON],
-            6 => vec![Self::COLON],
-            8 => vec![Self::RBRACE],
-            _ => Vec::new(),
-        }
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.stopped
-    }
-
-    fn committed_len(&self) -> usize {
-        self.consumed_tokens.len()
-    }
-
-    fn box_clone(&self) -> Box<dyn GrammarMatcher> {
-        Box::new(self.clone())
-    }
-}
-
-/// Grammar wrapper implementing `cr-417` tentative per-draft mask computation & rollback.
-#[derive(Debug)]
-pub struct GrammarState {
-    matcher: Box<dyn GrammarMatcher>,
-    /// Snapshot stack of committed token counts for explicit transaction auditing.
-    rollback_checkpoints: Vec<usize>,
-}
-
-impl Clone for GrammarState {
-    fn clone(&self) -> Self {
-        Self {
-            matcher: self.matcher.box_clone(),
-            rollback_checkpoints: self.rollback_checkpoints.clone(),
-        }
-    }
-}
-
-impl GrammarState {
-    pub fn new(matcher: Box<dyn GrammarMatcher>) -> Self {
-        Self {
-            matcher,
-            rollback_checkpoints: Vec::new(),
-        }
-    }
-
-    pub fn committed_len(&self) -> usize {
-        self.matcher.committed_len()
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.matcher.is_stopped()
-    }
-
-    pub fn eos_token(&self) -> u32 {
-        self.matcher.eos_token()
-    }
-
-    pub fn compute_ff_tokens(&self) -> Vec<u32> {
-        self.matcher.compute_ff_tokens()
-    }
-
-    /// Compute `k + 1` per-draft masks by tentatively consuming valid non-EOS drafts, then
-    /// rolling back the exact number of tentatively consumed tokens (`q3-state-machines.md` §4).
-    ///
-    /// Guarantees:
-    /// - NEVER tentatively consumes EOS (avoids `llguidance` `scan_eos` off-by-one rollback).
-    /// - Stops tentative consumption at the first forbidden draft or EOS; subsequent rows reuse
-    ///   the cut mask and are marked forced-rejected via `valid_prefix_len`.
-    /// - Matcher returns to the exact pre-call `committed_len` before returning!
-    pub fn compute_tentative_draft_masks(
-        &mut self,
-        draft_tokens: &[u32],
-    ) -> StateResult<(Vec<TokenMask>, usize)> {
-        let start_len = self.matcher.committed_len();
-        let k = draft_tokens.len();
-        let mut masks = Vec::with_capacity(k + 1);
-        let mut tentatively_consumed = 0usize;
-        let mut cut = false;
-        let mut last_mask = self.matcher.compute_mask_or_eos();
-
-        for j in 0..=k {
-            if !cut {
-                last_mask = self.matcher.compute_mask_or_eos();
-            }
-            masks.push(last_mask.clone());
-
-            if !cut && let Some(&d) = draft_tokens.get(j) {
-                // Critical invariant: NEVER tentatively consume EOS or forbidden tokens!
-                if d == self.matcher.eos_token() || !last_mask.is_allowed(d) {
-                    cut = true;
-                } else {
-                    self.matcher.consume_token(d)?;
-                    tentatively_consumed += 1;
-                }
-            }
-        }
-
-        if tentatively_consumed > 0 {
-            self.matcher.rollback(tentatively_consumed)?;
-        }
-        debug_assert_eq!(
-            self.matcher.committed_len(),
-            start_len,
-            "tentative grammar mask pass must leave committed_len unchanged"
-        );
-        Ok((masks, tentatively_consumed))
-    }
-
-    /// Commit accepted tokens in order (updating checkpoint stack).
-    pub fn commit_tokens(&mut self, accepted_tokens: &[u32]) -> StateResult<()> {
-        self.rollback_checkpoints.push(self.matcher.committed_len());
-        for &tok in accepted_tokens {
-            if self.matcher.is_stopped() {
-                break;
-            }
-            self.matcher.consume_token(tok)?;
-        }
-        Ok(())
-    }
-}
+mod grammar;
+pub use grammar::GrammarState;
 
 /// Presence/frequency penalty histogram committing accepted tokens ONLY (`q3-state-machines.md` §5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1479,7 +1231,7 @@ impl DecodeStateMachine {
         let mut effective_drafts = draft_tokens.to_vec();
         let mut used_ff_tokens = false;
         let (masks, valid_grammar_draft_prefix) = if let Some(ref mut g) = self.grammar {
-            let ff = g.compute_ff_tokens();
+            let ff = g.compute_ff_tokens()?;
             if !ff.is_empty() && !effective_drafts.is_empty() {
                 let take = ff.len().min(effective_drafts.len());
                 effective_drafts.truncate(take);
@@ -1595,8 +1347,7 @@ impl DecodeStateMachine {
 
         // 1. Validate & commit grammar first (never mutates other components if grammar rejects!).
         if let Some(ref mut g) = self.grammar {
-            let mut probe = g.clone();
-            if let Err(e) = probe.commit_tokens(&commit_tokens) {
+            if let Err(e) = g.commit_tokens(&commit_tokens) {
                 // Restore transaction so caller can roll back cleanly.
                 self.phase = TransactionPhase::VerifiedPendingCommit(ActiveDraftTx {
                     verified_commit_tokens: Some(commit_tokens),
@@ -1604,7 +1355,6 @@ impl DecodeStateMachine {
                 });
                 return Err(e);
             }
-            *g = probe;
         }
 
         // 2. Truncate speculative KV, QSA indexer (marking stale_pos!), and MTP KV/indexer.
@@ -1846,7 +1596,7 @@ mod grammar_tests {
 
     #[test]
     fn rejects_invalid_and_post_eos_suffixes_atomically() {
-        let mut grammar = GrammarState::new(Box::new(StrictJsonGrammar::new(64, 2)));
+        let mut grammar = GrammarState::json_probe(None, 64, 2).unwrap();
         let json = [10, 11, 12, 13, 15, 16, 12, 17, 19];
         assert!(grammar.commit_tokens(&[10, 2]).is_err());
         assert_eq!(grammar.committed_len(), 0);

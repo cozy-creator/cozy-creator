@@ -22,6 +22,7 @@ cuda = ["strassen/cuda", "strassen-model/cuda"]
 
 [dependencies]
 cozytensors.workspace = true
+llguidance = { version = "=1.11.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
