@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
-use strassen::nn::{add_in_place, cat, contiguous, scatter_rows_in_place, to_dtype};
+use strassen::nn::{add_in_place, cat, contiguous, copy_into, scatter_rows_in_place, to_dtype};
 use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 
@@ -197,34 +197,7 @@ impl PrefillOnlyCtx {
         }
 
         let total_layers = model.layers.len();
-        let target_layers = resolve_target_layers(spec, total_layers)?;
-
-        // Determine the minimum layer count required to satisfy all targets + final norm.
-        let mut needed_layers = if spec.include_final_norm || spec.pre_final_norm {
-            total_layers
-        } else {
-            target_layers
-                .iter()
-                .map(|t| match *t {
-                    ResolvedTarget::LayerOut(idx) => idx + 1,
-                    ResolvedTarget::Embedding => 0,
-                    ResolvedTarget::FinalNorm => total_layers,
-                })
-                .max()
-                .unwrap_or(total_layers)
-        };
-        if let Some(cap) = spec.early_exit_layer {
-            needed_layers = needed_layers.min(cap).min(total_layers);
-        }
-        for target in &target_layers {
-            if let ResolvedTarget::LayerOut(idx) = *target
-                && idx >= needed_layers
-            {
-                return Err(Error::Config(format!(
-                    "PrefillOnlyCtx requested layer l_out-{idx} exceeds early_exit_layer/needed_layers={needed_layers}"
-                )));
-            }
-        }
+        let mut capture = LayerCapture::new(spec, total_layers)?;
 
         // 1. Embed token IDs into `[1, seq_len, hidden_size]`.
         let mut h = model.embed_tokens_forward(ctx, token_ids)?;
@@ -252,21 +225,13 @@ impl PrefillOnlyCtx {
             }
         }
 
-        let captured_embedding: Option<Tensor> = if target_layers
-            .iter()
-            .any(|t| matches!(t, ResolvedTarget::Embedding))
-        {
-            Some(contiguous(ctx, &h)?)
-        } else {
-            None
-        };
+        capture.record(ctx, 0, &h)?;
 
         // 3. Run transformer layers `0..needed_layers` strictly on scratch arena (no chat KV!).
         let mut shared_kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; total_layers];
         let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
-        let mut captured_layers: BTreeMap<usize, Tensor> = BTreeMap::new();
 
-        for layer_idx in 0..needed_layers {
+        for layer_idx in 0..capture.depth {
             let layer = &model.layers[layer_idx];
             model.forward_layer_prefill(
                 ctx,
@@ -300,57 +265,113 @@ impl PrefillOnlyCtx {
                 add_in_place(ctx, &mut h, &delta_3d)?;
             }
 
-            if target_layers
-                .iter()
-                .any(|t| matches!(t, ResolvedTarget::LayerOut(idx) if *idx == layer_idx))
-            {
-                captured_layers.insert(layer_idx, contiguous(ctx, &h)?);
-            }
+            capture.record(ctx, layer_idx + 1, &h)?;
         }
 
-        // 4. Assemble captured layers in EXACT requested order (preserving arbitrary positive,
-        //    negative, or descending layer orderings) plus optional pre-final-norm / final-norm.
-        let captured_final_norm: Option<Tensor> = if spec.include_final_norm
-            || target_layers
-                .iter()
-                .any(|t| matches!(t, ResolvedTarget::FinalNorm))
+        capture.finish(ctx, model, &h, spec, &full_image_pad_mask)
+    }
+}
+
+/// State indices use HF numbering internally. Zero denotes the embedding and the
+/// output of block i is stored at i + 1. Only requested snapshots occupy scratch.
+pub(crate) struct LayerCapture {
+    pub(crate) depth: usize,
+    indices: Vec<usize>,
+    states: BTreeMap<usize, Tensor>,
+}
+
+impl LayerCapture {
+    pub(crate) fn new(spec: &PrefillExtractSpec, total: usize) -> Result<Self> {
+        let mut indices = Vec::with_capacity(spec.extract_layers.len() + 2);
+        if spec.extract_embedding
+            && !(spec.hf_hidden_state_index && spec.extract_layers.contains(&0))
         {
-            Some(crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?)
+            indices.push(0);
+        }
+        for &idx in &spec.extract_layers {
+            let hf = if spec.hf_hidden_state_index {
+                idx
+            } else {
+                idx.checked_add(1)
+                    .ok_or_else(|| Error::Config("layer index overflow".into()))?
+            };
+            if hf > total || indices.contains(&hf) {
+                return Err(Error::Config(format!(
+                    "invalid or duplicate layer index {idx}"
+                )));
+            }
+            if spec.early_exit_layer.is_some_and(|cap| hf > cap) {
+                return Err(Error::Config(format!(
+                    "requested layer {idx} exceeds early_exit_layer={:?}",
+                    spec.early_exit_layer
+                )));
+            }
+            indices.push(hf);
+        }
+        // LastPreNorm and FinalNorm always refer to the actual model depth.
+        if spec.pre_final_norm && !indices.contains(&total) {
+            indices.push(total);
+        }
+        if indices.is_empty() && !spec.include_final_norm {
+            indices.push(spec.early_exit_layer.unwrap_or(total).min(total));
+        }
+        let depth = if spec.include_final_norm {
+            total
         } else {
-            None
+            indices.iter().copied().max().unwrap_or(0)
         };
+        Ok(Self {
+            depth,
+            indices,
+            states: BTreeMap::new(),
+        })
+    }
 
-        let mut captured: Vec<(String, Tensor)> = Vec::with_capacity(target_layers.len() + 1);
-        for target in &target_layers {
-            match *target {
-                ResolvedTarget::Embedding => {
-                    if let Some(ref emb) = captured_embedding {
-                        captured.push(("embedding".into(), emb.clone()));
-                    }
-                }
-                ResolvedTarget::LayerOut(idx) => {
-                    if let Some(t) = captured_layers.get(&idx) {
-                        captured.push((format!("l_out-{idx}"), t.clone()));
-                    }
-                }
-                ResolvedTarget::FinalNorm => {
-                    if let Some(ref normed) = captured_final_norm {
-                        captured.push(("result_norm".into(), normed.clone()));
-                    }
-                }
-            }
+    pub(crate) fn output_count(&self, spec: &PrefillExtractSpec) -> usize {
+        self.indices.len() + usize::from(spec.include_final_norm)
+    }
+
+    pub(crate) fn record(&mut self, ctx: &StepCtx, depth: usize, h: &Tensor) -> Result<()> {
+        if self.indices.contains(&depth) {
+            // Residual adds mutate h. contiguous(h) can be a zero-copy view.
+            let mut snapshot = ctx.alloc_like(h)?;
+            copy_into(ctx, h, &mut snapshot)?;
+            self.states.insert(depth, snapshot);
         }
-        if spec.pre_final_norm && needed_layers > 0 {
-            let label = format!("l_out-{}", needed_layers - 1);
-            if !captured.iter().any(|(l, _)| l == &label) {
-                captured.push((label, contiguous(ctx, &h)?));
-            }
+        Ok(())
+    }
+
+    /// All-layer compatibility API returns snapshots in ascending block order.
+    pub(crate) fn into_layers(self) -> Vec<Tensor> {
+        self.states.into_values().collect()
+    }
+
+    pub(crate) fn finish(
+        self,
+        ctx: &StepCtx,
+        model: &QwenLmModel,
+        h: &Tensor,
+        spec: &PrefillExtractSpec,
+        full_image_pad_mask: &[u8],
+    ) -> Result<PrefillOutput> {
+        let seq_len = full_image_pad_mask.len();
+        let needed_layers = self.depth;
+        let mut captured = Vec::with_capacity(self.indices.len() + 1);
+        for i in self.indices {
+            let label = if i == 0 {
+                "embedding".into()
+            } else {
+                format!("l_out-{}", i - 1)
+            };
+            let state = self
+                .states
+                .get(&i)
+                .ok_or_else(|| Error::Config(format!("missing {label}")))?;
+            captured.push((label, state.clone()));
         }
-        if captured.is_empty() {
-            captured.push((
-                format!("l_out-{}", needed_layers.saturating_sub(1)),
-                contiguous(ctx, &h)?,
-            ));
+        if spec.include_final_norm {
+            let normed = crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, h)?;
+            captured.push(("result_norm".into(), normed));
         }
 
         // 5. Slice off `drop_prefix_tokens` and convert to requested `output_dtype`.
@@ -433,51 +454,6 @@ pub(crate) fn pack_hidden_states(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedTarget {
-    Embedding,
-    LayerOut(usize),
-    FinalNorm,
-}
-
-fn resolve_target_layers(
-    spec: &PrefillExtractSpec,
-    total_layers: usize,
-) -> Result<Vec<ResolvedTarget>> {
-    let mut out = Vec::new();
-    if spec.extract_embedding {
-        out.push(ResolvedTarget::Embedding);
-    }
-    for &idx in &spec.extract_layers {
-        if spec.hf_hidden_state_index {
-            if idx == 0 {
-                if !out.contains(&ResolvedTarget::Embedding) {
-                    out.push(ResolvedTarget::Embedding);
-                }
-            } else {
-                let l_idx = idx - 1;
-                if l_idx >= total_layers {
-                    return Err(Error::Config(format!(
-                        "HF hidden_state index {idx} out of range for {total_layers}-layer model"
-                    )));
-                }
-                out.push(ResolvedTarget::LayerOut(l_idx));
-            }
-        } else {
-            if idx >= total_layers {
-                return Err(Error::Config(format!(
-                    "layer_out index {idx} out of range for {total_layers}-layer model"
-                )));
-            }
-            out.push(ResolvedTarget::LayerOut(idx));
-        }
-    }
-    if spec.include_final_norm {
-        out.push(ResolvedTarget::FinalNorm);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -498,6 +474,23 @@ mod tests {
             .unwrap()
             .into_inner();
         (engine, model)
+    }
+
+    #[test]
+    fn c2_sparse_capture_retains_only_requested_blocks() {
+        let (engine, model) = tiny_qwen3();
+        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let spec = PrefillExtractSpec::layers_concat(vec![2, 0]);
+        let mut capture = LayerCapture::new(&spec, model.layers.len()).unwrap();
+        crate::cuda_decode::prefill_selected_cuda(
+            &ctx,
+            &model,
+            &crate::GgmlWeightBank::new(),
+            &[2, 5, 1],
+            &mut capture,
+        )
+        .unwrap();
+        assert_eq!(capture.states.keys().copied().collect::<Vec<_>>(), [1, 3]);
     }
 
     #[test]

@@ -61,6 +61,7 @@ use crate::moe_stream::{
     HostPleDType, HostPleTable, MemoryRegime, PLE_AUTO_HOST_MIN_BYTES, StreamedExpertRuntime,
     moe_routing_from_fp32_logits,
 };
+use crate::prefill::{LayerCapture, PrefillExtractSpec};
 use crate::state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
     GrammarState, PleTokenWindow, PrefixSnapshot, QsaIndexerState, SamplingParams,
@@ -2471,9 +2472,27 @@ pub fn prefill_hidden_states_cuda(
     token_ids: &[u32],
     max_layers: usize,
 ) -> Result<Vec<Tensor>> {
+    let depth = max_layers.min(model.layers.len());
+    if depth == 0 {
+        return Ok(Vec::new());
+    }
+    let spec = PrefillExtractSpec::layers_concat((0..depth).collect());
+    let mut capture = LayerCapture::new(&spec, model.layers.len())?;
+    prefill_selected_cuda(ctx, model, bank, token_ids, &mut capture)?;
+    Ok(capture.into_layers())
+}
+
+/// Record requested states only, including the optional embedding prior to block 0.
+pub(crate) fn prefill_selected_cuda(
+    ctx: &StepCtx,
+    model: &QwenLmModel,
+    bank: &GgmlWeightBank,
+    token_ids: &[u32],
+    capture: &mut LayerCapture,
+) -> Result<Tensor> {
     prefill_cuda_impl(
-        ctx, model, bank, token_ids, max_layers, 0, true, None, None, None, None, None, None, None,
-        None, None,
+        ctx, model, bank, token_ids, capture.depth, 0, Some(capture), None, None, None,
+        None, None, None, None, None, None,
     )
 }
 
@@ -2498,14 +2517,17 @@ fn prefill_into_device_kv_cuda(
     streamed: Option<&mut StreamedExpertRuntime>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     ctx.scope(|s| {
-        let layers = prefill_cuda_impl(
+        if model.layers.is_empty() {
+            return Err(Error::Config("prefill_into_device_kv_cuda: model has 0 layers".into()));
+        }
+        let last_h = prefill_cuda_impl(
             s,
             model,
             bank,
             token_ids,
             model.layers.len(),
             start_pos,
-            false,
+            None,
             Some(kv_cache),
             Some(gdn_states),
             Some(gdn_conv_states),
@@ -2516,9 +2538,6 @@ fn prefill_into_device_kv_cuda(
             host_ple,
             streamed,
         )?;
-        let last_h = layers
-            .last()
-            .ok_or_else(|| Error::Config("prefill_into_device_kv_cuda: model has 0 layers".into()))?;
         let seq_len = token_ids.len();
         let d = model.config.hidden_size;
         let last_row = contiguous(s, &last_h.narrow(1, seq_len - 1, 1)?)?.view([1, d])?;
@@ -2555,7 +2574,7 @@ fn prefill_cuda_impl(
     token_ids: &[u32],
     max_layers: usize,
     start_pos: usize,
-    keep_all_layers: bool,
+    mut capture: Option<&mut LayerCapture>,
     mut kv_cache: Option<&mut DeviceKvCache>,
     mut gdn_states: Option<&mut [Tensor]>,
     mut gdn_conv_states: Option<&mut [Tensor]>,
@@ -2565,13 +2584,16 @@ fn prefill_cuda_impl(
     ple_window: Option<&PleTokenWindow>,
     host_ple: Option<&HostPleTable>,
     mut streamed: Option<&mut StreamedExpertRuntime>,
-) -> Result<Vec<Tensor>> {
+) -> Result<Tensor> {
     let seq_len = token_ids.len();
     let d = model.config.hidden_size;
     let n_layers = max_layers.min(model.layers.len());
 
     // 1. Embedding gather (`ggml_get_rows` for quantized embed table, else `embed_tokens_forward`).
     let mut h = embed_tokens_cuda_or_plain(ctx, model, bank, token_ids)?;
+    if let Some(c) = capture.as_deref_mut() {
+        c.record(ctx, 0, &h)?;
+    }
 
     let mut pos_data = Vec::with_capacity(seq_len * 4);
     for _axis in 0..4 {
@@ -2628,7 +2650,6 @@ fn prefill_cuda_impl(
         }
     }
 
-    let mut layer_outputs = Vec::with_capacity(if keep_all_layers { n_layers } else { 1 });
     let mut shared_kv: Vec<Option<(Tensor, Tensor)>> = vec![None; model.layers.len()];
     let mut gdn_idx = 0usize;
     let mut qsa_idx = 0usize;
@@ -2887,16 +2908,12 @@ fn prefill_cuda_impl(
             })?;
         }
 
-        if keep_all_layers {
-            layer_outputs.push(contiguous(ctx, &h)?);
+        if let Some(c) = capture.as_deref_mut() {
+            c.record(ctx, layer_idx + 1, &h)?;
         }
     }
 
-    if !keep_all_layers && n_layers > 0 {
-        layer_outputs.push(h);
-    }
-
-    Ok(layer_outputs)
+    Ok(h)
 }
 
 #[allow(clippy::too_many_arguments)]
