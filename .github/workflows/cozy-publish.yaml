@@ -15,8 +15,8 @@
 
 name: cozy-publish
 # HAND-EDITED (dist-workspace.toml): dist names this file release.yml. A release here is a CANDIDATE only, a GitHub
-# prerelease users don't get; the release agent tests it by hand (release-gate.yml) and cozy-promote.yaml promotes it
-# with that recorded gate run (tracker design ci-v2, pre-release and promotion).
+# prerelease users don't get; real journeys qualify it (journeys.yaml) and cozy-promote.yaml promotes it
+# with those recorded journey receipts (see docs/DESIGN.md).
 permissions:
   "contents": "write"
 

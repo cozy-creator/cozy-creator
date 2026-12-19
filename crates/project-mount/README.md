@@ -52,12 +52,12 @@ use the OS-native provider. Explicit local `machine.securefs` paths in
 `~/.cozy/config.toml` permit compatible rebuilt securefs providers; see
 [notices](helper/NOTICE.md).
 
-The manual `dev-build` option `vault-provider` runs actual mounted file I/O,
-SQLite transactions, media seek, normal lock/busy states, remount parity and
-controller SIGKILL. Its [execution evidence](../../e2e/vault-provider/RESULTS.md)
-states which backends actually passed. Compile success is not driver, filesystem
-or installed-CLI qualification. Calcifer owns session idle/absolute expiry;
-native APFS explicitly refuses an independent provider-idle timer.
+The `vault-provider` example (`examples/vault-provider.rs`) and the `cozy-journeys`
+`J1` / `J7a` real vault suites exercise mounted file I/O, SQLite transactions,
+lock/busy states, remount parity, zero-knowledge peer sync, and controller
+lifecycle. Compile success is not driver, filesystem or installed-CLI qualification.
+Calcifer owns session idle/absolute expiry; native APFS explicitly refuses an
+independent provider-idle timer.
 
 The earlier FSKit route was exercised with signed modules explicitly enabled
 only in the disposable test user, then restored. It failed actual file creation

@@ -1,1 +1,0 @@
-CLI: `cozy machine ls`, `cozy run show`, `cozy run watch` / streaming follow output, and shell completion accept an early end of a pipe, so a consumer such as `head` can stop reading cleanly. Other write failures and unanswered Hub errors remain visible.

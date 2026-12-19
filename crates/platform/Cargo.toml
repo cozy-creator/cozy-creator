@@ -26,7 +26,7 @@ zip = { workspace = true, optional = true }
 
 [[example]]
 name = "process-tree"
-path = "../../e2e/process-tree/main.rs"
+path = "examples/process-tree.rs"
 
 [features]
 default = ["seams"]

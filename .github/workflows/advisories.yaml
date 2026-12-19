@@ -1,7 +1,7 @@
 name: advisories
 # RustSec and yanked-crate advisory audit over Cargo.lock (deny.toml, scripts/advisories.sh).
-# Kept out of blocking per-PR build.yaml so an upstream advisory publish never ejects unrelated PRs from the merge
-# queue, while still failing loudly every night (on master and via rc-nightly.yaml on the open RC) and before release.
+# Kept out of blocking per-PR ci.yaml so an upstream advisory publish never ejects unrelated PRs from the merge
+# queue, while still failing loudly every night on schedule and on demand before release.
 on:
   schedule:
     - cron: '0 10 * * *'

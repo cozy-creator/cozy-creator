@@ -1,5 +1,0 @@
-# One card per kernel family's own group path (cozy-runtime arch.py, attention.py): `pick.sh` names today's cheapest of each
-# with two GPUs listed, for -f skus=<card> -f gpus=2 when one of these is out of stock.
-rtx-5090 150 2        # sm120, mma.sync with FP4: Sage3 and Kitchen's FP4 Sol
-h100-sxm5-80gb 150 2  # sm90, wgmma: Sage2's fixed-kmean Sol
-rtx-3090 150 2        # sm86, older mma.sync with INT4: Kitchen's INT4 Sol
