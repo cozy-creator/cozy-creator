@@ -9,6 +9,7 @@ members = [
     "crates/cli",
     "crates/cozy",
     "crates/cozy-eval",
+    "crates/cozy-journeys",
     "crates/cozy-package",
     "crates/cozy-runtime",
     "crates/engine",

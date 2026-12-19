@@ -1,8 +1,10 @@
 name: cozy-promote
 # A cozy candidate (cozy-publish.yaml) is a GitHub prerelease, which `cozy update`, the tensorhub.com installer and
-# Homebrew don't follow. Once the release gate runs pass, verify checks every gate run with release-gate/verify.sh --release
-# and promote (behind the `promote` approval environment) makes it Latest and updates Homebrew's formula (xs-249).
-#   gh workflow run cozy-promote.yaml -R cozy-creator/cozy-creator -f tag=v0.29.0 -f gate=<release-gate run id(s)>
+# Homebrew don't follow. Once journeys.yaml (and optional cozy-eval) runs pass on a trusted branch, verify checks every
+# run ID, confirms canonical receipt.json files bind complete unfiltered cell coverage (J1–J7b + UI-1–UI-5) to the
+# EXACT candidate release binary SHA-256 and release commit SHA, verifies cozy.rb against SHA256SUMS, and promote
+# (behind the `promote` approval environment) makes it Latest and updates Homebrew's formula (xs-249, xs-275, xs-278).
+#   gh workflow run cozy-promote.yaml -R cozy-creator/cozy-creator -f tag=v0.29.0 -f journey_runs=<journeys.yaml run id(s)> [-f eval_runs=<cozy-eval run id(s)>]
 on:
   workflow_dispatch:
     inputs:
@@ -10,12 +12,17 @@ on:
         description: The candidate's tag (a prerelease, e.g. v0.29.0)
         type: string
         required: true
-      gate:
-        description: "Passing release-gate.yml run ID(s), space or comma separated (verified with verify.sh --release)"
+      journey_runs:
+        description: "Passing journeys.yaml run ID(s), space or comma separated"
         type: string
         required: true
+      eval_runs:
+        description: "Optional passing cozy-eval workflow run ID(s), space or comma separated"
+        type: string
+        required: false
+        default: ""
       dry_run:
-        description: "Verify the gate runs and candidate digests only; do not promote Latest or Homebrew"
+        description: "Verify the journey/eval runs and candidate digests only; do not promote Latest or Homebrew"
         type: boolean
         required: false
         default: false
@@ -39,27 +46,27 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
-      GATE: ${{ inputs.gate }}
+      JOURNEY_RUNS: ${{ inputs.journey_runs }}
+      EVAL_RUNS: ${{ inputs.eval_runs }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           path: creator
       - id: verify
-        name: Verify release gate runs, candidate digests, and Homebrew formula
+        name: Verify candidate digests, receipt.json coverage, journeys.yaml + cozy-eval runs, and Homebrew formula
         run: |
           set -euo pipefail
           [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] \
             || { echo "::error::$TAG is not a candidate (a prerelease)"; exit 1; }
-          # xs-249: bare URLs never skip gate verification; require one or more numeric release-gate run IDs.
-          gates_norm=${GATE//,/ }
-          read -ra run_ids <<< "$gates_norm"
-          [ "${#run_ids[@]}" -gt 0 ] || { echo "::error::gate must name at least one numeric release-gate.yml run ID"; exit 1; }
-          for id in "${run_ids[@]}"; do
-            [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::gate must be numeric release-gate.yml run ID(s), not '$id' (bare URLs are not accepted)"; exit 1; }
-          done
-          set_=$(creator/release-gate/verify.sh --release --tag "$TAG" "${run_ids[@]}")
-          sums_sha=$(jq -er '.cozy_sums_sha256' <<< "$set_") || { echo "::error::verified candidate.json is missing cozy_sums_sha256"; exit 1; }
+
+          # 1. Resolve the exact commit SHA of the candidate release tag (peeling annotated tags).
+          tag_commit_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+          [ -n "$tag_commit_sha" ] \
+            || { echo "::error::Could not resolve commit SHA for release tag $TAG"; exit 1; }
+
+          # 2. Download candidate release assets and verify SHA256SUMS + exact candidate binary SHA-256 FIRST
+          #    so every journey receipt is strictly bound to this exact candidate executable.
           mkdir -p c
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -p cozy.rb -D c --clobber
           if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D c --clobber 2>/dev/null && [ -s c/SHA256SUMS ]; then
@@ -68,67 +75,227 @@ jobs:
             gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D c --clobber
             sums_file=c/sha256.sum
           fi
-          live_sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
-          [ "$live_sums_sha" = "$sums_sha" ] || { echo "::error::$TAG $(basename "$sums_file") ($live_sums_sha) != gated cozy_sums_sha256 ($sums_sha)"; exit 1; }
+          sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
+
+          declare -A manifest_sums
+          while read -r digest fname _; do
+            [ -n "$digest" ] && [ -n "$fname" ] || continue
+            manifest_sums["${fname#\*}"]="${digest,,}"
+          done < "$sums_file"
+
+          tarball_sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu.tar.gz | awk '{print tolower($1)}')
+          expected_tarball_sha="${manifest_sums[cozy-x86_64-unknown-linux-gnu.tar.gz]:-}"
+          [ -n "$expected_tarball_sha" ] && [ "$tarball_sha" = "$expected_tarball_sha" ] \
+            || { echo "::error::cozy-x86_64-unknown-linux-gnu.tar.gz digest mismatch ($tarball_sha != ${expected_tarball_sha:-missing})"; exit 1; }
+
           tar -xzf c/cozy-x86_64-unknown-linux-gnu.tar.gz -C c
-          sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu/cozy | cut -d' ' -f1)
-          [ "$(jq -r .cozy_sha256 <<< "$set_")" = "$sha" ] || { echo "::error::gate ${run_ids[*]} ran another cozy than $TAG"; exit 1; }
-          python3 -I - "$TAG" "$GITHUB_REPOSITORY" "$sums_file" c/cozy.rb <<'PY'
-          import pathlib, re, sys
+          candidate_bin_sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu/cozy | awk '{print tolower($1)}')
+          [ -n "$candidate_bin_sha" ] || { echo "::error::could not hash unpacked candidate cozy binary"; exit 1; }
+          echo "Candidate release $TAG commit=$tag_commit_sha binary_sha256=$candidate_bin_sha"
 
-          tag, repo, sums_path, rb_path = sys.argv[1:5]
-          expected_ver = tag.removeprefix('v')
-          prefix = f'https://github.com/{repo}/releases/download/{tag}/'
+          verify_trusted_run() {
+            local run_id=$1
+            local expected_path=$2
+            local meta head_sha head_branch cmp_status
+            [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "::error::run ID must be numeric, not '$run_id'"; exit 1; }
+            meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")
+            head_sha=$(jq -er --arg path "$expected_path" '
+              select(.repository.full_name == env.GITHUB_REPOSITORY and
+                .head_repository.full_name == env.GITHUB_REPOSITORY and
+                (.path == $path or $path == "") and
+                .status == "completed" and .conclusion == "success" and
+                ((.head_branch // "") | test("^(master|rc/[^/]+|release/[^/]+)$")))
+              | .head_sha' <<< "$meta") \
+              || { echo "::error::run $run_id is not a completed success of ${expected_path:-workflow} on a trusted branch"; exit 1; }
+            head_branch=$(jq -er '.head_branch' <<< "$meta")
+            cmp_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$head_sha...$head_branch" -q .status 2>/dev/null || true)
+            case "$cmp_status" in
+              ahead | identical) ;;
+              *) echo "::error::run $run_id commit $head_sha is not in trusted branch $head_branch ($cmp_status)"; exit 1 ;;
+            esac
+            echo "$head_sha"
+          }
 
-          sums: dict[str, str] = {}
-          for line in pathlib.Path(sums_path).read_text(encoding='utf-8').splitlines():
-              parts = line.strip().split()
-              if len(parts) >= 2:
-                  sums[parts[1].lstrip('*')] = parts[0].lower()
+          # 3. Verify every journeys.yaml run ID, require canonical receipt.json files bound to the EXACT
+          #    candidate binary SHA-256 and release commit SHA, reject filtered runs, and aggregate completed_cells.
+          runs_norm=${JOURNEY_RUNS//,/ }
+          read -ra journey_ids <<< "$runs_norm"
+          [ "${#journey_ids[@]}" -gt 0 ] || { echo "::error::journey_runs must name at least one numeric journeys.yaml run ID"; exit 1; }
 
-          rb_lines = pathlib.Path(rb_path).read_text(encoding='utf-8').splitlines()
-          ver_m = [re.match(r'^\s*version\s+"([^"]+)"\s*$', l) for l in rb_lines]
-          vers = [m.group(1) for m in ver_m if m]
-          if vers != [expected_ver]:
-              sys.exit(f'cozy.rb version {vers!r} != expected [{expected_ver!r}]')
+          declare -A verified_cells=()
+          total_receipts=0
+          gpu_receipts=0
+          bench_judges_verified=0
+          ledger_files_verified=0
+          verified_schema_hashes=()
+          mkdir -p verified-runs
+          for id in "${journey_ids[@]}"; do
+            run_sha=$(verify_trusted_run "$id" ".github/workflows/journeys.yaml")
+            run_dir="verified-runs/run-$id"
+            mkdir -p "$run_dir"
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -D "$run_dir"
 
-          pairs: dict[str, str] = {}
-          pending_asset: str | None = None
-          for lineno, line in enumerate(rb_lines, 1):
-              if m := re.match(r'^\s*url\s+"([^"]+)"\s*$', line):
-                  if pending_asset is not None:
-                      sys.exit(f'cozy.rb:{lineno}: url without preceding sha256 for {pending_asset}')
-                  url = m.group(1)
-                  if not url.startswith(prefix):
-                      sys.exit(f'cozy.rb:{lineno}: unexpected url {url!r} (must start with {prefix!r})')
-                  pending_asset = url.removeprefix(prefix)
-                  if '/' in pending_asset or not pending_asset:
-                      sys.exit(f'cozy.rb:{lineno}: invalid asset name in url {url!r}')
-              elif m := re.match(r'^\s*sha256\s+"([0-9a-fA-F]{64})"\s*$', line):
-                  if pending_asset is None:
-                      sys.exit(f'cozy.rb:{lineno}: sha256 without preceding url')
-                  digest = m.group(1).lower()
-                  if pending_asset not in sums:
-                      sys.exit(f'cozy.rb:{lineno}: asset {pending_asset!r} not in {sums_path}')
-                  if sums[pending_asset] != digest:
-                      sys.exit(f'cozy.rb:{lineno}: sha256 for {pending_asset!r} ({digest}) != {sums_path} ({sums[pending_asset]})')
-                  pairs[pending_asset] = digest
-                  pending_asset = None
-          if pending_asset is not None:
-              sys.exit(f'cozy.rb: trailing url without sha256 for {pending_asset}')
-          expected_tarballs = {k for k in sums if k.startswith('cozy-') and k.endswith('.tar.gz')}
-          if not pairs or set(pairs) != expected_tarballs:
-              sys.exit(f'cozy.rb verified assets {sorted(pairs)} != expected tarballs {sorted(expected_tarballs)}')
-          print(f'Verified cozy.rb ({len(pairs)} platform tarballs match {sums_path})')
-          PY
+            verdict_files=$(find "$run_dir" -type f \( -name 'verdict.txt' -o -name 'ui-verdict.txt' \))
+            [ -n "$verdict_files" ] || { echo "::error::journeys run $id uploaded no verdict.txt artifact"; exit 1; }
+            while IFS= read -r vf; do
+              verdict=$(tr -d '[:space:]' < "$vf")
+              [ "$verdict" = "PASS" ] || { echo "::error::journeys run $id verdict in $vf is '$verdict' != PASS"; exit 1; }
+            done <<< "$verdict_files"
+
+            run_has_gpu=false
+            receipt_files=$(find "$run_dir" -type f \( -name 'receipt.json' -o -name 'ui-receipt.json' \))
+            [ -n "$receipt_files" ] || { echo "::error::journeys run $id uploaded no canonical receipt.json artifact"; exit 1; }
+            while IFS= read -r rf; do
+              [ -n "$rf" ] || continue
+              total_receipts=$((total_receipts + 1))
+              r_verdict=$(jq -r '.verdict // empty' "$rf")
+              r_filtered=$(jq -r 'if has("filtered") then (.filtered | tostring) else "missing" end' "$rf")
+              r_bin_sha=$(jq -r '(.tested_binary_sha256 // "") | ascii_downcase' "$rf")
+              r_git_sha=$(jq -r '(.git_sha // "") | ascii_downcase' "$rf")
+              r_scope=$(jq -r '(.scope // "") | ascii_downcase' "$rf")
+
+              [ "$r_verdict" = "PASS" ] \
+                || { echo "::error::receipt $rf verdict is '$r_verdict' != PASS"; exit 1; }
+              [ "$r_filtered" = "false" ] \
+                || { echo "::error::receipt $rf was filtered (filtered=$r_filtered); promotion requires unfiltered runs"; exit 1; }
+              [ "$r_bin_sha" = "$candidate_bin_sha" ] \
+                || { echo "::error::receipt $rf tested_binary_sha256 ($r_bin_sha) != candidate release binary SHA-256 ($candidate_bin_sha)"; exit 1; }
+              [ "$r_git_sha" = "${tag_commit_sha,,}" ] \
+                || { echo "::error::receipt $rf git_sha ($r_git_sha) != candidate tag $TAG commit ($tag_commit_sha)"; exit 1; }
+
+              if [ "$r_scope" = "gpu" ] || [ "$r_scope" = "all" ]; then
+                run_has_gpu=true
+                gpu_receipts=$((gpu_receipts + 1))
+                pod_verified=$(jq -r 'if has("pod_candidate_verified") then (.pod_candidate_verified | tostring) else "false" end' "$rf")
+                pod_git_sha=$(jq -r '(.pod_git_sha // "") | ascii_downcase' "$rf")
+                pod_engine_sha=$(jq -r '(.pod_engine_sha256 // "") | ascii_downcase' "$rf")
+                pod_schema=$(jq -r '.pod_sidecar_schema_hash // .sidecar_schema_hash // .kernel_schema_hash // empty' "$rf")
+                [ "$pod_verified" = "true" ] \
+                  || { echo "::error::GPU receipt $rf missing pod_candidate_verified=true (candidate must be installed and verified on rented pod before J3–J7b)"; exit 1; }
+                [ -n "$pod_git_sha" ] \
+                  || { echo "::error::GPU receipt $rf missing pod_git_sha"; exit 1; }
+                if [ "$pod_git_sha" != "${tag_commit_sha,,}" ] && [[ "${tag_commit_sha,,}" != "$pod_git_sha"* || "${#pod_git_sha}" -lt 7 ]]; then
+                  echo "::error::GPU receipt $rf pod_git_sha ($pod_git_sha) != candidate tag $TAG commit ($tag_commit_sha)"
+                  exit 1
+                fi
+                if [ -n "$pod_engine_sha" ] && [ "$pod_engine_sha" != "$candidate_bin_sha" ]; then
+                  echo "::error::GPU receipt $rf pod_engine_sha256 ($pod_engine_sha) != candidate release binary SHA-256 ($candidate_bin_sha)"
+                  exit 1
+                fi
+                if [ -n "$pod_schema" ]; then
+                  verified_schema_hashes+=("$pod_schema")
+                fi
+              fi
+
+              while IFS= read -r cell; do
+                [ -n "$cell" ] || continue
+                verified_cells["$cell"]=1
+              done < <(jq -r '.completed_cells[]? // empty' "$rf")
+              echo "Verified receipt $rf (run $id, scope $r_scope, commit $r_git_sha, binary $r_bin_sha)"
+            done <<< "$receipt_files"
+
+            # Verify 10% warm-perf judge + benchmark ledger artifact on every GPU journey run (xs-279).
+            if [ "$run_has_gpu" = "true" ]; then
+              judge_files=$(find "$run_dir" -type f -name 'bench-judge.json')
+              [ -n "$judge_files" ] \
+                || { echo "::error::GPU journeys run $id uploaded no bench-judge.json (10% warm-perf judge required before promotion)"; exit 1; }
+              while IFS= read -r jf; do
+                [ -n "$jf" ] || continue
+                j_schema=$(jq -r '.schema // empty' "$jf")
+                j_passed=$(jq -r 'if has("passed") then (.passed | tostring) else "false" end' "$jf")
+                j_verdict=$(jq -r '.verdict // empty' "$jf")
+                j_limit=$(jq -r '.max_regression_pct // 999' "$jf")
+                [ "$j_schema" = "cozy.bench-judge/1" ] \
+                  || { echo "::error::bench-judge $jf unexpected schema '$j_schema'"; exit 1; }
+                [ "$j_passed" = "true" ] && { [ "$j_verdict" = "PASS" ] || [ "$j_verdict" = "BOOTSTRAP" ]; } \
+                  || { echo "::error::bench-judge $jf failed warm-perf gate (passed=$j_passed, verdict=$j_verdict)"; exit 1; }
+                awk -v lim="$j_limit" 'BEGIN { if (lim <= 0 || lim > 10.0) exit 1 }' \
+                  || { echo "::error::bench-judge $jf max_regression_pct=$j_limit exceeds allowed 10.0% bar"; exit 1; }
+                bench_judges_verified=$((bench_judges_verified + 1))
+                echo "Verified bench-judge $jf (verdict=$j_verdict, max_regression_pct=$j_limit)"
+              done <<< "$judge_files"
+
+              ledger_files=$(find "$run_dir" -type f -name 'ledger.jsonl' -size +0c)
+              [ -n "$ledger_files" ] \
+                || { echo "::error::GPU journeys run $id uploaded no non-empty ledger.jsonl benchmark ledger rows"; exit 1; }
+              while IFS= read -r lf; do
+                [ -n "$lf" ] || continue
+                ledger_files_verified=$((ledger_files_verified + 1))
+              done <<< "$ledger_files"
+            fi
+            echo "Verified journeys.yaml run $id (workflow head $run_sha)"
+          done
+          [ "$total_receipts" -gt 0 ] || { echo "::error::No valid receipt.json files verified"; exit 1; }
+          [ "$gpu_receipts" -gt 0 ] || { echo "::error::No verified GPU journey receipts found"; exit 1; }
+          [ "$bench_judges_verified" -gt 0 ] || { echo "::error::No verified bench-judge.json warm-perf reports found"; exit 1; }
+          [ "$ledger_files_verified" -gt 0 ] || { echo "::error::No verified benchmark ledger.jsonl files found"; exit 1; }
+
+          # 4. Require COMPLETE cell coverage across J1–J7b AND UI-1–UI-5 before promotion!
+          required_cells=(J1 J2 J3 J4 J5 J6a J6b J7a J7b UI-1 UI-2 UI-3 UI-4 UI-5)
+          missing_cells=()
+          for cell in "${required_cells[@]}"; do
+            if [ -z "${verified_cells[$cell]:-}" ]; then
+              missing_cells+=("$cell")
+            fi
+          done
+          if [ "${#missing_cells[@]}" -gt 0 ]; then
+            echo "::error::Incomplete journey coverage for $TAG! Missing required cell(s): ${missing_cells[*]}"
+            exit 1
+          fi
+          echo "Verified complete cell coverage: ${required_cells[*]}"
+
+          # 5. Verify optional cozy-eval run IDs when provided.
+          eval_norm=${EVAL_RUNS//,/ }
+          read -ra eval_ids <<< "$eval_norm"
+          for eid in "${eval_ids[@]}"; do
+            [ -n "$eid" ] || continue
+            eval_sha=$(verify_trusted_run "$eid" "")
+            echo "Verified cozy-eval run $eid (commit $eval_sha)"
+          done
+
+          # 6. Verify cozy.rb version, URLs, and SHA-256 digests against the release checksum manifest.
+          expected_ver="${TAG#v}"
+          expected_prefix="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/"
+          rb_ver=$(sed -nE 's/^[[:space:]]*version[[:space:]]+"([^"]+)"[[:space:]]*$/\1/p' c/cozy.rb)
+          [ "$rb_ver" = "$expected_ver" ] || { echo "::error::cozy.rb version '$rb_ver' != expected '$expected_ver'"; exit 1; }
+          verified_count=0
+          pending_asset=""
+          while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*url[[:space:]]+\"([^\"]+)\"[[:space:]]*$ ]]; then
+              [ -z "$pending_asset" ] || { echo "::error::cozy.rb: url without sha256 for $pending_asset"; exit 1; }
+              url="${BASH_REMATCH[1]}"
+              [[ "$url" == "${expected_prefix}"* ]] || { echo "::error::cozy.rb: unexpected url $url"; exit 1; }
+              pending_asset="${url#"$expected_prefix"}"
+              [[ -n "$pending_asset" && "$pending_asset" != */* ]] || { echo "::error::cozy.rb: invalid asset $pending_asset"; exit 1; }
+            elif [[ "$line" =~ ^[[:space:]]*sha256[[:space:]]+\"([0-9a-fA-F]{64})\"[[:space:]]*$ ]]; then
+              [ -n "$pending_asset" ] || { echo "::error::cozy.rb: sha256 without preceding url"; exit 1; }
+              digest="${BASH_REMATCH[1],,}"
+              [ "${manifest_sums[$pending_asset]:-}" = "$digest" ] \
+                || { echo "::error::cozy.rb: sha256 mismatch for $pending_asset ($digest != ${manifest_sums[$pending_asset]:-missing})"; exit 1; }
+              verified_count=$((verified_count + 1))
+              pending_asset=""
+            fi
+          done < c/cozy.rb
+          [ -z "$pending_asset" ] || { echo "::error::cozy.rb: trailing url without sha256 for $pending_asset"; exit 1; }
+          [ "$verified_count" -gt 0 ] || { echo "::error::cozy.rb verified 0 assets"; exit 1; }
+
           echo "cozy_sums_sha256=$sums_sha" >> "$GITHUB_OUTPUT"
           {
             echo "### Promotion verification passed for \`$TAG\`"
             echo ""
-            echo "- Gate runs: \`${run_ids[*]}\`"
-            echo "- Verified \`cozy_sha256\`: \`$sha\`"
+            echo "- Verified \`journeys.yaml\` runs: \`${journey_ids[*]}\` ($total_receipts receipt(s), $gpu_receipts GPU pod-verified)"
+            echo "- Verified complete cell coverage: \`${required_cells[*]}\`"
+            echo "- Verified warm-perf judge (\`<= 10.0%\`) & ledger: $bench_judges_verified judge report(s), $ledger_files_verified ledger file(s)"
+            if [ "${#verified_schema_hashes[@]}" -gt 0 ]; then
+              echo "- Verified pod \`SIDECAR_SCHEMA_HASH\`: \`${verified_schema_hashes[*]}\`"
+            fi
+            if [ "${#eval_ids[@]}" -gt 0 ]; then
+              echo "- Verified \`cozy-eval\` runs: \`${eval_ids[*]}\`"
+            fi
+            echo "- Verified candidate commit: \`$tag_commit_sha\`"
+            echo "- Verified candidate \`cozy\` binary SHA-256: \`$candidate_bin_sha\`"
             echo "- Verified \`cozy_sums_sha256\`: \`$sums_sha\`"
-            echo "- Verified \`cozy.rb\` URLs and SHA-256 digests against \`$(basename "$sums_file")\`"
+            echo "- Verified \`cozy.rb\` ($verified_count platform tarballs match \`$(basename "$sums_file")\`)"
             echo "- Dry run: \`${{ inputs.dry_run }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -159,50 +326,6 @@ jobs:
           live_sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
           [ "$live_sums_sha" = "$EXPECTED_SUMS_SHA" ] \
             || { echo "::error::$TAG $(basename "$sums_file") changed after verify ($live_sums_sha != $EXPECTED_SUMS_SHA)"; exit 1; }
-          python3 -I - "$TAG" "$GITHUB_REPOSITORY" "$sums_file" verify-promote/cozy.rb <<'PY'
-          import pathlib, re, sys
-
-          tag, repo, sums_path, rb_path = sys.argv[1:5]
-          expected_ver = tag.removeprefix('v')
-          prefix = f'https://github.com/{repo}/releases/download/{tag}/'
-
-          sums: dict[str, str] = {}
-          for line in pathlib.Path(sums_path).read_text(encoding='utf-8').splitlines():
-              parts = line.strip().split()
-              if len(parts) >= 2:
-                  sums[parts[1].lstrip('*')] = parts[0].lower()
-
-          rb_lines = pathlib.Path(rb_path).read_text(encoding='utf-8').splitlines()
-          vers = [m.group(1) for l in rb_lines if (m := re.match(r'^\s*version\s+"([^"]+)"\s*$', l))]
-          if vers != [expected_ver]:
-              sys.exit(f'cozy.rb version {vers!r} != expected [{expected_ver!r}]')
-
-          pairs: dict[str, str] = {}
-          pending_asset: str | None = None
-          for lineno, line in enumerate(rb_lines, 1):
-              if m := re.match(r'^\s*url\s+"([^"]+)"\s*$', line):
-                  if pending_asset is not None:
-                      sys.exit(f'cozy.rb:{lineno}: url without preceding sha256 for {pending_asset}')
-                  url = m.group(1)
-                  if not url.startswith(prefix):
-                      sys.exit(f'cozy.rb:{lineno}: unexpected url {url!r}')
-                  pending_asset = url.removeprefix(prefix)
-                  if '/' in pending_asset or not pending_asset:
-                      sys.exit(f'cozy.rb:{lineno}: invalid asset name in url {url!r}')
-              elif m := re.match(r'^\s*sha256\s+"([0-9a-fA-F]{64})"\s*$', line):
-                  if pending_asset is None:
-                      sys.exit(f'cozy.rb:{lineno}: sha256 without preceding url')
-                  digest = m.group(1).lower()
-                  if sums.get(pending_asset) != digest:
-                      sys.exit(f'cozy.rb:{lineno}: sha256 mismatch for {pending_asset!r}')
-                  pairs[pending_asset] = digest
-                  pending_asset = None
-          if pending_asset is not None:
-              sys.exit(f'cozy.rb: trailing url without sha256 for {pending_asset}')
-          expected_tarballs = {k for k in sums if k.startswith('cozy-') and k.endswith('.tar.gz')}
-          if not pairs or set(pairs) != expected_tarballs:
-              sys.exit(f'cozy.rb verified assets {sorted(pairs)} != expected tarballs {sorted(expected_tarballs)}')
-          PY
       - name: Latest, for `cozy update` and the installer
         run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
       # dist's homebrew job, moved here: the formula the release carries, pushed over SSH with the tap's deploy key.

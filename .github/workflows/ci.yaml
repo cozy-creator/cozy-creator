@@ -1,0 +1,107 @@
+name: ci
+# Clean-slate fast compile, route-contract & correctness CI (xs-275, xs-279; $0/day on free ubuntu-24.04).
+# Verifies web/app build, web/journeys typecheck, route contracts (hub/machine/web),
+# memory/CUDA/PTX/actions safety invariants, ts-rs web type parity, default + `--features cuda`
+# Rust workspace type-checks, and clippy correctness.
+on:
+  pull_request:
+    branches:
+      - master
+      - 'rc/*'
+  merge_group:
+  push:
+    branches:
+      - master
+      - 'rc/*'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Web build, route contracts, invariants & Rust workspace (default + cuda)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - id: hub_contract
+        name: Select the source cohort's Hub contract
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          set -euo pipefail
+          echo "ref=$(cat ci/hub-ref)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          repository: cozy-creator/tensorhub
+          ref: ${{ steps.hub_contract.outputs.ref }}
+          ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
+          persist-credentials: false
+          sparse-checkout: api/openapi.yaml
+          sparse-checkout-cone-mode: false
+          path: .tensorhub
+      - name: Verify Hub, Machine & Web route contracts
+        run: |
+          set -euo pipefail
+          if [ -f .tensorhub/api/openapi.yaml ]; then
+            scripts/hub-routes.sh .tensorhub/api/openapi.yaml
+          fi
+          scripts/machine-routes.sh
+          scripts/web-routes.sh
+      - name: Verify pinned GitHub Actions, memory safety, CUDA alloc, errexit & PTX invariants
+        run: |
+          set -euo pipefail
+          scripts/ci/pinned-actions.sh
+          scripts/memory-safety.sh
+          if [ -x scripts/ci/check-no-raw-cuda-alloc.sh ]; then
+            scripts/ci/check-no-raw-cuda-alloc.sh
+          elif [ -x scripts/check-no-raw-cuda-alloc.sh ]; then
+            scripts/check-no-raw-cuda-alloc.sh
+          else
+            echo "::error::missing check-no-raw-cuda-alloc.sh guard script"
+            exit 1
+          fi
+          if [ -x scripts/errexit-lint.sh ]; then
+            scripts/errexit-lint.sh
+          elif [ -x release-gate/errexit-lint.sh ]; then
+            release-gate/errexit-lint.sh
+          fi
+          if [ -x scripts/check-ptx-isolation.sh ]; then
+            scripts/check-ptx-isolation.sh
+          fi
+          if [ -x scripts/ci/check-strassen-invariants.sh ]; then
+            scripts/ci/check-strassen-invariants.sh
+          fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
+      - name: Build web/app
+        run: |
+          set -euo pipefail
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app build
+      - name: Typecheck web/journeys
+        run: |
+          set -euo pipefail
+          pnpm --dir web/journeys install
+          pnpm --dir web/journeys typecheck
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+      - name: Verify web/app API types match crates/api
+        run: scripts/web-types.sh
+      - name: Check Rust workspace (default features)
+        run: cargo check --workspace --locked
+      - name: Check Rust workspace (CUDA feature gates — no nvcc required)
+        run: cargo check --locked --workspace --features cuda
+      - name: Clippy correctness across workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
