@@ -170,6 +170,12 @@ struct Cli {
     #[arg(long = "challenge", default_value = "")]
     challenge: String,
 
+    /// Dev-only explicit CLI override permitting unpinned local kernel sidecars (`cl-1446`;
+    /// still enforces ABI version, `SIDECAR_SCHEMA_HASH`, embedded `built_sm`/`built_os`, and
+    /// required slots).
+    #[arg(long = "allow-unpinned-kernels", hide = true)]
+    allow_unpinned_kernels: bool,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
@@ -217,27 +223,40 @@ fn run_entry(
 }
 
 #[cfg(feature = "cuda")]
-fn run_check_sidecar_abi(path: &std::path::Path, json: bool) -> strassen::Result<()> {
+fn run_check_sidecar_abi(
+    path: &std::path::Path,
+    expected_arch: Option<SmArch>,
+    json: bool,
+) -> strassen::Result<()> {
     let expected = strassen::internal::kernels::SIDECAR_ABI_VERSION;
-    let detected = strassen::internal::kernels::probe_sidecar_abi_version(path)?;
-    let schema_hash = format!("0x{:016x}", strassen::internal::kernels::SIDECAR_SCHEMA_HASH);
+    let info = strassen::internal::kernels::probe_sidecar_abi(path, expected_arch)?;
+    let schema_hash = format!("0x{:016x}", info.schema_hash);
+    let built_sm = info.built_sm.as_str();
     if json {
         let payload = serde_json::json!({
             "path": path,
-            "abi_version": detected,
+            "abi_version": info.abi_version,
             "expected_abi_version": expected,
             "schema_hash": schema_hash,
+            "built_sm": built_sm,
             "status": "ok",
         });
         println!("{}", serde_json::to_string(&payload)?);
     } else {
-        println!("abi_version={detected} schema_hash={schema_hash}");
+        println!(
+            "abi_version={} schema_hash={schema_hash} built_sm={built_sm}",
+            info.abi_version
+        );
     }
     Ok(())
 }
 
 #[cfg(not(feature = "cuda"))]
-fn run_check_sidecar_abi(path: &std::path::Path, _json: bool) -> strassen::Result<()> {
+fn run_check_sidecar_abi(
+    path: &std::path::Path,
+    _expected_arch: Option<SmArch>,
+    _json: bool,
+) -> strassen::Result<()> {
     Err(strassen::Error::Unsupported(format!(
         "CUDA sidecar ABI probe for {} requires cozy-runtime compiled with --features cuda",
         path.display()
@@ -251,7 +270,13 @@ fn run(cli: Cli) -> strassen::Result<()> {
         return Ok(());
     }
     if let Some(sidecar_path) = cli.check_sidecar_abi {
-        return run_check_sidecar_abi(&sidecar_path, cli.json);
+        let expected_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
+        return run_check_sidecar_abi(&sidecar_path, expected_arch, cli.json);
+    }
+    if cli.allow_unpinned_kernels {
+        tracing::warn!(
+            "--allow-unpinned-kernels active: allowing unpinned local kernel sidecars (ABI/schema_hash/SM checks remain enforced)"
+        );
     }
     let explicit_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
     let arch = explicit_arch.unwrap_or(SmArch::Sm120);

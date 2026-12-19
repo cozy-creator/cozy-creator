@@ -817,6 +817,7 @@ dependencies = [
  "mimalloc",
  "platform",
  "project-mount",
+ "strassen-kernels",
 ]
 
 [[package]]

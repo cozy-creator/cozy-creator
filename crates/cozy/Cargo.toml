@@ -9,6 +9,15 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[features]
+# By default, the shipped `cozy` binary enforces strict compiled-in KERNEL_PINS in every non-debug
+# build (`release`, `rc-dev`, `dist`) purely in code — zero build env-var logic gate (`cl-1446`).
+default = ["strict-kernel-pins-release"]
+strict-kernel-pins-release = ["strassen-kernels/strict-kernel-pins-release"]
+strict-kernel-pins = ["strassen-kernels/strict-kernel-pins"]
+strict-kernel-pins-linux-x86_64 = ["strassen-kernels/strict-kernel-pins-linux-x86_64"]
+dev-unpinned-kernels = ["strassen-kernels/dev-unpinned-kernels"]
+
 [dependencies]
 api.workspace = true
 project-mount.workspace = true
@@ -18,6 +27,7 @@ cozy-runtime = { path = "../cozy-runtime" }
 mimalloc.workspace = true
 platform = { workspace = true, features = ["seams"] }
 engine.workspace = true
+strassen-kernels.workspace = true
 
 # Pure-Rust dynamic GPU loading (`dlopen` / `LoadLibrary` via `libloading`): zero compile-time
 # CUDA toolkit, nvcc, or Xcode linkage (#4429).

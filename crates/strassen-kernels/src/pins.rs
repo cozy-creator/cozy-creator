@@ -1,10 +1,12 @@
 //! Compiled-in content-addressed kernel sidecar pins (`cr-404`).
 //!
-//! Every release and RC-dev `cozy` binary compiles with `COZY_REQUIRE_KERNEL_PINS=1` and a
-//! Sigstore-attested `KERNEL-PINS-<hash12>.toml` emitted by `.github/workflows/_build-kernels.yaml`.
-//! That binds the `cozy` binary directly to the exact `(sha256, schema_hash, kernel_input_hash, url)`
-//! of every shipped per-SM CUDA sidecar (`.so` / `.dll`) and Apple Silicon Metal shader library
-//! (`.metallib`), eliminating rolling-channel ABI skew.
+//! Every release (`dist` / `cozy` release default) and RC-dev (`strict-kernel-pins-linux-x86_64`)
+//! `cozy` binary enforces strict compiled-in pins in code (`crates/strassen-kernels/build.rs`)
+//! using the Sigstore-attested `KERNEL-PINS-<hash12>.toml` emitted by
+//! `.github/workflows/_build-kernels.yaml`. That binds the `cozy` binary directly to the exact
+//! `(sha256, schema_hash, kernel_input_hash, url)` of every shipped per-SM CUDA sidecar
+//! (`.so` / `.dll`) and Apple Silicon Metal shader library (`.metallib`), eliminating
+//! rolling-channel ABI skew.
 
 use serde::{Deserialize, Serialize};
 
@@ -110,8 +112,9 @@ mod tests {
     use crate::catalog::ARCH_SPECS;
     use std::path::PathBuf;
     use strassen_kernels_codegen::{
-        KernelPinEntry, KernelPinsManifest, PlatformSet, compute_schema_hash,
-        generate_kernel_pins_rust, load_spec_from_path, required_pins_for_platform_set,
+        KernelPinEntry, KernelPinsBuildFeatures, KernelPinsBuildPolicy, KernelPinsManifest,
+        PlatformSet, compute_schema_hash, generate_kernel_pins_rust, load_spec_from_path,
+        parse_kernel_pins, required_pins_for_platform_set, resolve_kernel_pins_build_policy,
         validate_kernel_pins,
     };
 
@@ -237,7 +240,7 @@ mod tests {
             KernelPinsManifest {
             schema_version: 1,
             abi_version: spec.abi_version,
-            schema_hash,
+            schema_hash: Some(schema_hash),
             kernel_input_hash: input_hash.to_owned(),
             pins: required_pins_for_platform_set(platform_set)
                 .into_iter()
@@ -249,7 +252,7 @@ mod tests {
                     local_name: req.local_name.to_owned(),
                     asset_name: format!("{}-aaaaaaaaaaaa", req.local_name),
                     sha256: valid_sha.to_owned(),
-                    schema_hash,
+                    schema_hash: Some(schema_hash),
                     kernel_input_hash: input_hash.to_owned(),
                     url: format!(
                         "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-aaaaaaaaaaaa/{}-aaaaaaaaaaaa",
@@ -273,12 +276,59 @@ mod tests {
             validate_kernel_pins(&linux_only, &spec, true, PlatformSet::All, None).unwrap_err();
         assert!(err.contains("missing required pin"));
 
-        // 3. Stale `schema_hash` fails loudly.
+        // 3. Stale `schema_hash` fails loudly (both strict and populated non-strict).
         let mut stale_schema = full.clone();
-        stale_schema.schema_hash ^= 0x1;
+        stale_schema.schema_hash = Some(schema_hash ^ 0x1);
         let err =
             validate_kernel_pins(&stale_schema, &spec, true, PlatformSet::All, None).unwrap_err();
         assert!(err.contains("schema_hash mismatch"));
+        let err =
+            validate_kernel_pins(&stale_schema, &spec, false, PlatformSet::All, None).unwrap_err();
+        assert!(err.contains("schema_hash mismatch"));
+
+        // 3b. Omitting `schema_hash` on a populated release manifest fails loudly.
+        let mut missing_schema = full.clone();
+        missing_schema.schema_hash = None;
+        for pin in &mut missing_schema.pins {
+            pin.schema_hash = None;
+        }
+        let err = validate_kernel_pins(&missing_schema, &spec, true, PlatformSet::All, None)
+            .unwrap_err();
+        assert!(err.contains("missing required schema_hash"));
+
+        // 3c. Committed placeholder `kernel-pins.toml` omits `schema_hash`, derives it from
+        // `kernels.toml`, and fails closed when compiled under strict release policy (`cl-1446`).
+        let placeholder = parse_kernel_pins(include_str!("../kernel-pins.toml"))
+            .expect("parse checked-in placeholder kernel-pins.toml");
+        assert_eq!(placeholder.schema_hash, None);
+        validate_kernel_pins(&placeholder, &spec, false, PlatformSet::All, None)
+            .expect("unpinned placeholder must validate without a hand-copied schema_hash");
+        let strict_placeholder_err =
+            validate_kernel_pins(&placeholder, &spec, true, PlatformSet::All, None).unwrap_err();
+        assert!(strict_placeholder_err.contains("missing required schema_hash"));
+
+        // 3d. Code-driven strictness policy is profile/feature driven (zero env-var gate).
+        assert_eq!(
+            resolve_kernel_pins_build_policy("dist", KernelPinsBuildFeatures::default()).unwrap(),
+            KernelPinsBuildPolicy {
+                strict: true,
+                platform_set: PlatformSet::All,
+            }
+        );
+        assert_eq!(
+            resolve_kernel_pins_build_policy(
+                "release",
+                KernelPinsBuildFeatures {
+                    strict_release: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            KernelPinsBuildPolicy {
+                strict: true,
+                platform_set: PlatformSet::All,
+            }
+        );
 
         // 4. Wrong `abi_version` fails loudly.
         let mut stale_abi = full.clone();

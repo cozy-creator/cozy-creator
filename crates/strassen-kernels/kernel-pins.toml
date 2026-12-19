@@ -1,14 +1,16 @@
 # Checked-in local-dev placeholder manifest for compiled-in kernel sidecar pins (`cr-404`).
 #
-# Release and RC-dev CI builds override this file via `COZY_KERNEL_PINS_FILE=<path>` +
-# `COZY_REQUIRE_KERNEL_PINS=1` using the Sigstore-attested `KERNEL-PINS-<hash12>.toml`
-# emitted by `.github/workflows/_build-kernels.yaml`. Local dev builds compile with empty
-# placeholder `sha256`/`url` and resolve local sidecars from `COZY_STRASSEN_SIDECAR_DIR` or
-# `~/.cozy/sidecars/`.
+# Release (`dist` / `cozy` release default) and RC-dev (`strict-kernel-pins-linux-x86_64`) builds
+# enforce strict complete pins in code (`crates/strassen-kernels/build.rs`) and supply the
+# Sigstore-attested `KERNEL-PINS-<hash12>.toml` emitted by `.github/workflows/_build-kernels.yaml`
+# via `COZY_KERNEL_PINS_FILE=<path>`.
+#
+# `schema_hash` is intentionally omitted here and derived directly from `kernels.toml` at build time
+# so editing `kernels.toml` never breaks `cargo check` (`cl-1446`). Populated release manifests MUST
+# include an exact `schema_hash` matching `SIDECAR_SCHEMA_HASH`.
 
 schema_version = 1
 abi_version = 3
-schema_hash = "0xe50db90c25f3bb33"
 kernel_input_hash = ""
 
 # Linux x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_x86_64`)

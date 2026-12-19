@@ -1,26 +1,13 @@
 //! Build script for `strassen-kernels`:
 //! 1. Generates `$OUT_DIR/abi_generated.rs` from `kernels.toml` via `strassen-kernels-codegen` (`cr-403`).
 //! 2. Generates `$OUT_DIR/kernel_pins_generated.rs` from `COZY_KERNEL_PINS_FILE` (defaulting to
-//!    `crates/strassen-kernels/kernel-pins.toml`), failing closed when `COZY_REQUIRE_KERNEL_PINS=1`
-//!    (`cr-404`).
+//!    `crates/strassen-kernels/kernel-pins.toml`), with **code-driven** strictness resolved purely
+//!    from Cargo profile and Cargo features (`strict-kernel-pins*`, `dev-unpinned-kernels`) —
+//!    NEVER from a shell environment variable logic gate (`cr-404`, `cl-1446`).
 
 use std::path::PathBuf;
 
-fn parse_bool_env(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "false" => false,
-            "1" | "true" => true,
-            other => panic!(
-                "invalid boolean value `{other}` for {name}; expected `1`, `true`, `0`, or `false`"
-            ),
-        },
-        Err(std::env::VarError::NotPresent) => false,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            panic!("{name} must be valid UTF-8")
-        }
-    }
-}
+use strassen_kernels_codegen::{KernelPinsBuildFeatures, resolve_kernel_pins_build_policy};
 
 fn main() {
     let manifest_dir =
@@ -40,11 +27,39 @@ fn main() {
     std::fs::write(&abi_out, abi_generated)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", abi_out.display()));
 
-    // 2. Generate compiled-in `KERNEL_PINS` table from `COZY_KERNEL_PINS_FILE` (or default `kernel-pins.toml`).
-    println!("cargo:rerun-if-env-changed=COZY_KERNEL_PINS_FILE");
+    // 2. Reject retired build env-var logic gates loudly (`cl-1446`, Owner Rule #2).
     println!("cargo:rerun-if-env-changed=COZY_REQUIRE_KERNEL_PINS");
     println!("cargo:rerun-if-env-changed=COZY_KERNEL_PINS_PLATFORM_SET");
+    if std::env::var_os("COZY_REQUIRE_KERNEL_PINS").is_some() {
+        panic!(
+            "COZY_REQUIRE_KERNEL_PINS is retired (cl-1446): kernel pin strictness is code-driven \
+             (release/dist/rc-dev `cozy` builds are strict by default; pass Cargo feature \
+             `strict-kernel-pins` or `strict-kernel-pins-linux-x86_64`, or opt a non-dist dev \
+             build out with `--features dev-unpinned-kernels`)."
+        );
+    }
+    if std::env::var_os("COZY_KERNEL_PINS_PLATFORM_SET").is_some() {
+        panic!(
+            "COZY_KERNEL_PINS_PLATFORM_SET is retired (cl-1446): platform coverage is code-driven \
+             (default `all`; pass Cargo feature `strict-kernel-pins-linux-x86_64` for Linux x86_64 \
+             RC builds)."
+        );
+    }
 
+    // 3. Resolve code-driven strictness policy from Cargo profile + Cargo features.
+    let profile = std::env::var("PROFILE").expect("PROFILE not set by Cargo");
+    let features = KernelPinsBuildFeatures {
+        strict_all: std::env::var_os("CARGO_FEATURE_STRICT_KERNEL_PINS").is_some(),
+        strict_linux_x86_64: std::env::var_os("CARGO_FEATURE_STRICT_KERNEL_PINS_LINUX_X86_64")
+            .is_some(),
+        strict_release: std::env::var_os("CARGO_FEATURE_STRICT_KERNEL_PINS_RELEASE").is_some(),
+        dev_unpinned: std::env::var_os("CARGO_FEATURE_DEV_UNPINNED_KERNELS").is_some(),
+    };
+    let policy = resolve_kernel_pins_build_policy(&profile, features)
+        .unwrap_or_else(|e| panic!("invalid kernel pins build configuration: {e}"));
+
+    // 4. Generate compiled-in `KERNEL_PINS` table from `COZY_KERNEL_PINS_FILE` (or default `kernel-pins.toml`).
+    println!("cargo:rerun-if-env-changed=COZY_KERNEL_PINS_FILE");
     let pins_path = match std::env::var("COZY_KERNEL_PINS_FILE") {
         Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
         Ok(_) | Err(std::env::VarError::NotPresent) => manifest_dir.join("kernel-pins.toml"),
@@ -54,23 +69,20 @@ fn main() {
     };
     println!("cargo:rerun-if-changed={}", pins_path.display());
 
-    let strict = parse_bool_env("COZY_REQUIRE_KERNEL_PINS");
-    let platform_set_raw = std::env::var("COZY_KERNEL_PINS_PLATFORM_SET").unwrap_or_default();
-    let platform_set = strassen_kernels_codegen::PlatformSet::parse(&platform_set_raw)
-        .unwrap_or_else(|e| panic!("{e}"));
-
     let pins_manifest = strassen_kernels_codegen::load_kernel_pins_from_path(&pins_path)
         .unwrap_or_else(|e| panic!("failed to load kernel pins {}: {e}", pins_path.display()));
     let pins_generated = strassen_kernels_codegen::generate_kernel_pins_rust(
         &pins_manifest,
         &spec,
-        strict,
-        platform_set,
+        policy.strict,
+        policy.platform_set,
     )
     .unwrap_or_else(|e| {
         panic!(
-            "kernel pins validation failed for {}: {e}",
-            pins_path.display()
+            "kernel pins validation failed for {} (profile={profile}, strict={}, platform_set={}): {e}",
+            pins_path.display(),
+            policy.strict,
+            policy.platform_set.as_str(),
         )
     });
 

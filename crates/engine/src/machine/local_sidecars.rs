@@ -50,7 +50,10 @@ use super::{
         MANIFEST_ASSET, MANIFEST_ASSET_OLD, MANIFEST_BUNDLES_ASSET, MANIFEST_BUNDLES_ASSET_OLD,
     },
     receipt::Gpu,
-    update::{backup_strassen_targets, swap_strassen_items, Paths, StrassenSwapItem, Updates},
+    update::{
+        backup_strassen_targets, cleanup_strassen_backups, swap_strassen_items, Paths,
+        StrassenSwapItem, Updates,
+    },
 };
 
 /// GitHub Releases list API endpoint used to discover the newest verified `strassen-v*` release.
@@ -1149,7 +1152,7 @@ where
     swap_strassen_items(&swap_items, &backups).map_err(|e| {
         ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
-    cleanup_strassen_backups(&swap_items);
+    cleanup_strassen_backups(&backups);
 
     Ok(swap_items.into_iter().map(|i| i.name).collect())
 }
@@ -1566,7 +1569,7 @@ where
             swap_strassen_items(&runtime_items, &backups).map_err(|e| {
                 ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
             })?;
-            cleanup_strassen_backups(&runtime_items);
+            cleanup_strassen_backups(&backups);
             let _ = platform::durable::replace(&runtime_stamp, expected_sha.as_bytes(), 0o644);
 
             Ok((
@@ -1888,18 +1891,9 @@ where
     swap_strassen_items(&valid_items, &backups).map_err(|e| {
         ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
-    cleanup_strassen_backups(&valid_items);
+    cleanup_strassen_backups(&backups);
 
     Ok(valid_items.into_iter().map(|i| i.name).collect())
-}
-
-/// Removes `.<name>-previous` backups left beside targets after an atomic swap has succeeded so
-/// repeated refreshes do not accumulate stale multi-megabyte hidden binaries in `~/.cozy/bin`.
-fn cleanup_strassen_backups(items: &[StrassenSwapItem]) {
-    for item in items {
-        let prev = item.target.with_file_name(format!(".{}-previous", item.name));
-        let _ = fs::remove_file(&prev);
-    }
 }
 
 /// Production validator for staged Strassen executables, shared libraries, per-SM sidecars, and `.metallib`.
@@ -2109,6 +2103,7 @@ pub(crate) fn ensure_on_boot(
     hub_origin: Option<&str>,
     dev: bool,
     rental: bool,
+    allow_unpinned_kernels: bool,
 ) -> Option<ProvisionedEnv> {
     let backend = detect_gpu_backend(gpus, std::env::consts::OS)?;
     let dirs = match resolve_dirs(paths, home) {
@@ -2122,7 +2117,7 @@ pub(crate) fn ensure_on_boot(
         }
     };
 
-    let manual_override = updates.has_manual_strassen_override();
+    let manual_override = updates.has_manual_strassen_override() || allow_unpinned_kernels;
     let pins = current_pins_report();
 
     let _lock = match acquire_sidecars_lock(home) {
@@ -2650,6 +2645,7 @@ pub(crate) struct SidecarHealer {
     hub_origin: Option<String>,
     dev: bool,
     rental: bool,
+    allow_unpinned_kernels: bool,
     state: Mutex<HealerState>,
 }
 
@@ -2664,6 +2660,7 @@ impl SidecarHealer {
         hub_origin: Option<String>,
         dev: bool,
         rental: bool,
+        allow_unpinned_kernels: bool,
     ) -> Option<Self> {
         let backend = detect_gpu_backend(&gpus, std::env::consts::OS)?;
         Some(Self {
@@ -2676,6 +2673,7 @@ impl SidecarHealer {
             hub_origin,
             dev,
             rental,
+            allow_unpinned_kernels,
             state: Mutex::new(HealerState::default()),
         })
     }
@@ -2729,7 +2727,8 @@ impl SidecarHealer {
         }
 
         // Fast check without network if completeness + ABI probe already pass.
-        let manual_override = self.updates.has_manual_strassen_override();
+        let manual_override =
+            self.updates.has_manual_strassen_override() || self.allow_unpinned_kernels;
         if check_completeness_for_host(&dirs, release::TARGET, &self.backend, manual_override)
             .is_complete()
         {
@@ -2756,6 +2755,7 @@ impl SidecarHealer {
             self.hub_origin.as_deref(),
             self.dev,
             self.rental,
+            self.allow_unpinned_kernels,
         );
         let post = check_completeness_for_host(
             &dirs,

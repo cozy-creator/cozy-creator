@@ -1272,6 +1272,13 @@ pub fn generate_cpp_source(spec: &KernelSpec, sm_raw: &str, os_raw: &str) -> Res
     )
     .unwrap();
     writeln!(out, "#include \"kernel_table.hpp\"\n").unwrap();
+    writeln!(out, "#if defined(STRASSEN_BUILT_SM)").unwrap();
+    writeln!(
+        out,
+        "static_assert(STRASSEN_BUILT_SM == {sm_num}u, \"STRASSEN_BUILT_SM must match codegen --sm\");"
+    )
+    .unwrap();
+    writeln!(out, "#endif\n").unwrap();
     writeln!(
         out,
         "extern \"C\" KERNEL_TABLE_EXPORT const KernelTable* kernel_table(void) {{"
@@ -1456,7 +1463,7 @@ impl PlatformSet {
             "" | "all" => Ok(Self::All),
             "linux-x86_64" => Ok(Self::LinuxX86_64),
             other => Err(format!(
-                "unsupported COZY_KERNEL_PINS_PLATFORM_SET `{other}`; expected `all` or `linux-x86_64`"
+                "unsupported platform set `{other}`; expected `all` or `linux-x86_64`"
             )),
         }
     }
@@ -1644,12 +1651,104 @@ pub fn required_pins_for_platform_set(
     }
 }
 
+/// Return the shipped CUDA SM numeric codes (e.g. `["80", "86", ...]`) for a platform slug
+/// (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`) directly from [`REQUIRED_KERNEL_PINS_ALL`].
+pub fn shipped_sm_codes_for_platform(platform: &str) -> Result<Vec<&'static str>, String> {
+    let target = match platform.trim() {
+        "linux" | "linux-x86_64" | "x86_64-unknown-linux-gnu" => "x86_64-unknown-linux-gnu",
+        "linux-aarch64" | "aarch64-unknown-linux-gnu" => "aarch64-unknown-linux-gnu",
+        "windows" | "windows-x86_64" | "x86_64-pc-windows-msvc" => "x86_64-pc-windows-msvc",
+        other => {
+            return Err(format!(
+                "unsupported platform `{other}` for --print-sms (expected linux-x86_64, linux-aarch64, or windows-x86_64)"
+            ));
+        }
+    };
+    let sms: Vec<&'static str> = REQUIRED_KERNEL_PINS_ALL
+        .iter()
+        .filter(|p| p.target == target)
+        .filter_map(|p| p.sm.strip_prefix("sm"))
+        .collect();
+    if sms.is_empty() {
+        return Err(format!("no shipped CUDA SMs defined for `{target}`"));
+    }
+    Ok(sms)
+}
+
+/// Code-driven compile-time pin enforcement policy resolved by `crates/strassen-kernels/build.rs`.
+///
+/// Strictness is NEVER controlled by a shell environment variable (`cl-1446`):
+/// - `dist` profile (`cozy-publish.yaml` / `cargo-dist`) is ALWAYS strict (`PlatformSet::All`) and
+///   forbids `dev-unpinned-kernels`.
+/// - Cargo feature `strict-kernel-pins` forces strict `PlatformSet::All` (even in debug builds).
+/// - Cargo feature `strict-kernel-pins-linux-x86_64` forces strict `PlatformSet::LinuxX86_64`
+///   (`rc-dev.yaml`).
+/// - Cargo feature `strict-kernel-pins-release` (enabled by default in `crates/cozy`) makes every
+///   non-debug build (`release`, `rc-dev`, `dist`) strict by default unless explicitly opted out
+///   with Cargo feature `dev-unpinned-kernels` (only permitted on non-`dist` builds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelPinsBuildPolicy {
+    pub strict: bool,
+    pub platform_set: PlatformSet,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KernelPinsBuildFeatures {
+    pub strict_all: bool,
+    pub strict_linux_x86_64: bool,
+    pub strict_release: bool,
+    pub dev_unpinned: bool,
+}
+
+pub fn resolve_kernel_pins_build_policy(
+    profile: &str,
+    features: KernelPinsBuildFeatures,
+) -> Result<KernelPinsBuildPolicy, String> {
+    let profile = profile.trim();
+    let is_debug_profile = profile == "debug";
+    let is_dist_profile = profile == "dist";
+
+    if features.dev_unpinned && (features.strict_all || features.strict_linux_x86_64) {
+        return Err(
+            "conflicting Cargo features: `dev-unpinned-kernels` cannot be combined with `strict-kernel-pins` or `strict-kernel-pins-linux-x86_64`"
+                .to_owned(),
+        );
+    }
+    if features.dev_unpinned && is_dist_profile {
+        return Err(
+            "`dev-unpinned-kernels` is forbidden under the release packaging profile (`dist`)"
+                .to_owned(),
+        );
+    }
+
+    let strict = features.strict_all
+        || features.strict_linux_x86_64
+        || is_dist_profile
+        || (features.strict_release && !is_debug_profile && !features.dev_unpinned);
+
+    let platform_set = if features.strict_linux_x86_64 && !features.strict_all && !is_dist_profile {
+        PlatformSet::LinuxX86_64
+    } else {
+        PlatformSet::All
+    };
+
+    Ok(KernelPinsBuildPolicy {
+        strict,
+        platform_set,
+    })
+}
+
 /// Parsed `kernel-pins.toml` manifest (`schema_version = 1`).
+///
+/// `schema_hash` is `None` in the checked-in local-dev placeholder `kernel-pins.toml` and derived
+/// directly from `compute_schema_hash(spec)` at build time so editing `kernels.toml` never breaks
+/// `cargo check` (`cl-1446`). Populated / strict release manifests MUST carry an explicit
+/// `schema_hash` matching `kernels.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelPinsManifest {
     pub schema_version: u32,
     pub abi_version: u32,
-    pub schema_hash: u64,
+    pub schema_hash: Option<u64>,
     pub kernel_input_hash: String,
     pub pins: Vec<KernelPinEntry>,
 }
@@ -1664,7 +1763,7 @@ pub struct KernelPinEntry {
     pub local_name: String,
     pub asset_name: String,
     pub sha256: String,
-    pub schema_hash: u64,
+    pub schema_hash: Option<u64>,
     pub kernel_input_hash: String,
     pub url: String,
 }
@@ -1699,6 +1798,14 @@ pub fn load_kernel_pins_from_path(path: &Path) -> Result<KernelPinsManifest, Str
 
 pub fn parse_kernel_pins(src: &str) -> Result<KernelPinsManifest, String> {
     let doc = toml_mini::parse_document(src)?;
+    doc.reject_unknown_root_keys(&[
+        "schema_version",
+        "abi_version",
+        "schema_hash",
+        "kernel_input_hash",
+    ])?;
+    doc.reject_unknown_array_tables(&["pin"])?;
+
     let schema_version = doc.req_u32("schema_version")?;
     if schema_version != 1 {
         return Err(format!(
@@ -1706,11 +1813,29 @@ pub fn parse_kernel_pins(src: &str) -> Result<KernelPinsManifest, String> {
         ));
     }
     let abi_version = doc.req_u32("abi_version")?;
-    let schema_hash = parse_schema_hash_hex(&doc.req_str("schema_hash")?)?;
-    let kernel_input_hash = doc.req_str("kernel_input_hash")?;
+    let schema_hash = match doc.opt_str("schema_hash")? {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_schema_hash_hex(&raw)?),
+        Some(_) | None => None,
+    };
+    let kernel_input_hash = doc.opt_str("kernel_input_hash")?.unwrap_or_default();
 
     let mut pins = Vec::new();
     for (idx, tbl) in doc.array_of_tables("pin").iter().enumerate() {
+        tbl.reject_unknown_keys(
+            &format!("[[pin]] #{idx}"),
+            &[
+                "target",
+                "os",
+                "arch",
+                "sm",
+                "local_name",
+                "asset_name",
+                "sha256",
+                "schema_hash",
+                "kernel_input_hash",
+                "url",
+            ],
+        )?;
         let target = tbl.req_str("target")?;
         let os = tbl.req_str("os")?;
         let arch = tbl.req_str("arch")?;
@@ -1720,8 +1845,8 @@ pub fn parse_kernel_pins(src: &str) -> Result<KernelPinsManifest, String> {
         let sha256 = tbl.opt_str("sha256")?.unwrap_or_default();
         let url = tbl.opt_str("url")?.unwrap_or_default();
         let pin_schema_hash = match tbl.opt_str("schema_hash")? {
-            Some(s) => parse_schema_hash_hex(&s)?,
-            None => schema_hash,
+            Some(s) if !s.trim().is_empty() => Some(parse_schema_hash_hex(&s)?),
+            Some(_) | None => schema_hash,
         };
         let pin_input_hash = tbl
             .opt_str("kernel_input_hash")?
@@ -1773,11 +1898,20 @@ fn pin_entry_matches_strict(
             req.target, req.sm, pin.os, pin.arch, pin.local_name, req.os, req.arch, req.local_name
         ));
     }
-    if pin.schema_hash != expected_schema_hash {
-        return Err(format!(
-            "pin ({}, {}) schema_hash mismatch: got 0x{:016x}, expected 0x{:016x}",
-            req.target, req.sm, pin.schema_hash, expected_schema_hash
-        ));
+    match pin.schema_hash {
+        Some(actual) if actual == expected_schema_hash => {}
+        Some(actual) => {
+            return Err(format!(
+                "pin ({}, {}) schema_hash mismatch: got 0x{:016x}, expected 0x{:016x}",
+                req.target, req.sm, actual, expected_schema_hash
+            ));
+        }
+        None => {
+            return Err(format!(
+                "pin ({}, {}) is missing required schema_hash (expected 0x{:016x})",
+                req.target, req.sm, expected_schema_hash
+            ));
+        }
     }
     if pin.kernel_input_hash != expected_input_hash {
         return Err(format!(
@@ -1806,14 +1940,30 @@ fn pin_entry_matches_strict(
     Ok(())
 }
 
+/// Return `true` iff `manifest` contains any populated release pin metadata (`kernel_input_hash`,
+/// `sha256`, `url`, or `asset_name`), distinguishing a release manifest from the empty dev
+/// placeholder `kernel-pins.toml`.
+pub fn is_populated_kernel_pins(manifest: &KernelPinsManifest) -> bool {
+    !manifest.kernel_input_hash.is_empty()
+        || manifest
+            .pins
+            .iter()
+            .any(|p| !p.sha256.is_empty() || !p.url.is_empty() || !p.asset_name.is_empty())
+}
+
 /// Validate a parsed `KernelPinsManifest` against `kernels.toml` (`spec`).
 ///
-/// - Always checks `schema_version == 1`, `abi_version == spec.abi_version`,
-///   `schema_hash == compute_schema_hash(spec)`, duplicate `(target, sm)` entries, and valid hex
-///   formatting on any non-empty `sha256` / `kernel_input_hash`.
-/// - When `strict == true` (`COZY_REQUIRE_KERNEL_PINS=1`), additionally fails if
-///   `kernel_input_hash` is not a valid 64-hex SHA-256 or if any required `(target, sm)` in
-///   `platform_set` is missing or lacks a valid `asset_name`, 64-hex `sha256`, and `https://` `url`.
+/// - Always checks `schema_version == 1`, `abi_version == spec.abi_version`, duplicate `(target, sm)`
+///   entries, and valid hex formatting on any non-empty `sha256` / `kernel_input_hash`.
+/// - For any populated release manifest or `strict == true` build, requires an explicit
+///   `schema_hash == Some(compute_schema_hash(spec))` (failing closed if missing or stale).
+/// - For an unpinned dev placeholder (`strict == false` and `!is_populated_kernel_pins(manifest)`),
+///   allows `schema_hash == None` (deriving `SIDECAR_SCHEMA_HASH` directly from `kernels.toml` at
+///   build time so editing `kernels.toml` never breaks `cargo check`), while still rejecting an
+///   explicitly mismatched `Some(hash)`.
+/// - When `strict == true`, additionally fails if `kernel_input_hash` is not a valid 64-hex
+///   SHA-256 or if any required `(target, sm)` in `platform_set` is missing or lacks a valid
+///   `asset_name`, 64-hex `sha256`, and `https://` `url`.
 pub fn validate_kernel_pins(
     manifest: &KernelPinsManifest,
     spec: &KernelSpec,
@@ -1834,11 +1984,20 @@ pub fn validate_kernel_pins(
         ));
     }
     let expected_schema_hash = compute_schema_hash(spec);
-    if manifest.schema_hash != expected_schema_hash {
-        return Err(format!(
-            "kernel-pins schema_hash mismatch: manifest has 0x{:016x}, kernels.toml requires 0x{:016x}",
-            manifest.schema_hash, expected_schema_hash
-        ));
+    let populated = is_populated_kernel_pins(manifest);
+    match manifest.schema_hash {
+        Some(actual) if actual == expected_schema_hash => {}
+        Some(actual) => {
+            return Err(format!(
+                "kernel-pins schema_hash mismatch: manifest has 0x{actual:016x}, kernels.toml requires 0x{expected_schema_hash:016x}"
+            ));
+        }
+        None if strict || populated => {
+            return Err(format!(
+                "strict/populated kernel-pins manifest is missing required schema_hash (kernels.toml requires 0x{expected_schema_hash:016x})"
+            ));
+        }
+        None => {}
     }
     if !manifest.kernel_input_hash.is_empty() && !is_valid_sha256_hex(&manifest.kernel_input_hash) {
         return Err(format!(
@@ -1866,11 +2025,21 @@ pub fn validate_kernel_pins(
                 pin.target, pin.sm
             ));
         }
-        if pin.schema_hash != manifest.schema_hash {
-            return Err(format!(
-                "[[pin]] ({}, {}) schema_hash 0x{:016x} != manifest schema_hash 0x{:016x}",
-                pin.target, pin.sm, pin.schema_hash, manifest.schema_hash
-            ));
+        if let Some(pin_hash) = pin.schema_hash {
+            if let Some(manifest_hash) = manifest.schema_hash
+                && pin_hash != manifest_hash
+            {
+                return Err(format!(
+                    "[[pin]] ({}, {}) schema_hash 0x{pin_hash:016x} != manifest schema_hash 0x{manifest_hash:016x}",
+                    pin.target, pin.sm
+                ));
+            }
+            if pin_hash != expected_schema_hash {
+                return Err(format!(
+                    "[[pin]] ({}, {}) schema_hash 0x{pin_hash:016x} != kernels.toml schema_hash 0x{expected_schema_hash:016x}",
+                    pin.target, pin.sm
+                ));
+            }
         }
         if !pin.sha256.is_empty() && !is_valid_sha256_hex(&pin.sha256) {
             return Err(format!(
@@ -1883,14 +2052,14 @@ pub fn validate_kernel_pins(
     if strict {
         if !is_valid_sha256_hex(&manifest.kernel_input_hash) {
             return Err(format!(
-                "COZY_REQUIRE_KERNEL_PINS=1 requires a 64-hex kernel_input_hash (got `{}`)",
+                "strict kernel pins mode requires a 64-hex kernel_input_hash (got `{}`; provide COZY_KERNEL_PINS_FILE or opt a non-dist dev build out with `--features dev-unpinned-kernels`)",
                 manifest.kernel_input_hash
             ));
         }
         for req in required_pins_for_platform_set(platform_set) {
             let Some(pin) = by_key.get(&(req.target, req.sm)).copied() else {
                 return Err(format!(
-                    "COZY_REQUIRE_KERNEL_PINS=1 (platform_set={}) missing required pin for target=`{}` sm=`{}`",
+                    "strict kernel pins mode (platform_set={}) missing required pin for target=`{}` sm=`{}`",
                     platform_set.as_str(),
                     req.target,
                     req.sm
@@ -1918,7 +2087,7 @@ pub fn missing_pins_for_platform_set(
     let expected_schema_hash = compute_schema_hash(spec);
     if m.schema_version != 1
         || m.abi_version != spec.abi_version
-        || m.schema_hash != expected_schema_hash
+        || m.schema_hash != Some(expected_schema_hash)
         || m.kernel_input_hash != expected_input_hash
     {
         return required;
@@ -1961,7 +2130,7 @@ pub fn merge_kernel_pins(
     if let Some(b) = base
         && b.schema_version == 1
         && b.abi_version == spec.abi_version
-        && b.schema_hash == expected_schema_hash
+        && b.schema_hash == Some(expected_schema_hash)
         && b.kernel_input_hash == input_hash
     {
         for pin in &b.pins {
@@ -1987,7 +2156,7 @@ pub fn merge_kernel_pins(
             })?;
         let mut normalized = add.clone();
         normalized.sha256 = normalized.sha256.to_ascii_lowercase();
-        normalized.schema_hash = expected_schema_hash;
+        normalized.schema_hash = Some(expected_schema_hash);
         normalized.kernel_input_hash = input_hash.to_ascii_lowercase();
         pin_entry_matches_strict(
             &normalized,
@@ -2011,7 +2180,7 @@ pub fn merge_kernel_pins(
     Ok(KernelPinsManifest {
         schema_version: 1,
         abi_version: spec.abi_version,
-        schema_hash: expected_schema_hash,
+        schema_hash: Some(expected_schema_hash),
         kernel_input_hash: input_hash.to_ascii_lowercase(),
         pins: ordered,
     })
@@ -2042,7 +2211,9 @@ pub fn format_kernel_pins_toml(manifest: &KernelPinsManifest) -> String {
     .unwrap();
     writeln!(out, "schema_version = {}", manifest.schema_version).unwrap();
     writeln!(out, "abi_version = {}", manifest.abi_version).unwrap();
-    writeln!(out, "schema_hash = \"0x{:016x}\"", manifest.schema_hash).unwrap();
+    if let Some(hash) = manifest.schema_hash {
+        writeln!(out, "schema_hash = \"0x{hash:016x}\"").unwrap();
+    }
     writeln!(
         out,
         "kernel_input_hash = \"{}\"",
@@ -2073,6 +2244,7 @@ pub fn generate_kernel_pins_rust(
     platform_set: PlatformSet,
 ) -> Result<String, String> {
     validate_kernel_pins(manifest, spec, strict, platform_set, None)?;
+    let expected_schema_hash = compute_schema_hash(spec);
 
     let mut out = String::new();
     writeln!(
@@ -2093,7 +2265,7 @@ pub fn generate_kernel_pins_rust(
     .unwrap();
     writeln!(
         out,
-        "\n/// `true` when compiled with `COZY_REQUIRE_KERNEL_PINS=1` (release and RC-dev CI builds)."
+        "\n/// `true` when compiled with code-driven strict kernel pins (`dist` / `cozy` release default or `strict-kernel-pins*`)."
     )
     .unwrap();
     writeln!(out, "pub const KERNEL_PINS_STRICT: bool = {strict};").unwrap();
@@ -2104,6 +2276,7 @@ pub fn generate_kernel_pins_rust(
     .unwrap();
     writeln!(out, "pub const KERNEL_PINS: &[KernelPin] = &[").unwrap();
     for pin in &manifest.pins {
+        let resolved_schema_hash = pin.schema_hash.unwrap_or(expected_schema_hash);
         writeln!(out, "    KernelPin {{").unwrap();
         writeln!(out, "        target: {:?},", pin.target).unwrap();
         writeln!(out, "        os: {:?},", pin.os).unwrap();
@@ -2112,7 +2285,7 @@ pub fn generate_kernel_pins_rust(
         writeln!(out, "        local_name: {:?},", pin.local_name).unwrap();
         writeln!(out, "        asset_name: {:?},", pin.asset_name).unwrap();
         writeln!(out, "        sha256: {:?},", pin.sha256).unwrap();
-        writeln!(out, "        schema_hash: 0x{:016x},", pin.schema_hash).unwrap();
+        writeln!(out, "        schema_hash: 0x{resolved_schema_hash:016x},").unwrap();
         writeln!(
             out,
             "        kernel_input_hash: {:?},",
@@ -2305,13 +2478,8 @@ mod toml_mini {
             u32::try_from(v).map_err(|_| format!("key `{key}` out of u32 range: {v}"))
         }
 
-        pub(crate) fn req_str(&self, key: &str) -> Result<String, String> {
-            self.root
-                .entries
-                .get(key)
-                .ok_or_else(|| format!("missing required top-level key `{key}`"))?
-                .as_str(key)
-                .map(ToString::to_string)
+        pub(crate) fn opt_str(&self, key: &str) -> Result<Option<String>, String> {
+            self.root.opt_str(key)
         }
 
         pub(crate) fn array_of_tables(&self, name: &str) -> &[Table] {
@@ -2687,6 +2855,7 @@ fields = [
         assert!(!hpp.contains("KernelFnPtr"));
 
         let cu = generate_cpp_source(&spec, "sm90", "linux").unwrap();
+        assert!(cu.contains("static_assert(STRASSEN_BUILT_SM == 90u"));
         assert!(cu.contains(".built_sm = 90u,"));
         assert!(cu.contains(".built_os = 1u,"));
         assert!(cu.contains(".rms_norm_bf16 = &rms_norm_bf16,"));
@@ -2805,7 +2974,7 @@ fields = [
                 local_name: req.local_name.to_string(),
                 asset_name: format!("libstrassen_kernels_{}-linux-x86_64-0123456789ab.so", req.sm),
                 sha256: sha.to_string(),
-                schema_hash: hash,
+                schema_hash: Some(hash),
                 kernel_input_hash: input_hash.to_string(),
                 url: format!(
                     "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-0123456789ab/libstrassen_kernels_{}-linux-x86_64-0123456789ab.so",
@@ -2851,9 +3020,153 @@ fields = [
         assert!(generated.contains(input_hash));
         assert!(generated.contains(&format!("schema_hash: 0x{hash:016x},")));
 
-        // Stale schema_hash fails validation.
+        // Stale schema_hash fails validation (even when strict == false on a populated manifest).
         let mut stale = reparsed.clone();
-        stale.schema_hash ^= 1;
+        stale.schema_hash = Some(hash ^ 1);
         assert!(validate_kernel_pins(&stale, &spec, true, PlatformSet::LinuxX86_64, None).is_err());
+        assert!(validate_kernel_pins(&stale, &spec, false, PlatformSet::LinuxX86_64, None).is_err());
+
+        // Missing schema_hash fails on a populated or strict manifest.
+        let mut missing_hash = reparsed.clone();
+        missing_hash.schema_hash = None;
+        for pin in &mut missing_hash.pins {
+            pin.schema_hash = None;
+        }
+        assert!(
+            validate_kernel_pins(&missing_hash, &spec, true, PlatformSet::LinuxX86_64, None)
+                .is_err()
+        );
+        assert!(
+            validate_kernel_pins(&missing_hash, &spec, false, PlatformSet::LinuxX86_64, None)
+                .is_err()
+        );
+
+        // Placeholder manifest omitting `schema_hash` validates even when `kernels.toml` hash changes,
+        // and derives the freshly computed `SIDECAR_SCHEMA_HASH` into generated Rust code (`cl-1446`).
+        let placeholder_toml = include_str!("../../kernel-pins.toml");
+        let placeholder = parse_kernel_pins(placeholder_toml).unwrap();
+        assert_eq!(
+            placeholder.schema_hash, None,
+            "committed dev placeholder kernel-pins.toml must omit hand-copied schema_hash"
+        );
+        let mutated_spec =
+            parse_spec(&SAMPLE_TOML.replace("head_dims = [64, 128]", "head_dims = [64, 128, 256]"))
+                .unwrap();
+        let mutated_hash = compute_schema_hash(&mutated_spec);
+        assert_ne!(mutated_hash, hash);
+        let generated_placeholder =
+            generate_kernel_pins_rust(&placeholder, &mutated_spec, false, PlatformSet::All)
+                .unwrap();
+        assert!(generated_placeholder.contains("pub const KERNEL_PINS_STRICT: bool = false;"));
+        assert!(generated_placeholder.contains(&format!("schema_hash: 0x{mutated_hash:016x},")));
+        // Empty placeholder MUST fail strict validation.
+        assert!(
+            validate_kernel_pins(&placeholder, &mutated_spec, true, PlatformSet::All, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn code_driven_build_policy_and_shipped_sm_lists() {
+        // Release packaging (`dist`) is ALWAYS strict All and refuses `dev-unpinned-kernels`.
+        assert_eq!(
+            resolve_kernel_pins_build_policy("dist", KernelPinsBuildFeatures::default()).unwrap(),
+            KernelPinsBuildPolicy {
+                strict: true,
+                platform_set: PlatformSet::All,
+            }
+        );
+        assert!(
+            resolve_kernel_pins_build_policy(
+                "dist",
+                KernelPinsBuildFeatures {
+                    dev_unpinned: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+
+        // `cozy` default (`strict_release: true`): strict in `release` and `rc-dev`, unpinned in `debug`.
+        let cozy_default = KernelPinsBuildFeatures {
+            strict_release: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_kernel_pins_build_policy("debug", cozy_default).unwrap(),
+            KernelPinsBuildPolicy {
+                strict: false,
+                platform_set: PlatformSet::All,
+            }
+        );
+        assert_eq!(
+            resolve_kernel_pins_build_policy("release", cozy_default).unwrap(),
+            KernelPinsBuildPolicy {
+                strict: true,
+                platform_set: PlatformSet::All,
+            }
+        );
+        assert_eq!(
+            resolve_kernel_pins_build_policy("rc-dev", cozy_default).unwrap(),
+            KernelPinsBuildPolicy {
+                strict: true,
+                platform_set: PlatformSet::All,
+            }
+        );
+        // Explicit `dev-unpinned-kernels` opts non-dist dev release builds out.
+        assert_eq!(
+            resolve_kernel_pins_build_policy(
+                "release",
+                KernelPinsBuildFeatures {
+                    strict_release: true,
+                    dev_unpinned: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            KernelPinsBuildPolicy {
+                strict: false,
+                platform_set: PlatformSet::All,
+            }
+        );
+
+        // `rc-dev.yaml` feature `strict-kernel-pins-linux-x86_64` enforces LinuxX86_64.
+        assert_eq!(
+            resolve_kernel_pins_build_policy(
+                "rc-dev",
+                KernelPinsBuildFeatures {
+                    strict_release: true,
+                    strict_linux_x86_64: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            KernelPinsBuildPolicy {
+                strict: true,
+                platform_set: PlatformSet::LinuxX86_64,
+            }
+        );
+        // Combining `dev-unpinned-kernels` with `strict-kernel-pins*` is a hard error.
+        assert!(
+            resolve_kernel_pins_build_policy(
+                "debug",
+                KernelPinsBuildFeatures {
+                    strict_all: true,
+                    dev_unpinned: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            shipped_sm_codes_for_platform("linux-x86_64").unwrap(),
+            vec!["80", "86", "89", "90", "100", "103", "120", "121"]
+        );
+        assert_eq!(
+            shipped_sm_codes_for_platform("windows-x86_64").unwrap(),
+            vec!["86", "89", "120"]
+        );
+        assert!(shipped_sm_codes_for_platform("unknown-os").is_err());
     }
 }

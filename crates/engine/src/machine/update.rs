@@ -13,7 +13,10 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
 };
 use crate::{origin::Machine, stop::Stop};
 
@@ -452,6 +455,9 @@ pub(crate) fn recover_activation(paths: &Paths) -> io::Result<Recovered> {
             None => Recovered::Nothing,
         }),
         "succeeded" => {
+            if let Some(strassen) = &pending.strassen {
+                cleanup_strassen_backups(&strassen.backups);
+            }
             remove_pending(paths)?;
             Ok(Recovered::Nothing)
         }
@@ -547,6 +553,7 @@ struct SidecarContext {
     gpus: Vec<super::receipt::Gpu>,
     runtime: tokio::runtime::Handle,
     dev: bool,
+    allow_unpinned_kernels: bool,
 }
 
 pub(crate) struct Updates {
@@ -657,20 +664,34 @@ impl Updates {
         gpus: Vec<super::receipt::Gpu>,
         runtime: tokio::runtime::Handle,
         dev: bool,
+        allow_unpinned_kernels: bool,
     ) {
         let _ = self.sidecar_context.set(SidecarContext {
             home,
             gpus,
             runtime,
             dev,
+            allow_unpinned_kernels,
         });
+    }
+
+    /// Whether `cozy machine serve --allow-unpinned-kernels` was passed explicitly (`cl-1446`).
+    pub(crate) fn allow_unpinned_kernels(&self) -> bool {
+        self.sidecar_context
+            .get()
+            .is_some_and(|ctx| ctx.allow_unpinned_kernels)
     }
 
     /// Whether this machine allows dev hot-swaps of exact per-SM CUDA kernel sidecar files
     /// (`cozy machine update <pod> --strassen <local.so>`): true when running a committed dev
-    /// engine (`binary-dev` marker) or configured with `dev = true`.
+    /// engine (`binary-dev` marker), configured with `dev = true`, or started with
+    /// `--allow-unpinned-kernels`.
     pub(crate) fn allow_dev_sidecar_upload(&self) -> bool {
-        self.dev() || self.sidecar_context.get().is_some_and(|ctx| ctx.dev)
+        self.dev()
+            || self
+                .sidecar_context
+                .get()
+                .is_some_and(|ctx| ctx.dev || ctx.allow_unpinned_kernels)
     }
 
     fn retire_native(&self) -> io::Result<()> {
@@ -857,7 +878,13 @@ impl Updates {
         status.to.strassen_sha256 = self.strassen_sha256();
         status.error.clear();
         status.enter("succeeded");
-        self.commit_status(status)
+        let res = self.commit_status(status);
+        if res.is_ok() {
+            if let Some(strassen) = &pending.strassen {
+                cleanup_strassen_backups(&strassen.backups);
+            }
+        }
+        res
     }
 
     /// The durable success is authoritative even if removing the rollback record fails. A
@@ -1464,7 +1491,7 @@ impl Updates {
             &ctx.home,
             &required_sms,
             skip_local_names,
-            self.has_manual_strassen_override(),
+            self.has_manual_strassen_override() || self.allow_unpinned_kernels(),
             &ctx.runtime,
         )
         .map_err(|e| {
@@ -1946,24 +1973,56 @@ fn is_strassen_stage_file(file: &str) -> bool {
             || platform::release::is_strassen_archive_name(file))
 }
 
-/// Keeps `.<name>-previous` backups beside each existing destination before any file is swapped.
+static STRASSEN_BACKUP_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Best-effort cleanup of stale unlocked backup files left beside `name` (both generation-stamped
+/// `.<name>.prev-*` and legacy `.<name>-previous`). Files still mapped/locked by a running
+/// Windows executor are skipped silently so they never block subsequent swaps (`cl-1446`).
+fn prune_stale_strassen_backups(parent: &Path, name: &str) {
+    let prev_prefix = format!(".{name}.prev-");
+    let legacy_fixed = format!(".{name}-previous");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with(&prev_prefix) || file_name == legacy_fixed {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Keeps unique generation-stamped `.<name>.prev-<pid>-<gen>` backups beside each existing
+/// destination before any file is swapped.
+///
+/// Using unique generation names (and `fs::copy` instead of `fs::hard_link` on Windows) prevents
+/// repeated swaps from failing with `swap_backup_failed` if an earlier Windows executor still
+/// holds a previously mapped DLL open (`cl-1446`).
 pub(super) fn backup_strassen_targets(items: &[StrassenSwapItem]) -> io::Result<Vec<StrassenBackup>> {
     let mut backups = Vec::with_capacity(items.len());
+    let pid = std::process::id();
     for item in items {
         let Some(parent) = item.target.parent() else {
             return Err(invalid("Strassen target path has no parent directory"));
         };
         fs::create_dir_all(parent)?;
+        prune_stale_strassen_backups(parent, &item.name);
         match fs::symlink_metadata(&item.target) {
             Ok(meta) => {
-                let prev = item.target.with_file_name(format!(".{}-previous", item.name));
-                match fs::remove_file(&prev) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
+                let prev = loop {
+                    let generation = STRASSEN_BACKUP_GEN.fetch_add(1, AtomicOrdering::Relaxed);
+                    let candidate = parent.join(format!(".{}.prev-{pid}-{generation}", item.name));
+                    if fs::symlink_metadata(&candidate).is_err() {
+                        break candidate;
+                    }
+                };
                 if meta.file_type().is_symlink() {
                     let link_target = fs::read_link(&item.target)?;
                     platform::durable::symlink(&link_target, &prev)?;
+                } else if cfg!(windows) {
+                    // Avoid NTFS hard-link sharing of a loaded DLL's image-section lock (`cl-1446`).
+                    fs::copy(&item.target, &prev)?;
                 } else {
                     fs::hard_link(&item.target, &prev)
                         .or_else(|_| fs::copy(&item.target, &prev).map(drop))?;
@@ -1983,6 +2042,22 @@ pub(super) fn backup_strassen_targets(items: &[StrassenSwapItem]) -> io::Result<
         }
     }
     Ok(backups)
+}
+
+/// Best-effort cleanup of backup files created by [`backup_strassen_targets`] after a swap
+/// succeeds, plus any unlocked stale `.<name>.prev-*` / `.<name>-previous` files beside targets.
+pub(super) fn cleanup_strassen_backups(backups: &[StrassenBackup]) {
+    for backup in backups {
+        if let Some(prev) = &backup.previous {
+            let _ = fs::remove_file(prev);
+        }
+        if let (Some(parent), Some(name)) = (
+            backup.target.parent(),
+            backup.target.file_name().and_then(|n| n.to_str()),
+        ) {
+            prune_stale_strassen_backups(parent, name);
+        }
+    }
 }
 
 /// Atomically swaps every prepared Strassen item in order using `platform::durable::replace_program`
@@ -2021,8 +2096,9 @@ pub(super) fn swap_strassen_items(items: &[StrassenSwapItem], backups: &[Strasse
     Ok(())
 }
 
-/// Restores backed-up Strassen targets in reverse order (renaming `.*-previous` back over existing
-/// targets and removing newly created ones).
+/// Restores backed-up Strassen targets in reverse order (renaming generation backups back over
+/// existing targets, using `replace_program` fallback for loaded Windows DLLs, and removing newly
+/// created ones).
 fn restore_strassen_backups(backups: &[StrassenBackup]) -> io::Result<()> {
     let mut first_error = None;
     for backup in backups.iter().rev() {
@@ -2035,7 +2111,16 @@ fn restore_strassen_backups(backups: &[StrassenBackup]) -> io::Result<()> {
                     Ok(())
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
+                Err(_) => {
+                    let replaced = platform::durable::replace_program(&backup.target, prev);
+                    if replaced.is_ok() {
+                        let _ = fs::remove_file(prev);
+                        if let Some(dir) = backup.target.parent() {
+                            let _ = platform::durable::sync_dir(dir);
+                        }
+                    }
+                    replaced
+                }
             },
             None => match fs::remove_file(&backup.target) {
                 Ok(()) => {
@@ -2411,10 +2496,19 @@ mod tests {
         assert_eq!(restarts.load(Ordering::SeqCst), 0, "strassen-only update must NOT restart Engine");
         assert_eq!(retires.load(Ordering::SeqCst), 1, "idle native executors must be retired once");
         assert_eq!(fs::read(bin_dir.join(crate::native_executor::LLM_BIN_NAME)).unwrap(), new_bytes);
-        assert_eq!(
-            fs::read(bin_dir.join(format!(".{}-previous", crate::native_executor::LLM_BIN_NAME))).unwrap(),
-            initial_bytes
-        );
+        let backup_prefix = format!(".{}.prev-", crate::native_executor::LLM_BIN_NAME);
+        let backup_files: Vec<PathBuf> = fs::read_dir(&bin_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&backup_prefix))
+            })
+            .collect();
+        assert_eq!(backup_files.len(), 1, "expected one generation-stamped backup file");
+        assert_eq!(fs::read(&backup_files[0]).unwrap(), initial_bytes);
         assert_eq!(fs::read(&sidecar_path).unwrap(), sidecar_bytes, "CUDA sidecar must never be modified");
 
         // Re-submitting the identical digest is an idempotent no-op (no retirement or restart).
@@ -2654,5 +2748,65 @@ mod tests {
         assert!(lifecycle.holding());
         drop(activation);
         assert!(!lifecycle.holding());
+    }
+
+    #[test]
+    fn repeated_strassen_backups_never_collide_on_leftover_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("lib");
+        let stage_dir = dir.path().join("stage");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let target = lib_dir.join("strassen_kernels_sm89.dll");
+        fs::write(&target, b"dll-v1").unwrap();
+        // Simulate a leftover legacy fixed `.name-previous` file that cannot collide with the new
+        // generation-stamped scheme (and gets pruned when unlocked).
+        let legacy = lib_dir.join(".strassen_kernels_sm89.dll-previous");
+        fs::write(&legacy, b"legacy-prev").unwrap();
+
+        let staged1 = stage_dir.join("v2.dll");
+        fs::write(&staged1, b"dll-v2").unwrap();
+        let items1 = vec![StrassenSwapItem {
+            name: "strassen_kernels_sm89.dll".into(),
+            kind: platform::release::StrassenFileKind::Library,
+            staged: staged1,
+            symlink_target: None,
+            target: target.clone(),
+        }];
+        let b1 = backup_strassen_targets(&items1).unwrap();
+        let prev1 = b1[0].previous.clone().unwrap();
+        assert!(
+            prev1
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".strassen_kernels_sm89.dll.prev-")
+        );
+        assert!(!legacy.exists(), "unlocked legacy -previous file must be pruned");
+        swap_strassen_items(&items1, &b1).unwrap();
+
+        // Simulate Windows refusing to delete `prev1` while an executor still maps it (skip cleanup
+        // and leave a pre-existing directory/file at `prev1`), then run a second swap immediately:
+        // backup_strassen_targets MUST pick a distinct generation name instead of failing with
+        // `swap_backup_failed`.
+        let staged2 = stage_dir.join("v3.dll");
+        fs::write(&staged2, b"dll-v3").unwrap();
+        let items2 = vec![StrassenSwapItem {
+            name: "strassen_kernels_sm89.dll".into(),
+            kind: platform::release::StrassenFileKind::Library,
+            staged: staged2,
+            symlink_target: None,
+            target: target.clone(),
+        }];
+        let b2 = backup_strassen_targets(&items2).unwrap();
+        let prev2 = b2[0].previous.clone().unwrap();
+        assert_ne!(prev1, prev2, "subsequent swap must use a fresh generation backup name");
+        swap_strassen_items(&items2, &b2).unwrap();
+        cleanup_strassen_backups(&b2);
+
+        assert_eq!(fs::read(&target).unwrap(), b"dll-v3");
+        assert!(!prev1.exists());
+        assert!(!prev2.exists());
     }
 }

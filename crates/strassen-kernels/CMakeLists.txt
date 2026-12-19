@@ -332,7 +332,7 @@ add_library("${SIDECAR_TARGET}" SHARED "${GEN_DIR}/kernel_table.cu"
     $<TARGET_OBJECTS:sk_exact> $<TARGET_OBJECTS:sk_cudnn>
     $<TARGET_OBJECTS:sk_adapted> $<TARGET_OBJECTS:sk_upstream>)
 sk_apply_common("${SIDECAR_TARGET}" 20 FALSE)
-target_compile_definitions("${SIDECAR_TARGET}" PRIVATE ${TABLE_DEFINES})
+target_compile_definitions("${SIDECAR_TARGET}" PRIVATE ${TABLE_DEFINES} STRASSEN_BUILT_SM=${STRASSEN_SM})
 if(UNIX AND NOT APPLE)
     target_link_options("${SIDECAR_TARGET}" PRIVATE -Wl,-Bsymbolic -Wl,-z,defs)
     target_link_libraries("${SIDECAR_TARGET}" PRIVATE ${CMAKE_DL_LIBS})

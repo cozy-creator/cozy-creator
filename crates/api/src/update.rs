@@ -939,10 +939,34 @@ fn recover_interrupted_activation(home: &platform::paths::Home) {
     let _ = std::fs::remove_file(&path);
 }
 
+static KERNEL_BACKUP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Best-effort cleanup of stale unlocked kernel backup files left beside `local_name`
+/// (from previous swaps or loaded Windows DLLs that have since been released). Files still
+/// held open by a running process are skipped silently (`cl-1446`).
+fn prune_stale_kernel_backups(parent: &Path, local_name: &str) {
+    let prev_prefix = format!(".{local_name}.prev-");
+    let legacy_backup_prefix = format!(".{local_name}.cozy-backup-");
+    let legacy_fixed = format!(".{local_name}-previous");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prev_prefix)
+            || name.starts_with(&legacy_backup_prefix)
+            || name == legacy_fixed
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn prepare_kernel_backups(items: &[StagedKernelItem]) -> Result<Vec<KernelBackup>, Error> {
     let mut backups = Vec::with_capacity(items.len());
     let pid = std::process::id();
-    for (idx, item) in items.iter().enumerate() {
+    for item in items {
         let Some(parent) = item.dest.parent() else {
             cleanup_kernel_backups(&backups);
             return Err(local(
@@ -954,13 +978,30 @@ fn prepare_kernel_backups(items: &[StagedKernelItem]) -> Result<Vec<KernelBackup
             cleanup_kernel_backups(&backups);
             return Err(local(&format!("create {}", parent.display()), e));
         }
+        prune_stale_kernel_backups(parent, &item.local_name);
         match std::fs::symlink_metadata(&item.dest) {
             Ok(_) => {
-                let bak = parent.join(format!(".{}.cozy-backup-{pid}-{idx}", item.local_name));
-                let _ = std::fs::remove_file(&bak);
-                if let Err(e) = std::fs::hard_link(&item.dest, &bak)
-                    .or_else(|_| std::fs::copy(&item.dest, &bak).map(drop))
-                {
+                // Allocate a unique generation-stamped backup path so repeated swaps never
+                // collide with a previously mapped Windows DLL backup still held by an executor.
+                let bak = loop {
+                    let generation =
+                        KERNEL_BACKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let candidate =
+                        parent.join(format!(".{}.prev-{pid}-{generation}", item.local_name));
+                    if std::fs::symlink_metadata(&candidate).is_err() {
+                        break candidate;
+                    }
+                };
+                // On Windows, `fs::hard_link` shares the mapped image section lock with any
+                // running executor holding the DLL open, preventing cleanup on swap; copy to an
+                // independent file instead (`cl-1446`).
+                let backup_res = if cfg!(windows) {
+                    std::fs::copy(&item.dest, &bak).map(drop)
+                } else {
+                    std::fs::hard_link(&item.dest, &bak)
+                        .or_else(|_| std::fs::copy(&item.dest, &bak).map(drop))
+                };
+                if let Err(e) = backup_res {
                     cleanup_kernel_backups(&backups);
                     return Err(local(&format!("back up {}", item.dest.display()), e));
                 }
@@ -1024,6 +1065,12 @@ fn cleanup_kernel_backups(backups: &[KernelBackup]) {
     for entry in backups {
         if let Some(bak) = &entry.backup {
             let _ = std::fs::remove_file(bak);
+        }
+        if let (Some(parent), Some(name)) = (
+            entry.dest.parent(),
+            entry.dest.file_name().and_then(|n| n.to_str()),
+        ) {
+            prune_stale_kernel_backups(parent, name);
         }
     }
 }
@@ -1930,5 +1977,57 @@ JSON\n\
         assert!(!k2.exists());
         assert!(!k1_bak.exists());
         assert!(!recovery_record_path(&home).exists());
+    }
+
+    #[test]
+    fn repeated_kernel_backups_use_unique_generations_and_prune_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecars = dir.path().join("sidecars");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir_all(&sidecars).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let dest = sidecars.join("strassen_kernels_sm89.dll");
+        std::fs::write(&dest, b"dll-v1").unwrap();
+        // Simulate a stale fixed legacy backup left behind by an earlier swap.
+        let legacy = sidecars.join(".strassen_kernels_sm89.dll-previous");
+        std::fs::write(&legacy, b"stale-legacy").unwrap();
+
+        let mut staged1 = tempfile::NamedTempFile::new_in(&stage).unwrap();
+        io::Write::write_all(&mut staged1, b"dll-v2").unwrap();
+        let items1 = vec![StagedKernelItem {
+            local_name: "strassen_kernels_sm89.dll".to_owned(),
+            staged: staged1.into_temp_path(),
+            dest: dest.clone(),
+        }];
+        let b1 = prepare_kernel_backups(&items1).unwrap();
+        let bak1 = b1[0].backup.clone().unwrap();
+        assert!(
+            bak1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".strassen_kernels_sm89.dll.prev-")
+        );
+        assert!(!legacy.exists(), "stale legacy backup must be pruned");
+        swap_staged_kernels_with_backups(&items1, &b1).unwrap();
+
+        // Simulate Windows holding `bak1` locked (do NOT call cleanup_kernel_backups yet) and
+        // immediately run a second backup + swap: must pick a distinct generation path and succeed!
+        let mut staged2 = tempfile::NamedTempFile::new_in(&stage).unwrap();
+        io::Write::write_all(&mut staged2, b"dll-v3").unwrap();
+        let items2 = vec![StagedKernelItem {
+            local_name: "strassen_kernels_sm89.dll".to_owned(),
+            staged: staged2.into_temp_path(),
+            dest: dest.clone(),
+        }];
+        let b2 = prepare_kernel_backups(&items2).unwrap();
+        let bak2 = b2[0].backup.clone().unwrap();
+        assert_ne!(bak1, bak2, "repeated swaps must never collide on backup path");
+        swap_staged_kernels_with_backups(&items2, &b2).unwrap();
+        cleanup_kernel_backups(&b2);
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"dll-v3");
+        assert!(!bak1.exists());
+        assert!(!bak2.exists());
     }
 }

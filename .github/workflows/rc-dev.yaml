@@ -106,9 +106,9 @@ jobs:
     with:
       ref: ${{ github.sha }}
       build: ${{ needs.changed.outputs.build }}
+      features: strict-kernel-pins-linux-x86_64
       profile: rc-dev
       kernel_pins_artifact: ${{ needs.kernels.outputs.pins_artifact_name }}
-      kernel_pins_platform_set: linux-x86_64
 
   publish:
     needs: [changed, build]
@@ -147,6 +147,8 @@ jobs:
             chmod +x "$bin"
             version=$("$bin" --version | awk '{print $2}')
             case $version in *"+dev.g${SHA:0:8}" | *"-dev+g${SHA:0:8}") ;; *) echo "::error::the dev cozy says $version"; exit 1 ;; esac
+            "$bin" __cozy_runtime --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
+              || { echo "::error::RC cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
             cozy_asset="cozy-$version-linux-x86_64"
             cp "$bin" "up/$cozy_asset"
           fi

@@ -243,12 +243,14 @@ jobs:
             pnpm --dir web/app build
             case "$BUILD_PROFILE" in
               release)
-                cargo build --locked --release --bin cozy --bin cozy-journeys
+                cargo build --locked --release -p cozy --bin cozy --features dev-unpinned-kernels
+                cargo build --locked --release -p cozy-journeys --bin cozy-journeys
                 COZY_BIN="$PWD/target/release/cozy"
                 JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
                 ;;
               rc-dev)
-                cargo build --locked --profile rc-dev --bin cozy --bin cozy-journeys
+                cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+                cargo build --locked --profile rc-dev -p cozy-journeys --bin cozy-journeys
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
                 ;;
@@ -368,11 +370,11 @@ jobs:
             pnpm --dir web/app build
             case "$BUILD_PROFILE" in
               release)
-                cargo build --locked --release --bin cozy
+                cargo build --locked --release -p cozy --bin cozy --features dev-unpinned-kernels
                 COZY_BIN="$PWD/target/release/cozy"
                 ;;
               rc-dev)
-                cargo build --locked --profile rc-dev --bin cozy
+                cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 ;;
               *)
@@ -542,7 +544,8 @@ jobs:
             pnpm --dir web/app build
             case "$BUILD_PROFILE" in
               release)
-                cargo build --locked --release --bin cozy --bin cozy-journeys --bin cozy-eval
+                cargo build --locked --release -p cozy --bin cozy --features dev-unpinned-kernels
+                cargo build --locked --release --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/release/cozy"
                 JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
                 EVAL_BIN="$PWD/target/release/cozy-eval"
@@ -554,7 +557,8 @@ jobs:
                 EVAL_BIN="$PWD/target/debug/cozy-eval"
                 ;;
               *)
-                cargo build --locked --profile rc-dev --bin cozy --bin cozy-journeys --bin cozy-eval
+                cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+                cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
                 EVAL_BIN="$PWD/target/rc-dev/cozy-eval"

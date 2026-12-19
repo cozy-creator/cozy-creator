@@ -17,6 +17,17 @@ default = []
 cuda = ["dep:libloading"]
 # Dynamic Apple Silicon `.metallib` loading (`strassen_kernels_apple.metallib`).
 metal = ["dep:libloading"]
+# Code-driven release strictness (enabled by default in `crates/cozy`): enforces complete verified
+# `KERNEL_PINS` on every non-debug build (`release`, `rc-dev`, `dist`) unless a non-`dist` dev
+# build explicitly opts out with `dev-unpinned-kernels` (`cl-1446`).
+strict-kernel-pins-release = []
+# Force strict `PlatformSet::All` kernel pins in any profile (including debug).
+strict-kernel-pins = []
+# Force strict `PlatformSet::LinuxX86_64` kernel pins in any profile (`rc-dev.yaml`).
+strict-kernel-pins-linux-x86_64 = []
+# Explicit opt-out for unpinned local/CI dev release builds (forbidden under `dist` profile and
+# incompatible with `strict-kernel-pins*`).
+dev-unpinned-kernels = []
 
 [dependencies]
 serde.workspace = true

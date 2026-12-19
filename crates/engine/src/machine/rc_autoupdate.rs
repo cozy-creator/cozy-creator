@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::update::{
-    backup_strassen_targets, swap_strassen_items, Paths, StrassenSwapItem, Updates,
+    backup_strassen_targets, cleanup_strassen_backups, swap_strassen_items, Paths,
+    StrassenSwapItem, Updates,
 };
 
 /// Manifest asset name on the `strassen-rc-dev` GitHub prerelease.
@@ -766,6 +767,7 @@ where
     swap_strassen_items(&valid_items, &backups).map_err(|e| {
         AutoUpdateError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
+    cleanup_strassen_backups(&backups);
 
     Ok(StrassenSyncReport {
         commit: manifest.commit,
@@ -1293,6 +1295,7 @@ fn sync_cozy_on_boot(
     home: &platform::paths::Home,
     updates: &Updates,
     runtime: &tokio::runtime::Handle,
+    allow_unpinned_kernels: bool,
     transport: &dyn Transport,
 ) -> Result<Option<String>, AutoUpdateError> {
     let Some(launch) = super::binary::launch() else {
@@ -1301,7 +1304,8 @@ fn sync_cozy_on_boot(
     let rc_minor = normalize_rc_channel(rc_minor)?;
     let base_url = ::api::prerelease::rc("cozy-creator", &rc_minor);
     let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
-    let manual_strassen_override = updates.has_manual_strassen_override();
+    let manual_strassen_override =
+        updates.has_manual_strassen_override() || allow_unpinned_kernels;
     let required_sms: Vec<String> = ::api::sidecars::detect_local_gpus()
         .backend
         .map(|b| ::api::sidecars::kernel_pin_targets_for_backend(release::TARGET, &b))
@@ -1511,6 +1515,7 @@ pub(crate) fn sync_cozy_on_boot_entry(
     runtime: &tokio::runtime::Handle,
     rental: bool,
     _dev: bool,
+    allow_unpinned_kernels: bool,
 ) {
     if !should_autoupdate_on_boot(rental, ::api::VERSION) {
         return;
@@ -1541,7 +1546,15 @@ pub(crate) fn sync_cozy_on_boot_entry(
     let transport = HttpTransport {
         runtime: runtime.clone(),
     };
-    match sync_cozy_on_boot(rc_minor, paths, home, updates, runtime, &transport) {
+    match sync_cozy_on_boot(
+        rc_minor,
+        paths,
+        home,
+        updates,
+        runtime,
+        allow_unpinned_kernels,
+        &transport,
+    ) {
         Ok(Some(version)) => {
             tracing::info!(
                 target: crate::config::MACHINE,

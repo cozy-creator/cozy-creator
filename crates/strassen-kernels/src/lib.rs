@@ -19,8 +19,8 @@ pub mod plan_cache;
 pub mod telemetry;
 
 #[cfg(feature = "cuda")]
-pub use abi::probe_sidecar_abi_version;
-pub use abi::{SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH};
+pub use abi::{SidecarProbeInfo, probe_sidecar_abi, probe_sidecar_abi_version};
+pub use abi::{SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH, expected_arch_from_sidecar_filename};
 pub use catalog::{
     KernelCategory, KernelDescriptor, KernelRegistry, NATIVE_KERNEL_INVENTORY, SmArch,
     TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,

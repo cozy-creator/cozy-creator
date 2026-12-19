@@ -83,21 +83,8 @@ jobs:
             *) echo "::error::$BRANCH is not an rc/* branch"; exit 1 ;;
           esac
 
-          default_arches="$(python3 - <<'PY'
-          import pathlib, re
-          src = pathlib.Path("crates/strassen-kernels/src/catalog.rs").read_text()
-          start = src.index("pub const ARCH_SPECS:")
-          body = src[start : src.index("];", start)]
-          sms = []
-          for blk in body.split("ArchSpec {")[1:]:
-              code = re.search(r"sm_code:\s*(\d+)", blk)
-              ship = re.search(r"ship_linux_x86_64:\s*(true|false)", blk)
-              if code and ship and ship.group(1) == "true":
-                  sms.append(code.group(1))
-          assert sms, "no Linux SMs parsed from ARCH_SPECS"
-          print(",".join(sms))
-          PY
-          )"
+          default_arches="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-sms linux-x86_64)"
+          [ -n "$default_arches" ] || { echo "::error::failed to resolve Linux SMs from strassen-kernels-codegen"; exit 1; }
           arches="${INPUT_SM_ARCHES:-$default_arches}"
           for sm in ${arches//,/ }; do
             case "$sm" in

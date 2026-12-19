@@ -15,7 +15,8 @@ name: _build-kernels
 #   - On MISS / partial hit (e.g. `linux-x86_64` already cached from `rc-dev`, `cozy-publish` needs
 #     `all`): compiles ONLY missing `(target, sm)` blobs, uploads immutable blobs to
 #     `kernel-blobs-<hash12>`, merges + attests `KERNEL-PINS-<hash12>.toml`, and uploads the
-#     `kernel-pins.toml` artifact for callers to bake into `cozy` via `COZY_REQUIRE_KERNEL_PINS=1`.
+#     `kernel-pins.toml` artifact for callers to bake into `cozy` via `COZY_KERNEL_PINS_FILE`
+#     under code-driven strictness (`dist` / `cozy` release default or `strict-kernel-pins*`).
 on:
   workflow_call:
     inputs:
@@ -113,11 +114,11 @@ jobs:
             local section="$1"
             local ref
             ref="$(toml_get crates/strassen-kernels/UPSTREAM-PINS.toml "$section" commit || true)"
-            if [ -z "$ref" ]; then
-              ref="$(toml_get crates/strassen-kernels/UPSTREAM-PINS.toml "$section" tag || true)"
+            if [[ ! "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "::error::[$section] in crates/strassen-kernels/UPSTREAM-PINS.toml must pin an exact 40-hex commit SHA (got '${ref:-<missing>}')"
+              exit 1
             fi
-            [ -n "$ref" ] || { echo "::error::missing commit/tag for [$section] in UPSTREAM-PINS.toml"; exit 1; }
-            printf '%s\n' "$ref"
+            printf '%s\n' "${ref,,}"
           }
 
           kernel_input_hash="$(./scripts/kernel-input-hash.sh)"
@@ -426,7 +427,7 @@ jobs:
               -DCOMFY_KITCHEN_DIR="$repo_root/third_party/comfy-kitchen" \
               -DCUDNN_FRONTEND_DIR="$repo_root/third_party/cudnn-frontend" \
               -DCUDNN_INCLUDE_DIR="$repo_root/third_party/cudnn-include"
-            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}"
+            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}" -- -k 0
           )
           cp "crates/strassen-kernels/build/sm${SM}/${local_name}" "dist/${asset_name}"
           chmod 0755 "dist/${asset_name}"
@@ -563,6 +564,10 @@ jobs:
           $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-toolkit"
           New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
           $Base = Get-TomlKey $Pins "windows" "cuda_redist_base"
+          # Note (`cr-412`): `cuda_nvrtc` (~100 MiB) is intentionally omitted. `cudnn-frontend`
+          # v1.35.1 includes `<nvrtc.h>` for its unused experimental OSS engine; `CMakeLists.txt`
+          # falls back to `csrc/shims/nvrtc_stub/nvrtc.h` when the toolkit lacks `nvrtc.h`, and
+          # hidden stubs in `cudnn_dlopen_trampoline.cpp` satisfy link symbols with zero nvrtc linkage.
           $Archives = @(
             @{ Path = (Get-TomlKey $Pins "windows" "cuda_nvcc_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_nvcc_sha256") },
             @{ Path = (Get-TomlKey $Pins "windows" "cuda_cudart_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cudart_sha256") },
@@ -652,7 +657,7 @@ jobs:
               "-DCUDNN_FRONTEND_DIR=$CudnnFrontendDir" `
               "-DCUDNN_INCLUDE_DIR=$CudnnIncludeDir"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cmake --build --preset "sm$Sm-win"
+            cmake --build --preset "sm$Sm-win" --parallel 2 -- -k 0
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location

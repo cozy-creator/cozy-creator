@@ -3,6 +3,7 @@
 //! ```text
 //! strassen-kernels-codegen [--spec <kernels.toml>] --print-hash
 //! strassen-kernels-codegen [--spec <kernels.toml>] --print-abi-version
+//! strassen-kernels-codegen --print-sms <linux-x86_64|linux-aarch64|windows-x86_64>
 //! strassen-kernels-codegen --spec <kernels.toml> --sm <sm80..sm121> --os <linux|windows> --out-dir <dir> [--rust-out <file>]
 //! strassen-kernels-codegen [--spec <kernels.toml>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]
 //! strassen-kernels-codegen [--spec <kernels.toml>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]
@@ -22,7 +23,8 @@ use strassen_kernels_codegen::{
     KernelPinEntry, PlatformSet, compute_schema_hash, format_kernel_pins_toml,
     generate_cmake_required_symbols, generate_cpp_header, generate_cpp_source,
     generate_kernel_pins_rust, generate_rust, load_kernel_pins_from_path, load_spec_from_path,
-    merge_kernel_pins, missing_pins_for_platform_set, validate_kernel_pins,
+    merge_kernel_pins, missing_pins_for_platform_set, shipped_sm_codes_for_platform,
+    validate_kernel_pins,
 };
 
 fn default_spec_path() -> PathBuf {
@@ -37,6 +39,7 @@ fn usage() {
         "Usage:\n  \
          strassen-kernels-codegen [--spec <kernels.toml>] --print-hash\n  \
          strassen-kernels-codegen [--spec <kernels.toml>] --print-abi-version\n  \
+         strassen-kernels-codegen --print-sms <linux-x86_64|linux-aarch64|windows-x86_64>\n  \
          strassen-kernels-codegen --spec <kernels.toml> --sm <arch> --os <linux|windows> --out-dir <dir> [--rust-out <file>]\n  \
          strassen-kernels-codegen [--spec <kernels.toml>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]\n  \
          strassen-kernels-codegen [--spec <kernels.toml>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]\n  \
@@ -64,7 +67,7 @@ fn parse_add_pin_spec(
         local_name: parts[4].to_string(),
         asset_name: parts[5].to_string(),
         sha256: parts[6].to_string(),
-        schema_hash,
+        schema_hash: Some(schema_hash),
         kernel_input_hash: input_hash.to_string(),
         url: parts[7].to_string(),
     })
@@ -79,6 +82,7 @@ fn run() -> Result<(), String> {
     let mut rust_out: Option<PathBuf> = None;
     let mut print_hash = false;
     let mut print_abi_version = false;
+    let mut print_sms: Option<String> = None;
     let mut check_pins: Option<PathBuf> = None;
     let mut missing_pins: Option<String> = None;
     let mut merge_pins = false;
@@ -119,6 +123,12 @@ fn run() -> Result<(), String> {
             }
             "--print-abi-version" => {
                 print_abi_version = true;
+            }
+            "--print-sms" => {
+                print_sms = Some(
+                    args.next()
+                        .ok_or("--print-sms requires <linux-x86_64|linux-aarch64|windows-x86_64>")?,
+                );
             }
             "--check-pins" => {
                 check_pins = Some(PathBuf::from(
@@ -182,6 +192,12 @@ fn run() -> Result<(), String> {
                 return Err(format!("unknown argument `{other}`"));
             }
         }
+    }
+
+    if let Some(platform) = print_sms {
+        let sms = shipped_sm_codes_for_platform(&platform)?;
+        println!("{}", sms.join(","));
+        return Ok(());
     }
 
     let spec_path = spec_path.unwrap_or_else(default_spec_path);

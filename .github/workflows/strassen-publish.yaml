@@ -136,21 +136,8 @@ jobs:
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
           version="${tag:-${ws_version}+g${sha8}}"
-          supported="$(python3 - <<'PY'
-          import pathlib, re
-          src = pathlib.Path("crates/strassen-kernels/src/catalog.rs").read_text()
-          start = src.index("pub const ARCH_SPECS:")
-          body = src[start : src.index("];", start)]
-          sms = []
-          for blk in body.split("ArchSpec {")[1:]:
-              code = re.search(r"sm_code:\s*(\d+)", blk)
-              ship = re.search(r"ship_linux_x86_64:\s*(true|false)", blk)
-              if code and ship and ship.group(1) == "true":
-                  sms.append(code.group(1))
-          assert sms, "no Linux SMs parsed from ARCH_SPECS"
-          print(",".join(sms))
-          PY
-          )"
+          supported="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-sms linux-x86_64)"
+          [ -n "$supported" ] || { echo "::error::failed to resolve Linux SMs from strassen-kernels-codegen"; exit 1; }
           arches="${INPUT_SM_ARCHES:-$supported}"
           IFS=',' read -r -a requested <<< "$arches"
           for sm in "${requested[@]}"; do

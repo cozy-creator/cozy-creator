@@ -6356,6 +6356,14 @@ impl StrassenKernelOps {
         Self::from_bundle(Arc::new(KernelSidecarBundle::load(path)?))
     }
 
+    /// Load a per-SM sidecar library and verify its embedded `built_sm` matches `arch`.
+    pub fn load_for_arch(path: &Path, arch: crate::kernels::SmArch) -> Result<Self> {
+        Self::from_bundle(Arc::new(KernelSidecarBundle::load_for_arch(
+            path,
+            Some(arch),
+        )?))
+    }
+
     /// Auto-discover and load the OS-appropriate sidecar for `arch` (exe directory,
     /// `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
     /// `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`).
@@ -14739,6 +14747,14 @@ impl StrassenConvVaeOps {
     /// SDPA availability (outside CUDA Graph capture).
     pub fn load(path: &Path) -> Result<Self> {
         Self::from_bundle(Arc::new(KernelSidecarBundle::load(path)?))
+    }
+
+    /// Load a Conv2d/VAE sidecar library and verify its embedded `built_sm` matches `arch`.
+    pub fn load_for_arch(path: &Path, arch: crate::kernels::SmArch) -> Result<Self> {
+        Self::from_bundle(Arc::new(KernelSidecarBundle::load_for_arch(
+            path,
+            Some(arch),
+        )?))
     }
 
     /// Auto-discover and load the OS-appropriate Conv2d/VAE sidecar for `arch`.

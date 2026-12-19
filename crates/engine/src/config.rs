@@ -26,6 +26,10 @@ pub struct Flags {
     /// Explicit Cozy home directory (argv handoff, replaces `COZY_HOME` for daemons).
     #[arg(long, value_name = "DIR")]
     pub home: Option<PathBuf>,
+    /// Dev-only explicit CLI override permitting unpinned local kernel sidecars (`cl-1446`;
+    /// bypasses pinned SHA-256 digest enforcement while still enforcing ABI/schema_hash/SM checks).
+    #[arg(long = "allow-unpinned-kernels")]
+    pub allow_unpinned_kernels: bool,
 }
 
 impl Flags {
@@ -78,6 +82,9 @@ pub(crate) struct Config {
     /// Whether worker run objects and results are encrypted at rest (`machine.encrypt_objects`).
     /// Defaults to `Off` for local machines and `Ephemeral` for `--rental`.
     pub encrypt_objects: EncryptObjects,
+    /// Explicit CLI override (`cozy machine serve --allow-unpinned-kernels`) permitting unpinned
+    /// local kernel sidecars while keeping ABI/schema_hash/SM checks active (`cl-1446`).
+    pub allow_unpinned_kernels: bool,
 }
 
 /// The one load, which declares the origins this machine fetches at a local address.
@@ -117,6 +124,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         vault_enabled: machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(Lifetime::Local, machine),
+        allow_unpinned_kernels: false,
     })
 }
 
@@ -209,6 +217,7 @@ fn from_loaded(
         vault_enabled: !rental && machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(lifetime, machine),
+        allow_unpinned_kernels: false,
     })
 }
 
@@ -430,5 +439,19 @@ mod tests {
                 "expected 'ignoring' warning for {name}, got {warnings:?}"
             );
         }
+    }
+
+    #[test]
+    fn allow_unpinned_kernels_cli_flag_defaults_false_and_parses_explicitly() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct TestServe {
+            #[command(flatten)]
+            flags: super::Flags,
+        }
+        let default = TestServe::try_parse_from(["serve"]).unwrap();
+        assert!(!default.flags.allow_unpinned_kernels);
+        let explicit = TestServe::try_parse_from(["serve", "--allow-unpinned-kernels"]).unwrap();
+        assert!(explicit.flags.allow_unpinned_kernels);
     }
 }

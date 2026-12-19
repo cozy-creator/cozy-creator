@@ -232,16 +232,12 @@ jobs:
         with:
           name: ${{ needs.kernels.outputs.pins_artifact_name }}
           path: .kernel-pins
-      - name: Configure strict kernel pins environment
+      - name: Configure kernel pins input file (strictness enforced in code under dist profile)
         shell: bash
         run: |
           set -euo pipefail
           test -f "$GITHUB_WORKSPACE/.kernel-pins/kernel-pins.toml"
-          {
-            echo "COZY_KERNEL_PINS_FILE=$GITHUB_WORKSPACE/.kernel-pins/kernel-pins.toml"
-            echo "COZY_REQUIRE_KERNEL_PINS=1"
-            echo "COZY_KERNEL_PINS_PLATFORM_SET=all"
-          } >> "$GITHUB_ENV"
+          echo "COZY_KERNEL_PINS_FILE=$GITHUB_WORKSPACE/.kernel-pins/kernel-pins.toml" >> "$GITHUB_ENV"
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
