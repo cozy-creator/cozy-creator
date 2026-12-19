@@ -1376,7 +1376,7 @@ pub(crate) struct CudaEngineInner {
     /// in-flight conv2d scratch slabs so Rung 1 / `WarmCache` reclaim can NEVER evict live scratch
     /// during active step execution (`var-044`). Declared BEFORE `scratch_slabs` for clean drop.
     active_scratch_leases: Mutex<HashMap<u64, varena::ScratchUseGuard>>,
-    active_conv_leases: Mutex<Vec<varena::ScratchUseGuard>>,
+    active_conv_leases: Mutex<HashMap<u64, varena::ScratchUseGuard>>,
     scratch_slabs: Mutex<HashMap<u64, Arc<CudaScratchSlab>>>,
     /// Centralized step/engine-scoped VMM pins acquired automatically by `resolve_va` /
     /// `resolve_weight_part_va` whenever an unpinned `BoundBlockRegion` (e.g. a `PinnedModule`
@@ -1806,7 +1806,7 @@ impl Engine {
                     vram_budget_bytes,
                     cublas_workspace,
                     active_scratch_leases: Mutex::new(HashMap::new()),
-                    active_conv_leases: Mutex::new(Vec::new()),
+                    active_conv_leases: Mutex::new(HashMap::new()),
                     scratch_slabs: Mutex::new(HashMap::new()),
                     auto_pinned_regions: Mutex::new(HashMap::new()),
                     evicted_auto_pin_groups: Mutex::new(HashSet::new()),
@@ -2618,7 +2618,7 @@ impl Engine {
                     }
                     evicted_regions = evicted_regions.saturating_add(batch_ids.len());
                     cuda.varena_device
-                        .reclaim_regions(&batch_ids, true)
+                        .reclaim_regions_on_stream(&batch_ids, true, cuda.compute_stream.as_u64())
                         .unwrap_or(0)
                 },
             );
@@ -3114,7 +3114,9 @@ impl Engine {
                 // back into `varena::trim_fast()` when already running inside a `ReclaimHook`.
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
                 if !from_reclaim_hook {
-                    let _ = cuda.varena_device.trim_fast();
+                    let _ = cuda
+                        .varena_device
+                        .trim_fast_on_stream(cuda.compute_stream.as_u64());
                 }
             }
             #[cfg(feature = "metal")]
@@ -3195,7 +3197,11 @@ impl Engine {
                         ids.push(overlay.region.id());
                     }
                     if !ids.is_empty() {
-                        let _ = cuda.varena_device.reclaim_regions(&ids, true);
+                        let _ = cuda.varena_device.reclaim_regions_on_stream(
+                            &ids,
+                            true,
+                            cuda.compute_stream.as_u64(),
+                        );
                     }
                     drop(drained_overlays);
                 }
@@ -3225,7 +3231,9 @@ impl Engine {
                     .clear();
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
                 let _ = cuda.ops.cudnn_release_scratch(cuda.device);
-                let _ = cuda.varena_device.trim_fast();
+                let _ = cuda
+                    .varena_device
+                    .trim_fast_on_stream(cuda.compute_stream.as_u64());
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -3331,9 +3339,11 @@ impl Engine {
                         .retain(|(g, _)| g != group);
                     if let Some(overlay) = removed_overlay {
                         overlay.region.set_evict_capture_needed(false);
-                        let _ = cuda
-                            .varena_device
-                            .reclaim_regions(&[overlay.region.id()], true);
+                        let _ = cuda.varena_device.reclaim_regions_on_stream(
+                            &[overlay.region.id()],
+                            true,
+                            cuda.compute_stream.as_u64(),
+                        );
                         drop(overlay);
                     }
                     let mut ohwi = cuda
@@ -3396,6 +3406,36 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
+        }
+    }
+
+    /// Fence pending GPU work on `compute_stream` and release idle scratch leases + auto-pinned
+    /// weight regions for `arena_id` while preserving fixed-VA scratch reservations so `varena`
+    /// Rung 2/3 and `Engine`'s `WarmCache` hook can reclaim idle memory between warm runs without
+    /// invalidating captured `StepGraph` VAs.
+    pub(crate) fn release_idle_run_leases(
+        &self,
+        #[allow(unused_variables)] arena_id: u64,
+    ) -> Result<()> {
+        match &self.backend {
+            EngineBackend::Cpu(_) => Ok(()),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
+                cuda.sync_compute_stream()?;
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                let _ = cuda.varena_upload.sync_copy_stream();
+                cuda.release_scratch_lease(arena_id);
+                // Mark conv scratch eligible for lazy rematerialization in case Rung 3 tail-trims
+                // idle VMM conv slabs before the next graph replay or conv2d launch.
+                cuda.conv_slabs_unmapped.store(true, Ordering::Release);
+                if !cuda.has_active_scratch_leases() {
+                    cuda.release_auto_pinned_regions(true);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => metal.ctx.sync(),
         }
     }
 
@@ -3631,18 +3671,23 @@ impl Engine {
                     slabs.get(&arena_id).cloned()
                 };
                 if let Some(existing) = existing {
-                    if existing.bytes() >= capacity_bytes {
-                        cuda.ensure_scratch_lease(arena_id, &existing);
-                        return Ok(());
-                    }
                     if let CudaScratchSlab::Vmm(vmm) = existing.as_ref() {
+                        // Acquire the active-use lease BEFORE checking `bytes()` or growing so
+                        // Rung 3 cannot tail-trim the arena between mapping and kernel launch
+                        // (zero TOCTOU window).
+                        let lease = vmm.acquire_use();
+                        if vmm.bytes() >= capacity_bytes {
+                            cuda.install_scratch_lease(arena_id, lease);
+                            return Ok(());
+                        }
                         let target = capacity_bytes.max(vmm.high_water_mapped_bytes());
                         // Grow strictly OFF-LOCK so `varena::reclaim()` can never deadlock on `scratch_slabs`!
                         if vmm.ensure_mapped(target)? {
-                            cuda.ensure_scratch_lease(arena_id, &existing);
+                            cuda.install_scratch_lease(arena_id, lease);
                             // Mapped or grew in-place at identical VA — zero D2D copy, zero sync!
                             return Ok(());
                         }
+                        drop(lease);
                         // Exceeded virtual reservation: fall back safely to raw `DeviceBuf`.
                         let prev_mapped = vmm.mapped_bytes();
                         let alloc_len =
@@ -3691,6 +3736,9 @@ impl Engine {
                         return Ok(());
                     }
                     // Existing fallback working slab needs growth (strictly OFF-LOCK!).
+                    if existing.bytes() >= capacity_bytes {
+                        return Ok(());
+                    }
                     let prev_cap = existing.bytes();
                     let alloc_len = next_cuda_scratch_capacity(prev_cap, capacity_bytes);
                     let copy_len = live_prefix_bytes.min(prev_cap);
@@ -3749,15 +3797,23 @@ impl Engine {
                         cuda.vmm_scratch_reserve_bytes,
                         cuda.compute_stream.as_u64(),
                     )
-                    && vmm.ensure_mapped(alloc_len)?
                 {
-                    let slab = Arc::new(CudaScratchSlab::Vmm(vmm));
-                    let installed = {
-                        let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                        Arc::clone(slabs.entry(arena_id).or_insert_with(|| Arc::clone(&slab)))
-                    };
-                    cuda.ensure_scratch_lease(arena_id, &installed);
-                    return Ok(());
+                    let lease = vmm.acquire_use();
+                    if vmm.ensure_mapped(alloc_len)? {
+                        let slab = Arc::new(CudaScratchSlab::Vmm(vmm));
+                        let installed = {
+                            let mut slabs =
+                                cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+                            Arc::clone(slabs.entry(arena_id).or_insert_with(|| Arc::clone(&slab)))
+                        };
+                        if Arc::ptr_eq(&installed, &slab) {
+                            cuda.install_scratch_lease(arena_id, lease);
+                        } else {
+                            drop(lease);
+                            cuda.ensure_scratch_lease(arena_id, &installed);
+                        }
+                        return Ok(());
+                    }
                 }
                 let new_buf = DeviceBuf::alloc_on_stream(
                     Arc::clone(&cuda.driver),
@@ -4517,21 +4573,53 @@ impl CudaEngineInner {
     /// and release transient per-kernel conv2d scratch leases once the stream drains.
     pub(crate) fn sync_compute_stream(&self) -> Result<()> {
         self.driver.synchronize_stream(self.compute_stream)?;
-        self.active_conv_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let had_conv = {
+            let mut leases = self
+                .active_conv_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let had = !leases.is_empty();
+            leases.clear();
+            had
+        };
+        if had_conv {
+            self.conv_slabs_unmapped.store(true, Ordering::Release);
+        }
         Ok(())
+    }
+
+    /// Install an already-acquired active-use lease for `arena_id` (continuous lease handoff
+    /// from `VmmScratchSlab::acquire_use` + `ensure_mapped`).
+    fn install_scratch_lease(&self, arena_id: u64, guard: varena::ScratchUseGuard) {
+        let mut leases = self
+            .active_scratch_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.entry(arena_id).or_insert(guard);
+    }
+
+    /// Install an already-acquired active-use lease for a VMM conv2d scratch slab keyed by its
+    /// invariant base VA (bounded O(1), deduplicated across repeated conv launches).
+    fn install_conv_lease(&self, va: u64, guard: varena::ScratchUseGuard) {
+        let mut leases = self
+            .active_conv_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.entry(va).or_insert(guard);
     }
 
     /// Ensure an active-use lease is held for `arena_id` when backed by a `VmmScratchSlab`.
     fn ensure_scratch_lease(&self, arena_id: u64, slab: &CudaScratchSlab) {
+        if self
+            .active_scratch_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&arena_id)
+        {
+            return;
+        }
         if let Some(guard) = slab.acquire_use() {
-            let mut leases = self
-                .active_scratch_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            leases.entry(arena_id).or_insert(guard);
+            self.install_scratch_lease(arena_id, guard);
         }
     }
 
@@ -4925,106 +5013,112 @@ impl CudaEngineInner {
         min_bytes: usize,
         is_capturing: bool,
         name: &str,
-    ) -> Result<Arc<CudaScratchSlab>> {
+    ) -> Result<(Arc<CudaScratchSlab>, Option<varena::ScratchUseGuard>)> {
         let existing = slot_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(ref b) = existing
-            && b.bytes() >= min_bytes
-        {
-            return Ok(Arc::clone(b));
-        }
-        if is_capturing {
-            return Err(Error::Schedule(format!(
-                "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
-            )));
-        }
-        let _protect = self.varena_owner.protect_reclaim();
         let floor = if self.vram_budget_bytes >= 16 * 1024 * 1024 * 1024 {
             64 * 1024 * 1024
         } else {
             16 * 1024 * 1024
         };
         let cap = min_bytes.max(floor);
-        match existing {
-            Some(ref slab) if slab.is_vmm() => {
-                if let CudaScratchSlab::Vmm(vmm) = slab.as_ref() {
-                    let target = cap.max(vmm.high_water_mapped_bytes());
-                    // Grow strictly OFF-LOCK so `varena::reclaim()` can never deadlock!
-                    if vmm.ensure_mapped(target)? {
-                        return Ok(Arc::clone(slab));
-                    }
+
+        if let Some(ref slab) = existing {
+            if let CudaScratchSlab::Vmm(vmm) = slab.as_ref() {
+                // Acquire active-use lease BEFORE checking `bytes()` or growing so Rung 3 cannot
+                // tail-trim the conv slab between check/growth and kernel launch.
+                let lease = vmm.acquire_use();
+                if vmm.bytes() >= min_bytes {
+                    return Ok((Arc::clone(slab), Some(lease)));
                 }
-                // Exceeded virtual reservation: sync, drop old reservation, bump generation, and fall back safely.
-                self.sync_compute_stream()?;
-                {
-                    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = None;
+                if is_capturing {
+                    return Err(Error::Schedule(format!(
+                        "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
+                    )));
                 }
-                drop(existing);
-                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
-                    Arc::clone(&self.driver),
-                    self.device,
-                    cap,
-                    self.compute_stream,
-                )?));
-                *slot_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&fresh));
-                Ok(fresh)
+                let _protect = self.varena_owner.protect_reclaim();
+                let target = cap.max(vmm.high_water_mapped_bytes());
+                // Grow strictly OFF-LOCK so `varena::reclaim()` can never deadlock!
+                if vmm.ensure_mapped(target)? {
+                    return Ok((Arc::clone(slab), Some(lease)));
+                }
+                drop(lease);
+            } else if slab.bytes() >= min_bytes {
+                return Ok((Arc::clone(slab), None));
             }
-            Some(_) => {
-                self.sync_compute_stream()?;
-                // Free the dead buffer before allocating its replacement so conv scratch growth
-                // never holds 2x VRAM simultaneously.
-                {
-                    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = None;
-                }
-                drop(existing);
-                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
-                    Arc::clone(&self.driver),
-                    self.device,
-                    cap,
-                    self.compute_stream,
-                )?));
-                *slot_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&fresh));
-                Ok(fresh)
+            if is_capturing {
+                return Err(Error::Schedule(format!(
+                    "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
+                )));
             }
-            None => {
-                if self.vmm_scratch_supported
-                    && cap <= self.vmm_scratch_reserve_bytes
-                    && let Ok(vmm) = VmmScratchSlab::reserve_on_stream(
-                        Arc::clone(&self.driver),
-                        self.device,
-                        self.context,
-                        self.vmm_scratch_reserve_bytes,
-                        self.compute_stream.as_u64(),
-                    )
-                    && vmm.ensure_mapped(cap)?
-                {
-                    let fresh = Arc::new(CudaScratchSlab::Vmm(vmm));
-                    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let installed = guard.get_or_insert_with(|| Arc::clone(&fresh));
-                    return Ok(Arc::clone(installed));
-                }
-                let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
-                    Arc::clone(&self.driver),
-                    self.device,
-                    cap,
-                    self.compute_stream,
-                )?));
+            let _protect = self.varena_owner.protect_reclaim();
+            // Exceeded virtual reservation or raw fallback growth: sync, drop dead buffer before
+            // allocating replacement (never holding 2x VRAM), and bump generation.
+            self.sync_compute_stream()?;
+            {
                 let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let installed = guard.get_or_insert_with(|| Arc::clone(&fresh));
-                Ok(Arc::clone(installed))
+                *guard = None;
+            }
+            drop(existing);
+            self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+            let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
+                Arc::clone(&self.driver),
+                self.device,
+                cap,
+                self.compute_stream,
+            )?));
+            *slot_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&fresh));
+            return Ok((fresh, None));
+        }
+
+        if is_capturing {
+            return Err(Error::Schedule(format!(
+                "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
+            )));
+        }
+        let _protect = self.varena_owner.protect_reclaim();
+        if self.vmm_scratch_supported
+            && cap <= self.vmm_scratch_reserve_bytes
+            && let Ok(vmm) = VmmScratchSlab::reserve_on_stream(
+                Arc::clone(&self.driver),
+                self.device,
+                self.context,
+                self.vmm_scratch_reserve_bytes,
+                self.compute_stream.as_u64(),
+            )
+        {
+            let lease = vmm.acquire_use();
+            if vmm.ensure_mapped(cap)? {
+                let fresh = Arc::new(CudaScratchSlab::Vmm(vmm));
+                let installed = {
+                    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    Arc::clone(guard.get_or_insert_with(|| Arc::clone(&fresh)))
+                };
+                let out_lease = if Arc::ptr_eq(&installed, &fresh) {
+                    Some(lease)
+                } else {
+                    drop(lease);
+                    installed.acquire_use()
+                };
+                return Ok((installed, out_lease));
             }
         }
+        let fresh = Arc::new(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            cap,
+            self.compute_stream,
+        )?));
+        let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let installed = guard.get_or_insert_with(|| Arc::clone(&fresh));
+        Ok((Arc::clone(installed), None))
     }
 
     /// Remap any previously unmapped VMM conv scratch slabs (`conv_im2col_buf`, `conv_out_buf`)
     /// back to their high-water physical size at their exact preserved VAs before replaying a
-    /// captured `CUgraphExec`. Single atomic load on the hot path when already mapped.
+    /// captured `CUgraphExec`, holding active-use leases continuously across remap and launch.
     pub(crate) fn ensure_conv_scratch_rematerialized(&self) -> Result<()> {
         if !self.conv_slabs_unmapped.load(Ordering::Acquire) {
             return Ok(());
@@ -5038,7 +5132,9 @@ impl CudaEngineInner {
         if let Some(ref slab) = im2col
             && let CudaScratchSlab::Vmm(vmm) = slab.as_ref()
         {
+            let lease = vmm.acquire_use();
             let _ = vmm.remap_high_water()?;
+            self.install_conv_lease(vmm.ptr(), lease);
         }
         let out_b = self
             .conv_out_buf
@@ -5048,7 +5144,9 @@ impl CudaEngineInner {
         if let Some(ref slab) = out_b
             && let CudaScratchSlab::Vmm(vmm) = slab.as_ref()
         {
+            let lease = vmm.acquire_use();
             let _ = vmm.remap_high_water()?;
+            self.install_conv_lease(vmm.ptr(), lease);
         }
         self.conv_slabs_unmapped.store(false, Ordering::Release);
         Ok(())
@@ -5076,25 +5174,17 @@ impl CudaEngineInner {
         } else {
             self.ensure_conv_scratch_rematerialized()?;
         }
-        let im2col =
+        let (im2col, im2col_lease) =
             self.ensure_conv_slab_arc(&self.conv_im2col_buf, min_im2col_bytes, is_capturing, "im2col")?;
-        let out_b =
+        let (out_b, out_lease) =
             self.ensure_conv_slab_arc(&self.conv_out_buf, min_out_bytes, is_capturing, "output")?;
-        // Hold active-use leases across the conv launch and on `active_conv_leases` until
+        // Hand the continuously-held leases straight into `active_conv_leases` until
         // `sync_compute_stream()` drains `compute_stream` (`var-044`).
-        let _im2col_use = im2col.acquire_use();
-        let _out_use = out_b.acquire_use();
-        {
-            let mut leases = self
-                .active_conv_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(g) = im2col.acquire_use() {
-                leases.push(g);
-            }
-            if let Some(g) = out_b.acquire_use() {
-                leases.push(g);
-            }
+        if let Some(g) = im2col_lease {
+            self.install_conv_lease(im2col.ptr(), g);
+        }
+        if let Some(g) = out_lease {
+            self.install_conv_lease(out_b.ptr(), g);
         }
         f(im2col.as_ref(), out_b.as_ref())
     }
@@ -5331,7 +5421,11 @@ impl CudaEngineInner {
             ids.push(overlay.region.id());
         }
         if !ids.is_empty() {
-            let _ = self.varena_device.reclaim_regions(&ids, true);
+            let _ = self.varena_device.reclaim_regions_on_stream(
+                &ids,
+                true,
+                self.compute_stream.as_u64(),
+            );
         }
         drop(drained);
         let had_graphs = {
@@ -5448,7 +5542,11 @@ impl CudaEngineInner {
         if let Some(overlay) = self.active_baked_overlay(group) {
             return self
                 .varena_device
-                .reclaim_regions(&[overlay.region.id()], true)
+                .reclaim_regions_on_stream(
+                    &[overlay.region.id()],
+                    true,
+                    self.compute_stream.as_u64(),
+                )
                 .unwrap_or(0);
         }
         0
@@ -6138,13 +6236,6 @@ impl CudaEngineInner {
         &self,
         slot: usize,
     ) -> std::result::Result<Option<varena::CaptureGuard>, CaptureSegmentError> {
-        // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
-        // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` between Warmup and Capture
-        // are remapped/re-pinned at their preserved VAs BEFORE entering stream capture.
-        self.ensure_conv_scratch_rematerialized()
-            .map_err(CaptureSegmentError::Fatal)?;
-        self.ensure_auto_pinned_for_replay()
-            .map_err(CaptureSegmentError::Fatal)?;
         let has_prior = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.block_graph(slot).is_some()
@@ -6153,6 +6244,14 @@ impl CudaEngineInner {
             self.sync_compute_stream()
                 .map_err(CaptureSegmentError::Fatal)?;
         }
+        // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
+        // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` / `release_idle_run_leases()`
+        // between Warmup and Capture are remapped/re-pinned at their preserved VAs BEFORE entering
+        // stream capture (and AFTER any prior-graph stream sync so fresh conv leases stay held!).
+        self.ensure_conv_scratch_rematerialized()
+            .map_err(CaptureSegmentError::Fatal)?;
+        self.ensure_auto_pinned_for_replay()
+            .map_err(CaptureSegmentError::Fatal)?;
         let cap_guard = Some(
             self.varena_device
                 .enter_capture(self.compute_stream.as_u64())
@@ -6501,15 +6600,15 @@ impl ProcessGroup {
                 rank.workspaces.clear();
                 rank.comm_stream = None;
                 if had_ws {
-                    cuda_opt.map(|cuda| cuda.device)
+                    cuda_opt.map(|cuda| (cuda.device, cuda.compute_stream.as_u64()))
                 } else {
                     None
                 }
             };
-            if let Some(dev) = trim_dev
+            if let Some((dev, stream)) = trim_dev
                 && let Some(mgr) = varena::GpuMemoryManager::get(dev)
             {
-                let _ = mgr.trim_fast();
+                let _ = mgr.trim_fast_on_stream(stream);
             }
             rank.engine = None;
         }

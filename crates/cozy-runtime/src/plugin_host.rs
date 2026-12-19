@@ -2394,45 +2394,49 @@ impl PluginHost {
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
 
-            let policies = run_ctx.policies().clone();
-            let target_devices = run_ctx.target_devices();
-            let effective_devices: Vec<i32> = if target_devices.is_empty() {
-                vec![policies.device]
-            } else {
-                target_devices.to_vec()
-            };
             #[cfg(feature = "cuda")]
-            let ulysses_driver: Option<Arc<dyn UlyssesDriver>> = if effective_devices.len() > 1 {
-                run_ctx.ulysses_runtime().map(|runtime| {
-                    Arc::new(HostUlyssesDriver {
-                        runtime,
-                        family: bind.family,
-                        target_devices: effective_devices.clone(),
-                        vram_cap_bytes: load_ctx.vram_cap_bytes,
-                        sidecar_path: load_ctx.sidecar_path.to_path_buf(),
-                        quant_policy: load_ctx.quant_policy.clone(),
-                    }) as Arc<dyn UlyssesDriver>
-                })
-            } else {
-                None
-            };
-            let _follower_warmup_guard = if effective_devices.len() > 1
-                && let Some(ulysses) = run_ctx.ulysses_runtime()
-            {
-                crate::ulysses_runtime::attach_plugin_multi_rank_drivers(
-                    bind.family,
-                    &effective_devices,
-                    &ulysses,
-                    &active_dit,
-                    policies.vram_cap_bytes,
-                    &policies.sidecar_path,
-                    &load_ctx.quant_policy,
-                    &cancel_token,
-                    &lease.active_loras,
-                    &mut run_weights,
-                )
-            } else {
-                None
+            let (ulysses_driver, _follower_warmup_guard) = {
+                let policies = run_ctx.policies().clone();
+                let target_devices = run_ctx.target_devices();
+                let effective_devices: Vec<i32> = if target_devices.is_empty() {
+                    vec![policies.device]
+                } else {
+                    target_devices.to_vec()
+                };
+                let ulysses_driver: Option<Arc<dyn UlyssesDriver>> = if effective_devices.len() > 1
+                {
+                    run_ctx.ulysses_runtime().map(|runtime| {
+                        Arc::new(HostUlyssesDriver {
+                            runtime,
+                            family: bind.family,
+                            target_devices: effective_devices.clone(),
+                            vram_cap_bytes: load_ctx.vram_cap_bytes,
+                            sidecar_path: load_ctx.sidecar_path.to_path_buf(),
+                            quant_policy: load_ctx.quant_policy.clone(),
+                        }) as Arc<dyn UlyssesDriver>
+                    })
+                } else {
+                    None
+                };
+                let follower_warmup_guard = if effective_devices.len() > 1
+                    && let Some(ulysses) = run_ctx.ulysses_runtime()
+                {
+                    crate::ulysses_runtime::attach_plugin_multi_rank_drivers(
+                        bind.family,
+                        &effective_devices,
+                        &ulysses,
+                        &active_dit,
+                        policies.vram_cap_bytes,
+                        &policies.sidecar_path,
+                        &load_ctx.quant_policy,
+                        &cancel_token,
+                        &lease.active_loras,
+                        &mut run_weights,
+                    )
+                } else {
+                    None
+                };
+                (ulysses_driver, follower_warmup_guard)
             };
 
             let run_warnings: Vec<Value>;
@@ -2495,14 +2499,17 @@ impl PluginHost {
                 let emitted_videos = plugin_ctx.take_emitted_videos();
                 let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
                 run_warnings = std::mem::take(&mut meta.warnings);
-                let returned_step_ctx = plugin_ctx.into_step_ctx();
+                let mut returned_step_ctx = plugin_ctx.into_step_ctx();
 
                 let io_err = progress_sink.take_io_error();
                 let cancelled = cancel_token.load(Ordering::Acquire)
                     || matches!(run_res, Err(ModelError::Cancelled));
                 // Return the clean `StepCtx` to `WarmPluginRunner` only on non-errored,
-                // non-cancelled completion so warm runs preserve exact ScratchArena VAs while
-                // any error/panic/sticky fault drops the poisoned context immediately.
+                // non-cancelled completion after fencing the compute stream and releasing idle
+                // scratch leases + auto-pins so `varena` Rung 2/3 & `WarmCache` hooks can reclaim
+                // idle memory when another model runs on the same GPU while preserving fixed VAs
+                // for CUDA `StepGraph` replay on the next `begin_step`. On error/cancel/fault,
+                // still release idle leases before dropping `returned_step_ctx`.
                 if run_res.is_ok()
                     && io_err.is_none()
                     && !cancelled
@@ -2510,8 +2517,23 @@ impl PluginHost {
                     && !returned_step_ctx.is_capturing()
                     && !returned_step_ctx.scratch().is_frozen()
                 {
-                    lease.step_ctx = Some(returned_step_ctx);
+                    match returned_step_ctx.release_idle_run_leases() {
+                        Ok(()) => {
+                            lease.step_ctx = Some(returned_step_ctx);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                plugin = spec.id,
+                                error = %err,
+                                "WarmPluginRunner failed to fence/release idle StepCtx leases; dropping warm StepCtx"
+                            );
+                            drop(returned_step_ctx);
+                        }
+                    }
                 } else {
+                    if !returned_step_ctx.is_capturing() {
+                        let _ = returned_step_ctx.release_idle_run_leases();
+                    }
                     drop(returned_step_ctx);
                 }
 

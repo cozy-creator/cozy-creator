@@ -1,6 +1,7 @@
 //! Comprehensive CPU-mock unit test suite for `varena::GpuMemoryManager` (`var-043`).
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +12,7 @@ use crate::backend::{
 use crate::chunk_slab::ChunkSha256;
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookPriority, ReclaimHook};
-use crate::host_cache::{PinnedHostCache, compute_host_cache_limit_bytes};
+use crate::host_cache::{PinnedHostBudget, compute_host_cache_limit_bytes};
 use crate::manager::{AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, WorkingScope};
 use crate::regime::{
     ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
@@ -25,11 +26,13 @@ use crate::weights::{
 const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * 1024 * 1024;
 
+type CapturedHostStore = Arc<Mutex<HashMap<ChunkSha256, Vec<u8>>>>;
+
 /// Test `Source` that commits synchronously and optionally records `capture_before_evict`
-/// into a `PinnedHostCache` while asserting `manager.state_is_unlocked()`.
+/// into an in-memory host map while asserting `manager.state_is_unlocked()`.
 struct MockWeightSource {
     sha: ChunkSha256,
-    host_cache: Option<Arc<PinnedHostCache>>,
+    host_store: Option<CapturedHostStore>,
     manager: Option<Arc<GpuMemoryManager>>,
     fill_count: AtomicUsize,
     capture_count: AtomicUsize,
@@ -41,7 +44,7 @@ impl MockWeightSource {
     fn new(id_byte: u8) -> Self {
         Self {
             sha: [id_byte; 32],
-            host_cache: None,
+            host_store: None,
             manager: None,
             fill_count: AtomicUsize::new(0),
             capture_count: AtomicUsize::new(0),
@@ -53,11 +56,11 @@ impl MockWeightSource {
     fn with_capture(
         id_byte: u8,
         manager: Arc<GpuMemoryManager>,
-        host_cache: Arc<PinnedHostCache>,
+        host_store: CapturedHostStore,
     ) -> Self {
         Self {
             sha: [id_byte; 32],
-            host_cache: Some(host_cache),
+            host_store: Some(host_store),
             manager: Some(manager),
             fill_count: AtomicUsize::new(0),
             capture_count: AtomicUsize::new(0),
@@ -92,8 +95,8 @@ impl Source for MockWeightSource {
         }
         let mut buf = vec![0u8; pin.len()];
         pin.copy_to_host_on_stream(&mut buf, 1)?;
-        if let Some(ref cache) = self.host_cache {
-            assert!(cache.insert_admitted(self.sha, "baked-overlay", Arc::new(buf), i64::MAX, &[]));
+        if let Some(ref store) = self.host_store {
+            store.lock().unwrap().insert(self.sha, buf);
         }
         self.capture_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -190,13 +193,13 @@ fn four_rung_reclaim_ordering_and_off_lock_invariants() {
     let arena = mgr.scratch_arena(16 * MIB).unwrap();
     assert!(arena.ensure_mapped(2 * MIB).unwrap());
 
-    // 3. Seed an unpinned 4 MiB WeightRegion with `capture_before_evict` into PinnedHostCache
+    // 3. Seed an unpinned 4 MiB WeightRegion with `capture_before_evict` into host RAM
     //    (reclaimed in Rung 2: ColdWeights, BEFORE idle scratch or WarmCache hooks!).
-    let host_cache = Arc::new(PinnedHostCache::with_limit(32 * MIB));
+    let host_store: CapturedHostStore = Arc::new(Mutex::new(HashMap::new()));
     let src = Arc::new(MockWeightSource::with_capture(
         0xAB,
         Arc::clone(&mgr),
-        Arc::clone(&host_cache),
+        Arc::clone(&host_store),
     ));
     let region = mgr
         .weight_region(4 * MIB, src.clone(), Some("baked"), None)
@@ -234,7 +237,7 @@ fn four_rung_reclaim_ordering_and_off_lock_invariants() {
     assert!(sync_saw_unlocked.load(Ordering::Acquire));
     assert!(src.capture_saw_unlocked.load(Ordering::Acquire));
     assert_eq!(src.capture_count.load(Ordering::Relaxed), 1);
-    assert!(host_cache.get(&[0xAB; 32]).is_some());
+    assert!(host_store.lock().unwrap().contains_key(&[0xAB; 32]));
     assert_eq!(region.state(), RegionState::Unmapped);
     assert_eq!(arena.mapped_bytes(), 0);
 }
@@ -624,22 +627,18 @@ fn pinned_host_cache_bounds_and_lru_eviction() {
         4 * GIB
     );
 
-    let cache = PinnedHostCache::<Arc<Vec<u8>>>::with_limit(8 * MIB);
-    let k1 = [1u8; 32];
-    let k2 = [2u8; 32];
-    let k3 = [3u8; 32];
-
-    assert!(cache.insert_admitted(k1, "model-a", Arc::new(vec![1u8; 4 * MIB]), i64::MAX, &[]));
-    assert!(cache.insert_admitted(k2, "model-b", Arc::new(vec![2u8; 4 * MIB]), i64::MAX, &[]));
-    // Touch k1 so k2 becomes LRU.
-    assert!(cache.get(&k1).is_some());
-    // Insert k3 (4 MiB) -> must evict k2 (LRU) while keeping k1!
-    assert!(cache.insert_admitted(k3, "model-c", Arc::new(vec![3u8; 4 * MIB]), i64::MAX, &[]));
-    assert!(cache.get(&k1).is_some());
-    assert!(cache.get(&k2).is_none());
-    assert!(cache.get(&k3).is_some());
-    assert_eq!(cache.stats().cached_bytes, 8 * MIB);
-    assert_eq!(cache.stats().evictions, 1);
+    // PinnedHostBudget enforces atomic reservation ceiling and credits back on drop.
+    let budget = PinnedHostBudget::with_limit(8 * MIB);
+    let r1 = budget.try_reserve(4 * MIB).expect("4 MiB fits");
+    let r2 = budget.try_reserve(4 * MIB).expect("8 MiB fits");
+    assert!(budget.try_reserve(MIB).is_none());
+    assert_eq!(budget.used_bytes(), 8 * MIB);
+    drop(r1);
+    assert_eq!(budget.remaining_bytes(), 4 * MIB);
+    let r3 = budget.try_reserve(4 * MIB).expect("freed 4 MiB fits");
+    assert_eq!(budget.used_bytes(), 8 * MIB);
+    drop((r2, r3));
+    assert_eq!(budget.used_bytes(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2346,4 +2345,421 @@ fn p1_shared_gpu_foreign_pressure_reclaims_own_idle_weights_first_and_evicting_g
         assert_eq!(backend.map_while_mapped.load(Ordering::Acquire), 0);
         drop(pin);
     }
+}
+
+/// Wrapper backend with configurable pre-existing external VRAM at `open()` (e.g. a `cozy-llama`
+/// sidecar already holding 8 GiB before the first diffusion `Engine` opens `GpuMemoryManager`).
+struct PreexistingExternalBackend {
+    inner: MockBackend,
+    open_free_bytes: usize,
+    live_external_llm_bytes: AtomicUsize,
+}
+
+impl PreexistingExternalBackend {
+    fn new(total_bytes: usize, ctx_overhead: usize, preexisting_llm_bytes: usize) -> Self {
+        Self {
+            inner: MockBackend::new(0, total_bytes, ctx_overhead),
+            open_free_bytes: total_bytes.saturating_sub(preexisting_llm_bytes),
+            live_external_llm_bytes: AtomicUsize::new(preexisting_llm_bytes),
+        }
+    }
+
+    fn set_live_external_llm_bytes(&self, bytes: usize) {
+        self.live_external_llm_bytes.store(bytes, Ordering::Release);
+    }
+}
+
+impl crate::backend::VmmBackend for PreexistingExternalBackend {
+    fn device_ordinal(&self) -> i32 {
+        self.inner.device_ordinal()
+    }
+    fn granularity(&self) -> usize {
+        self.inner.granularity()
+    }
+    fn nvml_free_at_open(&self) -> usize {
+        self.open_free_bytes
+    }
+    fn measured_ctx_overhead(&self) -> usize {
+        self.inner.measured_ctx_overhead()
+    }
+    fn reserve_va(&self, bytes: usize) -> Result<u64> {
+        self.inner.reserve_va(bytes)
+    }
+    fn free_va(&self, va: u64, bytes: usize) -> Result<()> {
+        self.inner.free_va(va, bytes)
+    }
+    fn create_physical(&self, bytes: usize) -> Result<u64> {
+        let (free, _) = self.mem_info()?;
+        if bytes > free {
+            return Err(Error::OutOfMemory {
+                requested_bytes: bytes,
+            });
+        }
+        self.inner.create_physical(bytes)
+    }
+    fn map(&self, va: u64, bytes: usize, handle: u64) -> Result<()> {
+        self.inner.map(va, bytes, handle)
+    }
+    fn unmap(&self, va: u64, bytes: usize) -> Result<()> {
+        self.inner.unmap(va, bytes)
+    }
+    fn release_physical(&self, handle: u64) -> Result<()> {
+        self.inner.release_physical(handle)
+    }
+    fn record_event(&self, stream: u64) -> Result<u64> {
+        self.inner.record_event(stream)
+    }
+    fn query_event(&self, event: u64) -> Result<bool> {
+        self.inner.query_event(event)
+    }
+    fn sync_event(&self, event: u64) -> Result<()> {
+        self.inner.sync_event(event)
+    }
+    fn destroy_event(&self, event: u64) -> Result<()> {
+        self.inner.destroy_event(event)
+    }
+    fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
+        self.inner.stream_wait_event(stream, event)
+    }
+    fn stream_is_capturing(&self, stream: u64) -> Result<bool> {
+        self.inner.stream_is_capturing(stream)
+    }
+    fn ctx_synchronize(&self) -> Result<()> {
+        self.inner.ctx_synchronize()
+    }
+    fn copy_dtoh_sync(&self, dst: &mut [u8], src_va: u64, stream: u64) -> Result<()> {
+        self.inner.copy_dtoh_sync(dst, src_va, stream)
+    }
+    fn copy_htod_sync(&self, dst_va: u64, src: &[u8], stream: u64) -> Result<()> {
+        self.inner.copy_htod_sync(dst_va, src, stream)
+    }
+    fn memset_async(&self, dst_va: u64, value: u8, bytes: usize, stream: u64) -> Result<()> {
+        self.inner.memset_async(dst_va, value, bytes, stream)
+    }
+    fn mem_info(&self) -> Result<(usize, usize)> {
+        let (inner_free, total) = self.inner.mem_info()?;
+        let ext = self.live_external_llm_bytes.load(Ordering::Acquire);
+        Ok((inner_free.saturating_sub(ext), total))
+    }
+    fn nvml_free_bytes(&self) -> Option<u64> {
+        self.mem_info().ok().map(|(free, _)| free as u64)
+    }
+    fn nvml_process_used_bytes(&self, pid: u32) -> Option<u64> {
+        self.inner.nvml_process_used_bytes(pid)
+    }
+    fn device_graph_mem_trim(&self) -> Result<()> {
+        self.inner.device_graph_mem_trim()
+    }
+}
+
+#[test]
+fn finding4_and_finding9_warm_lease_release_and_continuous_ensure_mapped_leased() {
+    use std::sync::Barrier;
+
+    // Part A (Finding #4): While a warm context holds a `ScratchUseGuard` lease & weight `Pin`,
+    // Rung 2 & Rung 3 cannot reclaim them; once idle leases & pins are released at end-of-run,
+    // Rung 2 evicts cold weights and Rung 3 trims idle scratch while preserving `base_va`, and
+    // `ensure_mapped_leased` remaps at the identical `base_va` with a continuously held lease.
+    {
+        let backend = Arc::new(MockBackend::new(0, 8 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let arena_a = mgr.scratch_arena_on_stream(16 * MIB, 1).unwrap();
+        let base_va = arena_a.base_va();
+        let weight_a = mgr
+            .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), Some("model-a"), None)
+            .unwrap();
+
+        let lease_a = arena_a
+            .ensure_mapped_leased(4 * MIB)
+            .unwrap()
+            .expect("4 MiB fits in 16 MiB VA window");
+        assert!(arena_a.is_in_use());
+        #[allow(unsafe_code)]
+        let pin_a = unsafe { weight_a.use_on(1) }.unwrap();
+
+        // While Model A's run leases/pins are held, Rung 2 & Rung 3 reclaim 0 B.
+        let blocked = mgr.reclaim(8 * MIB).unwrap();
+        assert_eq!(blocked.reclaimed_bytes, 0);
+        assert_eq!(arena_a.mapped_bytes(), 4 * MIB);
+        assert_eq!(weight_a.state(), RegionState::Pinned);
+
+        // End of Model A run: release idle leases & auto-pins while preserving fixed VA.
+        drop(lease_a);
+        drop(pin_a);
+        assert!(!arena_a.is_in_use());
+
+        // Model B triggers reclaim: Rung 2 evicts Model A's weight, Rung 3 trims Model A's scratch.
+        let rep = mgr.reclaim(8 * MIB).unwrap();
+        assert_eq!(rep.rung2_bytes, 4 * MIB);
+        assert_eq!(rep.rung3_bytes, 4 * MIB);
+        assert_eq!(weight_a.state(), RegionState::Unmapped);
+        assert_eq!(arena_a.mapped_bytes(), 0);
+        assert_eq!(arena_a.base_va(), base_va, "fixed VA must never change");
+
+        // Next Model A run: `remap_high_water_leased` remaps at identical VA & holds lease.
+        let lease_a2 = arena_a
+            .remap_high_water_leased()
+            .unwrap()
+            .expect("remap high water must return active lease");
+        assert!(arena_a.is_in_use());
+        assert_eq!(arena_a.base_va(), base_va);
+        assert_eq!(arena_a.mapped_bytes(), 4 * MIB);
+        assert_eq!(mgr.reclaim(4 * MIB).unwrap().reclaimed_bytes, 0);
+        drop(lease_a2);
+    }
+
+    // Part B (Finding #9): `ensure_mapped_leased` acquires the lease BEFORE checking/mapping and
+    // linearizes against a concurrent Rung 3 `trim_tail_if_idle` mid-unmap so kernels can never
+    // observe unmapped pages!
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let arena = Arc::new(mgr.scratch_arena_on_stream(16 * MIB, 1).unwrap());
+        let g = arena.ensure_mapped_leased(4 * MIB).unwrap().unwrap();
+        drop(g); // arena is now idle with 4 MiB mapped
+
+        // Pause Rung 3 right inside `backend.unmap()` while holding `arena.inner`.
+        let (enter_b, release_b) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let fired = Arc::new(AtomicBool::new(false));
+        let (eb, rb, fc) = (Arc::clone(&enter_b), Arc::clone(&release_b), Arc::clone(&fired));
+        *backend.on_unmap_enter.lock().unwrap() = Some(Arc::new(move |_va| {
+            if !fc.swap(true, Ordering::AcqRel) {
+                eb.wait();
+                rb.wait();
+            }
+        }));
+
+        let mgr_r = Arc::clone(&mgr);
+        let reclaim_t = std::thread::spawn(move || mgr_r.reclaim(4 * MIB));
+        enter_b.wait();
+
+        // While Rung 3 is mid-unmap on `arena`, another thread calls `ensure_mapped_leased(4 MiB)`.
+        // Because `acquire_use()` linearizes against `inner` on `0 -> 1`, it MUST wait for the
+        // in-flight trim to finish, observe the post-trim mapped size, and remap 4 MiB cleanly!
+        let arena_t = Arc::clone(&arena);
+        let grow_t = std::thread::spawn(move || arena_t.ensure_mapped_leased(4 * MIB));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        release_b.wait();
+
+        let rep = reclaim_t.join().unwrap().unwrap();
+        assert!(rep.rung3_bytes >= 2 * MIB);
+        let lease = grow_t
+            .join()
+            .unwrap()
+            .unwrap()
+            .expect("ensure_mapped_leased must succeed and return active lease");
+        assert!(arena.is_in_use());
+        assert_eq!(
+            arena.mapped_bytes(),
+            4 * MIB,
+            "ensure_mapped_leased must never return with unmapped pages after concurrent trim"
+        );
+        // Rung 3 cannot trim while `lease` is held.
+        assert_eq!(mgr.reclaim(4 * MIB).unwrap().reclaimed_bytes, 0);
+        assert_eq!(arena.mapped_bytes(), 4 * MIB);
+        drop(lease);
+    }
+}
+
+#[test]
+fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
+    // 1. Dedicated 24 GiB GPU with pre-existing `cozy-llama` holding 8 GiB at `open()`:
+    {
+        let backend = Arc::new(PreexistingExternalBackend::new(
+            24 * GIB,
+            250 * MIB,
+            8 * GIB,
+        ));
+        let mgr = GpuMemoryManager::with_backend(backend.clone());
+        let slack0 = FALLBACK_PHYSICAL_RESERVE_BYTES;
+
+        // Before `update_llm_residency` debits `InProcessLlmGrant`:
+        // `nvml_free_at_open == 16 GiB`, `LibraryBaseline == 250 MiB`.
+        assert_eq!(mgr.usable_capacity_bytes(), 16 * GIB - slack0 - 250 * MIB);
+
+        // `update_llm_residency` debits the pre-existing 8 GiB LLM under `InProcessLlmGrant`:
+        // MUST NOT double-subtract down to 8 GiB!
+        mgr.debit_external_vram(ExternalVramKind::InProcessLlmGrant, 0, (8 * GIB) as u64);
+        assert_eq!(
+            mgr.usable_capacity_bytes(),
+            16 * GIB - slack0 - 250 * MIB,
+            "pre-existing external LLM MUST NOT be subtracted twice"
+        );
+
+        // `measure_baseline_overhead` after eager cuBLAS/cuDNN (+150 MiB -> 400 MiB total)
+        // must still measure exact 400 MiB even with pre-existing LLM already debited!
+        backend.inner.set_extra_driver_used_bytes(150 * MIB);
+        let measured = mgr.measure_baseline_overhead();
+        assert_eq!(measured, 400 * MIB);
+        assert_eq!(
+            mgr.usable_capacity_bytes(),
+            16 * GIB - MEASURED_BASELINE_SLACK_BYTES - 400 * MIB
+        );
+
+        // Explicit `--vram-cap 12 GiB` covers whole Cozy footprint (`usable + LLM + baseline + slack == 12 GiB`):
+        mgr.set_vram_cap(Some(12 * GIB));
+        assert_eq!(
+            mgr.usable_capacity_bytes(),
+            12 * GIB - MEASURED_BASELINE_SLACK_BYTES - 8 * GIB - 400 * MIB
+        );
+
+        // Sidecar exits and `credit_external_vram(InProcessLlmGrant, 0)` runs:
+        // Under 12 GiB cap, recovers full 8 GiB up to 12 GiB cap!
+        backend.set_live_external_llm_bytes(0);
+        let credited = mgr.credit_external_vram(ExternalVramKind::InProcessLlmGrant, 0);
+        assert_eq!(credited, (8 * GIB) as u64);
+        assert_eq!(
+            mgr.usable_capacity_bytes(),
+            12 * GIB - MEASURED_BASELINE_SLACK_BYTES - 400 * MIB
+        );
+
+        // Clearing cap recovers the full 24 GiB physical card without restarting the worker!
+        mgr.set_vram_cap(None);
+        assert_eq!(
+            mgr.usable_capacity_bytes(),
+            24 * GIB - MEASURED_BASELINE_SLACK_BYTES - 400 * MIB
+        );
+    }
+
+    // 2. Pre-existing external VRAM exiting without explicit credit still recovers on `free_bytes()`:
+    {
+        let backend = Arc::new(PreexistingExternalBackend::new(24 * GIB, 0, 8 * GIB));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        assert_eq!(mgr.usable_capacity_bytes(), 16 * GIB);
+        let epoch_before = mgr.room_epoch();
+        backend.set_live_external_llm_bytes(0);
+        assert_eq!(mgr.free_bytes(), 24 * GIB);
+        assert_eq!(mgr.usable_capacity_bytes(), 24 * GIB);
+        assert!(mgr.room_epoch() > epoch_before);
+    }
+
+    // 3. Shared GPU with pre-existing Xorg (1 GiB) + pre-existing LLM (8 GiB):
+    //    debiting LLM removes double-subtraction while preserving Xorg exclusion AND post-open
+    //    `Error::ForeignMemoryPressure` semantics!
+    {
+        let backend = Arc::new(PreexistingExternalBackend::new(24 * GIB, 0, 9 * GIB));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        mgr.set_shared(true);
+        assert_eq!(mgr.usable_capacity_bytes(), 15 * GIB);
+
+        // Debit 8 GiB LLM -> only 1 GiB (Xorg) remains unaccounted; usable stays 15 GiB!
+        mgr.debit_external_vram(ExternalVramKind::InProcessLlmGrant, 0, (8 * GIB) as u64);
+        assert_eq!(mgr.usable_capacity_bytes(), 15 * GIB);
+
+        // LLM exits (only 1 GiB Xorg remains live) -> usable recovers to 23 GiB!
+        backend.set_live_external_llm_bytes(1 * GIB);
+        mgr.credit_external_vram(ExternalVramKind::InProcessLlmGrant, 0);
+        assert_eq!(mgr.usable_capacity_bytes(), 23 * GIB);
+
+        // Post-open foreign surge (22 GiB foreign -> only 1 GiB driver free) MUST NOT shrink
+        // usable_capacity below 23 GiB; it must surface typed `Error::ForeignMemoryPressure`.
+        backend.inner.set_foreign_used_bytes(22 * GIB);
+        assert_eq!(mgr.free_bytes(), 1 * GIB);
+        assert_eq!(mgr.usable_capacity_bytes(), 23 * GIB);
+        let err = mgr
+            .alloc_persistent(2 * GIB, 1)
+            .expect_err("post-open foreign surge on shared GPU must raise ForeignMemoryPressure");
+        assert!(err.is_foreign_pressure());
+    }
+}
+
+#[test]
+fn finding7_per_stream_trim_fast_reclaim_regions_and_acquire_with_reclaim() {
+    const STREAM_A: u64 = 101;
+    const STREAM_B: u64 = 202;
+
+    let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let owner_b = mgr.register_owner("lane-b");
+
+    // Seed completed persistent frees on STREAM_A and STREAM_B, plus idle weights for owner_b.
+    let p_a = mgr.alloc_persistent(2 * MIB, STREAM_A).unwrap();
+    let p_b = mgr.alloc_persistent(2 * MIB, STREAM_B).unwrap();
+    mgr.free_persistent(p_a, STREAM_A).unwrap();
+    mgr.free_persistent(p_b, STREAM_B).unwrap();
+
+    let w_b1 = owner_b
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), None)
+        .unwrap();
+    let w_b2 = owner_b
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(2)), None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    {
+        drop(unsafe { w_b1.use_on(STREAM_B) }.unwrap());
+        drop(unsafe { w_b2.use_on(STREAM_B) }.unwrap());
+    }
+
+    // Enter capture strictly on STREAM_A.
+    let _cap_a = mgr.enter_capture(STREAM_A).unwrap();
+
+    // Global & STREAM_A-scoped calls MUST fail closed with `CaptureMap`.
+    assert!(matches!(mgr.trim_fast(), Err(Error::CaptureMap { .. })));
+    assert!(matches!(
+        mgr.trim_fast_on_stream(STREAM_A),
+        Err(Error::CaptureMap { .. })
+    ));
+    assert!(matches!(
+        mgr.reclaim_regions(&[w_b1.id()], true),
+        Err(Error::CaptureMap { .. })
+    ));
+    assert!(matches!(
+        mgr.reclaim_regions_on_stream(&[w_b1.id()], true, STREAM_A),
+        Err(Error::CaptureMap { .. })
+    ));
+    assert!(matches!(
+        mgr.acquire_with_reclaim_on_stream(2 * MIB, STREAM_A, || Err::<(), _>(
+            Error::OutOfMemory {
+                requested_bytes: 2 * MIB
+            }
+        )),
+        Err(Error::CaptureMap { .. })
+    ));
+
+    // 1. `trim_fast_on_stream(STREAM_B)` succeeds while STREAM_A captures, freeing STREAM_B's
+    //    2 MiB completed slab while skipping STREAM_A's 2 MiB slab!
+    let trimmed_b = mgr.trim_fast_on_stream(STREAM_B).unwrap();
+    assert_eq!(trimmed_b, 2 * MIB);
+
+    // 2. `reclaim_regions_on_stream(..., STREAM_B)` evicts w_b1 while STREAM_A captures!
+    let evicted_b1 = mgr
+        .reclaim_regions_on_stream(&[w_b1.id()], true, STREAM_B)
+        .unwrap();
+    assert_eq!(evicted_b1, 4 * MIB);
+    assert_eq!(w_b1.state(), RegionState::Unmapped);
+    assert_eq!(w_b2.state(), RegionState::Mapped);
+
+    // 3. `acquire_with_reclaim_on_stream(..., STREAM_B)` triggers Rung 2 on OOM and retries!
+    let mut attempts = 0usize;
+    let acquired = mgr
+        .acquire_with_reclaim_on_stream(4 * MIB, STREAM_B, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Error::OutOfMemory {
+                    requested_bytes: 4 * MIB,
+                })
+            } else {
+                Ok(42usize)
+            }
+        })
+        .unwrap();
+    assert_eq!(acquired, 42);
+    assert_eq!(attempts, 2);
+    assert_eq!(w_b2.state(), RegionState::Unmapped);
+
+    // 4. `OwnerHandle::demote_to_host_on_stream(STREAM_B)` and `ensure_free_vram_on_stream` work!
+    #[allow(unsafe_code)]
+    drop(unsafe { w_b1.use_on(STREAM_B) }.unwrap());
+    assert_eq!(owner_b.demote_to_host_on_stream(STREAM_B).unwrap(), 4 * MIB);
+    assert_eq!(w_b1.state(), RegionState::Unmapped);
+
+    #[allow(unsafe_code)]
+    drop(unsafe { w_b2.use_on(STREAM_B) }.unwrap());
+    let freed_hdr = mgr.ensure_free_vram_on_stream(14 * MIB, STREAM_B).unwrap();
+    assert_eq!(freed_hdr, 4 * MIB);
+    assert_eq!(w_b2.state(), RegionState::Unmapped);
+
+    // Once STREAM_A exits capture, STREAM_A's skipped 2 MiB slab reclaims cleanly.
+    drop(_cap_a);
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
 }

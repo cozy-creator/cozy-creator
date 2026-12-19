@@ -1,6 +1,6 @@
 //! Single-authority GPU memory manager (`varena::GpuMemoryManager`) with 2 MiB VMM physical
 //! slabs, fixed-VA `ScratchArena`, `PersistentPool`, `ReclaimHook`s, ONE 4-rung `reclaim()`
-//! ladder, deterministic 4-regime `select_regime()`, and unified SHA-256 LRU `PinnedHostCache`.
+//! ladder, deterministic 4-regime `select_regime()`, and host-RAM `PinnedHostBudget`.
 #![deny(unsafe_code)]
 
 /// Typed `varena` errors and result alias.
@@ -13,13 +13,12 @@ pub mod ledger;
 /// Content-addressed SHA-256 physical VRAM & host-RAM slab deduplication.
 pub mod chunk_slab;
 
-/// Unified SHA-256 LRU pinned host-RAM cache bounded by `min(70% RAM, RAM - os_floor)` and
-/// live `MemAvailable`/cgroup admission.
+/// Pinned host-RAM budget authority bounded by `min(70% RAM, RAM - os_floor)` and live
+/// `MemAvailable`/cgroup admission.
 pub mod host_cache;
 pub use host_cache::{
-    HostCachePayload, PinnedHostBudget, PinnedHostCache, PinnedHostCacheStats,
-    PinnedHostReservation, compute_host_cache_limit_bytes, detect_total_host_ram_bytes,
-    global_pinned_host_budget, global_pinned_host_cache, host_admission_allows,
+    PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes,
+    detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows,
     live_host_admission_allows,
 };
 

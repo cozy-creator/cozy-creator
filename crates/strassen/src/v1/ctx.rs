@@ -716,15 +716,38 @@ impl StepCtx {
     pub fn begin_step(&self) -> u64 {
         let _ = self.engine.bind_current_thread_context();
         let step = self.scratch.begin_step();
-        let _ = self.ensure_scratch_slab_materialized();
-        self.engine
-            .acquire_scratch_use_lease(self.scratch.arena_id());
+        if self.ensure_scratch_slab_materialized().is_ok() {
+            self.engine
+                .acquire_scratch_use_lease(self.scratch.arena_id());
+        }
         {
             let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             t.step_index = step;
         }
         self.record_timeline_event("begin_step", None);
         step
+    }
+
+    /// Fence any pending GPU work on this context's compute stream and release idle
+    /// `ScratchUseGuard` leases and auto-pinned weight regions while preserving the fixed-VA
+    /// scratch reservation.
+    ///
+    /// Call before returning a warm [`StepCtx`] to a runner cache at end-of-run (and before
+    /// dropping on error) so `varena` Rung 2 & Rung 3 and `Engine`'s `WarmCache` hook can
+    /// reclaim idle weights and trim idle scratch pages when another model runs on the same GPU,
+    /// while preserving exact VAs so captured CUDA [`StepGraph`](crate::v1::graph::StepGraph)s
+    /// still replay after the next [`Self::begin_step`] remaps and re-acquires the lease.
+    pub fn release_idle_run_leases(&mut self) -> Result<()> {
+        if self.is_capturing() {
+            return Ok(());
+        }
+        self.engine.release_idle_run_leases(self.scratch.arena_id())?;
+        // Force the next `begin_step()` / `alloc()` / `StepGraph::run()` to verify & remap
+        // physical backing and re-acquire the lease even if `varena` Rung 3 directly tail-trimmed
+        // the arena without bumping `engine.scratch_slab_epoch()`.
+        self.last_slab_epoch.store(u64::MAX, Ordering::Release);
+        self.record_timeline_event("release_idle_run_leases", None);
+        Ok(())
     }
 
     /// Current 1-based step index incremented by [`Self::begin_step`] (`0` before the first step).
@@ -2120,5 +2143,31 @@ mod tests {
         // Overflow safety near usize::MAX never wraps below required_bytes.
         let near_max = usize::MAX - 512;
         assert!(next_scratch_capacity_bytes(near_max) >= near_max);
+    }
+
+    #[test]
+    fn release_idle_run_leases_forces_rematerialize_on_next_begin_step() {
+        let mut ctx = StepCtx::new(64 * 1024).with_timeline(true);
+        ctx.begin_step();
+        let _t = ctx.alloc([16, 16], DType::F32).unwrap();
+        assert_eq!(
+            ctx.last_slab_epoch.load(Ordering::Acquire),
+            ctx.engine().scratch_slab_epoch()
+        );
+
+        // End of warm run: release idle leases -> marks `last_slab_epoch` stale so the next
+        // `begin_step` / `alloc` verifies & rematerializes even if Rung 3 trimmed directly.
+        ctx.release_idle_run_leases().unwrap();
+        assert_eq!(ctx.last_slab_epoch.load(Ordering::Acquire), u64::MAX);
+
+        // Next warm run: `begin_step` re-synchronizes epoch & allows immediate scratch allocation.
+        ctx.begin_step();
+        assert_eq!(
+            ctx.last_slab_epoch.load(Ordering::Acquire),
+            ctx.engine().scratch_slab_epoch()
+        );
+        let _t2 = ctx.alloc([16, 16], DType::F32).unwrap();
+        let events = ctx.telemetry().timeline;
+        assert!(events.iter().any(|e| e.kind == "release_idle_run_leases"));
     }
 }
