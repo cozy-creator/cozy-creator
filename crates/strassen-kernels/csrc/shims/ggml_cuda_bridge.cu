@@ -140,9 +140,6 @@ struct StrassenDisabledGgmlPool final : ggml_cuda_pool {
         (void) ptr;
         (void) size;
     }
-    size_t get_used() const override {
-        return 0;
-    }
 };
 
 } // namespace
