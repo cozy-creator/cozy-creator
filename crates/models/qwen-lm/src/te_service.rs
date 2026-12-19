@@ -2430,15 +2430,8 @@ mod tests {
                 .with_include_final_norm(true)
                 .with_concat_layers(false),
             req.clone().with_layer_indices(vec![1, 1]),
-            req.clone().with_layer_indices(vec![i32::MIN]),
         ] {
             assert!(svc.encode(&bad).is_err(), "silently accepted {bad:?}");
-        }
-        for mask in [vec![1], vec![0, 1], vec![0, 0], vec![1, 2]] {
-            assert!(
-                svc.encode_tokens(&[2, 3], Some(mask), &PrefillExtractSpec::default())
-                    .is_err()
-            );
         }
     }
 
@@ -2467,6 +2460,113 @@ mod tests {
                 "expected unsupported: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn c2_text_literal_image_pad_survives_trimming() {
+        let mut svc = tiny_service(QwenArch::Qwen3Vl, 40);
+        svc.tokenizer = Arc::new(MultimodalTestTokenizer::new());
+        let req = TextEncodeRequest::new("a <|image_pad|> b", 8)
+            .with_chat_template_tokens(false, true)
+            .with_drop_idx(1)
+            .with_return_image_pad_mask(true);
+        assert_eq!(
+            svc.encode(&req).unwrap().image_pad_mask.unwrap(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn c2_empty_prompt_fallback_and_tokenizer_truncation() {
+        use strassen::internal::tokenizer::GgufTokenizerMetadata;
+        let tok = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gpt2".to_string(),
+            pre: Some("qwen2".to_string()),
+            tokens: ["Ġ", "a", "<|im_end|>"].map(str::to_owned).to_vec(),
+            token_types: vec![1, 1, 3],
+            eos_token_id: Some(2),
+            ..GgufTokenizerMetadata::default()
+        })
+        .unwrap();
+        let tok = StrassenTokenizerAdapter::for_arch(tok, QwenArch::Qwen3, None, Some(true));
+        assert_eq!(
+            tok.tokenize_with_flags("", 10, false, false)
+                .unwrap()
+                .input_ids,
+            [0]
+        );
+        // The reference truncates the fully tokenized sequence, without reserving an EOS slot.
+        assert_eq!(
+            tok.tokenize_with_flags("aa", 2, true, false)
+                .unwrap()
+                .input_ids,
+            [1, 1]
+        );
+    }
+
+    #[test]
+    fn c2_visual_embeddings_are_isolated_across_images() {
+        let svc = tiny_service(QwenArch::Qwen3Vl, 36);
+        let tower = svc.model.vision.as_ref().unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let images = [0, 255].map(|v| VisionRgbImage::new(4, 4, vec![v; 48]).unwrap());
+        let run = |images: &[VisionRgbImage]| {
+            let patches = preprocess_still_images(images, tower.config()).unwrap();
+            let out = tower.encode_vision(&ctx, &patches.patch_batch).unwrap();
+            ctx.to_host_bytes(&out.visual_embeds).unwrap()
+        };
+        assert_eq!(
+            run(&images),
+            [run(&images[..1]), run(&images[1..])].concat()
+        );
+    }
+
+    #[test]
+    fn c2_full_norm_is_never_computed_from_a_partial_depth() {
+        let svc = tiny_service(QwenArch::Qwen3, 38);
+        let req = TextEncodeRequest::new("hello", 16);
+        for request in [req.clone(), req.with_pre_final_norm(true)] {
+            let normal = svc.encode(&request).unwrap();
+            let capped = svc.encode(&request.with_max_layer(1)).unwrap();
+            assert_eq!(normal, capped);
+        }
+    }
+
+    #[test]
+    fn c2_ggml_extracts_sparse_hf_layers_in_request_order() {
+        let svc = tiny_service(QwenArch::Qwen3, 39);
+        let ctx = StepCtx::with_engine(Arc::clone(&svc.engine), 4 * 1024 * 1024).unwrap();
+        let bank = GgmlWeightBank::new();
+        let tokens = [2, 6, 9, 13];
+        let run = |indices| {
+            let req = TextEncodeRequest::new("", 16)
+                .with_layer_indices(indices)
+                .with_hf_hidden_state_index(true);
+            let spec = svc.resolve_extract_spec(&req).unwrap();
+            let out = encode_cuda_ggml_prefill(&ctx, &svc.model, &bank, &tokens, &spec).unwrap();
+            out.per_layer_states
+                .iter()
+                .map(|(label, t)| (label.clone(), ctx.to_host_bytes(t).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let indices = [3, 0, 1];
+        let single = indices.map(|i| run(vec![i]).remove(0));
+        assert_eq!(run(indices.to_vec()), single);
+    }
+
+    #[test]
+    fn c2_rejects_invalid_token_and_mask_bounds() {
+        let svc = tiny_service(QwenArch::Qwen3, 37);
+        let spec = PrefillExtractSpec::default();
+        for mask in [vec![1], vec![0, 1], vec![0, 0], vec![1, 2]] {
+            assert!(svc.encode_tokens(&[2, 3], Some(mask), &spec).is_err());
+        }
+        assert!(
+            svc.resolve_extract_spec(
+                &TextEncodeRequest::new("test", 16).with_layer_indices(vec![i32::MIN])
+            )
+            .is_err()
+        );
     }
 
     #[test]
