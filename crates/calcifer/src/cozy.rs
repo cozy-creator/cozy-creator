@@ -117,7 +117,7 @@ pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<
             let latest = api::update::release(&dir, Some(&ask.to)).await.map_err(|e| {
                 Error::new(Kind::Unavailable, "cozy_unreachable", format!("Cozy couldn't download cozy {} for {}: {}", ask.to, ask.needed_by, e.message)).next("cozy update")
             })?;
-            api::update::install(&dir, download.is_some(), &latest, &binary, &mut |_| {}).await.map_err(by_hand)?.to
+            api::update::install(&api.machines.home, &dir, download, &latest, &binary, &mut |_| {}).await.map_err(by_hand)?.to
         }
     };
     loop {

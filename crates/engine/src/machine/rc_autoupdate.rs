@@ -841,31 +841,28 @@ impl Drop for StagedSidecarsForEngine {
     }
 }
 
-fn is_print_kernel_pins_unsupported(err: &str) -> bool {
-    err.contains("--print-kernel-pins")
-        && (err.contains("unexpected argument")
-            || err.contains("wasn't expected")
-            || err.contains("unrecognized")
-            || err.contains("unknown option"))
-}
-
 /// Pre-drain / pre-swap pinned kernel co-install guard (`cr-404`), working uniformly across **all**
 /// channels (stable `v*`, rolling `rc-*`) and platforms (Linux x86_64/aarch64, Windows x86_64,
 /// macOS Apple Silicon):
 /// 1. CPU-only host (`required_sms.is_empty()`): immediate no-op with zero network calls.
 /// 2. Queries `<candidate_exe> __cozy_runtime --print-kernel-pins` to inspect the candidate's
-///    compiled-in content-addressed `KERNEL_PINS`.
+///    compiled-in content-addressed `KERNEL_PINS` (fails closed if missing/unsupported).
 /// 3. For each required SM (or `"apple"` on macOS), skipping any `local_name` in `skip_local_names`
 ///    (when `--engine` and `--strassen <local.so>` are pushed together):
 ///    - If `manual_strassen_override`: verifies installed file against `candidate_exe` without
 ///      overwriting; refuses on mismatch/missing.
-///    - If pinned (`is_valid_sha256_hex(pin.sha256)` && matching `schema_hash`): warm match
-///      (`file_sha256 == pin.sha256` + passing header/ABI check) -> **0 network calls**.
-///      Otherwise downloads from `pin.url` (honoring `COZY_DOWNLOAD_URL`), verifies
-///      `actual_sha256 == pin.sha256`, `chmod 0755`, checks header + `check_strassen_sidecar_abi_with_exe`,
-///      and stages for atomic rollback-protected co-swap alongside `candidate_exe`.
+///    - If pinned (`is_valid_sha256_hex(pin.sha256)` && matching `schema_hash`):
+///      - Warm match already in `install_lib_dir` (`file_sha256 == pin.sha256` + passing header/ABI
+///        check) -> **0 network calls**, no swap needed.
+///      - Valid matching blob found in a previous versioned sidecar directory (not yet in
+///        `install_lib_dir`) -> **0 network calls**, copied/staged for atomic swap into
+///        `install_lib_dir` so the new runtime finds it immediately while preserving the old dir.
+///      - Otherwise downloads from `pin.url` (honoring `COZY_DOWNLOAD_URL`), verifies
+///        `actual_sha256 == pin.sha256`, `chmod 0755`, checks header + `check_strassen_sidecar_abi_with_exe`,
+///        and stages for atomic rollback-protected co-swap alongside `candidate_exe`.
 ///    - If unpinned local dev candidate (`!report.strict`): validates installed file against
-///      `candidate_exe` with zero network calls.
+///      `candidate_exe` with zero network calls (staging into `install_lib_dir` if found only in a
+///      previous versioned dir).
 #[allow(clippy::too_many_arguments)]
 fn stage_candidate_pinned_kernels_with<PP, PA, CH>(
     candidate_exe: &Path,
@@ -893,23 +890,12 @@ where
         return Ok(StagedSidecarsForEngine::empty());
     }
 
-    let report = match probe_pins(candidate_exe) {
-        Ok(report) => report,
-        Err(why) if is_print_kernel_pins_unsupported(&why) => {
-            tracing::debug!(
-                target: crate::config::MACHINE,
-                version = %candidate_version,
-                "candidate cozy predates --print-kernel-pins; skipping pinned kernel staging"
-            );
-            return Ok(StagedSidecarsForEngine::empty());
-        }
-        Err(why) => {
-            return Err(AutoUpdateError::new(
-                "kernel_pins_probe_failed",
-                format!("cannot inspect kernel pins of candidate cozy {candidate_version}: {why}"),
-            ));
-        }
-    };
+    let report = probe_pins(candidate_exe).map_err(|why| {
+        AutoUpdateError::new(
+            "kernel_pins_probe_failed",
+            format!("cannot inspect kernel pins of candidate cozy {candidate_version}: {why}"),
+        )
+    })?;
 
     let expected_schema_hash = ::api::sidecars::parse_schema_hash_hex(&report.schema_hash)
         .ok_or_else(|| {
@@ -931,6 +917,13 @@ where
         Ok(())
     };
 
+    struct LocalStageItem {
+        local_name: String,
+        source_path: PathBuf,
+        expected_sha256: Option<String>,
+    }
+
+    let mut to_stage_local: Vec<LocalStageItem> = Vec::new();
     let mut to_download: Vec<&strassen_kernels::pins::OwnedKernelPin> = Vec::new();
     for sm in required_sms {
         let pin = report.pins.iter().find(|p| p.target == target && p.sm == *sm);
@@ -946,6 +939,7 @@ where
         if skip_local_names.iter().any(|skip| skip == &local_name) {
             continue;
         }
+        let target_path = install_lib_dir.map(|dir| dir.join(&local_name));
         let existing = lib_search_dirs
             .iter()
             .map(|dir| dir.join(&local_name))
@@ -988,14 +982,39 @@ where
                     format!("candidate cozy {candidate_version} pins unsafe filename {:?}", pin.local_name),
                 ));
             }
-            if let Some(ref existing_path) = existing {
-                let sha_ok = file_sha256(existing_path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256));
-                if sha_ok && validate_with_candidate(existing_path, &pin.local_name, &lib_dirs).is_ok() {
+            // Fast warm path: valid matching blob already present in the candidate's target dir.
+            if let Some(ref dest_path) = target_path {
+                if dest_path.is_file()
+                    && file_sha256(dest_path)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256))
+                    && validate_with_candidate(dest_path, &pin.local_name, &lib_dirs).is_ok()
+                {
                     continue;
                 }
+            }
+            // Offline reuse path: scan all search dirs (including previous versioned sidecar dirs)
+            // for a verified matching blob and stage a copy into the candidate's target dir.
+            let reusable = lib_search_dirs
+                .iter()
+                .map(|dir| dir.join(&pin.local_name))
+                .find(|p| {
+                    p.is_file()
+                        && target_path.as_ref().is_none_or(|dest| p != dest)
+                        && file_sha256(p)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256))
+                        && validate_with_candidate(p, &pin.local_name, &lib_dirs).is_ok()
+                });
+            if let Some(source_path) = reusable {
+                to_stage_local.push(LocalStageItem {
+                    local_name: pin.local_name.clone(),
+                    source_path,
+                    expected_sha256: Some(pin.sha256.clone()),
+                });
+                continue;
             }
             to_download.push(pin);
         } else if report.strict {
@@ -1018,6 +1037,15 @@ where
                             ),
                         )
                     })?;
+                    if let Some(ref dest_path) = target_path {
+                        if path != *dest_path {
+                            to_stage_local.push(LocalStageItem {
+                                local_name,
+                                source_path: path,
+                                expected_sha256: None,
+                            });
+                        }
+                    }
                 }
                 None => {
                     return Err(AutoUpdateError::new(
@@ -1031,7 +1059,7 @@ where
         }
     }
 
-    if to_download.is_empty() {
+    if to_stage_local.is_empty() && to_download.is_empty() {
         return Ok(StagedSidecarsForEngine::empty());
     }
 
@@ -1055,13 +1083,71 @@ where
     })?;
 
     let mut staged = StagedSidecarsForEngine {
-        items: Vec::with_capacity(to_download.len()),
+        items: Vec::with_capacity(to_stage_local.len() + to_download.len()),
         staging_dir: Some(staging_dir.clone()),
         commit: (!report.kernel_input_hash.is_empty()).then_some(report.kernel_input_hash.clone()),
     };
     let mut probe_lib_dirs = Vec::with_capacity(lib_dirs.len() + 1);
     probe_lib_dirs.push(staging_dir.as_path());
     probe_lib_dirs.extend_from_slice(&lib_dirs);
+
+    for item in to_stage_local {
+        let staged_path = staging_dir.join(&item.local_name);
+        fs::copy(&item.source_path, &staged_path).map_err(|e| {
+            AutoUpdateError::new(
+                "io_error",
+                format!(
+                    "cannot copy {} to {}: {e}",
+                    item.source_path.display(),
+                    staged_path.display()
+                ),
+            )
+        })?;
+        if let Some(ref expected_sha) = item.expected_sha256 {
+            let actual_sha = file_sha256(&staged_path)
+                .map_err(|e| {
+                    AutoUpdateError::new(
+                        "io_error",
+                        format!("cannot hash staged {}: {e}", staged_path.display()),
+                    )
+                })?
+                .unwrap_or_default();
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(AutoUpdateError::new(
+                    "sha256_mismatch",
+                    format!(
+                        "{}: staged local copy sha256 {actual_sha} does not match candidate pin {expected_sha}",
+                        item.local_name
+                    ),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755)).map_err(|e| {
+                AutoUpdateError::new("io_error", format!("chmod {}: {e}", staged_path.display()))
+            })?;
+        }
+        validate_with_candidate(&staged_path, &item.local_name, &probe_lib_dirs).map_err(
+            |why| {
+                AutoUpdateError::new(
+                    "sidecar_abi_mismatch",
+                    format!(
+                        "refusing engine update to {candidate_version}: staged kernel {} failed verification ({why})",
+                        item.local_name
+                    ),
+                )
+            },
+        )?;
+        staged.items.push(StrassenSwapItem {
+            name: item.local_name.clone(),
+            kind: StrassenFileKind::Library,
+            staged: staged_path,
+            symlink_target: None,
+            target: target_dir.join(&item.local_name),
+        });
+    }
 
     for pin in to_download {
         let url = ::api::sidecars::resolve_pin_download_url(pin, download_url_override);
@@ -1145,6 +1231,22 @@ pub(super) fn stage_candidate_pinned_kernels(
                         let p = d.to_path_buf();
                         if !search.contains(&p) {
                             search.push(p);
+                        }
+                    }
+                }
+                if let Ok(entries) = fs::read_dir(home.sidecars()) {
+                    let mut version_dirs: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let is_ver = e.file_name().to_str().is_some_and(|s| s.starts_with('v'));
+                            let path = e.path();
+                            (is_ver && path.is_dir()).then_some(path)
+                        })
+                        .collect();
+                    version_dirs.sort();
+                    for dir in version_dirs {
+                        if !search.contains(&dir) {
+                            search.push(dir);
                         }
                     }
                 }
@@ -3192,5 +3294,140 @@ mod tests {
         .unwrap();
         assert_eq!(staged_mac.items.len(), 1);
         assert_eq!(staged_mac.items[0].name, release::STRASSEN_APPLE_METALLIB);
+    }
+
+    #[test]
+    fn offline_upgrade_stages_matching_blob_from_previous_version_dir_into_new_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let old_ver_dir = dir.path().join("sidecars").join("v0.29.0");
+        let new_ver_dir = dir.path().join("sidecars").join("v0.30.0");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&old_ver_dir).unwrap();
+        fs::create_dir_all(&new_ver_dir).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+        let candidate_cozy = dir.path().join("cozy-0.30.0");
+        fs::write(&candidate_cozy, b"candidate-0.30.0").unwrap();
+
+        let schema_hash: u64 = 0x9988_7766_5544_3322;
+        let sm89_blob = b"verified-sm89-shared-across-versions".to_vec();
+        let sm89_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-beef/libstrassen_kernels_sm89-beef.so";
+
+        // Matching blob exists ONLY in previous versioned sidecar dir (`v0.29.0`).
+        fs::write(old_ver_dir.join("libstrassen_kernels_sm89.so"), &sm89_blob).unwrap();
+
+        let report = strassen_kernels::pins::KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "beef".into(),
+            strict: true,
+            pins: vec![strassen_kernels::pins::OwnedKernelPin {
+                target: "x86_64-unknown-linux-gnu".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                sm: "sm89".into(),
+                local_name: "libstrassen_kernels_sm89.so".into(),
+                asset_name: "libstrassen_kernels_sm89-beef.so".into(),
+                sha256: sha256_bytes(&sm89_blob),
+                schema_hash,
+                kernel_input_hash: "beef".into(),
+                url: sm89_url.into(),
+            }],
+        };
+
+        // 1. Offline upgrade (empty transport -> any network call fails!):
+        //    MUST stage a copy into `v0.30.0` with ZERO network calls!
+        let offline_transport = MockTransport::new();
+        let search_dirs = vec![new_ver_dir.clone(), old_ver_dir.clone()];
+        let staged = stage_candidate_pinned_kernels_with(
+            &candidate_cozy,
+            "0.30.0",
+            "x86_64-unknown-linux-gnu",
+            &["sm89".into()],
+            &[],
+            &search_dirs,
+            Some(&new_ver_dir),
+            false,
+            None,
+            false,
+            &paths,
+            &offline_transport,
+            |_| Ok(report.clone()),
+            |_, _, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("offline upgrade must reuse valid matching blob from previous version dir");
+        assert!(offline_transport.downloads().is_empty());
+        assert_eq!(staged.items.len(), 1);
+        assert_eq!(
+            staged.items[0].target,
+            new_ver_dir.join("libstrassen_kernels_sm89.so")
+        );
+
+        let backups = backup_strassen_targets(&staged.items).unwrap();
+        swap_strassen_items(&staged.items, &backups).unwrap();
+        drop(staged);
+
+        // New runtime immediately finds the blob in `v0.30.0`, while `v0.29.0` stays intact!
+        assert_eq!(
+            fs::read(new_ver_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            sm89_blob
+        );
+        assert_eq!(
+            fs::read(old_ver_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            sm89_blob
+        );
+
+        // 2. Even if `v0.30.0` has a stale/corrupted file while `v0.29.0` has the valid blob,
+        //    offline upgrade STILL stages from `v0.29.0` with 0 network calls and repairs `v0.30.0`!
+        fs::write(new_ver_dir.join("libstrassen_kernels_sm89.so"), b"stale-corrupted").unwrap();
+        let staged_repair = stage_candidate_pinned_kernels_with(
+            &candidate_cozy,
+            "0.30.0",
+            "x86_64-unknown-linux-gnu",
+            &["sm89".into()],
+            &[],
+            &search_dirs,
+            Some(&new_ver_dir),
+            false,
+            None,
+            false,
+            &paths,
+            &offline_transport,
+            |_| Ok(report.clone()),
+            |_, _, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("offline upgrade must repair stale target dir from valid previous dir");
+        assert!(offline_transport.downloads().is_empty());
+        assert_eq!(staged_repair.items.len(), 1);
+        let backups = backup_strassen_targets(&staged_repair.items).unwrap();
+        swap_strassen_items(&staged_repair.items, &backups).unwrap();
+        drop(staged_repair);
+        assert_eq!(
+            fs::read(new_ver_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            sm89_blob
+        );
+
+        // 3. Candidate lacking `--print-kernel-pins` fails closed instead of silently skipping!
+        let err = stage_candidate_pinned_kernels_with(
+            &candidate_cozy,
+            "0.30.0",
+            "x86_64-unknown-linux-gnu",
+            &["sm89".into()],
+            &[],
+            &search_dirs,
+            Some(&new_ver_dir),
+            false,
+            None,
+            false,
+            &paths,
+            &offline_transport,
+            |_| Err("error: unexpected argument '--print-kernel-pins' found".into()),
+            |_, _, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "kernel_pins_probe_failed");
     }
 }

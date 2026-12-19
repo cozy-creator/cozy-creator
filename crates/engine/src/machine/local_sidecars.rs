@@ -580,25 +580,34 @@ where
             None => missing_sm.push(sm),
             Some(existing_path) => {
                 if !manual_strassen_override {
-                    if let Some(pin) = pin {
-                        if is_valid_sha256_hex(&pin.sha256)
-                            && expected_schema_hash == Some(pin.schema_hash)
-                        {
-                            let digest_matches = file_sha256(&existing_path)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256));
-                            if !digest_matches {
-                                tracing::warn!(
-                                    target: crate::config::MACHINE,
-                                    sm = %sm,
-                                    path = %existing_path.display(),
-                                    "installed kernel sidecar digest does not match compiled-in pin and will be replaced"
-                                );
-                                missing_sm.push(sm);
-                                continue;
-                            }
+                    let valid_pin = pin.filter(|p| {
+                        is_valid_sha256_hex(&p.sha256)
+                            && expected_schema_hash == Some(p.schema_hash)
+                    });
+                    if let Some(pin) = valid_pin {
+                        let digest_matches = file_sha256(&existing_path)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256));
+                        if !digest_matches {
+                            tracing::warn!(
+                                target: crate::config::MACHINE,
+                                sm = %sm,
+                                path = %existing_path.display(),
+                                "installed kernel sidecar digest does not match compiled-in pin and will be replaced"
+                            );
+                            missing_sm.push(sm);
+                            continue;
                         }
+                    } else if pins.strict {
+                        tracing::warn!(
+                            target: crate::config::MACHINE,
+                            sm = %sm,
+                            path = %existing_path.display(),
+                            "compiled-in strict KERNEL_PINS has no valid pin for required GPU target"
+                        );
+                        missing_sm.push(sm);
+                        continue;
                     }
                 }
                 let probe_res = if is_metal {
@@ -1143,6 +1152,169 @@ where
     cleanup_strassen_backups(&swap_items);
 
     Ok(swap_items.into_iter().map(|i| i.name).collect())
+}
+
+/// Verifies that every required GPU kernel sidecar on disk in `dirs` satisfies the active
+/// `KERNEL_PINS` contract (exact `sha256` + `schema_hash` when pinned or `pins.strict` and not
+/// under an explicit `manual_strassen_override`, plus native/metallib header and ABI check).
+/// Fails closed with an explicit [`ProvisionError`] if ANY required GPU kernel is missing,
+/// digest-mismatched, or fails verification.
+pub(super) fn verify_pinned_kernels_on_disk_with<PA, CH>(
+    dirs: &SidecarDirs,
+    target: &str,
+    backend: &GpuBackend,
+    pins: &KernelPinsReport,
+    manual_strassen_override: bool,
+    probe_sidecar_abi: PA,
+    check_header: CH,
+) -> Result<(), ProvisionError>
+where
+    PA: Fn(&Path, &[&Path]) -> Result<(), String>,
+    CH: Fn(&Path, &str) -> Result<(), String>,
+{
+    let required_sms = kernel_pin_targets_for_backend(target, backend);
+    if required_sms.is_empty() {
+        return Ok(());
+    }
+    let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash);
+    let lib_dirs = dirs.all_lib_dirs();
+    for sm in required_sms {
+        let pin = pins.pins.iter().find(|p| p.target == target && p.sm == sm);
+        let local_name = pin
+            .map(|p| p.local_name.clone())
+            .or_else(|| sidecar_asset_and_local_name(target, &sm).map(|(_, local)| local))
+            .ok_or_else(|| {
+                ProvisionError::new(
+                    "unsupported_target",
+                    format!("no kernel sidecar mapping for ({target}, {sm})"),
+                )
+            })?;
+        let Some(existing_path) = find_existing_file(&lib_dirs, &local_name) else {
+            return Err(ProvisionError::new(
+                "sidecar_abi_mismatch",
+                format!("required kernel sidecar {local_name} for ({target}, {sm}) is missing"),
+            ));
+        };
+        if !manual_strassen_override {
+            let valid_pin = pin.filter(|p| {
+                is_valid_sha256_hex(&p.sha256) && expected_schema_hash == Some(p.schema_hash)
+            });
+            if let Some(pin) = valid_pin {
+                let actual_sha = file_sha256(&existing_path)
+                    .map_err(|e| {
+                        ProvisionError::new(
+                            "local_hash_error",
+                            format!("cannot hash {}: {e}", existing_path.display()),
+                        )
+                    })?
+                    .unwrap_or_default();
+                if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
+                    return Err(ProvisionError::new(
+                        "sha256_mismatch",
+                        format!(
+                            "refusing to expose {}: installed {} sha256 {actual_sha} does not match compiled-in pin {}",
+                            existing_path.parent().unwrap_or(dirs.lib_dir.as_path()).display(),
+                            local_name,
+                            pin.sha256
+                        ),
+                    ));
+                }
+            } else if pins.strict {
+                return Err(ProvisionError::new(
+                    "kernel_pin_invalid",
+                    format!(
+                        "compiled-in strict KERNEL_PINS has no valid pin for ({target}, {sm}) (schema_hash {})",
+                        pins.schema_hash
+                    ),
+                ));
+            }
+        }
+        check_header(&existing_path, &local_name).map_err(|why| {
+            ProvisionError::new(
+                "binary_incompatible",
+                format!("{}: {why}", existing_path.display()),
+            )
+        })?;
+        if local_name != STRASSEN_APPLE_METALLIB {
+            probe_sidecar_abi(&existing_path, &lib_dirs).map_err(|why| {
+                ProvisionError::new(
+                    "sidecar_abi_mismatch",
+                    format!("{}: {why}", existing_path.display()),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Provisions missing/mismatched pinned GPU kernels and verifies the resulting sidecar directory
+/// fail-closed: returns `Ok((ProvisionedEnv, installed))` ONLY when every required GPU kernel
+/// passes strict digest + header + ABI verification; never returns a directory containing a
+/// digest-mismatched pinned blob on failed replacement.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub(super) fn ensure_boot_pinned_kernels_env_with<PA, CH>(
+    target: &str,
+    target_os: &'static str,
+    backend: &GpuBackend,
+    pins: &KernelPinsReport,
+    manual_strassen_override: bool,
+    download_url_override: Option<&str>,
+    allow_http_loopback: bool,
+    dirs: &SidecarDirs,
+    staging_parent: &Path,
+    transport: &dyn Transport,
+    probe_sidecar_abi: PA,
+    check_header: CH,
+) -> Result<(ProvisionedEnv, Vec<String>), ProvisionError>
+where
+    PA: Fn(&Path, &[&Path]) -> Result<(), String> + Copy,
+    CH: Fn(&Path, &str) -> Result<(), String> + Copy,
+{
+    let installed = if verify_pinned_kernels_on_disk_with(
+        dirs,
+        target,
+        backend,
+        pins,
+        manual_strassen_override,
+        probe_sidecar_abi,
+        check_header,
+    )
+    .is_ok()
+    {
+        Vec::new()
+    } else {
+        provision_pinned_kernels_with(
+            target,
+            backend,
+            pins,
+            manual_strassen_override,
+            download_url_override,
+            allow_http_loopback,
+            dirs,
+            staging_parent,
+            transport,
+            probe_sidecar_abi,
+            check_header,
+        )?
+    };
+    verify_pinned_kernels_on_disk_with(
+        dirs,
+        target,
+        backend,
+        pins,
+        manual_strassen_override,
+        probe_sidecar_abi,
+        check_header,
+    )?;
+    Ok((
+        ProvisionedEnv {
+            lib_dir: resolve_active_lib_dir(dirs, target, backend),
+            backend: backend.clone(),
+            target_os,
+        },
+        installed,
+    ))
 }
 
 /// Validates a staged kernel file header (`check_metallib_header` for `.metallib`, else
@@ -1950,6 +2122,9 @@ pub(crate) fn ensure_on_boot(
         }
     };
 
+    let manual_override = updates.has_manual_strassen_override();
+    let pins = current_pins_report();
+
     let _lock = match acquire_sidecars_lock(home) {
         Ok(lock) => lock,
         Err(err) => {
@@ -1957,6 +2132,21 @@ pub(crate) fn ensure_on_boot(
                 target: crate::config::MACHINE,
                 "GPU sidecar provisioning skipped (could not acquire sidecars lock): {err}"
             );
+            if let Err(verify_err) = verify_pinned_kernels_on_disk_with(
+                &dirs,
+                release::TARGET,
+                &backend,
+                &pins,
+                manual_override,
+                super::binary::check_strassen_sidecar_abi,
+                check_kernel_file_header,
+            ) {
+                tracing::error!(
+                    target: crate::config::MACHINE,
+                    "failing closed on GPU sidecars after lock failure: {verify_err}"
+                );
+                return None;
+            }
             let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
             return Some(ProvisionedEnv {
                 lib_dir,
@@ -1967,7 +2157,6 @@ pub(crate) fn ensure_on_boot(
     };
 
     let channel = select_release_channel(::api::VERSION, dev);
-    let manual_override = updates.has_manual_strassen_override();
     let allow_rc_dev = matches!(channel, ReleaseChannel::RcDev { .. })
         && release::TARGET == "x86_64-unknown-linux-gnu"
         && !manual_override;
@@ -2055,10 +2244,10 @@ pub(crate) fn ensure_on_boot(
         runtime: runtime.clone(),
     };
     let mut swapped_any = false;
+    let mut kernel_provision_err: Option<ProvisionError> = None;
 
     // Track 1: Kernel Sidecars (CUDA `.so`/`.dll` + macOS `.metallib`), 100% `KERNEL_PINS`-driven.
     if !initial.missing_sm_arches.is_empty() {
-        let pins = current_pins_report();
         match provision_pinned_kernels_with(
             release::TARGET,
             &backend,
@@ -2084,10 +2273,11 @@ pub(crate) fn ensure_on_boot(
             }
             Ok(_) => {}
             Err(err) => {
-                tracing::warn!(
+                tracing::error!(
                     target: crate::config::MACHINE,
-                    "pinned GPU kernel sidecar provisioning skipped: {err}"
+                    "pinned GPU kernel sidecar provisioning failed: {err}"
                 );
+                kernel_provision_err = Some(err);
             }
         }
     }
@@ -2161,6 +2351,33 @@ pub(crate) fn ensure_on_boot(
 
     if swapped_any {
         updates.invalidate_strassen_sha256();
+    }
+
+    // Fail closed: NEVER return a sidecar directory containing a missing, digest-mismatched,
+    // or unverified pinned kernel sidecar when replacement failed.
+    if let Some(err) = kernel_provision_err {
+        tracing::error!(
+            target: crate::config::MACHINE,
+            "refusing to expose unverified GPU sidecar directory {}: {err}",
+            dirs.lib_dir.display()
+        );
+        return None;
+    }
+    if let Err(err) = verify_pinned_kernels_on_disk_with(
+        &dirs,
+        release::TARGET,
+        &backend,
+        &pins,
+        manual_override,
+        super::binary::check_strassen_sidecar_abi,
+        check_kernel_file_header,
+    ) {
+        tracing::error!(
+            target: crate::config::MACHINE,
+            "refusing to expose unverified GPU sidecar directory {}: {err}",
+            dirs.lib_dir.display()
+        );
+        return None;
     }
 
     let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
@@ -2540,14 +2757,13 @@ impl SidecarHealer {
             self.dev,
             self.rental,
         );
-        let healed = if check_completeness_for_host(
+        let post = check_completeness_for_host(
             &dirs,
             release::TARGET,
             &self.backend,
             manual_override,
-        )
-        .is_complete()
-        {
+        );
+        let healed = if post.is_complete() {
             if let Some(stamps) = collect_sidecar_stamps(&dirs, release::TARGET, &self.backend) {
                 guard.verified_stamps = stamps;
             }
@@ -2558,8 +2774,15 @@ impl SidecarHealer {
             guard.last_failed = Some(Instant::now());
             false
         };
-        guard.last_env = env.clone();
-        (env, healed)
+        let safe_env = if post.missing_sm_arches.is_empty() {
+            env
+        } else {
+            // Fail closed: never return or cache a sidecar directory containing a missing,
+            // digest-mismatched, or ABI-mismatched kernel sidecar.
+            None
+        };
+        guard.last_env = safe_env.clone();
+        (safe_env, healed)
     }
 }
 
@@ -4659,5 +4882,176 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "llama_downgrade_refused");
         assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), modern_llama);
+    }
+
+    #[test]
+    fn strict_pinned_digest_mismatch_fails_closed_on_failed_repair_and_preserves_multi_gpu_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib");
+        let staging_parent = tmp.path().join("staging");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        let dirs = SidecarDirs {
+            bin_dir,
+            lib_dir: lib_dir.clone(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+
+        let schema_hash: u64 = 0xaaaa_bbbb_cccc_dddd;
+        let expected_sm89 = b"verified-release-sm89-blob".to_vec();
+        let expected_sm90 = b"verified-release-sm90-blob".to_vec();
+        let stale_sm89 = b"stale-matching-schema-sm89-blob".to_vec();
+        let stale_sm90 = b"stale-matching-schema-sm90-blob".to_vec();
+
+        // Pre-populate disk with digest-mismatched blobs that STILL pass schema/ABI checks.
+        fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), &stale_sm89).unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &stale_sm90).unwrap();
+
+        let sm89_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/libstrassen_kernels_sm89-1234.so";
+        let sm90_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/libstrassen_kernels_sm90-1234.so";
+        let strict_pins = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "1234".into(),
+            strict: true,
+            pins: vec![
+                strassen_kernels::pins::OwnedKernelPin {
+                    target: "x86_64-unknown-linux-gnu".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    sm: "sm89".into(),
+                    local_name: "libstrassen_kernels_sm89.so".into(),
+                    asset_name: "libstrassen_kernels_sm89-1234.so".into(),
+                    sha256: sha256_bytes(&expected_sm89),
+                    schema_hash,
+                    kernel_input_hash: "1234".into(),
+                    url: sm89_url.into(),
+                },
+                strassen_kernels::pins::OwnedKernelPin {
+                    target: "x86_64-unknown-linux-gnu".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    sm: "sm90".into(),
+                    local_name: "libstrassen_kernels_sm90.so".into(),
+                    asset_name: "libstrassen_kernels_sm90-1234.so".into(),
+                    sha256: sha256_bytes(&expected_sm90),
+                    schema_hash,
+                    kernel_input_hash: "1234".into(),
+                    url: sm90_url.into(),
+                },
+            ],
+        };
+        let multi_gpu = GpuBackend::Cuda(vec!["sm89".into(), "sm90".into()]);
+
+        // 1. Completeness check flags both SMs even when ABI probe succeeds (matching schema != digest).
+        let report = check_completeness_with_pins(
+            &dirs,
+            "x86_64-unknown-linux-gnu",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert_eq!(report.missing_sm_arches, vec!["sm89", "sm90"]);
+
+        // 2. Partial multi-GPU failure: sm89 downloads OK, sm90 download fails (404 / offline).
+        //    MUST fail closed (NEVER return `ProvisionedEnv` / `lib_dir`) AND preserve BOTH
+        //    prior on-disk blobs untouched!
+        let partial_transport = MockTransport::new();
+        partial_transport.set_blob(sm89_url, expected_sm89.clone());
+        let err = ensure_boot_pinned_kernels_env_with(
+            "x86_64-unknown-linux-gnu",
+            "linux",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &partial_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "http_error");
+        // Neither on-disk blob was partially overwritten!
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            stale_sm89
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            stale_sm90
+        );
+        // On-disk verification STILL fails closed with `sha256_mismatch`.
+        let verify_err = verify_pinned_kernels_on_disk_with(
+            &dirs,
+            "x86_64-unknown-linux-gnu",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(verify_err.code, "sha256_mismatch");
+
+        // 3. Strict mode with a missing pin for an installed SM also fails closed.
+        let missing_pin_report = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "1234".into(),
+            strict: true,
+            pins: vec![strict_pins.pins[0].clone()], // sm90 pin missing
+        };
+        let missing_check = check_completeness_with_pins(
+            &dirs,
+            "x86_64-unknown-linux-gnu",
+            &multi_gpu,
+            &missing_pin_report,
+            false,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert!(missing_check.missing_sm_arches.contains(&"sm90".to_owned()));
+
+        // 4. Once both verified blobs are available, replacement succeeds and returns `lib_dir`.
+        let ok_transport = MockTransport::new();
+        ok_transport.set_blob(sm89_url, expected_sm89.clone());
+        ok_transport.set_blob(sm90_url, expected_sm90.clone());
+        let (env, installed) = ensure_boot_pinned_kernels_env_with(
+            "x86_64-unknown-linux-gnu",
+            "linux",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &ok_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("verified multi-GPU repair must succeed");
+        assert_eq!(env.lib_dir, lib_dir);
+        assert_eq!(
+            installed,
+            vec!["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm90.so"]
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            expected_sm89
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            expected_sm90
+        );
     }
 }

@@ -792,13 +792,22 @@ jobs:
           # published earlier by rc-dev and now extended to all by cozy-publish), verify and use as base.
           mkdir -p base out verify_existing
           base_args=()
-          if grep -qxF "$pins_file" <<< "$held_assets" && grep -qxF "$bundle_file" <<< "$held_assets"; then
+          if grep -qxF "$pins_file" <<< "$held_assets"; then
+            if ! grep -qxF "$bundle_file" <<< "$held_assets"; then
+              echo "::error::immutable release $release_tag has $pins_file without Sigstore bundle $bundle_file"
+              exit 1
+            fi
             gh release download "$release_tag" -R "$GITHUB_REPOSITORY" \
               -p "$pins_file" -p "$bundle_file" -D base --clobber
             gh attestation verify "base/$pins_file" \
               --repo "$GITHUB_REPOSITORY" \
               --bundle "base/$bundle_file" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml"
+            base_input_hash="$(awk -F'"' '/^kernel_input_hash = "/ { print $2; exit }' "base/$pins_file")"
+            if [ "$base_input_hash" != "$KERNEL_INPUT_HASH" ]; then
+              echo "::error::attested base $pins_file kernel_input_hash=$base_input_hash != expected $KERNEL_INPUT_HASH"
+              exit 1
+            fi
             base_args=(--base "base/$pins_file")
           fi
 
@@ -819,12 +828,34 @@ jobs:
             fi
 
             if grep -qxF "$asset_name" <<< "$held_assets"; then
-              # Never clobber an existing immutable blob; verify its bytes match before reusing.
+              # Never clobber an existing immutable blob; only reuse a different digest when it
+              # matches an entry in the Sigstore-attested base KERNEL-PINS manifest.
               gh release download "$release_tag" -R "$GITHUB_REPOSITORY" -p "$asset_name" -D verify_existing --clobber
               existing_sha="$(sha256sum "verify_existing/$asset_name" | awk '{print tolower($1)}')"
               if [ "$existing_sha" != "$actual_sha" ]; then
-                echo "::warning::immutable blob $release_tag/$asset_name already exists with sha256=$existing_sha (local build=$actual_sha); keeping existing immutable release blob"
-                digest="$existing_sha"
+                attested_sha=""
+                if [ -f "base/$pins_file" ]; then
+                  attested_sha="$(awk -v want_target="$target" -v want_sm="$sm" -v want_asset="$asset_name" '
+                    function flush_block() {
+                      if (t == want_target && s == want_sm && a == want_asset && d != "") {
+                        print tolower(d)
+                      }
+                    }
+                    /^\[\[pin\]\]/ { flush_block(); t=""; s=""; a=""; d=""; next }
+                    /^target = "/ { sub(/^target = "/, ""); sub(/"$/, ""); t=$0; next }
+                    /^sm = "/ { sub(/^sm = "/, ""); sub(/"$/, ""); s=$0; next }
+                    /^asset_name = "/ { sub(/^asset_name = "/, ""); sub(/"$/, ""); a=$0; next }
+                    /^sha256 = "/ { sub(/^sha256 = "/, ""); sub(/"$/, ""); d=$0; next }
+                    END { flush_block() }
+                  ' "base/$pins_file" | head -n 1)"
+                fi
+                if [ -n "$attested_sha" ] && [ "$attested_sha" = "$existing_sha" ]; then
+                  echo "Reusing independently attested immutable blob $release_tag/$asset_name (sha256=$existing_sha)"
+                  digest="$existing_sha"
+                else
+                  echo "::error::refusing to substitute unverified existing asset $release_tag/$asset_name (existing sha256=$existing_sha != local build sha256=$actual_sha; attested base sha256=${attested_sha:-<none>})"
+                  exit 1
+                fi
               fi
               rm -f "verify_existing/$asset_name"
             else

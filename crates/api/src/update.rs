@@ -22,6 +22,8 @@ pub struct Installed {
     pub archive: String,
     pub sha256: String,
     pub signer: String,
+    /// Pinned GPU kernel sidecars staged & co-installed atomically alongside the new binary.
+    pub kernels: Vec<String>,
 }
 
 /// One rolling RC prerelease binary for a host platform, parsed from `rc-<ver>`'s `SHA256SUMS`.
@@ -164,10 +166,14 @@ pub async fn rc_release(dir: &str, rc_version: &str) -> Result<RcRelease, Error>
 
 /// Verifies the per-file Sigstore attestation bundle (`<file>.sigstore.jsonl`, signed by
 /// `rc-dev.yaml` on `refs/heads/rc/<rc>` at the build's `+g<sha8>` commit), downloads,
-/// SHA-256-verifies, probes (`--version`), and atomically swaps a rolling RC `cozy` binary into
-/// `binary`, keeping the previous binary beside it as `.cozy-previous` (xs-248).
+/// SHA-256-verifies, probes (`--version`), stages & verifies every required pinned GPU kernel
+/// sidecar, and atomically activates both kernels and the rolling RC `cozy` binary into `binary`
+/// with rollback on failure, keeping the previous binary beside it as `.cozy-previous` (xs-248,
+/// cr-404).
 pub async fn install_rc(
+    home: &platform::paths::Home,
     dir: &str,
+    download_url: Option<&str>,
     release: &RcRelease,
     binary: &Path,
     moved: &mut (dyn FnMut(u64) + Send),
@@ -219,7 +225,21 @@ pub async fn install_rc(
     let (archive, sha256) = tensorfs::fetch::get_pinned_into(&url, &part, moved)
         .await
         .map_err(|e| unavailable(&url, e))?;
-    let installed = verify_and_install_rc_file(release, archive, &sha256, &url, binary, &verified.signer);
+    let required_sms = host_required_kernel_sms();
+    let installed = verify_and_install_rc_file_with(
+        home,
+        release,
+        archive,
+        &sha256,
+        &url,
+        binary,
+        &verified.signer,
+        TARGET,
+        &required_sms,
+        download_url,
+        fetch_kernel_blob,
+    )
+    .await;
     drop(part);
     installed
 }
@@ -238,16 +258,29 @@ pub async fn release(dir: &str, wanted: Option<&str>) -> Result<Release, Error> 
     Release::read(dir, &manifest, wanted).map_err(refused)
 }
 
-/// Puts `release` (served by `dir`; `download_url`: `dir` is that) in place of `binary`, the installed cozy: Homebrew's by `brew
-/// upgrade`, any other fetched, verified and swapped in. `moved`: the archive's bytes so far.
-pub async fn install(dir: &str, download_url: bool, release: &Release, binary: &Path, moved: &mut (dyn FnMut(u64) + Send)) -> Result<Installed, Error> {
+/// Puts `release` (served by `dir`; `download_url`: optional mirror base override) in place of
+/// `binary`, the installed cozy: Homebrew's by `brew upgrade`, any other fetched, verified,
+/// co-staged with every required pinned GPU kernel sidecar, and atomically swapped in with
+/// rollback on failure. `moved`: the archive's bytes so far.
+pub async fn install(
+    home: &platform::paths::Home,
+    dir: &str,
+    download_url: Option<&str>,
+    release: &Release,
+    binary: &Path,
+    moved: &mut (dyn FnMut(u64) + Send),
+) -> Result<Installed, Error> {
     if let Some(stable) = homebrew(binary) {
-        return brew_upgrade(&stable, &release.version).await;
+        let mut installed = brew_upgrade(&stable, &release.version).await?;
+        installed.kernels =
+            co_install_pinned_kernels(home, &installed.binary, &installed.to, download_url)
+                .await?;
+        return Ok(installed);
     }
     // Its folder takes the new binary beside it before anything is fetched: one that isn't this user's says so at once.
     let folder = binary.parent().unwrap_or(Path::new("."));
     tempfile::Builder::new().prefix(".cozy-writable-").tempfile_in(folder).map_err(|e| unwritable(binary, "write next to", e))?;
-    let url = match download_url {
+    let url = match download_url.is_some() {
         true => format!("{dir}/{}", release.archive),
         false => release.url(),
     };
@@ -263,16 +296,34 @@ pub async fn install(dir: &str, download_url: bool, release: &Release, binary: &
     drop(part);
     let version = &release.version;
     let runs = std::process::Command::new(&new).arg("--version").output().map_err(|e| local("run the new binary", e))?;
-    if String::from_utf8_lossy(&runs.stdout).trim() != format!("cozy {version}") {
+    if !runs.status.success() || String::from_utf8_lossy(&runs.stdout).trim() != format!("cozy {version}") {
         return Err(Error::new(
             Kind::Validation,
             "new_binary_refused",
             format!("cozy {version} for {TARGET} doesn't run on this computer: {}", String::from_utf8_lossy(&runs.stderr).trim()),
         ));
     }
-    keep_previous(binary).map_err(|e| unwritable(binary, "keep a backup next to", e))?;
-    platform::durable::replace_program(binary, &new).map_err(|e| unwritable(binary, "replace", e))?;
-    Ok(Installed { to: version.clone(), binary: binary.to_owned(), archive: release.archive.clone(), sha256, signer })
+    let required_sms = host_required_kernel_sms();
+    let staged_kernels = stage_pinned_kernels_for_candidate_with(
+        home,
+        &new,
+        binary,
+        version,
+        TARGET,
+        &required_sms,
+        download_url,
+        fetch_kernel_blob,
+    )
+    .await?;
+    let kernels = activate_binary_and_kernels(home, binary, &new, staged_kernels)?;
+    Ok(Installed {
+        to: version.clone(),
+        binary: binary.to_owned(),
+        archive: release.archive.clone(),
+        sha256,
+        signer,
+        kernels,
+    })
 }
 
 /// Homebrew's `<prefix>/bin/cozy` for a cozy it installed at `<prefix>/Cellar/<formula>/<version>/bin/cozy`, a path every upgrade
@@ -317,7 +368,7 @@ async fn brew_upgrade(stable: &Path, wanted: &str) -> Result<Installed, Error> {
     if !newer(&said, wanted) && said != wanted {
         return Err(brew_failed(&upgrade, format!("it left cozy {said}, not {wanted}; its tap may not have {wanted} yet")));
     }
-    Ok(Installed { to: said, binary: stable.to_owned(), archive: String::new(), sha256: String::new(), signer: "Homebrew".into() })
+    Ok(Installed { to: said, binary: stable.to_owned(), archive: String::new(), sha256: String::new(), signer: "Homebrew".into(), kernels: Vec::new() })
 }
 
 fn brew_failed(upgrade: &str, why: String) -> Error {
@@ -409,16 +460,62 @@ fn validate_safe_asset_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Verifies a downloaded RC binary's SHA-256 and `--version` output, backs up any existing
-/// binary to `.cozy-previous`, and atomically swaps the new binary into `binary`.
-fn verify_and_install_rc_file(
+struct StagedKernelItem {
+    local_name: String,
+    dest: PathBuf,
+    staged: tempfile::TempPath,
+}
+
+struct StagedKernels {
+    items: Vec<StagedKernelItem>,
+    _lock: Option<platform::lock::Held>,
+}
+
+impl StagedKernels {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            _lock: None,
+        }
+    }
+}
+
+fn host_required_kernel_sms() -> Vec<String> {
+    let probe = crate::sidecars::detect_local_gpus();
+    let Some(backend) = probe.backend else {
+        return Vec::new();
+    };
+    crate::sidecars::kernel_pin_targets_for_backend(TARGET, &backend)
+}
+
+async fn fetch_kernel_blob(url: String, part_path: PathBuf) -> Result<(File, String), Error> {
+    let mut noop = |_: u64| {};
+    tensorfs::fetch::get_pinned_into(&url, &part_path, &mut noop)
+        .await
+        .map_err(|e| unavailable(&url, e))
+}
+
+/// Verifies a downloaded RC binary's SHA-256 and `--version` output, stages and verifies every
+/// required pinned GPU kernel sidecar for the candidate binary, and atomically activates both
+/// kernels and `binary` together with rollback on failure (`cr-404`).
+#[allow(clippy::too_many_arguments)]
+async fn verify_and_install_rc_file_with<F, Fut>(
+    home: &platform::paths::Home,
     release: &RcRelease,
     downloaded: File,
     actual_sha256: &str,
     url: &str,
     binary: &Path,
     signer: &str,
-) -> Result<Installed, Error> {
+    target: &str,
+    required_sms: &[String],
+    download_url: Option<&str>,
+    fetch: F,
+) -> Result<Installed, Error>
+where
+    F: FnMut(String, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(File, String), Error>>,
+{
     if !actual_sha256.eq_ignore_ascii_case(&release.sha256) {
         drop(downloaded);
         return Err(Error::new(
@@ -450,68 +547,95 @@ fn verify_and_install_rc_file(
             ),
         ));
     }
-    if binary.exists() {
-        keep_previous(binary).map_err(|e| unwritable(binary, "keep a backup next to", e))?;
-    }
-    platform::durable::replace_program(binary, &new)
-        .map_err(|e| unwritable(binary, "replace", e))?;
+    let staged_kernels = stage_pinned_kernels_for_candidate_with(
+        home,
+        &new,
+        binary,
+        version,
+        target,
+        required_sms,
+        download_url,
+        fetch,
+    )
+    .await?;
+    let kernels = activate_binary_and_kernels(home, binary, &new, staged_kernels)?;
     Ok(Installed {
         to: version.clone(),
         binary: binary.to_owned(),
         archive: release.file.clone(),
         sha256: actual_sha256.to_ascii_lowercase(),
         signer: signer.to_owned(),
+        kernels,
     })
 }
 
 /// Co-installs any compiled-in pinned kernel sidecars (CUDA `.so`/`.dll` or macOS `.metallib`)
-/// required by the newly installed `cozy` binary at `binary` for this host's detected local GPU(s)
-/// (`cr-404`).
+/// required by the `cozy` binary at `binary` for this host's detected local GPU(s) (`cr-404`).
 ///
 /// - CPU-only hosts: immediate no-op with zero network calls.
-/// - Queries `<binary> __cozy_runtime --print-kernel-pins` so the newly installed `cozy` binary's
-///   exact pins are honored (never the old updater process's pins).
-/// - Warm matches (`file_sha256 == pin.sha256` and passing header/ABI probe) perform zero network
-///   calls; missing or mismatched blobs are fetched directly from `pin.url` (honoring
-///   `download_url` / `COZY_DOWNLOAD_URL` mirror override if set), verified against `pin.sha256`
-///   and `<binary> __cozy_runtime --check-sidecar-abi` (or `MTLB` magic on macOS), and atomically
-///   swapped under `~/.cozy/sidecars/.install.lock`.
+/// - Queries `<binary> __cozy_runtime --print-kernel-pins` so the target `cozy` binary's exact
+///   pins are honored (never the old updater process's pins).
+/// - Stages and verifies every required kernel (`sha256` + header + `--check-sidecar-abi`) BEFORE
+///   swapping any file on disk, reusing valid matching blobs from previous versioned sidecar dirs
+///   offline (0 network calls), and rolls back all swapped files if any swap fails.
 pub async fn co_install_pinned_kernels(
     home: &platform::paths::Home,
     binary: &Path,
     version: &str,
     download_url: Option<&str>,
 ) -> Result<Vec<String>, Error> {
-    let probe = crate::sidecars::detect_local_gpus();
-    let Some(backend) = probe.backend else {
-        return Ok(Vec::new());
-    };
-    let required_sms = crate::sidecars::kernel_pin_targets_for_backend(TARGET, &backend);
+    let required_sms = host_required_kernel_sms();
     if required_sms.is_empty() {
         return Ok(Vec::new());
     }
+    let staged = stage_pinned_kernels_for_candidate_with(
+        home,
+        binary,
+        binary,
+        version,
+        TARGET,
+        &required_sms,
+        download_url,
+        fetch_kernel_blob,
+    )
+    .await?;
+    let backups = swap_staged_kernels(&staged.items)?;
+    cleanup_kernel_backups(&backups);
+    Ok(staged.items.into_iter().map(|i| i.local_name).collect())
+}
 
-    let pins_out = std::process::Command::new(binary)
+#[allow(clippy::too_many_arguments)]
+async fn stage_pinned_kernels_for_candidate_with<F, Fut>(
+    home: &platform::paths::Home,
+    candidate_binary: &Path,
+    install_binary: &Path,
+    version: &str,
+    target: &str,
+    required_sms: &[String],
+    download_url: Option<&str>,
+    mut fetch: F,
+) -> Result<StagedKernels, Error>
+where
+    F: FnMut(String, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(File, String), Error>>,
+{
+    if required_sms.is_empty() {
+        return Ok(StagedKernels::empty());
+    }
+
+    let pins_out = std::process::Command::new(candidate_binary)
         .args(["__cozy_runtime", "--print-kernel-pins"])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| local("query kernel pins from the new cozy binary", e))?;
     if !pins_out.status.success() {
         let stderr = String::from_utf8_lossy(&pins_out.stderr);
-        if stderr.contains("--print-kernel-pins")
-            && (stderr.contains("unexpected argument")
-                || stderr.contains("wasn't expected")
-                || stderr.contains("unrecognized")
-                || stderr.contains("unknown option"))
-        {
-            return Ok(Vec::new());
-        }
         return Err(Error::new(
             Kind::Validation,
             "kernel_pins_probe_failed",
             format!(
                 "{} __cozy_runtime --print-kernel-pins failed: {}",
-                binary.display(),
+                candidate_binary.display(),
                 stderr.trim()
             ),
         ));
@@ -521,7 +645,7 @@ pub async fn co_install_pinned_kernels(
             Error::new(
                 Kind::Validation,
                 "kernel_pins_probe_failed",
-                format!("invalid kernel pins JSON from {}: {e}", binary.display()),
+                format!("invalid kernel pins JSON from {}: {e}", candidate_binary.display()),
             )
         })?;
     let Some(expected_schema_hash) = crate::sidecars::parse_schema_hash_hex(&report.schema_hash)
@@ -533,96 +657,426 @@ pub async fn co_install_pinned_kernels(
         ));
     };
 
-    let dirs = crate::sidecars::resolve_dirs_for_version(home, Some(binary), version)
-        .map_err(|e| local("prepare local GPU sidecar directory", e))?;
     let sidecars_root = home.sidecars();
     std::fs::create_dir_all(&sidecars_root)
         .map_err(|e| local("create ~/.cozy/sidecars", e))?;
-    let _lock = platform::lock::LockFile::new(sidecars_root.join(".install.lock"))
+    let lock = platform::lock::LockFile::new(sidecars_root.join(".install.lock"))
         .lock(platform::lock::Kind::Exclusive)
         .map_err(|e| local("lock ~/.cozy/sidecars", io::Error::from(e)))?;
+    // If a prior activation was interrupted mid-swap (SIGKILL / power loss), roll it back
+    // cleanly before staging the next generation.
+    recover_interrupted_activation(home);
 
-    let all_lib_dirs = dirs.all_lib_dirs();
-    let mut installed = Vec::new();
-    for sm in &required_sms {
-        let Some(pin) = report.pins.iter().find(|p| p.target == TARGET && p.sm == *sm) else {
-            if report.strict {
+    let dirs = crate::sidecars::resolve_dirs_for_version(home, Some(install_binary), version)
+        .map_err(|e| local("prepare local GPU sidecar directory", e))?;
+    let mut search_dirs: Vec<PathBuf> = dirs
+        .all_lib_dirs()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+    if let Ok(cur_dirs) = crate::sidecars::resolve_dirs(home, Some(install_binary)) {
+        for dir in cur_dirs.all_lib_dirs() {
+            let p = dir.to_path_buf();
+            if !search_dirs.contains(&p) {
+                search_dirs.push(p);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&sidecars_root) {
+        let mut version_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let is_ver = name.to_str().is_some_and(|s| s.starts_with('v'));
+                let path = e.path();
+                (is_ver && path.is_dir()).then_some(path)
+            })
+            .collect();
+        version_dirs.sort();
+        for dir in version_dirs {
+            if !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    let probe_lib_dirs: Vec<&Path> = search_dirs.iter().map(PathBuf::as_path).collect();
+
+    let mut staged_items = Vec::new();
+    for sm in required_sms {
+        let pin = report.pins.iter().find(|p| p.target == target && p.sm == *sm);
+        let valid_pin = pin.filter(|p| {
+            strassen_kernels::pins::is_valid_sha256_hex(&p.sha256)
+                && p.schema_hash == expected_schema_hash
+        });
+
+        if let Some(pin) = valid_pin {
+            let is_metal = pin.local_name == release::STRASSEN_APPLE_METALLIB;
+            if !is_metal && !release::is_exact_cuda_sidecar_filename(&pin.local_name) {
                 return Err(Error::new(
                     Kind::Validation,
-                    "kernel_pin_missing",
-                    format!("cozy {version} has no kernel pin for ({TARGET}, {sm})"),
+                    "strassen_sidecar_protected",
+                    format!("refusing unsafe pinned kernel filename {:?}", pin.local_name),
                 ));
             }
-            continue;
-        };
-        if !strassen_kernels::pins::is_valid_sha256_hex(&pin.sha256)
-            || pin.schema_hash != expected_schema_hash
-        {
-            if report.strict {
+
+            let dest = dirs.lib_dir.join(&pin.local_name);
+            if dest.is_file()
+                && file_sha256_hex(&dest)
+                    .ok()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256))
+                && validate_pinned_kernel_file(candidate_binary, &dest, is_metal, &probe_lib_dirs)
+                    .is_ok()
+            {
+                continue;
+            }
+
+            // Offline reuse: if a valid matching blob (`actual_sha256 == pin.sha256`) exists in a
+            // previous versioned sidecar directory, stage a copy into the candidate's target
+            // sidecar directory with zero network calls.
+            let reusable = search_dirs
+                .iter()
+                .map(|d| d.join(&pin.local_name))
+                .find(|p| {
+                    p.is_file()
+                        && *p != dest
+                        && file_sha256_hex(p)
+                            .ok()
+                            .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256))
+                        && validate_pinned_kernel_file(
+                            candidate_binary,
+                            p,
+                            is_metal,
+                            &probe_lib_dirs,
+                        )
+                        .is_ok()
+                });
+            if let Some(source_path) = reusable {
+                let src = File::open(&source_path)
+                    .map_err(|e| local(&format!("open {}", source_path.display()), e))?;
+                let staged = stage_binary(src, &dest)
+                    .map_err(|e| local("stage pinned kernel sidecar", e))?;
+                let staged_sha = file_sha256_hex(&staged)
+                    .map_err(|e| local("hash staged pinned kernel sidecar", e))?;
+                if !staged_sha.eq_ignore_ascii_case(&pin.sha256) {
+                    return Err(Error::new(
+                        Kind::Validation,
+                        "checksum_mismatch",
+                        format!(
+                            "staged kernel {} sha256 {staged_sha} does not match pin {}",
+                            pin.local_name, pin.sha256
+                        ),
+                    ));
+                }
+                validate_pinned_kernel_file(candidate_binary, &staged, is_metal, &probe_lib_dirs)?;
+                staged_items.push(StagedKernelItem {
+                    local_name: pin.local_name.clone(),
+                    dest,
+                    staged,
+                });
+                continue;
+            }
+
+            let url = crate::sidecars::resolve_pin_download_url(pin, download_url);
+            let loopback_ok = download_url.is_some()
+                && (url.starts_with("http://127.0.0.1:")
+                    || url.starts_with("http://127.0.0.1/")
+                    || url.starts_with("http://localhost:")
+                    || url.starts_with("http://localhost/"));
+            if !(url.starts_with("https://") || loopback_ok) {
                 return Err(Error::new(
                     Kind::Validation,
                     "kernel_pin_invalid",
                     format!(
-                        "cozy {version} kernel pin ({TARGET}, {sm}) has invalid sha256 or schema_hash"
+                        "cozy {version} kernel pin ({target}, {sm}) has invalid download URL {url:?}"
                     ),
                 ));
             }
-            continue;
-        }
-        let is_metal = pin.local_name == release::STRASSEN_APPLE_METALLIB;
-        if !is_metal && !release::is_exact_cuda_sidecar_filename(&pin.local_name) {
+            let part = part_file(&dirs.lib_dir, &pin.sha256)
+                .map_err(|e| local("create temporary kernel download file", e))?;
+            let (downloaded, actual_sha) = fetch(url.clone(), part.to_path_buf()).await?;
+            if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
+                drop(downloaded);
+                return Err(Error::new(
+                    Kind::Validation,
+                    "checksum_mismatch",
+                    format!(
+                        "pinned kernel {} from {url} sha256 {actual_sha} does not match pin {}",
+                        pin.local_name, pin.sha256
+                    ),
+                ));
+            }
+            let staged = stage_binary(downloaded, &dest)
+                .map_err(|e| local("stage pinned kernel sidecar", e))?;
+            drop(part);
+            validate_pinned_kernel_file(candidate_binary, &staged, is_metal, &probe_lib_dirs)?;
+            staged_items.push(StagedKernelItem {
+                local_name: pin.local_name.clone(),
+                dest,
+                staged,
+            });
+        } else if report.strict {
             return Err(Error::new(
                 Kind::Validation,
-                "strassen_sidecar_protected",
-                format!("refusing unsafe pinned kernel filename {:?}", pin.local_name),
-            ));
-        }
-
-        let existing = all_lib_dirs
-            .iter()
-            .map(|d| d.join(&pin.local_name))
-            .find(|p| p.is_file());
-        if let Some(ref existing_path) = existing
-            && file_sha256_hex(existing_path)
-                .ok()
-                .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256))
-            && probe_pinned_kernel_file(binary, existing_path, is_metal, &all_lib_dirs).is_ok()
-        {
-            continue;
-        }
-
-        let url = crate::sidecars::resolve_pin_download_url(pin, download_url);
-        if url.is_empty() {
-            continue;
-        }
-        let part = part_file(&dirs.lib_dir, &pin.sha256)
-            .map_err(|e| local("create temporary kernel download file", e))?;
-        let mut noop = |_: u64| {};
-        let (downloaded, actual_sha) = tensorfs::fetch::get_pinned_into(&url, &part, &mut noop)
-            .await
-            .map_err(|e| unavailable(&url, e))?;
-        if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
-            drop(downloaded);
-            return Err(Error::new(
-                Kind::Validation,
-                "checksum_mismatch",
+                if pin.is_none() {
+                    "kernel_pin_missing"
+                } else {
+                    "kernel_pin_invalid"
+                },
                 format!(
-                    "pinned kernel {} from {url} sha256 {actual_sha} does not match pin {}",
-                    pin.local_name, pin.sha256
+                    "cozy {version} has no valid strict kernel pin for ({target}, {sm})"
                 ),
             ));
+        } else {
+            let Some(local_name) = pin
+                .map(|p| p.local_name.clone())
+                .or_else(|| crate::sidecars::sidecar_asset_and_local_name(target, sm).map(|(_, l)| l))
+            else {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "kernel_pin_missing",
+                    format!("cozy {version} has no kernel sidecar mapping for ({target}, {sm})"),
+                ));
+            };
+            let is_metal = local_name == release::STRASSEN_APPLE_METALLIB;
+            let dest = dirs.lib_dir.join(&local_name);
+            if dest.is_file()
+                && validate_pinned_kernel_file(candidate_binary, &dest, is_metal, &probe_lib_dirs)
+                    .is_ok()
+            {
+                continue;
+            }
+            let existing = search_dirs
+                .iter()
+                .map(|d| d.join(&local_name))
+                .find(|p| p.is_file());
+            match existing {
+                Some(path) => {
+                    validate_pinned_kernel_file(candidate_binary, &path, is_metal, &probe_lib_dirs)?;
+                    if path != dest {
+                        let src = File::open(&path)
+                            .map_err(|e| local(&format!("open {}", path.display()), e))?;
+                        let staged = stage_binary(src, &dest)
+                            .map_err(|e| local("stage unpinned kernel sidecar", e))?;
+                        staged_items.push(StagedKernelItem {
+                            local_name,
+                            dest,
+                            staged,
+                        });
+                    }
+                }
+                None => {
+                    return Err(Error::new(
+                        Kind::Validation,
+                        "sidecar_abi_mismatch",
+                        format!(
+                            "cozy {version} requires kernel sidecar {local_name} for ({target}, {sm}), which is missing"
+                        ),
+                    ));
+                }
+            }
         }
-        let staged = stage_binary(downloaded, &dirs.lib_dir.join(&pin.local_name))
-            .map_err(|e| local("stage pinned kernel sidecar", e))?;
-        drop(part);
-        probe_pinned_kernel_file(binary, &staged, is_metal, &all_lib_dirs)?;
-        let dest = dirs.lib_dir.join(&pin.local_name);
-        platform::durable::replace_program(&dest, &staged)
-            .map_err(|e| local(&format!("install {}", dest.display()), e))?;
-        installed.push(pin.local_name.clone());
     }
 
-    Ok(installed)
+    Ok(StagedKernels {
+        items: staged_items,
+        _lock: Some(lock),
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KernelBackup {
+    dest: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ActivationRecoveryRecord {
+    binary: PathBuf,
+    binary_previous: Option<PathBuf>,
+    kernels: Vec<KernelBackup>,
+}
+
+const ACTIVATION_RECOVERY_FILE: &str = ".cozy-update-activation.json";
+
+fn recovery_record_path(home: &platform::paths::Home) -> PathBuf {
+    home.sidecars().join(ACTIVATION_RECOVERY_FILE)
+}
+
+fn write_recovery_record(
+    home: &platform::paths::Home,
+    record: &ActivationRecoveryRecord,
+) -> Result<(), Error> {
+    let path = recovery_record_path(home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| local(&format!("create {}", parent.display()), e))?;
+    }
+    let bytes = serde_json::to_vec(record)
+        .map_err(|e| local("serialize update activation recovery record", io::Error::other(e)))?;
+    platform::durable::replace(&path, &bytes, 0o600)
+        .map_err(|e| local("write update activation recovery record", e.into()))
+}
+
+fn clear_recovery_record(home: &platform::paths::Home) {
+    let _ = std::fs::remove_file(recovery_record_path(home));
+}
+
+/// Replays rollback of any interrupted activation recorded in `.cozy-update-activation.json`
+/// so a crash mid-swap restores the prior binary and kernel generation cleanly.
+fn recover_interrupted_activation(home: &platform::paths::Home) {
+    let path = recovery_record_path(home);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    if let Ok(record) = serde_json::from_slice::<ActivationRecoveryRecord>(&bytes) {
+        restore_kernel_backups(&record.kernels);
+        if let Some(prev) = &record.binary_previous
+            && prev.is_file()
+        {
+            let _ = platform::durable::replace_program(&record.binary, prev);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+fn prepare_kernel_backups(items: &[StagedKernelItem]) -> Result<Vec<KernelBackup>, Error> {
+    let mut backups = Vec::with_capacity(items.len());
+    let pid = std::process::id();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(parent) = item.dest.parent() else {
+            cleanup_kernel_backups(&backups);
+            return Err(local(
+                &format!("determine parent directory for {}", item.dest.display()),
+                io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"),
+            ));
+        };
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            cleanup_kernel_backups(&backups);
+            return Err(local(&format!("create {}", parent.display()), e));
+        }
+        match std::fs::symlink_metadata(&item.dest) {
+            Ok(_) => {
+                let bak = parent.join(format!(".{}.cozy-backup-{pid}-{idx}", item.local_name));
+                let _ = std::fs::remove_file(&bak);
+                if let Err(e) = std::fs::hard_link(&item.dest, &bak)
+                    .or_else(|_| std::fs::copy(&item.dest, &bak).map(drop))
+                {
+                    cleanup_kernel_backups(&backups);
+                    return Err(local(&format!("back up {}", item.dest.display()), e));
+                }
+                backups.push(KernelBackup {
+                    dest: item.dest.clone(),
+                    backup: Some(bak),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                backups.push(KernelBackup {
+                    dest: item.dest.clone(),
+                    backup: None,
+                });
+            }
+            Err(e) => {
+                cleanup_kernel_backups(&backups);
+                return Err(local(&format!("inspect {}", item.dest.display()), e));
+            }
+        }
+    }
+    Ok(backups)
+}
+
+fn swap_staged_kernels_with_backups(
+    items: &[StagedKernelItem],
+    backups: &[KernelBackup],
+) -> Result<(), Error> {
+    for (idx, item) in items.iter().enumerate() {
+        if let Err(e) = platform::durable::replace_program(&item.dest, &item.staged) {
+            restore_kernel_backups(&backups[..=idx]);
+            cleanup_kernel_backups(&backups[idx + 1..]);
+            return Err(local(&format!("install {}", item.dest.display()), e));
+        }
+    }
+    Ok(())
+}
+
+fn swap_staged_kernels(items: &[StagedKernelItem]) -> Result<Vec<KernelBackup>, Error> {
+    let backups = prepare_kernel_backups(items)?;
+    swap_staged_kernels_with_backups(items, &backups)?;
+    Ok(backups)
+}
+
+fn restore_kernel_backups(backups: &[KernelBackup]) {
+    for entry in backups.iter().rev() {
+        match &entry.backup {
+            Some(bak) => {
+                if std::fs::rename(bak, &entry.dest).is_err() {
+                    let _ = platform::durable::replace_program(&entry.dest, bak);
+                    let _ = std::fs::remove_file(bak);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&entry.dest);
+            }
+        }
+    }
+}
+
+fn cleanup_kernel_backups(backups: &[KernelBackup]) {
+    for entry in backups {
+        if let Some(bak) = &entry.backup {
+            let _ = std::fs::remove_file(bak);
+        }
+    }
+}
+
+fn activate_binary_and_kernels(
+    home: &platform::paths::Home,
+    binary: &Path,
+    new_binary: &Path,
+    staged: StagedKernels,
+) -> Result<Vec<String>, Error> {
+    let backups = prepare_kernel_backups(&staged.items)?;
+    let binary_previous = if binary.exists() {
+        if let Err(e) = keep_previous(binary) {
+            cleanup_kernel_backups(&backups);
+            return Err(unwritable(binary, "keep a backup next to", e));
+        }
+        Some(binary.with_file_name(".cozy-previous"))
+    } else {
+        None
+    };
+
+    if !staged.items.is_empty() {
+        let record = ActivationRecoveryRecord {
+            binary: binary.to_owned(),
+            binary_previous: binary_previous.clone(),
+            kernels: backups
+                .iter()
+                .map(|b| KernelBackup {
+                    dest: b.dest.clone(),
+                    backup: b.backup.clone(),
+                })
+                .collect(),
+        };
+        if let Err(err) = write_recovery_record(home, &record) {
+            cleanup_kernel_backups(&backups);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = swap_staged_kernels_with_backups(&staged.items, &backups) {
+        clear_recovery_record(home);
+        return Err(err);
+    }
+
+    if let Err(e) = platform::durable::replace_program(binary, new_binary) {
+        restore_kernel_backups(&backups);
+        clear_recovery_record(home);
+        return Err(unwritable(binary, "replace", e));
+    }
+
+    clear_recovery_record(home);
+    cleanup_kernel_backups(&backups);
+    Ok(staged.items.into_iter().map(|i| i.local_name).collect())
 }
 
 fn file_sha256_hex(path: &Path) -> io::Result<String> {
@@ -641,14 +1095,32 @@ fn file_sha256_hex(path: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn probe_pinned_kernel_file(
-    binary: &Path,
-    path: &Path,
-    is_metal: bool,
-    lib_dirs: &[&Path],
-) -> Result<(), Error> {
+fn native_header_os_arch(head: &[u8]) -> Option<String> {
+    let u16le = |at: usize| head.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32le = |at: usize| {
+        head.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (os, arch) = if head.starts_with(b"\x7fELF") {
+        ("linux", u32::from(u16le(18)?))
+    } else if head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        ("macos", u32le(4)?)
+    } else if head.starts_with(b"MZ") {
+        ("windows", u32::from(u16le(u32le(0x3c)? as usize + 4)?))
+    } else {
+        return None;
+    };
+    let arch = match (os, arch) {
+        ("linux", 0x3e) | ("macos", 0x0100_0007) | ("windows", 0x8664) => "x86_64".into(),
+        ("linux", 0xb7) | ("macos", 0x0100_000c) | ("windows", 0xaa64) => "aarch64".into(),
+        (_, other) => format!("machine type {other:#x}"),
+    };
+    Some(format!("{os} {arch}"))
+}
+
+fn check_kernel_header(path: &Path, is_metal: bool) -> Result<(), Error> {
+    use io::Read as _;
     if is_metal {
-        use io::Read as _;
         let mut magic = [0u8; 4];
         File::open(path)
             .and_then(|mut f| f.read_exact(&mut magic))
@@ -657,9 +1129,48 @@ fn probe_pinned_kernel_file(
             return Err(Error::new(
                 Kind::Validation,
                 "sidecar_abi_mismatch",
-                format!("{} is not a valid Apple Metal library (missing MTLB header)", path.display()),
+                format!(
+                    "{} is not a valid Apple Metal library (missing MTLB header)",
+                    path.display()
+                ),
             ));
         }
+        return Ok(());
+    }
+    let mut head = [0u8; 512];
+    let n = File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| local("read staged kernel sidecar header", e))?;
+    let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    match native_header_os_arch(&head[..n]) {
+        None => Err(Error::new(
+            Kind::Validation,
+            "binary_incompatible",
+            format!(
+                "{} is not a valid shared library for this platform (unrecognized binary header)",
+                path.display()
+            ),
+        )),
+        Some(built) if built != here => Err(Error::new(
+            Kind::Validation,
+            "binary_incompatible",
+            format!(
+                "{} was built for {built}, but this machine is {here}",
+                path.display()
+            ),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+fn validate_pinned_kernel_file(
+    binary: &Path,
+    path: &Path,
+    is_metal: bool,
+    lib_dirs: &[&Path],
+) -> Result<(), Error> {
+    check_kernel_header(path, is_metal)?;
+    if is_metal {
         return Ok(());
     }
     let mut cmd = std::process::Command::new(binary);
@@ -862,9 +1373,21 @@ mod tests {
         assert_eq!(err.code, "invalid_asset_name");
     }
 
+    fn test_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    async fn fail_fetch(url: String, _part: PathBuf) -> Result<(File, String), Error> {
+        Err(unavailable(&url, "unexpected network call in test"))
+    }
+
     #[test]
     fn verify_and_install_rc_file_rejects_sha256_mismatch_without_modifying_binary() {
         let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("home"));
         let target = dir.path().join("cozy");
         std::fs::write(&target, b"original-binary").unwrap();
 
@@ -881,15 +1404,21 @@ mod tests {
             builds: vec!["0.29.0-dev+gdeadbeef".into()],
         };
 
-        let err = verify_and_install_rc_file(
-            &release,
-            downloaded,
-            &"b".repeat(64),
-            "https://example.invalid/cozy",
-            &target,
-            "rc-dev.yaml@refs/heads/rc/0.29.0",
-        )
-        .unwrap_err();
+        let err = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &release,
+                downloaded,
+                &"b".repeat(64),
+                "https://example.invalid/cozy",
+                &target,
+                "rc-dev.yaml@refs/heads/rc/0.29.0",
+                TARGET,
+                &[],
+                None,
+                fail_fetch,
+            ))
+            .unwrap_err();
         assert_eq!(err.kind, Kind::Validation);
         assert_eq!(err.code, "checksum_mismatch");
         assert_eq!(std::fs::read(&target).unwrap(), b"original-binary");
@@ -902,6 +1431,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
 
         let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("home"));
         let target = dir.path().join("cozy");
         std::fs::write(&target, b"old-cozy-binary").unwrap();
 
@@ -919,15 +1449,21 @@ mod tests {
             index: "SHA256SUMS".into(),
             builds: vec!["0.29.0-dev+gdeadbeef".into()],
         };
-        let err = verify_and_install_rc_file(
-            &wrong_release,
-            wrong_file,
-            &wrong_sha,
-            "https://example.invalid/cozy",
-            &target,
-            "rc-dev.yaml@refs/heads/rc/0.29.0",
-        )
-        .unwrap_err();
+        let err = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &wrong_release,
+                wrong_file,
+                &wrong_sha,
+                "https://example.invalid/cozy",
+                &target,
+                "rc-dev.yaml@refs/heads/rc/0.29.0",
+                TARGET,
+                &[],
+                None,
+                fail_fetch,
+            ))
+            .unwrap_err();
         assert_eq!(err.kind, Kind::Validation);
         assert_eq!(err.code, "new_binary_refused");
         assert_eq!(std::fs::read(&target).unwrap(), b"old-cozy-binary");
@@ -946,24 +1482,453 @@ mod tests {
             index: "SHA256SUMS.old".into(),
             builds: vec!["0.29.0-dev+gdeadbeef".into()],
         };
-        let installed = verify_and_install_rc_file(
-            &good_release,
-            good_file,
-            &good_sha,
-            "https://example.invalid/cozy",
-            &target,
-            "rc-dev.yaml@refs/heads/rc/0.29.0",
-        )
-        .unwrap();
+        let installed = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &good_release,
+                good_file,
+                &good_sha,
+                "https://example.invalid/cozy",
+                &target,
+                "rc-dev.yaml@refs/heads/rc/0.29.0",
+                TARGET,
+                &[],
+                None,
+                fail_fetch,
+            ))
+            .unwrap();
         assert_eq!(installed.to, "0.29.0-dev+gdeadbeef");
         assert_eq!(installed.binary, target);
         assert_eq!(installed.archive, "cozy-0.29.0-dev+gdeadbeef-linux-x86_64");
         assert_eq!(installed.sha256, good_sha);
         assert_eq!(installed.signer, "rc-dev.yaml@refs/heads/rc/0.29.0");
+        assert!(installed.kernels.is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), good_script);
         assert_eq!(
             std::fs::read(dir.path().join(".cozy-previous")).unwrap(),
             b"old-cozy-binary"
         );
+    }
+
+    #[cfg(unix)]
+    fn make_host_native_blob(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 64];
+        #[cfg(target_os = "linux")]
+        {
+            out[0..4].copy_from_slice(b"\x7fELF");
+            #[cfg(target_arch = "x86_64")]
+            out[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
+            #[cfg(target_arch = "aarch64")]
+            out[18..20].copy_from_slice(&0x00b7u16.to_le_bytes());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            out[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            #[cfg(target_arch = "aarch64")]
+            out[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+            #[cfg(target_arch = "x86_64")]
+            out[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[cfg(unix)]
+    fn make_mock_candidate_script(version: &str, pins_json: &str, accept_abi: bool) -> Vec<u8> {
+        let abi_exit = if accept_abi { "0" } else { "1" };
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"cozy {version}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"__cozy_runtime\" ] && [ \"$2\" = \"--print-kernel-pins\" ]; then\n\
+               cat <<'JSON'\n\
+{pins_json}\n\
+JSON\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"__cozy_runtime\" ] && [ \"$2\" = \"--check-sidecar-abi\" ]; then\n\
+               if [ \"{abi_exit}\" != \"0\" ]; then echo \"bad abi\" >&2; fi\n\
+               exit {abi_exit}\n\
+             fi\n\
+             exit 2\n"
+        )
+        .into_bytes()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_update_leaves_old_binary_and_kernels_untouched_when_second_gpu_kernel_fails() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("home"));
+        // Place binary in `~/.cozy/bin/cozy` so sidecars resolve to `~/.cozy/sidecars/v<ver>/`.
+        let bin_dir = home.root().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let target_bin = bin_dir.join("cozy");
+        std::fs::write(&target_bin, b"old-cozy-0.29.0").unwrap();
+
+        let version = "0.30.0-dev+g12345678";
+        let target_sidecars_dir = home.sidecars_versioned("0.30.0-dev");
+        std::fs::create_dir_all(&target_sidecars_dir).unwrap();
+        // Pre-seed a prior sm89 kernel in the target dir to confirm rollback/untouched preservation.
+        let prior_sm89 = b"prior-sm89-untouched";
+        std::fs::write(target_sidecars_dir.join("libstrassen_kernels_sm89.so"), prior_sm89)
+            .unwrap();
+
+        let schema_hash: u64 = 0x1122_3344_5566_7788;
+        let sm89_blob = make_host_native_blob(b"new-sm89-kernel");
+        let sm90_blob = make_host_native_blob(b"new-sm90-kernel");
+        let sm89_sha = hex::encode(Sha256::digest(&sm89_blob));
+        let sm90_sha = hex::encode(Sha256::digest(&sm90_blob));
+        let sm89_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-abc/libstrassen_kernels_sm89-abc.so";
+        let sm90_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-abc/libstrassen_kernels_sm90-abc.so";
+
+        let report = strassen_kernels::pins::KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "abc".into(),
+            strict: true,
+            pins: vec![
+                strassen_kernels::pins::OwnedKernelPin {
+                    target: TARGET.into(),
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                    sm: "sm89".into(),
+                    local_name: "libstrassen_kernels_sm89.so".into(),
+                    asset_name: "libstrassen_kernels_sm89-abc.so".into(),
+                    sha256: sm89_sha.clone(),
+                    schema_hash,
+                    kernel_input_hash: "abc".into(),
+                    url: sm89_url.into(),
+                },
+                strassen_kernels::pins::OwnedKernelPin {
+                    target: TARGET.into(),
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                    sm: "sm90".into(),
+                    local_name: "libstrassen_kernels_sm90.so".into(),
+                    asset_name: "libstrassen_kernels_sm90-abc.so".into(),
+                    sha256: sm90_sha.clone(),
+                    schema_hash,
+                    kernel_input_hash: "abc".into(),
+                    url: sm90_url.into(),
+                },
+            ],
+        };
+        let pins_json = serde_json::to_string(&report).unwrap();
+        let cand_script = make_mock_candidate_script(version, &pins_json, true);
+        let cand_sha = hex::encode(Sha256::digest(&cand_script));
+
+        let release = RcRelease {
+            rc: "0.30.0".into(),
+            version: version.into(),
+            file: "cozy-0.30.0-dev+g12345678-linux-x86_64".into(),
+            sha256: cand_sha.clone(),
+            index: "SHA256SUMS".into(),
+            builds: vec![version.into()],
+        };
+
+        // 1. First GPU kernel (sm89) downloads & verifies, second GPU kernel (sm90) download fails!
+        //    The update MUST fail cleanly, leaving old `cozy` AND prior sm89 kernel 100% untouched!
+        let mut downloaded = tempfile::tempfile().unwrap();
+        downloaded.write_all(&cand_script).unwrap();
+        downloaded.rewind().unwrap();
+        let sm89_blob_clone = sm89_blob.clone();
+        let sm89_sha_clone = sm89_sha.clone();
+        let err = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &release,
+                downloaded,
+                &cand_sha,
+                "https://example.invalid/cozy",
+                &target_bin,
+                "rc-dev.yaml@refs/heads/rc/0.30.0",
+                TARGET,
+                &["sm89".into(), "sm90".into()],
+                None,
+                move |url: String, _part: PathBuf| {
+                    let sm89_blob = sm89_blob_clone.clone();
+                    let sm89_sha = sm89_sha_clone.clone();
+                    async move {
+                        if url == sm89_url {
+                            let mut f = tempfile::tempfile().unwrap();
+                            f.write_all(&sm89_blob).unwrap();
+                            f.rewind().unwrap();
+                            Ok((f, sm89_sha))
+                        } else {
+                            Err(unavailable(&url, "simulated second-device download failure"))
+                        }
+                    }
+                },
+            ))
+            .unwrap_err();
+        assert_eq!(err.code, "release_unavailable");
+        // Old binary MUST be completely untouched and no `.cozy-previous` created.
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-cozy-0.29.0");
+        assert!(!bin_dir.join(".cozy-previous").exists());
+        // Prior sm89 kernel MUST be untouched and sm90 MUST NOT exist.
+        assert_eq!(
+            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            prior_sm89
+        );
+        assert!(!target_sidecars_dir.join("libstrassen_kernels_sm90.so").exists());
+
+        // 2. When BOTH GPU kernels succeed, BOTH kernels and the new binary activate together!
+        let mut downloaded_ok = tempfile::tempfile().unwrap();
+        downloaded_ok.write_all(&cand_script).unwrap();
+        downloaded_ok.rewind().unwrap();
+        let sm89_blob_ok = sm89_blob.clone();
+        let sm89_sha_ok = sm89_sha.clone();
+        let sm90_blob_ok = sm90_blob.clone();
+        let sm90_sha_ok = sm90_sha.clone();
+        let installed = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &release,
+                downloaded_ok,
+                &cand_sha,
+                "https://example.invalid/cozy",
+                &target_bin,
+                "rc-dev.yaml@refs/heads/rc/0.30.0",
+                TARGET,
+                &["sm89".into(), "sm90".into()],
+                None,
+                move |url: String, _part: PathBuf| {
+                    let sm89_blob = sm89_blob_ok.clone();
+                    let sm89_sha = sm89_sha_ok.clone();
+                    let sm90_blob = sm90_blob_ok.clone();
+                    let sm90_sha = sm90_sha_ok.clone();
+                    async move {
+                        let (bytes, sha) = if url == sm89_url {
+                            (sm89_blob, sm89_sha)
+                        } else {
+                            (sm90_blob, sm90_sha)
+                        };
+                        let mut f = tempfile::tempfile().unwrap();
+                        f.write_all(&bytes).unwrap();
+                        f.rewind().unwrap();
+                        Ok((f, sha))
+                    }
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            installed.kernels,
+            vec!["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm90.so"]
+        );
+        assert_eq!(std::fs::read(&target_bin).unwrap(), cand_script);
+        assert_eq!(
+            std::fs::read(bin_dir.join(".cozy-previous")).unwrap(),
+            b"old-cozy-0.29.0"
+        );
+        assert_eq!(
+            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            sm89_blob
+        );
+        assert_eq!(
+            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            sm90_blob
+        );
+
+        // 3. Offline upgrade from v0.30.0-dev -> v0.31.0-dev reuses matching blobs from v0.30.0-dev
+        //    into v0.31.0-dev with ZERO network calls!
+        let next_version = "0.31.0-dev+g99999999";
+        let next_script = make_mock_candidate_script(next_version, &pins_json, true);
+        let next_sha = hex::encode(Sha256::digest(&next_script));
+        let next_release = RcRelease {
+            rc: "0.31.0".into(),
+            version: next_version.into(),
+            file: "cozy-0.31.0-dev+g99999999-linux-x86_64".into(),
+            sha256: next_sha.clone(),
+            index: "SHA256SUMS".into(),
+            builds: vec![next_version.into()],
+        };
+        let mut next_downloaded = tempfile::tempfile().unwrap();
+        next_downloaded.write_all(&next_script).unwrap();
+        next_downloaded.rewind().unwrap();
+        let offline_installed = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &next_release,
+                next_downloaded,
+                &next_sha,
+                "https://example.invalid/cozy",
+                &target_bin,
+                "rc-dev.yaml@refs/heads/rc/0.31.0",
+                TARGET,
+                &["sm89".into(), "sm90".into()],
+                None,
+                fail_fetch,
+            ))
+            .expect("offline upgrade must copy matching blobs from previous sidecar dir with 0 network calls");
+        assert_eq!(
+            offline_installed.kernels,
+            vec!["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm90.so"]
+        );
+        let next_sidecars_dir = home.sidecars_versioned("0.31.0-dev");
+        assert_eq!(
+            std::fs::read(next_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            sm89_blob
+        );
+        assert_eq!(
+            std::fs::read(next_sidecars_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            sm90_blob
+        );
+        // Previous version's sidecars remain intact for rollback!
+        assert_eq!(
+            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            sm89_blob
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activate_binary_and_kernels_rolls_back_kernels_when_binary_swap_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecars = dir.path().join("sidecars");
+        std::fs::create_dir_all(&sidecars).unwrap();
+
+        let existing_kernel = sidecars.join("libstrassen_kernels_sm89.so");
+        let new_kernel_dest = sidecars.join("libstrassen_kernels_sm90.so");
+        std::fs::write(&existing_kernel, b"original-sm89").unwrap();
+
+        let mut staged_sm89 = tempfile::NamedTempFile::new_in(&sidecars).unwrap();
+        staged_sm89.write_all(b"replacement-sm89").unwrap();
+        let mut staged_sm90 = tempfile::NamedTempFile::new_in(&sidecars).unwrap();
+        staged_sm90.write_all(b"brand-new-sm90").unwrap();
+
+        let staged = StagedKernels {
+            items: vec![
+                StagedKernelItem {
+                    local_name: "libstrassen_kernels_sm89.so".into(),
+                    dest: existing_kernel.clone(),
+                    staged: staged_sm89.into_temp_path(),
+                },
+                StagedKernelItem {
+                    local_name: "libstrassen_kernels_sm90.so".into(),
+                    dest: new_kernel_dest.clone(),
+                    staged: staged_sm90.into_temp_path(),
+                },
+            ],
+            _lock: None,
+        };
+
+        // Point `binary` at a directory so `keep_previous` / `replace_program` fails.
+        let home = platform::paths::Home::under(&dir.path().join("home"));
+        let bad_binary_dir = dir.path().join("cozy-is-a-dir");
+        std::fs::create_dir_all(&bad_binary_dir).unwrap();
+        let new_bin = dir.path().join("cozy-new");
+        std::fs::write(&new_bin, b"new-binary").unwrap();
+
+        assert!(activate_binary_and_kernels(&home, &bad_binary_dir, &new_bin, staged).is_err());
+        // Existing kernel MUST be restored to original bytes, and newly added kernel removed!
+        assert_eq!(std::fs::read(&existing_kernel).unwrap(), b"original-sm89");
+        assert!(!new_kernel_dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_print_kernel_pins_fails_closed_without_touching_installed_binary() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("home"));
+        let bin_dir = home.root().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let target_bin = bin_dir.join("cozy");
+        std::fs::write(&target_bin, b"old-cozy-binary").unwrap();
+
+        // Candidate supports `--version` but fails `--print-kernel-pins` with "unexpected argument".
+        let no_pins_script = b"#!/bin/sh\n\
+            if [ \"$1\" = \"--version\" ]; then echo \"cozy 0.30.0-dev+g11111111\"; exit 0; fi\n\
+            echo \"error: unexpected argument '--print-kernel-pins' found\" >&2\n\
+            exit 2\n";
+        let sha = hex::encode(Sha256::digest(no_pins_script));
+        let mut downloaded = tempfile::tempfile().unwrap();
+        downloaded.write_all(no_pins_script).unwrap();
+        downloaded.rewind().unwrap();
+
+        let release = RcRelease {
+            rc: "0.30.0".into(),
+            version: "0.30.0-dev+g11111111".into(),
+            file: "cozy-0.30.0-dev+g11111111-linux-x86_64".into(),
+            sha256: sha.clone(),
+            index: "SHA256SUMS".into(),
+            builds: vec!["0.30.0-dev+g11111111".into()],
+        };
+
+        let err = test_rt()
+            .block_on(verify_and_install_rc_file_with(
+                &home,
+                &release,
+                downloaded,
+                &sha,
+                "https://example.invalid/cozy",
+                &target_bin,
+                "rc-dev.yaml@refs/heads/rc/0.30.0",
+                TARGET,
+                &["sm89".into()],
+                None,
+                fail_fetch,
+            ))
+            .unwrap_err();
+        assert_eq!(err.code, "kernel_pins_probe_failed");
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-cozy-binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_activation_recovery_restores_prior_binary_and_kernels() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("home"));
+        let bin_dir = home.root().join("bin");
+        let sidecars = home.sidecars_versioned("0.30.0");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&sidecars).unwrap();
+
+        let target_bin = bin_dir.join("cozy");
+        let prev_bin = bin_dir.join(".cozy-previous");
+        let k1 = sidecars.join("libstrassen_kernels_sm89.so");
+        let k1_bak = sidecars.join(".libstrassen_kernels_sm89.so.cozy-backup-test");
+        let k2 = sidecars.join("libstrassen_kernels_sm90.so");
+
+        // Simulate crash mid-activation: binary & k1 partially swapped, k2 newly written,
+        // recovery record still present on disk.
+        std::fs::write(&prev_bin, b"prior-cozy").unwrap();
+        std::fs::write(&target_bin, b"partial-new-cozy").unwrap();
+        std::fs::write(&k1_bak, b"prior-sm89").unwrap();
+        std::fs::write(&k1, b"partial-new-sm89").unwrap();
+        std::fs::write(&k2, b"partial-new-sm90").unwrap();
+
+        write_recovery_record(
+            &home,
+            &ActivationRecoveryRecord {
+                binary: target_bin.clone(),
+                binary_previous: Some(prev_bin.clone()),
+                kernels: vec![
+                    KernelBackup {
+                        dest: k1.clone(),
+                        backup: Some(k1_bak.clone()),
+                    },
+                    KernelBackup {
+                        dest: k2.clone(),
+                        backup: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        recover_interrupted_activation(&home);
+
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"prior-cozy");
+        assert_eq!(std::fs::read(&k1).unwrap(), b"prior-sm89");
+        assert!(!k2.exists());
+        assert!(!k1_bak.exists());
+        assert!(!recovery_record_path(&home).exists());
     }
 }

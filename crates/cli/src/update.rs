@@ -189,7 +189,15 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
     let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "Downloading Cozy");
     bar.phase("Downloading and checking archive");
     let mut moved = |at: u64| bar.update(crate::progress::TransferCounts { files_done: 0, files_total: Some(1), bytes_done: at, bytes_total: None, bytes_moved: at });
-    let installed = api::update::install(&dir, download_url.is_some(), &release, &binary, &mut moved).await;
+    let installed = api::update::install(
+        &ctx.home,
+        &dir,
+        download_url.as_deref(),
+        &release,
+        &binary,
+        &mut moved,
+    )
+    .await;
     bar.finish_and_clear();
     let installed = installed?;
     finish_install(ctx, current, installed, None).await
@@ -264,7 +272,15 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<Pat
             bytes_moved: at,
         });
     };
-    let installed = api::update::install_rc(&dir, &release, &binary, &mut moved).await;
+    let installed = api::update::install_rc(
+        &ctx.home,
+        &dir,
+        download_url.as_deref(),
+        &release,
+        &binary,
+        &mut moved,
+    )
+    .await;
     bar.finish_and_clear();
     let installed = installed?;
     finish_install(ctx, current, installed, Some(channel)).await
@@ -297,7 +313,7 @@ async fn finish_install(
         },
         adopted => adopted,
     };
-    let kernels = co_install_kernels_after_update(ctx, &installed.binary, &version, &calcifer).await;
+    let kernels = installed.kernels;
     let updated = Updated {
         from,
         to: version,
@@ -347,61 +363,6 @@ async fn finish_install(
         }
     }
     Ok(Some(updated.binary))
-}
-
-/// Co-installs pinned GPU kernel sidecars for the newly installed `cozy` binary (`cr-404`):
-/// when Calcifer just restarted on the new binary, delegates to its `POST /v1/sidecars/provision`
-/// endpoint; otherwise probes `<binary> __cozy_runtime --print-kernel-pins` directly. Fail-open
-/// with a warning when offline so a completed `cozy` binary update is never lost.
-async fn co_install_kernels_after_update(
-    ctx: &Context,
-    binary: &Path,
-    version: &str,
-    calcifer: &Step,
-) -> Vec<String> {
-    if api::sidecars::detect_local_gpus().backend.is_none() {
-        return Vec::new();
-    }
-    if matches!(calcifer, Step::Restarted) {
-        let opts = api::sidecars::ProvisionOptions {
-            target_tag: None,
-            hub_origin: Some(ctx.hub().as_str().to_owned()),
-            force: false,
-            dev: ctx.config.dev,
-        };
-        if let Ok(client) = ctx.calcifer().await {
-            match client
-                .post::<_, api::sidecars::ProvisionOutcome>("/v1/sidecars/provision", &opts, None)
-                .await
-            {
-                Ok(outcome) => return outcome.installed_items,
-                Err(err) => {
-                    crate::output::warn(&format!(
-                        "pinned GPU kernel co-install skipped: {} (run `cozy doctor --install-gpu` later)",
-                        err.message
-                    ));
-                    return Vec::new();
-                }
-            }
-        }
-    }
-    let download_url = ctx
-        .config
-        .download_url
-        .as_ref()
-        .map(|url| url.as_str().to_owned());
-    match api::update::co_install_pinned_kernels(&ctx.home, binary, version, download_url.as_deref())
-        .await
-    {
-        Ok(installed) => installed,
-        Err(err) => {
-            crate::output::warn(&format!(
-                "pinned GPU kernel co-install skipped: {} (run `cozy doctor --install-gpu` later)",
-                err.message
-            ));
-            Vec::new()
-        }
-    }
 }
 
 /// The newest release as last read, and the one its person declined: kept in Cozy's cache (`update-offer.json`).
