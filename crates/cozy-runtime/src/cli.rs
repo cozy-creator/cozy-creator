@@ -168,6 +168,11 @@ struct Cli {
     #[arg(long = "challenge", default_value = "")]
     challenge: String,
 
+    /// Optional monotonic worker incarnation assigned by `Engine::NodeScheduler` for Option B
+    /// stale-message fencing across per-GPU worker respawns (must be `>= 1`).
+    #[arg(long = "worker-incarnation", value_name = "INCARNATION")]
+    worker_incarnation: Option<u64>,
+
     /// Dev-only explicit CLI override permitting unpinned local kernel sidecars (`cl-1446`;
     /// still enforces ABI version, `SIDECAR_SCHEMA_HASH`, embedded `built_sm`/`built_os`, and
     /// required slots).
@@ -261,7 +266,24 @@ fn run_check_sidecar_abi(
     )))
 }
 
+fn apply_worker_incarnation(worker_incarnation: Option<u64>) -> strassen::Result<()> {
+    if let Some(incarnation) = worker_incarnation {
+        if incarnation == 0 {
+            return Err(strassen::Error::Config(
+                "--worker-incarnation must be >= 1, got 0".into(),
+            ));
+        }
+        crate::worker_state::set_process_worker_incarnation(incarnation);
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> strassen::Result<()> {
+    if cli.worker_incarnation == Some(0) {
+        return Err(strassen::Error::Config(
+            "--worker-incarnation must be >= 1, got 0".into(),
+        ));
+    }
     if cli.print_kernel_pins {
         let report = strassen::internal::kernels::pins::current_pins_report();
         println!("{}", serde_json::to_string(&report)?);
@@ -425,6 +447,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
     let sidecar_override = cli.sidecar.or(cli.metallib);
 
     if let Some(endpoint) = cli.connect {
+        apply_worker_incarnation(cli.worker_incarnation)?;
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
             explicit_vram_cap_bytes: explicit_vram_bytes,
@@ -444,6 +467,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
     }
 
     if let Some(socket) = cli.socket {
+        apply_worker_incarnation(cli.worker_incarnation)?;
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
             explicit_vram_cap_bytes: explicit_vram_bytes,
@@ -499,5 +523,35 @@ mod tests {
             Cli::try_parse_from(["cozy-runtime", "--sidecar-abi-version"]).is_err(),
             "obsolete --sidecar-abi-version must be removed"
         );
+    }
+
+    #[test]
+    fn worker_incarnation_flag_parses_applies_and_rejects_zero() {
+        let _guard = crate::worker_state::lock_process_worker_incarnation_for_test();
+        let cli = Cli::try_parse_from([
+            "cozy-runtime",
+            "--worker-incarnation",
+            "9",
+            "--socket",
+            "/tmp/test-worker-inc.sock",
+        ])
+        .expect("parse --worker-incarnation");
+        assert_eq!(cli.worker_incarnation, Some(9));
+        apply_worker_incarnation(cli.worker_incarnation).expect("apply valid incarnation");
+        assert_eq!(
+            crate::worker_state::WorkerState::new(&[0]).worker_incarnation(),
+            9
+        );
+
+        let zero_cli = Cli::try_parse_from([
+            "cozy-runtime",
+            "--worker-incarnation",
+            "0",
+            "--socket",
+            "/tmp/test-worker-inc.sock",
+        ])
+        .expect("parse --worker-incarnation 0");
+        let err = run(zero_cli).expect_err("--worker-incarnation 0 must be rejected");
+        assert!(err.to_string().contains("--worker-incarnation"));
     }
 }

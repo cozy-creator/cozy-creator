@@ -309,6 +309,15 @@ impl Seal {
             // import, an atexit) goes with its incarnation; a call's own go to its project's scratch (cl-984, cl-1055).
             ("TMPDIR".into(), path(self.ephemeral_tmp.clone().unwrap_or_else(|| self.jit.join("tmp")))),
             ("CUDA_CACHE_PATH".into(), path(self.jit.join("cuda"))),
+            // Disable NCCL automatic graph/local VMM buffer registration (`var-047`, preventing
+            // NVIDIA/nccl#2362 multi-segment VMM aliasing) and connect peers upfront before
+            // `ncclCommMemStats` accounting (`NCCL_RUNTIME_CONNECT=0`). Set unconditionally in the
+            // launch seal before `exec` (never via runtime `env::set_var`) so both intra-process
+            // multi-GPU groups and Option B per-GPU workers joining gangs via `ncclCommInitRank`
+            // inherit them before `libnccl.so.2` loads.
+            ("NCCL_GRAPH_REGISTER".into(), "0".into()),
+            ("NCCL_LOCAL_REGISTER".into(), "0".into()),
+            ("NCCL_RUNTIME_CONNECT".into(), "0".into()),
         ]);
         // NVLink SHARP needs a privilege containers lack. The peer route is the Runtime's: it
         // measures the group's links and sets NCCL's P2P level before the group forms.
@@ -616,5 +625,57 @@ mod tests {
                 "allowlist seal must exclude {stripped}; env={env:?}"
             );
         }
+    }
+
+    #[test]
+    fn seal_imposed_disables_nccl_registration_and_runtime_connect() {
+        let root = Path::new("/tmp/seal-nccl-test");
+        let single_seal = test_seal(root);
+        let single_imposed = single_seal.imposed();
+        assert_eq!(
+            single_imposed.get("NCCL_GRAPH_REGISTER").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            single_imposed.get("NCCL_LOCAL_REGISTER").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            single_imposed.get("NCCL_RUNTIME_CONNECT").map(String::as_str),
+            Some("0")
+        );
+        assert!(!single_imposed.contains_key("NCCL_NVLS_ENABLE"));
+
+        let mut group_seal = test_seal(root);
+        group_seal.group = true;
+        let group_imposed = group_seal.imposed();
+        assert_eq!(
+            group_imposed.get("NCCL_GRAPH_REGISTER").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            group_imposed.get("NCCL_LOCAL_REGISTER").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            group_imposed.get("NCCL_RUNTIME_CONNECT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            group_imposed.get("NCCL_NVLS_ENABLE").map(String::as_str),
+            Some("0")
+        );
+
+        // Host overrides attempting to re-enable registration or lazy peer connect must be overridden.
+        let host = BTreeMap::from([
+            ("NCCL_GRAPH_REGISTER".into(), "1".into()),
+            ("NCCL_LOCAL_REGISTER".into(), "1".into()),
+            ("NCCL_RUNTIME_CONNECT".into(), "1".into()),
+        ]);
+        let configured = default_executor_environment_for_os(&root.join("exec-home"), false);
+        let env = single_seal.environment_from(&host, &configured, false);
+        assert_eq!(env.get("NCCL_GRAPH_REGISTER").map(String::as_str), Some("0"));
+        assert_eq!(env.get("NCCL_LOCAL_REGISTER").map(String::as_str), Some("0"));
+        assert_eq!(env.get("NCCL_RUNTIME_CONNECT").map(String::as_str), Some("0"));
     }
 }

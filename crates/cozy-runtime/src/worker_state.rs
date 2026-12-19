@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 use base64::Engine as _;
 use executor_api::PhysicalGpuId;
 
@@ -38,6 +39,50 @@ pub struct CachedGangComm {
 
 /// Callback registered by `ExecutorSession` so `Command::ForgetProject` clears session caches.
 pub type ForgetProjectHook = Arc<dyn Fn(&str) -> usize + Send + Sync>;
+
+/// Process-wide worker incarnation configured via `--worker-incarnation <u64>` before IPC startup.
+static PROCESS_WORKER_INCARNATION: AtomicU64 = AtomicU64::new(0);
+
+/// Record the CLI-supplied `--worker-incarnation` (`>= 1`) for subsequently constructed
+/// [`WorkerState`] instances in this process.
+pub fn set_process_worker_incarnation(incarnation: u64) {
+    if incarnation > 0 {
+        PROCESS_WORKER_INCARNATION.store(incarnation, Ordering::Release);
+    }
+}
+
+/// Resolve the initial worker incarnation from the CLI override, falling back to `1`.
+pub fn initial_worker_incarnation() -> u64 {
+    let cli_inc = PROCESS_WORKER_INCARNATION.load(Ordering::Acquire);
+    if cli_inc > 0 {
+        cli_inc
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ProcessWorkerIncarnationTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ProcessWorkerIncarnationTestGuard {
+    fn drop(&mut self) {
+        PROCESS_WORKER_INCARNATION.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_process_worker_incarnation_for_test() -> ProcessWorkerIncarnationTestGuard {
+    static TEST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let lock = TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    PROCESS_WORKER_INCARNATION.store(0, Ordering::Release);
+    ProcessWorkerIncarnationTestGuard { _lock: lock }
+}
 
 /// Pure-executor per-GPU worker state (`cl-1443`, Option B).
 pub struct WorkerState {
@@ -77,7 +122,7 @@ impl WorkerState {
         }
         Arc::new(Self {
             gpu_uuid: Mutex::new(gpu_uuid),
-            worker_incarnation: AtomicU64::new(1),
+            worker_incarnation: AtomicU64::new(initial_worker_incarnation()),
             vram_authority,
             llm_clients: Mutex::new(llm_clients),
             pre_encode_cache,
@@ -94,19 +139,66 @@ impl WorkerState {
         })
     }
 
-    fn detect_gpu_uuid(ordinal: i32) -> PhysicalGpuId {
-        if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") {
-            let first = visible
-                .split(',')
-                .map(str::trim)
-                .find(|s| !s.is_empty());
-            if let Some(tok) = first {
-                if tok.starts_with("GPU-") || tok.starts_with("MIG-") {
-                    return PhysicalGpuId(tok.to_owned());
-                }
-            }
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    fn query_cuda_driver_uuid(ordinal: i32) -> Option<String> {
+        if ordinal < 0 {
+            return None;
+        }
+        strassen::internal::cuda_ffi::CudaDriver::load()
+            .ok()
+            .and_then(|drv| drv.device_get(ordinal).ok().and_then(|dev| drv.device_uuid(dev).ok()))
+            .filter(|uuid| !uuid.is_empty())
+    }
+
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    fn query_cuda_driver_uuid(_ordinal: i32) -> Option<String> {
+        None
+    }
+
+    fn visible_uuid_token(ordinal: i32, cuda_visible_devices: Option<&str>) -> Option<String> {
+        let trimmed = cuda_visible_devices?.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NoDevFiles") || trimmed == "-1" {
+            return None;
+        }
+        let idx = usize::try_from(ordinal).ok()?;
+        let tok = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .nth(idx)?;
+        (tok.starts_with("GPU-") || tok.starts_with("MIG-")).then(|| tok.to_owned())
+    }
+
+    fn resolve_gpu_uuid(
+        ordinal: i32,
+        cuda_visible_devices: Option<&str>,
+        driver_uuid: Option<String>,
+    ) -> PhysicalGpuId {
+        if let Some(tok) = Self::visible_uuid_token(ordinal, cuda_visible_devices) {
+            return PhysicalGpuId(tok);
+        }
+        if let Some(uuid) = driver_uuid
+            && (uuid.starts_with("GPU-") || uuid.starts_with("MIG-"))
+        {
+            return PhysicalGpuId(uuid);
         }
         PhysicalGpuId(format!("cuda:{ordinal}"))
+    }
+
+    fn detect_gpu_uuid(ordinal: i32) -> PhysicalGpuId {
+        let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let explicit_hidden = visible.as_deref().is_some_and(|v| {
+            let t = v.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("NoDevFiles") || t == "-1"
+        });
+        let driver_uuid = if explicit_hidden
+            || Self::visible_uuid_token(ordinal, visible.as_deref()).is_some()
+        {
+            None
+        } else {
+            Self::query_cuda_driver_uuid(ordinal)
+        };
+        Self::resolve_gpu_uuid(ordinal, visible.as_deref(), driver_uuid)
     }
 
     pub fn gpu_uuid(&self) -> PhysicalGpuId {
@@ -320,10 +412,11 @@ impl WorkerState {
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            // CPU-only test / non-CUDA build: return a deterministic 128-byte placeholder ID.
-            let mut buf = [0u8; 128];
-            buf[..8].copy_from_slice(&comm_generation.to_le_bytes());
-            Ok(base64::engine::general_purpose::STANDARD.encode(buf))
+            let _ = comm_generation;
+            Err(
+                "Unsupported: NCCL unique ID minting requires a Linux CUDA build with libnccl.so.2"
+                    .to_owned(),
+            )
         }
     }
 
@@ -337,20 +430,29 @@ impl WorkerState {
         world_size: u32,
         unique_id_b64: &str,
     ) -> Result<u64, String> {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(unique_id_b64)
-            .map_err(|e| format!("invalid base64 ncclUniqueId: {e}"))?;
-        if decoded.len() != 128 {
-            return Err(format!(
-                "invalid ncclUniqueId byte length: expected 128, got {}",
-                decoded.len()
-            ));
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (gang_gpus, comm_generation, rank, world_size, unique_id_b64);
+            Err(
+                "Unsupported: NCCL communicator initialization requires a Linux CUDA build with libnccl.so.2"
+                    .to_owned(),
+            )
         }
-        let mut raw = [0u8; 128];
-        raw.copy_from_slice(&decoded);
 
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        let (handle, comm_vram_bytes) = {
+        {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(unique_id_b64)
+                .map_err(|e| format!("invalid base64 ncclUniqueId: {e}"))?;
+            if decoded.len() != 128 {
+                return Err(format!(
+                    "invalid ncclUniqueId byte length: expected 128, got {}",
+                    decoded.len()
+                ));
+            }
+            let mut raw = [0u8; 128];
+            raw.copy_from_slice(&decoded);
+
             let uid = strassen::internal::nccl_ffi::NcclUniqueId { internal: raw };
             let comm = strassen::internal::nccl_ffi::NcclProcessRankComm::init_rank(
                 comm_generation,
@@ -359,37 +461,27 @@ impl WorkerState {
                 uid,
             )
             .map_err(|e| format!("ncclCommInitRank(rank={rank}, world={world_size}) failed: {e}"))?;
-            let vram = comm.estimated_vram_bytes();
-            (Some(comm), vram)
-        };
+            let comm_vram_bytes = comm.estimated_vram_bytes();
 
-        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        let comm_vram_bytes = match world_size {
-            0 | 1 => 0,
-            2 => 24 << 20,
-            3..=4 => 64 << 20,
-            _ => 144 << 20,
-        };
-
-        let mut comms = self.nccl_comms.lock().unwrap_or_else(|e| e.into_inner());
-        comms.insert(
-            comm_generation,
-            CachedGangComm {
-                gang_gpus,
+            let mut comms = self.nccl_comms.lock().unwrap_or_else(|e| e.into_inner());
+            comms.insert(
                 comm_generation,
-                rank,
-                world_size,
-                comm_vram_bytes,
-                #[cfg(all(feature = "cuda", target_os = "linux"))]
-                handle,
-            },
-        );
-        Ok(comm_vram_bytes)
+                CachedGangComm {
+                    gang_gpus,
+                    comm_generation,
+                    rank,
+                    world_size,
+                    comm_vram_bytes,
+                    handle: Some(comm),
+                },
+            );
+            Ok(comm_vram_bytes)
+        }
     }
 
-    /// Per-rank pure-executor handler for `Command::AbortNcclComm`: aborts the dead/evicted gang
-    /// communicator and invalidates any captured collective CUDA graphs without touching disjoint
-    /// communicators (`cl-1444`).
+    /// Per-rank pure-executor handler for `Command::AbortNcclComm`: aborts only the targeted
+    /// `comm_generation` communicator without disturbing unrelated healthy disjoint cliques
+    /// (`cl-1444`).
     pub fn abort_nccl_comm(&self, comm_generation: u64, reason: &str) -> bool {
         let removed = self
             .nccl_comms
@@ -410,8 +502,6 @@ impl WorkerState {
         if let Some(comm) = entry.handle {
             comm.abort();
         }
-        // Invalidate captured collective graphs tied to the aborted communicator.
-        self.ulysses_runtime.clear_all();
         true
     }
 
@@ -438,5 +528,159 @@ impl WorkerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_gpu_uuid_prefers_real_driver_and_visible_uuid_over_placeholder() {
+        let real_uuid = "GPU-01234567-89ab-cdef-0123-456789abcdef";
+        // Numeric CUDA_VISIBLE_DEVICES="0" (Engine Seal default) must use real cuDeviceGetUuid,
+        // never hardcoding "cuda:0"!
+        assert_eq!(
+            WorkerState::resolve_gpu_uuid(0, Some("0"), Some(real_uuid.to_owned())),
+            PhysicalGpuId(real_uuid.to_owned())
+        );
+        assert_eq!(
+            WorkerState::resolve_gpu_uuid(0, None, Some(real_uuid.to_owned())),
+            PhysicalGpuId(real_uuid.to_owned())
+        );
+
+        // Multi-entry CUDA_VISIBLE_DEVICES with UUIDs selects the matching ordinal.
+        assert_eq!(
+            WorkerState::resolve_gpu_uuid(1, Some("GPU-aaaa,GPU-bbbb"), None),
+            PhysicalGpuId("GPU-bbbb".to_owned())
+        );
+
+        // Explicit MIG UUID preserves the MIG- prefix even when driver returns a GPU- UUID.
+        assert_eq!(
+            WorkerState::resolve_gpu_uuid(
+                0,
+                Some("MIG-fedcba98-7654-3210-fedc-ba9876543210"),
+                Some(real_uuid.to_owned()),
+            ),
+            PhysicalGpuId("MIG-fedcba98-7654-3210-fedc-ba9876543210".to_owned())
+        );
+
+        // Only falls back to placeholder when neither visible UUID nor CUDA driver UUID exists.
+        assert_eq!(
+            WorkerState::resolve_gpu_uuid(0, Some(""), None),
+            PhysicalGpuId("cuda:0".to_owned())
+        );
+
+        // When a real CUDA GPU is visible on this host, WorkerState::new(&[0]) must resolve the
+        // real hardware `GPU-xxxxxxxx-...` UUID via `cuDeviceGetUuid`, never `"cuda:0"`.
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if let Some(driver_uuid) = WorkerState::query_cuda_driver_uuid(0) {
+            let live_uuid = WorkerState::new(&[0]).gpu_uuid();
+            assert!(
+                live_uuid.0.starts_with("GPU-") || live_uuid.0.starts_with("MIG-"),
+                "expected real GPU/MIG UUID from cuDeviceGetUuid, got {live_uuid:?}"
+            );
+            assert_eq!(live_uuid.0, driver_uuid);
+        }
+    }
+
+    #[test]
+    fn worker_state_respects_process_worker_incarnation_override() {
+        let _guard = lock_process_worker_incarnation_for_test();
+        assert_eq!(WorkerState::new(&[0]).worker_incarnation(), 1);
+
+        set_process_worker_incarnation(42);
+        assert_eq!(WorkerState::new(&[0]).worker_incarnation(), 42);
+
+        // Zero is ignored and must not clobber a valid incarnation.
+        set_process_worker_incarnation(0);
+        assert_eq!(WorkerState::new(&[0]).worker_incarnation(), 42);
+    }
+
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    #[test]
+    fn non_cuda_nccl_mint_and_init_fail_honestly_with_unsupported() {
+        let state = WorkerState::new(&[0]);
+        let mint_err = state
+            .mint_nccl_unique_id(7)
+            .expect_err("non-CUDA build must refuse MintNcclUniqueId instead of faking Ok");
+        assert!(
+            mint_err.contains("Unsupported"),
+            "expected Unsupported error, got: {mint_err}"
+        );
+
+        let dummy_b64 = "A".repeat(172);
+        let init_err = state
+            .init_nccl_comm(
+                vec![PhysicalGpuId("GPU-a".into()), PhysicalGpuId("GPU-b".into())],
+                7,
+                0,
+                2,
+                &dummy_b64,
+            )
+            .expect_err("non-CUDA build must refuse InitNcclComm instead of faking Ok");
+        assert!(
+            init_err.contains("Unsupported"),
+            "expected Unsupported error, got: {init_err}"
+        );
+        assert_eq!(state.live_nccl_comm_count(), 0);
+        assert_eq!(state.total_nccl_comm_bytes(), 0);
+    }
+
+    #[test]
+    fn abort_nccl_comm_removes_only_target_and_preserves_disjoint_clique() {
+        let state = WorkerState::new(&[0]);
+        let id_a = 101u64;
+        let id_b = 202u64;
+        {
+            let mut comms = state.nccl_comms.lock().unwrap();
+            comms.insert(
+                id_a,
+                CachedGangComm {
+                    gang_gpus: vec![PhysicalGpuId("GPU-a0".into()), PhysicalGpuId("GPU-a1".into())],
+                    comm_generation: id_a,
+                    rank: 0,
+                    world_size: 2,
+                    comm_vram_bytes: 24 << 20,
+                    #[cfg(all(feature = "cuda", target_os = "linux"))]
+                    handle: None,
+                },
+            );
+            comms.insert(
+                id_b,
+                CachedGangComm {
+                    gang_gpus: vec![
+                        PhysicalGpuId("GPU-b0".into()),
+                        PhysicalGpuId("GPU-b1".into()),
+                        PhysicalGpuId("GPU-b2".into()),
+                        PhysicalGpuId("GPU-b3".into()),
+                    ],
+                    comm_generation: id_b,
+                    rank: 0,
+                    world_size: 4,
+                    comm_vram_bytes: 64 << 20,
+                    #[cfg(all(feature = "cuda", target_os = "linux"))]
+                    handle: None,
+                },
+            );
+        }
+
+        assert_eq!(state.live_nccl_comm_count(), 2);
+        assert!(state.has_nccl_comm(id_a));
+        assert!(state.has_nccl_comm(id_b));
+
+        assert!(state.abort_nccl_comm(id_a, "rank 1 fault"));
+        assert!(!state.has_nccl_comm(id_a), "aborted comm_id must be removed");
+        assert!(
+            state.has_nccl_comm(id_b),
+            "abort_nccl_comm(id_a) must preserve disjoint healthy clique id_b"
+        );
+        assert_eq!(state.live_nccl_comm_count(), 1);
+        assert_eq!(state.total_nccl_comm_bytes(), 64 << 20);
+
+        // Idempotent second abort returns false and still preserves id_b.
+        assert!(!state.abort_nccl_comm(id_a, "duplicate abort"));
+        assert!(state.has_nccl_comm(id_b));
+        assert_eq!(state.live_nccl_comm_count(), 1);
     }
 }
