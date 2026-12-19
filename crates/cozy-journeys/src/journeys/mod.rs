@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 
 use crate::{
     Scope,
-    harness::{CozyEnv, CozyRunner, HarnessConfig, IsolatedHome, JourneyError, utc_stamp},
+    harness::{
+        CozyEnv, CozyRunner, HarnessConfig, IsolatedHome, JourneyError,
+        install_and_verify_candidate_on_pod, utc_stamp,
+    },
     report::{JourneyReport, SuiteSummary},
 };
 
@@ -146,6 +149,7 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
                     total: selected.len(),
                     passed: 0,
                     failed: selected.len(),
+                    pod_verification: None,
                     journeys: selected
                         .iter()
                         .map(|id| JourneyReport {
@@ -169,6 +173,58 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
     let base_env = match &isolated_home {
         Some(home) => home.env(),
         None => CozyEnv::from_config(config, None),
+    };
+
+    // Before running any journeys on a rented/remote pod, install the built candidate via
+    // `cozy machine update <pod> --engine ... [--strassen ...]` and verify exact engine_version,
+    // git SHA, binary digest, and SIDECAR_SCHEMA_HASH (xs-277).
+    let pod_verification = if config.candidate_engine.is_some() || config.candidate_sidecar.is_some()
+    {
+        let preflight_runner = CozyRunner::new(base_env.clone());
+        match install_and_verify_candidate_on_pod(config, &preflight_runner) {
+            Ok(verified) => {
+                if let Some(ref v) = verified {
+                    println!(
+                        "==> Verified candidate on pod `{}`: version={}, commit={}, schema_hash={}",
+                        v.pod_name,
+                        v.engine_version.as_deref().unwrap_or("unknown"),
+                        v.git_sha.as_deref().unwrap_or("unknown"),
+                        v.sidecar_schema_hash.as_deref().unwrap_or("unreported"),
+                    );
+                }
+                verified
+            }
+            Err(err) => {
+                let steps = preflight_runner.take_steps();
+                drop(isolated_home);
+                return SuiteSummary {
+                    verdict: "FAIL".into(),
+                    version: ::api::VERSION.to_owned(),
+                    started_utc,
+                    duration_ms: suite_started.elapsed().as_millis() as u64,
+                    total: selected.len(),
+                    passed: 0,
+                    failed: selected.len(),
+                    pod_verification: None,
+                    journeys: selected
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, id)| JourneyReport {
+                            id: id.as_str().into(),
+                            title: id.title().into(),
+                            tier: id.tier().into(),
+                            passed: false,
+                            duration_ms: 0,
+                            error: Some(format!("candidate install/verification failed: {err}")),
+                            metrics: json!({}),
+                            steps: if idx == 0 { steps.clone() } else { vec![] },
+                        })
+                        .collect(),
+                };
+            }
+        }
+    } else {
+        None
     };
 
     let mut reports = Vec::with_capacity(selected.len());
@@ -216,6 +272,7 @@ pub async fn run_suite(config: &HarnessConfig, selected: &[JourneyId]) -> SuiteS
         total: reports.len(),
         passed,
         failed,
+        pod_verification,
         journeys: reports,
     }
 }

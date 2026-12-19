@@ -124,6 +124,10 @@ jobs:
 
           declare -A verified_cells=()
           total_receipts=0
+          gpu_receipts=0
+          bench_judges_verified=0
+          ledger_files_verified=0
+          verified_schema_hashes=()
           mkdir -p verified-runs
           for id in "${journey_ids[@]}"; do
             run_sha=$(verify_trusted_run "$id" ".github/workflows/journeys.yaml")
@@ -138,6 +142,7 @@ jobs:
               [ "$verdict" = "PASS" ] || { echo "::error::journeys run $id verdict in $vf is '$verdict' != PASS"; exit 1; }
             done <<< "$verdict_files"
 
+            run_has_gpu=false
             receipt_files=$(find "$run_dir" -type f \( -name 'receipt.json' -o -name 'ui-receipt.json' \))
             [ -n "$receipt_files" ] || { echo "::error::journeys run $id uploaded no canonical receipt.json artifact"; exit 1; }
             while IFS= read -r rf; do
@@ -147,6 +152,7 @@ jobs:
               r_filtered=$(jq -r 'if has("filtered") then (.filtered | tostring) else "missing" end' "$rf")
               r_bin_sha=$(jq -r '(.tested_binary_sha256 // "") | ascii_downcase' "$rf")
               r_git_sha=$(jq -r '(.git_sha // "") | ascii_downcase' "$rf")
+              r_scope=$(jq -r '(.scope // "") | ascii_downcase' "$rf")
 
               [ "$r_verdict" = "PASS" ] \
                 || { echo "::error::receipt $rf verdict is '$r_verdict' != PASS"; exit 1; }
@@ -157,15 +163,72 @@ jobs:
               [ "$r_git_sha" = "${tag_commit_sha,,}" ] \
                 || { echo "::error::receipt $rf git_sha ($r_git_sha) != candidate tag $TAG commit ($tag_commit_sha)"; exit 1; }
 
+              if [ "$r_scope" = "gpu" ] || [ "$r_scope" = "all" ]; then
+                run_has_gpu=true
+                gpu_receipts=$((gpu_receipts + 1))
+                pod_verified=$(jq -r 'if has("pod_candidate_verified") then (.pod_candidate_verified | tostring) else "false" end' "$rf")
+                pod_git_sha=$(jq -r '(.pod_git_sha // "") | ascii_downcase' "$rf")
+                pod_engine_sha=$(jq -r '(.pod_engine_sha256 // "") | ascii_downcase' "$rf")
+                pod_schema=$(jq -r '.pod_sidecar_schema_hash // .sidecar_schema_hash // .kernel_schema_hash // empty' "$rf")
+                [ "$pod_verified" = "true" ] \
+                  || { echo "::error::GPU receipt $rf missing pod_candidate_verified=true (candidate must be installed and verified on rented pod before J3–J7b)"; exit 1; }
+                [ -n "$pod_git_sha" ] \
+                  || { echo "::error::GPU receipt $rf missing pod_git_sha"; exit 1; }
+                if [ "$pod_git_sha" != "${tag_commit_sha,,}" ] && [[ "${tag_commit_sha,,}" != "$pod_git_sha"* || "${#pod_git_sha}" -lt 7 ]]; then
+                  echo "::error::GPU receipt $rf pod_git_sha ($pod_git_sha) != candidate tag $TAG commit ($tag_commit_sha)"
+                  exit 1
+                fi
+                if [ -n "$pod_engine_sha" ] && [ "$pod_engine_sha" != "$candidate_bin_sha" ]; then
+                  echo "::error::GPU receipt $rf pod_engine_sha256 ($pod_engine_sha) != candidate release binary SHA-256 ($candidate_bin_sha)"
+                  exit 1
+                fi
+                if [ -n "$pod_schema" ]; then
+                  verified_schema_hashes+=("$pod_schema")
+                fi
+              fi
+
               while IFS= read -r cell; do
                 [ -n "$cell" ] || continue
                 verified_cells["$cell"]=1
               done < <(jq -r '.completed_cells[]? // empty' "$rf")
-              echo "Verified receipt $rf (run $id, commit $r_git_sha, binary $r_bin_sha)"
+              echo "Verified receipt $rf (run $id, scope $r_scope, commit $r_git_sha, binary $r_bin_sha)"
             done <<< "$receipt_files"
+
+            # Verify 10% warm-perf judge + benchmark ledger artifact on every GPU journey run (xs-279).
+            if [ "$run_has_gpu" = "true" ]; then
+              judge_files=$(find "$run_dir" -type f -name 'bench-judge.json')
+              [ -n "$judge_files" ] \
+                || { echo "::error::GPU journeys run $id uploaded no bench-judge.json (10% warm-perf judge required before promotion)"; exit 1; }
+              while IFS= read -r jf; do
+                [ -n "$jf" ] || continue
+                j_schema=$(jq -r '.schema // empty' "$jf")
+                j_passed=$(jq -r 'if has("passed") then (.passed | tostring) else "false" end' "$jf")
+                j_verdict=$(jq -r '.verdict // empty' "$jf")
+                j_limit=$(jq -r '.max_regression_pct // 999' "$jf")
+                [ "$j_schema" = "cozy.bench-judge/1" ] \
+                  || { echo "::error::bench-judge $jf unexpected schema '$j_schema'"; exit 1; }
+                [ "$j_passed" = "true" ] && { [ "$j_verdict" = "PASS" ] || [ "$j_verdict" = "BOOTSTRAP" ]; } \
+                  || { echo "::error::bench-judge $jf failed warm-perf gate (passed=$j_passed, verdict=$j_verdict)"; exit 1; }
+                awk -v lim="$j_limit" 'BEGIN { if (lim <= 0 || lim > 10.0) exit 1 }' \
+                  || { echo "::error::bench-judge $jf max_regression_pct=$j_limit exceeds allowed 10.0% bar"; exit 1; }
+                bench_judges_verified=$((bench_judges_verified + 1))
+                echo "Verified bench-judge $jf (verdict=$j_verdict, max_regression_pct=$j_limit)"
+              done <<< "$judge_files"
+
+              ledger_files=$(find "$run_dir" -type f -name 'ledger.jsonl' -size +0c)
+              [ -n "$ledger_files" ] \
+                || { echo "::error::GPU journeys run $id uploaded no non-empty ledger.jsonl benchmark ledger rows"; exit 1; }
+              while IFS= read -r lf; do
+                [ -n "$lf" ] || continue
+                ledger_files_verified=$((ledger_files_verified + 1))
+              done <<< "$ledger_files"
+            fi
             echo "Verified journeys.yaml run $id (workflow head $run_sha)"
           done
           [ "$total_receipts" -gt 0 ] || { echo "::error::No valid receipt.json files verified"; exit 1; }
+          [ "$gpu_receipts" -gt 0 ] || { echo "::error::No verified GPU journey receipts found"; exit 1; }
+          [ "$bench_judges_verified" -gt 0 ] || { echo "::error::No verified bench-judge.json warm-perf reports found"; exit 1; }
+          [ "$ledger_files_verified" -gt 0 ] || { echo "::error::No verified benchmark ledger.jsonl files found"; exit 1; }
 
           # 4. Require COMPLETE cell coverage across J1–J7b AND UI-1–UI-5 before promotion!
           required_cells=(J1 J2 J3 J4 J5 J6a J6b J7a J7b UI-1 UI-2 UI-3 UI-4 UI-5)
@@ -220,8 +283,12 @@ jobs:
           {
             echo "### Promotion verification passed for \`$TAG\`"
             echo ""
-            echo "- Verified \`journeys.yaml\` runs: \`${journey_ids[*]}\` ($total_receipts receipt(s))"
+            echo "- Verified \`journeys.yaml\` runs: \`${journey_ids[*]}\` ($total_receipts receipt(s), $gpu_receipts GPU pod-verified)"
             echo "- Verified complete cell coverage: \`${required_cells[*]}\`"
+            echo "- Verified warm-perf judge (\`<= 10.0%\`) & ledger: $bench_judges_verified judge report(s), $ledger_files_verified ledger file(s)"
+            if [ "${#verified_schema_hashes[@]}" -gt 0 ]; then
+              echo "- Verified pod \`SIDECAR_SCHEMA_HASH\`: \`${verified_schema_hashes[*]}\`"
+            fi
             if [ "${#eval_ids[@]}" -gt 0 ]; then
               echo "- Verified \`cozy-eval\` runs: \`${eval_ids[*]}\`"
             fi

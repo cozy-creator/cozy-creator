@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod bench;
 pub mod harness;
 pub mod journeys;
 pub mod media;
@@ -13,9 +14,10 @@ pub mod report;
 
 use std::{path::PathBuf, process::ExitCode};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
+    bench::{BenchJudgeArgs, BenchRecordArgs, run_bench_judge, run_bench_record},
     harness::{HarnessConfig, guard_environment},
     journeys::{JourneyId, parse_journey_list, run_suite},
     report::{ReceiptContext, write_suite_summary},
@@ -42,6 +44,15 @@ impl Scope {
     }
 }
 
+/// Optional utility subcommands (`bench-record`, `bench-judge`).
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Record canonical benchmark ledger JSONL rows from journey artifacts (`xs-279`).
+    BenchRecord(BenchRecordArgs),
+    /// Judge candidate warm latencies against a historical benchmark ledger (default 10% ceiling, `xs-279`).
+    BenchJudge(BenchJudgeArgs),
+}
+
 /// Real end-to-end Cozy user journey runner (`xs-275`).
 #[derive(Parser, Debug)]
 #[command(
@@ -50,6 +61,10 @@ impl Scope {
     about = "Run real end-to-end Cozy CLI & AI-agent user journeys (zero mocks)"
 )]
 pub struct Cli {
+    /// Optional subcommand (`bench-record` or `bench-judge`); omit to execute journeys.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Journey tier to run: `cpu`, `gpu`, or `all`.
     #[arg(long, value_enum, default_value_t = Scope::Cpu)]
     pub scope: Scope,
@@ -115,6 +130,20 @@ pub struct Cli {
     #[arg(long)]
     pub swap_strassen: Option<String>,
 
+    /// Candidate `cozy` binary/version to install on `--on <machine>` via `cozy machine update --engine`
+    /// BEFORE running GPU journeys, asserting exact version, git SHA, binary SHA-256, and `SIDECAR_SCHEMA_HASH` (`xs-277`).
+    #[arg(long)]
+    pub candidate_engine: Option<String>,
+
+    /// Optional candidate Strassen sidecar (`.so`/archive/dir/tag) to install on `--on <machine>` via
+    /// `cozy machine update --strassen` BEFORE running GPU journeys (`xs-277`).
+    #[arg(long)]
+    pub candidate_sidecar: Option<String>,
+
+    /// Optional explicit expected `SIDECAR_SCHEMA_HASH` to assert on the pod (defaults to probing `--candidate-engine`).
+    #[arg(long)]
+    pub expected_schema_hash: Option<String>,
+
     /// Explicit Git commit SHA to record in `receipt.json` (defaults to `GITHUB_SHA` or `git rev-parse HEAD`).
     #[arg(long)]
     pub git_sha: Option<String>,
@@ -123,6 +152,12 @@ pub struct Cli {
 /// Run the CLI and return a process exit code (`0` on all pass, `1` on failure, `2` on usage/guard error).
 pub async fn cli_main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(sub) = cli.command {
+        return match sub {
+            Command::BenchRecord(args) => run_bench_record(&args),
+            Command::BenchJudge(args) => run_bench_judge(&args),
+        };
+    }
     if let Err(err) = guard_environment(cli.isolated_home) {
         eprintln!("cozy-journeys: environment guard refused execution: {err}");
         return ExitCode::from(2);
@@ -166,6 +201,9 @@ pub async fn cli_main() -> ExitCode {
         interactive_sla_ms: cli.interactive_sla_ms,
         swap_engine: cli.swap_engine,
         swap_strassen: cli.swap_strassen,
+        candidate_engine: cli.candidate_engine,
+        candidate_sidecar: cli.candidate_sidecar,
+        expected_schema_hash: cli.expected_schema_hash,
         git_sha: cli.git_sha.clone(),
     };
 
@@ -175,6 +213,7 @@ pub async fn cli_main() -> ExitCode {
         scope: cli.scope.as_str().to_owned(),
         filtered,
         git_sha: cli.git_sha,
+        pod_verification: summary.pod_verification.clone(),
     };
     let receipt = match write_suite_summary(&artifacts_dir, &summary, &receipt_ctx) {
         Ok(r) => r,

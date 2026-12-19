@@ -1,13 +1,21 @@
 name: journeys
-# Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278):
-# - Nightly ($0/day on ubuntu-24.04, only when active rc/* moved): CLI CPU journeys (J1, J2, J7a)
+# Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278, xs-279):
+# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a)
 #   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with canonical receipt.json + screenshots.
+#   Nightly discovers the open RC via `git ls-remote --heads origin 'rc/*' | sort -V | tail -n 1`
+#   (never paged `branches?per_page=100`).
 # - Manual workflow_dispatch (`scope=gpu|all`, `sku`, `gpus`, hard total `usd_cap`, optional candidate
-#   release binary via `tag` / `release_binary_url`): enforces fail-closed total-cost budget, captures
-#   `rental.accepted` ID immediately before boot completes, runs J3–J7b + UI-3/UI-4 (+ optional real
-#   cozy-eval), emits canonical receipt.json bound to tested_binary_sha256 + git_sha, and verifies
-#   termination + $0.00/hr BEFORE deleting isolated home.
+#   release binary via `tag` / `release_binary_url` / `candidate_sidecar`): signs in to TensorHub via
+#   `environment: release-gate` + `COZY_CI_DEVICE_KEY`, enforces fail-closed total-cost budget, captures
+#   `rental.accepted` ID immediately before boot completes, installs the built candidate onto the pod
+#   via `cozy machine update <pod> --engine ... [--strassen ...]` and verifies pod engine_version,
+#   git SHA, binary digest & SIDECAR_SCHEMA_HASH, runs J3–J7b + UI-3/UI-4 (+ optional real cozy-eval),
+#   records benchmark ledger rows & runs the 10% warm-latency regression judge (`cozy-journeys bench-judge`),
+#   emits canonical receipt.json, and verifies termination + $0.00/hr BEFORE deleting isolated home.
 on:
+  push:
+    branches:
+      - 'rc/*'
   schedule:
     - cron: '15 7 * * *'
   workflow_dispatch:
@@ -73,6 +81,16 @@ on:
           - release
           - debug
         default: rc-dev
+      candidate_sidecar:
+        description: "Optional candidate Strassen sidecar tag (strassen-*) or HTTPS URL to install on the pod via --strassen"
+        type: string
+        required: false
+        default: ""
+      max_regression_pct:
+        description: "Maximum allowed warm latency regression percent over benchmark ledger (default: 10.0)"
+        type: string
+        required: false
+        default: "10.0"
 
 concurrency:
   group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ github.ref }}
@@ -92,6 +110,9 @@ jobs:
       run_gpu: ${{ steps.decide.outputs.run_gpu }}
       target_ref: ${{ steps.decide.outputs.target_ref }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,6 +120,13 @@ jobs:
           SCOPE: ${{ inputs.scope || 'cpu' }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "Push to ${GITHUB_REF_NAME} (${GITHUB_SHA}): running free CPU journeys (J1, J2, J7a, UI-1, UI-2, UI-5; \$0 GPU cost)."
+            echo "target_ref=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+            echo "run_cpu=true" >> "$GITHUB_OUTPUT"
+            echo "run_gpu=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "target_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             case "$SCOPE" in
@@ -108,11 +136,14 @@ jobs:
             esac
             exit 0
           fi
-          # Scheduled nightly: run free CPU journeys only if an active rc/* branch moved in the last 24h.
-          latest_rc=$(gh api "repos/$GITHUB_REPOSITORY/branches?per_page=100" \
-            --jq '[.[] | select(.name | startswith("rc/")) | .name] | sort | last // ""')
+          # Scheduled nightly: discover latest open rc/* via git ls-remote + version sort
+          # (never paged REST branches?per_page=100, xs-279) and run free CPU journeys if it moved in 24h.
+          latest_rc=$(git ls-remote --heads origin 'rc/*' \
+            | awk '{sub("^refs/heads/", "", $2); print $2}' \
+            | sort -V \
+            | tail -n 1 || true)
           if [ -z "$latest_rc" ]; then
-            echo "No active rc/* branch found; skipping nightly."
+            echo "No active rc/* branch found via git ls-remote; skipping nightly."
             echo "run_cpu=false" >> "$GITHUB_OUTPUT"
             echo "run_gpu=false" >> "$GITHUB_OUTPUT"
             echo "target_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
@@ -430,6 +461,7 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.run_gpu == 'true'
     runs-on: ubuntu-24.04
+    environment: release-gate
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -451,13 +483,14 @@ jobs:
           command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
             || { echo "::error::fusermount/fusermount3 unavailable on runner; refusing to rent paid GPU pod"; exit 1; }
           python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
-      - name: Resolve candidate cozy binary and build journey harnesses
+      - name: Resolve candidate cozy binary (and optional Strassen sidecar) and build journey harnesses
         id: bin
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || '' }}
           RELEASE_BINARY_URL: ${{ inputs.release_binary_url || '' }}
           RELEASE_BINARY_SHA256: ${{ inputs.release_binary_sha256 || '' }}
+          CANDIDATE_SIDECAR: ${{ inputs.candidate_sidecar || '' }}
           BUILD_PROFILE: ${{ inputs.build_profile || 'rc-dev' }}
         run: |
           set -euo pipefail
@@ -528,29 +561,37 @@ jobs:
                 ;;
             esac
           fi
+          SIDECAR_ARG=""
+          if [ -n "$CANDIDATE_SIDECAR" ]; then
+            if [[ "$CANDIDATE_SIDECAR" == https://* ]]; then
+              sidecar_name=$(basename "${CANDIDATE_SIDECAR%%\?*}")
+              [ -n "$sidecar_name" ] || sidecar_name="candidate-sidecar.so"
+              curl -fsSL "$CANDIDATE_SIDECAR" -o "$CAND_DIR/$sidecar_name"
+              [ -s "$CAND_DIR/$sidecar_name" ] || { echo "::error::downloaded candidate_sidecar is empty"; exit 1; }
+              SIDECAR_ARG="$CAND_DIR/$sidecar_name"
+            else
+              SIDECAR_ARG="$CANDIDATE_SIDECAR"
+            fi
+          fi
           pnpm --dir web/journeys install
           pnpm --dir web/journeys exec playwright install chromium --with-deps
           echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
           echo "journeys_bin=$JOURNEYS_BIN" >> "$GITHUB_OUTPUT"
           echo "eval_bin=$EVAL_BIN" >> "$GITHUB_OUTPUT"
           echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Rent GPU pod (fail-closed total budget & immediate rental.accepted persistence)
-        id: rent
+          echo "sidecar_arg=$SIDECAR_ARG" >> "$GITHUB_OUTPUT"
+      - name: Start isolated Calcifer & sign in to TensorHub (COZY_CI_DEVICE_KEY)
+        id: signin
         env:
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
-          SKU: ${{ inputs.sku }}
-          GPUS: ${{ inputs.gpus || '2' }}
-          USD_CAP: ${{ inputs.usd_cap }}
-          JOB_TIMEOUT_MINUTES: "90"
-          SHUTDOWN_MARGIN_MINUTES: "10"
-          COZY_HUB_TOKEN: ${{ secrets.COZY_HUB_TOKEN }}
+          KEY: ${{ secrets.COZY_CI_DEVICE_KEY }}
         run: |
           set -euo pipefail
-          [[ "$GPUS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::gpus must be a positive integer, got '$GPUS'"; exit 1; }
-          [[ "$USD_CAP" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "::error::usd_cap must be a positive decimal USD amount, got '$USD_CAP'"; exit 1; }
-
           ISO_HOME=$(mktemp -d)
-          mkdir -p "$ISO_HOME/run" "$ISO_HOME/cache" "$ISO_HOME/config" "$RUNNER_TEMP/gpu-artifacts"
+          mkdir -p "$ISO_HOME/.cozy" "$ISO_HOME/run" "$ISO_HOME/cache" "$ISO_HOME/config" "$RUNNER_TEMP/gpu-artifacts"
+          # xs-248 / xs-277: `cozy machine update <pod> --engine <local_binary> [--strassen <local_so>]`
+          # requires top-level `dev = true` in the runner's cozy config.toml.
+          printf 'dev = true\n' > "$ISO_HOME/.cozy/config.toml"
           # Persist ISO_HOME outside temp home immediately so always() teardown can ALWAYS find it.
           printf '%s\n' "$ISO_HOME" > "$RUNNER_TEMP/gpu-iso-home.txt"
           echo "iso_home=$ISO_HOME" >> "$GITHUB_OUTPUT"
@@ -562,6 +603,35 @@ jobs:
           unset COZY_HOME || true
 
           "$COZY_BIN" open --port 18828 --json > "$RUNNER_TEMP/gpu-open.json"
+
+          [ -n "$KEY" ] || { echo "::error::the release-gate environment has no COZY_CI_DEVICE_KEY"; exit 1; }
+          key_file="$RUNNER_TEMP/key.json"
+          trap 'rm -f "$key_file"' EXIT
+          umask 077
+          printf '%s' "$KEY" > "$key_file"
+          "$COZY_BIN" login --key "$key_file"
+          rm -f "$key_file"
+          "$COZY_BIN" whoami --json
+      - name: Rent GPU pod (fail-closed total budget & immediate rental.accepted persistence)
+        id: rent
+        env:
+          ISO_HOME: ${{ steps.signin.outputs.iso_home }}
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
+          SKU: ${{ inputs.sku }}
+          GPUS: ${{ inputs.gpus || '2' }}
+          USD_CAP: ${{ inputs.usd_cap }}
+          JOB_TIMEOUT_MINUTES: "90"
+          SHUTDOWN_MARGIN_MINUTES: "10"
+        run: |
+          set -euo pipefail
+          [[ "$GPUS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::gpus must be a positive integer, got '$GPUS'"; exit 1; }
+          [[ "$USD_CAP" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "::error::usd_cap must be a positive decimal USD amount, got '$USD_CAP'"; exit 1; }
+
+          export HOME="$ISO_HOME"
+          export XDG_RUNTIME_DIR="$ISO_HOME/run"
+          export XDG_CACHE_HOME="$ISO_HOME/cache"
+          export XDG_CONFIG_HOME="$ISO_HOME/config"
+          unset COZY_HOME || true
 
           # 1. Fail-closed total cost budget check BEFORE placing any paid rental order.
           #    Invoking without --yes emits the live `rental.quote` NDJSON event and refuses without purchasing.
@@ -664,17 +734,137 @@ jobs:
             echo "rental_id=$accepted_id" >> "$GITHUB_OUTPUT"
           fi
           echo "Rented GPU pod ready: $final_pod (rental_id=${accepted_id:-none}, SKU=$SKU, gpus=$GPUS, usd_cap=$USD_CAP)"
-      - name: Run GPU CLI & UI journeys (J3–J7b, UI-3, UI-4)
+      - name: Install candidate on rented pod & verify engine_version, git SHA, and SIDECAR_SCHEMA_HASH (xs-277)
+        id: install_candidate
         env:
-          ISO_HOME: ${{ steps.rent.outputs.iso_home }}
+          ISO_HOME: ${{ steps.signin.outputs.iso_home }}
           POD: ${{ steps.rent.outputs.pod }}
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
           COZY_SHA: ${{ steps.bin.outputs.cozy_sha }}
+          CANDIDATE_SIDECAR: ${{ steps.bin.outputs.sidecar_arg }}
+        run: |
+          set -euo pipefail
+          export HOME="$ISO_HOME"
+          export XDG_RUNTIME_DIR="$ISO_HOME/run"
+          export XDG_CACHE_HOME="$ISO_HOME/cache"
+          export XDG_CONFIG_HOME="$ISO_HOME/config"
+          unset COZY_HOME || true
+
+          resolved_sha=$(git rev-parse HEAD)
+          expected_ver=$("$COZY_BIN" --version | awk 'NR==1 {sub(/^cozy[[:space:]]+/, ""); print}')
+          [ -n "$expected_ver" ] || { echo "::error::failed to read candidate engine version from $COZY_BIN --version"; exit 1; }
+
+          expected_schema_hash=""
+          pins_out=$("$COZY_BIN" __cozy_runtime --print-kernel-pins 2>/dev/null || true)
+          if [ -n "$pins_out" ]; then
+            expected_schema_hash=$(jq -r '.sidecar_schema_hash // .kernel_schema_hash // .schema_hash // empty' <<< "$pins_out" 2>/dev/null || true)
+            if [ -z "$expected_schema_hash" ]; then
+              expected_schema_hash=$(awk -F= '/^(sidecar_schema_hash|kernel_schema_hash|schema_hash|SIDECAR_SCHEMA_HASH)=/{print $2; exit}' <<< "$pins_out" | tr -d '[:space:]"')
+            fi
+          fi
+
+          update_args=(machine update "$POD" --engine "$COZY_BIN")
+          if [ -n "$CANDIDATE_SIDECAR" ]; then
+            update_args+=(--strassen "$CANDIDATE_SIDECAR")
+          fi
+          update_args+=(--json)
+          echo "Installing candidate on pod $POD: cozy ${update_args[*]}"
+          "$COZY_BIN" "${update_args[@]}" | tee "$RUNNER_TEMP/gpu-artifacts/pod-update.json"
+
+          shown=$("$COZY_BIN" machine show "$POD" --json)
+          printf '%s\n' "$shown" > "$RUNNER_TEMP/gpu-artifacts/pod-show-after-update.json"
+
+          pod_state=$(jq -r '.state // empty' <<< "$shown")
+          pod_ver=$(jq -r '.status.version // .status.node.version // empty' <<< "$shown")
+          pod_commit=$(jq -r '.status.commit // .status.node.commit // empty' <<< "$shown")
+          pod_engine_sha=$(jq -r '.status.engine_sha256 // .status.node.engine_sha256 // empty' <<< "$shown")
+          pod_exec_sha=$(jq -r '.status.executor_sha256 // .status.node.executor_sha256 // empty' <<< "$shown")
+          pod_schema_hash=$(jq -r '.status.sidecar_schema_hash // .status.kernel_schema_hash // .status.schema_hash // .status.node.sidecar_schema_hash // empty' <<< "$shown")
+
+          if [ -z "$pod_schema_hash" ]; then
+            pod_logs=$("$COZY_BIN" machine logs "$POD" --lines 250 2>/dev/null || true)
+            pod_schema_hash=$(grep -oE '(sidecar_schema_hash|kernel_schema_hash|SIDECAR_SCHEMA_HASH)=[A-Za-z0-9_-]+' <<< "$pod_logs" | tail -n 1 | cut -d= -f2 || true)
+          fi
+
+          [ "$pod_state" = "ready" ] \
+            || { echo "::error::pod $POD state is '$pod_state' != ready after candidate install"; exit 1; }
+          [ "$pod_ver" = "$expected_ver" ] \
+            || { echo "::error::pod $POD version '$pod_ver' != candidate '$expected_ver'"; exit 1; }
+          if [ -z "$pod_commit" ]; then
+            echo "::error::pod $POD omitted status.commit after candidate install (expected $resolved_sha)"
+            exit 1
+          fi
+          exp_lc="${resolved_sha,,}"
+          got_lc="${pod_commit,,}"
+          if [ "$got_lc" != "$exp_lc" ] && [[ "$exp_lc" != "$got_lc"* || "${#got_lc}" -lt 7 ]]; then
+            echo "::error::pod $POD commit '$pod_commit' does not match candidate git SHA '$resolved_sha'"
+            exit 1
+          fi
+          if [ -n "$pod_engine_sha" ] && [ "${pod_engine_sha,,}" != "${COZY_SHA,,}" ]; then
+            echo "::error::pod $POD engine_sha256 '$pod_engine_sha' != candidate binary sha256 '$COZY_SHA'"
+            exit 1
+          fi
+          if [ -n "$expected_schema_hash" ]; then
+            [ -n "$pod_schema_hash" ] \
+              || { echo "::error::pod $POD did not report SIDECAR_SCHEMA_HASH (expected $expected_schema_hash)"; exit 1; }
+            [ "${pod_schema_hash,,}" = "${expected_schema_hash,,}" ] \
+              || { echo "::error::pod $POD SIDECAR_SCHEMA_HASH '$pod_schema_hash' != expected '$expected_schema_hash'"; exit 1; }
+          fi
+
+          jq -n \
+            --arg pod_name "$POD" \
+            --arg engine_version "$pod_ver" \
+            --arg git_sha "$pod_commit" \
+            --arg engine_sha256 "$pod_engine_sha" \
+            --arg executor_sha256 "$pod_exec_sha" \
+            --arg sidecar_schema_hash "$pod_schema_hash" \
+            --arg expected_schema_hash "$expected_schema_hash" \
+            '{
+              pod_name: $pod_name,
+              pod_candidate_verified: true,
+              pod_engine_version: $engine_version,
+              pod_git_sha: $git_sha,
+              pod_engine_sha256: (if $engine_sha256 == "" then null else $engine_sha256 end),
+              pod_executor_sha256: (if $executor_sha256 == "" then null else $executor_sha256 end),
+              pod_sidecar_schema_hash: (if $sidecar_schema_hash == "" then null else $sidecar_schema_hash end),
+              expected_sidecar_schema_hash: (if $expected_schema_hash == "" then null else $expected_schema_hash end)
+            }' > "$RUNNER_TEMP/gpu-artifacts/pod-candidate.json"
+          echo "Verified candidate on pod $POD: version=$pod_ver commit=$pod_commit schema_hash=${pod_schema_hash:-unreported}"
+      - name: Snapshot benchmark ledger (read-only, isolated from journey process tree)
+        env:
+          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ledger-snapshot/benchmarks"
+          [ -n "${TRACKER_LEDGER_KEY:-}" ] || { echo "TRACKER_LEDGER_KEY unset; proceeding with empty ledger snapshot"; exit 0; }
+          ssh_key="$RUNNER_TEMP/tracker-ro.key"
+          trap 'rm -f "$ssh_key"' EXIT
+          umask 077
+          printf '%s\n' "$TRACKER_LEDGER_KEY" > "$ssh_key"
+          export GIT_SSH_COMMAND="ssh -i $ssh_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          if timeout 120 git clone --depth 1 --filter=blob:none --sparse \
+            git@github.com:cozy-creator/tracker.git "$RUNNER_TEMP/ledger-snapshot-repo" >/dev/null 2>&1; then
+            git -C "$RUNNER_TEMP/ledger-snapshot-repo" sparse-checkout set benchmarks >/dev/null 2>&1 || true
+            if [ -d "$RUNNER_TEMP/ledger-snapshot-repo/benchmarks" ]; then
+              cp -a "$RUNNER_TEMP/ledger-snapshot-repo/benchmarks/." "$RUNNER_TEMP/ledger-snapshot/benchmarks/"
+            fi
+            rm -rf "$RUNNER_TEMP/ledger-snapshot-repo"
+          else
+            echo "::warning::benchmark ledger snapshot failed; bench-judge will run with empty snapshot"
+          fi
+      - name: Run GPU CLI & UI journeys (J3–J7b, UI-3, UI-4) + bench ledger & 10% warm-perf judge
+        env:
+          ISO_HOME: ${{ steps.signin.outputs.iso_home }}
+          POD: ${{ steps.rent.outputs.pod }}
+          COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
+          COZY_SHA: ${{ steps.bin.outputs.cozy_sha }}
+          CANDIDATE_SIDECAR: ${{ steps.bin.outputs.sidecar_arg }}
           JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}
           EVAL_BIN: ${{ steps.bin.outputs.eval_bin }}
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
           VERIFY_GRAPH: ${{ inputs.verify_graph }}
           RUN_EVAL: ${{ inputs.run_eval }}
+          MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct || '10.0' }}
           TAG: ${{ inputs.tag || '' }}
           SKU: ${{ inputs.sku }}
           GPUS: ${{ inputs.gpus || '2' }}
@@ -695,10 +885,14 @@ jobs:
             --scope gpu
             --on "$POD"
             --cozy-bin "$COZY_BIN"
+            --candidate-engine "$COZY_BIN"
             --swap-engine "$COZY_BIN"
             --git-sha "$resolved_sha"
             --artifacts "$RUNNER_TEMP/gpu-artifacts/cli"
           )
+          if [ -n "$CANDIDATE_SIDECAR" ]; then
+            args+=(--candidate-sidecar "$CANDIDATE_SIDECAR")
+          fi
           if [ -n "$JOURNEY_FILTER" ]; then
             args+=(--journey "$JOURNEY_FILTER")
           fi
@@ -725,6 +919,10 @@ jobs:
             ' "$RUNNER_TEMP/gpu-artifacts/playwright-report.json")
           fi
           echo "$ui_verdict" > "$RUNNER_TEMP/gpu-artifacts/ui-verdict.txt"
+          pod_meta="{}"
+          if [ -f "$RUNNER_TEMP/gpu-artifacts/pod-candidate.json" ]; then
+            pod_meta=$(cat "$RUNNER_TEMP/gpu-artifacts/pod-candidate.json")
+          fi
           jq -n \
             --arg schema "cozy.journey-receipt/1" \
             --arg verdict "$ui_verdict" \
@@ -733,11 +931,19 @@ jobs:
             --arg scope "gpu" \
             --argjson filtered false \
             --argjson completed_cells "$ui_cells" \
+            --argjson pod "$pod_meta" \
             '{
               schema: $schema,
               verdict: $verdict,
               git_sha: $git_sha,
               tested_binary_sha256: $tested_binary_sha256,
+              pod_name: $pod.pod_name,
+              pod_engine_version: $pod.pod_engine_version,
+              pod_git_sha: $pod.pod_git_sha,
+              pod_engine_sha256: $pod.pod_engine_sha256,
+              pod_executor_sha256: $pod.pod_executor_sha256,
+              pod_sidecar_schema_hash: $pod.pod_sidecar_schema_hash,
+              pod_candidate_verified: ($pod.pod_candidate_verified // false),
               scope: $scope,
               filtered: $filtered,
               completed_cells: $completed_cells
@@ -766,14 +972,68 @@ jobs:
             '{cozy_sha256: $sha, commit: $commit, tag: $tag, scope: "gpu", sku: $sku, gpus: ($gpus | tonumber)}' \
             > "$RUNNER_TEMP/gpu-artifacts/candidate.json"
           cp "$RUNNER_TEMP/gpu-artifacts/cli/verdict.txt" "$RUNNER_TEMP/gpu-artifacts/verdict.txt"
+
+          # Pure-Rust benchmark ledger recorder + 10% warm-latency regression judge (xs-279).
+          "$JOURNEYS_BIN" bench-record \
+            --candidate "$RUNNER_TEMP/gpu-artifacts" \
+            --sku "$SKU" \
+            --out "$RUNNER_TEMP/gpu-artifacts/ledger.jsonl"
+          "$JOURNEYS_BIN" bench-judge \
+            --ledger "$RUNNER_TEMP/ledger-snapshot/benchmarks" \
+            --candidate "$RUNNER_TEMP/gpu-artifacts" \
+            --sku "$SKU" \
+            --max-regression-pct "$MAX_REGRESSION_PCT" \
+            --allow-empty-ledger \
+            --out "$RUNNER_TEMP/gpu-artifacts/bench-judge.json"
+      - name: Append benchmark ledger rows to tracker (isolated, unfiltered passing runs only)
+        if: success() && (inputs.journeys || '') == ''
+        env:
+          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
+          SKU: ${{ inputs.sku }}
+        run: |
+          set -euo pipefail
+          ledger_rows="$RUNNER_TEMP/gpu-artifacts/ledger.jsonl"
+          [ -s "$ledger_rows" ] && [ -n "${TRACKER_LEDGER_KEY:-}" ] || exit 0
+          ssh_key="$RUNNER_TEMP/tracker-rw.key"
+          repo_dir="$RUNNER_TEMP/tracker-ledger-push"
+          trap 'rm -rf "$ssh_key" "$repo_dir"' EXIT
+          umask 077
+          printf '%s\n' "$TRACKER_LEDGER_KEY" > "$ssh_key"
+          export GIT_SSH_COMMAND="ssh -i $ssh_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          if ! timeout 120 git clone --depth 1 --filter=blob:none --sparse \
+            git@github.com:cozy-creator/tracker.git "$repo_dir" >/dev/null 2>&1; then
+            echo "::warning::tracker ledger clone failed; rows preserved in uploaded ledger.jsonl artifact"
+            exit 0
+          fi
+          git -C "$repo_dir" sparse-checkout set benchmarks >/dev/null 2>&1 || true
+          ym=$(date -u +%Y-%m)
+          target_rel="benchmarks/${SKU}/${ym}.jsonl"
+          mkdir -p "$repo_dir/benchmarks/${SKU}"
+          git -C "$repo_dir" config user.name "Paul Fidika"
+          git -C "$repo_dir" config user.email "paul@fidika.com"
+          pushed=false
+          for attempt in 1 2 3; do
+            cat "$ledger_rows" >> "$repo_dir/$target_rel"
+            git -C "$repo_dir" add "$target_rel"
+            git -C "$repo_dir" commit -m "benchmarks(${SKU}): append journeys ledger rows (run ${GITHUB_RUN_ID})" >/dev/null 2>&1 || true
+            if git -C "$repo_dir" push origin HEAD >/dev/null 2>&1; then
+              pushed=true
+              echo "Appended ledger rows to tracker ${target_rel} (attempt $attempt)"
+              break
+            fi
+            git -C "$repo_dir" reset --hard HEAD~1 >/dev/null 2>&1 || true
+            git -C "$repo_dir" pull --rebase origin HEAD >/dev/null 2>&1 || true
+          done
+          if [ "$pushed" != "true" ]; then
+            echo "::warning::benchmark ledger push raced/failed; rows preserved in uploaded ledger.jsonl artifact"
+          fi
       - name: Teardown rented GPU pod and verify $0.00/hr before cleanup (always)
         if: always()
         env:
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
-          STEP_ISO_HOME: ${{ steps.rent.outputs.iso_home }}
+          STEP_ISO_HOME: ${{ steps.signin.outputs.iso_home }}
           STEP_RENTAL_ID: ${{ steps.rent.outputs.rental_id }}
           STEP_POD: ${{ steps.rent.outputs.pod }}
-          COZY_HUB_TOKEN: ${{ secrets.COZY_HUB_TOKEN }}
         run: |
           set -euo pipefail
           ISO_HOME="${STEP_ISO_HOME:-}"

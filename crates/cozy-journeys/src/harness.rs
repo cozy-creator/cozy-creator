@@ -11,7 +11,9 @@ use std::{
 };
 
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::report::StepRecord;
@@ -55,6 +57,9 @@ pub struct HarnessConfig {
     pub interactive_sla_ms: u64,
     pub swap_engine: Option<String>,
     pub swap_strassen: Option<String>,
+    pub candidate_engine: Option<String>,
+    pub candidate_sidecar: Option<String>,
+    pub expected_schema_hash: Option<String>,
     pub git_sha: Option<String>,
 }
 
@@ -901,4 +906,711 @@ pub fn http_client() -> Result<reqwest::Client, JourneyError> {
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| JourneyError::Assertion(format!("http client build failed: {e}")))
+}
+
+/// Kernel pin / ABI probe output parsed from `cozy __cozy_runtime --print-kernel-pins` or `--sidecar-abi-version`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KernelPinsProbe {
+    pub schema_hash: Option<String>,
+    pub input_hash: Option<String>,
+    pub abi_version: Option<u32>,
+}
+
+/// Expected candidate identity probed from the local candidate binary/sidecar and git metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpectedCandidateIdentity {
+    pub engine_version: Option<String>,
+    pub git_sha: Option<String>,
+    pub engine_binary_sha256: Option<String>,
+    pub sidecar_sha256: Option<String>,
+    pub sidecar_schema_hash: Option<String>,
+    pub sidecar_abi_version: Option<u32>,
+}
+
+/// Observed pod identity parsed from `cozy machine show --json`, `machine update --json`, logs, and SSH probe.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedPodIdentity {
+    pub pod_name: String,
+    pub state: String,
+    pub engine_version: Option<String>,
+    pub git_sha: Option<String>,
+    pub engine_sha256: Option<String>,
+    pub executor_sha256: Option<String>,
+    pub strassen_sha256: Option<String>,
+    pub sidecar_schema_hash: Option<String>,
+    pub sidecar_abi_version: Option<u32>,
+}
+
+/// Verified pod candidate identity recorded directly into `receipt.json` (`xs-277`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodCandidateVerification {
+    pub pod_name: String,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executor_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strassen_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_schema_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_abi_version: Option<u32>,
+}
+
+/// Parse `<cozy> --version` stdout (e.g. `"cozy 0.29.0-dev+g5dc496dd\n"`) into the version string.
+pub fn parse_cozy_version_output(stdout: &str) -> Option<String> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?.trim();
+    let ver = line.strip_prefix("cozy ").unwrap_or(line).trim();
+    (!ver.is_empty()).then(|| ver.to_owned())
+}
+
+/// Parse `--print-kernel-pins` (JSON or `key=value`) or bare `--sidecar-abi-version` integer output.
+pub fn parse_kernel_pins_output(stdout: &str) -> KernelPinsProbe {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return KernelPinsProbe::default();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if val.is_object() {
+            let schema_hash = val
+                .get("sidecar_schema_hash")
+                .or_else(|| val.get("kernel_schema_hash"))
+                .or_else(|| val.get("schema_hash"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let input_hash = val
+                .get("kernel_input_hash")
+                .or_else(|| val.get("input_hash"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let abi_version = val
+                .get("abi_version")
+                .or_else(|| val.get("sidecar_abi_version"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            return KernelPinsProbe {
+                schema_hash,
+                input_hash,
+                abi_version,
+            };
+        }
+        if let Some(v) = val.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            return KernelPinsProbe {
+                schema_hash: None,
+                input_hash: None,
+                abi_version: Some(v),
+            };
+        }
+    }
+    if let Ok(v) = trimmed.parse::<u32>() {
+        return KernelPinsProbe {
+            schema_hash: None,
+            input_hash: None,
+            abi_version: Some(v),
+        };
+    }
+    let mut probe = KernelPinsProbe::default();
+    for line in trimmed.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "sidecar_schema_hash" | "kernel_schema_hash" | "schema_hash" | "SIDECAR_SCHEMA_HASH" => {
+                    probe.schema_hash = Some(val.to_owned());
+                }
+                "kernel_input_hash" | "input_hash" | "KERNEL_INPUT_HASH" => {
+                    probe.input_hash = Some(val.to_owned());
+                }
+                "abi_version" | "sidecar_abi_version" | "SIDECAR_ABI_VERSION" => {
+                    probe.abi_version = val.parse::<u32>().ok();
+                }
+                _ => {}
+            }
+        }
+    }
+    probe
+}
+
+/// Probe a local `cozy` executable for `SIDECAR_SCHEMA_HASH`, `KERNEL_INPUT_HASH`, and `SIDECAR_ABI_VERSION`.
+pub fn probe_executable_kernel_pins(cozy_bin: &Path) -> KernelPinsProbe {
+    let mut probe = Command::new(cozy_bin)
+        .args(["__cozy_runtime", "--print-kernel-pins"])
+        .env_remove("COZY_HOME")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_kernel_pins_output(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    if probe.abi_version.is_none()
+        && let Ok(out) = Command::new(cozy_bin)
+            .args(["__cozy_runtime", "--sidecar-abi-version"])
+            .env_remove("COZY_HOME")
+            .output()
+        && out.status.success()
+    {
+        let fallback = parse_kernel_pins_output(&String::from_utf8_lossy(&out.stdout));
+        probe.abi_version = fallback.abi_version;
+        if probe.schema_hash.is_none() {
+            probe.schema_hash = fallback.schema_hash;
+        }
+    }
+    probe
+}
+
+/// Probe expected candidate identity from the local candidate `cozy` binary / sidecar and git metadata.
+pub fn probe_local_candidate_identity(
+    cozy_bin: &Path,
+    candidate_engine: Option<&str>,
+    candidate_sidecar: Option<&str>,
+    git_sha: Option<&str>,
+    explicit_schema_hash: Option<&str>,
+) -> ExpectedCandidateIdentity {
+    let engine_path: Option<PathBuf> = candidate_engine
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| cozy_bin.is_file().then(|| cozy_bin.to_path_buf()));
+
+    let engine_binary_sha256 = engine_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| hex::encode(Sha256::digest(&bytes)));
+
+    let sidecar_sha256 = candidate_sidecar
+        .map(Path::new)
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| hex::encode(Sha256::digest(&bytes)));
+
+    let version_bin = engine_path.as_deref().unwrap_or(cozy_bin);
+    let engine_version = Command::new(version_bin)
+        .arg("--version")
+        .env_remove("COZY_HOME")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_cozy_version_output(&String::from_utf8_lossy(&o.stdout)));
+
+    let pins = probe_executable_kernel_pins(version_bin);
+    let sidecar_schema_hash = explicit_schema_hash
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(pins.schema_hash);
+
+    let normalized_git_sha = git_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("GITHUB_SHA")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+
+    ExpectedCandidateIdentity {
+        engine_version,
+        git_sha: normalized_git_sha,
+        engine_binary_sha256,
+        sidecar_sha256,
+        sidecar_schema_hash,
+        sidecar_abi_version: pins.abi_version,
+    }
+}
+
+/// Extract a reported `SIDECAR_SCHEMA_HASH` token from machine startup/worker logs if present.
+pub fn extract_schema_hash_from_logs(logs: &str) -> Option<String> {
+    for line in logs.lines().rev() {
+        for key in [
+            "sidecar_schema_hash=",
+            "kernel_schema_hash=",
+            "SIDECAR_SCHEMA_HASH=",
+            "\"sidecar_schema_hash\":",
+            "\"kernel_schema_hash\":",
+            "\"schema_hash\":",
+        ] {
+            if let Some(idx) = line.find(key) {
+                let rest = line[idx + key.len()..].trim_start();
+                let cleaned = rest.trim_start_matches('"');
+                let token: String = cleaned
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if !token.is_empty() {
+                    return Some(token);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse observed pod identity from `cozy machine show --json`, optional `machine update --json`,
+/// optional machine logs, and optional SSH probe stdout.
+pub fn parse_pod_identity(
+    pod_name: &str,
+    shown: &Value,
+    update_doc: Option<&Value>,
+    logs_text: Option<&str>,
+    ssh_probe_stdout: Option<&str>,
+) -> ObservedPodIdentity {
+    let str_ptr = |val: &Value, ptrs: &[&str]| -> Option<String> {
+        for ptr in ptrs {
+            if let Some(s) = val
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_owned());
+            }
+        }
+        None
+    };
+
+    let state = shown
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let engine_version = str_ptr(shown, &["/status/version", "/status/node/version"]).or_else(|| {
+        update_doc.and_then(|d| str_ptr(d, &["/engine", "/to/cozy"]))
+    });
+    let git_sha = str_ptr(shown, &["/status/commit", "/status/node/commit"]);
+    let engine_sha256 = str_ptr(
+        shown,
+        &["/status/engine_sha256", "/status/node/engine_sha256"],
+    )
+    .or_else(|| update_doc.and_then(|d| str_ptr(d, &["/engine_sha256", "/to/engine_sha256"])));
+    let executor_sha256 = str_ptr(
+        shown,
+        &["/status/executor_sha256", "/status/node/executor_sha256"],
+    )
+    .or_else(|| update_doc.and_then(|d| str_ptr(d, &["/executor_sha256", "/to/executor_sha256"])));
+    let strassen_sha256 = str_ptr(
+        shown,
+        &["/status/strassen_sha256", "/status/node/strassen_sha256"],
+    )
+    .or_else(|| update_doc.and_then(|d| str_ptr(d, &["/strassen_sha256", "/to/strassen_sha256"])));
+
+    let ssh_pins = ssh_probe_stdout
+        .map(parse_kernel_pins_output)
+        .unwrap_or_default();
+
+    let sidecar_schema_hash = str_ptr(
+        shown,
+        &[
+            "/status/sidecar_schema_hash",
+            "/status/kernel_schema_hash",
+            "/status/schema_hash",
+            "/status/node/sidecar_schema_hash",
+            "/status/node/kernel_schema_hash",
+        ],
+    )
+    .or_else(|| {
+        update_doc.and_then(|d| {
+            str_ptr(
+                d,
+                &[
+                    "/sidecar_schema_hash",
+                    "/kernel_schema_hash",
+                    "/schema_hash",
+                    "/to/sidecar_schema_hash",
+                    "/to/schema_hash",
+                ],
+            )
+        })
+    })
+    .or(ssh_pins.schema_hash)
+    .or_else(|| logs_text.and_then(extract_schema_hash_from_logs));
+
+    let sidecar_abi_version = shown
+        .pointer("/status/sidecar_abi_version")
+        .or_else(|| shown.pointer("/status/abi_version"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .or(ssh_pins.abi_version);
+
+    ObservedPodIdentity {
+        pod_name: pod_name.to_owned(),
+        state,
+        engine_version,
+        git_sha,
+        engine_sha256,
+        executor_sha256,
+        strassen_sha256,
+        sidecar_schema_hash,
+        sidecar_abi_version,
+    }
+}
+
+/// True if two git SHAs match exactly (case-insensitive) or one is a valid >=7-char hex prefix of the other.
+pub fn git_sha_matches(expected: &str, observed: &str) -> bool {
+    let a = expected.trim().to_ascii_lowercase();
+    let b = observed.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let min_len = a.len().min(b.len());
+    min_len >= 7
+        && a.bytes().all(|c| c.is_ascii_hexdigit())
+        && b.bytes().all(|c| c.is_ascii_hexdigit())
+        && (a.starts_with(&b) || b.starts_with(&a))
+}
+
+/// Verify fail-closed that a rented pod reports the exact candidate `engine_version`, git SHA,
+/// binary SHA-256 (when reported), and `SIDECAR_SCHEMA_HASH` (`xs-277`).
+pub fn verify_pod_candidate_identity(
+    expected: &ExpectedCandidateIdentity,
+    observed: &ObservedPodIdentity,
+) -> Result<PodCandidateVerification, JourneyError> {
+    if observed.state != "ready" {
+        return Err(JourneyError::Assertion(format!(
+            "candidate verification failed on pod `{}`: expected state=\"ready\", observed {:?}",
+            observed.pod_name, observed.state
+        )));
+    }
+
+    if let Some(exp_ver) = expected.engine_version.as_deref() {
+        match observed.engine_version.as_deref() {
+            Some(got) if got == exp_ver => {}
+            Some(got) => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: engine_version mismatch (expected {exp_ver:?}, pod reported {got:?})",
+                    observed.pod_name
+                )));
+            }
+            None => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: pod omitted status.version (expected {exp_ver:?})",
+                    observed.pod_name
+                )));
+            }
+        }
+    }
+
+    if let Some(exp_sha) = expected.git_sha.as_deref() {
+        match observed.git_sha.as_deref() {
+            Some(got) if git_sha_matches(exp_sha, got) => {}
+            Some(got) => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: git SHA mismatch (expected {exp_sha:?}, pod reported {got:?})",
+                    observed.pod_name
+                )));
+            }
+            None => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: pod omitted status.commit (expected git SHA {exp_sha:?})",
+                    observed.pod_name
+                )));
+            }
+        }
+    }
+
+    if let (Some(exp_bin_sha), Some(got_bin_sha)) = (
+        expected.engine_binary_sha256.as_deref(),
+        observed.engine_sha256.as_deref(),
+    ) && !exp_bin_sha.eq_ignore_ascii_case(got_bin_sha)
+    {
+        return Err(JourneyError::Assertion(format!(
+            "candidate verification failed on pod `{}`: engine_sha256 mismatch (expected {exp_bin_sha}, pod reported {got_bin_sha})",
+            observed.pod_name
+        )));
+    }
+
+    if let (Some(exp_sidecar_sha), Some(got_sidecar_sha)) = (
+        expected.sidecar_sha256.as_deref(),
+        observed.strassen_sha256.as_deref(),
+    ) && !exp_sidecar_sha.eq_ignore_ascii_case(got_sidecar_sha)
+    {
+        return Err(JourneyError::Assertion(format!(
+            "candidate verification failed on pod `{}`: strassen_sha256 mismatch (expected {exp_sidecar_sha}, pod reported {got_sidecar_sha})",
+            observed.pod_name
+        )));
+    }
+
+    if let Some(exp_schema) = expected.sidecar_schema_hash.as_deref() {
+        match observed.sidecar_schema_hash.as_deref() {
+            Some(got) if got.eq_ignore_ascii_case(exp_schema) => {}
+            Some(got) => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: SIDECAR_SCHEMA_HASH mismatch (expected {exp_schema:?}, pod reported {got:?})",
+                    observed.pod_name
+                )));
+            }
+            None => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: pod did not report SIDECAR_SCHEMA_HASH (expected {exp_schema:?})",
+                    observed.pod_name
+                )));
+            }
+        }
+    }
+
+    if let (Some(exp_abi), Some(got_abi)) = (expected.sidecar_abi_version, observed.sidecar_abi_version)
+        && exp_abi != got_abi
+    {
+        return Err(JourneyError::Assertion(format!(
+            "candidate verification failed on pod `{}`: SIDECAR_ABI_VERSION mismatch (expected v{exp_abi}, pod reported v{got_abi})",
+            observed.pod_name
+        )));
+    }
+
+    Ok(PodCandidateVerification {
+        pod_name: observed.pod_name.clone(),
+        verified: true,
+        engine_version: observed.engine_version.clone(),
+        git_sha: observed.git_sha.clone(),
+        engine_sha256: observed.engine_sha256.clone(),
+        executor_sha256: observed.executor_sha256.clone(),
+        strassen_sha256: observed.strassen_sha256.clone(),
+        sidecar_schema_hash: observed.sidecar_schema_hash.clone(),
+        sidecar_abi_version: observed.sidecar_abi_version,
+    })
+}
+
+/// Install the built candidate engine and/or Strassen sidecar on the target pod via
+/// `cozy machine update <pod> --engine <cand> [--strassen <sidecar>]`, then assert the pod
+/// reports the exact candidate `engine_version`, git SHA, binary digest, and `SIDECAR_SCHEMA_HASH`.
+pub fn install_and_verify_candidate_on_pod(
+    config: &HarnessConfig,
+    runner: &CozyRunner,
+) -> Result<Option<PodCandidateVerification>, JourneyError> {
+    if config.candidate_engine.is_none() && config.candidate_sidecar.is_none() {
+        return Ok(None);
+    }
+    let pod = config
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            JourneyError::Assertion(
+                "--candidate-engine / --candidate-sidecar requires --on <machine>".into(),
+            )
+        })?;
+    let cwd = std::env::temp_dir();
+
+    let expected = probe_local_candidate_identity(
+        &config.cozy_bin,
+        config.candidate_engine.as_deref(),
+        config.candidate_sidecar.as_deref(),
+        config.git_sha.as_deref(),
+        config.expected_schema_hash.as_deref(),
+    );
+
+    let mut update_args: Vec<String> = vec!["machine".into(), "update".into(), pod.to_owned()];
+    if let Some(eng) = &config.candidate_engine {
+        update_args.push("--engine".into());
+        update_args.push(eng.clone());
+    }
+    if let Some(sidecar) = &config.candidate_sidecar {
+        update_args.push("--strassen".into());
+        update_args.push(sidecar.clone());
+    }
+    update_args.push("--json".into());
+    let arg_refs: Vec<&str> = update_args.iter().map(String::as_str).collect();
+    let update_rec = runner.run_ok("install candidate on pod via machine update", &arg_refs, &cwd)?;
+    let update_doc = parse_last_json(&update_rec.stdout).ok();
+
+    let shown = runner.run_json(
+        "inspect pod status after candidate install",
+        &["machine", "show", pod, "--json"],
+        &cwd,
+    )?;
+
+    let mut logs_text = None;
+    let mut ssh_stdout = None;
+    let needs_schema_probe = shown.pointer("/status/sidecar_schema_hash").is_none()
+        && shown.pointer("/status/kernel_schema_hash").is_none()
+        && shown.pointer("/status/schema_hash").is_none();
+
+    if needs_schema_probe {
+        if let Ok(logs) = runner.run_raw(
+            "inspect pod logs for SIDECAR_SCHEMA_HASH",
+            &["machine", "logs", pod, "--lines", "250"],
+            &cwd,
+        ) {
+            logs_text = Some(format!("{}\n{}", logs.stdout, logs.stderr));
+        }
+        let has_ssh = shown
+            .pointer("/rental/ssh")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if has_ssh
+            && let Ok(ssh) = runner.run_raw(
+                "probe pod SIDECAR_SCHEMA_HASH via machine ssh",
+                &[
+                    "machine",
+                    "ssh",
+                    pod,
+                    "--",
+                    "sh",
+                    "-c",
+                    r#"bin=$(command -v cozy || echo "$HOME/.cozy/bin/cozy"); "$bin" __cozy_runtime --print-kernel-pins 2>/dev/null || "$bin" __cozy_runtime --sidecar-abi-version 2>/dev/null"#,
+                ],
+                &cwd,
+            )
+            && ssh.exit_code == 0
+        {
+            ssh_stdout = Some(ssh.stdout);
+        }
+    }
+
+    let observed = parse_pod_identity(
+        pod,
+        &shown,
+        update_doc.as_ref(),
+        logs_text.as_deref(),
+        ssh_stdout.as_deref(),
+    );
+    let verified = verify_pod_candidate_identity(&expected, &observed)?;
+    Ok(Some(verified))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_expected() -> ExpectedCandidateIdentity {
+        ExpectedCandidateIdentity {
+            engine_version: Some("0.29.0-dev+g5dc496dd".into()),
+            git_sha: Some("5dc496dd06abcdef1234567890abcdef12345678".into()),
+            engine_binary_sha256: Some("a".repeat(64)),
+            sidecar_sha256: Some("b".repeat(64)),
+            sidecar_schema_hash: Some("0123456789abcdef".into()),
+            sidecar_abi_version: Some(2),
+        }
+    }
+
+    fn sample_observed() -> ObservedPodIdentity {
+        ObservedPodIdentity {
+            pod_name: "pod-blackwell-1".into(),
+            state: "ready".into(),
+            engine_version: Some("0.29.0-dev+g5dc496dd".into()),
+            git_sha: Some("5dc496dd06abcdef1234567890abcdef12345678".into()),
+            engine_sha256: Some("a".repeat(64)),
+            executor_sha256: Some("a".repeat(64)),
+            strassen_sha256: Some("b".repeat(64)),
+            sidecar_schema_hash: Some("0123456789abcdef".into()),
+            sidecar_abi_version: Some(2),
+        }
+    }
+
+    #[test]
+    fn verify_pod_candidate_identity_accepts_exact_match_and_short_sha_prefix() {
+        let exp = sample_expected();
+        let mut obs = sample_observed();
+        let verified = verify_pod_candidate_identity(&exp, &obs).unwrap();
+        assert!(verified.verified);
+        assert_eq!(verified.engine_version.as_deref(), Some("0.29.0-dev+g5dc496dd"));
+        assert_eq!(verified.sidecar_schema_hash.as_deref(), Some("0123456789abcdef"));
+
+        // Short 8-hex git SHA reported by pod still matches full 40-hex expected SHA.
+        obs.git_sha = Some("5dc496dd".into());
+        assert!(verify_pod_candidate_identity(&exp, &obs).is_ok());
+    }
+
+    #[test]
+    fn verify_pod_candidate_identity_fails_closed_on_version_sha_or_schema_mismatch() {
+        let exp = sample_expected();
+
+        let mut wrong_ver = sample_observed();
+        wrong_ver.engine_version = Some("0.28.0".into());
+        assert!(verify_pod_candidate_identity(&exp, &wrong_ver).is_err());
+
+        let mut wrong_git = sample_observed();
+        wrong_git.git_sha = Some("deadbeef00000000000000000000000000000000".into());
+        assert!(verify_pod_candidate_identity(&exp, &wrong_git).is_err());
+
+        let mut wrong_bin = sample_observed();
+        wrong_bin.engine_sha256 = Some("c".repeat(64));
+        assert!(verify_pod_candidate_identity(&exp, &wrong_bin).is_err());
+
+        let mut wrong_schema = sample_observed();
+        wrong_schema.sidecar_schema_hash = Some("fedcba9876543210".into());
+        assert!(verify_pod_candidate_identity(&exp, &wrong_schema).is_err());
+
+        let mut missing_schema = sample_observed();
+        missing_schema.sidecar_schema_hash = None;
+        let err = verify_pod_candidate_identity(&exp, &missing_schema).unwrap_err();
+        assert!(
+            err.to_string().contains("SIDECAR_SCHEMA_HASH"),
+            "missing schema hash must fail closed: {err}"
+        );
+
+        let mut not_ready = sample_observed();
+        not_ready.state = "booting".into();
+        assert!(verify_pod_candidate_identity(&exp, &not_ready).is_err());
+    }
+
+    #[test]
+    fn parse_pod_identity_reads_flattened_node_status_logs_and_ssh_probe() {
+        let shown = json!({
+            "name": "pod-1",
+            "state": "ready",
+            "status": {
+                "version": "0.29.0-dev+g5dc496dd",
+                "commit": "5dc496dd06",
+                "engine_sha256": "a".repeat(64),
+                "executor_sha256": "a".repeat(64)
+            }
+        });
+        let update_doc = json!({
+            "machine": "pod-1",
+            "strassen_sha256": "b".repeat(64)
+        });
+        let ssh_json = r#"{"schema_hash":"deadbeefcafebabe","kernel_input_hash":"112233","abi_version":2}"#;
+
+        let obs = parse_pod_identity("pod-1", &shown, Some(&update_doc), None, Some(ssh_json));
+        assert_eq!(obs.engine_version.as_deref(), Some("0.29.0-dev+g5dc496dd"));
+        assert_eq!(obs.git_sha.as_deref(), Some("5dc496dd06"));
+        assert_eq!(obs.engine_sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(obs.strassen_sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(obs.sidecar_schema_hash.as_deref(), Some("deadbeefcafebabe"));
+        assert_eq!(obs.sidecar_abi_version, Some(2));
+
+        // Logs fallback when SSH probe is absent.
+        let logs = "INFO engine booted\nINFO sidecar_schema_hash=0123456789abcdef ready\n";
+        let obs_logs = parse_pod_identity("pod-1", &shown, None, Some(logs), None);
+        assert_eq!(obs_logs.sidecar_schema_hash.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn parse_version_and_pins_helpers() {
+        assert_eq!(
+            parse_cozy_version_output("cozy 0.29.0-dev+g5dc496dd\n").as_deref(),
+            Some("0.29.0-dev+g5dc496dd")
+        );
+        let kv = parse_kernel_pins_output("sidecar_schema_hash=abcd1234\nabi_version=2\n");
+        assert_eq!(kv.schema_hash.as_deref(), Some("abcd1234"));
+        assert_eq!(kv.abi_version, Some(2));
+        let bare = parse_kernel_pins_output("2\n");
+        assert_eq!(bare.abi_version, Some(2));
+        assert_eq!(bare.schema_hash, None);
+    }
 }

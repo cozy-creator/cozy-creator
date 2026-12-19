@@ -7,6 +7,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::harness::{PodCandidateVerification, probe_executable_kernel_pins};
+
 /// One executed `cozy` CLI step captured by the journey harness.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepRecord {
@@ -44,11 +46,14 @@ pub struct SuiteSummary {
     pub total: usize,
     pub passed: usize,
     pub failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_verification: Option<PodCandidateVerification>,
     pub journeys: Vec<JourneyReport>,
 }
 
 /// Canonical release-qualification receipt binding journey results to the exact tested binary,
-/// source revision, kernel pins (when available), scope, filter state, and passing cell list.
+/// source revision, kernel pins (when available), verified pod candidate identity, scope,
+/// filter state, and passing cell list.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {
     pub schema: String,
@@ -57,10 +62,28 @@ pub struct Receipt {
     pub started_utc: String,
     pub git_sha: String,
     pub tested_binary_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_schema_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_schema_hash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_input_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_engine_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_executor_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_sidecar_schema_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_sidecar_abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_candidate_verified: Option<bool>,
     pub scope: String,
     pub filtered: bool,
     pub completed_cells: Vec<String>,
@@ -73,6 +96,7 @@ pub struct ReceiptContext {
     pub scope: String,
     pub filtered: bool,
     pub git_sha: Option<String>,
+    pub pod_verification: Option<PodCandidateVerification>,
 }
 
 /// Resolve an executable path (searching `PATH` when `bin` has no path separators) and compute
@@ -122,63 +146,20 @@ fn detect_git_sha(explicit: Option<&str>) -> String {
     "unknown".to_owned()
 }
 
-/// Best-effort probe of `<cozy> __cozy_runtime --print-kernel-pins` to capture kernel pin hashes
-/// when supported by the tested binary.
-fn probe_kernel_pins(cozy_bin: &Path) -> (Option<String>, Option<String>) {
-    let Ok(output) = Command::new(cozy_bin)
-        .args(["__cozy_runtime", "--print-kernel-pins"])
-        .env_remove("COZY_HOME")
-        .output()
-    else {
-        return (None, None);
-    };
-    if !output.status.success() {
-        return (None, None);
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return (None, None);
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        let schema = val
-            .get("kernel_schema_hash")
-            .or_else(|| val.get("schema_hash"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let input = val
-            .get("kernel_input_hash")
-            .or_else(|| val.get("input_hash"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        return (schema, input);
-    }
-    let mut schema = None;
-    let mut input = None;
-    for line in trimmed.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if val.is_empty() {
-                continue;
-            }
-            if matches!(key, "kernel_schema_hash" | "schema_hash") {
-                schema = Some(val.to_owned());
-            } else if matches!(key, "kernel_input_hash" | "input_hash") {
-                input = Some(val.to_owned());
-            }
-        }
-    }
-    (schema, input)
-}
-
 /// Build a canonical [`Receipt`] from the finished [`SuiteSummary`] and [`ReceiptContext`].
 pub fn build_receipt(summary: &SuiteSummary, ctx: &ReceiptContext) -> std::io::Result<Receipt> {
     let tested_binary_sha256 = hash_executable_sha256(&ctx.cozy_bin)?;
     let git_sha = detect_git_sha(ctx.git_sha.as_deref());
-    let (kernel_schema_hash, kernel_input_hash) = probe_kernel_pins(&ctx.cozy_bin);
+    let pins = probe_executable_kernel_pins(&ctx.cozy_bin);
+    let pod = ctx
+        .pod_verification
+        .as_ref()
+        .or(summary.pod_verification.as_ref());
+    let sidecar_schema_hash = pod
+        .and_then(|p| p.sidecar_schema_hash.clone())
+        .or_else(|| pins.schema_hash.clone());
+    let kernel_schema_hash = pins.schema_hash.or_else(|| sidecar_schema_hash.clone());
+    let kernel_input_hash = pins.input_hash;
     let completed_cells: Vec<String> = summary
         .journeys
         .iter()
@@ -192,8 +173,17 @@ pub fn build_receipt(summary: &SuiteSummary, ctx: &ReceiptContext) -> std::io::R
         started_utc: summary.started_utc.clone(),
         git_sha,
         tested_binary_sha256,
+        sidecar_schema_hash,
         kernel_schema_hash,
         kernel_input_hash,
+        pod_name: pod.map(|p| p.pod_name.clone()),
+        pod_engine_version: pod.and_then(|p| p.engine_version.clone()),
+        pod_git_sha: pod.and_then(|p| p.git_sha.clone()),
+        pod_engine_sha256: pod.and_then(|p| p.engine_sha256.clone()),
+        pod_executor_sha256: pod.and_then(|p| p.executor_sha256.clone()),
+        pod_sidecar_schema_hash: pod.and_then(|p| p.sidecar_schema_hash.clone()),
+        pod_sidecar_abi_version: pod.and_then(|p| p.sidecar_abi_version),
+        pod_candidate_verified: pod.map(|p| p.verified),
         scope: ctx.scope.clone(),
         filtered: ctx.filtered,
         completed_cells,
