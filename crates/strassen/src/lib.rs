@@ -27,7 +27,7 @@ mod v1;
 
 pub mod scheduler;
 pub mod toolkit;
-pub use toolkit::{diffusion, graph_cache, noise, plan, quant_cache};
+pub use toolkit::{diffusion, graph_cache, lora, noise, plan, quant_cache, residency};
 pub use v1::{
     adapter, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor, weights,
     yield_gate,
@@ -70,11 +70,19 @@ pub mod prelude {
         ExecutionRegime, GraphCache, GraphKey as StructuralGraphKey, GraphOwner, RefSegmentMeta,
         TensorSig,
     };
+    pub use crate::toolkit::lora::{
+        ActiveLoraKey, LoraLoadOptions, LoraOverlayGuard, LoraOverlayMode, LoraSlotSpec,
+        LoraStageHelper, merge_lora_sets, resolve_lora_slots,
+    };
     pub use crate::toolkit::noise::Noise;
     pub use crate::toolkit::plan::{
         DevicePrepPlan, DryRunTape, DynamicBound, StepVerifier, TapeOp, WorkspaceResolver,
     };
     pub use crate::toolkit::quant_cache::{QuantActCache, QuantActKey, StorageEpochTable};
+    pub use crate::toolkit::residency::{
+        AttentionPolicyKey, ResidencyPolicy, StageGuard, StageSlot, VaeDecodePolicy, VaeTileConfig,
+        is_oom_error, is_oom_message,
+    };
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
     };

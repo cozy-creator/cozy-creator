@@ -14,11 +14,18 @@
 //!   invalidation.
 //! - [`graph_cache`]: Complete structural [`graph_cache::GraphKey`] and bounded-LRU RAII
 //!   [`graph_cache::GraphCache`] (`cr-416`) whose owner handles immediately release slots on drop.
+//! - [`residency`]: Shared [`residency::ResidencyPolicy`] / [`residency::StageSlot`], ephemeral
+//!   [`residency::StageGuard`], adaptive [`residency::VaeDecodePolicy`], and deterministic
+//!   [`residency::AttentionPolicyKey`] (`cr-402`).
+//! - [`lora`]: RAII [`lora::LoraOverlayGuard`] / [`lora::LoraStageHelper`] and pure TensorFS
+//!   LoRA checkpoint slot resolution (`cr-402`).
 
 #![forbid(unsafe_code)]
 
 pub mod diffusion;
 pub mod graph_cache;
+pub mod lora;
 pub mod noise;
 pub mod plan;
 pub mod quant_cache;
+pub mod residency;

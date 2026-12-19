@@ -16,8 +16,10 @@ pub mod ctx;
 pub mod denoise;
 pub mod error;
 pub mod oracle;
+pub mod pipeline;
 pub mod plugin;
 pub mod preview;
+pub mod session;
 pub mod text_encoder;
 pub mod weights;
 
@@ -32,11 +34,21 @@ pub use crate::oracle::{
     DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
     TapRecorder, TapSample, compare_against_oracle,
 };
+pub use crate::pipeline::{
+    DecodedRgbaImage, DecodedStagedImage, FinalizedLatent, ImageBatchConfig, ImagePipelineDriver,
+    ImageStepResult, NoiseKind, VideoArtifactMeta, VideoPipelineHelper, WorkDirGuard,
+    bound_adapter_slots, decode_prompt_references_with_provenance, decode_staged_image_rgb,
+    decode_staged_image_rgba, decode_staged_images_with_provenance, encode_image_rgba_for_format,
+    is_model_oom_error, resolve_adapter_checkpoint_slots, validate_text_embed_shape,
+};
 pub use crate::plugin::{
     ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     StatelessSession, WarmSessionKeySpec,
 };
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
+pub use crate::session::{
+    VmmPlanSuspendGuard, VmmSuspendable, WarmDitSession, next_session_instance_id,
+};
 pub use crate::text_encoder::{
     NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
     TextEncodeVideoClip, TextEncoderService,
