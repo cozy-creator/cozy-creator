@@ -87,9 +87,9 @@ pub use selector::{
 };
 pub use state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
-    DraftPlan, GdnRecurrentSnapshot, GrammarMatcher, GrammarState, KvCacheState, MtpBlockState,
+    DraftPlan, GdnRecurrentSnapshot, GrammarState, KvCacheState, MtpBlockState,
     PenaltyHistogram, PleConvHistory, PleTokenWindow, PrefixSnapshot, QsaIndexerState,
-    SamplingParams, StateMachineError, StateResult, StrictJsonGrammar, TokenMask, VerifyOutcome,
+    SamplingParams, StateMachineError, StateResult, TokenMask, VerifyOutcome,
     VerifyTokenOutputs, ple_ngram_hash, sample_canonical,
 };
 pub use te_service::{

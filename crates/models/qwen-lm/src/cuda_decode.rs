@@ -6994,11 +6994,8 @@ impl QwenDecodeSession {
                 .session
                 .decode
                 .grammar
-                .as_ref()
-                .map(|g| {
-                    let mut gc = g.clone();
-                    gc.compute_tentative_draft_masks(&[]).map(|(ms, _)| ms[0].clone())
-                })
+                .as_mut()
+                .map(GrammarState::next_mask)
                 .transpose()
                 .map_err(|e| Error::Runtime(format!("grammar mask failed: {e}")))?;
 
@@ -7934,12 +7931,8 @@ impl QwenDecodeSession {
             .session
             .decode
             .grammar
-            .as_ref()
-            .map(|g| {
-                let mut gc = g.clone();
-                gc.compute_tentative_draft_masks(&[])
-                    .map(|(ms, _)| ms[0].clone())
-            })
+            .as_mut()
+            .map(GrammarState::next_mask)
             .transpose()
             .map_err(|e| Error::Runtime(format!("grammar mask0 failed: {e}")))?;
 
@@ -7958,7 +7951,7 @@ impl QwenDecodeSession {
                 .decode
                 .grammar
                 .as_ref()
-                .is_some_and(|g| g.eos_token() == tok0);
+                .is_some_and(|g| g.is_eos_token(tok0));
         let headroom_ok =
             base_pos + self.session.decode.step_mode.required_headroom() <= self.session.decode.capacity;
 
@@ -8093,7 +8086,7 @@ impl QwenDecodeSession {
                         .decode
                         .grammar
                         .as_ref()
-                        .is_some_and(|g| g.eos_token() == sampled_j)
+                        .is_some_and(|g| g.is_eos_token(sampled_j))
                 {
                     break;
                 }

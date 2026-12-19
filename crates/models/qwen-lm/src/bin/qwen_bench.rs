@@ -29,7 +29,7 @@ use qwen_lm::{
     NativeTextEncoderConfig, NativeTextEncoderService, PLE_AUTO_HOST_MIN_BYTES, PromptTokenizer,
     QwenArch, QwenDecodeSession, QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams,
     SelectionDecision, StreamedExpertPlan, StreamedExpertRuntime, StreamedExpertStats,
-    StrictJsonGrammar, TargetPlatform, WeightResidencyClass, canonicalize_qwen_tensor_key,
+    TargetPlatform, WeightResidencyClass, canonicalize_qwen_tensor_key,
     classify_weight_key, parse_gguf_header, sample_canonical,
 };
 use serde::Serialize;
@@ -1117,6 +1117,19 @@ struct LoadedBundle {
     is_synthetic: bool,
 }
 
+fn json_grammar(bundle: &LoadedBundle) -> Result<GrammarState> {
+    let vocab = bundle.model.config.vocab_size;
+    let tokenizer = bundle.qwen_tokenizer.as_ref();
+    let eos = if bundle.is_synthetic {
+        vocab.saturating_sub(1) as u32
+    } else {
+        tokenizer.and_then(QwenTokenizer::eos_token_id).ok_or_else(|| {
+            Error::Config("--json-schema requires a model tokenizer with an EOS token".into())
+        })?
+    };
+    GrammarState::json_probe(tokenizer, vocab, eos).map_err(|e| Error::Config(e.to_string()))
+}
+
 fn resolve_tokenizer(
     preferred: Option<QwenTokenizer>,
     vocab_size: usize,
@@ -1829,6 +1842,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let tokenized = bundle.tokenizer.tokenize(&effective_prompt, 4096)?;
     let prompt_tokens = tokenized.input_ids;
     let bank_ref = bundle.ggml_bank.as_ref();
+    let grammar = args.json_schema.then(|| json_grammar(&bundle)).transpose()?;
 
     // Resolve MemoryRegime (`StreamedExperts` if VRAM cap triggered expert offloading, else `HostPle`
     // if PLE is host-resident, else `Resident`).
@@ -1885,15 +1899,11 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         MtpSpeculativeDecoder::new(&bundle.model, bank_ref, 0, memory_regime)?
     };
 
-    let grammar = if args.json_schema {
-        let eos_id = bundle.model.config.vocab_size.saturating_sub(1).max(20) as u32;
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(
-            bundle.model.config.vocab_size,
-            eos_id,
-        ))))
-    } else {
-        None
-    };
+    // Warmup must not consume the opening tokens of a constrained answer.
+    let mut args = args.clone();
+    if grammar.is_some() {
+        args.warmup = 0;
+    }
     let eos_id_for_grammar = grammar.as_ref().map(GrammarState::eos_token);
 
     let step_mode = mtp_decoder.recommended_step_mode();
@@ -2030,9 +2040,13 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         engine.sync_compute()?;
         let t_decode = Instant::now();
         for _ in 0..args.max_tokens {
+            let mask = session.session.decode.grammar.as_mut()
+                .map(GrammarState::next_mask)
+                .transpose()
+                .map_err(|e| Error::Runtime(e.to_string()))?;
             let tok = sample_canonical(
                 &cur_logits,
-                None,
+                mask.as_ref(),
                 &session.session.decode.penalty_histogram,
                 &[],
                 params,
@@ -2195,18 +2209,8 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         None => stats.max_captured_segments,
     };
     let host_ple_stats = bank_ref.and_then(GgmlWeightBank::host_ple).map(HostPleTable::stats);
-    let json_grammar_valid = if args.json_schema {
-        Some(
-            session
-                .session
-                .decode
-                .grammar
-                .as_ref()
-                .is_some_and(|g| g.committed_len() > 0 || g.is_stopped()),
-        )
-    } else {
-        None
-    };
+    let json_text = grammar.as_ref().and_then(|g| g.checked_probe_text(&generated));
+    let json_grammar_valid = grammar.as_ref().map(|_| json_text.is_some());
 
     let stage_profile = if args.profile && streamed_runtime.is_none() {
         let profile_tok = generated
@@ -2222,11 +2226,11 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     } else {
         None
     };
-    let output_text = decode_token_ids(
+    let output_text = json_text.unwrap_or_else(|| decode_token_ids(
         &generated,
         bundle.qwen_tokenizer.as_ref(),
         bundle.gguf_vocab.as_deref(),
-    );
+    ));
 
     Ok(DecodeReport {
         model: bundle.display_name,
@@ -2562,11 +2566,8 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
 
     // 6. Strict JSON grammar constrained decode check (`--json-schema`).
     let json_grammar_check = if args.json_schema {
-        let eos_id = bundle.model.config.vocab_size.saturating_sub(1).max(20) as u32;
-        let gram = GrammarState::new(Box::new(StrictJsonGrammar::new(
-            bundle.model.config.vocab_size,
-            eos_id,
-        )));
+        let gram = json_grammar(&bundle)?;
+        let eos_id = gram.eos_token();
         let mut gsess = QwenDecodeSession::new(
             &ctx,
             &bundle.model,
@@ -2582,7 +2583,7 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
         let mut glogits = gsess.prefill_prompt(&ctx, &bundle.model, bank_ref, &gprompt)?;
         let mut gen_toks = Vec::new();
         let mut stopped = false;
-        for _ in 0..16 {
+        for _ in 0..32 {
             let (sum, nl) = gsess.step_from_logits(
                 &mut ctx,
                 &bundle.model,
@@ -2599,7 +2600,8 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
                 break;
             }
         }
-        let valid = stopped && gen_toks.len() == 10 && gen_toks[0] == StrictJsonGrammar::LBRACE;
+        let valid = stopped && gsess.session.decode.grammar.as_ref()
+            .is_some_and(|g| g.checked_probe_text(&gen_toks).is_some());
         JsonGrammarGate {
             enabled: true,
             tokens_generated: gen_toks.len(),

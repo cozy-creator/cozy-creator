@@ -32,7 +32,7 @@ use crate::prefill::{HiddenStatePacking, PrefillExtractSpec, PrefillOnlyCtx, TeP
 use crate::rope::build_mrope_positions;
 use crate::state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
-    GrammarState, PenaltyHistogram, SamplingParams, StateMachineError, StrictJsonGrammar,
+    GrammarState, PenaltyHistogram, SamplingParams, StateMachineError,
     VerifyTokenOutputs, ple_ngram_hash, sample_canonical,
 };
 use crate::te_service::{
@@ -428,6 +428,19 @@ fn hf_config_json_parses_all_architectures() {
 
 // --------------------------------------------------------------------------- cr-417 Rollback Gate
 
+mod probe_token {
+    pub(super) const LBRACE: u32 = 10;
+    pub(super) const KEY_A: u32 = 11;
+    pub(super) const COLON: u32 = 12;
+    pub(super) const NUM_1: u32 = 13;
+    pub(super) const NUM_2: u32 = 14;
+    pub(super) const COMMA: u32 = 15;
+    pub(super) const KEY_B: u32 = 16;
+    pub(super) const BOOL_TRUE: u32 = 17;
+    pub(super) const BOOL_FALSE: u32 = 18;
+    pub(super) const RBRACE: u32 = 19;
+}
+
 fn tiny_state_config(step_mode: DecodeStepMode) -> DecodeStateConfig {
     DecodeStateConfig {
         step_mode,
@@ -605,22 +618,22 @@ fn cr417_red_green_rollback_gate_bit_identical_across_every_acceptance_count_0_t
     // Valid strict JSON sequence of 10 tokens (9 JSON tokens + EOS=2):
     // `{"a":1,"b":true}<EOS>` — spans QSA pool boundaries at 4 and 8!
     let target_seq = [
-        StrictJsonGrammar::LBRACE,
-        StrictJsonGrammar::KEY_A,
-        StrictJsonGrammar::COLON,
-        StrictJsonGrammar::NUM_1,
-        StrictJsonGrammar::COMMA,
-        StrictJsonGrammar::KEY_B,
-        StrictJsonGrammar::COLON,
-        StrictJsonGrammar::BOOL_TRUE,
-        StrictJsonGrammar::RBRACE,
+        probe_token::LBRACE,
+        probe_token::KEY_A,
+        probe_token::COLON,
+        probe_token::NUM_1,
+        probe_token::COMMA,
+        probe_token::KEY_B,
+        probe_token::COLON,
+        probe_token::BOOL_TRUE,
+        probe_token::RBRACE,
         2u32, // EOS
     ];
 
     // 1. Undrafted ground-truth reference run.
     let mut ref_sm = DecodeStateMachine::new(
         tiny_state_config(DecodeStepMode::SingleStepOverlap),
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, 2)))),
+        Some(GrammarState::json_probe(None, 64, 2).unwrap()),
     )
     .unwrap();
     for (pos, &tok) in target_seq.iter().enumerate() {
@@ -639,7 +652,7 @@ fn cr417_red_green_rollback_gate_bit_identical_across_every_acceptance_count_0_t
     for forced_acc in 0..=k_max {
         let mut sm = DecodeStateMachine::new(
             tiny_state_config(DecodeStepMode::HostSyncMtp { draft_len: k_max }),
-            Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, 2)))),
+            Some(GrammarState::json_probe(None, 64, 2).unwrap()),
         )
         .unwrap();
 
@@ -844,7 +857,7 @@ fn cr417_grammar_forbids_device_overlap_and_protects_scan_eos_rollback() {
     // 1. Active grammar MUST be refused under `DeviceCommitMtp` speculative overlap!
     let res = DecodeStateMachine::new(
         tiny_state_config(DecodeStepMode::DeviceCommitMtp { draft_len: 2 }),
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, 2)))),
+        Some(GrammarState::json_probe(None, 64, 2).unwrap()),
     );
     assert_eq!(
         res.unwrap_err(),
@@ -854,18 +867,18 @@ fn cr417_grammar_forbids_device_overlap_and_protects_scan_eos_rollback() {
     );
 
     // 2. EOS inside draft list MUST NEVER be tentatively consumed (llguidance `scan_eos` hazard).
-    let mut g = GrammarState::new(Box::new(StrictJsonGrammar::new(64, 2)));
+    let mut g = GrammarState::json_probe(None, 64, 2).unwrap();
     // Advance to the final step right before EOS (`{"a":1,"b":true}`).
     g.commit_tokens(&[
-        StrictJsonGrammar::LBRACE,
-        StrictJsonGrammar::KEY_A,
-        StrictJsonGrammar::COLON,
-        StrictJsonGrammar::NUM_1,
-        StrictJsonGrammar::COMMA,
-        StrictJsonGrammar::KEY_B,
-        StrictJsonGrammar::COLON,
-        StrictJsonGrammar::BOOL_TRUE,
-        StrictJsonGrammar::RBRACE,
+        probe_token::LBRACE,
+        probe_token::KEY_A,
+        probe_token::COLON,
+        probe_token::NUM_1,
+        probe_token::COMMA,
+        probe_token::KEY_B,
+        probe_token::COLON,
+        probe_token::BOOL_TRUE,
+        probe_token::RBRACE,
     ])
     .unwrap();
     assert_eq!(g.committed_len(), 9);
@@ -1729,7 +1742,7 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
     let prompt = [1u32, 4, 9];
     let eos = 2u32;
 
-    // 1. Undrafted Qwen4Exp (GDN + QSA + MoE + PLE + MTP) constrained to `StrictJsonGrammar`!
+    // 1. Undrafted Qwen4Exp (GDN + QSA + MoE + PLE + MTP) constrained to JSON Schema!
     let mut ref_sess = QwenDecodeSession::new(
         &ctx,
         &model,
@@ -1738,7 +1751,7 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
         DecodeStepMode::SingleStepOverlap,
         KvDType::Bf16,
         128,
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        Some(GrammarState::json_probe(None, 64, eos).unwrap()),
         true,
     )
     .unwrap();
@@ -1758,28 +1771,28 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
         )
         .unwrap();
 
-    // Must produce an exact 10-token valid StrictJsonGrammar sequence ending with EOS=2!
+    // Must produce an exact 10-token valid JSON Schema sequence ending with EOS=2!
     assert_eq!(ref_out.generated_tokens.len(), 10);
-    assert_eq!(ref_out.generated_tokens[0], StrictJsonGrammar::LBRACE);
-    assert_eq!(ref_out.generated_tokens[1], StrictJsonGrammar::KEY_A);
-    assert_eq!(ref_out.generated_tokens[2], StrictJsonGrammar::COLON);
+    assert_eq!(ref_out.generated_tokens[0], probe_token::LBRACE);
+    assert_eq!(ref_out.generated_tokens[1], probe_token::KEY_A);
+    assert_eq!(ref_out.generated_tokens[2], probe_token::COLON);
     assert!(matches!(
         ref_out.generated_tokens[3],
-        StrictJsonGrammar::NUM_1 | StrictJsonGrammar::NUM_2
+        probe_token::NUM_1 | probe_token::NUM_2
     ));
-    assert_eq!(ref_out.generated_tokens[4], StrictJsonGrammar::COMMA);
-    assert_eq!(ref_out.generated_tokens[5], StrictJsonGrammar::KEY_B);
-    assert_eq!(ref_out.generated_tokens[6], StrictJsonGrammar::COLON);
+    assert_eq!(ref_out.generated_tokens[4], probe_token::COMMA);
+    assert_eq!(ref_out.generated_tokens[5], probe_token::KEY_B);
+    assert_eq!(ref_out.generated_tokens[6], probe_token::COLON);
     assert!(matches!(
         ref_out.generated_tokens[7],
-        StrictJsonGrammar::BOOL_TRUE | StrictJsonGrammar::BOOL_FALSE
+        probe_token::BOOL_TRUE | probe_token::BOOL_FALSE
     ));
-    assert_eq!(ref_out.generated_tokens[8], StrictJsonGrammar::RBRACE);
+    assert_eq!(ref_out.generated_tokens[8], probe_token::RBRACE);
     assert_eq!(ref_out.generated_tokens[9], eos);
     assert!(ref_out.stopped_on_eos);
     assert!(ref_sess.session.decode.grammar.as_ref().unwrap().is_stopped());
 
-    // 2. Speculative MTP (`HostSyncMtp { draft_len: 4 }`) on Qwen4Exp + `StrictJsonGrammar`
+    // 2. Speculative MTP (`HostSyncMtp { draft_len: 4 }`) on Qwen4Exp + JSON Schema
     //    with adversarial drafts (including wrong values, forbidden tokens, AND EOS to stress
     //    `scan_eos` rollback safety + QSA pool invalidation at pos 4 and 8 + GDN/PLE replay!).
     let adversarial_drafts = vec![
@@ -1787,7 +1800,7 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
         vec![eos, 59, 60, 61], // rejected at pos 3 (NUM_1|NUM_2) -> bonus + rollback!
         vec![50, 51, 52, 53],  // overridden by ff_tokens `[COMMA, KEY_B, COLON]`!
         vec![eos, eos, 62, 63], // rejected at pos 7 (BOOL) + scan_eos guard!
-        vec![StrictJsonGrammar::RBRACE, eos, 42, 43], // final RBRACE + EOS!
+        vec![probe_token::RBRACE, eos, 42, 43], // final RBRACE + EOS!
     ];
     let mut mtp_sess = QwenDecodeSession::new(
         &ctx,
@@ -1797,7 +1810,7 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
         DecodeStepMode::HostSyncMtp { draft_len: 4 },
         KvDType::Bf16,
         128,
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        Some(GrammarState::json_probe(None, 64, eos).unwrap()),
         true,
     )
     .unwrap();
@@ -1841,7 +1854,7 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
         DecodeStepMode::HostSyncMtp { draft_len: 3 },
         KvDType::Bf16,
         128,
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        Some(GrammarState::json_probe(None, 64, eos).unwrap()),
         true,
     )
     .unwrap();
@@ -1864,7 +1877,7 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
         DecodeStepMode::SingleStepOverlap,
         KvDType::Bf16,
         128,
-        Some(GrammarState::new(Box::new(StrictJsonGrammar::new(64, eos)))),
+        Some(GrammarState::json_probe(None, 64, eos).unwrap()),
         true,
     )
     .unwrap();
@@ -4269,14 +4282,11 @@ fn cr417_cr421_mtp_speculative_decoder_weights_disable_rules_and_bit_exact_parit
         assert!(cmp.stats.total_drafts_proposed > 0);
     }
 
-    // 5. Bit-exact greedy parity on full hybrid Qwen4Exp (GDN + QSA + MoE + PLE + StrictJsonGrammar)!
+    // 5. Bit-exact greedy parity on full hybrid Qwen4Exp (GDN + QSA + MoE + PLE + JSON Schema)!
     let (engine_q4, model_q4) = load_tiny_model(QwenArch::Qwen4Exp, 902);
     let mut ctx_q4 = StepCtx::with_engine(Arc::clone(&engine_q4), 8 * 1024 * 1024).unwrap();
     let eos_id = (model_q4.config.vocab_size - 1) as u32;
-    let grammar = GrammarState::new(Box::new(StrictJsonGrammar::new(
-        model_q4.config.vocab_size,
-        eos_id,
-    )));
+    let grammar = GrammarState::json_probe(None, model_q4.config.vocab_size, eos_id).unwrap();
     let mut dec_q4 =
         MtpSpeculativeDecoder::with_synthetic_carry_fallback(2, MemoryRegime::HostPle).unwrap();
     let cmp_q4 = dec_q4
@@ -4299,7 +4309,7 @@ fn cr417_cr421_mtp_speculative_decoder_weights_disable_rules_and_bit_exact_parit
         cmp_q4.mtp_tokens, cmp_q4.baseline_tokens
     );
     assert_eq!(cmp_q4.mtp_tokens.len(), 10);
-    assert_eq!(cmp_q4.mtp_tokens[0], StrictJsonGrammar::LBRACE);
+    assert_eq!(cmp_q4.mtp_tokens[0], probe_token::LBRACE);
     assert_eq!(cmp_q4.mtp_tokens[9], eos_id);
 }
 
