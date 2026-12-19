@@ -345,6 +345,23 @@ async fn await_flight(
     }
 }
 
+/// Executes stage 1 (`t2i_brief`) when a native enhancer declares a two-stage T2I brief -> caption
+/// pipeline (e.g. Ideogram 4.6 Magic Prompt), rewriting `chat_req.user` with the expanded brief.
+pub(crate) async fn run_t2i_brief_stage(
+    backend: &VlmBackend,
+    brief_stage: Option<&::api::prompt_compiler::NativeBriefStage>,
+    chat_req: &mut ChatRequest,
+) -> Result<(), Error> {
+    let Some(stage) = brief_stage else {
+        return Ok(());
+    };
+    let mut brief_req = chat_req.clone();
+    brief_req.system = stage.system.clone();
+    let raw_brief = vlm::complete_chat(backend, brief_req).await?;
+    chat_req.user = ::api::prompt_compiler::format_brief_stage_followup(stage, &raw_brief)?;
+    Ok(())
+}
+
 async fn run_prep_task(
     coordinator: &Arc<EnhancePrep>,
     spec: PrepSpec,
@@ -660,6 +677,7 @@ async fn execute_prep_spec(
 
     let (
         backend,
+        t2i_brief,
         system,
         user,
         max_tokens,
@@ -680,6 +698,7 @@ async fn execute_prep_spec(
             (
                 spec.backend
                     .with_override(plan.target, plan.checkpoint, plan.loras),
+                plan.t2i_brief,
                 plan.system,
                 plan.user,
                 plan.max_tokens,
@@ -708,6 +727,7 @@ async fn execute_prep_spec(
             }
             (
                 spec.backend,
+                None,
                 spec.system,
                 effective_user,
                 max_tokens,
@@ -726,7 +746,7 @@ async fn execute_prep_spec(
         }
     };
 
-    let chat_req = ChatRequest {
+    let mut chat_req = ChatRequest {
         system,
         user,
         images: spec.images,
@@ -741,6 +761,7 @@ async fn execute_prep_spec(
         allow_rent,
         cancel,
     };
+    run_t2i_brief_stage(&backend, t2i_brief.as_ref(), &mut chat_req).await?;
 
     let raw_output = vlm::complete_chat(&backend, chat_req).await?;
     let unwrapped =

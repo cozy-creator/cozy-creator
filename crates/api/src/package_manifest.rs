@@ -565,6 +565,8 @@ pub struct NativeRewriterConfig {
     pub excluded_entrypoints: Vec<String>,
     #[serde(default)]
     pub mention_style: cozy_plugin_spec::NativeMentionStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t2i_brief_system: Option<String>,
     /// `None` inherits the compiled default system prompt; `Some("")` uses the checkpoint's embedded prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_t2i: Option<String>,
@@ -669,6 +671,7 @@ impl From<&cozy_plugin_spec::NativeRewriterSpec> for NativeRewriterConfig {
                 .map(|s| (*s).to_owned())
                 .collect(),
             mention_style: spec.mention_style,
+            t2i_brief_system: spec.t2i_brief_system.map(str::to_owned),
             system_t2i: match spec.system_t2i {
                 cozy_plugin_spec::NativeSystemPrompt::Default => None,
                 cozy_plugin_spec::NativeSystemPrompt::Static(s) => Some(s.to_owned()),

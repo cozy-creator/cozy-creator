@@ -229,6 +229,9 @@ pub struct NativeRewriterSpec {
     pub excluded_entrypoints: &'static [&'static str],
     /// Mention translation style used before applying `user_t2i` / `user_i2i`.
     pub mention_style: NativeMentionStyle,
+    /// Optional stage-1 T2I brief-expansion system prompt (e.g. Ideogram 4.6 Magic Prompt's
+    /// `text_to_image_brief` pass whose JSON brief feeds stage 2's `system_t2i` caption pass).
+    pub t2i_brief_system: Option<&'static str>,
     /// System prompt for text-only (no attached images) calls.
     pub system_t2i: NativeSystemPrompt,
     /// System prompt for image-conditioned calls.
@@ -275,6 +278,7 @@ impl NativeRewriterSpec {
         lora_slot: None,
         excluded_entrypoints: &[],
         mention_style: NativeMentionStyle::Uniform,
+        t2i_brief_system: None,
         system_t2i: NativeSystemPrompt::Default,
         system_i2i: NativeSystemPrompt::Default,
         user_t2i: NativeUserFormat::Default,
@@ -374,6 +378,9 @@ impl NativeRewriterSpec {
         }
         if self.mention_style != NativeMentionStyle::Uniform {
             rw.insert("mention_style".into(), json!(self.mention_style));
+        }
+        if let Some(s) = self.t2i_brief_system {
+            rw.insert("t2i_brief_system".into(), Value::String(s.to_owned()));
         }
         if let NativeSystemPrompt::Static(s) = self.system_t2i {
             rw.insert("system_t2i".into(), Value::String(s.to_owned()));
