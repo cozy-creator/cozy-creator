@@ -1956,15 +1956,16 @@ pub(super) fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs
     resolve_dirs_for_version(paths, home, env!("CARGO_PKG_VERSION"))
 }
 
-/// Like [`resolve_dirs`], targeting `version` (stripping `+...` build metadata) so engine
+/// Like [`resolve_dirs`], targeting `version` (normalized via `api::sidecars::sidecar_dir_version`
+/// so both `0.29.0-dev+g<sha>` and `0.29.0-rc.<N>+g<sha>` map to `v0.29.0-dev`) so engine
 /// upgrades stage pinned kernels directly into the candidate binary's versioned sidecar directory.
 pub(super) fn resolve_dirs_for_version(
     paths: &Paths,
     home: &Home,
     version: &str,
 ) -> io::Result<SidecarDirs> {
-    let pkg_version = version.split('+').next().unwrap_or(version);
-    let sidecars_dir = home.sidecars_versioned(pkg_version);
+    let pkg_version = ::api::sidecars::sidecar_dir_version(version);
+    let sidecars_dir = home.sidecars_versioned(&pkg_version);
     let legacy_user_bin = home.root().join("bin");
     let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);
     let primary_bin = paths.strassen_bin_dir();

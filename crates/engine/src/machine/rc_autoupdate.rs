@@ -1314,6 +1314,7 @@ fn sync_cozy_on_boot(
         &base_url,
         &rc_minor,
         &platform,
+        ::api::VERSION,
         &launch.path,
         paths,
         updates,
@@ -1359,11 +1360,32 @@ fn api_verify_error(e: ::api::error::Error) -> AutoUpdateError {
     AutoUpdateError::new(code, e.message.clone())
 }
 
+/// Whether pod-boot RC auto-update should replace `current` with `candidate`.
+/// - Already running `candidate` -> `false`.
+/// - Running an RC/dev build (`0.29.0-dev+g...`, `0.29.0-rc.18+g...`) -> only move strictly
+///   forward (`VersionMove::Up`), so a mid-swap `SHA256SUMS.old` or older RC never downgrades.
+/// - Running a plain stable baked image (`0.29.0`) that explicitly opted into RC auto-update ->
+///   move onto the RC channel unless served from `SHA256SUMS.old`.
+fn should_boot_update_cozy(
+    candidate: &str,
+    current: &str,
+    ordered_versions: &[String],
+    from_old_index: bool,
+) -> bool {
+    match ::api::prerelease::compare_rc_build(candidate, current, ordered_versions, from_old_index)
+    {
+        ::api::prerelease::VersionMove::Up => true,
+        ::api::prerelease::VersionMove::Stay => false,
+        ::api::prerelease::VersionMove::Down => !is_rc_version(current) && !from_old_index,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_cozy_on_boot_with<F, G, C, S>(
     base_url: &str,
     rc_minor: &str,
     platform: &str,
+    current_version: &str,
     launch_path: &Path,
     paths: &Paths,
     updates: &Updates,
@@ -1410,11 +1432,14 @@ where
         },
     )?;
     let sums_text = resolved.sums;
-    let Some(build) = ::api::prerelease::rc_build(&sums_text, "cozy", platform) else {
+    let all_builds = ::api::prerelease::rc_builds(&sums_text, "cozy", platform);
+    let Some(build) = all_builds.first().cloned() else {
         return Ok(None);
     };
     validate_safe_filename(&build.file)?;
-    if build.version == ::api::VERSION {
+    let ordered_versions: Vec<String> = all_builds.iter().map(|b| b.version.clone()).collect();
+    let from_old_index = resolved.index == ::api::prerelease::RC_SUMS_OLD;
+    if !should_boot_update_cozy(&build.version, current_version, &ordered_versions, from_old_index) {
         return Ok(None);
     }
     if let Ok(Some(local_sha)) = file_sha256(launch_path) {
@@ -2354,10 +2379,12 @@ mod tests {
         // Never runs on local machines, even on -dev or -rc versions.
         assert!(!should_autoupdate_on_boot(false, "0.29.0-dev+g12345678"));
         assert!(!should_autoupdate_on_boot(false, "0.29.0-rc.1"));
+        assert!(!should_autoupdate_on_boot(false, "0.29.0-rc.18+g12345678"));
 
         // Runs on rented pods on -dev or -rc versions automatically.
         assert!(should_autoupdate_on_boot(true, "0.29.0-dev+g12345678"));
         assert!(should_autoupdate_on_boot(true, "0.29.0-rc.1"));
+        assert!(should_autoupdate_on_boot(true, "0.29.0-rc.18+g12345678"));
         assert!(should_autoupdate_on_boot(true, "0.29.0+dev.g12345678"));
 
         // Stable production release does NOT auto-update (`cl-1380`: no dev/env opt-in).
@@ -2365,8 +2392,59 @@ mod tests {
 
         // Minor extraction for rc-<x.y.z>.
         assert_eq!(rc_minor_from_version("0.29.0-dev+g12345678").as_deref(), Some("0.29.0"));
+        assert_eq!(rc_minor_from_version("0.29.0-rc.18+g12345678").as_deref(), Some("0.29.0"));
         assert_eq!(rc_minor_from_version("0.29.3-rc.1").as_deref(), Some("0.29.0"));
         assert_eq!(rc_minor_from_version("0.29.0"), None);
+
+        // SemVer progression & downgrade guard for boot RC auto-updates.
+        let ordered = vec![
+            "0.29.0-rc.18+g22222222".to_owned(),
+            "0.29.0-rc.17+g11111111".to_owned(),
+            "0.29.0-dev+g00000000".to_owned(),
+        ];
+        assert!(should_boot_update_cozy(
+            "0.29.0-rc.18+g22222222",
+            "0.29.0-dev+g00000000",
+            &ordered,
+            false
+        ));
+        assert!(should_boot_update_cozy(
+            "0.29.0-rc.18+g22222222",
+            "0.29.0-rc.17+g11111111",
+            &ordered,
+            false
+        ));
+        assert!(!should_boot_update_cozy(
+            "0.29.0-rc.18+g22222222",
+            "0.29.0-rc.18+g22222222",
+            &ordered,
+            false
+        ));
+        assert!(!should_boot_update_cozy(
+            "0.29.0-rc.17+g11111111",
+            "0.29.0-rc.18+g22222222",
+            &ordered,
+            false
+        ));
+        assert!(!should_boot_update_cozy(
+            "0.29.0-dev+g00000000",
+            "0.29.0-rc.18+g22222222",
+            &ordered,
+            false
+        ));
+        // Opted-in stable baked image moves onto RC unless served from `.old`.
+        assert!(should_boot_update_cozy(
+            "0.29.0-rc.18+g22222222",
+            "0.29.0",
+            &ordered,
+            false
+        ));
+        assert!(!should_boot_update_cozy(
+            "0.29.0-rc.18+g22222222",
+            "0.29.0",
+            &ordered,
+            true
+        ));
     }
 
     #[test]
@@ -2818,6 +2896,7 @@ mod tests {
             base,
             "0.29.0",
             "linux/x86_64",
+            "0.29.0-dev+g00000000",
             &launch_path,
             &paths,
             &updates,
@@ -2841,6 +2920,7 @@ mod tests {
             base,
             "0.29.0",
             "linux/x86_64",
+            "0.29.0-dev+g00000000",
             &launch_path,
             &paths,
             &updates,
@@ -2859,6 +2939,7 @@ mod tests {
             base,
             "0.29.0",
             "linux/x86_64",
+            "0.29.0-dev+g00000000",
             &launch_path,
             &paths,
             &updates,
@@ -2881,6 +2962,7 @@ mod tests {
             base,
             "0.29.0",
             "linux/x86_64",
+            "0.29.0-dev+g00000000",
             &launch_path,
             &paths,
             &updates,
@@ -3025,7 +3107,7 @@ mod tests {
         fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), old_sm90).unwrap();
 
         let rc_base = "https://example.invalid/rc-0.29.0";
-        let candidate_version = "0.29.0-dev+gdeadbeef";
+        let candidate_version = "0.29.0-rc.18+gdeadbeef";
         let asset = format!("cozy-{candidate_version}-linux-x86_64");
         let sums = format!("{}  {asset}\n", sha256_bytes(candidate_cozy));
         let schema_hash: u64 = 0xabcd_ef01_2345_6789;
@@ -3081,6 +3163,7 @@ mod tests {
             rc_base,
             "0.29.0",
             "linux/x86_64",
+            "0.29.0-dev+g00000000",
             &launch_path,
             &paths,
             &updates,
@@ -3117,13 +3200,34 @@ mod tests {
             old_sm90
         );
 
-        // 2. Pinned kernel blob verified against sha256 + candidate ABI -> atomically swaps BOTH
+        // 2. Older RC candidate never downgrades a newer pod (`rc.19` skips `rc.18`).
+        let t_downgrade = setup_transport(Some(new_sm90));
+        let skipped = sync_cozy_on_boot_with(
+            rc_base,
+            "0.29.0",
+            "linux/x86_64",
+            "0.29.0-rc.19+g99999999",
+            &launch_path,
+            &paths,
+            &updates,
+            &t_downgrade,
+            |_, _, _, _| Ok("mock".into()),
+            |_, _, _, _| Ok("mock".into()),
+            |_| Ok(candidate_version.to_owned()),
+            |_, _| panic!("downgrade must never stage kernels"),
+        )
+        .expect("downgrade guard returns Ok(None)");
+        assert!(skipped.is_none());
+        assert!(t_downgrade.downloads().is_empty());
+
+        // 3. Pinned kernel blob verified against sha256 + candidate ABI -> atomically swaps BOTH
         //    `cozy` AND `libstrassen_kernels_sm90.so` under `pending.json` rollback protection!
         let t_ok = setup_transport(Some(new_sm90));
         let swapped = sync_cozy_on_boot_with(
             rc_base,
             "0.29.0",
             "linux/x86_64",
+            "0.29.0-rc.17+g11111111",
             &launch_path,
             &paths,
             &updates,

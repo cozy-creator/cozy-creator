@@ -31,9 +31,9 @@ pub struct Installed {
 pub struct RcRelease {
     /// Canonical RC version (`0.29.0` for `rc-0.29.0`).
     pub rc: String,
-    /// Full version reported by the binary (`0.29.0-dev+g1a2b3c4d`).
+    /// Full version reported by the binary (`0.29.0-rc.18+g1a2b3c4d` or `0.29.0-dev+g1a2b3c4d`).
     pub version: String,
-    /// Asset filename on the prerelease (`cozy-0.29.0-dev+g1a2b3c4d-linux-x86_64`).
+    /// Asset filename on the prerelease (`cozy-0.29.0-rc.18+g1a2b3c4d-linux-x86_64`).
     pub file: String,
     /// Lowercase 64-hex SHA-256 digest from `SHA256SUMS`.
     pub sha256: String,
@@ -1341,6 +1341,15 @@ mod tests {
         assert_eq!(open_rc("0.29.0-dev+gdeadbeef"), "0.29.0");
         assert_eq!(open_rc("0.29.0-dev"), "0.29.0");
         assert_eq!(open_rc("0.29.0-rc.1"), "0.29.0");
+        assert_eq!(open_rc("0.29.0-rc.18+gdeadbeef"), "0.29.0");
+
+        // SemVer ordering across legacy -dev, monotonic -rc.<N>, and final release.
+        assert!(newer("0.29.0-rc.18+g22222222", "0.29.0-dev+g11111111"));
+        assert!(newer("0.29.0-rc.18+g22222222", "0.29.0-rc.17+g11111111"));
+        assert!(newer("0.29.0-rc.10+g22222222", "0.29.0-rc.2+g11111111"));
+        assert!(!newer("0.29.0-rc.17+g11111111", "0.29.0-rc.18+g22222222"));
+        assert!(newer("0.29.0", "0.29.0-rc.18+g22222222"));
+        assert!(!newer("0.29.0-rc.18+g22222222", "0.29.0"));
     }
 
     #[test]
@@ -1418,6 +1427,22 @@ mod tests {
         let err =
             parse_rc_release("0.29.0", &traversal, "SHA256SUMS", "linux/x86_64").unwrap_err();
         assert_eq!(err.code, "invalid_asset_name");
+
+        let rc_sums = format!(
+            "{newest_sha}  cozy-0.29.0-rc.18+gdeadbeef-linux-x86_64\n\
+             {older_sha}  cozy-0.29.0-rc.17+g00000000-linux-x86_64\n"
+        );
+        let rc_parsed =
+            parse_rc_release("rc-0.29.0", &rc_sums, "SHA256SUMS", "linux/x86_64").unwrap();
+        assert_eq!(rc_parsed.version, "0.29.0-rc.18+gdeadbeef");
+        assert_eq!(rc_parsed.file, "cozy-0.29.0-rc.18+gdeadbeef-linux-x86_64");
+        assert_eq!(
+            rc_parsed.builds,
+            vec![
+                "0.29.0-rc.18+gdeadbeef".to_owned(),
+                "0.29.0-rc.17+g00000000".to_owned(),
+            ]
+        );
     }
 
     fn test_rt() -> tokio::runtime::Runtime {

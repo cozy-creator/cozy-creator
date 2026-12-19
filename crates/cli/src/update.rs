@@ -516,10 +516,14 @@ enum Move {
     Down,
 }
 
-/// What release `version` is to `current`: newer, or a release over a dev build (the RC's `0.26.0-dev+g<sha>`, a release's
-/// `+dev.g<sha>`) that doesn't sort below it, moves up; one that sorts below it moves down; anything else stays.
+/// What release `version` is to `current`: newer, or a release over a dev/RC prerelease build
+/// (`0.29.0-rc.18+g<sha>`, `0.29.0-dev+g<sha>`, `+dev.g<sha>`) that doesn't sort below it,
+/// moves up; one that sorts below it moves down; anything else stays.
 fn moves(version: &str, current: &str) -> Move {
-    let (Ok(version), Ok(current)) = (semver::Version::parse(version), semver::Version::parse(current)) else {
+    let (Ok(version), Ok(current)) = (
+        semver::Version::parse(version.trim_start_matches('v')),
+        semver::Version::parse(current.trim_start_matches('v')),
+    ) else {
         return Move::Stay;
     };
     match version.cmp_precedence(&current) {
@@ -531,10 +535,10 @@ fn moves(version: &str, current: &str) -> Move {
 }
 
 /// Whether rolling RC build `candidate` replaces `current`.
-/// Rolling RC builds share `X.Y.0-dev` and differ only by `+g<sha8>` build metadata:
-/// exact equality stays, an explicit `--rc <TAG>` always opts in, and an implicit `--rc`
-/// orders same-minor builds by their position in the signed `SHA256SUMS` (newest first) so
-/// a fallback to `SHA256SUMS.old` or an older entry never downgrades `current` (CL-9).
+/// Uses SemVer 2.0.0 precedence (`0.29.0-dev+g... < 0.29.0-rc.17+g... < 0.29.0-rc.18+g... < 0.29.0`)
+/// so monotonic `-rc.<N>+g<sha8>` builds order naturally and legacy `-dev+g<sha8>` installs upgrade
+/// smoothly; when two builds share identical SemVer precedence and differ only by `+g<sha8>` build
+/// metadata, falls back to signed `SHA256SUMS` position (newest first) + `.old` downgrade guard (CL-9).
 fn rc_moves(
     candidate: &str,
     current: &str,
@@ -548,26 +552,10 @@ fn rc_moves(
     if explicit_tag {
         return Move::Up;
     }
-    let (Ok(cand), Ok(curr)) = (
-        semver::Version::parse(candidate.trim_start_matches('v')),
-        semver::Version::parse(current.trim_start_matches('v')),
-    ) else {
-        return Move::Up;
-    };
-    match cand.cmp_precedence(&curr) {
-        std::cmp::Ordering::Less => Move::Down,
-        std::cmp::Ordering::Greater => Move::Up,
-        std::cmp::Ordering::Equal => {
-            let cand_pos = ordered_versions.iter().position(|v| v == candidate);
-            let curr_pos = ordered_versions.iter().position(|v| v == current);
-            match (cand_pos, curr_pos) {
-                (Some(ci), Some(ui)) if ci < ui => Move::Up,
-                (Some(ci), Some(ui)) if ci > ui => Move::Down,
-                (Some(_), Some(_)) => Move::Stay,
-                (_, None) if from_old_index => Move::Down,
-                _ => Move::Up,
-            }
-        }
+    match api::prerelease::compare_rc_build(candidate, current, ordered_versions, from_old_index) {
+        api::prerelease::VersionMove::Up => Move::Up,
+        api::prerelease::VersionMove::Stay => Move::Stay,
+        api::prerelease::VersionMove::Down => Move::Down,
     }
 }
 
@@ -732,9 +720,87 @@ mod tests {
     }
 
     #[test]
+    fn rc_moves_orders_monotonic_semver_rc_prereleases_and_upgrades_from_dev() {
+        let ordered = vec![
+            "0.29.0-rc.18+g22222222".to_owned(),
+            "0.29.0-rc.17+g11111111".to_owned(),
+            "0.29.0-dev+g00000000".to_owned(),
+        ];
+
+        // Legacy `-dev+g<sha>` smoothly upgrades to monotonic `-rc.<N>+g<sha>`.
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+g22222222", "0.29.0-dev+g00000000", false, &ordered, false),
+            Move::Up
+        );
+
+        // Monotonic SemVer RC progression (`rc.2 < rc.10 < rc.17 < rc.18`).
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+g22222222", "0.29.0-rc.17+g11111111", false, &ordered, false),
+            Move::Up
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.10+g22222222", "0.29.0-rc.2+g11111111", false, &ordered, false),
+            Move::Up
+        );
+
+        // Downgrades (`rc.18 -> rc.17`, `rc.18 -> dev`, `0.29.0 -> rc.18`) refuse implicitly
+        // and opt in only with an explicit `--rc <TAG>`.
+        assert_eq!(
+            rc_moves("0.29.0-rc.17+g11111111", "0.29.0-rc.18+g22222222", false, &ordered, false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.29.0-dev+g00000000", "0.29.0-rc.18+g22222222", false, &ordered, false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+g22222222", "0.29.0", false, &ordered, false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.17+g11111111", "0.29.0-rc.18+g22222222", true, &ordered, false),
+            Move::Up
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+g22222222", "0.29.0", true, &ordered, false),
+            Move::Up
+        );
+
+        // Exact match stays; upgrading from prior promoted release moves up.
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+g22222222", "0.29.0-rc.18+g22222222", false, &ordered, false),
+            Move::Stay
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+g22222222", "0.28.3", false, &ordered, false),
+            Move::Up
+        );
+
+        // Identical RC number with different commit hash falls back to index order / `.old` guard.
+        let same_rc = vec![
+            "0.29.0-rc.18+gbbbbbbbb".to_owned(),
+            "0.29.0-rc.18+gaaaaaaaa".to_owned(),
+        ];
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+gbbbbbbbb", "0.29.0-rc.18+gaaaaaaaa", false, &same_rc, false),
+            Move::Up
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+gaaaaaaaa", "0.29.0-rc.18+gbbbbbbbb", false, &same_rc, false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.29.0-rc.18+gaaaaaaaa", "0.29.0-rc.18+gcccccccc", false, &same_rc, true),
+            Move::Down
+        );
+    }
+
+    #[test]
     fn moves_upgrades_rc_build_to_promoted_release_and_blocks_downgrade() {
         assert_eq!(moves("0.29.0", "0.29.0-dev+g11111111"), Move::Up);
+        assert_eq!(moves("0.29.0", "0.29.0-rc.18+g11111111"), Move::Up);
         assert_eq!(moves("0.28.0", "0.29.0-dev+g11111111"), Move::Down);
+        assert_eq!(moves("0.28.0", "0.29.0-rc.18+g11111111"), Move::Down);
         assert_eq!(moves("0.29.0", "0.29.0"), Move::Stay);
     }
 

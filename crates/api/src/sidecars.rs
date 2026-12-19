@@ -530,15 +530,31 @@ pub fn resolve_dirs(home: &Home, installed_exe: Option<&Path>) -> io::Result<Sid
     resolve_dirs_for_version(home, installed_exe, env!("CARGO_PKG_VERSION"))
 }
 
-/// Like [`resolve_dirs`], targeting a specific `cozy` package version (`version`, build metadata
-/// after `+` stripped so `0.29.0-dev+g<sha>` maps to `v0.29.0-dev`).
+/// Normalizes a `cozy` binary version to its versioned `~/.cozy/sidecars/v<ver>/` directory key.
+///
+/// Strips `+...` build metadata (`0.29.0-dev+g<sha>` -> `0.29.0-dev`), and maps rolling RC
+/// SemVer prereleases (`0.29.0-rc.<N>+g<sha>` -> `0.29.0-dev`) onto the workspace's `-dev`
+/// sidecar directory so co-installed GPU kernels match `env!("CARGO_PKG_VERSION")` across
+/// `strassen-kernels`, `cozy-runtime`, `engine`, and `api` without duplicating kernel blobs per RC.
+pub fn sidecar_dir_version(version: &str) -> std::borrow::Cow<'_, str> {
+    let pkg_version = version.split('+').next().unwrap_or(version);
+    if crate::prerelease::is_rc_prerelease(pkg_version)
+        && let Some((base, _)) = pkg_version.split_once("-rc.")
+    {
+        return std::borrow::Cow::Owned(format!("{base}-dev"));
+    }
+    std::borrow::Cow::Borrowed(pkg_version)
+}
+
+/// Like [`resolve_dirs`], targeting a specific `cozy` package version (`version`, normalized via
+/// [`sidecar_dir_version`] so `0.29.0-dev+g<sha>` and `0.29.0-rc.18+g<sha>` both map to `v0.29.0-dev`).
 pub fn resolve_dirs_for_version(
     home: &Home,
     installed_exe: Option<&Path>,
     version: &str,
 ) -> io::Result<SidecarDirs> {
-    let pkg_version = version.split('+').next().unwrap_or(version);
-    let sidecars_dir = home.sidecars_versioned(pkg_version);
+    let pkg_version = sidecar_dir_version(version);
+    let sidecars_dir = home.sidecars_versioned(&pkg_version);
     let legacy_user_bin = home.root().join("bin");
     let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);
     let primary_bin = installed_exe.and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1090,5 +1106,15 @@ mod tests {
         assert_eq!(dirs.bin_dir, expected);
         assert_eq!(dirs.lib_dir, expected);
         assert!(expected.is_dir());
+
+        assert_eq!(sidecar_dir_version("0.29.0"), "0.29.0");
+        assert_eq!(sidecar_dir_version("0.29.0+dev.g12345678"), "0.29.0");
+        assert_eq!(sidecar_dir_version("0.29.0-dev+g12345678"), "0.29.0-dev");
+        assert_eq!(sidecar_dir_version("0.29.0-rc.18+g12345678"), "0.29.0-dev");
+        assert_eq!(sidecar_dir_version("0.29.0-rc.18"), "0.29.0-dev");
+
+        let rc_dirs =
+            resolve_dirs_for_version(&home, Some(&local_exe), "0.29.0-rc.18+g12345678").unwrap();
+        assert_eq!(rc_dirs.lib_dir, home.sidecars_versioned("0.29.0-dev"));
     }
 }

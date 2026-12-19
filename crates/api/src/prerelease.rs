@@ -153,10 +153,81 @@ pub fn rc_pures<'a>(sums: &'a str, distribution: &str) -> impl Iterator<Item = B
     })
 }
 
-/// Whether `version` is a dev build: the open RC's Runtime or TensorFS (`0.47.0.dev2260+g1a2b3c4d`) or cozy
-/// (`0.26.0-dev+g1a2b3c4d`), or one built from a release's commit (`0.45.0+dev.gb976b092`).
+/// Ordering outcome when comparing a candidate `cozy` version against a currently installed version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionMove {
+    /// Candidate is newer (or moves onto a promoted release over a dev/prerelease build).
+    Up,
+    /// Candidate is identical (or same release with no upgrade needed).
+    Stay,
+    /// Candidate is older than current.
+    Down,
+}
+
+/// Whether `version` is a SemVer RC prerelease (`0.29.0-rc.18`, `0.29.0-rc.18+g1a2b3c4d`).
+pub fn is_rc_prerelease(version: &str) -> bool {
+    let Ok(parsed) = semver::Version::parse(version.trim().trim_start_matches('v')) else {
+        return false;
+    };
+    let mut parts = parsed.pre.as_str().split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("rc"), Some(n), None)
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+/// Whether `version` is a dev or rolling RC build: the open RC's Runtime or TensorFS
+/// (`0.47.0.dev2260+g1a2b3c4d`), cozy (`0.29.0-dev+g1a2b3c4d` or `0.29.0-rc.18+g1a2b3c4d`),
+/// or one built from a release's commit (`0.45.0+dev.gb976b092`).
 pub fn dev(version: &str) -> bool {
-    version.contains("+dev.g") || version.contains("-dev") || version.parse::<pep440_rs::Version>().is_ok_and(|version| version.is_dev())
+    version.contains("+dev.g")
+        || version.contains("-dev")
+        || is_rc_prerelease(version)
+        || version
+            .parse::<pep440_rs::Version>()
+            .is_ok_and(|version| version.is_dev())
+}
+
+/// Compares a rolling RC `candidate` build against `current`, using SemVer 2.0.0 precedence first
+/// (`0.29.0-dev+g... < 0.29.0-rc.17+g... < 0.29.0-rc.18+g... < 0.29.0`) and falling back to
+/// newest-first `SHA256SUMS` index order (`ordered_versions`) + `SHA256SUMS.old` downgrade guard
+/// (`from_old_index`) when two builds share identical SemVer precedence and differ only by
+/// `+g<sha8>` build metadata.
+pub fn compare_rc_build(
+    candidate: &str,
+    current: &str,
+    ordered_versions: &[String],
+    from_old_index: bool,
+) -> VersionMove {
+    if candidate == current {
+        return VersionMove::Stay;
+    }
+    let (Ok(cand), Ok(curr)) = (
+        semver::Version::parse(candidate.trim().trim_start_matches('v')),
+        semver::Version::parse(current.trim().trim_start_matches('v')),
+    ) else {
+        return if from_old_index {
+            VersionMove::Down
+        } else {
+            VersionMove::Up
+        };
+    };
+    match cand.cmp_precedence(&curr) {
+        std::cmp::Ordering::Less => VersionMove::Down,
+        std::cmp::Ordering::Greater => VersionMove::Up,
+        std::cmp::Ordering::Equal => {
+            let cand_pos = ordered_versions.iter().position(|v| v == candidate);
+            let curr_pos = ordered_versions.iter().position(|v| v == current);
+            match (cand_pos, curr_pos) {
+                (Some(ci), Some(ui)) if ci < ui => VersionMove::Up,
+                (Some(ci), Some(ui)) if ci > ui => VersionMove::Down,
+                (Some(_), Some(_)) => VersionMove::Stay,
+                (_, None) if from_old_index => VersionMove::Down,
+                _ => VersionMove::Up,
+            }
+        }
+    }
 }
 
 /// Rolling RC checksum index asset names published by `rc-dev.yaml`.
@@ -275,8 +346,8 @@ pub fn rc_build_bundle_asset(file: &str) -> String {
     format!("{file}.sigstore.jsonl")
 }
 
-/// Extracts the commit hex prefix (`<sha8>`) from a rolling RC version (`0.29.0-dev+g1a2b3c4d`
-/// or `0.29.0+dev.g1a2b3c4d`).
+/// Extracts the commit hex prefix (`<sha8>`) from a rolling RC version (`0.29.0-rc.18+g1a2b3c4d`,
+/// `0.29.0-dev+g1a2b3c4d`, or `0.29.0+dev.g1a2b3c4d`).
 pub fn rc_build_commit_prefix(version: &str) -> Option<&str> {
     let hex = if let Some((_, rest)) = version.split_once("+dev.g") {
         rest
@@ -348,8 +419,9 @@ pub fn verify_rc_build(
     .map_err(|e| crate::error::Error::new(crate::error::Kind::Validation, e.code, e.message))
 }
 
-/// What a dev build is called in a line: the RC's Runtime or TensorFS by its version (`0.47.0.dev2260`), another by its commit
-/// (`b976b092` of `0.45.0+dev.gb976b092`, `1a2b3c4d` of the RC's cozy `0.26.0-dev+g1a2b3c4d`); a release as it is.
+/// What a dev or RC build is called in a line: the RC's Runtime, TensorFS, or SemVer RC cozy by its
+/// prerelease (`0.47.0.dev2260`, `0.29.0-rc.18`), a `-dev` / `+dev.g` build by its commit
+/// (`b976b092` of `0.45.0+dev.gb976b092`, `1a2b3c4d` of `0.26.0-dev+g1a2b3c4d`); a release as it is.
 pub fn shown(version: &str) -> &str {
     if let Some((_, commit)) = version.split_once("+dev.g") {
         return commit;
@@ -366,12 +438,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rc_build_commit_prefix_parses_dev_versions_and_rejects_missing() {
+    fn rc_build_commit_prefix_parses_dev_and_semver_rc_versions_and_rejects_missing() {
+        assert_eq!(rc_build_commit_prefix("0.29.0-rc.18+gdeadbeef"), Some("deadbeef"));
         assert_eq!(rc_build_commit_prefix("0.29.0-dev+gdeadbeef"), Some("deadbeef"));
         assert_eq!(rc_build_commit_prefix("0.29.0+dev.g1a2b3c4d"), Some("1a2b3c4d"));
+        assert_eq!(rc_build_commit_prefix("0.29.0-rc.18"), None);
         assert_eq!(rc_build_commit_prefix("0.29.0"), None);
         assert_eq!(rc_build_commit_prefix("0.29.0-dev+g123"), None);
         assert_eq!(rc_build_commit_prefix("0.29.0-dev+gzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn semver_rc_builds_are_recognized_as_dev_and_shown_concisely() {
+        assert!(is_rc_prerelease("0.29.0-rc.1"));
+        assert!(is_rc_prerelease("0.29.0-rc.18+gdeadbeef"));
+        assert!(is_rc_prerelease("v0.29.0-rc.18+gdeadbeef"));
+        assert!(!is_rc_prerelease("0.29.0-dev+gdeadbeef"));
+        assert!(!is_rc_prerelease("0.29.0"));
+        assert!(!is_rc_prerelease("0.29.0-beta.1"));
+        assert!(!is_rc_prerelease("0.29.0-rc.abc"));
+
+        assert!(dev("0.29.0-rc.18+gdeadbeef"));
+        assert!(dev("0.29.0-rc.1"));
+        assert!(dev("0.29.0-dev+gdeadbeef"));
+        assert!(dev("0.29.0+dev.g1a2b3c4d"));
+        assert!(!dev("0.29.0"));
+
+        assert_eq!(shown("0.29.0-rc.18+gdeadbeef"), "0.29.0-rc.18");
+        assert_eq!(shown("0.29.0-dev+gdeadbeef"), "deadbeef");
+        assert_eq!(shown("0.29.0+dev.g1a2b3c4d"), "1a2b3c4d");
+        assert_eq!(shown("0.29.0"), "0.29.0");
+    }
+
+    #[test]
+    fn compare_rc_build_orders_dev_rc_n_and_final_releases_by_semver() {
+        let ordered = vec![
+            "0.29.0-rc.18+g22222222".to_owned(),
+            "0.29.0-rc.17+g11111111".to_owned(),
+            "0.29.0-dev+g00000000".to_owned(),
+        ];
+        // Legacy `-dev+g<sha>` upgrades smoothly to `-rc.<N>+g<sha>`.
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+g22222222", "0.29.0-dev+g00000000", &ordered, false),
+            VersionMove::Up
+        );
+        // Monotonic numeric SemVer RC progression (`rc.2 < rc.10 < rc.17 < rc.18`).
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+g22222222", "0.29.0-rc.17+g11111111", &ordered, false),
+            VersionMove::Up
+        );
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.10+g22222222", "0.29.0-rc.2+g11111111", &ordered, false),
+            VersionMove::Up
+        );
+        // Downgrades are refused (`rc.18 -> rc.17`, `rc.18 -> dev`, `0.29.0 -> rc.18`).
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.17+g11111111", "0.29.0-rc.18+g22222222", &ordered, false),
+            VersionMove::Down
+        );
+        assert_eq!(
+            compare_rc_build("0.29.0-dev+g99999999", "0.29.0-rc.18+g22222222", &ordered, false),
+            VersionMove::Down
+        );
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+g22222222", "0.29.0", &ordered, false),
+            VersionMove::Down
+        );
+        // Final release over RC prerelease moves up; exact match stays.
+        assert_eq!(
+            compare_rc_build("0.29.0", "0.29.0-rc.18+g22222222", &ordered, false),
+            VersionMove::Up
+        );
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+g22222222", "0.29.0-rc.18+g22222222", &ordered, false),
+            VersionMove::Stay
+        );
+        // Same RC number with different commit hash falls back to index order / `.old` guard.
+        let same_rc = vec![
+            "0.29.0-rc.18+gbbbbbbbb".to_owned(),
+            "0.29.0-rc.18+gaaaaaaaa".to_owned(),
+        ];
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+gbbbbbbbb", "0.29.0-rc.18+gaaaaaaaa", &same_rc, false),
+            VersionMove::Up
+        );
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+gaaaaaaaa", "0.29.0-rc.18+gbbbbbbbb", &same_rc, false),
+            VersionMove::Down
+        );
+        assert_eq!(
+            compare_rc_build("0.29.0-rc.18+gaaaaaaaa", "0.29.0-rc.18+gcccccccc", &same_rc, true),
+            VersionMove::Down
+        );
+    }
+
+    #[test]
+    fn rc_builds_parses_semver_rc_and_legacy_dev_entries() {
+        let sha_new = "a".repeat(64);
+        let sha_old = "b".repeat(64);
+        let sums = format!(
+            "{sha_new}  cozy-0.29.0-rc.18+g22222222-linux-x86_64\n\
+             {sha_old}  cozy-0.29.0-dev+g11111111-linux-x86_64\n"
+        );
+        let builds = rc_builds(&sums, "cozy", "linux/x86_64");
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].version, "0.29.0-rc.18+g22222222");
+        assert_eq!(builds[0].file, "cozy-0.29.0-rc.18+g22222222-linux-x86_64");
+        assert_eq!(builds[1].version, "0.29.0-dev+g11111111");
     }
 
     #[cfg(any(feature = "hub", feature = "update"))]
