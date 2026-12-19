@@ -358,6 +358,13 @@ impl<'a> RunCtx<'a> {
         &mut self.step_ctx
     }
 
+    /// Consume this [`RunCtx`] and return its owned [`StepCtx`] so warm host runners can persist
+    /// the exact same [`strassen::ctx::ScratchArena`] virtual address across invocations.
+    #[inline]
+    pub fn into_step_ctx(self) -> StepCtx {
+        self.step_ctx
+    }
+
     /// Attach a cold/local owned [`ModelSession`] when running outside a warm host cache.
     pub fn set_local_session(&mut self, session: Box<dyn ModelSession>) {
         self.local_session = Some(session);

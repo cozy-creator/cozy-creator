@@ -1988,7 +1988,7 @@ impl BriaFibo2Transformer2DModel {
             }
             None => (0, 0),
         };
-        let geom_hash = self.compute_geometry_hash_ex(
+        let base_geom_hash = self.compute_geometry_hash_ex(
             ctx,
             b,
             num_image_tokens,
@@ -2001,6 +2001,44 @@ impl BriaFibo2Transformer2DModel {
             neg_text.is_some_and(|nt| nt.injection_bias.is_some()),
             neg_text.is_some(),
         );
+        // Mix persistent RoPE, AdaLN, zero_shift, and text-injection tensor VA fingerprints so
+        // warm StepGraphs can never replay freed GPU pointers across invocations.
+        let mut va_dims = vec![
+            (base_geom_hash & 0xffff_ffff) as usize,
+            (base_geom_hash >> 32) as usize,
+        ];
+        let push_va = |dst: &mut Vec<usize>, t: &Tensor| {
+            let fp = t.storage_va_fingerprint();
+            dst.push((fp & 0xffff_ffff) as usize);
+            dst.push((fp >> 32) as usize);
+        };
+        push_va(&mut va_dims, image_rope.cos());
+        push_va(&mut va_dims, image_rope.sin());
+        push_va(&mut va_dims, cond_joint_rope.cos());
+        push_va(&mut va_dims, cond_joint_rope.sin());
+        if let Some(nr) = neg_joint_rope {
+            push_va(&mut va_dims, nr.cos());
+            push_va(&mut va_dims, nr.sin());
+        }
+        push_va(&mut va_dims, adaln_noisy_clean);
+        push_va(&mut va_dims, zero_shift);
+        push_va(&mut va_dims, &cond_text.gist);
+        if let Some(b0) = cond_text.injection_bundles.first() {
+            push_va(&mut va_dims, b0);
+        }
+        if let Some(ref b_bias) = cond_text.injection_bias {
+            push_va(&mut va_dims, b_bias);
+        }
+        if let Some(nt) = neg_text {
+            push_va(&mut va_dims, &nt.gist);
+            if let Some(b0) = nt.injection_bundles.first() {
+                push_va(&mut va_dims, b0);
+            }
+            if let Some(ref nb_bias) = nt.injection_bias {
+                push_va(&mut va_dims, nb_bias);
+            }
+        }
+        let geom_hash = geometry_hash(&va_dims);
 
         let adaln_noisy = adaln_noisy_clean.narrow(0, 0, b)?;
         let adaln_clean = adaln_noisy_clean.narrow(0, b, b)?;

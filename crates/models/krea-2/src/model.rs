@@ -1524,9 +1524,21 @@ impl Krea2Transformer2DModel {
             .img_in_override
             .as_ref()
             .map_or(0, |ov| ov.adapter.mode_id());
+        let attn_fp = {
+            const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+            const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+            let repr = format!("{:?}", ctx.attn_policy());
+            let mut h = FNV_OFFSET;
+            for &b in repr.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        };
+        let lora_fp = ctx.loras().fingerprint();
         let arena_id = ctx.scratch().arena_id();
         let resolved_specs = cond.resolved_ref_specs();
-        let mut dims = Vec::with_capacity(32 + resolved_specs.len() * 7);
+        let mut dims = Vec::with_capacity(40 + resolved_specs.len() * 7);
         dims.extend_from_slice(&[
             (arena_id & 0xffff_ffff) as usize,
             (arena_id >> 32) as usize,
@@ -1544,7 +1556,10 @@ impl Krea2Transformer2DModel {
             ov_channels,
             ov_adapter,
             ctx.loras().len(),
-            ctx.loras().fingerprint() as usize,
+            (lora_fp & 0xffff_ffff) as usize,
+            (lora_fp >> 32) as usize,
+            (attn_fp & 0xffff_ffff) as usize,
+            (attn_fp >> 32) as usize,
             resolved_specs.len(),
         ]);
         for spec in &resolved_specs {
@@ -1561,7 +1576,10 @@ impl Krea2Transformer2DModel {
         }
         match cond.row_bias {
             Some(rb) => {
+                let fp = rb.storage_va_fingerprint();
                 dims.push(1);
+                dims.push((fp & 0xffff_ffff) as usize);
+                dims.push((fp >> 32) as usize);
                 dims.push(rb.ndim());
                 dims.extend_from_slice(rb.shape());
             }
@@ -1569,7 +1587,10 @@ impl Krea2Transformer2DModel {
         }
         match effective_neg_row_bias {
             Some(nrb) => {
+                let fp = nrb.storage_va_fingerprint();
                 dims.push(1);
+                dims.push((fp & 0xffff_ffff) as usize);
+                dims.push((fp >> 32) as usize);
                 dims.push(nrb.ndim());
                 dims.extend_from_slice(nrb.shape());
             }
@@ -1912,7 +1933,7 @@ impl Krea2Transformer2DModel {
             }
         }
 
-        let geom_hash = self.compute_geometry_hash(
+        let base_geom_hash = self.compute_geometry_hash(
             ctx,
             b,
             text_seq_len,
@@ -1923,6 +1944,28 @@ impl Krea2Transformer2DModel {
             cond,
             effective_neg_row_bias,
         );
+        // Mix persistent RoPE table VAs into the StepGraph geometry hash so a warm StepGraph can
+        // never replay freed RoPE pointers across invocations.
+        let rp_cos = rope_pos.cos().storage_va_fingerprint();
+        let rp_sin = rope_pos.sin().storage_va_fingerprint();
+        let (rn_cos, rn_sin) = effective_neg_rope.map_or((0u64, 0u64), |r| {
+            (
+                r.cos().storage_va_fingerprint(),
+                r.sin().storage_va_fingerprint(),
+            )
+        });
+        let geom_hash = geometry_hash(&[
+            (base_geom_hash & 0xffff_ffff) as usize,
+            (base_geom_hash >> 32) as usize,
+            (rp_cos & 0xffff_ffff) as usize,
+            (rp_cos >> 32) as usize,
+            (rp_sin & 0xffff_ffff) as usize,
+            (rp_sin >> 32) as usize,
+            (rn_cos & 0xffff_ffff) as usize,
+            (rn_cos >> 32) as usize,
+            (rn_sin & 0xffff_ffff) as usize,
+            (rn_sin >> 32) as usize,
+        ]);
         let dtype = latents.dtype();
 
         ctx.scope_mut(|s| {

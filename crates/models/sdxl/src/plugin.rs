@@ -2986,6 +2986,9 @@ impl SdxlPlugin {
                     .step_cache
                     .as_mut()
                     .expect("SDXL step_cache initialized above");
+                step_cache.ctx.replace_quant_policy(ctx.quant_policy().clone());
+                step_cache.ctx.replace_attn_policy(attn_policy.clone());
+                step_cache.ctx.set_cancel(Arc::clone(ctx.cancellation()));
                 step_cache.ctx.set_loras(Arc::clone(&active_loras));
                 step_cache.ctx.upload_f32_as_bf16_into(
                     &mut step_cache.state.prompt_embeds,

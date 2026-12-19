@@ -1302,14 +1302,24 @@ fn consume_upscale_inputs(inputs: MossUpscaleInputs) -> Result<NormalizedMossReq
 // Resident Warm Session (`MossImageSession: ModelSession`)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MossRopeCacheKey {
+    rows: usize,
+    cols: usize,
+    txt_tokens: usize,
+    f_offset: i64,
+}
+
 /// Resident warm MOSS-Image execution session cached by `PluginHost`.
 ///
-/// Field drop order is safety-critical: captured CUDA graphs, fixed-VA slots, reference KV cache,
-/// and VMM-backed transformer weights MUST drop strictly before `engine`.
+/// Field drop order is safety-critical: captured CUDA graphs, fixed-VA slots, cached RoPE tables,
+/// reference KV cache, and VMM-backed transformer weights MUST drop strictly before `engine`.
 pub struct MossImageSession {
     graph: StepGraph,
     graph_cache: GraphCache<()>,
     slots: SlotPool,
+    cond_rope_cache: Option<(MossRopeCacheKey, RopeTable)>,
+    uncond_rope_cache: Option<(MossRopeCacheKey, RopeTable)>,
     ref_kv: Option<MossRefKvCache>,
     ref_rope: Option<RopeTable>,
     ref_grids: Vec<(usize, usize)>,
@@ -1334,6 +1344,8 @@ impl MossImageSession {
             graph: StepGraph::new(use_graphs),
             graph_cache: GraphCache::new(8),
             slots: SlotPool::new(),
+            cond_rope_cache: None,
+            uncond_rope_cache: None,
             ref_kv: None,
             ref_rope: None,
             ref_grids: Vec::new(),
@@ -1354,7 +1366,7 @@ impl MossImageSession {
 
     fn clear_graphs(&mut self) {
         let _ = self.engine.sync_compute();
-        self.graph = StepGraph::new(self.use_graphs);
+        self.graph.clear_and_destroy(&self.engine);
         self.graph_cache.clear();
     }
 }
@@ -1372,16 +1384,18 @@ impl ModelSession for MossImageSession {
         let _ = self.engine.sync_compute();
         self.loras = loras;
         self.lora_epoch = self.lora_epoch.wrapping_add(1);
-        self.graph = StepGraph::new(self.use_graphs);
+        self.graph.clear_and_destroy(&self.engine);
         self.graph_cache.clear();
         Ok(())
     }
 
     fn release_scratch(&mut self) {
         let _ = self.engine.sync_compute();
-        self.graph = StepGraph::new(self.use_graphs);
+        self.graph.clear_and_destroy(&self.engine);
         self.graph_cache.clear();
         self.slots.clear();
+        self.cond_rope_cache = None;
+        self.uncond_rope_cache = None;
         self.ref_kv = None;
         self.ref_rope = None;
         self.ref_grids.clear();
@@ -1695,13 +1709,15 @@ impl MossImagePlugin {
         } else {
             Arc::clone(ctx.loras())
         };
-        let configured_step_ctx = StepCtx::with_engine(Arc::clone(&dit_engine), 64 * 1024 * 1024)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_loras(Arc::clone(&effective_loras))
-            .with_cancel(Arc::clone(ctx.cancellation()));
-        configured_step_ctx.begin_step();
-        *ctx.step_ctx_mut() = configured_step_ctx;
+        let cancel_tok = Arc::clone(ctx.cancellation());
+        {
+            let step_ctx = ctx.step_ctx_mut();
+            step_ctx.replace_quant_policy(quant_policy);
+            step_ctx.replace_attn_policy(attn_policy);
+            step_ctx.set_loras(Arc::clone(&effective_loras));
+            step_ctx.set_cancel(cancel_tok);
+            step_ctx.begin_step();
+        }
 
         // 5. Resolve shared/bound MossVae and encode any reference/control/start-frame images.
         let needs_vae_for_inputs =
@@ -1816,12 +1832,28 @@ impl MossImagePlugin {
                 })?;
             step_ctx.begin_step();
 
-            let cond_pos =
-                moss_joint_positions_with_offset(rows, cols, cond_txt_tokens, cond_f_offset);
-            let rope_cond = persist_rope(
-                step_ctx,
-                &build_moss_rope_table(step_ctx, &model_cfg, &cond_pos)?,
-            )?;
+            let mut rope_reallocated = false;
+            let cond_rope_key = MossRopeCacheKey {
+                rows,
+                cols,
+                txt_tokens: cond_txt_tokens,
+                f_offset: cond_f_offset,
+            };
+            let rope_cond = if let Some((cached_key, cached_rope)) = sess.cond_rope_cache.as_ref()
+                && cached_key == &cond_rope_key
+            {
+                cached_rope.clone()
+            } else {
+                let cond_pos =
+                    moss_joint_positions_with_offset(rows, cols, cond_txt_tokens, cond_f_offset);
+                let built = persist_rope(
+                    step_ctx,
+                    &build_moss_rope_table(step_ctx, &model_cfg, &cond_pos)?,
+                )?;
+                sess.cond_rope_cache = Some((cond_rope_key, built.clone()));
+                rope_reallocated = true;
+                built
+            };
             let rope_uncond = match uncond_txt_tokens {
                 Some(ut) if ut == cond_txt_tokens => Some(rope_cond.clone()),
                 Some(ut) => {
@@ -1830,12 +1862,27 @@ impl MossImagePlugin {
                     } else {
                         0
                     };
-                    let uncond_pos =
-                        moss_joint_positions_with_offset(rows, cols, ut, uncond_f_offset);
-                    Some(persist_rope(
-                        step_ctx,
-                        &build_moss_rope_table(step_ctx, &model_cfg, &uncond_pos)?,
-                    )?)
+                    let uncond_rope_key = MossRopeCacheKey {
+                        rows,
+                        cols,
+                        txt_tokens: ut,
+                        f_offset: uncond_f_offset,
+                    };
+                    if let Some((cached_key, cached_rope)) = sess.uncond_rope_cache.as_ref()
+                        && cached_key == &uncond_rope_key
+                    {
+                        Some(cached_rope.clone())
+                    } else {
+                        let uncond_pos =
+                            moss_joint_positions_with_offset(rows, cols, ut, uncond_f_offset);
+                        let built = persist_rope(
+                            step_ctx,
+                            &build_moss_rope_table(step_ctx, &model_cfg, &uncond_pos)?,
+                        )?;
+                        sess.uncond_rope_cache = Some((uncond_rope_key, built.clone()));
+                        rope_reallocated = true;
+                        Some(built)
+                    }
                 }
                 None => None,
             };
@@ -1851,6 +1898,7 @@ impl MossImagePlugin {
                 rope_uncond,
                 total_ref_tokens,
             )?;
+            any_reallocated |= rope_reallocated;
 
             if total_ref_tokens > 0 {
                 let need_new_kv = sess

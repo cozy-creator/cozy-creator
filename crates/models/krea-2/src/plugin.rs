@@ -32,7 +32,7 @@ use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
-use strassen::nn;
+use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::tensor::{DType, Layout, Tensor};
@@ -2158,15 +2158,25 @@ fn encode_krea2_conditioning(
 // Warm `ModelSession` + `ModelPlugin`
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Krea2RopeCacheKey {
+    text_seq: usize,
+    grid_h: usize,
+    grid_w: usize,
+    ref_spec_keys: Vec<(usize, usize, u32, u32, u32, bool, u32)>,
+}
+
 /// Warm GPU/CPU session for Krea 2 (Raw & Turbo).
 ///
-/// Field declaration order is safety-critical: `step_graph`, `graph_cache`, and `slots` MUST drop
-/// BEFORE `transformer`, `vae`, and `engine` so captured `CUgraphExec` objects are destroyed
-/// before any persistent buffer VAs or CUDA contexts are freed.
+/// Field declaration order is safety-critical: `step_graph`, `graph_cache`, `slots`, and cached
+/// RoPE tables MUST drop BEFORE `transformer`, `vae`, and `engine` so captured `CUgraphExec`
+/// objects are destroyed before any persistent buffer VAs or CUDA contexts are freed.
 pub struct Krea2Session {
     step_graph: StepGraph,
     graph_cache: GraphCache<()>,
     slots: SlotPool,
+    rope_pos_cache: Option<(Krea2RopeCacheKey, RopeTable)>,
+    rope_neg_cache: Option<(Krea2RopeCacheKey, RopeTable)>,
     transformer: Krea2Transformer2DModel,
     vae: Option<Arc<Krea2Vae>>,
     primary_sha256: String,
@@ -2192,6 +2202,8 @@ impl Krea2Session {
             step_graph: StepGraph::new(cuda_graphs),
             graph_cache: GraphCache::new(16),
             slots: SlotPool::new(),
+            rope_pos_cache: None,
+            rope_neg_cache: None,
             transformer,
             vae,
             primary_sha256: primary_sha256.into(),
@@ -2213,6 +2225,8 @@ impl Krea2Session {
     }
 
     fn invalidate_graphs(&mut self) {
+        let _ = self.engine.sync_compute();
+        self.step_graph.clear_and_destroy(&self.engine);
         self.step_graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
         self.graph_cache.clear();
     }
@@ -2264,6 +2278,8 @@ impl ModelSession for Krea2Session {
         let _ = self.engine.sync_compute();
         self.invalidate_graphs();
         self.slots.clear();
+        self.rope_pos_cache = None;
+        self.rope_neg_cache = None;
         self.engine.release_ephemeral_buffers();
     }
 
@@ -2501,14 +2517,15 @@ impl Krea2Plugin {
             None => None,
         };
 
-        // 3. Configure `ctx.step_ctx_mut()` for denoising.
-        let configured_step_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_loras(Arc::clone(&effective_loras))
-            .with_cancel(cancel_tok);
-        configured_step_ctx.begin_step();
-        *ctx.step_ctx_mut() = configured_step_ctx;
+        // 3. Configure `ctx.step_ctx_mut()` IN-PLACE so warm runs preserve exact ScratchArena VAs.
+        {
+            let step_ctx = ctx.step_ctx_mut();
+            step_ctx.replace_quant_policy(quant_policy);
+            step_ctx.replace_attn_policy(attn_policy);
+            step_ctx.set_loras(Arc::clone(&effective_loras));
+            step_ctx.set_cancel(cancel_tok);
+            step_ctx.begin_step();
+        }
 
         // 4. Schedule + optional img2img truncation.
         let full_sigmas = krea_params.schedule(stride)?;
@@ -2531,8 +2548,13 @@ impl Krea2Plugin {
             _ => None,
         };
 
-        // 5. Pre-fuse text & precompute 3D interleaved RoPE tables once.
-        let (fused_pos_tmp, fused_neg_tmp, rope_pos, rope_neg) = {
+        // 5. Pre-fuse text & reuse/precompute cached 3D interleaved RoPE tables once.
+        let ref_spec_keys: Vec<(usize, usize, u32, u32, u32, bool, u32)> = encoded_cond
+            .ref_specs
+            .iter()
+            .map(Krea2RefSpec::cache_key)
+            .collect();
+        let (fused_pos_tmp, fused_neg_tmp, rope_pos, rope_neg, ropes_changed) = {
             let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
             let sess = sess_opt
                 .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
@@ -2542,7 +2564,18 @@ impl Krea2Plugin {
                 Some(nt) => Some(sess.transformer.fuse_text(step_ctx, nt, None)?),
                 None => None,
             };
-            let rp = {
+            let mut r_changed = false;
+            let pos_rope_key = Krea2RopeCacheKey {
+                text_seq: pos_seq,
+                grid_h,
+                grid_w,
+                ref_spec_keys: ref_spec_keys.clone(),
+            };
+            let rp = if let Some((ck, cr)) = sess.rope_pos_cache.as_ref()
+                && ck == &pos_rope_key
+            {
+                cr.clone()
+            } else {
                 let r = build_krea2_rope_with_specs(
                     step_ctx,
                     &sess.transformer.config,
@@ -2551,23 +2584,42 @@ impl Krea2Plugin {
                     grid_w,
                     &encoded_cond.ref_specs,
                 )?;
-                persist_rope(step_ctx, &r)?
+                let persisted = persist_rope(step_ctx, &r)?;
+                sess.rope_pos_cache = Some((pos_rope_key, persisted.clone()));
+                r_changed = true;
+                persisted
             };
             let rn = match neg_pair.as_ref() {
+                Some((neg_seq, _)) if *neg_seq == pos_seq => Some(rp.clone()),
                 Some((neg_seq, _)) => {
-                    let r = build_krea2_rope_with_specs(
-                        step_ctx,
-                        &sess.transformer.config,
-                        *neg_seq,
+                    let neg_rope_key = Krea2RopeCacheKey {
+                        text_seq: *neg_seq,
                         grid_h,
                         grid_w,
-                        &encoded_cond.ref_specs,
-                    )?;
-                    Some(persist_rope(step_ctx, &r)?)
+                        ref_spec_keys,
+                    };
+                    if let Some((ck, cr)) = sess.rope_neg_cache.as_ref()
+                        && ck == &neg_rope_key
+                    {
+                        Some(cr.clone())
+                    } else {
+                        let r = build_krea2_rope_with_specs(
+                            step_ctx,
+                            &sess.transformer.config,
+                            *neg_seq,
+                            grid_h,
+                            grid_w,
+                            &encoded_cond.ref_specs,
+                        )?;
+                        let persisted = persist_rope(step_ctx, &r)?;
+                        sess.rope_neg_cache = Some((neg_rope_key, persisted.clone()));
+                        r_changed = true;
+                        Some(persisted)
+                    }
                 }
                 None => None,
             };
-            (fp, fn_opt, rp, rn)
+            (fp, fn_opt, rp, rn, r_changed)
         };
 
         // 6. Borrow persistent `SlotPool` & `GraphCache` from warm session.
@@ -2579,8 +2631,8 @@ impl Krea2Plugin {
             (std::mem::take(&mut sess.slots), sess.graph_cache.clone())
         };
 
-        let mut slots_changed = false;
-        slots_changed |= warm_slots
+        let mut slots_changed = ropes_changed;
+        slots_changed |= !warm_slots
             .allocate_or_reuse(
                 ctx.step_ctx(),
                 SLOT_LATENTS,
@@ -2588,7 +2640,7 @@ impl Krea2Plugin {
                 DType::Bf16,
             )?
             .1;
-        slots_changed |= warm_slots
+        slots_changed |= !warm_slots
             .allocate_or_reuse(
                 ctx.step_ctx(),
                 SLOT_V_COND,
@@ -2597,7 +2649,7 @@ impl Krea2Plugin {
             )?
             .1;
         if use_cfg {
-            slots_changed |= warm_slots
+            slots_changed |= !warm_slots
                 .allocate_or_reuse(
                     ctx.step_ctx(),
                     SLOT_V_UNCOND,
@@ -2606,7 +2658,7 @@ impl Krea2Plugin {
                 )?
                 .1;
         }
-        slots_changed |= warm_slots
+        slots_changed |= !warm_slots
             .allocate_or_reuse(
                 ctx.step_ctx(),
                 SLOT_FUSED_POS,
@@ -2615,12 +2667,12 @@ impl Krea2Plugin {
             )?
             .1;
         if let Some(ref fneg) = fused_neg_tmp {
-            slots_changed |= warm_slots
+            slots_changed |= !warm_slots
                 .allocate_or_reuse(ctx.step_ctx(), SLOT_FUSED_NEG, fneg.shape(), fneg.dtype())?
                 .1;
         }
         if let Some(ref cc) = encoded_cond.channel_control {
-            slots_changed |= warm_slots
+            slots_changed |= !warm_slots
                 .allocate_or_reuse(
                     ctx.step_ctx(),
                     SLOT_CHANNEL_CONTROL,
@@ -2630,7 +2682,7 @@ impl Krea2Plugin {
                 .1;
         }
         if let Some(ref rl) = encoded_cond.ref_latents {
-            slots_changed |= warm_slots
+            slots_changed |= !warm_slots
                 .allocate_or_reuse(ctx.step_ctx(), SLOT_REF_LATENTS, rl.shape(), rl.dtype())?
                 .1;
         }
@@ -2639,7 +2691,7 @@ impl Krea2Plugin {
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
         {
-            sess.step_graph = StepGraph::new(self.use_graphs && engine.is_cuda());
+            sess.invalidate_graphs();
         }
 
         // Copy step-invariant tensors into fixed-VA slots.

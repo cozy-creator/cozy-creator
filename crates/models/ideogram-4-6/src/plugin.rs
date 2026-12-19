@@ -28,7 +28,7 @@ use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey, RefSegmentMeta};
-use strassen::nn;
+use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::tensor::DType;
@@ -786,15 +786,24 @@ fn consume_image_inputs(
 // Warm ModelSession (Resident DiT + SlotPool + GraphCache + Shared Flux2Vae)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ideogram46RopeCacheKey {
+    num_text: usize,
+    ref_grids: Vec<(usize, usize)>,
+    grid_h: usize,
+    grid_w: usize,
+}
+
 /// Resident warm GPU/CPU session for Ideogram 4.6 dev.
 ///
-/// Field declaration order is safety-critical: GPU buffers (`slots`, `step_graph`, `transformer`,
-/// `shared_vae`) drop BEFORE `engine`.
+/// Field declaration order is safety-critical: GPU buffers (`slots`, `rope_cache`, `step_graph`,
+/// `transformer`, `shared_vae`) drop BEFORE `engine`.
 pub struct Ideogram46Session {
     pub transformer: Ideogram46Transformer,
     pub step_graph: StepGraph,
     pub graph_cache: GraphCache<()>,
     pub slots: SlotPool,
+    rope_cache: Option<(Ideogram46RopeCacheKey, RopeTable)>,
     pub shared_vae: Option<(Arc<Flux2Vae>, Option<Arc<Engine>>)>,
     pub vae_bn_stats: Ideogram46Flux2VaeBnStats,
     pub loras: Arc<LoraSet>,
@@ -816,6 +825,7 @@ impl Ideogram46Session {
             step_graph: StepGraph::new(cuda_graphs),
             graph_cache: GraphCache::new(16),
             slots: SlotPool::new(),
+            rope_cache: None,
             shared_vae: None,
             vae_bn_stats: Ideogram46Flux2VaeBnStats::none(),
             loras: LoraSet::empty_arc(),
@@ -897,15 +907,18 @@ impl ModelSession for Ideogram46Session {
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
+        let _ = self.engine.sync_compute();
         self.loras = loras;
         self.lora_epoch = self.lora_epoch.wrapping_add(1);
-        self.step_graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        self.step_graph.clear_and_destroy(&self.engine);
         Ok(())
     }
 
     fn release_scratch(&mut self) {
+        let _ = self.engine.sync_compute();
+        self.step_graph.clear_and_destroy(&self.engine);
         self.slots.clear();
-        self.step_graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        self.rope_cache = None;
         if let Some((_, Some(ref vae_engine))) = self.shared_vae {
             vae_engine.release_ephemeral_buffers();
         }
@@ -1182,22 +1195,16 @@ impl Ideogram46Plugin {
 
         // Allocate StepCtx with sized scratch matching Ideogram46Pipeline so CUDA Graph capture
         // never resizes scratch mid-loop.
-        let min_scratch = if engine.is_cuda() {
-            256 * 1024 * 1024
-        } else {
-            64 * 1024 * 1024
-        };
-        let scratch_bytes = ((total_seq * (dit_cfg.emb_dim * 8 + dit_cfg.intermediate_size * 3) * 2)
-            + 64 * 1024 * 1024)
-            .max(min_scratch);
+        let _ = total_seq;
         let cancel_tok = Arc::clone(ctx.cancellation());
-        let configured_step_ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_loras(Arc::clone(&effective_loras))
-            .with_cancel(cancel_tok);
-        configured_step_ctx.begin_step();
-        *ctx.step_ctx_mut() = configured_step_ctx;
+        {
+            let step_ctx = ctx.step_ctx_mut();
+            step_ctx.replace_quant_policy(quant_policy);
+            step_ctx.replace_attn_policy(attn_policy);
+            step_ctx.set_loras(Arc::clone(&effective_loras));
+            step_ctx.set_cancel(cancel_tok);
+            step_ctx.begin_step();
+        }
 
         // 5. Build V4_6_TURBO_12 logit-normal schedule & TimestepSchedule.
         let timesteps_f32 = v4_6_turbo_12_timesteps(
@@ -1310,9 +1317,24 @@ impl Ideogram46Plugin {
             )?;
             nn::copy_into(step_ctx, &fresh_cond, &mut cond_tokens_slot)?;
 
-            let positions = ideogram46_sequence_position_ids(num_text, &ref_grids, grid_h, grid_w);
-            let rope_scratch = build_ideogram46_mrope(step_ctx, &dit_cfg, &positions)?;
-            let rope = persist_rope(step_ctx, &rope_scratch)?;
+            let rope_key = Ideogram46RopeCacheKey {
+                num_text,
+                ref_grids: ref_grids.clone(),
+                grid_h,
+                grid_w,
+            };
+            let rope = if let Some((ck, cr)) = sess.rope_cache.as_ref()
+                && ck == &rope_key
+            {
+                cr.clone()
+            } else {
+                let positions =
+                    ideogram46_sequence_position_ids(num_text, &ref_grids, grid_h, grid_w);
+                let rope_scratch = build_ideogram46_mrope(step_ctx, &dit_cfg, &positions)?;
+                let persisted = persist_rope(step_ctx, &rope_scratch)?;
+                sess.rope_cache = Some((rope_key, persisted.clone()));
+                persisted
+            };
 
             let adaln_all = sess.transformer.precompute_adaln_inputs(
                 step_ctx,

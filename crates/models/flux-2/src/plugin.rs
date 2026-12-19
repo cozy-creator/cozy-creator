@@ -1147,6 +1147,15 @@ fn consume_upscale_inputs(
 // Resident Warm Session (`Flux2Session: ModelSession`)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Flux2RopeCacheKey {
+    width: u32,
+    height: u32,
+    txt_tokens: usize,
+    ref_grids: Vec<(u32, u32)>,
+    head_dim: usize,
+}
+
 /// Resident warm FLUX.2 execution session cached by `PluginHost`.
 ///
 /// Field drop order is safety-critical: GPU buffers, captured CUDA graphs, and VMM-backed
@@ -1155,6 +1164,7 @@ pub struct Flux2Session {
     graph: StepGraph,
     graph_cache: GraphCache<()>,
     slots: SlotPool,
+    rope_cache: Option<(Flux2RopeCacheKey, RopeTable)>,
     transformer: Flux2Transformer,
     shared_vae: Option<Arc<SharedFlux2VaeHandle>>,
     loras: Arc<LoraSet>,
@@ -1176,6 +1186,7 @@ impl Flux2Session {
             graph: StepGraph::new(use_graphs),
             graph_cache: GraphCache::new(8),
             slots: SlotPool::new(),
+            rope_cache: None,
             transformer,
             shared_vae,
             loras: LoraSet::empty_arc(),
@@ -1193,7 +1204,7 @@ impl Flux2Session {
 
     fn clear_graphs(&mut self) {
         let _ = self.engine.sync_compute();
-        self.graph = StepGraph::new(self.use_graphs);
+        self.graph.clear_and_destroy(&self.engine);
         self.graph_cache.clear();
     }
 }
@@ -1211,16 +1222,17 @@ impl ModelSession for Flux2Session {
         let _ = self.engine.sync_compute();
         self.loras = loras;
         self.lora_epoch = self.lora_epoch.wrapping_add(1);
-        self.graph = StepGraph::new(self.use_graphs);
+        self.graph.clear_and_destroy(&self.engine);
         self.graph_cache.clear();
         Ok(())
     }
 
     fn release_scratch(&mut self) {
         let _ = self.engine.sync_compute();
-        self.graph = StepGraph::new(self.use_graphs);
+        self.graph.clear_and_destroy(&self.engine);
         self.graph_cache.clear();
         self.slots.clear();
+        self.rope_cache = None;
         self.engine.release_ephemeral_buffers();
         if let Some(vae) = self.shared_vae.take() {
             vae.engine.release_ephemeral_buffers();
@@ -1542,13 +1554,15 @@ impl Flux2Plugin {
         } else {
             Arc::clone(ctx.loras())
         };
-        let configured_step_ctx = StepCtx::with_engine(Arc::clone(&dit_engine), 64 * 1024 * 1024)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_loras(Arc::clone(&effective_loras))
-            .with_cancel(Arc::clone(ctx.cancellation()));
-        configured_step_ctx.begin_step();
-        *ctx.step_ctx_mut() = configured_step_ctx;
+        let cancel_tok = Arc::clone(ctx.cancellation());
+        {
+            let step_ctx = ctx.step_ctx_mut();
+            step_ctx.replace_quant_policy(quant_policy);
+            step_ctx.replace_attn_policy(attn_policy);
+            step_ctx.set_loras(Arc::clone(&effective_loras));
+            step_ctx.set_cancel(cancel_tok);
+            step_ctx.begin_step();
+        }
 
         // 5. Encode reference images (+ optional upscale/img2img start latent) via shared Flux2Vae.
         let active_denoise = req.denoise.filter(|&d| d < 1.0);
@@ -1640,14 +1654,13 @@ impl Flux2Plugin {
             .map_or_else(Vec::new, |e| e.per_ref_grids.clone());
         let ref_tokens: usize = encoded_refs.as_ref().map_or(0, |e| e.total_tokens);
 
-        let rope = Self::build_rope_for_geometry(
-            ctx.step_ctx(),
-            eff_w,
-            eff_h,
+        let rope_key = Flux2RopeCacheKey {
+            width: eff_w,
+            height: eff_h,
             txt_tokens,
-            &ref_grids,
-            model_cfg.attention_head_dim as usize,
-        )?;
+            ref_grids: ref_grids.clone(),
+            head_dim: model_cfg.attention_head_dim as usize,
+        };
 
         let (layout, warm_slots, graph_cache) = {
             let (step_ctx, sess_opt) = ctx.step_ctx_and_session_mut();
@@ -1656,6 +1669,24 @@ impl Flux2Plugin {
                 .ok_or_else(|| {
                     ModelError::Execution("FLUX.2 requires Flux2Session attached".into())
                 })?;
+            let mut rope_reallocated = false;
+            let rope = if let Some((cached_key, cached_rope)) = sess.rope_cache.as_ref()
+                && cached_key == &rope_key
+            {
+                cached_rope.clone()
+            } else {
+                let built = Self::build_rope_for_geometry(
+                    step_ctx,
+                    eff_w,
+                    eff_h,
+                    txt_tokens,
+                    &ref_grids,
+                    model_cfg.attention_head_dim as usize,
+                )?;
+                sess.rope_cache = Some((rope_key, built.clone()));
+                rope_reallocated = true;
+                built
+            };
             let (layout, any_reallocated) = Flux2StepLayout::prepare(
                 &mut sess.slots,
                 step_ctx,
@@ -1666,7 +1697,7 @@ impl Flux2Plugin {
                 false,
                 rope,
             )?;
-            if any_reallocated {
+            if any_reallocated || rope_reallocated {
                 sess.clear_graphs();
             }
             if let Some(mut txt_slot) = sess.slots.get(SLOT_TEXT_EMBEDS).cloned() {

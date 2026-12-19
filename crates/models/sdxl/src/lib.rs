@@ -1709,6 +1709,41 @@ impl SdxlUnet {
         let ip_scale_fp = validated_ip
             .as_ref()
             .map_or(0u64, |(ip, _, _)| ip.scale.fingerprint());
+        let ip_tok_va = validated_ip
+            .as_ref()
+            .map_or(0u64, |(_, flat_tok, _)| flat_tok.storage_va_fingerprint());
+        let (res_mid_va, res_down0_va, res_down_last_va) = match residuals {
+            Some(r) => (
+                r.mid_block_res_sample.storage_va_fingerprint(),
+                r.down_block_res_samples
+                    .first()
+                    .map_or(0u64, Tensor::storage_va_fingerprint),
+                r.down_block_res_samples
+                    .last()
+                    .map_or(0u64, Tensor::storage_va_fingerprint),
+            ),
+            None => (0, 0, 0),
+        };
+        let state_cur_a_va = state.cur_a.storage_va_fingerprint();
+        let state_cur_b_va = state.cur_b.storage_va_fingerprint();
+        let state_emb_va = state.emb_silu.storage_va_fingerprint();
+        let state_txt_va = state.prompt_embeds.storage_va_fingerprint();
+        let state_skip0_va = state
+            .skips
+            .first()
+            .map_or(0u64, Tensor::storage_va_fingerprint);
+        let lora_fp = ctx.loras().fingerprint();
+        let attn_fp = {
+            const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+            const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+            let repr = format!("{:?}", ctx.attn_policy());
+            let mut h = FNV_OFFSET;
+            for &b in repr.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        };
         let geom = geometry_hash(&[
             b,
             h0,
@@ -1722,6 +1757,29 @@ impl SdxlUnet {
             ip_len_geom,
             (ip_scale_fp & 0xffff_ffff) as usize,
             (ip_scale_fp >> 32) as usize,
+            (ip_tok_va & 0xffff_ffff) as usize,
+            (ip_tok_va >> 32) as usize,
+            (res_mid_va & 0xffff_ffff) as usize,
+            (res_mid_va >> 32) as usize,
+            (res_down0_va & 0xffff_ffff) as usize,
+            (res_down0_va >> 32) as usize,
+            (res_down_last_va & 0xffff_ffff) as usize,
+            (res_down_last_va >> 32) as usize,
+            (state_cur_a_va & 0xffff_ffff) as usize,
+            (state_cur_a_va >> 32) as usize,
+            (state_cur_b_va & 0xffff_ffff) as usize,
+            (state_cur_b_va >> 32) as usize,
+            (state_emb_va & 0xffff_ffff) as usize,
+            (state_emb_va >> 32) as usize,
+            (state_txt_va & 0xffff_ffff) as usize,
+            (state_txt_va >> 32) as usize,
+            (state_skip0_va & 0xffff_ffff) as usize,
+            (state_skip0_va >> 32) as usize,
+            ctx.loras().len(),
+            (lora_fp & 0xffff_ffff) as usize,
+            (lora_fp >> 32) as usize,
+            (attn_fp & 0xffff_ffff) as usize,
+            (attn_fp >> 32) as usize,
             usize::from(hidiffusion.is_some()),
             usize::from(raunet.pool_down1),
             usize::from(raunet.stride4_down1),

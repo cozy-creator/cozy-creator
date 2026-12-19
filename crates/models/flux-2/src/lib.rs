@@ -1371,6 +1371,69 @@ pub fn gaussian_latent_bf16(seed: u64, elems: usize) -> Vec<u8> {
     f32_to_bf16_bytes(&vals)
 }
 
+fn flux2_attn_policy_fingerprint(ctx: &StepCtx) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let repr = format!("{:?}", ctx.attn_policy());
+    let mut h = FNV_OFFSET;
+    for &b in repr.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flux2_step_geometry_hash(
+    ctx: &StepCtx,
+    target_img_tokens: usize,
+    ref_tokens: usize,
+    txt_tokens: usize,
+    d: usize,
+    with_cfg: bool,
+    slot_epoch: u64,
+    rope: &RopeTable,
+    joint_hidden: &Tensor,
+    mod_img: &Tensor,
+    mod_txt: &Tensor,
+    mod_single: &Tensor,
+) -> u64 {
+    let lora_fp = ctx.loras().fingerprint();
+    let attn_fp = flux2_attn_policy_fingerprint(ctx);
+    let r_cos = rope.cos().storage_va_fingerprint();
+    let r_sin = rope.sin().storage_va_fingerprint();
+    let jh = joint_hidden.storage_va_fingerprint();
+    let mi = mod_img.storage_va_fingerprint();
+    let mt = mod_txt.storage_va_fingerprint();
+    let ms = mod_single.storage_va_fingerprint();
+    geometry_hash(&[
+        target_img_tokens,
+        ref_tokens,
+        txt_tokens,
+        d,
+        usize::from(with_cfg),
+        (slot_epoch & 0xffff_ffff) as usize,
+        (slot_epoch >> 32) as usize,
+        ctx.loras().len(),
+        (lora_fp & 0xffff_ffff) as usize,
+        (lora_fp >> 32) as usize,
+        (attn_fp & 0xffff_ffff) as usize,
+        (attn_fp >> 32) as usize,
+        (r_cos & 0xffff_ffff) as usize,
+        (r_cos >> 32) as usize,
+        (r_sin & 0xffff_ffff) as usize,
+        (r_sin >> 32) as usize,
+        (jh & 0xffff_ffff) as usize,
+        (jh >> 32) as usize,
+        (mi & 0xffff_ffff) as usize,
+        (mi >> 32) as usize,
+        (mt & 0xffff_ffff) as usize,
+        (mt >> 32) as usize,
+        (ms & 0xffff_ffff) as usize,
+        (ms >> 32) as usize,
+    ])
+}
+
 /// Complete executable FLUX.2 DiT on `strassen::v1` (runs identically on CPU & CUDA).
 #[derive(Debug)]
 pub struct Flux2Transformer {
@@ -1438,13 +1501,20 @@ impl Flux2Transformer {
         let ref_tokens = state.ref_tokens;
         let total_img_tokens = target_img_tokens + ref_tokens;
         let txt_tokens = state.txt_tokens;
-        let geom = geometry_hash(&[
+        let geom = flux2_step_geometry_hash(
+            ctx,
             target_img_tokens,
             ref_tokens,
             txt_tokens,
             d,
-            usize::from(state.pred_uncond.is_some()),
-        ]);
+            state.pred_uncond.is_some(),
+            0,
+            &state.rope,
+            &state.joint_hidden,
+            &state.mod_img,
+            &state.mod_txt,
+            &state.mod_single,
+        );
 
         if ref_tokens > 0 && state.ref_latents.is_none() {
             return Err(strassen::Error::Config(
@@ -1687,14 +1757,6 @@ impl Flux2Transformer {
         let ref_tokens = layout.ref_tokens;
         let total_img_tokens = target_img_tokens + ref_tokens;
         let txt_tokens = layout.txt_tokens;
-        let geom = geometry_hash(&[
-            target_img_tokens,
-            ref_tokens,
-            txt_tokens,
-            d,
-            usize::from(layout.with_cfg),
-        ]);
-
         let mut t_sin = require_slot(slots, SLOT_T_SIN)?;
         let mut g_sin = if layout.guidance_embeds {
             Some(require_slot(slots, SLOT_G_SIN)?)
@@ -1708,6 +1770,20 @@ impl Flux2Transformer {
         let mut joint_hidden = require_slot(slots, SLOT_JOINT_HIDDEN)?;
         let latent_x = require_slot(slots, SLOT_LATENT_X)?;
         let mut pred_out = require_slot(slots, SLOT_PRED_OUT)?;
+        let geom = flux2_step_geometry_hash(
+            ctx,
+            target_img_tokens,
+            ref_tokens,
+            txt_tokens,
+            d,
+            layout.with_cfg,
+            slots.epoch(),
+            &layout.rope,
+            &joint_hidden,
+            &mod_img,
+            &mod_txt,
+            &mod_single,
+        );
         let ref_latents = if ref_tokens > 0 {
             Some(require_slot(slots, SLOT_REF_LATENTS)?)
         } else {

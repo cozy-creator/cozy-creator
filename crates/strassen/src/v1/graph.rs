@@ -202,6 +202,8 @@ impl Drop for ReplayFreezeGuard {
 struct GraphEntry {
     geometry_hash: u64,
     scratch_gen: u64,
+    scratch_arena_id: u64,
+    scratch_base_ptr: u64,
     state: GraphState,
     cursor_start: usize,
     cursor_end: usize,
@@ -595,6 +597,20 @@ impl StepGraph {
             .map(|e| e.scratch_gen)
     }
 
+    /// Active [`ScratchArena::arena_id`] recorded for `(block_id, phase_id)`, if any.
+    pub fn scratch_arena_id_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
+        self.entries
+            .get(&(block_id, phase_id))
+            .map(|e| e.scratch_arena_id)
+    }
+
+    /// Active [`ScratchArena::base_device_ptr`] recorded for `(block_id, phase_id)`, if any.
+    pub fn scratch_base_ptr_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
+        self.entries
+            .get(&(block_id, phase_id))
+            .map(|e| e.scratch_base_ptr)
+    }
+
     /// Number of captured replay segments (`Graph` + `Eager`) recorded for `(block_id, phase_id)`.
     pub fn segment_count(&self, block_id: usize, phase_id: u16) -> Option<usize> {
         self.entries
@@ -631,6 +647,38 @@ impl StepGraph {
     #[inline]
     pub fn stats(&self) -> GraphStats {
         self.stats
+    }
+
+    fn destroy_entry_graph_slots(engine: &Engine, entry: &GraphEntry) {
+        let slots: Vec<usize> = entry
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
+                _ => None,
+            })
+            .collect();
+        if !slots.is_empty() {
+            engine.destroy_graph_slots(&slots);
+        }
+    }
+
+    /// Destroy all captured CUDA graph slots on `engine` and invalidate every entry cleanly so
+    /// GPU graph slots never leak across warm-session resets or LoRA hot-swaps.
+    pub fn clear_and_destroy(&mut self, engine: &Engine) {
+        let slots: Vec<usize> = self
+            .entries
+            .values()
+            .flat_map(|entry| entry.segments.iter())
+            .filter_map(|seg| match seg {
+                GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
+                _ => None,
+            })
+            .collect();
+        if !slots.is_empty() {
+            engine.destroy_graph_slots(&slots);
+        }
+        self.invalidate_all();
     }
 
     /// Invalidate every captured/warmed graph entry (e.g., after LoRA hot-swap or re-bake).
@@ -720,11 +768,18 @@ impl StepGraph {
 
         let slot = (key.block_id, key.phase_id);
         let current_scratch_gen = ctx.engine().graph_scratch_generation();
+        let cur_arena_id = ctx.scratch().arena_id();
+        let cur_base_ptr = ctx.sync_scratch_base_device_ptr();
         let invalidated = self.entries.get(&slot).is_some_and(|e| {
-            e.geometry_hash != key.geometry_hash || e.scratch_gen != current_scratch_gen
+            e.geometry_hash != key.geometry_hash
+                || e.scratch_gen != current_scratch_gen
+                || e.scratch_arena_id != cur_arena_id
+                || e.scratch_base_ptr != cur_base_ptr
         });
         if invalidated {
-            self.entries.remove(&slot);
+            if let Some(evicted) = self.entries.remove(&slot) {
+                Self::destroy_entry_graph_slots(ctx.engine(), &evicted);
+            }
             self.stats.invalidations += 1;
             crate::v1::telemetry::inc_graph_invalidation(1);
         }
@@ -737,11 +792,15 @@ impl StepGraph {
                 record(ctx)?;
                 let cursor_end = ctx.scratch().cursor();
                 let scratch_gen = ctx.engine().graph_scratch_generation();
+                let scratch_arena_id = ctx.scratch().arena_id();
+                let scratch_base_ptr = ctx.sync_scratch_base_device_ptr();
                 self.entries.insert(
                     slot,
                     GraphEntry {
                         geometry_hash: key.geometry_hash,
                         scratch_gen,
+                        scratch_arena_id,
+                        scratch_base_ptr,
                         state: GraphState::WarmedUp,
                         cursor_start,
                         cursor_end,
@@ -826,15 +885,28 @@ impl StepGraph {
                     Err(CaptureSegmentError::Fatal(err)) => return Err(err),
                 };
                 let post_scratch_gen = ctx.engine().graph_scratch_generation();
+                let post_base_ptr = ctx.sync_scratch_base_device_ptr();
                 let entry = self
                     .entries
                     .get_mut(&slot)
                     .expect("warmed-up StepGraph entry present after capture");
-                if post_scratch_gen != current_scratch_gen {
+                if post_scratch_gen != current_scratch_gen || post_base_ptr != cur_base_ptr {
                     // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch mid-capture,
-                    // so earlier captured segments may have baked now-freed VAs. Stay WarmedUp and
-                    // recapture cleanly on the next step at `post_scratch_gen`.
+                    // so earlier captured segments may have baked now-freed VAs. Destroy their
+                    // GPU graph slots, stay WarmedUp, and recapture cleanly on the next step.
+                    let stale_slots: Vec<usize> = segments
+                        .iter()
+                        .filter_map(|seg| match seg {
+                            GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
+                            _ => None,
+                        })
+                        .collect();
+                    if !stale_slots.is_empty() {
+                        ctx.engine().destroy_graph_slots(&stale_slots);
+                    }
                     entry.scratch_gen = post_scratch_gen;
+                    entry.scratch_arena_id = cur_arena_id;
+                    entry.scratch_base_ptr = post_base_ptr;
                     entry.state = GraphState::WarmedUp;
                     entry.cursor_start = cursor_start;
                     entry.cursor_end = cursor_end;
@@ -848,6 +920,8 @@ impl StepGraph {
                     .iter()
                     .any(|seg| matches!(seg, GraphSegment::Eager(_)));
                 entry.scratch_gen = post_scratch_gen;
+                entry.scratch_arena_id = cur_arena_id;
+                entry.scratch_base_ptr = post_base_ptr;
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
@@ -2144,5 +2218,145 @@ mod tests {
         assert!(!graph_begin.is_enabled());
         assert_eq!(graph_begin.stats().capture_fallbacks, 1);
         assert_eq!(graph_begin.stats().eager_runs, 1);
+    }
+
+    #[test]
+    fn step_graph_invalidates_on_new_step_ctx_arena_or_base_ptr_change() {
+        let engine = Engine::cpu(crate::kernels::SmArch::Sm89);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(7, 0, geometry_hash(&[1, 4096, 3072]));
+
+        let mut record_calls = 0usize;
+        let first_arena_id;
+        {
+            let mut ctx1 = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+            ctx1.scratch().set_base_device_ptr_for_test(0x7f00_0000_0000);
+            first_arena_id = ctx1.scratch().arena_id();
+
+            // Step 0: Warmup
+            ctx1.begin_step();
+            assert_eq!(
+                graph
+                    .run(&mut ctx1, key, |c| {
+                        record_calls += 1;
+                        c.scope(|s| {
+                            let _tmp = s.alloc([32, 32], DType::Bf16)?;
+                            Ok(())
+                        })
+                    })
+                    .unwrap(),
+                GraphRunOutcome::Warmup
+            );
+            // Step 1: Capture
+            ctx1.begin_step();
+            assert_eq!(
+                graph
+                    .run(&mut ctx1, key, |c| {
+                        assert!(c.is_capturing());
+                        record_calls += 1;
+                        c.scope(|s| {
+                            let _tmp = s.alloc([32, 32], DType::Bf16)?;
+                            Ok(())
+                        })
+                    })
+                    .unwrap(),
+                GraphRunOutcome::Captured
+            );
+            // Step 2: Reusing the SAME StepCtx replays cleanly without re-running `record`!
+            ctx1.begin_step();
+            assert_eq!(
+                graph
+                    .run(&mut ctx1, key, |_| {
+                        record_calls += 1;
+                        Ok(())
+                    })
+                    .unwrap(),
+                GraphRunOutcome::Replayed
+            );
+            assert_eq!(record_calls, 2);
+            assert_eq!(graph.scratch_arena_id_of(7, 0), Some(first_arena_id));
+            assert_eq!(graph.scratch_base_ptr_of(7, 0), Some(0x7f00_0000_0000));
+            assert_eq!(graph.stats().invalidations, 0);
+
+            // Simulate the SAME arena's backing CUDA VA moving: MUST invalidate & re-warm!
+            ctx1.scratch().set_base_device_ptr_for_test(0x7f00_1000_0000);
+            ctx1.begin_step();
+            assert_eq!(
+                graph
+                    .run(&mut ctx1, key, |c| {
+                        assert!(!c.is_capturing());
+                        record_calls += 1;
+                        Ok(())
+                    })
+                    .unwrap(),
+                GraphRunOutcome::Warmup
+            );
+            assert_eq!(record_calls, 3);
+            assert_eq!(graph.stats().invalidations, 1);
+            assert_eq!(graph.scratch_base_ptr_of(7, 0), Some(0x7f00_1000_0000));
+
+            // Re-capture on ctx1 before dropping ctx1!
+            ctx1.begin_step();
+            assert_eq!(
+                graph
+                    .run(&mut ctx1, key, |_| {
+                        record_calls += 1;
+                        Ok(())
+                    })
+                    .unwrap(),
+                GraphRunOutcome::Captured
+            );
+            assert_eq!(graph.state_of(7, 0), Some(GraphState::Captured));
+            // Drop ctx1 here (unmapping ScratchArena #1)!
+        }
+
+        // Warm Run 2 with a BRAND-NEW StepCtx #2 on the SAME Engine and SAME GraphKey
+        // (even if the OS/driver happened to return the EXACT SAME base VA!):
+        // MUST invalidate and re-warm instead of replaying stale ScratchArena #1 pointers!
+        let mut ctx2 = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        ctx2.scratch().set_base_device_ptr_for_test(0x7f00_1000_0000);
+        assert_ne!(ctx2.scratch().arena_id(), first_arena_id);
+
+        ctx2.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx2, key, |c| {
+                    assert!(
+                        !c.is_capturing(),
+                        "new StepCtx must invalidate and re-warm, never replay"
+                    );
+                    record_calls += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(record_calls, 5);
+        assert_eq!(graph.stats().invalidations, 2);
+        assert_eq!(graph.state_of(7, 0), Some(GraphState::WarmedUp));
+        assert_eq!(graph.scratch_arena_id_of(7, 0), Some(ctx2.scratch().arena_id()));
+
+        // Re-capture and replay cleanly on StepCtx #2!
+        ctx2.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx2, key, |_| {
+                    record_calls += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        ctx2.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx2, key, |_| {
+                    record_calls += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+        assert_eq!(record_calls, 6);
     }
 }

@@ -33,13 +33,18 @@ fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// Exact structural signature of one input or output tensor captured inside a graph.
+/// Exact structural + storage-VA signature of one input or output tensor captured inside a graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TensorSig {
     pub shape: DimVec,
     pub strides: DimVec,
     pub dtype: DType,
     pub byte_offset: usize,
+    /// Storage/VA identity fingerprint (`Tensor::storage_va_fingerprint()`, or `0` for symbolic
+    /// `from_contiguous` signatures without a live backing tensor). Prevents warm CUDA Graphs
+    /// from replaying freed persistent tensor pointers across requests.
+    #[serde(default)]
+    pub storage_fingerprint: u64,
 }
 
 impl TensorSig {
@@ -50,6 +55,7 @@ impl TensorSig {
             strides,
             dtype: tensor.dtype(),
             byte_offset,
+            storage_fingerprint: tensor.storage_va_fingerprint(),
         }
     }
 
@@ -61,6 +67,7 @@ impl TensorSig {
             strides,
             dtype,
             byte_offset,
+            storage_fingerprint: 0,
         })
     }
 }
@@ -157,6 +164,7 @@ impl GraphKey {
         for sig in &self.io_sigs {
             h = fnv_mix(h, &[sig.dtype as u8]);
             h = fnv_mix(h, &(sig.byte_offset as u64).to_le_bytes());
+            h = fnv_mix(h, &sig.storage_fingerprint.to_le_bytes());
             for &d in sig.shape.as_slice() {
                 h = fnv_mix(h, &(d as u64).to_le_bytes());
             }
@@ -763,5 +771,37 @@ mod tests {
         assert_eq!(st.active_slots, 2);
         assert_eq!(st.lru_evictions, 4);
         assert_eq!(retired.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn tensor_sig_distinguishes_distinct_persistent_allocations_with_same_shape() {
+        let ctx1 = crate::v1::ctx::StepCtx::new(64 * 1024);
+        let ctx2 = crate::v1::ctx::StepCtx::new(64 * 1024);
+        let a = ctx1.alloc_persistent([64, 128], DType::F32).unwrap();
+        let a_clone = a.clone();
+        let b_same_ctx = ctx1.alloc_persistent([64, 128], DType::F32).unwrap();
+        let b_other_ctx = ctx2.alloc_persistent([64, 128], DType::F32).unwrap();
+
+        let sig_a = TensorSig::from_tensor(&a, 0);
+        let sig_a_clone = TensorSig::from_tensor(&a_clone, 0);
+        let sig_b_same = TensorSig::from_tensor(&b_same_ctx, 0);
+        let sig_b_other = TensorSig::from_tensor(&b_other_ctx, 0);
+
+        assert_eq!(sig_a, sig_a_clone);
+        assert_ne!(sig_a.storage_fingerprint, 0);
+        assert_ne!(
+            sig_a, sig_b_same,
+            "fresh persistent tensor on same StepCtx must have distinct TensorSig"
+        );
+        assert_ne!(
+            sig_a, sig_b_other,
+            "fresh persistent tensor on different StepCtx must have distinct TensorSig"
+        );
+
+        let k_a = GraphKey::builder(0, 0).push_io_sig(sig_a).build();
+        let k_a2 = GraphKey::builder(0, 0).push_io_sig(sig_a_clone).build();
+        let k_b = GraphKey::builder(0, 0).push_io_sig(sig_b_other).build();
+        assert_eq!(k_a.fingerprint(), k_a2.fingerprint());
+        assert_ne!(k_a.fingerprint(), k_b.fingerprint());
     }
 }

@@ -972,7 +972,25 @@ impl Ideogram46Transformer {
             )));
         }
 
-        let geom_hash = self.compute_geometry_hash(ctx, b, cond_len, num_image_tokens);
+        let base_geom_hash = self.compute_geometry_hash(ctx, b, cond_len, num_image_tokens);
+        // Mix persistent RoPE, AdaLN, and zero_shift tensor VA fingerprints so a warm StepGraph
+        // can never replay freed GPU pointers across invocations.
+        let r_cos = rope.cos().storage_va_fingerprint();
+        let r_sin = rope.sin().storage_va_fingerprint();
+        let adaln_fp = adaln_input.storage_va_fingerprint();
+        let zero_fp = zero_shift.storage_va_fingerprint();
+        let geom_hash = geometry_hash(&[
+            (base_geom_hash & 0xffff_ffff) as usize,
+            (base_geom_hash >> 32) as usize,
+            (r_cos & 0xffff_ffff) as usize,
+            (r_cos >> 32) as usize,
+            (r_sin & 0xffff_ffff) as usize,
+            (r_sin >> 32) as usize,
+            (adaln_fp & 0xffff_ffff) as usize,
+            (adaln_fp >> 32) as usize,
+            (zero_fp & 0xffff_ffff) as usize,
+            (zero_fp >> 32) as usize,
+        ]);
 
         // 1. Pinned prologue (outside StepGraph capture): project image noise tokens, add
         //    precomputed output-image indicator embeddings, and concat `[cond_tokens | img_tokens]`.

@@ -3467,6 +3467,20 @@ impl Engine {
         }
     }
 
+    /// Return the live CUDA scratch slab base virtual address for `arena_id`, or `0` on
+    /// CPU/Metal or when no slab is currently allocated.
+    pub(crate) fn scratch_base_device_ptr(&self, #[allow(unused_variables)] arena_id: u64) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let slabs = cuda
+                .scratch_slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return slabs.get(&arena_id).map_or(0, |s| s.ptr());
+        }
+        0
+    }
+
     #[cfg(test)]
     pub(crate) fn scratch_slab_count(&self) -> usize {
         match &self.backend {
