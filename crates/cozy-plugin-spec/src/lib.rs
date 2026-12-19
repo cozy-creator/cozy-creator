@@ -26,9 +26,11 @@ pub use crate::output::{
     VideoArtifact,
 };
 pub use crate::spec::{
-    CanvasPolicy, DEFAULT_COZY_REQ, DefaultValue, EntrypointSpec, FieldConstraint, FieldType,
-    InputFieldSpec, ModelSpec, NativeRewriterSpec, PACKAGE_FORMAT, PromptingSpec, RetiredFieldSpec,
-    RuntimeKind, SlotKind, SlotSpec, entrypoint_spec,
+    CallSpec, CanvasPolicy, DEFAULT_COZY_REQ, DefaultValue, EntrypointSpec, EstimateSpec,
+    FieldConstraint, FieldType, FieldWire, InputFieldSpec, ModelSpec, NativeRewriterSpec,
+    PACKAGE_FORMAT, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec,
+    RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind,
+    SlotKind, SlotSpec, ToolDeclSpec, WeightsOutputSpec, entrypoint_spec,
 };
 pub use crate::traits::{__private, FlattenInputs, ModelInputs};
 pub use crate::types::{

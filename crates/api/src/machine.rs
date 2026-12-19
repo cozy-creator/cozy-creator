@@ -60,7 +60,7 @@ pub fn dev_source_file(name: &str) -> bool {
         return true;
     }
     if name.ends_with(".json") {
-        return ["crates/api/builtins/", "crates/tensorfs/converters/", "crates/tensorfs/families/",
+        return ["crates/tensorfs/converters/", "crates/tensorfs/families/",
             "crates/tensorfs/orders/", "crates/tensorfs/src/import/"].iter().any(|root| name.starts_with(root));
     }
     (name.starts_with("crates/") || name.starts_with("vendor/"))

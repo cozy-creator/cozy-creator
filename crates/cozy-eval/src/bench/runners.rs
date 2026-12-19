@@ -2465,29 +2465,18 @@ mod tests {
         ]
     }
 
-    fn load_builtin_entrypoint(builtins_dir: &Path, target: &str) -> Value {
+    fn load_builtin_entrypoint(target: &str) -> Value {
         let (pkg, ep_name) = target
             .split_once('/')
             .unwrap_or_else(|| panic!("target `{target}` missing `<pkg>/<entrypoint>`"));
-        let builtin_path = builtins_dir.join(format!("{pkg}.json"));
-        let raw = fs::read_to_string(&builtin_path).unwrap_or_else(|e| {
-            panic!(
-                "missing builtin schema {} for target `{target}`: {e}",
-                builtin_path.display()
-            )
+        let builtin = api::builtins::find(pkg).unwrap_or_else(|| {
+            panic!("api::builtins::find({pkg:?}) returned None for target `{target}`")
         });
-        let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
-            panic!("invalid JSON in {}: {e}", builtin_path.display())
-        });
-        assert!(
-            api::builtins::find(pkg).is_some(),
-            "api::builtins::find({pkg:?}) returned None for target `{target}`"
-        );
+        let doc = builtin.interface_value();
         api::interface::entrypoint(&doc, ep_name)
             .unwrap_or_else(|| {
                 panic!(
-                    "entrypoint `{ep_name}` not found in {} for target `{target}`",
-                    builtin_path.display()
+                    "entrypoint `{ep_name}` not found in builtin `{pkg}` for target `{target}`"
                 )
             })
             .clone()
@@ -2495,12 +2484,6 @@ mod tests {
 
     #[test]
     fn default_model_specs_and_payloads_match_api_builtin_schemas() {
-        let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../api/builtins");
-        assert!(
-            builtins_dir.is_dir(),
-            "expected crates/api/builtins at {}",
-            builtins_dir.display()
-        );
 
         let cases = synthetic_test_cases();
         let t2i_case = cases.iter().find(|c| c.id == "t2i").unwrap();
@@ -2542,7 +2525,7 @@ mod tests {
             }
 
             for target in targets {
-                let ep = load_builtin_entrypoint(&builtins_dir, target);
+                let ep = load_builtin_entrypoint(target);
                 let res_fields: Vec<&str> = ep["result"]["fields"]
                     .as_array()
                     .expect("result.fields")
@@ -2593,7 +2576,7 @@ mod tests {
 
             for case in &sample_cases {
                 let target = spec.cozy_target_for_case(case);
-                let ep = load_builtin_entrypoint(&builtins_dir, target);
+                let ep = load_builtin_entrypoint(target);
                 let req_fields_json = ep["request"]["fields"].as_array().expect("request.fields");
                 let allowed_fields: Vec<&str> = req_fields_json
                     .iter()

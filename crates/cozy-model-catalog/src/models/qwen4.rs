@@ -1,0 +1,202 @@
+//! Built-in model specification for `_/qwen4`.
+
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use serde_json::Value;
+
+use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.")]
+pub struct AskInput {
+    #[cozy(default = "", max_length = 1048576)]
+    pub prompt: String,
+    #[cozy(staged_media(image), default, max_items = 16)]
+    pub images: Vec<StagedMedia>,
+    #[cozy(staged_media(video), default, max_items = 16)]
+    pub videos: Vec<StagedMedia>,
+    #[cozy(default, max_length = 64, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":1048576,\"min_length\":1},\"name\":\"text\",\"type\":\"str\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
+    pub prompts: Vec<Value>,
+    #[cozy(default = "", max_length = 1048576)]
+    pub system: String,
+    #[cozy(default = false)]
+    pub thinking: bool,
+    #[cozy(default = 1024, range(1..=32768))]
+    pub max_tokens: i64,
+    #[cozy(default = 0.0, range(0.0..=2.0))]
+    pub temperature: f64,
+    #[cozy(default = 1.0, gt = 0.0, le = 1.0)]
+    pub top_p: f64,
+    #[cozy(ge = 0, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub top_k: Option<i64>,
+    #[cozy(default = 0, range(0..=9007199254740991), type_json = "\"int\"")]
+    pub seed: u64,
+    #[cozy(default = 0.0, range(-2.0..=2.0))]
+    pub presence_penalty: f64,
+    #[cozy(default, max_length = 32)]
+    pub stop: Vec<String>,
+    #[cozy(gt = 0.0, le = 30.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub fps: Option<f64>,
+    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub min_frames: Option<i64>,
+    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub max_frames: Option<i64>,
+    #[cozy(range(32..=4096), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub max_edge: Option<i64>,
+    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub video_end: Option<f64>,
+    #[cozy(type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
+    pub schema: Option<Value>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "caption", summary = "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.")]
+pub struct CaptionInput {
+    #[cozy(default = "", max_length = 1048576)]
+    pub prompt: String,
+    #[cozy(staged_media(image), default, max_items = 16)]
+    pub images: Vec<StagedMedia>,
+    #[cozy(staged_media(video), default, max_items = 16)]
+    pub videos: Vec<StagedMedia>,
+    #[cozy(default, max_length = 64, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":1048576,\"min_length\":1},\"name\":\"text\",\"type\":\"str\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
+    pub prompts: Vec<Value>,
+    #[cozy(default = "", max_length = 1048576)]
+    pub system: String,
+    #[cozy(default = false)]
+    pub thinking: bool,
+    #[cozy(default = 1024, range(1..=32768))]
+    pub max_tokens: i64,
+    #[cozy(default = 0.0, range(0.0..=2.0))]
+    pub temperature: f64,
+    #[cozy(default = 1.0, gt = 0.0, le = 1.0)]
+    pub top_p: f64,
+    #[cozy(default = 0, range(0..=9007199254740991), type_json = "\"int\"")]
+    pub seed: u64,
+    #[cozy(default = 0.0, range(-2.0..=2.0))]
+    pub presence_penalty: f64,
+    #[cozy(default, max_length = 32)]
+    pub stop: Vec<String>,
+    #[cozy(gt = 0.0, le = 30.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub fps: Option<f64>,
+    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub min_frames: Option<i64>,
+    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub max_frames: Option<i64>,
+    #[cozy(range(32..=4096), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub max_edge: Option<i64>,
+    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub video_end: Option<f64>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "write", summary = "Words on a canvas: what the instructions ask, about the pictures and videos they mention.")]
+pub struct WriteInput {
+    #[cozy(staged_media(image, video), default)]
+    pub instructions: PromptInput,
+    #[cozy(default = false, advanced)]
+    pub thinking: bool,
+    #[cozy(default = "", max_length = 1048576, advanced)]
+    pub system: String,
+    #[cozy(default = 1024, range(1..=32768), advanced)]
+    pub max_tokens: i64,
+    #[cozy(default = 0.7, range(0.0..=2.0), advanced)]
+    pub temperature: f64,
+    #[cozy(default = 0.8, gt = 0.0, le = 1.0, advanced)]
+    pub top_p: f64,
+    #[cozy(default = 1.5, range(-2.0..=2.0), advanced)]
+    pub presence_penalty: f64,
+    #[cozy(advanced)]
+    pub seed: Option<u64>,
+}
+
+const ASK_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "model",
+        kind: SlotKind::VisionEncoder,
+        required: true,
+        default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0"),
+        class: Some("VisionLM"),
+        phase: Some("decode"),
+        min_bits: Some(4),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const CAPTION_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "model",
+        kind: SlotKind::VisionEncoder,
+        required: true,
+        default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0"),
+        class: Some("VisionLM"),
+        phase: Some("decode"),
+        min_bits: Some(4),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const WRITE_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "model",
+        kind: SlotKind::VisionEncoder,
+        required: true,
+        default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0"),
+        class: Some("VisionLM"),
+        phase: Some("decode"),
+        min_bits: Some(4),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
+];
+
+const ENTRYPOINTS: &[EntrypointSpec] = &[
+    entrypoint_spec::<AskInput>(OutputKind::Text)
+        .with_slots(ASK_SLOTS)
+        .with_module("qwen4")
+        .with_memoize(true, &[])
+        .with_result_json(TEXTS_RESULT_JSON),
+    entrypoint_spec::<CaptionInput>(OutputKind::Text)
+        .with_slots(CAPTION_SLOTS)
+        .with_module("qwen4")
+        .with_memoize(true, &[])
+        .with_result_json(TEXTS_RESULT_JSON),
+    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
+        .with_slots(QUANTIZE_SOURCE_SLOTS)
+        .with_module("cozy_runtime.derive.recipes")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_result_json(MODEL_RESULT_JSON)
+        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    entrypoint_spec::<WriteInput>(OutputKind::Text)
+        .with_slots(WRITE_SLOTS)
+        .with_module("qwen4")
+        .with_memoize(true, &["seed"])
+        .with_tool("Write", "text")
+        .with_result_json(TEXT_RESULT_JSON),
+];
+
+/// Canonical specification for `_/qwen4`.
+pub const SPEC: ModelSpec = ModelSpec {
+    id: "_/qwen4",
+    aliases: &["_/qwen-4"],
+    release: "0.1.0",
+    revision: 2,
+    updated_at: "2026-12-18T00:00:00Z",
+    title: "Qwen4",
+    summary: "Qwen4: single-turn questions about text, images and videos with Qwen4-35B-A3B",
+    runtime: RuntimeKind::NativeLlm,
+    family: "llm",
+    application: "qwen4:app",
+    entrypoints: ENTRYPOINTS,
+    slots: ASK_SLOTS,
+    parallel_degrees: &[1],
+    canvas: None,
+    prompting: PromptingSpec::NONE,
+    prompting_profiles: &[],
+    recipes: &[],
+    retired_fields: &[],
+};

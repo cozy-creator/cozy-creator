@@ -45,12 +45,27 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Its App, `module:attribute` (legacy) or synthesized from `family` (`<family>:app`) / `module` (`wasm:app`).
+/// Its App, `module:attribute` (legacy) or resolved from canonical `cozy.package/1` `package` / `module`.
 pub fn application(document: &Value) -> Option<&str> {
-    document["application"]
+    if let Some(app) = document["application"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+    {
+        return Some(app);
+    }
+    if let Some(pkg) = document["package"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(builtin) = crate::builtins::find(pkg)
+    {
+        return Some(builtin.application);
+    }
+    if document.get("module").is_some_and(Value::is_object) {
+        return Some("wasm:app");
+    }
+    None
 }
 
 /// Every entrypoint/function it declares, in its order (reads `functions` in `cozy.package/1` or `entrypoints`).
@@ -234,9 +249,17 @@ pub(crate) fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de
     Option::<T>::deserialize(d).map(Option::unwrap_or_default)
 }
 
-/// Its invocable declaration (module, export, defaults, …); null when it declares none.
+/// Its invocable declaration (module, export, defaults, …), or the canonical `cozy.package/1`
+/// function object itself when flat `module`/`memoize` metadata is declared directly on it.
 pub fn invocable(entry: &Value) -> &Value {
-    &entry["invocable"]
+    let legacy = &entry["invocable"];
+    if legacy.is_object() {
+        legacy
+    } else if entry["module"].is_string() {
+        entry
+    } else {
+        legacy
+    }
 }
 
 /// Its Files parameter (`assets`), which a caller fills through `call(..., assets=...)`.
@@ -244,13 +267,15 @@ pub fn files_parameter(entry: &Value) -> Option<&str> {
     entry["assets"]["parameter"].as_str()
 }
 
-/// The module and export its invocable is called by.
+/// The module and export its callable is invoked by.
 pub fn callable(entry: &Value) -> Option<(&str, &str)> {
-    let invocable = invocable(entry);
-    Some((invocable["module"].as_str()?, invocable["export"].as_str()?))
+    let inv = invocable(entry);
+    let module = inv["module"].as_str()?;
+    let export = inv["export"].as_str().or_else(|| entry["name"].as_str())?;
+    Some((module, export))
 }
 
-/// Whether its invocable is memoized (`memoize=True`): its result is reusable for the same request.
+/// Whether its callable is memoized (`memoize=True`): its result is reusable for the same request.
 pub fn memoized(entry: &Value) -> bool {
     invocable(entry)["memoize"].as_bool() == Some(true)
 }

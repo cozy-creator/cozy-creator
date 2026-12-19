@@ -2306,13 +2306,6 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
 
 #[test]
 fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
-    let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../api/builtins");
-    assert!(
-        builtins_dir.is_dir(),
-        "expected crates/api/builtins at {}",
-        builtins_dir.display()
-    );
-
     let catalog = default_model_catalog();
     let image_suite = sample_image_suite();
     let video_suite = sample_video_suite();
@@ -2348,19 +2341,16 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
         let (pkg, ep_name) = spec.target.split_once('/').unwrap_or_else(|| {
             panic!("model `{}` target `{}` missing pkg/entrypoint", spec.name, spec.target)
         });
-        let builtin_path = builtins_dir.join(format!("{pkg}.json"));
-        let raw = std::fs::read_to_string(&builtin_path).unwrap_or_else(|e| {
+        let builtin = api::builtins::find(pkg).unwrap_or_else(|| {
             panic!(
-                "missing builtin schema {} for model `{}`: {e}",
-                builtin_path.display(),
+                "missing builtin schema `{pkg}` for model `{}`",
                 spec.name
             )
         });
-        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let doc = builtin.interface_value();
         let ep = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| {
             panic!(
-                "entrypoint `{ep_name}` not found in {} for model `{}`",
-                builtin_path.display(),
+                "entrypoint `{ep_name}` not found in builtin `{pkg}` for model `{}`",
                 spec.name
             )
         });

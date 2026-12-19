@@ -222,9 +222,13 @@ pub fn validate_package_interface_against_info(
                 .and_then(Value::as_array)
                 .is_some_and(|arr| !arr.is_empty())
             || func
-                .get("invocable")
-                .and_then(|inv| inv.get("module"))
+                .get("module")
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    func.get("invocable")
+                        .and_then(|inv| inv.get("module"))
+                        .and_then(Value::as_str)
+                })
                 .is_some_and(|m| m.starts_with("cozy_runtime.derive.") || m.ends_with(".lanes"));
         if is_weights_derive {
             continue;
@@ -2062,83 +2066,68 @@ mod tests {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
         }
 
-        // Load EVERY real built-in manifest file directly from `crates/api/builtins/*.json`
-        // (including `rmbg-3.json` which shares `family: "fibo-2"` and `orbit.json` which shares
+        // Load EVERY real built-in manifest projected from `cozy_model_catalog::CATALOG`
+        // (including `rmbg-3` which shares `family: "fibo-2"` and `orbit` which shares
         // `family: "minimax-h3"`!) and prove `validate_package_interface` succeeds on 100% of
         // non-LLM manifests (only pure LLM packages served by `cozy-llama` have `family: "llm"`).
-        let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crates/")
-            .join("api")
-            .join("builtins");
-        let mut validated_files: Vec<String> = Vec::new();
-        let mut skipped_llm_files: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&builtins_dir).expect("read crates/api/builtins") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
-            let raw = std::fs::read_to_string(&path).expect("read builtin manifest json");
-            let doc: Value = serde_json::from_str(&raw).expect("parse builtin manifest json");
+        let mut validated_pkgs: Vec<String> = Vec::new();
+        let mut skipped_llm_pkgs: Vec<String> = Vec::new();
+        for builtin in api::builtins::all() {
+            let pkg_name = builtin.shown();
+            let doc = builtin.interface_value();
             let Some(family) = doc.get("family").and_then(Value::as_str) else {
-                panic!("builtin manifest {file_name} is missing a top-level `family` string");
+                panic!("builtin manifest {pkg_name} is missing a top-level `family` string");
             };
             if family == "llm" {
-                skipped_llm_files.push(file_name);
+                skipped_llm_pkgs.push(pkg_name);
                 continue;
             }
             let app = reg.get(family).unwrap_or_else(|| {
                 panic!(
-                    "builtin manifest {file_name} declares non-LLM family `{family}` which is NOT registered in AppRegistry::default_builtin()"
+                    "builtin manifest {pkg_name} declares non-LLM family `{family}` which is NOT registered in AppRegistry::default_builtin()"
                 )
             });
             app.validate_package_interface(&doc).unwrap_or_else(|e| {
                 panic!(
-                    "builtin manifest {} (family `{family}`) failed Load-time validation: {e}",
-                    path.display()
+                    "builtin manifest {pkg_name} (family `{family}`) failed Load-time validation: {e}"
                 )
             });
-            validated_files.push(file_name);
+            validated_pkgs.push(pkg_name);
         }
-        validated_files.sort();
-        skipped_llm_files.sort();
+        validated_pkgs.sort();
+        skipped_llm_pkgs.sort();
         assert!(
-            !skipped_llm_files.is_empty(),
+            !skipped_llm_pkgs.is_empty(),
             "expected pure LLM builtin manifests (`family: \"llm\"`) to be present"
         );
         for required in [
-            "anima.json",
-            "birefnet.json",
-            "face-identity.json",
-            "fibo-2.json",
-            "flux-2.json",
-            "flux.3-klein.json",
-            "hidream-o1.json",
-            "hunyuan-image-3.json",
-            "hy-nomas.json",
-            "ideogram-4-6.json",
-            "kandinsky-6.json",
-            "krea-2.json",
-            "ltx-2.5.json",
-            "minimax-h3-image.json",
-            "minimax-h3.json",
-            "moss-image.json",
-            "orbit.json",
-            "p-h3-image.json",
-            "qwen-image-2.json",
-            "relayvsr.json",
-            "rmbg-3.json",
-            "sdxl.json",
-            "upscale-models.json",
+            "anima",
+            "birefnet",
+            "face-identity",
+            "fibo-2",
+            "flux-2",
+            "flux.3-klein",
+            "hidream-o1",
+            "hunyuan-image-3",
+            "hy-nomas",
+            "ideogram-4-6",
+            "kandinsky-6",
+            "krea-2",
+            "ltx-2.5",
+            "minimax-h3-image",
+            "minimax-h3",
+            "moss-image",
+            "orbit",
+            "p-h3-image",
+            "qwen-image-2",
+            "relayvsr",
+            "rmbg-3",
+            "sdxl",
+            "upscale-models",
         ] {
             assert!(
-                validated_files.iter().any(|f| f == required),
-                "expected builtin manifest {required} to be validated; saw {validated_files:?}"
+                validated_pkgs.iter().any(|p| p == required),
+                "expected builtin manifest {required} to be validated; saw {validated_pkgs:?}"
             );
         }
     }

@@ -528,10 +528,21 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
     let name = &f.name;
     let doc = &f.doc;
     let aliases: Vec<&str> = f.args.aliases.iter().map(|(a, _)| a.as_str()).collect();
-    let required = !f.classified.is_option && f.args.default.is_none();
+    let required = !f.classified.is_option && f.args.default.is_none() && !f.args.omissible;
+    let wire_tok = if f.args.omissible {
+        quote! { #crate_path::FieldWire::Omissible }
+    } else if required {
+        quote! { #crate_path::FieldWire::Required }
+    } else {
+        quote! { #crate_path::FieldWire::Optional }
+    };
 
     let field_ty = emit_field_type(f, crate_path);
-    let default_val = emit_default_value(f, crate_path);
+    let default_val = if f.args.omissible {
+        quote! { ::core::option::Option::None }
+    } else {
+        emit_default_value(f, crate_path)
+    };
 
     let mut constraints = Vec::new();
     if let Some(RangeSpec { min, max, .. }) = f.args.range {
@@ -548,6 +559,38 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
                 #crate_path::FieldConstraint::RangeI64 { min: #min_i, max: #max_i }
             });
         }
+    }
+    if let Some((bound, _)) = f.args.gt {
+        let v = bound.as_f64();
+        constraints.push(quote! { #crate_path::FieldConstraint::GtF64(#v) });
+    }
+    if let Some((bound, _)) = f.args.ge {
+        if f.classified.is_float() {
+            let v = bound.as_f64();
+            constraints.push(quote! { #crate_path::FieldConstraint::GeF64(#v) });
+        } else if let Some(v) = bound.as_i64() {
+            constraints.push(quote! { #crate_path::FieldConstraint::GeI64(#v) });
+        } else {
+            let v = bound.as_f64();
+            constraints.push(quote! { #crate_path::FieldConstraint::GeF64(#v) });
+        }
+    }
+    if let Some((bound, _)) = f.args.le {
+        if f.classified.is_float() {
+            let v = bound.as_f64();
+            constraints.push(quote! { #crate_path::FieldConstraint::LeF64(#v) });
+        } else if let Some(v) = bound.as_i64() {
+            constraints.push(quote! { #crate_path::FieldConstraint::LeI64(#v) });
+        } else {
+            let v = bound.as_f64();
+            constraints.push(quote! { #crate_path::FieldConstraint::LeF64(#v) });
+        }
+    }
+    if let Some((n, _)) = f.args.min_length {
+        constraints.push(quote! { #crate_path::FieldConstraint::MinLength(#n) });
+    }
+    if let Some((n, _)) = f.args.max_length {
+        constraints.push(quote! { #crate_path::FieldConstraint::MaxItems(#n) });
     }
     if let Some(choices) = &f.args.choices {
         match choices {
@@ -583,6 +626,17 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
         });
     }
 
+    let advanced = f.args.advanced;
+    let hidden = f.args.hidden;
+    let type_json = match &f.args.type_json {
+        Some(s) => quote! { ::core::option::Option::Some(#s) },
+        None => quote! { ::core::option::Option::None },
+    };
+    let extra_json = match &f.args.extra_json {
+        Some(s) => quote! { ::core::option::Option::Some(#s) },
+        None => quote! { ::core::option::Option::None },
+    };
+
     quote! {
         #crate_path::InputFieldSpec {
             name: #name,
@@ -590,8 +644,13 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
             doc: #doc,
             ty: #field_ty,
             required: #required,
+            wire: #wire_tok,
             default: #default_val,
             constraints: &[ #( #constraints ),* ],
+            advanced: #advanced,
+            hidden: #hidden,
+            type_json: #type_json,
+            extra_json: #extra_json,
         }
     }
 }
@@ -847,6 +906,12 @@ fn emit_missing_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
         Some((DefaultSpec::Implicit, _)) => quote! { ::core::default::Default::default() },
         Some((DefaultSpec::Expr(expr), _)) => {
             let is_str_lit = matches!(expr, Expr::Lit(el) if matches!(el.lit, Lit::Str(_)));
+            let is_int_lit = matches!(expr, Expr::Lit(el) if matches!(el.lit, Lit::Int(_)))
+                || matches!(
+                    expr,
+                    Expr::Unary(u) if matches!(u.op, UnOp::Neg(_))
+                        && matches!(u.expr.as_ref(), Expr::Lit(el) if matches!(el.lit, Lit::Int(_)))
+                );
             let is_num_or_bool_lit = matches!(
                 expr,
                 Expr::Lit(el) if matches!(el.lit, Lit::Bool(_) | Lit::Int(_) | Lit::Float(_))
@@ -859,6 +924,10 @@ fn emit_missing_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
             if f.classified.is_option {
                 if is_str_lit && f.classified.leaf == LeafType::String {
                     quote! { ::core::option::Option::Some(::std::string::String::from(#expr)) }
+                } else if is_str_lit && f.classified.leaf == LeafType::Prompt {
+                    quote! { ::core::option::Option::Some(#crate_path::PromptInput::from_text(#expr)) }
+                } else if is_int_lit && f.classified.leaf == LeafType::Float {
+                    quote! { ::core::option::Option::Some((#expr) as _) }
                 } else if is_num_or_bool_lit {
                     quote! { ::core::option::Option::Some(#expr) }
                 } else {
@@ -866,6 +935,10 @@ fn emit_missing_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
                 }
             } else if is_str_lit && f.classified.leaf == LeafType::String {
                 quote! { ::std::string::String::from(#expr) }
+            } else if is_str_lit && f.classified.leaf == LeafType::Prompt {
+                quote! { #crate_path::PromptInput::from_text(#expr) }
+            } else if is_int_lit && f.classified.leaf == LeafType::Float {
+                quote! { (#expr) as _ }
             } else {
                 quote! { #expr }
             }
@@ -914,7 +987,7 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
         }
     }
 
-    // 2. Float finiteness + optional range check.
+    // 2. Float finiteness + optional range/gt/ge/le check.
     if f.classified.is_float() {
         let range_check = if let Some(RangeSpec { min, max, .. }) = f.args.range {
             let min_f = min.as_f64();
@@ -928,18 +1001,87 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
             }
         };
         stmts.push(wrap_element_check(f, range_check));
+        if let Some((bound, _)) = f.args.gt {
+            let b = bound.as_f64();
+            stmts.push(wrap_element_check(
+                f,
+                quote! { #crate_path::__private::check_gt_f64(#name, __val as f64, #b)?; },
+            ));
+        }
+        if let Some((bound, _)) = f.args.ge {
+            let b = bound.as_f64();
+            stmts.push(wrap_element_check(
+                f,
+                quote! { #crate_path::__private::check_ge_f64(#name, __val as f64, #b)?; },
+            ));
+        }
+        if let Some((bound, _)) = f.args.le {
+            let b = bound.as_f64();
+            stmts.push(wrap_element_check(
+                f,
+                quote! { #crate_path::__private::check_le_f64(#name, __val as f64, #b)?; },
+            ));
+        }
     }
 
-    // 3. Integer range check.
-    if f.classified.is_numeric_int()
-        && let Some(RangeSpec { min, max, .. }) = f.args.range
-    {
-        let min_i = min.as_i64().expect("validated int min");
-        let max_i = max.as_i64().expect("validated int max");
-        let range_check = quote! {
-            #crate_path::__private::check_range_i128(#name, __val as i128, #min_i, #max_i)?;
-        };
-        stmts.push(wrap_element_check(f, range_check));
+    // 3. Integer range/ge/le check.
+    if f.classified.is_numeric_int() {
+        if let Some(RangeSpec { min, max, .. }) = f.args.range {
+            let min_i = min.as_i64().expect("validated int min");
+            let max_i = max.as_i64().expect("validated int max");
+            let range_check = quote! {
+                #crate_path::__private::check_range_i128(#name, __val as i128, #min_i, #max_i)?;
+            };
+            stmts.push(wrap_element_check(f, range_check));
+        }
+        if let Some((bound, _)) = f.args.ge
+            && let Some(b) = bound.as_i64()
+        {
+            stmts.push(wrap_element_check(
+                f,
+                quote! { #crate_path::__private::check_ge_i128(#name, __val as i128, #b)?; },
+            ));
+        }
+        if let Some((bound, _)) = f.args.le
+            && let Some(b) = bound.as_i64()
+        {
+            stmts.push(wrap_element_check(
+                f,
+                quote! { #crate_path::__private::check_le_i128(#name, __val as i128, #b)?; },
+            ));
+        }
+    }
+
+    // 3b. String / Vec min_length & max_length checks.
+    if let Some((min_len, _)) = f.args.min_length {
+        if f.classified.is_vec || f.classified.is_string() {
+            if f.classified.is_option {
+                stmts.push(quote! {
+                    if let ::core::option::Option::Some(ref __v) = self.#ident {
+                        #crate_path::__private::check_min_length(#name, __v.len(), #min_len)?;
+                    }
+                });
+            } else {
+                stmts.push(quote! {
+                    #crate_path::__private::check_min_length(#name, self.#ident.len(), #min_len)?;
+                });
+            }
+        }
+    }
+    if let Some((max_len, _)) = f.args.max_length {
+        if f.classified.is_vec || f.classified.is_string() {
+            if f.classified.is_option {
+                stmts.push(quote! {
+                    if let ::core::option::Option::Some(ref __v) = self.#ident {
+                        #crate_path::__private::check_max_items(#name, __v.len(), #max_len)?;
+                    }
+                });
+            } else {
+                stmts.push(quote! {
+                    #crate_path::__private::check_max_items(#name, self.#ident.len(), #max_len)?;
+                });
+            }
+        }
     }
 
     // 4. Choices check.

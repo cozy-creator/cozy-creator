@@ -74,10 +74,20 @@ pub(crate) struct FieldArgs {
     pub(crate) aliases: Vec<(String, Span)>,
     pub(crate) default: Option<(DefaultSpec, Span)>,
     pub(crate) range: Option<RangeSpec>,
+    pub(crate) gt: Option<(NumLit, Span)>,
+    pub(crate) ge: Option<(NumLit, Span)>,
+    pub(crate) le: Option<(NumLit, Span)>,
+    pub(crate) min_length: Option<(usize, Span)>,
+    pub(crate) max_length: Option<(usize, Span)>,
     pub(crate) choices: Option<ChoicesSpec>,
     pub(crate) staged_media: Option<(Vec<MediaKindArg>, Span)>,
     pub(crate) max_items: Option<(usize, Span)>,
     pub(crate) flatten: Option<Span>,
+    pub(crate) omissible: bool,
+    pub(crate) advanced: bool,
+    pub(crate) hidden: bool,
+    pub(crate) type_json: Option<String>,
+    pub(crate) extra_json: Option<String>,
 }
 
 pub(crate) fn extract_doc_comment(attrs: &[Attribute]) -> String {
@@ -330,10 +340,20 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
         aliases: Vec::new(),
         default: None,
         range: None,
+        gt: None,
+        ge: None,
+        le: None,
+        min_length: None,
+        max_length: None,
         choices: None,
         staged_media: None,
         max_items: None,
         flatten: None,
+        omissible: false,
+        advanced: false,
+        hidden: false,
+        type_json: None,
+        extra_json: None,
     };
 
     for attr in attrs {
@@ -484,6 +504,52 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                             ));
                         }
                         out.flatten = Some(key.span());
+                    }
+                    "omissible" => {
+                        out.omissible = true;
+                    }
+                    "advanced" => {
+                        out.advanced = true;
+                    }
+                    "hidden" => {
+                        out.hidden = true;
+                    }
+                    "gt" => {
+                        input.parse::<Token![=]>()?;
+                        let lit = parse_num_lit(input)?;
+                        out.gt = Some((lit, key.span()));
+                    }
+                    "ge" => {
+                        input.parse::<Token![=]>()?;
+                        let lit = parse_num_lit(input)?;
+                        out.ge = Some((lit, key.span()));
+                    }
+                    "le" => {
+                        input.parse::<Token![=]>()?;
+                        let lit = parse_num_lit(input)?;
+                        out.le = Some((lit, key.span()));
+                    }
+                    "min_length" => {
+                        input.parse::<Token![=]>()?;
+                        let lit: LitInt = input.parse()?;
+                        let n = lit.base10_parse::<usize>()?;
+                        out.min_length = Some((n, lit.span()));
+                    }
+                    "max_length" => {
+                        input.parse::<Token![=]>()?;
+                        let lit: LitInt = input.parse()?;
+                        let n = lit.base10_parse::<usize>()?;
+                        out.max_length = Some((n, lit.span()));
+                    }
+                    "type_json" => {
+                        input.parse::<Token![=]>()?;
+                        let lit: LitStr = input.parse()?;
+                        out.type_json = Some(lit.value());
+                    }
+                    "extra_json" => {
+                        input.parse::<Token![=]>()?;
+                        let lit: LitStr = input.parse()?;
+                        out.extra_json = Some(lit.value());
                     }
                     other => {
                         return Err(syn::Error::new(

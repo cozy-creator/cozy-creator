@@ -1,0 +1,50 @@
+//! Shared typed input structs and constants reused across built-in model modules.
+
+use cozy_plugin_spec::{ModelInputs, SlotKind, SlotSpec};
+use serde::{Deserialize, Serialize};
+
+/// Normalized `[0, 1]` crop rectangle for localized in-place editing (`<edit:name>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Shared input contract for the built-in `quantize` recipe runner entrypoint.
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(
+    entrypoint = "quantize",
+    summary = "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."
+)]
+pub struct QuantizeInput {
+    pub lane: String,
+    pub package: String,
+    pub release: String,
+    #[cozy(default = "")]
+    pub recipe: String,
+}
+
+/// Standard raw-checkpoint `source` slot used by CPU `quantize` entrypoints.
+pub const QUANTIZE_SOURCE_SLOTS: &[SlotSpec] = &[SlotSpec {
+    name: "source",
+    kind: SlotKind::Weights,
+    required: true,
+    class: Some("Model"),
+    weights: true,
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+}];
+
+/// Standard `{"input":"model"}` result schema for `quantize` entrypoints.
+pub const MODEL_RESULT_JSON: &str = r#"{"input":"model"}"#;
+
+/// Standard `{"fields":[{"name":"texts","type":{"list":"str"}}]}` result schema for VLM `ask`/`caption`.
+pub const TEXTS_RESULT_JSON: &str = r#"{"fields":[{"name":"texts","type":{"list":"str"}}]}"#;
+
+/// Standard `{"fields":[{"name":"text","type":"str"}]}` result schema for VLM `write`/`caption`.
+pub const TEXT_RESULT_JSON: &str = r#"{"fields":[{"name":"text","type":"str"}]}"#;
+
+/// Standard image `result` schema with `image`, `width`, `height`, `seed`, `prompt`.
+pub const IMAGE_RESULT_JSON: &str = r#"{"fields":[{"asset_bound":{"max_bytes":1099511627776,"max_decoded_bytes":268435456,"media_types":["image/png","image/webp"]},"name":"image","type":{"asset":"image"}},{"name":"width","type":"int"},{"name":"height","type":"int"},{"name":"seed","type":"int"},{"name":"prompt","type":"str"}]}"#;

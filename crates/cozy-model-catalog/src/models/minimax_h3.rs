@@ -1,0 +1,1249 @@
+//! Built-in model specification for `_/minimax-h3`.
+
+use cozy_plugin_spec::{AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use serde_json::Value;
+
+use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "edit", summary = "A plate edited by its summary and beats, on Ref2VA under the chosen edit's LoRA slot. With no picture in a beat, the plate's own first frame is the picture.")]
+pub struct EditInput {
+    #[cozy(staged_media(video), extra_json = "{\"spans\":\"beats\"}")]
+    pub plate: StagedMedia,
+    #[cozy(choices("character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"), default = "vfx_edit", extra_json = "{\"label\":\"Edit\",\"options\":{\"character_swap\":{\"description\":\"Replace the main guide subject with the character in a reference image while following the guide performance\",\"words\":\"Character swap\"},\"head_swap\":{\"description\":\"Experimental reference-image head replacement over an aligned source video\",\"words\":\"Head swap\"},\"motion_transfer\":{\"description\":\"The character in the reference performs the guide video's motion\",\"words\":\"Motion transfer\"},\"style_transfer\":{\"description\":\"Transfer a visual style from an image or text description onto a video\",\"words\":\"Style transfer\"},\"vfx_edit\":{\"description\":\"General prompt-directed VFX editing with an aligned source video\",\"words\":\"VFX edit\"}}}")]
+    pub edit: String,
+    #[cozy(staged_media(audio, image, video), default, type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}")]
+    pub summary: PromptInput,
+    #[cozy(min_length = 1, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"ge\":1,\"le\":15},\"default\":15,\"extra\":{\"total\":true,\"unit\":\"s\"},\"name\":\"duration\",\"type\":\"int\",\"wire\":\"optional\"},{\"default\":{\"references\":[],\"text\":\"\"},\"name\":\"description\",\"type\":{\"prompt\":[\"audio\",\"image\",\"video\"]},\"wire\":\"optional\"}]}}")]
+    pub beats: Vec<Value>,
+    #[cozy(default = true)]
+    pub turbo: bool,
+    #[cozy(choices("draft", "standard", "full"), default = "standard")]
+    pub quality: String,
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "fl2va_segment", summary = "A segment on FL2VA: its text and its first and/or last keyframe, or text alone.")]
+pub struct Fl2vaSegmentInput {
+    pub prompt: String,
+    #[cozy(type_json = "\"int\"")]
+    pub seed: u64,
+    #[cozy(range(5..=15))]
+    pub duration_s: i64,
+    #[cozy(type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub steps: Option<i64>,
+    pub turbo: bool,
+    #[cozy(choices("draft", "standard", "full"), default = "standard")]
+    pub quality: String,
+    #[cozy(staged_media(image))]
+    pub first_frame: Option<StagedMedia>,
+    #[cozy(staged_media(image))]
+    pub last_frame: Option<StagedMedia>,
+    pub canvas: Vec<i64>,
+    #[cozy(choices(0, 22, 39, 56), default = 0)]
+    pub next_context_frames: i64,
+    #[cozy(default = false)]
+    pub next_context_audio: bool,
+    #[cozy(default = false)]
+    pub latents: bool,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "generate", summary = "One continuous shot of any length, with sound (README.md): a summary, then what happens, beat by beat, each text with the references it mentions; an optional first and last frame; and Pick up from here, which goes on from a take at a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.")]
+pub struct GenerateInput {
+    #[cozy(staged_media(audio, image, video), default, type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}")]
+    pub summary: PromptInput,
+    #[cozy(min_length = 1, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"ge\":1,\"le\":15},\"default\":15,\"extra\":{\"total\":true,\"unit\":\"s\"},\"name\":\"duration\",\"type\":\"int\",\"wire\":\"optional\"},{\"default\":{\"references\":[],\"text\":\"\"},\"name\":\"description\",\"type\":{\"prompt\":[\"audio\",\"image\",\"video\"]},\"wire\":\"optional\"}]}}")]
+    pub beats: Vec<Value>,
+    #[cozy(staged_media(audio, image, video), default, extra_json = "{\"placeholder\":\"N/A\"}", type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}")]
+    pub soundscape: PromptInput,
+    #[cozy(staged_media(audio, image, video), default, extra_json = "{\"placeholder\":\"N/A\"}", type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}")]
+    pub music: PromptInput,
+    #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
+    pub aspect_ratio: Option<AspectRatio>,
+    #[cozy(staged_media(image))]
+    pub first_frame: Option<StagedMedia>,
+    #[cozy(staged_media(image))]
+    pub last_frame: Option<StagedMedia>,
+    #[cozy(default = true)]
+    pub turbo: bool,
+    #[cozy(choices("draft", "standard", "full"), default = "standard")]
+    pub quality: String,
+    #[cozy(range(1..=100), advanced, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub steps: Option<i64>,
+    #[cozy(choices(22, 39, 56), default = 22)]
+    pub carried_frames: i64,
+    pub seed: Option<u64>,
+    #[cozy(type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":17,\"first\":124,\"offset\":5}},\"name\":\"out_frame\",\"type\":\"int\"},{\"default\":null,\"name\":\"beats_from\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"}]}}]}")]
+    pub pickup: Option<Value>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "ref2va_segment", summary = "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's.")]
+pub struct Ref2vaSegmentInput {
+    pub prompt: String,
+    #[cozy(type_json = "\"int\"")]
+    pub seed: u64,
+    #[cozy(range(5..=15), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub duration_s: Option<i64>,
+    #[cozy(type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub steps: Option<i64>,
+    pub turbo: bool,
+    pub frames: i64,
+    #[cozy(type_json = "{\"list\":{\"fields\":[{\"name\":\"anchor\",\"type\":\"bool\",\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"start\",\"type\":\"int\",\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"stop\",\"type\":\"int\",\"wire\":\"optional\"}]}}")]
+    pub videos: Vec<Value>,
+    pub canvas: Vec<i64>,
+    #[cozy(choices(0, 22, 39, 56), default = 0)]
+    pub context_frames: i64,
+    #[cozy(default = false)]
+    pub context_audio: bool,
+    #[cozy(choices(0, 22, 39, 56), default = 0)]
+    pub next_context_frames: i64,
+    #[cozy(default = false)]
+    pub next_context_audio: bool,
+    #[cozy(type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"model_manifest\",\"type\":\"str\"},{\"default\":\"\",\"name\":\"turbo_lora_manifest\",\"type\":\"str\",\"wire\":\"optional\"}]}]}")]
+    pub previous_provenance: Option<Value>,
+    #[cozy(type_json = "{\"union\":[\"null\",{\"asset\":\"file\"}]}")]
+    pub context: Option<String>,
+    #[cozy(type_json = "{\"union\":[\"null\",{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"file\"}]},\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"at\",\"type\":\"int\"}]}]}")]
+    pub held: Option<Value>,
+    #[cozy(range(1..=362), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub new_frames: Option<i64>,
+    #[cozy(type_json = "{\"union\":[\"null\",{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"file\"}]},\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"at\",\"type\":\"int\"}]}]}")]
+    pub suffix: Option<Value>,
+    #[cozy(choices(0, 22, 39, 56), default = 0)]
+    pub suffix_frames: i64,
+    #[cozy(default = false)]
+    pub suffix_audio: bool,
+    #[cozy(default = 0, ge = 0)]
+    pub tail: i64,
+    #[cozy(default = false)]
+    pub lead: bool,
+    #[cozy(default = false)]
+    pub closes: bool,
+    #[cozy(staged_media(image))]
+    pub first_frame: Option<StagedMedia>,
+    #[cozy(staged_media(image))]
+    pub last_frame: Option<StagedMedia>,
+    #[cozy(default)]
+    pub picture_edges: Vec<i64>,
+    #[cozy(default)]
+    pub characters: Vec<String>,
+    #[cozy(default = false)]
+    pub latents: bool,
+    #[cozy(default, type_json = "{\"list\":{\"asset\":\"file\"}}")]
+    pub earlier_latents: Vec<Value>,
+    #[cozy(staged_media(video), default)]
+    pub earlier_videos: Vec<StagedMedia>,
+    #[cozy(choices("draft", "standard", "full"), default = "standard")]
+    pub quality: String,
+    #[cozy(min_length = 1, max_length = 12, type_json = "{\"list\":{\"fields\":[{\"name\":\"asset\",\"type\":{\"asset\":\"file\"}},{\"name\":\"label\",\"type\":\"str\",\"wire\":\"optional\"},{\"name\":\"fidelity\",\"type\":{\"literal\":[\"auto\",\"high\",\"low\",\"medium\"]},\"wire\":\"optional\"}]}}")]
+    pub assets: Vec<Value>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "regenerate_shot", summary = "Regenerate-2K over a whole shot: its 768p latent upscaled, refined at `resolution` (in overlapping windows past `refine_math.WINDOW_ROWS`), and decoded with its soundtrack.")]
+pub struct RegenerateShotInput {
+    #[cozy(staged_media(video))]
+    pub video: StagedMedia,
+    #[cozy(type_json = "{\"union\":[\"null\",{\"asset\":\"latents\"}]}")]
+    pub latents: Option<String>,
+    pub prompt: String,
+    #[cozy(choices("768p", "1080p", "1440p", "2160p"), default = "1440p")]
+    pub resolution: String,
+    #[cozy(default = 0.7)]
+    pub strength: f64,
+    #[cozy(type_json = "\"int\"")]
+    pub seed: u64,
+    #[cozy(choices("draft", "standard", "full"), default = "standard")]
+    pub quality: String,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "retake", summary = "A range of a take made again from `prompt`, its picture and sound, the rest kept (README.md): the take is cut at the range's edges on H3's grid and only the middle is made, going on from the 22 frames before it, and landing on a shot change at its end or else on the 39 frames after it, held with their sound.")]
+pub struct RetakeInput {
+    #[cozy(type_json = "{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}")]
+    pub video: Value,
+    #[cozy(range(0.0..=3600.0), extra_json = "{\"unit\":\"s\"}")]
+    pub start_s: f64,
+    #[cozy(range(0.0..=3600.0), extra_json = "{\"unit\":\"s\"}")]
+    pub end_s: f64,
+    #[cozy(staged_media(audio, image, video), default, extra_json = "{\"placeholder\":\"What happens instead, and what is heard\"}", type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
+    #[cozy(default = true)]
+    pub turbo: bool,
+    #[cozy(choices("draft", "standard", "full"), default = "standard")]
+    pub quality: String,
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "upscale", summary = "A take at 1080p, 1440p or 2160p, its sound kept (UPSCALE.md): its 768p latents upscaled and refined by H3 under the Regenerate LoRA, else its frames, from `prompt`, else the text the latents carry, else its description. A video already that big comes back as it is.")]
+pub struct UpscaleInput {
+    #[cozy(type_json = "{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}")]
+    pub video: Value,
+    #[cozy(default, extra_json = "{\"placeholder\":\"Describe the video (empty: an H3 take's own text)\"}")]
+    pub prompt: PromptInput,
+    #[cozy(choices("1080p", "1440p", "2160p"), default = "1440p")]
+    pub to: String,
+    #[cozy(default = 0.7, range(0.7..=0.909), advanced)]
+    pub strength: f64,
+}
+
+const EDIT_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "character_swap",
+        kind: SlotKind::Weights,
+        required: true,
+        default_ref: Some("alissonerdx/minimax-h3-character-swap@0.1.0"),
+        class: Some("Model"),
+        needs: Some("request.edit == \"character_swap\""),
+        weights: true,
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "head_swap",
+        kind: SlotKind::Weights,
+        required: true,
+        default_ref: Some("alissonerdx/minimax-h3-head-swap@0.1.0"),
+        class: Some("Model"),
+        needs: Some("request.edit == \"head_swap\""),
+        weights: true,
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "style_transfer",
+        kind: SlotKind::Weights,
+        required: true,
+        default_ref: Some("alissonerdx/minimax-h3-style-transfer@0.1.0"),
+        class: Some("Model"),
+        needs: Some("request.edit == \"style_transfer\""),
+        weights: true,
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "vfx_edit",
+        kind: SlotKind::Weights,
+        required: true,
+        default_ref: Some("alissonerdx/minimax-h3-vfx-edit@0.1.0"),
+        class: Some("Model"),
+        needs: Some("request.edit == \"vfx_edit\""),
+        weights: true,
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "motion_transfer",
+        kind: SlotKind::Weights,
+        required: true,
+        default_ref: Some("alissonerdx/minimax-h3-motion-transfer@0.1.0"),
+        class: Some("Model"),
+        needs: Some("request.edit == \"motion_transfer\""),
+        weights: true,
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const FL2VA_SEGMENT_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "base_model",
+        kind: SlotKind::Checkpoint,
+        required: true,
+        default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+        class: Some("H3TurboBase"),
+        components: &["audio_vae", "transformer", "vae"],
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("refine", &["transformer"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_fl2va_turbo", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("sample_ref2va_turbo", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        lora_target: Some("transformer"),
+        loras: Some(&["transformer"]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "text_encoder",
+        kind: SlotKind::TextEncoder,
+        required: true,
+        default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+        class: Some("H3TextEncoder"),
+        components: &["text_encoder"],
+        component_use: &[
+            ("condition", &["text_encoder"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        placeable: &["text_encoder"],
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "turbo_lora",
+        kind: SlotKind::Lora,
+        required: true,
+        default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+        class: Some("H3TurboLoRA"),
+        components: &["fl2va_turbo"],
+        component_use: &[
+            ("sample_fl2va", &["fl2va_turbo"]),
+            ("sample_ref2va", &["ref2va_turbo"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const GENERATE_SLOTS: &[SlotSpec] = &[
+];
+
+const REF2VA_SEGMENT_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "base_model",
+        kind: SlotKind::Checkpoint,
+        required: true,
+        default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+        class: Some("H3TurboBase"),
+        components: &["audio_vae", "transformer_ref", "vae"],
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("refine", &["transformer"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_fl2va_turbo", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("sample_ref2va_turbo", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        lora_target: Some("transformer_ref"),
+        loras: Some(&["transformer_ref"]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "text_encoder",
+        kind: SlotKind::TextEncoder,
+        required: true,
+        default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+        class: Some("H3TextEncoder"),
+        components: &["text_encoder"],
+        component_use: &[
+            ("condition", &["text_encoder"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        placeable: &["text_encoder"],
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "turbo_lora",
+        kind: SlotKind::Lora,
+        required: true,
+        default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+        class: Some("H3TurboLoRA"),
+        components: &["ref2va_turbo"],
+        component_use: &[
+            ("sample_fl2va", &["fl2va_turbo"]),
+            ("sample_ref2va", &["ref2va_turbo"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const REGENERATE_SHOT_SLOTS: &[SlotSpec] = &[
+    SlotSpec {
+        name: "base_model",
+        kind: SlotKind::Checkpoint,
+        required: true,
+        default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+        class: Some("H3TurboBase"),
+        components: &["audio_vae", "transformer", "vae"],
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("refine", &["transformer"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_fl2va_turbo", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("sample_ref2va_turbo", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        lora_target: Some("transformer"),
+        loras: Some(&["transformer"]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "text_encoder",
+        kind: SlotKind::TextEncoder,
+        required: true,
+        default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+        class: Some("H3TextEncoder"),
+        components: &["text_encoder"],
+        component_use: &[
+            ("condition", &["text_encoder"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        placeable: &["text_encoder"],
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "regenerate_lora",
+        kind: SlotKind::Lora,
+        required: true,
+        default_ref: Some("efficient-large-model/open-h3-regenerate-2k@0.1.0"),
+        class: Some("H3RegenerateLoRA"),
+        components: &["fl2va_regenerate"],
+        component_use: &[
+            ("refine", &["fl2va_regenerate"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "latent_upscaler",
+        kind: SlotKind::Checkpoint,
+        required: true,
+        default_ref: Some("lbh-123-ai/h3-latent-upscaler@0.1.2"),
+        class: Some("H3LatentUpscaler"),
+        components: &["upscaler"],
+        component_use: &[
+            ("upscale", &["upscaler"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
+];
+
+const RETAKE_SLOTS: &[SlotSpec] = &[
+];
+
+const UPSCALE_SLOTS: &[SlotSpec] = &[
+];
+
+const EDIT_CALLS: &[CallSpec] = &[
+    CallSpec {
+        package: "minimax-h3",
+        function: "fl2va_segment",
+        accelerator: Some(true),
+        needs: Some("false"),
+        gpus: &[],
+        models: &[
+            SlotSpec {
+                name: "base_model",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+                class: Some("H3TurboBase"),
+                components: &["audio_vae", "transformer", "vae"],
+                component_use: &[
+                    ("carried_sound", &["audio_vae"]),
+                    ("condition_fl2va_media", &["vae"]),
+                    ("condition_ref2va_media", &["audio_vae", "vae"]),
+                    ("decode_audio", &["audio_vae"]),
+                    ("decode_latents", &["vae"]),
+                    ("decode_video", &["vae"]),
+                    ("encode_clip", &["vae"]),
+                    ("held_sound", &["audio_vae"]),
+                    ("refine", &["transformer"]),
+                    ("sample_fl2va", &["transformer"]),
+                    ("sample_fl2va_turbo", &["transformer"]),
+                    ("sample_ref2va", &["transformer_ref"]),
+                    ("sample_ref2va_turbo", &["transformer_ref"]),
+                    ("silence", &["audio_vae"]),
+                ],
+                lora_target: Some("transformer"),
+                loras: Some(&["transformer"]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "text_encoder",
+                kind: SlotKind::TextEncoder,
+                required: true,
+                default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+                class: Some("H3TextEncoder"),
+                components: &["text_encoder"],
+                component_use: &[
+                    ("condition", &["text_encoder"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                placeable: &["text_encoder"],
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "turbo_lora",
+                kind: SlotKind::Lora,
+                required: true,
+                default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+                class: Some("H3TurboLoRA"),
+                components: &["fl2va_turbo"],
+                component_use: &[
+                    ("sample_fl2va", &["fl2va_turbo"]),
+                    ("sample_ref2va", &["ref2va_turbo"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+        ],
+    },
+    CallSpec {
+        package: "minimax-h3",
+        function: "ref2va_segment",
+        accelerator: Some(true),
+        needs: Some("true"),
+        gpus: &[],
+        models: &[
+            SlotSpec {
+                name: "base_model",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+                class: Some("H3TurboBase"),
+                components: &["audio_vae", "transformer_ref", "vae"],
+                component_use: &[
+                    ("carried_sound", &["audio_vae"]),
+                    ("condition_fl2va_media", &["vae"]),
+                    ("condition_ref2va_media", &["audio_vae", "vae"]),
+                    ("decode_audio", &["audio_vae"]),
+                    ("decode_latents", &["vae"]),
+                    ("decode_video", &["vae"]),
+                    ("encode_clip", &["vae"]),
+                    ("held_sound", &["audio_vae"]),
+                    ("refine", &["transformer"]),
+                    ("sample_fl2va", &["transformer"]),
+                    ("sample_fl2va_turbo", &["transformer"]),
+                    ("sample_ref2va", &["transformer_ref"]),
+                    ("sample_ref2va_turbo", &["transformer_ref"]),
+                    ("silence", &["audio_vae"]),
+                ],
+                lora_target: Some("transformer_ref"),
+                loras: Some(&["transformer_ref"]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "text_encoder",
+                kind: SlotKind::TextEncoder,
+                required: true,
+                default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+                class: Some("H3TextEncoder"),
+                components: &["text_encoder"],
+                component_use: &[
+                    ("condition", &["text_encoder"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                placeable: &["text_encoder"],
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "turbo_lora",
+                kind: SlotKind::Lora,
+                required: true,
+                default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+                class: Some("H3TurboLoRA"),
+                components: &["ref2va_turbo"],
+                component_use: &[
+                    ("sample_fl2va", &["fl2va_turbo"]),
+                    ("sample_ref2va", &["ref2va_turbo"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+        ],
+    },
+];
+
+const GENERATE_CALLS: &[CallSpec] = &[
+    CallSpec {
+        package: "minimax-h3",
+        function: "fl2va_segment",
+        accelerator: Some(true),
+        needs: Some("!(size(request.summary.references) > 0 || size(request.soundscape.references) > 0 || size(request.music.references) > 0) && !(request.pickup != null) && request.beats.exists(b, size(b.description.references) == 0)"),
+        gpus: &[],
+        models: &[
+            SlotSpec {
+                name: "base_model",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+                class: Some("H3TurboBase"),
+                components: &["audio_vae", "transformer", "vae"],
+                component_use: &[
+                    ("carried_sound", &["audio_vae"]),
+                    ("condition_fl2va_media", &["vae"]),
+                    ("condition_ref2va_media", &["audio_vae", "vae"]),
+                    ("decode_audio", &["audio_vae"]),
+                    ("decode_latents", &["vae"]),
+                    ("decode_video", &["vae"]),
+                    ("encode_clip", &["vae"]),
+                    ("held_sound", &["audio_vae"]),
+                    ("refine", &["transformer"]),
+                    ("sample_fl2va", &["transformer"]),
+                    ("sample_fl2va_turbo", &["transformer"]),
+                    ("sample_ref2va", &["transformer_ref"]),
+                    ("sample_ref2va_turbo", &["transformer_ref"]),
+                    ("silence", &["audio_vae"]),
+                ],
+                lora_target: Some("transformer"),
+                loras: Some(&["transformer"]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "text_encoder",
+                kind: SlotKind::TextEncoder,
+                required: true,
+                default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+                class: Some("H3TextEncoder"),
+                components: &["text_encoder"],
+                component_use: &[
+                    ("condition", &["text_encoder"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                placeable: &["text_encoder"],
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "turbo_lora",
+                kind: SlotKind::Lora,
+                required: true,
+                default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+                class: Some("H3TurboLoRA"),
+                components: &["fl2va_turbo"],
+                component_use: &[
+                    ("sample_fl2va", &["fl2va_turbo"]),
+                    ("sample_ref2va", &["ref2va_turbo"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+        ],
+    },
+    CallSpec {
+        package: "minimax-h3",
+        function: "ref2va_segment",
+        accelerator: Some(true),
+        needs: Some("size(request.summary.references) > 0 || size(request.soundscape.references) > 0 || size(request.music.references) > 0 || (request.pickup != null) || size(request.beats) > 1 || request.beats.exists(b, size(b.description.references) > 0)"),
+        gpus: &[],
+        models: &[
+            SlotSpec {
+                name: "base_model",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+                class: Some("H3TurboBase"),
+                components: &["audio_vae", "transformer_ref", "vae"],
+                component_use: &[
+                    ("carried_sound", &["audio_vae"]),
+                    ("condition_fl2va_media", &["vae"]),
+                    ("condition_ref2va_media", &["audio_vae", "vae"]),
+                    ("decode_audio", &["audio_vae"]),
+                    ("decode_latents", &["vae"]),
+                    ("decode_video", &["vae"]),
+                    ("encode_clip", &["vae"]),
+                    ("held_sound", &["audio_vae"]),
+                    ("refine", &["transformer"]),
+                    ("sample_fl2va", &["transformer"]),
+                    ("sample_fl2va_turbo", &["transformer"]),
+                    ("sample_ref2va", &["transformer_ref"]),
+                    ("sample_ref2va_turbo", &["transformer_ref"]),
+                    ("silence", &["audio_vae"]),
+                ],
+                lora_target: Some("transformer_ref"),
+                loras: Some(&["transformer_ref"]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "text_encoder",
+                kind: SlotKind::TextEncoder,
+                required: true,
+                default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+                class: Some("H3TextEncoder"),
+                components: &["text_encoder"],
+                component_use: &[
+                    ("condition", &["text_encoder"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                placeable: &["text_encoder"],
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "turbo_lora",
+                kind: SlotKind::Lora,
+                required: true,
+                default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+                class: Some("H3TurboLoRA"),
+                components: &["ref2va_turbo"],
+                component_use: &[
+                    ("sample_fl2va", &["fl2va_turbo"]),
+                    ("sample_ref2va", &["ref2va_turbo"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+        ],
+    },
+];
+
+const RETAKE_CALLS: &[CallSpec] = &[
+    CallSpec {
+        package: "minimax-h3",
+        function: "ref2va_segment",
+        accelerator: Some(true),
+        needs: Some("true"),
+        gpus: &[],
+        models: &[
+            SlotSpec {
+                name: "base_model",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+                class: Some("H3TurboBase"),
+                components: &["audio_vae", "transformer_ref", "vae"],
+                component_use: &[
+                    ("carried_sound", &["audio_vae"]),
+                    ("condition_fl2va_media", &["vae"]),
+                    ("condition_ref2va_media", &["audio_vae", "vae"]),
+                    ("decode_audio", &["audio_vae"]),
+                    ("decode_latents", &["vae"]),
+                    ("decode_video", &["vae"]),
+                    ("encode_clip", &["vae"]),
+                    ("held_sound", &["audio_vae"]),
+                    ("refine", &["transformer"]),
+                    ("sample_fl2va", &["transformer"]),
+                    ("sample_fl2va_turbo", &["transformer"]),
+                    ("sample_ref2va", &["transformer_ref"]),
+                    ("sample_ref2va_turbo", &["transformer_ref"]),
+                    ("silence", &["audio_vae"]),
+                ],
+                lora_target: Some("transformer_ref"),
+                loras: Some(&["transformer_ref"]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "text_encoder",
+                kind: SlotKind::TextEncoder,
+                required: true,
+                default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+                class: Some("H3TextEncoder"),
+                components: &["text_encoder"],
+                component_use: &[
+                    ("condition", &["text_encoder"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                placeable: &["text_encoder"],
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "turbo_lora",
+                kind: SlotKind::Lora,
+                required: true,
+                default_ref: Some("alibaba-pai/minimax-h3-turbo-lora@1.0.1"),
+                class: Some("H3TurboLoRA"),
+                components: &["ref2va_turbo"],
+                component_use: &[
+                    ("sample_fl2va", &["fl2va_turbo"]),
+                    ("sample_ref2va", &["ref2va_turbo"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+        ],
+    },
+];
+
+const UPSCALE_CALLS: &[CallSpec] = &[
+    CallSpec {
+        package: "minimax-h3",
+        function: "regenerate_shot",
+        accelerator: Some(true),
+        needs: None,
+        gpus: &[],
+        models: &[
+            SlotSpec {
+                name: "base_model",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("minimaxai/minimax-h3@1.0.0-rc.8"),
+                class: Some("H3TurboBase"),
+                components: &["audio_vae", "transformer", "vae"],
+                component_use: &[
+                    ("carried_sound", &["audio_vae"]),
+                    ("condition_fl2va_media", &["vae"]),
+                    ("condition_ref2va_media", &["audio_vae", "vae"]),
+                    ("decode_audio", &["audio_vae"]),
+                    ("decode_latents", &["vae"]),
+                    ("decode_video", &["vae"]),
+                    ("encode_clip", &["vae"]),
+                    ("held_sound", &["audio_vae"]),
+                    ("refine", &["transformer"]),
+                    ("sample_fl2va", &["transformer"]),
+                    ("sample_fl2va_turbo", &["transformer"]),
+                    ("sample_ref2va", &["transformer_ref"]),
+                    ("sample_ref2va_turbo", &["transformer_ref"]),
+                    ("silence", &["audio_vae"]),
+                ],
+                lora_target: Some("transformer"),
+                loras: Some(&["transformer"]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "text_encoder",
+                kind: SlotKind::TextEncoder,
+                required: true,
+                default_ref: Some("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1"),
+                class: Some("H3TextEncoder"),
+                components: &["text_encoder"],
+                component_use: &[
+                    ("condition", &["text_encoder"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                placeable: &["text_encoder"],
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "regenerate_lora",
+                kind: SlotKind::Lora,
+                required: true,
+                default_ref: Some("efficient-large-model/open-h3-regenerate-2k@0.1.0"),
+                class: Some("H3RegenerateLoRA"),
+                components: &["fl2va_regenerate"],
+                component_use: &[
+                    ("refine", &["fl2va_regenerate"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+            SlotSpec {
+                name: "latent_upscaler",
+                kind: SlotKind::Checkpoint,
+                required: true,
+                default_ref: Some("lbh-123-ai/h3-latent-upscaler@0.1.2"),
+                class: Some("H3LatentUpscaler"),
+                components: &["upscaler"],
+                component_use: &[
+                    ("upscale", &["upscaler"]),
+                ],
+                loras: Some(&[]),
+                encoded_leaves: Some("accept"),
+                ..SlotSpec::EMPTY
+            },
+        ],
+    },
+];
+
+const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
+    WeightsOutputSpec {
+        output_id: "bf16",
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    },
+    WeightsOutputSpec {
+        output_id: "bf16-full",
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    },
+    WeightsOutputSpec {
+        output_id: "fp8",
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    },
+    WeightsOutputSpec {
+        output_id: "int8",
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    },
+    WeightsOutputSpec {
+        output_id: "nvfp4",
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    },
+    WeightsOutputSpec {
+        output_id: "w4a8",
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    },
+];
+
+const ENTRYPOINTS: &[EntrypointSpec] = &[
+    entrypoint_spec::<EditInput>(OutputKind::Video)
+        .with_slots(EDIT_SLOTS)
+        .with_module("h3")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_prompting("video")
+        .with_tool_reserved("MiniMax H3 Edit", "edit", &["d", "scenetrans", "cutoff", "english", "chinese", "mandarin", "cantonese", "japanese", "korean", "spanish", "french", "german", "italian", "portuguese", "russian", "arabic", "hindi", "bengali", "urdu", "punjabi", "tamil", "telugu", "indonesian", "malay", "vietnamese", "thai", "filipino", "tagalog", "turkish", "persian", "hebrew", "greek", "dutch", "swedish", "norwegian", "danish", "finnish", "polish", "czech", "ukrainian", "romanian", "hungarian", "swahili"])
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"name\":\"kept_s\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"},{\"name\":\"seams\",\"type\":{\"list\":\"int\"},\"wire\":\"optional\"}]}")
+        .with_calls(EDIT_CALLS),
+    entrypoint_spec::<Fl2vaSegmentInput>(OutputKind::Video)
+        .with_slots(FL2VA_SEGMENT_SLOTS)
+        .with_module("h3")
+        .with_memoize(true, &[])
+        .with_internal(true)
+        .with_prompting("video")
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":33554432,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"provenance\",\"type\":{\"fields\":[{\"name\":\"model_manifest\",\"type\":\"str\"},{\"name\":\"turbo_lora_manifest\",\"type\":\"str\",\"wire\":\"optional\"}]}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"context\",\"type\":{\"asset\":\"file\"}},{\"name\":\"last_frame\",\"type\":{\"asset\":\"image\"}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"latents\",\"type\":{\"asset\":\"file\"}}]}"),
+    entrypoint_spec::<GenerateInput>(OutputKind::Video)
+        .with_slots(GENERATE_SLOTS)
+        .with_module("h3")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_prompting("video")
+        .with_tool_reserved("Shot", "shot", &["d", "scenetrans", "cutoff", "english", "chinese", "mandarin", "cantonese", "japanese", "korean", "spanish", "french", "german", "italian", "portuguese", "russian", "arabic", "hindi", "bengali", "urdu", "punjabi", "tamil", "telugu", "indonesian", "malay", "vietnamese", "thai", "filipino", "tagalog", "turkish", "persian", "hebrew", "greek", "dutch", "swedish", "norwegian", "danish", "finnish", "polish", "czech", "ukrainian", "romanian", "hungarian", "swahili"])
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"name\":\"kept_s\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"},{\"name\":\"seams\",\"type\":{\"list\":\"int\"},\"wire\":\"optional\"}]}")
+        .with_calls(GENERATE_CALLS)
+        .with_estimate(EstimateSpec { size: &[("beats", "double(size(request.beats))"), ("seconds", "sum(request.beats.map(b, double(b.duration)))"), ("segments", "double(int((sum(request.beats.map(b, double(b.duration))) + 14.999) / 15.0))"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * (max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) + 0.585 * (double(int((size.seconds + 14.999) / 15.0)) - 1.0)) * size.steps / 8.0) / (0.06 + 0.94 * (max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)) + 0.585 * (double(int((measured(machine).request.seconds + 14.999) / 15.0)) - 1.0)))" }),
+    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
+        .with_slots(QUANTIZE_SOURCE_SLOTS)
+        .with_module("cozy_runtime.derive.recipes")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_result_json(MODEL_RESULT_JSON)
+        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
+        .with_slots(REF2VA_SEGMENT_SLOTS)
+        .with_module("h3")
+        .with_memoize(true, &[])
+        .with_internal(true)
+        .with_prompting("video")
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":33554432,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"provenance\",\"type\":{\"fields\":[{\"name\":\"model_manifest\",\"type\":\"str\"},{\"name\":\"turbo_lora_manifest\",\"type\":\"str\",\"wire\":\"optional\"}]}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"context\",\"type\":{\"asset\":\"file\"}},{\"name\":\"last_frame\",\"type\":{\"asset\":\"image\"}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"latents\",\"type\":{\"asset\":\"file\"}}]}")
+        .with_assets_json("{\"kinds\":[{\"kind\":\"audio\",\"max_count\":3,\"max_decoded_bytes\":67108864,\"media_types\":[\"audio/wav\",\"audio/ogg\",\"audio/flac\",\"audio/mpeg\",\"audio/m4a\",\"audio/aac\",\"audio/opus\",\"audio/x-aiff\",\"audio/amr\",\"audio/x-ape\"],\"prepare\":{\"excess\":\"truncate\",\"max_seconds\":15,\"profile\":\"audio-trim/1\"}},{\"kind\":\"image\",\"max_count\":9,\"max_decoded_bytes\":67108864,\"media_types\":[\"image/png\",\"image/jpeg\",\"image/gif\",\"image/bmp\",\"image/tiff\",\"image/webp\",\"image/avif\",\"image/jp2\",\"image/vnd.adobe.photoshop\",\"image/vnd.microsoft.icon\"],\"prepare\":{\"max_edge\":8192,\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},{\"kind\":\"video\",\"max_count\":3,\"max_decoded_bytes\":17179869184,\"media_types\":[\"video/mp4\",\"video/webm\",\"video/quicktime\",\"video/x-matroska\",\"video/x-msvideo\",\"video/x-m4v\",\"video/mpeg\",\"video/x-flv\",\"video/x-ms-wmv\"]}],\"parameter\":\"assets\"}"),
+    entrypoint_spec::<RegenerateShotInput>(OutputKind::Video)
+        .with_slots(REGENERATE_SHOT_SLOTS)
+        .with_module("h3")
+        .with_memoize(true, &[])
+        .with_internal(true)
+        .with_prompting("video")
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}}]}"),
+    entrypoint_spec::<RetakeInput>(OutputKind::Video)
+        .with_slots(RETAKE_SLOTS)
+        .with_module("h3")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_prompting("video")
+        .with_tool_reserved("Retake", "retake", &["d", "scenetrans", "cutoff", "english", "chinese", "mandarin", "cantonese", "japanese", "korean", "spanish", "french", "german", "italian", "portuguese", "russian", "arabic", "hindi", "bengali", "urdu", "punjabi", "tamil", "telugu", "indonesian", "malay", "vietnamese", "thai", "filipino", "tagalog", "turkish", "persian", "hebrew", "greek", "dutch", "swedish", "norwegian", "danish", "finnish", "polish", "czech", "ukrainian", "romanian", "hungarian", "swahili"])
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"name\":\"kept_s\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"},{\"name\":\"seams\",\"type\":{\"list\":\"int\"},\"wire\":\"optional\"}]}")
+        .with_calls(RETAKE_CALLS),
+    entrypoint_spec::<UpscaleInput>(OutputKind::Video)
+        .with_slots(UPSCALE_SLOTS)
+        .with_module("h3")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_prompting("video")
+        .with_tool_reserved("Upscale", "upscale", &["d", "scenetrans", "cutoff", "english", "chinese", "mandarin", "cantonese", "japanese", "korean", "spanish", "french", "german", "italian", "portuguese", "russian", "arabic", "hindi", "bengali", "urdu", "punjabi", "tamil", "telugu", "indonesian", "malay", "vietnamese", "thai", "filipino", "tagalog", "turkish", "persian", "hebrew", "greek", "dutch", "swedish", "norwegian", "danish", "finnish", "polish", "czech", "ukrainian", "romanian", "hungarian", "swahili"])
+        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"},\"wire\":\"optional\"}]}")
+        .with_calls(UPSCALE_CALLS),
+];
+
+const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
+    PromptProfileSetSpec {
+        set: "video",
+        dialects: &[
+            PromptDialectSpec {
+                key: "default",
+                id: "minimax-h3",
+                label: "MiniMax-H3 Video",
+                edit_id: Some("minimax-h3-edit"),
+                edit_label: Some("MiniMax-H3 Video Edit"),
+                dialect: "six_section",
+                summary: Some("Cinematic synchronized video and audio generation, reference-to-video, and video plate editing with MiniMax H3."),
+                capabilities: &["t2v", "i2v", "ref2v", "edit"],
+                styles: &["cinematic", "realistic", "anime", "commercial"],
+                rules: "You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.\nWrite vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.\nNever invent vague cinematic filler ('masterpiece', '8k', 'award-winning'). Avoid markdown code fences or commentary.",
+                edit_rules: Some("You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.\nClearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.\nAvoid markdown code fences or commentary."),
+                ref_template: Some("Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:\n1. `subject_definitions:` — visually compare all attached reference images FIRST; if multiple `<asset>` tokens show the SAME person, character, or object from different angles, poses, lighting, or outfits, define them together as ONE single subject (still preserving every token verbatim) rather than splitting them into separate people; otherwise map each distinct `<asset>` token to its role and concise visual appearance (using provided descriptions/images).\n2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate/`<edit:...>`).\n3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each subject/`<asset>` (grouping multiple tokens of the same subject together and NEVER fabricating `attribute_transfer` between photos of the same subject) so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.\n4. `detailed_description:` — beat-by-beat shots starting with `[Shot 1] ...`, `[Shot 2] At 00:05.000, ...` with concrete action, camera motion type + amplitude + speed, lighting, and pacing.\n5. `overall_soundscape:` — grounded diegetic ambient & foley sound cues.\n6. `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only."),
+                t2v_template: Some("Because no `<asset>` references are present (pure T2VA), emit the official MiniMax-H3 T2VA format:\n- Shot-by-shot visual prose starting with `[Shot 1] ...` (and `[Shot 2] At 00:05.000, ...` if multi-shot) detailing concrete action, camera motion type + amplitude + speed, lighting, and pacing.\n- `overall_soundscape:` — grounded diegetic ambient & foley sound cues.\n- `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only."),
+                output: "text",
+                json_schema_hint: None,
+                supports_negative_prompt: false,
+                default_negative_prompt: None,
+                avoid: &["vague cinematic filler such as masterpiece, 8k, or award-winning", "omitting camera motion speed/amplitude or audio cues", "freezing a referenced <asset> instead of stating retention_analysis for motion"],
+                rewriter: RewriterSamplingSpec {
+                    temperature: 0.45,
+                    edit_temperature: Some(0.35),
+                    max_tokens: 1024,
+                    edit_max_tokens: Some(1024),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    thinking: Some(false),
+                },
+                recommended: Some(RecommendedDefaultsSpec {
+                    cfg: None,
+                    steps: Some(30),
+                    megapixels: None,
+                    aspect_ratios: &["16:9", "9:16", "1:1", "4:3", "2.39:1"],
+                }),
+            },
+        ],
+    },
+];
+
+const RECIPES: &[RecipeSpec] = &[
+    RecipeSpec {
+        name: "bf16",
+        lane: "bf16",
+        module: "minimax_h3.preparation.job",
+        export: "BF16",
+        fingerprint: "",
+        calibrate: None,
+        model_class: "H3Model",
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        plan: QuantizePlanSpec {
+            kind: "derivation",
+            encoding: "",
+            components: &[],
+            include: &[],
+            exclude: &[],
+            encodings: &[],
+            output_precision: None,
+            hook: Some("minimax_h3.preparation.job:quantize_lane"),
+        },
+    },
+    RecipeSpec {
+        name: "bf16_full",
+        lane: "bf16-full",
+        module: "minimax_h3.preparation.job",
+        export: "BF16_FULL",
+        fingerprint: "",
+        calibrate: None,
+        model_class: "H3Model",
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        plan: QuantizePlanSpec {
+            kind: "derivation",
+            encoding: "",
+            components: &[],
+            include: &[],
+            exclude: &[],
+            encodings: &[],
+            output_precision: None,
+            hook: Some("minimax_h3.preparation.job:quantize_lane"),
+        },
+    },
+    RecipeSpec {
+        name: "fp8",
+        lane: "fp8",
+        module: "minimax_h3.preparation.job",
+        export: "FP8",
+        fingerprint: "",
+        calibrate: None,
+        model_class: "H3Model",
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        plan: QuantizePlanSpec {
+            kind: "derivation",
+            encoding: "",
+            components: &[],
+            include: &[],
+            exclude: &[],
+            encodings: &[],
+            output_precision: None,
+            hook: Some("minimax_h3.preparation.job:quantize_lane"),
+        },
+    },
+    RecipeSpec {
+        name: "int8",
+        lane: "int8",
+        module: "minimax_h3.preparation.job",
+        export: "INT8",
+        fingerprint: "",
+        calibrate: None,
+        model_class: "H3Model",
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        plan: QuantizePlanSpec {
+            kind: "derivation",
+            encoding: "",
+            components: &[],
+            include: &[],
+            exclude: &[],
+            encodings: &[],
+            output_precision: None,
+            hook: Some("minimax_h3.preparation.job:quantize_lane"),
+        },
+    },
+    RecipeSpec {
+        name: "nvfp4",
+        lane: "nvfp4",
+        module: "minimax_h3.preparation.job",
+        export: "NVFP4",
+        fingerprint: "",
+        calibrate: None,
+        model_class: "H3Model",
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        plan: QuantizePlanSpec {
+            kind: "derivation",
+            encoding: "",
+            components: &[],
+            include: &[],
+            exclude: &[],
+            encodings: &[],
+            output_precision: None,
+            hook: Some("minimax_h3.preparation.job:quantize_lane"),
+        },
+    },
+    RecipeSpec {
+        name: "w4a8",
+        lane: "w4a8",
+        module: "minimax_h3.preparation.job",
+        export: "W4A8",
+        fingerprint: "",
+        calibrate: None,
+        model_class: "H3Model",
+        component_use: &[
+            ("carried_sound", &["audio_vae"]),
+            ("condition_fl2va_media", &["vae"]),
+            ("condition_ref2va_media", &["audio_vae", "vae"]),
+            ("decode_audio", &["audio_vae"]),
+            ("decode_latents", &["vae"]),
+            ("decode_video", &["vae"]),
+            ("encode_clip", &["vae"]),
+            ("held_sound", &["audio_vae"]),
+            ("sample_fl2va", &["transformer"]),
+            ("sample_ref2va", &["transformer_ref"]),
+            ("silence", &["audio_vae"]),
+        ],
+        plan: QuantizePlanSpec {
+            kind: "derivation",
+            encoding: "",
+            components: &[],
+            include: &[],
+            exclude: &[],
+            encodings: &[],
+            output_precision: None,
+            hook: Some("minimax_h3.preparation.job:quantize_lane"),
+        },
+    },
+];
+
+/// Canonical specification for `_/minimax-h3`.
+pub const SPEC: ModelSpec = ModelSpec {
+    id: "_/minimax-h3",
+    aliases: &["_/minimax_h3", "_/minimaxh3"],
+    release: "0.17.0",
+    revision: 1,
+    updated_at: "2026-12-17T00:00:00Z",
+    title: "MiniMax H3",
+    summary: "MiniMax H3 video with sound: a shot of any length, an edit of a plate, and its upscale",
+    runtime: RuntimeKind::Strassen,
+    family: "minimax-h3",
+    application: "h3:app",
+    entrypoints: ENTRYPOINTS,
+    slots: EDIT_SLOTS,
+    parallel_degrees: &[1, 2, 4],
+    canvas: None,
+    prompting: PromptingSpec {
+        dialect: "six_section",
+        edit_first: true,
+        native_rewriter: None,
+        supports_negative: false,
+    },
+    prompting_profiles: PROMPTING_PROFILES,
+    recipes: RECIPES,
+    retired_fields: &[],
+};
