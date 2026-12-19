@@ -14,12 +14,13 @@
 #[doc(hidden)]
 pub mod abi;
 pub mod catalog;
+pub mod pins;
 pub mod plan_cache;
 pub mod telemetry;
 
-pub use abi::{SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH};
 #[cfg(feature = "cuda")]
 pub use abi::probe_sidecar_abi_version;
+pub use abi::{SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH};
 pub use catalog::{
     KernelCategory, KernelDescriptor, KernelRegistry, NATIVE_KERNEL_INVENTORY, SmArch,
     TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
@@ -31,6 +32,10 @@ pub use catalog::{
     cudnn_library_candidates, cudnn_library_candidates_for_os, discover_sidecar_path,
     sidecar_search_candidates, sidecar_search_candidates_with, windows_cublaslt_library_candidates,
     windows_cuda_dll_search_dirs, windows_dll_candidates_with,
+};
+pub use pins::{
+    KERNEL_INPUT_HASH, KERNEL_PINS, KERNEL_PINS_STRICT, KernelPin, KernelPinsReport,
+    OwnedKernelPin, current_pins_report, is_valid_sha256_hex, kernel_pin, kernel_pins_for_target,
 };
 pub use plan_cache::{
     BoundedLruPlanCache, DEFAULT_CUDNN_PLAN_CACHE_MAX_BYTES, DEFAULT_CUDNN_PLAN_CACHE_MAX_ENTRIES,

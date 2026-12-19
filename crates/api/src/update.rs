@@ -464,6 +464,242 @@ fn verify_and_install_rc_file(
     })
 }
 
+/// Co-installs any compiled-in pinned kernel sidecars (CUDA `.so`/`.dll` or macOS `.metallib`)
+/// required by the newly installed `cozy` binary at `binary` for this host's detected local GPU(s)
+/// (`cr-404`).
+///
+/// - CPU-only hosts: immediate no-op with zero network calls.
+/// - Queries `<binary> __cozy_runtime --print-kernel-pins` so the newly installed `cozy` binary's
+///   exact pins are honored (never the old updater process's pins).
+/// - Warm matches (`file_sha256 == pin.sha256` and passing header/ABI probe) perform zero network
+///   calls; missing or mismatched blobs are fetched directly from `pin.url` (honoring
+///   `download_url` / `COZY_DOWNLOAD_URL` mirror override if set), verified against `pin.sha256`
+///   and `<binary> __cozy_runtime --check-sidecar-abi` (or `MTLB` magic on macOS), and atomically
+///   swapped under `~/.cozy/sidecars/.install.lock`.
+pub async fn co_install_pinned_kernels(
+    home: &platform::paths::Home,
+    binary: &Path,
+    version: &str,
+    download_url: Option<&str>,
+) -> Result<Vec<String>, Error> {
+    let probe = crate::sidecars::detect_local_gpus();
+    let Some(backend) = probe.backend else {
+        return Ok(Vec::new());
+    };
+    let required_sms = crate::sidecars::kernel_pin_targets_for_backend(TARGET, &backend);
+    if required_sms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pins_out = std::process::Command::new(binary)
+        .args(["__cozy_runtime", "--print-kernel-pins"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| local("query kernel pins from the new cozy binary", e))?;
+    if !pins_out.status.success() {
+        let stderr = String::from_utf8_lossy(&pins_out.stderr);
+        if stderr.contains("--print-kernel-pins")
+            && (stderr.contains("unexpected argument")
+                || stderr.contains("wasn't expected")
+                || stderr.contains("unrecognized")
+                || stderr.contains("unknown option"))
+        {
+            return Ok(Vec::new());
+        }
+        return Err(Error::new(
+            Kind::Validation,
+            "kernel_pins_probe_failed",
+            format!(
+                "{} __cozy_runtime --print-kernel-pins failed: {}",
+                binary.display(),
+                stderr.trim()
+            ),
+        ));
+    }
+    let report: strassen_kernels::pins::KernelPinsReport =
+        serde_json::from_slice(&pins_out.stdout).map_err(|e| {
+            Error::new(
+                Kind::Validation,
+                "kernel_pins_probe_failed",
+                format!("invalid kernel pins JSON from {}: {e}", binary.display()),
+            )
+        })?;
+    let Some(expected_schema_hash) = crate::sidecars::parse_schema_hash_hex(&report.schema_hash)
+    else {
+        return Err(Error::new(
+            Kind::Validation,
+            "kernel_pins_probe_failed",
+            format!("unparseable schema_hash {:?} in kernel pins report", report.schema_hash),
+        ));
+    };
+
+    let dirs = crate::sidecars::resolve_dirs_for_version(home, Some(binary), version)
+        .map_err(|e| local("prepare local GPU sidecar directory", e))?;
+    let sidecars_root = home.sidecars();
+    std::fs::create_dir_all(&sidecars_root)
+        .map_err(|e| local("create ~/.cozy/sidecars", e))?;
+    let _lock = platform::lock::LockFile::new(sidecars_root.join(".install.lock"))
+        .lock(platform::lock::Kind::Exclusive)
+        .map_err(|e| local("lock ~/.cozy/sidecars", io::Error::from(e)))?;
+
+    let all_lib_dirs = dirs.all_lib_dirs();
+    let mut installed = Vec::new();
+    for sm in &required_sms {
+        let Some(pin) = report.pins.iter().find(|p| p.target == TARGET && p.sm == *sm) else {
+            if report.strict {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "kernel_pin_missing",
+                    format!("cozy {version} has no kernel pin for ({TARGET}, {sm})"),
+                ));
+            }
+            continue;
+        };
+        if !strassen_kernels::pins::is_valid_sha256_hex(&pin.sha256)
+            || pin.schema_hash != expected_schema_hash
+        {
+            if report.strict {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "kernel_pin_invalid",
+                    format!(
+                        "cozy {version} kernel pin ({TARGET}, {sm}) has invalid sha256 or schema_hash"
+                    ),
+                ));
+            }
+            continue;
+        }
+        let is_metal = pin.local_name == release::STRASSEN_APPLE_METALLIB;
+        if !is_metal && !release::is_exact_cuda_sidecar_filename(&pin.local_name) {
+            return Err(Error::new(
+                Kind::Validation,
+                "strassen_sidecar_protected",
+                format!("refusing unsafe pinned kernel filename {:?}", pin.local_name),
+            ));
+        }
+
+        let existing = all_lib_dirs
+            .iter()
+            .map(|d| d.join(&pin.local_name))
+            .find(|p| p.is_file());
+        if let Some(ref existing_path) = existing
+            && file_sha256_hex(existing_path)
+                .ok()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256))
+            && probe_pinned_kernel_file(binary, existing_path, is_metal, &all_lib_dirs).is_ok()
+        {
+            continue;
+        }
+
+        let url = crate::sidecars::resolve_pin_download_url(pin, download_url);
+        if url.is_empty() {
+            continue;
+        }
+        let part = part_file(&dirs.lib_dir, &pin.sha256)
+            .map_err(|e| local("create temporary kernel download file", e))?;
+        let mut noop = |_: u64| {};
+        let (downloaded, actual_sha) = tensorfs::fetch::get_pinned_into(&url, &part, &mut noop)
+            .await
+            .map_err(|e| unavailable(&url, e))?;
+        if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
+            drop(downloaded);
+            return Err(Error::new(
+                Kind::Validation,
+                "checksum_mismatch",
+                format!(
+                    "pinned kernel {} from {url} sha256 {actual_sha} does not match pin {}",
+                    pin.local_name, pin.sha256
+                ),
+            ));
+        }
+        let staged = stage_binary(downloaded, &dirs.lib_dir.join(&pin.local_name))
+            .map_err(|e| local("stage pinned kernel sidecar", e))?;
+        drop(part);
+        probe_pinned_kernel_file(binary, &staged, is_metal, &all_lib_dirs)?;
+        let dest = dirs.lib_dir.join(&pin.local_name);
+        platform::durable::replace_program(&dest, &staged)
+            .map_err(|e| local(&format!("install {}", dest.display()), e))?;
+        installed.push(pin.local_name.clone());
+    }
+
+    Ok(installed)
+}
+
+fn file_sha256_hex(path: &Path) -> io::Result<String> {
+    use io::Read as _;
+    use sha2::{Digest as _, Sha256};
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn probe_pinned_kernel_file(
+    binary: &Path,
+    path: &Path,
+    is_metal: bool,
+    lib_dirs: &[&Path],
+) -> Result<(), Error> {
+    if is_metal {
+        use io::Read as _;
+        let mut magic = [0u8; 4];
+        File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| local("read staged metallib header", e))?;
+        if &magic != b"MTLB" {
+            return Err(Error::new(
+                Kind::Validation,
+                "sidecar_abi_mismatch",
+                format!("{} is not a valid Apple Metal library (missing MTLB header)", path.display()),
+            ));
+        }
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(["__cozy_runtime", "--check-sidecar-abi"])
+        .arg(path)
+        .stdin(std::process::Stdio::null());
+    if !lib_dirs.is_empty() {
+        #[cfg(target_os = "linux")]
+        let var = "LD_LIBRARY_PATH";
+        #[cfg(target_os = "macos")]
+        let var = "DYLD_LIBRARY_PATH";
+        #[cfg(windows)]
+        let var = "PATH";
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let var = "LD_LIBRARY_PATH";
+        let mut paths: Vec<PathBuf> = lib_dirs.iter().map(|p| (*p).to_path_buf()).collect();
+        if let Some(existing) = std::env::var_os(var) {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env(var, joined);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| local("probe staged kernel sidecar ABI", e))?;
+    if !out.status.success() {
+        return Err(Error::new(
+            Kind::Validation,
+            "sidecar_abi_mismatch",
+            format!(
+                "kernel sidecar {} failed ABI verification: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A release document, read whole by TensorFS's one GET rule; the archive it names is held to its digest.
 async fn text(url: &str) -> Result<String, Error> {
     let mut body = Vec::new();

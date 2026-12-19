@@ -1,0 +1,882 @@
+name: _build-kernels
+# Reusable content-addressed CUDA & Metal kernel sidecar build + cache workflow (`cr-404`).
+#
+# Inputs:
+#   platform_set: 'linux-x86_64' (rc-dev fast path) | 'all' (cozy-publish: Linux x86_64/aarch64 + Windows x86_64 + macOS aarch64)
+#   sha:          exact commit SHA to checkout
+#
+# Content addressing & zero-rebuild cache:
+#   - Computes `kernel_input_hash` via `scripts/kernel-input-hash.sh` and `schema_hash` via
+#     `strassen-kernels-codegen --print-hash`.
+#   - Checks immutable GitHub prerelease `kernel-blobs-<hash12>` (`--prerelease --latest=false`).
+#   - Verifies Sigstore attestation on `KERNEL-PINS-<hash12>.toml` and checks whether every required
+#     `(target, sm)` entry for `platform_set` is already cached with matching `schema_hash`.
+#   - On HIT: uploads `kernel-pins.toml` artifact directly from `plan` and skips ALL CUDA/Metal jobs.
+#   - On MISS / partial hit (e.g. `linux-x86_64` already cached from `rc-dev`, `cozy-publish` needs
+#     `all`): compiles ONLY missing `(target, sm)` blobs, uploads immutable blobs to
+#     `kernel-blobs-<hash12>`, merges + attests `KERNEL-PINS-<hash12>.toml`, and uploads the
+#     `kernel-pins.toml` artifact for callers to bake into `cozy` via `COZY_REQUIRE_KERNEL_PINS=1`.
+on:
+  workflow_call:
+    inputs:
+      platform_set:
+        description: "Required platform coverage: 'linux-x86_64' or 'all'"
+        type: string
+        required: false
+        default: linux-x86_64
+      sha:
+        description: "Exact commit SHA to checkout"
+        type: string
+        required: true
+    outputs:
+      kernel_input_hash:
+        description: "Deterministic 64-hex SHA-256 over all kernel inputs"
+        value: ${{ jobs.plan.outputs.kernel_input_hash }}
+      pins_artifact_name:
+        description: "Workflow artifact name containing verified kernel-pins.toml"
+        value: ${{ jobs.plan.outputs.pins_artifact_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: kernels plan (${{ inputs.platform_set }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      kernel_input_hash: ${{ steps.plan.outputs.kernel_input_hash }}
+      hash12: ${{ steps.plan.outputs.hash12 }}
+      schema_hash: ${{ steps.plan.outputs.schema_hash }}
+      abi_version: ${{ steps.plan.outputs.abi_version }}
+      pins_artifact_name: ${{ steps.plan.outputs.pins_artifact_name }}
+      cache_hit: ${{ steps.plan.outputs.cache_hit }}
+      need_linux: ${{ steps.plan.outputs.need_linux }}
+      linux_matrix: ${{ steps.plan.outputs.linux_matrix }}
+      need_windows: ${{ steps.plan.outputs.need_windows }}
+      windows_matrix: ${{ steps.plan.outputs.windows_matrix }}
+      need_macos: ${{ steps.plan.outputs.need_macos }}
+      linux_cuda_image: ${{ steps.plan.outputs.linux_cuda_image }}
+      windows_runner: ${{ steps.plan.outputs.windows_runner }}
+      macos_runner: ${{ steps.plan.outputs.macos_runner }}
+      cutlass_ref: ${{ steps.plan.outputs.cutlass_ref }}
+      comfy_kitchen_ref: ${{ steps.plan.outputs.comfy_kitchen_ref }}
+      cudnn_frontend_ref: ${{ steps.plan.outputs.cudnn_frontend_ref }}
+      kernel_repos_hash: ${{ steps.plan.outputs.kernel_repos_hash }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM_SET: ${{ inputs.platform_set }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - id: plan
+        name: Compute kernel input hash, check immutable blob release, and plan missing targets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$PLATFORM_SET" in
+            linux-x86_64 | all) ;;
+            *)
+              echo "::error::unsupported platform_set '$PLATFORM_SET' (expected 'linux-x86_64' or 'all')"
+              exit 1
+              ;;
+          esac
+
+          toml_get() {
+            local file="$1" section="$2" key="$3"
+            awk -v sec="[$section]" -v k="$key" '
+              /^[[:space:]]*\[/ {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                sub(/[[:space:]]*(#.*)?$/, "", line)
+                in_sec = (line == sec)
+                next
+              }
+              in_sec && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+                val = $0
+                sub(/^[^=]*=[[:space:]]*"/, "", val)
+                sub(/".*$/, "", val)
+                print val
+                exit
+              }
+            ' "$file"
+          }
+
+          upstream_ref() {
+            local section="$1"
+            local ref
+            ref="$(toml_get crates/strassen-kernels/UPSTREAM-PINS.toml "$section" commit || true)"
+            if [ -z "$ref" ]; then
+              ref="$(toml_get crates/strassen-kernels/UPSTREAM-PINS.toml "$section" tag || true)"
+            fi
+            [ -n "$ref" ] || { echo "::error::missing commit/tag for [$section] in UPSTREAM-PINS.toml"; exit 1; }
+            printf '%s\n' "$ref"
+          }
+
+          kernel_input_hash="$(./scripts/kernel-input-hash.sh)"
+          if [[ ! "$kernel_input_hash" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::scripts/kernel-input-hash.sh returned invalid SHA-256 '$kernel_input_hash'"
+            exit 1
+          fi
+          hash12="${kernel_input_hash:0:12}"
+          release_tag="kernel-blobs-${hash12}"
+          pins_artifact_name="kernel-pins-${hash12}-${PLATFORM_SET}"
+
+          schema_hash="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-hash)"
+          abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-abi-version)"
+
+          linux_cuda_image="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cuda_container_image)"
+          windows_runner="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml windows runner)"
+          macos_runner="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml macos runner)"
+          [ -n "$linux_cuda_image" ] || { echo "::error::missing [linux].cuda_container_image in TOOLCHAIN-PINS.toml"; exit 1; }
+          [ -n "$windows_runner" ] || { echo "::error::missing [windows].runner in TOOLCHAIN-PINS.toml"; exit 1; }
+          [ -n "$macos_runner" ] || { echo "::error::missing [macos].runner in TOOLCHAIN-PINS.toml"; exit 1; }
+
+          cutlass_ref="$(upstream_ref pins.cutlass)"
+          comfy_kitchen_ref="$(upstream_ref pins.comfy_kitchen)"
+          cudnn_frontend_ref="$(upstream_ref pins.cudnn_frontend)"
+          kernel_repos_hash="$(cat crates/strassen-kernels/UPSTREAM-PINS.toml crates/strassen-kernels/TOOLCHAIN-PINS.toml | sha256sum | cut -c1-16)"
+
+          verified_pins="none"
+          mkdir -p cached out
+          if gh release view "$release_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            held_assets="$(gh release view "$release_tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' || true)"
+            pins_file="KERNEL-PINS-${hash12}.toml"
+            bundle_file="${pins_file}.sigstore.jsonl"
+            if grep -qxF "$pins_file" <<< "$held_assets" && grep -qxF "$bundle_file" <<< "$held_assets"; then
+              gh release download "$release_tag" -R "$GITHUB_REPOSITORY" \
+                -p "$pins_file" -p "$bundle_file" -D cached --clobber
+              if gh attestation verify "cached/$pins_file" \
+                --repo "$GITHUB_REPOSITORY" \
+                --bundle "cached/$bundle_file" \
+                --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml"; then
+                # Verify every asset_name listed in the attested manifest actually exists on the release.
+                assets_ok="true"
+                while IFS= read -r listed_asset; do
+                  [ -n "$listed_asset" ] || continue
+                  if ! grep -qxF "$listed_asset" <<< "$held_assets"; then
+                    echo "::warning::attested $pins_file references missing release asset '$listed_asset'; ignoring cached manifest"
+                    assets_ok="false"
+                    break
+                  fi
+                done < <(sed -nE 's/^[[:space:]]*asset_name[[:space:]]*=[[:space:]]*"([^"]+)".*$/\1/p' "cached/$pins_file")
+                if [ "$assets_ok" = "true" ]; then
+                  verified_pins="cached/$pins_file"
+                fi
+              else
+                echo "::warning::Sigstore attestation verification failed for $release_tag/$pins_file; treating as cache miss"
+              fi
+            fi
+          fi
+
+          missing_tsv="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
+            --missing-pins "$verified_pins" \
+            --platform-set "$PLATFORM_SET" \
+            --expected-input-hash "$kernel_input_hash")"
+
+          cache_hit="false"
+          need_linux="false"
+          need_windows="false"
+          need_macos="false"
+          linux_matrix='{"include":[]}'
+          windows_matrix='[]'
+
+          if [ -z "$missing_tsv" ] && [ "$verified_pins" != "none" ]; then
+            cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
+              --check-pins "$verified_pins" \
+              --platform-set "$PLATFORM_SET" \
+              --expected-input-hash "$kernel_input_hash"
+            cp "$verified_pins" out/kernel-pins.toml
+            cache_hit="true"
+          else
+            linux_rows=""
+            win_rows=""
+            while IFS=$'\t' read -r target os arch sm local_name; do
+              [ -n "$target" ] || continue
+              sm_num="${sm#sm}"
+              case "$target" in
+                x86_64-unknown-linux-gnu)
+                  linux_rows+="$(jq -cn --arg sm "$sm_num" '{name:"linux-x86_64",runner:"ubuntu-24.04",target:"x86_64-unknown-linux-gnu",arch_slug:"linux-x86_64",sm:$sm}')"$'\n'
+                  ;;
+                aarch64-unknown-linux-gnu)
+                  linux_rows+="$(jq -cn --arg sm "$sm_num" '{name:"linux-aarch64",runner:"ubuntu-24.04-arm",target:"aarch64-unknown-linux-gnu",arch_slug:"linux-aarch64",sm:$sm}')"$'\n'
+                  ;;
+                x86_64-pc-windows-msvc)
+                  win_rows+="$(jq -cn --arg sm "$sm_num" '$sm')"$'\n'
+                  ;;
+                aarch64-apple-darwin)
+                  need_macos="true"
+                  ;;
+                *)
+                  echo "::error::unexpected missing target '$target' ($sm)"
+                  exit 1
+                  ;;
+              esac
+            done <<< "$missing_tsv"
+
+            if [ -n "$linux_rows" ]; then
+              linux_matrix="$(printf '%s' "$linux_rows" | jq -cs '{include: .}')"
+              need_linux="true"
+            fi
+            if [ -n "$win_rows" ]; then
+              windows_matrix="$(printf '%s' "$win_rows" | jq -cs '.')"
+              need_windows="true"
+            fi
+          fi
+
+          {
+            echo "kernel_input_hash=$kernel_input_hash"
+            echo "hash12=$hash12"
+            echo "schema_hash=$schema_hash"
+            echo "abi_version=$abi_version"
+            echo "pins_artifact_name=$pins_artifact_name"
+            echo "cache_hit=$cache_hit"
+            echo "need_linux=$need_linux"
+            echo "linux_matrix=$linux_matrix"
+            echo "need_windows=$need_windows"
+            echo "windows_matrix=$windows_matrix"
+            echo "need_macos=$need_macos"
+            echo "linux_cuda_image=$linux_cuda_image"
+            echo "windows_runner=$windows_runner"
+            echo "macos_runner=$macos_runner"
+            echo "cutlass_ref=$cutlass_ref"
+            echo "comfy_kitchen_ref=$comfy_kitchen_ref"
+            echo "cudnn_frontend_ref=$cudnn_frontend_ref"
+            echo "kernel_repos_hash=$kernel_repos_hash"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Kernel Pins Plan (\`platform_set=$PLATFORM_SET\`)"
+            echo "- \`kernel_input_hash\`: \`$kernel_input_hash\` (\`$release_tag\`)"
+            echo "- \`schema_hash\`: \`$schema_hash\` (ABI \`v$abi_version\`)"
+            echo "- \`cache_hit\`: \`$cache_hit\` (linux=\`$need_linux\`, windows=\`$need_windows\`, macos=\`$need_macos\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload cached kernel-pins.toml artifact (HIT)
+        if: ${{ steps.plan.outputs.cache_hit == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.plan.outputs.pins_artifact_name }}
+          path: out/kernel-pins.toml
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: kernel (${{ matrix.name }} sm${{ matrix.sm }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.need_linux == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ needs.plan.outputs.linux_cuda_image }}
+    timeout-minutes: 45
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.linux_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Install CMake, Ninja, binutils, and Rust toolchain for codegen
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache curl ca-certificates xz-utils binutils
+          rm -rf /var/lib/apt/lists/*
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, cuDNN 9 headers)
+        id: kernel-repos-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            third_party/cutlass
+            third_party/comfy-kitchen
+            third_party/cudnn-frontend
+            third_party/cudnn-include
+          key: kernel-repos-${{ matrix.arch_slug }}-${{ needs.plan.outputs.kernel_repos_hash }}
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: ${{ needs.plan.outputs.cutlass_ref }}
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned Comfy-Org comfy-kitchen
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/comfy-kitchen
+          ref: ${{ needs.plan.outputs.comfy_kitchen_ref }}
+          path: third_party/comfy-kitchen
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA cudnn-frontend
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cudnn-frontend
+          ref: ${{ needs.plan.outputs.cudnn_frontend_ref }}
+          path: third_party/cudnn-frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch SHA-256 verified cuDNN 9 headers (from TOOLCHAIN-PINS.toml)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+        run: |
+          set -euo pipefail
+          toml_get() {
+            awk -v sec="[$2]" -v k="$3" '
+              /^[[:space:]]*\[/ {
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                sub(/[[:space:]]*(#.*)?$/, "", line)
+                in_sec = (line == sec)
+                next
+              }
+              in_sec && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+                val = $0
+                sub(/^[^=]*=[[:space:]]*"/, "", val)
+                sub(/".*$/, "", val)
+                print val
+                exit
+              }
+            ' "$1"
+          }
+          case "$ARCH_SLUG" in
+            linux-x86_64)
+              url="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_x86_64_url)"
+              expected_sha="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_x86_64_sha256)"
+              ;;
+            linux-aarch64)
+              url="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_aarch64_url)"
+              expected_sha="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cudnn_headers_aarch64_sha256)"
+              ;;
+            *)
+              echo "::error::unsupported ARCH_SLUG '$ARCH_SLUG'"
+              exit 1
+              ;;
+          esac
+          [ -n "$url" ] && [ -n "$expected_sha" ] || { echo "::error::missing cuDNN header pin for $ARCH_SLUG in TOOLCHAIN-PINS.toml"; exit 1; }
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors -o "$tmp/cudnn.tar.xz" "$url"
+          echo "$expected_sha  $tmp/cudnn.tar.xz" | sha256sum --check --strict -
+          tar -xJf "$tmp/cudnn.tar.xz" -C "$tmp" --wildcards '*/include/*'
+          rm -rf third_party/cudnn-include
+          mkdir -p third_party/cudnn-include
+          cp "$tmp"/cudnn-*/include/*.h third_party/cudnn-include/
+          test -f third_party/cudnn-include/cudnn.h
+
+      - name: Build per-SM Linux CUDA sidecar (CMake + Ninja + POST_BUILD verify_sidecar)
+        shell: bash
+        env:
+          SM: ${{ matrix.sm }}
+          TARGET: ${{ matrix.target }}
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+          HASH12: ${{ needs.plan.outputs.hash12 }}
+          STRASSEN_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          nvcc --version
+          cmake --version
+          ninja --version
+          repo_root="$PWD"
+          rm -rf dist
+          mkdir -p dist
+
+          local_name="libstrassen_kernels_sm${SM}.so"
+          asset_name="libstrassen_kernels_sm${SM}-${ARCH_SLUG}-${HASH12}.so"
+          arch="${ARCH_SLUG#linux-}"
+
+          (
+            cd crates/strassen-kernels
+            cmake --preset "sm${SM}" \
+              -DCUTLASS_DIR="$repo_root/third_party/cutlass" \
+              -DCOMFY_KITCHEN_DIR="$repo_root/third_party/comfy-kitchen" \
+              -DCUDNN_FRONTEND_DIR="$repo_root/third_party/cudnn-frontend" \
+              -DCUDNN_INCLUDE_DIR="$repo_root/third_party/cudnn-include"
+            cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}"
+          )
+          cp "crates/strassen-kernels/build/sm${SM}/${local_name}" "dist/${asset_name}"
+          chmod 0755 "dist/${asset_name}"
+          ldd "dist/${asset_name}" || true
+
+          digest="$(sha256sum "dist/${asset_name}" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$digest" "$asset_name" > "dist/${asset_name}.sha256"
+          printf '%s|%s|%s|%s|%s|%s|%s\n' \
+            "$TARGET" "linux" "$arch" "sm${SM}" "$local_name" "$asset_name" "$digest" > dist/pin.meta
+
+      - name: Attest Linux per-SM kernel blob
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/libstrassen_kernels_sm${{ matrix.sm }}-${{ matrix.arch_slug }}-${{ needs.plan.outputs.hash12 }}.so
+
+      - name: Upload Linux per-SM kernel unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-unit-${{ matrix.arch_slug }}-sm${{ matrix.sm }}-${{ needs.plan.outputs.hash12 }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  build-windows:
+    name: kernel (windows-x86_64 sm${{ matrix.sm }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.need_windows == 'true' }}
+    runs-on: ${{ needs.plan.outputs.windows_runner }}
+    timeout-minutes: 45
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        sm: ${{ fromJson(needs.plan.outputs.windows_matrix) }}
+    steps:
+      - name: Enable Windows longpaths
+        shell: bash
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, cuDNN 9 headers)
+        id: kernel-repos-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            third_party/cutlass
+            third_party/comfy-kitchen
+            third_party/cudnn-frontend
+            third_party/cudnn-include
+          key: kernel-repos-Windows-${{ needs.plan.outputs.kernel_repos_hash }}
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: ${{ needs.plan.outputs.cutlass_ref }}
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned Comfy-Org comfy-kitchen
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/comfy-kitchen
+          ref: ${{ needs.plan.outputs.comfy_kitchen_ref }}
+          path: third_party/comfy-kitchen
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA cudnn-frontend
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cudnn-frontend
+          ref: ${{ needs.plan.outputs.cudnn_frontend_ref }}
+          path: third_party/cudnn-frontend
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fetch SHA-256 verified cuDNN 9 headers (from TOOLCHAIN-PINS.toml)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-TomlKey($Path, $Section, $Key) {
+            $inSec = $false
+            foreach ($line in Get-Content -LiteralPath $Path) {
+              if ($line -match '^\s*\[([^\]]+)\]') { $inSec = ($Matches[1].Trim() -eq $Section); continue }
+              if ($inSec -and $line -match "^\s*$([regex]::Escape($Key))\s*=\s*""([^""]+)""") { return $Matches[1] }
+            }
+            throw "Missing [$Section].$Key in $Path"
+          }
+          $Pins = "crates\strassen-kernels\TOOLCHAIN-PINS.toml"
+          $CudnnUrl = Get-TomlKey $Pins "windows" "cudnn_headers_url"
+          $CudnnSha256 = Get-TomlKey $Pins "windows" "cudnn_headers_sha256"
+          $CudnnZip = Join-Path $env:RUNNER_TEMP "cudnn-headers.zip"
+          $StageDir = Join-Path $env:RUNNER_TEMP "cudnn-headers-stage"
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $CudnnZip $CudnnUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $CudnnUrl" }
+          $Actual = (Get-FileHash -Path $CudnnZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($Actual -ne $CudnnSha256) { throw "SHA-256 mismatch for cuDNN: got $Actual expected $CudnnSha256" }
+          if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+          Expand-Archive -Path $CudnnZip -DestinationPath $StageDir -Force
+          $IncludeSrc = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "include" }
+          $IncludeDst = Join-Path $PWD "third_party\cudnn-include"
+          if (Test-Path $IncludeDst) { Remove-Item -Recurse -Force $IncludeDst }
+          New-Item -ItemType Directory -Force -Path $IncludeDst | Out-Null
+          Copy-Item -Path (Join-Path $IncludeSrc "*.h") -Destination $IncludeDst -Force
+          if (-not (Test-Path (Join-Path $IncludeDst "cudnn.h"))) { throw "cudnn.h missing after extraction" }
+          Remove-Item -Recurse -Force $StageDir, $CudnnZip -ErrorAction SilentlyContinue
+
+      - name: Install CUDA redistrib toolchain (from TOOLCHAIN-PINS.toml)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-TomlKey($Path, $Section, $Key) {
+            $inSec = $false
+            foreach ($line in Get-Content -LiteralPath $Path) {
+              if ($line -match '^\s*\[([^\]]+)\]') { $inSec = ($Matches[1].Trim() -eq $Section); continue }
+              if ($inSec -and $line -match "^\s*$([regex]::Escape($Key))\s*=\s*""([^""]+)""") { return $Matches[1] }
+            }
+            throw "Missing [$Section].$Key in $Path"
+          }
+          $Pins = "crates\strassen-kernels\TOOLCHAIN-PINS.toml"
+          $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-toolkit"
+          New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
+          $Base = Get-TomlKey $Pins "windows" "cuda_redist_base"
+          $Archives = @(
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_nvcc_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_nvcc_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_cudart_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cudart_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_crt_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_crt_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "cuda_cccl_path"); Sha256 = (Get-TomlKey $Pins "windows" "cuda_cccl_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "libnvvm_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvvm_sha256") },
+            @{ Path = (Get-TomlKey $Pins "windows" "libnvfatbin_path"); Sha256 = (Get-TomlKey $Pins "windows" "libnvfatbin_sha256") }
+          )
+          foreach ($Item in $Archives) {
+            $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))
+            $StageDir = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($Item.Path))
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $ZipPath "$Base/$($Item.Path)"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $($Item.Path)" }
+            $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -ne $Item.Sha256) { throw "SHA-256 mismatch for $($Item.Path): got $Actual expected $($Item.Sha256)" }
+            if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+            Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
+            $Inner = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1
+            if (-not $Inner) { throw "Unexpected archive layout in $($Item.Path)" }
+            Copy-Item -Path (Join-Path $Inner.FullName "*") -Destination $CudaRoot -Recurse -Force
+            Remove-Item -Recurse -Force $StageDir, $ZipPath -ErrorAction SilentlyContinue
+          }
+          $CudaBin = Join-Path $CudaRoot "bin"
+          $NvvmBin = Join-Path $CudaRoot "nvvm\bin"
+          if (-not (Test-Path (Join-Path $CudaBin "nvcc.exe"))) { throw "nvcc.exe not found at $CudaBin" }
+          if (-not (Test-Path (Join-Path $CudaRoot "include\crt\host_config.h"))) { throw "include\crt\host_config.h not found" }
+          "CUDA_PATH=$CudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build per-SM Windows CUDA sidecar (CMake + Ninja + POST_BUILD verify_sidecar)
+        shell: pwsh
+        env:
+          SM: ${{ matrix.sm }}
+          HASH12: ${{ needs.plan.outputs.hash12 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-TomlKey($Path, $Section, $Key) {
+            $inSec = $false
+            foreach ($line in Get-Content -LiteralPath $Path) {
+              if ($line -match '^\s*\[([^\]]+)\]') { $inSec = ($Matches[1].Trim() -eq $Section); continue }
+              if ($inSec -and $line -match "^\s*$([regex]::Escape($Key))\s*=\s*""([^""]+)""") { return $Matches[1] }
+            }
+            throw "Missing [$Section].$Key in $Path"
+          }
+          $MsvcToolset = Get-TomlKey "crates\strassen-kernels\TOOLCHAIN-PINS.toml" "windows" "msvc_toolset"
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install ninja" }
+          }
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $VsPath) { throw "Visual Studio x64 C++ tools not found" }
+          $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+          $EnvDump = cmd /c "`"$VsDevCmd`" -arch=amd64 -host_arch=amd64 -vcvars_ver=$MsvcToolset >nul && set"
+          foreach ($Line in $EnvDump) {
+            if ($Line -match '^([^=]+)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
+            }
+          }
+
+          nvcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --version
+          ninja --version
+
+          $Sm = $env:SM
+          $Hash12 = $env:HASH12
+          $RepoRoot = $PWD.Path
+          $DistDir = Join-Path $RepoRoot "dist"
+          if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
+          New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+
+          $CutlassDir = Join-Path $RepoRoot "third_party\cutlass"
+          $ComfyKitchenDir = Join-Path $RepoRoot "third_party\comfy-kitchen"
+          $CudnnFrontendDir = Join-Path $RepoRoot "third_party\cudnn-frontend"
+          $CudnnIncludeDir = Join-Path $RepoRoot "third_party\cudnn-include"
+          $LocalName = "strassen_kernels_sm$Sm.dll"
+          $AssetName = "strassen_kernels_sm$Sm-windows-x86_64-$Hash12.dll"
+          $OutDll = Join-Path $DistDir $AssetName
+
+          Push-Location (Join-Path $RepoRoot "crates\strassen-kernels")
+          try {
+            cmake --preset "sm$Sm-win" `
+              "-DCUTLASS_DIR=$CutlassDir" `
+              "-DCOMFY_KITCHEN_DIR=$ComfyKitchenDir" `
+              "-DCUDNN_FRONTEND_DIR=$CudnnFrontendDir" `
+              "-DCUDNN_INCLUDE_DIR=$CudnnIncludeDir"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build --preset "sm$Sm-win"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+          $BuiltDll = Join-Path $RepoRoot "crates\strassen-kernels\build\sm$Sm\$LocalName"
+          Copy-Item -Path $BuiltDll -Destination $OutDll -Force
+
+          $Hash = (Get-FileHash -Path $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()
+          $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText("$OutDll.sha256", "$Hash  $AssetName`n", $Utf8NoBom)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $DistDir "pin.meta"),
+            "x86_64-pc-windows-msvc|windows|x86_64|sm$Sm|$LocalName|$AssetName|$Hash`n",
+            $Utf8NoBom
+          )
+
+      - name: Attest Windows per-SM kernel blob
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen_kernels_sm${{ matrix.sm }}-windows-x86_64-${{ needs.plan.outputs.hash12 }}.dll
+
+      - name: Upload Windows per-SM kernel unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-unit-windows-x86_64-sm${{ matrix.sm }}-${{ needs.plan.outputs.hash12 }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  build-macos:
+    name: kernel (macos-aarch64 apple)
+    needs: [plan]
+    if: ${{ needs.plan.outputs.need_macos == 'true' }}
+    runs-on: ${{ needs.plan.outputs.macos_runner }}
+    timeout-minutes: 25
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Build Apple Silicon Metal shader library
+        shell: bash
+        env:
+          HASH12: ${{ needs.plan.outputs.hash12 }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          local_name="strassen_kernels_apple.metallib"
+          asset_name="strassen_kernels_apple-macos-aarch64-${HASH12}.metallib"
+          bash ./crates/strassen-kernels/scripts/build_metallib.sh "dist/${asset_name}"
+          chmod 0644 "dist/${asset_name}"
+          metallib_magic="$(head -c 4 "dist/${asset_name}" || true)"
+          if [ "$metallib_magic" != "MTLB" ]; then
+            echo "::error::${asset_name} missing MTLB header magic"
+            exit 1
+          fi
+          digest="$(shasum -a 256 "dist/${asset_name}" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$digest" "$asset_name" > "dist/${asset_name}.sha256"
+          printf '%s|%s|%s|%s|%s|%s|%s\n' \
+            "aarch64-apple-darwin" "macos" "aarch64" "apple" "$local_name" "$asset_name" "$digest" > dist/pin.meta
+
+      - name: Attest macOS Metal kernel blob
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen_kernels_apple-macos-aarch64-${{ needs.plan.outputs.hash12 }}.metallib
+
+      - name: Upload macOS Metal kernel unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-unit-macos-aarch64-apple-${{ needs.plan.outputs.hash12 }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-pins:
+    name: publish kernel blobs & pins (${{ needs.plan.outputs.hash12 }})
+    needs: [plan, build-linux, build-windows, build-macos]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cache_hit != 'true' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
+    concurrency:
+      group: kernel-blobs-${{ needs.plan.outputs.hash12 }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLATFORM_SET: ${{ inputs.platform_set }}
+      KERNEL_INPUT_HASH: ${{ needs.plan.outputs.kernel_input_hash }}
+      HASH12: ${{ needs.plan.outputs.hash12 }}
+      SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Download newly built kernel unit artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: kernel-unit-*-${{ needs.plan.outputs.hash12 }}
+          path: units
+          merge-multiple: false
+
+      - id: publish_blobs
+        name: Upload immutable kernel blobs and merge KERNEL-PINS manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="kernel-blobs-${HASH12}"
+          pins_file="KERNEL-PINS-${HASH12}.toml"
+          bundle_file="${pins_file}.sigstore.jsonl"
+          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+
+          if ! gh release view "$release_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$release_tag" -R "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --prerelease \
+              --latest=false \
+              --title "Immutable kernel blobs ${HASH12}" \
+              --notes "Content-addressed CUDA/Metal kernel sidecars for kernel_input_hash=${KERNEL_INPUT_HASH} (cr-404)."
+          fi
+
+          held_assets="$(gh release view "$release_tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' || true)"
+
+          # If an attested KERNEL-PINS manifest already exists on this immutable release (e.g. linux-x86_64
+          # published earlier by rc-dev and now extended to all by cozy-publish), verify and use as base.
+          mkdir -p base out verify_existing
+          base_args=()
+          if grep -qxF "$pins_file" <<< "$held_assets" && grep -qxF "$bundle_file" <<< "$held_assets"; then
+            gh release download "$release_tag" -R "$GITHUB_REPOSITORY" \
+              -p "$pins_file" -p "$bundle_file" -D base --clobber
+            gh attestation verify "base/$pins_file" \
+              --repo "$GITHUB_REPOSITORY" \
+              --bundle "base/$bundle_file" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml"
+            base_args=(--base "base/$pins_file")
+          fi
+
+          add_args=()
+          upload_files=()
+          shopt -s nullglob
+          for unit_dir in units/kernel-unit-*; do
+            [ -d "$unit_dir" ] || continue
+            [ -f "$unit_dir/pin.meta" ] || { echo "::error::missing $unit_dir/pin.meta"; exit 1; }
+            IFS='|' read -r target os arch sm local_name asset_name digest < "$unit_dir/pin.meta"
+            asset_path="$unit_dir/$asset_name"
+            [ -f "$asset_path" ] || { echo "::error::missing built blob $asset_path"; exit 1; }
+            (cd "$unit_dir" && sha256sum --check --strict "${asset_name}.sha256")
+            actual_sha="$(sha256sum "$asset_path" | awk '{print tolower($1)}')"
+            if [ "$actual_sha" != "$digest" ]; then
+              echo "::error::digest mismatch for $asset_name: $actual_sha != $digest"
+              exit 1
+            fi
+
+            if grep -qxF "$asset_name" <<< "$held_assets"; then
+              # Never clobber an existing immutable blob; verify its bytes match before reusing.
+              gh release download "$release_tag" -R "$GITHUB_REPOSITORY" -p "$asset_name" -D verify_existing --clobber
+              existing_sha="$(sha256sum "verify_existing/$asset_name" | awk '{print tolower($1)}')"
+              if [ "$existing_sha" != "$actual_sha" ]; then
+                echo "::warning::immutable blob $release_tag/$asset_name already exists with sha256=$existing_sha (local build=$actual_sha); keeping existing immutable release blob"
+                digest="$existing_sha"
+              fi
+              rm -f "verify_existing/$asset_name"
+            else
+              upload_files+=("$asset_path")
+            fi
+
+            add_args+=(--add "${target}|${os}|${arch}|${sm}|${local_name}|${asset_name}|${digest}|${base_url}/${asset_name}")
+          done
+
+          if [ "${#upload_files[@]}" -gt 0 ]; then
+            gh release upload "$release_tag" -R "$GITHUB_REPOSITORY" -- "${upload_files[@]}"
+          fi
+
+          cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
+            --merge-pins \
+            --input-hash "$KERNEL_INPUT_HASH" \
+            --out "out/${pins_file}" \
+            "${base_args[@]}" \
+            "${add_args[@]}"
+
+          cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
+            --check-pins "out/${pins_file}" \
+            --platform-set "$PLATFORM_SET" \
+            --expected-input-hash "$KERNEL_INPUT_HASH"
+
+          cp "out/${pins_file}" out/kernel-pins.toml
+          cat "out/${pins_file}"
+
+      - id: attest_pins
+        name: Attest KERNEL-PINS manifest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: out/KERNEL-PINS-${{ needs.plan.outputs.hash12 }}.toml
+
+      - name: Upload attested KERNEL-PINS manifest to immutable blob release
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest_pins.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          release_tag="kernel-blobs-${HASH12}"
+          pins_file="KERNEL-PINS-${HASH12}.toml"
+          bundle_file="${pins_file}.sigstore.jsonl"
+          [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing KERNEL-PINS attestation bundle"; exit 1; }
+          jq -c . "$BUNDLE" > "out/${bundle_file}"
+          gh release upload "$release_tag" -R "$GITHUB_REPOSITORY" --clobber \
+            "out/${bundle_file}" "out/${pins_file}"
+
+      - name: Upload verified kernel-pins.toml artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ needs.plan.outputs.pins_artifact_name }}
+          path: out/kernel-pins.toml
+          if-no-files-found: error
+          retention-days: 7

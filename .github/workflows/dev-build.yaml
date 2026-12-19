@@ -45,6 +45,14 @@ on:
         description: Caller's id, shown in the run name so the caller can find its run
         type: string
         default: ''
+      kernel_pins_artifact:
+        description: "Optional workflow artifact name containing verified kernel-pins.toml from _build-kernels.yaml (cr-404)"
+        type: string
+        default: ''
+      kernel_pins_platform_set:
+        description: "Optional platform set enforced with COZY_REQUIRE_KERNEL_PINS=1 ('linux-x86_64' or 'all')"
+        type: string
+        default: ''
   # rc-dev.yaml's builds.
   workflow_call:
     inputs:
@@ -73,6 +81,12 @@ on:
         type: string
         default: ''
       nonce:
+        type: string
+        default: ''
+      kernel_pins_artifact:
+        type: string
+        default: ''
+      kernel_pins_platform_set:
         type: string
         default: ''
 run-name: dev-build ${{ inputs.ref }} ${{ inputs.build }} ${{ inputs.nonce }}
@@ -120,12 +134,21 @@ jobs:
         with:
           package-json-file: web/app/package.json
           install: false
+      # Download verified kernel-pins.toml emitted by _build-kernels.yaml into $target (mounted as /target inside manylinux).
+      - name: Download verified kernel pins manifest
+        if: ${{ inputs.kernel_pins_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.kernel_pins_artifact }}
+          path: target/manylinux/kernel-pins
       # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's dev version (0.26.0-dev) +g<sha8> by
       # crates/api/build.rs from COZY_COMMIT (cl-976).
       - name: Build cozy
         env:
           FEATURES: ${{ inputs.features }}
           PROFILE: ${{ inputs.profile }}
+          KERNEL_PINS_ARTIFACT: ${{ inputs.kernel_pins_artifact }}
+          KERNEL_PINS_PLATFORM_SET: ${{ inputs.kernel_pins_platform_set }}
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD) arch=$(uname -m) target=$PWD/target/manylinux
@@ -195,13 +218,24 @@ jobs:
             archive=$(tr -d '\r\n' < "$prep_dir/securefs-archive.txt")
             securefs=(-e "COZY_SECUREFS_ARCHIVE=/target/vault-helper/${archive##*/}" -e COZY_SECUREFS_REQUIRED=1)
           fi
+          kernel_pins=()
+          if [ -n "${KERNEL_PINS_ARTIFACT:-}" ]; then
+            [ -f "$target/kernel-pins/kernel-pins.toml" ] || {
+              echo "::error::missing $target/kernel-pins/kernel-pins.toml from artifact '$KERNEL_PINS_ARTIFACT'"
+              exit 1
+            }
+            kernel_pins=(-e "COZY_KERNEL_PINS_FILE=/target/kernel-pins/kernel-pins.toml" -e COZY_REQUIRE_KERNEL_PINS=1)
+            if [ -n "${KERNEL_PINS_PLATFORM_SET:-}" ]; then
+              kernel_pins+=(-e "COZY_KERNEL_PINS_PLATFORM_SET=${KERNEL_PINS_PLATFORM_SET}")
+            fi
+          fi
           # rustc 1.99.1 already defaults to bundled `rust-lld` on `x86_64-unknown-linux-gnu`;
           # `-C linker-features=+lld` is rejected on stable without `-Z unstable-options` (xs-259).
-          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" \
+          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" "${kernel_pins[@]}" \
             -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -w /src \
             "$image" \
             sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'
-          rm -rf "$target/rustup" && git checkout -- Cargo.toml Cargo.lock
+          rm -rf "$target/rustup" "$target/kernel-pins" && git checkout -- Cargo.toml Cargo.lock
           install -m 0755 "$target/$out/cozy" "dist/cozy/cozy-linux-$arch"
           (cd dist/cozy && sha256sum "cozy-linux-$arch" > "cozy-linux-$arch.sha256")
           said=$("dist/cozy/cozy-linux-$arch" --version)

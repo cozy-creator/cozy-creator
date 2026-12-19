@@ -1,0 +1,220 @@
+# Checked-in local-dev placeholder manifest for compiled-in kernel sidecar pins (`cr-404`).
+#
+# Release and RC-dev CI builds override this file via `COZY_KERNEL_PINS_FILE=<path>` +
+# `COZY_REQUIRE_KERNEL_PINS=1` using the Sigstore-attested `KERNEL-PINS-<hash12>.toml`
+# emitted by `.github/workflows/_build-kernels.yaml`. Local dev builds compile with empty
+# placeholder `sha256`/`url` and resolve local sidecars from `COZY_STRASSEN_SIDECAR_DIR` or
+# `~/.cozy/sidecars/`.
+
+schema_version = 1
+abi_version = 3
+schema_hash = "0xe50db90c25f3bb33"
+kernel_input_hash = ""
+
+# Linux x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_x86_64`)
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm80"
+local_name = "libstrassen_kernels_sm80.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm86"
+local_name = "libstrassen_kernels_sm86.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm89"
+local_name = "libstrassen_kernels_sm89.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm90"
+local_name = "libstrassen_kernels_sm90.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm100"
+local_name = "libstrassen_kernels_sm100.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm103"
+local_name = "libstrassen_kernels_sm103.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm120"
+local_name = "libstrassen_kernels_sm120.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "sm121"
+local_name = "libstrassen_kernels_sm121.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+# Linux aarch64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_aarch64`)
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm80"
+local_name = "libstrassen_kernels_sm80.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm86"
+local_name = "libstrassen_kernels_sm86.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm89"
+local_name = "libstrassen_kernels_sm89.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm90"
+local_name = "libstrassen_kernels_sm90.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm100"
+local_name = "libstrassen_kernels_sm100.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm103"
+local_name = "libstrassen_kernels_sm103.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm120"
+local_name = "libstrassen_kernels_sm120.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "aarch64-unknown-linux-gnu"
+os = "linux"
+arch = "aarch64"
+sm = "sm121"
+local_name = "libstrassen_kernels_sm121.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
+# Windows x86_64 CUDA per-SM sidecars (`ARCH_SPECS.ship_windows_x86_64`)
+
+[[pin]]
+target = "x86_64-pc-windows-msvc"
+os = "windows"
+arch = "x86_64"
+sm = "sm86"
+local_name = "strassen_kernels_sm86.dll"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-pc-windows-msvc"
+os = "windows"
+arch = "x86_64"
+sm = "sm89"
+local_name = "strassen_kernels_sm89.dll"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-pc-windows-msvc"
+os = "windows"
+arch = "x86_64"
+sm = "sm120"
+local_name = "strassen_kernels_sm120.dll"
+asset_name = ""
+sha256 = ""
+url = ""
+
+# macOS aarch64 Apple Silicon Metal shader library
+
+[[pin]]
+target = "aarch64-apple-darwin"
+os = "macos"
+arch = "aarch64"
+sm = "apple"
+local_name = "strassen_kernels_apple.metallib"
+asset_name = ""
+sha256 = ""
+url = ""

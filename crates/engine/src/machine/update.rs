@@ -235,7 +235,12 @@ struct Pending {
     /// developer hot-swaps from being overwritten by RC-dev boot auto-updates).
     #[serde(default)]
     manual_engine: bool,
-    /// Strassen files swapped alongside a restarting update, restored on engine rollback.
+    /// An explicit `--strassen` payload was swapped alongside this update (distinct from
+    /// automatic pinned kernel co-swaps so a clean release `--engine` update still clears
+    /// manual override markers on commit).
+    #[serde(default)]
+    manual_strassen: bool,
+    /// Strassen / pinned kernel files swapped alongside a restarting update, restored on rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     strassen: Option<StrassenPending>,
 }
@@ -535,13 +540,13 @@ fn latest(paths: &Paths, pending: Status) -> io::Result<Status> {
     }
 }
 
-/// Host GPU and runtime context used to verify candidate engine <-> Strassen sidecar ABI
-/// compatibility (and co-sync matching `strassen-rc-dev` sidecars when needed) before draining
-/// an engine update (`xs-272`).
+/// Host GPU, dev-mode, and runtime context used to stage candidate engine pinned kernels
+/// (and gate dev `--strassen` CUDA sidecar uploads) before draining an update (`cr-404`).
 struct SidecarContext {
     home: platform::paths::Home,
     gpus: Vec<super::receipt::Gpu>,
     runtime: tokio::runtime::Handle,
+    dev: bool,
 }
 
 pub(crate) struct Updates {
@@ -644,15 +649,28 @@ impl Updates {
         let _ = self.on_retire_native.set(hook);
     }
 
-    /// Registers detected host GPUs, home paths, and tokio runtime so engine updates can verify
-    /// candidate engine <-> Strassen sidecar ABI compatibility before draining (`xs-272`).
+    /// Registers detected host GPUs, home paths, dev mode, and tokio runtime so engine updates can
+    /// co-install pinned kernels and dev-gate CUDA kernel sidecar hot-swaps (`cr-404`).
     pub(crate) fn set_sidecar_context(
         &self,
         home: platform::paths::Home,
         gpus: Vec<super::receipt::Gpu>,
         runtime: tokio::runtime::Handle,
+        dev: bool,
     ) {
-        let _ = self.sidecar_context.set(SidecarContext { home, gpus, runtime });
+        let _ = self.sidecar_context.set(SidecarContext {
+            home,
+            gpus,
+            runtime,
+            dev,
+        });
+    }
+
+    /// Whether this machine allows dev hot-swaps of exact per-SM CUDA kernel sidecar files
+    /// (`cozy machine update <pod> --strassen <local.so>`): true when running a committed dev
+    /// engine (`binary-dev` marker) or configured with `dev = true`.
+    pub(crate) fn allow_dev_sidecar_upload(&self) -> bool {
+        self.dev() || self.sidecar_context.get().is_some_and(|ctx| ctx.dev)
     }
 
     fn retire_native(&self) -> io::Result<()> {
@@ -719,15 +737,17 @@ impl Updates {
         self.ended.lock().unwrap().iter().any(is_bad)
     }
 
-    /// Stages a rollback-protected `cozy` binary swap during pod boot (`pending.json` +
-    /// `status.json` in state `"starting"`, `.cozy-previous` backup, atomic replace at `launch`).
-    /// On failure, removes `pending.json` and leaves the running binary untouched.
-    pub(crate) fn begin_boot_cozy_swap(
+    /// Stages a rollback-protected `cozy` binary + pinned kernel swap during pod boot
+    /// (`pending.json` + `status.json` in state `"starting"`, `.cozy-previous` / kernel backups,
+    /// atomic replace at `launch` and kernel targets). On failure, rolls back everything and
+    /// leaves the running binary + kernels untouched (`cr-404`).
+    pub(super) fn begin_boot_cozy_swap(
         &self,
         operation: &str,
         launch: &Path,
         staged: &Path,
         to_version: &str,
+        staged_kernels: &[StrassenSwapItem],
     ) -> io::Result<()> {
         if !swapped() {
             super::binary::keep(launch, !self.dev())?;
@@ -743,18 +763,33 @@ impl Updates {
             ..Status::default()
         };
         status.enter("starting");
+        let strassen_backups = if !staged_kernels.is_empty() {
+            let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
+            let backups = backup_strassen_targets(staged_kernels)?;
+            Some(StrassenPending {
+                backups,
+                sha256_before,
+            })
+        } else {
+            None
+        };
         let pending = Pending {
             status: status.clone(),
             sdk_before: previous_link(&self.paths.current_sdk_link())?,
             binary: Some(launch.to_path_buf()),
             dev: false,
             manual_engine: false,
-            strassen: None,
+            manual_strassen: false,
+            strassen: strassen_backups.clone(),
         };
         let previous_status = self.status.lock().unwrap().take();
         self.end(previous_status);
         self.record("pending.json", &pending)?;
         if let Err(error) = (|| -> io::Result<()> {
+            if let Some(sp) = &strassen_backups {
+                swap_strassen_items(staged_kernels, &sp.backups)?;
+                self.invalidate_strassen_sha256();
+            }
             super::binary::swap(launch, staged)?;
             self.record("status.json", &status)?;
             *self.status.lock().unwrap() = Some(status);
@@ -813,7 +848,7 @@ impl Updates {
                 true => write_marker(&self.paths, MANUAL_ENGINE_OVERRIDE, VERSION)?,
                 false => remove_marker(&self.paths, MANUAL_ENGINE_OVERRIDE)?,
             }
-            if !pending.manual_engine && pending.strassen.is_none() && status.build.is_none() {
+            if !pending.manual_engine && !pending.manual_strassen && status.build.is_none() {
                 remove_marker(&self.paths, STRASSEN_SHA256)?;
                 self.invalidate_strassen_sha256();
             }
@@ -892,15 +927,33 @@ impl Updates {
 
     /// Stage a `cozy` binary or Strassen runtime binary/bundle: kept as `staged/<sha256>/<file>`.
     /// Legacy Python wheels (`.whl`) are refused unconditionally with `legacy_python_update_retired`.
+    /// Exact per-SM CUDA kernel sidecars (`libstrassen_kernels_sm*.so` / `strassen_kernels_sm*.dll`)
+    /// are allowed only when dev-gated (`self.allow_dev_sidecar_upload()` or pushed alongside a
+    /// dev `--engine` binary).
+    #[cfg(test)]
     pub(crate) fn stage(&self, file: &str, body: &mut dyn Read) -> Result<(String, u64), (u16, String)> {
-        if file.contains(['/', '\\', '\0']) || file.contains("..") || platform::release::is_strassen_sidecar_name(file) {
+        self.stage_for_update(file, body, false)
+    }
+
+    pub(crate) fn stage_for_update(
+        &self,
+        file: &str,
+        body: &mut dyn Read,
+        allow_dev_sidecar: bool,
+    ) -> Result<(String, u64), (u16, String)> {
+        let dev_sidecar_allowed = (allow_dev_sidecar || self.allow_dev_sidecar_upload())
+            && platform::release::is_exact_cuda_sidecar_filename(file);
+        if file.contains(['/', '\\', '\0'])
+            || file.contains("..")
+            || (platform::release::is_strassen_sidecar_name(file) && !dev_sidecar_allowed)
+        {
             return Err((
                 400,
                 format!("strassen_sidecar_protected: Cannot stage protected system file or unsafe path '{file}'."),
             ));
         }
         refuse_legacy_python_stage(file)?;
-        let strassen_file = is_strassen_stage_file(file);
+        let strassen_file = dev_sidecar_allowed || is_strassen_stage_file(file);
         if file != BINARY && file != ::api::machine::DEV_SOURCE && !strassen_file {
             return Err((
                 400,
@@ -1122,7 +1175,10 @@ impl Updates {
             if choice.from_workspace {
                 choice.sha256 != self.executor_digest()
             } else {
-                choice.file.is_empty() || choice.sha256 != from.strassen_sha256
+                choice.file.is_empty()
+                    || choice.sha256 != from.strassen_sha256
+                    || (binary.is_some()
+                        && platform::release::is_exact_cuda_sidecar_filename(&choice.file))
             }
         });
         let needs_restart = binary.is_some()
@@ -1135,11 +1191,23 @@ impl Updates {
                 s.enter("succeeded");
             });
         }
-        // Prepare and verify Strassen binaries BEFORE drain() holds admission.
+        let candidate_exe_opt = binary
+            .as_ref()
+            .map(|b| b.staged.as_deref().unwrap_or(&b.launch));
+        let candidate_version_opt = binary.as_ref().map(|b| b.version.as_str());
+        let candidate_is_dev = binary.as_ref().is_some_and(|b| b.dev);
+        // Prepare and verify Strassen binaries (and dev CUDA kernel sidecars) BEFORE drain() holds
+        // admission. When `--engine` and `--strassen <local.so>` are pushed together, the `.so` is
+        // ABI+schema-validated directly against the candidate `--engine` executable (`cr-404`).
         let mut prepared_strassen = match strassen_choice {
             Some(choice) => {
                 self.set(|s| s.enter("preparing"))?;
-                let prepared = self.prepare_strassen(choice)?;
+                let prepared = self.prepare_strassen(
+                    choice,
+                    candidate_exe_opt,
+                    candidate_version_opt,
+                    candidate_is_dev,
+                )?;
                 if !choice.from_workspace && !needs_restart && prepared.sha256 == from.strassen_sha256 {
                     let _ = fs::remove_dir_all(&prepared.staging_dir);
                     return self.set(|s| {
@@ -1151,13 +1219,20 @@ impl Updates {
             }
             None => None,
         };
-        // Verify candidate engine <-> Strassen CUDA sidecar ABI BEFORE draining (`xs-272`).
-        // Stages matching `strassen-rc-dev` sidecar(s) when needed so engine and sidecar move
-        // atomically under rollback protection; refuses cleanly on ABI skew.
+        let explicit_strassen_names: Vec<String> = prepared_strassen
+            .as_ref()
+            .map(|ps| ps.items.iter().map(|i| i.name.clone()).collect())
+            .unwrap_or_default();
+        // Stage any missing or mismatched pinned kernels for the candidate `cozy` binary BEFORE
+        // draining (`cr-404`). Skips any SM file explicitly supplied via `--strassen <local.so>`.
         let mut synced_sidecars = match &binary {
             Some(bin) => {
                 let candidate_exe = bin.staged.as_deref().unwrap_or(&bin.launch);
-                match self.ensure_candidate_engine_sidecars(candidate_exe, &bin.version) {
+                match self.ensure_candidate_engine_sidecars(
+                    candidate_exe,
+                    &bin.version,
+                    &explicit_strassen_names,
+                ) {
                     Ok(staged) => staged,
                     Err(error) => {
                         if let Some(ref ps) = prepared_strassen {
@@ -1179,6 +1254,11 @@ impl Updates {
                 let activation = self.drain()?;
                 self.set(|s| s.enter("installing"))?;
                 self.retire_native()?;
+                let _sidecars_lock = self
+                    .sidecar_context
+                    .get()
+                    .map(|ctx| super::local_sidecars::acquire_sidecars_lock(&ctx.home))
+                    .transpose()?;
                 let backups = backup_strassen_targets(&prepared.items)?;
                 // `swap_strassen_items` rolls back already-swapped files on mid-bundle error.
                 swap_strassen_items(&prepared.items, &backups)?;
@@ -1191,6 +1271,7 @@ impl Updates {
                     *self.strassen_sha256.lock().unwrap() = None;
                     return Err(error);
                 }
+                drop(_sidecars_lock);
                 drop(activation);
                 if let Some(lifecycle) = &self.lifecycle {
                     lifecycle.update_ended();
@@ -1242,14 +1323,6 @@ impl Updates {
                 super::binary::keep(&b.launch, !self.dev())?;
             }
         }
-        let sidecars_lock = if !synced_sidecars.is_empty() {
-            self.sidecar_context
-                .get()
-                .map(|ctx| super::local_sidecars::acquire_sidecars_lock(&ctx.home))
-                .transpose()?
-        } else {
-            None
-        };
         let explicit_strassen_sha256 = prepared_strassen.as_ref().map(|ps| ps.sha256.clone());
         let synced_names: Vec<String> = synced_sidecars
             .items
@@ -1262,6 +1335,14 @@ impl Updates {
             all_strassen_items.append(&mut ps.items);
         }
         all_strassen_items.append(&mut synced_sidecars.items);
+        let sidecars_lock = if !all_strassen_items.is_empty() {
+            self.sidecar_context
+                .get()
+                .map(|ctx| super::local_sidecars::acquire_sidecars_lock(&ctx.home))
+                .transpose()?
+        } else {
+            None
+        };
         let strassen_backups = if !all_strassen_items.is_empty() {
             let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
             let backups = backup_strassen_targets(&all_strassen_items)?;
@@ -1278,6 +1359,7 @@ impl Updates {
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
             manual_engine: binary.as_ref().is_some_and(|b| b.dev),
+            manual_strassen: explicit_strassen_sha256.is_some(),
             strassen: strassen_backups.clone(),
         };
         let publication = (|| {
@@ -1326,13 +1408,13 @@ impl Updates {
             return Err(error);
         }
         if !synced_names.is_empty() {
-            let short_commit = synced_commit
+            let short_input = synced_commit
                 .as_deref()
-                .map(|c| &c[..8.min(c.len())])
-                .unwrap_or("unknown");
+                .map(|c| &c[..12.min(c.len())])
+                .unwrap_or("unpinned");
             tracing::info!(
                 target: crate::config::MACHINE,
-                "update {}: co-updated matching Strassen sidecars [{}] (commit {short_commit}) alongside cozy {}",
+                "update {}: co-updated pinned Strassen kernels [{}] (kernel_input {short_input}) alongside cozy {}",
                 request.operation,
                 synced_names.join(", "),
                 to.cozy
@@ -1359,11 +1441,14 @@ impl Updates {
         &self,
         candidate_exe: &Path,
         candidate_version: &str,
+        skip_local_names: &[String],
     ) -> io::Result<super::rc_autoupdate::StagedSidecarsForEngine> {
         let Some(ctx) = self.sidecar_context.get() else {
             return Ok(super::rc_autoupdate::StagedSidecarsForEngine::empty());
         };
-        if ctx.gpus.is_empty() {
+        let required_sms =
+            super::rc_autoupdate::required_kernel_sms_for_gpus(&ctx.gpus, platform::release::TARGET);
+        if required_sms.is_empty() {
             return Ok(super::rc_autoupdate::StagedSidecarsForEngine::empty());
         }
         let _lock = super::local_sidecars::acquire_sidecars_lock(&ctx.home).map_err(|e| {
@@ -1372,12 +1457,13 @@ impl Updates {
                 message: format!("could not lock sidecars directory before engine update: {e}"),
             })
         })?;
-        super::rc_autoupdate::ensure_candidate_engine_sidecar_abi_for_update(
+        super::rc_autoupdate::stage_candidate_pinned_kernels(
             candidate_exe,
             candidate_version,
             &self.paths,
             &ctx.home,
-            &ctx.gpus,
+            &required_sms,
+            skip_local_names,
             self.has_manual_strassen_override(),
             &ctx.runtime,
         )
@@ -1600,12 +1686,18 @@ impl Updates {
     }
 
     /// Resolves, unpacks (with strict allowlist + sidecar protection), and pre-drain validates a
-    /// Strassen runtime update (staged single binary, staged `.tar.gz`/`.zip` bundle, or signed
-    /// `strassen-v*`/`strassen-rc-*` release).
-    fn prepare_strassen(&self, choice: &Choice) -> io::Result<PreparedStrassen> {
+    /// Strassen runtime update (staged single binary, dev-gated exact CUDA kernel sidecar, staged
+    /// `.tar.gz`/`.zip` bundle, or signed `strassen-v*`/`strassen-rc-*` release).
+    fn prepare_strassen(
+        &self,
+        choice: &Choice,
+        candidate_exe: Option<&Path>,
+        candidate_version: Option<&str>,
+        candidate_is_dev: bool,
+    ) -> io::Result<PreparedStrassen> {
         use platform::release::{
-            classify_strassen_file, extract_strassen_archive, is_strassen_archive_name,
-            ExtractedStrassenEntry, StrassenFileKind,
+            classify_strassen_file, extract_strassen_archive, is_exact_cuda_sidecar_filename,
+            is_strassen_archive_name, ExtractedStrassenEntry, StrassenFileKind,
         };
         let refused = |e: platform::release::Refused| {
             io::Error::other(Coded {
@@ -1617,22 +1709,34 @@ impl Updates {
             .paths
             .update(&format!("strassen-staging-{}", hex(&super::identity::random::<12>()?)));
         fs::create_dir_all(&staging_dir)?;
+        let dev_sidecar_allowed = (candidate_is_dev || self.allow_dev_sidecar_upload())
+            && !choice.file.is_empty()
+            && is_exact_cuda_sidecar_filename(&choice.file);
         let prepared = (|| -> io::Result<PreparedStrassen> {
             let (entries, sha256) = if !choice.file.is_empty() {
                 if choice.file.contains(['/', '\\', '\0'])
                     || choice.file.contains("..")
-                    || platform::release::is_strassen_sidecar_name(&choice.file)
+                    || (platform::release::is_strassen_sidecar_name(&choice.file)
+                        && !dev_sidecar_allowed)
                 {
                     return Err(io::Error::other(Coded {
                         code: "strassen_sidecar_protected",
-                        message: format!("Cannot install protected system file or unsafe path '{}'.", choice.file),
+                        message: format!(
+                            "Cannot install protected system file or unsafe path '{}'.",
+                            choice.file
+                        ),
                     }));
                 }
                 let staged_path = self.resolve("strassen", choice)?;
                 let entries = if is_strassen_archive_name(&choice.file) {
+                    // Untrusted archives NEVER bypass CUDA sidecar protection even in dev mode.
                     extract_strassen_archive(&staged_path, &staging_dir, false).map_err(refused)?
                 } else {
-                    let kind = classify_strassen_file(&choice.file, false).map_err(refused)?;
+                    let kind = if dev_sidecar_allowed {
+                        StrassenFileKind::Library
+                    } else {
+                        classify_strassen_file(&choice.file, false).map_err(refused)?
+                    };
                     let copy = staging_dir.join(&choice.file);
                     fs::copy(&staged_path, &copy)?;
                     #[cfg(unix)]
@@ -1672,7 +1776,26 @@ impl Updates {
                 {
                     continue;
                 }
-                let target = self.paths.strassen_target(&entry.name, entry.kind)?;
+                let target = if dev_sidecar_allowed && is_exact_cuda_sidecar_filename(&entry.name) {
+                    let sidecar_dir = self
+                        .sidecar_context
+                        .get()
+                        .and_then(|ctx| {
+                            let ver = candidate_version.unwrap_or(VERSION);
+                            super::local_sidecars::resolve_dirs_for_version(&self.paths, &ctx.home, ver)
+                                .ok()
+                                .map(|d| d.lib_dir)
+                        })
+                        .or_else(|| self.paths.strassen_lib_dir())
+                        .ok_or_else(|| {
+                            io::Error::other(
+                                "cannot determine destination directory for CUDA kernel sidecar",
+                            )
+                        })?;
+                    sidecar_dir.join(&entry.name)
+                } else {
+                    self.paths.strassen_target(&entry.name, entry.kind)?
+                };
                 items.push(StrassenSwapItem {
                     name: entry.name,
                     kind: entry.kind,
@@ -1682,10 +1805,33 @@ impl Updates {
                 });
             }
 
-            // Pre-drain OS/arch + glibc + `--version` verification (5s timeout, Stdio::null()).
+            // Pre-drain OS/arch + glibc + `--version` / ABI+schema verification.
             let mut lib_dir_bufs = vec![staging_dir.clone()];
+            if let Some(ctx) = self.sidecar_context.get() {
+                let ver = candidate_version.unwrap_or(VERSION);
+                if let Ok(dirs) =
+                    super::local_sidecars::resolve_dirs_for_version(&self.paths, &ctx.home, ver)
+                {
+                    for d in dirs.all_lib_dirs() {
+                        let p = d.to_path_buf();
+                        if !lib_dir_bufs.contains(&p) {
+                            lib_dir_bufs.push(p);
+                        }
+                    }
+                }
+                if let Ok(dirs) = super::local_sidecars::resolve_dirs(&self.paths, &ctx.home) {
+                    for d in dirs.all_lib_dirs() {
+                        let p = d.to_path_buf();
+                        if !lib_dir_bufs.contains(&p) {
+                            lib_dir_bufs.push(p);
+                        }
+                    }
+                }
+            }
             if let Some(lib_dir) = self.paths.strassen_lib_dir() {
-                lib_dir_bufs.push(lib_dir);
+                if !lib_dir_bufs.contains(&lib_dir) {
+                    lib_dir_bufs.push(lib_dir);
+                }
             }
             if let Some(bin_dir) = self.paths.strassen_bin_dir() {
                 if !lib_dir_bufs.contains(&bin_dir) {
@@ -1741,6 +1887,25 @@ impl Updates {
                                 message: format!("{}: {why}", item.name),
                             })
                         })?;
+                        if is_exact_cuda_sidecar_filename(&item.name) {
+                            let abi_check = match candidate_exe {
+                                Some(exe) => super::binary::check_strassen_sidecar_abi_with_exe(
+                                    exe,
+                                    &item.staged,
+                                    &lib_dirs,
+                                ),
+                                None => super::binary::check_strassen_sidecar_abi(
+                                    &item.staged,
+                                    &lib_dirs,
+                                ),
+                            };
+                            abi_check.map_err(|why| {
+                                io::Error::other(Coded {
+                                    code: "sidecar_abi_mismatch",
+                                    message: format!("{}: {why}", item.name),
+                                })
+                            })?;
+                        }
                     }
                 }
             }
@@ -2344,6 +2509,7 @@ mod tests {
             binary: None,
             dev: false,
             manual_engine: false,
+            manual_strassen: true,
             strassen: Some(StrassenPending {
                 backups: vec![StrassenBackup {
                     target: target_existing.clone(),
@@ -2381,7 +2547,8 @@ mod tests {
         assert!(updates.has_manual_strassen_override());
         assert!(updates.has_manual_engine_override());
 
-        // Release / rc-dev un-hold (`manual_engine = false`, `strassen = None`) clears both markers cleanly.
+        // Release / rc-dev un-hold (`manual_engine = false`, `manual_strassen = false`) clears
+        // both markers cleanly even when automatic pinned kernel backups were co-swapped.
         let pending_release = Pending {
             status: Status {
                 operation: "op-release-unhold".into(),
@@ -2392,12 +2559,64 @@ mod tests {
             binary: Some(fake_launch),
             dev: false,
             manual_engine: false,
-            strassen: None,
+            manual_strassen: false,
+            strassen: Some(StrassenPending {
+                backups: vec![],
+                sha256_before: None,
+            }),
         };
         write_json(&paths.update("pending.json"), &pending_release).unwrap();
         updates.commit().unwrap();
         assert!(!updates.has_manual_strassen_override());
         assert!(!updates.has_manual_engine_override());
+    }
+
+    #[test]
+    fn dev_gated_exact_cuda_sidecar_staging_allows_exact_filenames_and_blocks_non_exact_or_non_dev() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let store_dir = dir.path().join("store");
+        let bin_dir = dir.path().join("bin");
+        let lib_dir = dir.path().join("lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir, lib_dir);
+        let updates = Updates::open(paths, engine, None, None).unwrap();
+
+        // Non-dev refuses exact CUDA sidecar staging.
+        let (code, msg) = updates
+            .stage("libstrassen_kernels_sm120.so", &mut io::Cursor::new(b"elf"))
+            .unwrap_err();
+        assert_eq!(code, 400);
+        assert!(msg.contains("strassen_sidecar_protected"));
+
+        // Enabling `dev = true` (via binary-dev marker) permits exact CUDA sidecar filenames
+        // while still rejecting non-exact sidecars and path traversal.
+        fs::write(engine_dir.join(DEV), VERSION).unwrap();
+        assert!(updates.allow_dev_sidecar_upload());
+        for exact in ["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm120.so", "strassen_kernels_sm120.dll"] {
+            let (sha, len) = updates
+                .stage(exact, &mut io::Cursor::new(b"dev-sidecar-bytes"))
+                .unwrap_or_else(|e| panic!("expected dev stage to allow {exact}: {e:?}"));
+            assert_eq!(sha.len(), 64);
+            assert_eq!(len, b"dev-sidecar-bytes".len() as u64);
+        }
+        for rejected in [
+            "libstrassen_kernels_sm99.so",
+            "libstrassen_kernels_sm89.dylib",
+            "../libstrassen_kernels_sm89.so",
+            "sub/libstrassen_kernels_sm89.so",
+        ] {
+            let (code, msg) = updates
+                .stage(rejected, &mut io::Cursor::new(b"evil"))
+                .unwrap_err();
+            assert_eq!(code, 400, "expected 400 for {rejected}");
+            assert!(msg.contains("strassen_sidecar_protected"), "got {msg}");
+        }
     }
 
     #[test]

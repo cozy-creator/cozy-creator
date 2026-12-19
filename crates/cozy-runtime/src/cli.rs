@@ -113,13 +113,14 @@ struct Cli {
     wasm_sha256: Option<String>,
 
     /// Probe a staged Strassen CUDA kernel sidecar shared library and verify its
-    /// `kernel_table()` export matches `SIDECAR_ABI_VERSION` (fail-closed).
+    /// `kernel_table()` export matches `SIDECAR_ABI_VERSION`, `struct_size`, and
+    /// `SIDECAR_SCHEMA_HASH` (fail-closed).
     #[arg(long = "check-sidecar-abi", value_name = "PATH", hide = true)]
     check_sidecar_abi: Option<PathBuf>,
 
-    /// Print the compiled Strassen CUDA kernel sidecar ABI version (`SIDECAR_ABI_VERSION`).
-    #[arg(long = "sidecar-abi-version", hide = true)]
-    sidecar_abi_version: bool,
+    /// Print the compiled-in content-addressed kernel sidecar pins report as JSON (`cr-404`).
+    #[arg(long = "print-kernel-pins", hide = true)]
+    print_kernel_pins: bool,
 
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
     #[arg(long)]
@@ -219,16 +220,18 @@ fn run_entry(
 fn run_check_sidecar_abi(path: &std::path::Path, json: bool) -> strassen::Result<()> {
     let expected = strassen::internal::kernels::SIDECAR_ABI_VERSION;
     let detected = strassen::internal::kernels::probe_sidecar_abi_version(path)?;
+    let schema_hash = format!("0x{:016x}", strassen::internal::kernels::SIDECAR_SCHEMA_HASH);
     if json {
         let payload = serde_json::json!({
             "path": path,
             "abi_version": detected,
             "expected_abi_version": expected,
+            "schema_hash": schema_hash,
             "status": "ok",
         });
         println!("{}", serde_json::to_string(&payload)?);
     } else {
-        println!("abi_version={detected}");
+        println!("abi_version={detected} schema_hash={schema_hash}");
     }
     Ok(())
 }
@@ -242,8 +245,9 @@ fn run_check_sidecar_abi(path: &std::path::Path, _json: bool) -> strassen::Resul
 }
 
 fn run(cli: Cli) -> strassen::Result<()> {
-    if cli.sidecar_abi_version {
-        println!("{}", strassen::internal::kernels::SIDECAR_ABI_VERSION);
+    if cli.print_kernel_pins {
+        let report = strassen::internal::kernels::pins::current_pins_report();
+        println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
     if let Some(sidecar_path) = cli.check_sidecar_abi {
@@ -479,5 +483,18 @@ mod tests {
         assert!(cli.daemon);
         let err = run(cli).expect_err("isolated worker must reject --daemon");
         assert!(err.to_string().contains("__cozy_wasm_gpu_worker"));
+    }
+
+    #[test]
+    fn print_kernel_pins_flag_parses_and_legacy_abi_version_flag_is_removed() {
+        let cli = Cli::try_parse_from(["cozy-runtime", "--print-kernel-pins"])
+            .expect("parse --print-kernel-pins");
+        assert!(cli.print_kernel_pins);
+        run(cli).expect("--print-kernel-pins succeeds");
+
+        assert!(
+            Cli::try_parse_from(["cozy-runtime", "--sidecar-abi-version"]).is_err(),
+            "obsolete --sidecar-abi-version must be removed"
+        );
     }
 }

@@ -1,19 +1,18 @@
-//! On-demand local GPU runtime sidecar detection, verification, and atomic installation
-//! (`#4429` Phase 2 & `strassen 0.1` standalone usability).
+//! On-demand local GPU kernel sidecar & legacy runtime detection and resolution (`cr-404`).
 //!
-//! Used by `cozy doctor`, `cozy doctor --install-gpu`, and `cozy update --sidecars` to inspect
+//! Used by `cozy doctor`, `cozy doctor --install-gpu`, `cozy update`, and Engine boot to inspect
 //! and provision native GPU sidecars without requiring the CUDA Toolkit:
-//! - Matching per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{arch}.so` / `.dll`),
-//! - Windows CUDA redistrib DLLs,
-//! - `cozy-llama` + `libllama` / `libggml-*` / `libmtmd`, or macOS `strassen_kernels_apple.metallib`.
+//! - **Kernel Sidecars Track (100% `KERNEL_PINS`-driven):** per-SM CUDA kernel sidecar
+//!   (`libstrassen_kernels_sm{arch}.so` / `.dll`) or macOS Apple Silicon Metal shader library
+//!   (`strassen_kernels_apple.metallib`), pinned by exact SHA-256 + `SIDECAR_SCHEMA_HASH` inside
+//!   every shipped `cozy` binary.
+//! - **Legacy Runtime Track (`// LEGACY(cr-401)`):** `cozy-llama` + `libllama`/`libggml-*`/`libmtmd`
+//!   + CUDA/cuDNN redistrib runtime libs until `cr-401` deletes `crates/llm`.
 //!
 //! Security & durability invariants:
 //! - CPU-only hosts perform zero network calls and zero downloads.
-//! - Every Strassen release verifies `STRASSEN-SHA256SUMS` against
-//!   `STRASSEN-SHA256SUMS.sigstore.jsonl` (Sigstore pinned to `strassen-publish.yaml`).
-//! - Every downloaded archive or sidecar is verified against its SHA-256 digest in a staging
-//!   directory, checked for native header and `cozy_kernels_abi_version()` compatibility, and
-//!   atomically swapped into place with full rollback on error.
+//! - Pinned kernel blobs are verified directly against compiled-in SHA-256 + `SIDECAR_SCHEMA_HASH`
+//!   and probed out-of-process with `--check-sidecar-abi` before atomic swap.
 
 use std::{
     collections::BTreeSet,
@@ -189,7 +188,11 @@ impl CompletenessReport {
     pub fn missing_summary(&self, target: &str) -> Vec<String> {
         let mut items = self.missing_runtime_items.clone();
         for sm in &self.missing_sm_arches {
-            if let Some((_, local_name)) = sidecar_asset_and_local_name(target, sm) {
+            if let Some(pin) = strassen_kernels::pins::kernel_pin(target, sm) {
+                items.push(pin.local_name.to_owned());
+            } else if sm == "apple" {
+                items.push(STRASSEN_APPLE_METALLIB.to_owned());
+            } else if let Some((_, local_name)) = sidecar_asset_and_local_name(target, sm) {
                 items.push(local_name);
             } else {
                 items.push(sm.clone());
@@ -441,8 +444,61 @@ pub const CURRENT_TARGET: &str = if cfg!(all(target_os = "linux", target_arch = 
     "unreleased"
 };
 
+/// Maps `(target, backend)` to the list of `KERNEL_PINS` `sm` keys required on this host
+/// (e.g. `["sm89", "sm120"]` on NVIDIA hosts, `["apple"]` on macOS Apple Silicon).
+pub fn kernel_pin_targets_for_backend(target: &str, backend: &GpuBackend) -> Vec<String> {
+    match backend {
+        GpuBackend::Cuda(arches) => arches.clone(),
+        GpuBackend::Metal if target == "aarch64-apple-darwin" => vec!["apple".to_owned()],
+        GpuBackend::Metal => Vec::new(),
+    }
+}
+
+/// Resolves the download URL for a compiled-in [`strassen_kernels::pins::OwnedKernelPin`],
+/// honoring an optional `COZY_DOWNLOAD_URL` mirror base override (`cr-404`).
+pub fn resolve_pin_download_url(
+    pin: &strassen_kernels::pins::OwnedKernelPin,
+    download_url_override: Option<&str>,
+) -> String {
+    if let Some(mirror) = download_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let asset = if !pin.asset_name.is_empty() {
+            pin.asset_name.as_str()
+        } else {
+            pin.url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pin.local_name.as_str())
+        };
+        return format!("{}/{asset}", mirror.trim_end_matches('/'));
+    }
+    pin.url.clone()
+}
+
+/// Parses a `0x<16-hex>` (or bare 16-hex) `SIDECAR_SCHEMA_HASH` string from `KernelPinsReport`.
+pub fn parse_schema_hash_hex(raw: &str) -> Option<u64> {
+    let hex_str = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| raw.trim());
+    if hex_str.is_empty() || hex_str.len() > 16 {
+        return None;
+    }
+    u64::from_str_radix(hex_str, 16).ok()
+}
+
 /// Maps `(target, sm_arch)` to `(remote_release_asset_name, local_installed_filename)`.
 pub fn sidecar_asset_and_local_name(target: &str, sm_arch: &str) -> Option<(String, String)> {
+    if sm_arch == "apple" && target == "aarch64-apple-darwin" {
+        return Some((
+            STRASSEN_APPLE_METALLIB.to_owned(),
+            STRASSEN_APPLE_METALLIB.to_owned(),
+        ));
+    }
     let digits = sm_arch.strip_prefix("sm")?;
     if !(2..=3).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -465,13 +521,24 @@ pub fn sidecar_asset_and_local_name(target: &str, sm_arch: &str) -> Option<(Stri
 }
 
 /// Resolves writable destination directories and fallback search directories matching
-/// Engine's `local_sidecars::resolve_dirs` conventions.
+/// Engine's `local_sidecars::resolve_dirs` conventions for the current binary version.
 ///
 /// Reserves `~/.cozy/sidecars/v<ver>/` strictly for native GPU sidecars on standard user installs
 /// (`~/.local/bin/cozy`, legacy `~/.cozy/bin/cozy`, or read-only system installs such as
 /// `/usr/local/bin` / Homebrew). Dedicated writable pod/custom prefixes keep their split layout.
 pub fn resolve_dirs(home: &Home, installed_exe: Option<&Path>) -> io::Result<SidecarDirs> {
-    let sidecars_dir = home.sidecars_versioned(env!("CARGO_PKG_VERSION"));
+    resolve_dirs_for_version(home, installed_exe, env!("CARGO_PKG_VERSION"))
+}
+
+/// Like [`resolve_dirs`], targeting a specific `cozy` package version (`version`, build metadata
+/// after `+` stripped so `0.29.0-dev+g<sha>` maps to `v0.29.0-dev`).
+pub fn resolve_dirs_for_version(
+    home: &Home,
+    installed_exe: Option<&Path>,
+    version: &str,
+) -> io::Result<SidecarDirs> {
+    let pkg_version = version.split('+').next().unwrap_or(version);
+    let sidecars_dir = home.sidecars_versioned(pkg_version);
     let legacy_user_bin = home.root().join("bin");
     let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);
     let primary_bin = installed_exe.and_then(|p| p.parent().map(Path::to_path_buf));
@@ -704,12 +771,12 @@ pub fn check_completeness_with(
                 missing_runtime.push("cudnn64_9.dll".to_owned());
             }
         }
+        // LEGACY(cr-401): Apple Silicon `cozy-llama` + Metal llama dylibs.
+        // Universal `strassen_kernels_apple.metallib` is tracked orthogonally in the kernel
+        // sidecars track (`missing_sm_arches` key `"apple"`).
         "aarch64-apple-darwin" => {
             if !has_any_file(&bin_dirs, &["cozy-llama"]) {
                 missing_runtime.push("cozy-llama".to_owned());
-            }
-            if !has_any_file(&lib_dirs, &[STRASSEN_APPLE_METALLIB]) {
-                missing_runtime.push(STRASSEN_APPLE_METALLIB.to_owned());
             }
             for lib in ["libllama", "libggml"] {
                 if !has_shared_lib_prefix(&lib_dirs, lib, ".dylib") {
@@ -720,13 +787,14 @@ pub fn check_completeness_with(
         _ => {}
     }
 
-    if let GpuBackend::Cuda(sm_arches) = backend {
-        for sm in sm_arches {
-            if let Some((_, local_name)) = sidecar_asset_and_local_name(target, sm)
-                && !has_any_file(&lib_dirs, &[local_name.as_str()])
-            {
-                missing_sm.push(sm.clone());
-            }
+    for sm in kernel_pin_targets_for_backend(target, backend) {
+        let local_name = strassen_kernels::pins::kernel_pin(target, &sm)
+            .map(|p| p.local_name.to_owned())
+            .or_else(|| sidecar_asset_and_local_name(target, &sm).map(|(_, local)| local));
+        if let Some(local_name) = local_name
+            && !has_any_file(&lib_dirs, &[local_name.as_str()])
+        {
+            missing_sm.push(sm);
         }
     }
 

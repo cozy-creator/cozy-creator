@@ -368,7 +368,9 @@ pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
 
     let schema_version = doc.req_u32("schema_version")?;
     if schema_version != 1 {
-        return Err(format!("unsupported schema_version={schema_version}, expected 1"));
+        return Err(format!(
+            "unsupported schema_version={schema_version}, expected 1"
+        ));
     }
     let abi_version = doc.req_u32("abi_version")?;
     if abi_version < 3 {
@@ -656,16 +658,29 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
         "/// Current C-ABI version expected from precompiled `libstrassen_kernels_sm{{arch}}.so` sidecars."
     )
     .unwrap();
-    writeln!(out, "pub const SIDECAR_ABI_VERSION: u32 = {};", spec.abi_version).unwrap();
+    writeln!(
+        out,
+        "pub const SIDECAR_ABI_VERSION: u32 = {};",
+        spec.abi_version
+    )
+    .unwrap();
     writeln!(
         out,
         "/// Deterministic 64-bit FNV-1a hash over `(abi_version, structs, kernel names, precision, sm/os/domain predicates, exact arg types, return types)`."
     )
     .unwrap();
-    writeln!(out, "pub const SIDECAR_SCHEMA_HASH: u64 = 0x{schema_hash:016x};").unwrap();
-    writeln!(out, "/// Number of function-pointer slots in [`RawKernelTable`].").unwrap();
+    writeln!(
+        out,
+        "pub const SIDECAR_SCHEMA_HASH: u64 = 0x{schema_hash:016x};"
+    )
+    .unwrap();
     writeln!(out, "pub const SIDECAR_TARGET_OS_LINUX: u32 = 1;").unwrap();
     writeln!(out, "pub const SIDECAR_TARGET_OS_WINDOWS: u32 = 2;").unwrap();
+    writeln!(
+        out,
+        "/// Number of function-pointer slots in [`RawKernelTable`]."
+    )
+    .unwrap();
     writeln!(
         out,
         "pub const KERNEL_TABLE_SLOT_COUNT: usize = {};\n",
@@ -745,7 +760,10 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
             writeln!(out, "        Self {{").unwrap();
             for f in &st.fields {
                 let expr = f.default_expr.as_deref().ok_or_else(|| {
-                    format!("struct `{}` field `{}` missing default_expr", st.name, f.name)
+                    format!(
+                        "struct `{}` field `{}` missing default_expr",
+                        st.name, f.name
+                    )
                 })?;
                 writeln!(out, "            {}: {},", f.name, expr).unwrap();
             }
@@ -804,12 +822,20 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
     writeln!(out, "}}\n").unwrap();
 
     writeln!(out, "impl RawKernelTable {{").unwrap();
-    writeln!(out, "    /// Return an empty table with all function slots set to `None`.").unwrap();
+    writeln!(
+        out,
+        "    /// Return an empty table with all function slots set to `None`."
+    )
+    .unwrap();
     writeln!(out, "    #[allow(dead_code)]").unwrap();
     writeln!(out, "    pub fn empty() -> Self {{").unwrap();
     writeln!(out, "        Self {{").unwrap();
     writeln!(out, "            abi_version: SIDECAR_ABI_VERSION,").unwrap();
-    writeln!(out, "            struct_size: std::mem::size_of::<Self>() as u32,").unwrap();
+    writeln!(
+        out,
+        "            struct_size: std::mem::size_of::<Self>() as u32,"
+    )
+    .unwrap();
     writeln!(out, "            schema_hash: SIDECAR_SCHEMA_HASH,").unwrap();
     writeln!(out, "            built_sm: 0,").unwrap();
     writeln!(out, "            built_os: 0,").unwrap();
@@ -861,8 +887,10 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
     writeln!(out, "}}\n").unwrap();
 
     // Sub-bundles
-    let kernel_by_name: HashMap<&str, &KernelEntry> =
-        table_kernels.iter().map(|k| (k.name.as_str(), *k)).collect();
+    let kernel_by_name: HashMap<&str, &KernelEntry> = table_kernels
+        .iter()
+        .map(|k| (k.name.as_str(), *k))
+        .collect();
 
     for b in &spec.bundles {
         writeln!(out, "#[cfg(feature = \"cuda\")]").unwrap();
@@ -880,10 +908,19 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
         writeln!(out, "#[cfg(feature = \"cuda\")]").unwrap();
         writeln!(out, "impl {} {{", b.name).unwrap();
         if b.all_optional {
-            writeln!(out, "    pub(crate) fn from_table(table: &RawKernelTable) -> Self {{").unwrap();
+            writeln!(
+                out,
+                "    pub(crate) fn from_table(table: &RawKernelTable) -> Self {{"
+            )
+            .unwrap();
             writeln!(out, "        Self {{").unwrap();
             for f in &b.fields {
-                writeln!(out, "            {}: table.{},", f.field_name, f.kernel_name).unwrap();
+                writeln!(
+                    out,
+                    "            {}: table.{},",
+                    f.field_name, f.kernel_name
+                )
+                .unwrap();
             }
             writeln!(out, "        }}").unwrap();
             writeln!(out, "    }}").unwrap();
@@ -896,11 +933,19 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
             writeln!(out, "        Some(Self {{").unwrap();
             for f in &b.fields {
                 if f.required {
-                    writeln!(out, "            {}: table.{}?,", f.field_name, f.kernel_name)
-                        .unwrap();
+                    writeln!(
+                        out,
+                        "            {}: table.{}?,",
+                        f.field_name, f.kernel_name
+                    )
+                    .unwrap();
                 } else {
-                    writeln!(out, "            {}: table.{},", f.field_name, f.kernel_name)
-                        .unwrap();
+                    writeln!(
+                        out,
+                        "            {}: table.{},",
+                        f.field_name, f.kernel_name
+                    )
+                    .unwrap();
                 }
             }
             writeln!(out, "        }})").unwrap();
@@ -922,7 +967,11 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
     )
     .unwrap();
     writeln!(out, "    let sm = arch.as_str();").unwrap();
-    writeln!(out, "    let os = if is_windows {{ \"windows\" }} else {{ \"linux\" }};").unwrap();
+    writeln!(
+        out,
+        "    let os = if is_windows {{ \"windows\" }} else {{ \"linux\" }};"
+    )
+    .unwrap();
     writeln!(out, "    let mut syms = Vec::new();").unwrap();
     for k in &spec.kernels {
         if !k.required_symbol {
@@ -1165,7 +1214,11 @@ pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
     }
     writeln!(out, "}};\n").unwrap();
 
-    writeln!(out, "KERNEL_TABLE_EXPORT const KernelTable* kernel_table(void);\n").unwrap();
+    writeln!(
+        out,
+        "KERNEL_TABLE_EXPORT const KernelTable* kernel_table(void);\n"
+    )
+    .unwrap();
     writeln!(out, "}}  // extern \"C\"\n").unwrap();
 
     writeln!(
@@ -1213,13 +1266,33 @@ pub fn generate_cpp_source(spec: &KernelSpec, sm_raw: &str, os_raw: &str) -> Res
 
     writeln!(out, "// SPDX-License-Identifier: Apache-2.0").unwrap();
     writeln!(out, "// GENERATED FILE — DO NOT EDIT.").unwrap();
-    writeln!(out, "// Generated from crates/strassen-kernels/kernels.toml by strassen-kernels-codegen.\n").unwrap();
+    writeln!(
+        out,
+        "// Generated from crates/strassen-kernels/kernels.toml by strassen-kernels-codegen.\n"
+    )
+    .unwrap();
     writeln!(out, "#include \"kernel_table.hpp\"\n").unwrap();
-    writeln!(out, "extern \"C\" KERNEL_TABLE_EXPORT const KernelTable* kernel_table(void) {{").unwrap();
+    writeln!(
+        out,
+        "extern \"C\" KERNEL_TABLE_EXPORT const KernelTable* kernel_table(void) {{"
+    )
+    .unwrap();
     writeln!(out, "    static const KernelTable kTable = {{").unwrap();
-    writeln!(out, "        .abi_version = strassen::kernels::kAbiVersion,").unwrap();
-    writeln!(out, "        .struct_size = static_cast<uint32_t>(sizeof(KernelTable)),").unwrap();
-    writeln!(out, "        .schema_hash = strassen::kernels::kSchemaHash,").unwrap();
+    writeln!(
+        out,
+        "        .abi_version = strassen::kernels::kAbiVersion,"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        .struct_size = static_cast<uint32_t>(sizeof(KernelTable)),"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        .schema_hash = strassen::kernels::kSchemaHash,"
+    )
+    .unwrap();
     writeln!(out, "        .built_sm = {sm_num}u,").unwrap();
     writeln!(out, "        .built_os = {os_code}u,").unwrap();
 
@@ -1327,7 +1400,12 @@ pub fn generate_cmake_required_symbols(
          # for target SM={sm}, OS={os}.\n"
     )
     .unwrap();
-    writeln!(out, "set(STRASSEN_SIDECAR_ABI_VERSION {})", spec.abi_version).unwrap();
+    writeln!(
+        out,
+        "set(STRASSEN_SIDECAR_ABI_VERSION {})",
+        spec.abi_version
+    )
+    .unwrap();
     writeln!(
         out,
         "set(STRASSEN_SIDECAR_SCHEMA_HASH \"0x{schema_hash:016x}\")"
@@ -1355,6 +1433,696 @@ pub fn generate_cmake_required_symbols(
     }
     writeln!(out, ")").unwrap();
 
+    Ok(out)
+}
+
+// ----------------------------------------------------------------------------
+// Compiled-in kernel sidecar pins (`kernel-pins.toml`, cr-404)
+// ----------------------------------------------------------------------------
+
+/// Target platform coverage set enforced when validating `kernel-pins.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformSet {
+    /// Every shipped CUDA target in `ARCH_SPECS` (Linux x86_64/aarch64 + Windows x86_64) plus
+    /// Apple Silicon Metal (`aarch64-apple-darwin` / `"apple"`).
+    All,
+    /// Linux x86_64 CUDA targets only (`rc-dev.yaml` fast path).
+    LinuxX86_64,
+}
+
+impl PlatformSet {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "" | "all" => Ok(Self::All),
+            "linux-x86_64" => Ok(Self::LinuxX86_64),
+            other => Err(format!(
+                "unsupported COZY_KERNEL_PINS_PLATFORM_SET `{other}`; expected `all` or `linux-x86_64`"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::LinuxX86_64 => "linux-x86_64",
+        }
+    }
+}
+
+/// Canonical descriptor for one required `(target, sm)` kernel blob entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequiredKernelPin {
+    pub target: &'static str,
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub sm: &'static str,
+    pub local_name: &'static str,
+}
+
+/// Canonical ordered table of all shipped `(target, sm)` sidecars across every platform.
+///
+/// Cross-checked by unit tests in `crates/strassen-kernels/src/pins.rs` against `ARCH_SPECS`
+/// (`ship_linux_x86_64`, `ship_linux_aarch64`, `ship_windows_x86_64`) + Apple Metal so the two
+/// can never drift silently.
+pub const REQUIRED_KERNEL_PINS_ALL: &[RequiredKernelPin] = &[
+    // Linux x86_64 CUDA (`ARCH_SPECS.ship_linux_x86_64`)
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm80",
+        local_name: "libstrassen_kernels_sm80.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm86",
+        local_name: "libstrassen_kernels_sm86.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm89",
+        local_name: "libstrassen_kernels_sm89.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm90",
+        local_name: "libstrassen_kernels_sm90.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm100",
+        local_name: "libstrassen_kernels_sm100.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm103",
+        local_name: "libstrassen_kernels_sm103.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm120",
+        local_name: "libstrassen_kernels_sm120.so",
+    },
+    RequiredKernelPin {
+        target: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        sm: "sm121",
+        local_name: "libstrassen_kernels_sm121.so",
+    },
+    // Linux aarch64 CUDA (`ARCH_SPECS.ship_linux_aarch64`)
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm80",
+        local_name: "libstrassen_kernels_sm80.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm86",
+        local_name: "libstrassen_kernels_sm86.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm89",
+        local_name: "libstrassen_kernels_sm89.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm90",
+        local_name: "libstrassen_kernels_sm90.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm100",
+        local_name: "libstrassen_kernels_sm100.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm103",
+        local_name: "libstrassen_kernels_sm103.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm120",
+        local_name: "libstrassen_kernels_sm120.so",
+    },
+    RequiredKernelPin {
+        target: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        sm: "sm121",
+        local_name: "libstrassen_kernels_sm121.so",
+    },
+    // Windows x86_64 CUDA (`ARCH_SPECS.ship_windows_x86_64`)
+    RequiredKernelPin {
+        target: "x86_64-pc-windows-msvc",
+        os: "windows",
+        arch: "x86_64",
+        sm: "sm86",
+        local_name: "strassen_kernels_sm86.dll",
+    },
+    RequiredKernelPin {
+        target: "x86_64-pc-windows-msvc",
+        os: "windows",
+        arch: "x86_64",
+        sm: "sm89",
+        local_name: "strassen_kernels_sm89.dll",
+    },
+    RequiredKernelPin {
+        target: "x86_64-pc-windows-msvc",
+        os: "windows",
+        arch: "x86_64",
+        sm: "sm120",
+        local_name: "strassen_kernels_sm120.dll",
+    },
+    // macOS aarch64 Apple Silicon Metal
+    RequiredKernelPin {
+        target: "aarch64-apple-darwin",
+        os: "macos",
+        arch: "aarch64",
+        sm: "apple",
+        local_name: "strassen_kernels_apple.metallib",
+    },
+];
+
+/// Return the required `(target, sm)` entries for `platform_set`.
+pub fn required_pins_for_platform_set(
+    platform_set: PlatformSet,
+) -> Vec<&'static RequiredKernelPin> {
+    match platform_set {
+        PlatformSet::All => REQUIRED_KERNEL_PINS_ALL.iter().collect(),
+        PlatformSet::LinuxX86_64 => REQUIRED_KERNEL_PINS_ALL
+            .iter()
+            .filter(|p| p.target == "x86_64-unknown-linux-gnu")
+            .collect(),
+    }
+}
+
+/// Parsed `kernel-pins.toml` manifest (`schema_version = 1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelPinsManifest {
+    pub schema_version: u32,
+    pub abi_version: u32,
+    pub schema_hash: u64,
+    pub kernel_input_hash: String,
+    pub pins: Vec<KernelPinEntry>,
+}
+
+/// One `[[pin]]` record inside `kernel-pins.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelPinEntry {
+    pub target: String,
+    pub os: String,
+    pub arch: String,
+    pub sm: String,
+    pub local_name: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub schema_hash: u64,
+    pub kernel_input_hash: String,
+    pub url: String,
+}
+
+/// Return `true` iff `s` is a valid 64-character hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_schema_hash_hex(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .ok_or_else(|| {
+            format!("invalid schema_hash `{raw}`: expected canonical 0x<16-hex> string")
+        })?;
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid schema_hash `{raw}`: expected exactly 16 hex digits after `0x`"
+        ));
+    }
+    u64::from_str_radix(hex, 16)
+        .map_err(|e| format!("failed to parse schema_hash `{raw}` as u64: {e}"))
+}
+
+pub fn load_kernel_pins_from_path(path: &Path) -> Result<KernelPinsManifest, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_kernel_pins(&raw)
+}
+
+pub fn parse_kernel_pins(src: &str) -> Result<KernelPinsManifest, String> {
+    let doc = toml_mini::parse_document(src)?;
+    let schema_version = doc.req_u32("schema_version")?;
+    if schema_version != 1 {
+        return Err(format!(
+            "unsupported kernel-pins.toml schema_version={schema_version} (expected 1)"
+        ));
+    }
+    let abi_version = doc.req_u32("abi_version")?;
+    let schema_hash = parse_schema_hash_hex(&doc.req_str("schema_hash")?)?;
+    let kernel_input_hash = doc.req_str("kernel_input_hash")?;
+
+    let mut pins = Vec::new();
+    for (idx, tbl) in doc.array_of_tables("pin").iter().enumerate() {
+        let target = tbl.req_str("target")?;
+        let os = tbl.req_str("os")?;
+        let arch = tbl.req_str("arch")?;
+        let sm = tbl.req_str("sm")?;
+        let local_name = tbl.req_str("local_name")?;
+        let asset_name = tbl.opt_str("asset_name")?.unwrap_or_default();
+        let sha256 = tbl.opt_str("sha256")?.unwrap_or_default();
+        let url = tbl.opt_str("url")?.unwrap_or_default();
+        let pin_schema_hash = match tbl.opt_str("schema_hash")? {
+            Some(s) => parse_schema_hash_hex(&s)?,
+            None => schema_hash,
+        };
+        let pin_input_hash = tbl
+            .opt_str("kernel_input_hash")?
+            .unwrap_or_else(|| kernel_input_hash.clone());
+
+        if target.is_empty()
+            || os.is_empty()
+            || arch.is_empty()
+            || sm.is_empty()
+            || local_name.is_empty()
+        {
+            return Err(format!(
+                "[[pin]] #{idx} has empty required identity field (target/os/arch/sm/local_name)"
+            ));
+        }
+
+        pins.push(KernelPinEntry {
+            target,
+            os,
+            arch,
+            sm,
+            local_name,
+            asset_name,
+            sha256,
+            schema_hash: pin_schema_hash,
+            kernel_input_hash: pin_input_hash,
+            url,
+        });
+    }
+
+    Ok(KernelPinsManifest {
+        schema_version,
+        abi_version,
+        schema_hash,
+        kernel_input_hash,
+        pins,
+    })
+}
+
+fn pin_entry_matches_strict(
+    pin: &KernelPinEntry,
+    req: &RequiredKernelPin,
+    expected_schema_hash: u64,
+    expected_input_hash: &str,
+) -> Result<(), String> {
+    if pin.os != req.os || pin.arch != req.arch || pin.local_name != req.local_name {
+        return Err(format!(
+            "pin ({}, {}) metadata mismatch: got (os={}, arch={}, local_name={}), expected (os={}, arch={}, local_name={})",
+            req.target, req.sm, pin.os, pin.arch, pin.local_name, req.os, req.arch, req.local_name
+        ));
+    }
+    if pin.schema_hash != expected_schema_hash {
+        return Err(format!(
+            "pin ({}, {}) schema_hash mismatch: got 0x{:016x}, expected 0x{:016x}",
+            req.target, req.sm, pin.schema_hash, expected_schema_hash
+        ));
+    }
+    if pin.kernel_input_hash != expected_input_hash {
+        return Err(format!(
+            "pin ({}, {}) kernel_input_hash mismatch: got `{}`, expected `{}`",
+            req.target, req.sm, pin.kernel_input_hash, expected_input_hash
+        ));
+    }
+    if pin.asset_name.trim().is_empty() {
+        return Err(format!(
+            "pin ({}, {}) is missing required non-empty `asset_name`",
+            req.target, req.sm
+        ));
+    }
+    if !is_valid_sha256_hex(&pin.sha256) {
+        return Err(format!(
+            "pin ({}, {}) has invalid sha256 `{}` (expected 64-hex SHA-256)",
+            req.target, req.sm, pin.sha256
+        ));
+    }
+    if !pin.url.starts_with("https://") || pin.url.len() <= "https://".len() {
+        return Err(format!(
+            "pin ({}, {}) has invalid url `{}` (expected non-empty https:// URL)",
+            req.target, req.sm, pin.url
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a parsed `KernelPinsManifest` against `kernels.toml` (`spec`).
+///
+/// - Always checks `schema_version == 1`, `abi_version == spec.abi_version`,
+///   `schema_hash == compute_schema_hash(spec)`, duplicate `(target, sm)` entries, and valid hex
+///   formatting on any non-empty `sha256` / `kernel_input_hash`.
+/// - When `strict == true` (`COZY_REQUIRE_KERNEL_PINS=1`), additionally fails if
+///   `kernel_input_hash` is not a valid 64-hex SHA-256 or if any required `(target, sm)` in
+///   `platform_set` is missing or lacks a valid `asset_name`, 64-hex `sha256`, and `https://` `url`.
+pub fn validate_kernel_pins(
+    manifest: &KernelPinsManifest,
+    spec: &KernelSpec,
+    strict: bool,
+    platform_set: PlatformSet,
+    expected_input_hash: Option<&str>,
+) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported kernel-pins schema_version={} (expected 1)",
+            manifest.schema_version
+        ));
+    }
+    if manifest.abi_version != spec.abi_version {
+        return Err(format!(
+            "kernel-pins abi_version mismatch: manifest has v{}, kernels.toml requires v{}",
+            manifest.abi_version, spec.abi_version
+        ));
+    }
+    let expected_schema_hash = compute_schema_hash(spec);
+    if manifest.schema_hash != expected_schema_hash {
+        return Err(format!(
+            "kernel-pins schema_hash mismatch: manifest has 0x{:016x}, kernels.toml requires 0x{:016x}",
+            manifest.schema_hash, expected_schema_hash
+        ));
+    }
+    if !manifest.kernel_input_hash.is_empty() && !is_valid_sha256_hex(&manifest.kernel_input_hash) {
+        return Err(format!(
+            "kernel-pins kernel_input_hash `{}` is not a valid 64-hex SHA-256",
+            manifest.kernel_input_hash
+        ));
+    }
+    if let Some(expected_in) = expected_input_hash
+        && manifest.kernel_input_hash != expected_in
+    {
+        return Err(format!(
+            "kernel-pins kernel_input_hash mismatch: manifest has `{}`, expected `{expected_in}`",
+            manifest.kernel_input_hash
+        ));
+    }
+
+    let mut by_key: HashMap<(&str, &str), &KernelPinEntry> = HashMap::new();
+    for pin in &manifest.pins {
+        if by_key
+            .insert((pin.target.as_str(), pin.sm.as_str()), pin)
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate [[pin]] entry for target=`{}` sm=`{}`",
+                pin.target, pin.sm
+            ));
+        }
+        if pin.schema_hash != manifest.schema_hash {
+            return Err(format!(
+                "[[pin]] ({}, {}) schema_hash 0x{:016x} != manifest schema_hash 0x{:016x}",
+                pin.target, pin.sm, pin.schema_hash, manifest.schema_hash
+            ));
+        }
+        if !pin.sha256.is_empty() && !is_valid_sha256_hex(&pin.sha256) {
+            return Err(format!(
+                "[[pin]] ({}, {}) has malformed sha256 `{}`",
+                pin.target, pin.sm, pin.sha256
+            ));
+        }
+    }
+
+    if strict {
+        if !is_valid_sha256_hex(&manifest.kernel_input_hash) {
+            return Err(format!(
+                "COZY_REQUIRE_KERNEL_PINS=1 requires a 64-hex kernel_input_hash (got `{}`)",
+                manifest.kernel_input_hash
+            ));
+        }
+        for req in required_pins_for_platform_set(platform_set) {
+            let Some(pin) = by_key.get(&(req.target, req.sm)).copied() else {
+                return Err(format!(
+                    "COZY_REQUIRE_KERNEL_PINS=1 (platform_set={}) missing required pin for target=`{}` sm=`{}`",
+                    platform_set.as_str(),
+                    req.target,
+                    req.sm
+                ));
+            };
+            pin_entry_matches_strict(pin, req, expected_schema_hash, &manifest.kernel_input_hash)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Return every required `(target, sm)` entry for `platform_set` that is missing or invalid in
+/// `manifest` for `(spec, expected_input_hash)`.
+pub fn missing_pins_for_platform_set(
+    manifest: Option<&KernelPinsManifest>,
+    spec: &KernelSpec,
+    platform_set: PlatformSet,
+    expected_input_hash: &str,
+) -> Vec<&'static RequiredKernelPin> {
+    let required = required_pins_for_platform_set(platform_set);
+    let Some(m) = manifest else {
+        return required;
+    };
+    let expected_schema_hash = compute_schema_hash(spec);
+    if m.schema_version != 1
+        || m.abi_version != spec.abi_version
+        || m.schema_hash != expected_schema_hash
+        || m.kernel_input_hash != expected_input_hash
+    {
+        return required;
+    }
+
+    let by_key: HashMap<(&str, &str), &KernelPinEntry> = m
+        .pins
+        .iter()
+        .map(|p| ((p.target.as_str(), p.sm.as_str()), p))
+        .collect();
+
+    required
+        .into_iter()
+        .filter(|req| match by_key.get(&(req.target, req.sm)).copied() {
+            Some(pin) => {
+                pin_entry_matches_strict(pin, req, expected_schema_hash, expected_input_hash)
+                    .is_err()
+            }
+            None => true,
+        })
+        .collect()
+}
+
+/// Merge newly built `additions` with any matching existing `base` manifest into a canonical
+/// `KernelPinsManifest` sorted in `REQUIRED_KERNEL_PINS_ALL` order.
+pub fn merge_kernel_pins(
+    base: Option<&KernelPinsManifest>,
+    additions: &[KernelPinEntry],
+    spec: &KernelSpec,
+    input_hash: &str,
+) -> Result<KernelPinsManifest, String> {
+    if !is_valid_sha256_hex(input_hash) {
+        return Err(format!(
+            "invalid kernel_input_hash `{input_hash}` (expected 64-hex SHA-256)"
+        ));
+    }
+    let expected_schema_hash = compute_schema_hash(spec);
+    let mut merged: BTreeMap<(String, String), KernelPinEntry> = BTreeMap::new();
+
+    if let Some(b) = base
+        && b.schema_version == 1
+        && b.abi_version == spec.abi_version
+        && b.schema_hash == expected_schema_hash
+        && b.kernel_input_hash == input_hash
+    {
+        for pin in &b.pins {
+            if let Some(req) = REQUIRED_KERNEL_PINS_ALL
+                .iter()
+                .find(|r| r.target == pin.target && r.sm == pin.sm)
+                && pin_entry_matches_strict(pin, req, expected_schema_hash, input_hash).is_ok()
+            {
+                merged.insert((pin.target.clone(), pin.sm.clone()), pin.clone());
+            }
+        }
+    }
+
+    for add in additions {
+        let req = REQUIRED_KERNEL_PINS_ALL
+            .iter()
+            .find(|r| r.target == add.target && r.sm == add.sm)
+            .ok_or_else(|| {
+                format!(
+                    "unexpected pin addition for unknown (target=`{}`, sm=`{}`)",
+                    add.target, add.sm
+                )
+            })?;
+        let mut normalized = add.clone();
+        normalized.sha256 = normalized.sha256.to_ascii_lowercase();
+        normalized.schema_hash = expected_schema_hash;
+        normalized.kernel_input_hash = input_hash.to_ascii_lowercase();
+        pin_entry_matches_strict(
+            &normalized,
+            req,
+            expected_schema_hash,
+            &normalized.kernel_input_hash,
+        )?;
+        merged.insert(
+            (normalized.target.clone(), normalized.sm.clone()),
+            normalized,
+        );
+    }
+
+    let mut ordered = Vec::with_capacity(merged.len());
+    for req in REQUIRED_KERNEL_PINS_ALL {
+        if let Some(entry) = merged.remove(&(req.target.to_string(), req.sm.to_string())) {
+            ordered.push(entry);
+        }
+    }
+
+    Ok(KernelPinsManifest {
+        schema_version: 1,
+        abi_version: spec.abi_version,
+        schema_hash: expected_schema_hash,
+        kernel_input_hash: input_hash.to_ascii_lowercase(),
+        pins: ordered,
+    })
+}
+
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format a `KernelPinsManifest` as canonical `KERNEL-PINS.toml`.
+pub fn format_kernel_pins_toml(manifest: &KernelPinsManifest) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "# Auto-generated content-addressed kernel sidecar pins manifest (`cr-404`)."
+    )
+    .unwrap();
+    writeln!(out, "schema_version = {}", manifest.schema_version).unwrap();
+    writeln!(out, "abi_version = {}", manifest.abi_version).unwrap();
+    writeln!(out, "schema_hash = \"0x{:016x}\"", manifest.schema_hash).unwrap();
+    writeln!(
+        out,
+        "kernel_input_hash = \"{}\"",
+        escape_toml_str(&manifest.kernel_input_hash)
+    )
+    .unwrap();
+    for pin in &manifest.pins {
+        writeln!(out).unwrap();
+        writeln!(out, "[[pin]]").unwrap();
+        writeln!(out, "target = \"{}\"", escape_toml_str(&pin.target)).unwrap();
+        writeln!(out, "os = \"{}\"", escape_toml_str(&pin.os)).unwrap();
+        writeln!(out, "arch = \"{}\"", escape_toml_str(&pin.arch)).unwrap();
+        writeln!(out, "sm = \"{}\"", escape_toml_str(&pin.sm)).unwrap();
+        writeln!(out, "local_name = \"{}\"", escape_toml_str(&pin.local_name)).unwrap();
+        writeln!(out, "asset_name = \"{}\"", escape_toml_str(&pin.asset_name)).unwrap();
+        writeln!(out, "sha256 = \"{}\"", escape_toml_str(&pin.sha256)).unwrap();
+        writeln!(out, "url = \"{}\"", escape_toml_str(&pin.url)).unwrap();
+    }
+    out
+}
+
+/// Validate `manifest` and emit `$OUT_DIR/kernel_pins_generated.rs` included by
+/// `crates/strassen-kernels/src/pins.rs`.
+pub fn generate_kernel_pins_rust(
+    manifest: &KernelPinsManifest,
+    spec: &KernelSpec,
+    strict: bool,
+    platform_set: PlatformSet,
+) -> Result<String, String> {
+    validate_kernel_pins(manifest, spec, strict, platform_set, None)?;
+
+    let mut out = String::new();
+    writeln!(
+        out,
+        "// @generated by strassen-kernels-codegen from kernel-pins.toml (cr-404) — DO NOT EDIT.\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "/// Deterministic 64-hex SHA-256 over all kernel sources, codegen, CMake, and toolchain/upstream pins."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "pub const KERNEL_INPUT_HASH: &str = {:?};",
+        manifest.kernel_input_hash
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\n/// `true` when compiled with `COZY_REQUIRE_KERNEL_PINS=1` (release and RC-dev CI builds)."
+    )
+    .unwrap();
+    writeln!(out, "pub const KERNEL_PINS_STRICT: bool = {strict};").unwrap();
+    writeln!(
+        out,
+        "\n/// Compiled-in content-addressed kernel sidecar pins for shipped `(target, sm)` pairs."
+    )
+    .unwrap();
+    writeln!(out, "pub const KERNEL_PINS: &[KernelPin] = &[").unwrap();
+    for pin in &manifest.pins {
+        writeln!(out, "    KernelPin {{").unwrap();
+        writeln!(out, "        target: {:?},", pin.target).unwrap();
+        writeln!(out, "        os: {:?},", pin.os).unwrap();
+        writeln!(out, "        arch: {:?},", pin.arch).unwrap();
+        writeln!(out, "        sm: {:?},", pin.sm).unwrap();
+        writeln!(out, "        local_name: {:?},", pin.local_name).unwrap();
+        writeln!(out, "        asset_name: {:?},", pin.asset_name).unwrap();
+        writeln!(out, "        sha256: {:?},", pin.sha256).unwrap();
+        writeln!(out, "        schema_hash: 0x{:016x},", pin.schema_hash).unwrap();
+        writeln!(
+            out,
+            "        kernel_input_hash: {:?},",
+            pin.kernel_input_hash
+        )
+        .unwrap();
+        writeln!(out, "        url: {:?},", pin.url).unwrap();
+        writeln!(out, "    }},").unwrap();
+    }
+    writeln!(out, "];").unwrap();
     Ok(out)
 }
 
@@ -1535,6 +2303,15 @@ mod toml_mini {
                 .ok_or_else(|| format!("missing required top-level key `{key}`"))?
                 .as_int(key)?;
             u32::try_from(v).map_err(|_| format!("key `{key}` out of u32 range: {v}"))
+        }
+
+        pub(crate) fn req_str(&self, key: &str) -> Result<String, String> {
+            self.root
+                .entries
+                .get(key)
+                .ok_or_else(|| format!("missing required top-level key `{key}`"))?
+                .as_str(key)
+                .map(ToString::to_string)
         }
 
         pub(crate) fn array_of_tables(&self, name: &str) -> &[Table] {
@@ -1721,10 +2498,7 @@ mod toml_mini {
                     match ident.as_str() {
                         "true" => Ok(Value::Bool(true)),
                         "false" => Ok(Value::Bool(false)),
-                        other => Err(format!(
-                            "line {}: unexpected bareword `{other}`",
-                            self.line
-                        )),
+                        other => Err(format!("line {}: unexpected bareword `{other}`", self.line)),
                     }
                 }
                 other => Err(format!(
@@ -1770,10 +2544,7 @@ mod toml_mini {
                 let key = lex.parse_bare_key()?;
                 lex.skip_ws_and_comments(false);
                 if lex.bump() != Some(b'=') {
-                    return Err(format!(
-                        "line {}: expected `=` after key `{key}`",
-                        lex.line
-                    ));
+                    return Err(format!("line {}: expected `=` after key `{key}`", lex.line));
                 }
                 let val = lex.parse_value()?;
                 let target = match &current_array_table {
@@ -1887,7 +2658,9 @@ fields = [
 
         let rs = generate_rust(&spec).unwrap();
         assert!(rs.contains("pub const SIDECAR_ABI_VERSION: u32 = 3;"));
-        assert!(rs.contains(&format!("pub const SIDECAR_SCHEMA_HASH: u64 = 0x{h1:016x};")));
+        assert!(rs.contains(&format!(
+            "pub const SIDECAR_SCHEMA_HASH: u64 = 0x{h1:016x};"
+        )));
         assert!(rs.contains("pub struct RawKernelTable"));
         assert!(rs.contains("pub schema_hash: u64,"));
         assert!(rs.contains("pub built_sm: u32,"));
@@ -1901,9 +2674,13 @@ fields = [
         assert!(hpp.contains("decltype(&::rms_norm_bf16) rms_norm_bf16;"));
         assert!(hpp.contains("static constexpr int NORM_NONE = 0;"));
         assert!(hpp.contains("static constexpr int32_t MODE_INT8_DENSE = 0;"));
-        assert!(hpp.contains("inline constexpr bool rms_norm_bf16_supports_head_dim(int32_t head_dim)"));
+        assert!(
+            hpp.contains("inline constexpr bool rms_norm_bf16_supports_head_dim(int32_t head_dim)")
+        );
         assert!(hpp.contains("static_assert(SIDECAR_ABI_VERSION == strassen::kernels::kAbiVersion"));
-        assert!(hpp.contains("static_assert(sizeof(void*) != 8u || sizeof(cozy_int8::Prologue) == 16u"));
+        assert!(
+            hpp.contains("static_assert(sizeof(void*) != 8u || sizeof(cozy_int8::Prologue) == 16u")
+        );
         assert!(hpp.contains("offsetof(cozy_int8::Prologue, rows_per_entry) == 8u"));
         assert!(hpp.contains("offsetof(KernelTable, built_sm) == 16u"));
         assert!(!hpp.contains("reinterpret_cast"));
@@ -1930,7 +2707,8 @@ fields = [
         let base = compute_schema_hash(&parse_spec(SAMPLE_TOML).unwrap());
         let arg_mod = SAMPLE_TOML.replace("[\"dim\", \"c_int\"]", "[\"dim\", \"i64\"]");
         let prec_mod = SAMPLE_TOML.replace("precision = \"ieee\"", "precision = \"fast_math\"");
-        let domain_mod = SAMPLE_TOML.replace("domain = [\"bf16\"]", "domain = [\"bf16\", \"fp16\"]");
+        let domain_mod =
+            SAMPLE_TOML.replace("domain = [\"bf16\"]", "domain = [\"bf16\", \"fp16\"]");
         let sm_mod = SAMPLE_TOML.replace("sm = [\"sm90\", \"sm100\"]", "sm = [\"sm90\"]");
         // Swapping MODE_INT8_DENSE (0) and MODE_SOL_INT8 (1) MUST change SIDECAR_SCHEMA_HASH
         let mode_swap = SAMPLE_TOML
@@ -2008,5 +2786,74 @@ fields = [
         let real_spec = parse_spec(include_str!("../../kernels.toml"))
             .expect("crates/strassen-kernels/kernels.toml must have zero unknown keys");
         assert!(real_spec.kernels.len() >= 200);
+    }
+
+    #[test]
+    fn kernel_pins_parse_validate_merge_and_generate_rust() {
+        let spec = parse_spec(SAMPLE_TOML).unwrap();
+        let hash = compute_schema_hash(&spec);
+        let input_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        let linux_pins: Vec<KernelPinEntry> = required_pins_for_platform_set(PlatformSet::LinuxX86_64)
+            .into_iter()
+            .map(|req| KernelPinEntry {
+                target: req.target.to_string(),
+                os: req.os.to_string(),
+                arch: req.arch.to_string(),
+                sm: req.sm.to_string(),
+                local_name: req.local_name.to_string(),
+                asset_name: format!("libstrassen_kernels_{}-linux-x86_64-0123456789ab.so", req.sm),
+                sha256: sha.to_string(),
+                schema_hash: hash,
+                kernel_input_hash: input_hash.to_string(),
+                url: format!(
+                    "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-0123456789ab/libstrassen_kernels_{}-linux-x86_64-0123456789ab.so",
+                    req.sm
+                ),
+            })
+            .collect();
+
+        let merged_linux = merge_kernel_pins(None, &linux_pins, &spec, input_hash).unwrap();
+        assert_eq!(merged_linux.pins.len(), 8);
+        assert!(
+            validate_kernel_pins(
+                &merged_linux,
+                &spec,
+                true,
+                PlatformSet::LinuxX86_64,
+                Some(input_hash)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_kernel_pins(
+                &merged_linux,
+                &spec,
+                true,
+                PlatformSet::All,
+                Some(input_hash)
+            )
+            .is_err()
+        );
+
+        let missing_for_all =
+            missing_pins_for_platform_set(Some(&merged_linux), &spec, PlatformSet::All, input_hash);
+        assert_eq!(missing_for_all.len(), 12); // 8 linux-aarch64 + 3 windows + 1 macos
+
+        let toml_text = format_kernel_pins_toml(&merged_linux);
+        let reparsed = parse_kernel_pins(&toml_text).unwrap();
+        assert_eq!(reparsed, merged_linux);
+
+        let generated =
+            generate_kernel_pins_rust(&reparsed, &spec, true, PlatformSet::LinuxX86_64).unwrap();
+        assert!(generated.contains("pub const KERNEL_PINS_STRICT: bool = true;"));
+        assert!(generated.contains(input_hash));
+        assert!(generated.contains(&format!("schema_hash: 0x{hash:016x},")));
+
+        // Stale schema_hash fails validation.
+        let mut stale = reparsed.clone();
+        stale.schema_hash ^= 1;
+        assert!(validate_kernel_pins(&stale, &spec, true, PlatformSet::LinuxX86_64, None).is_err());
     }
 }

@@ -29,6 +29,8 @@ libloading = { workspace = true, optional = true }
 strassen-kernels-codegen = { path = "codegen" }
 
 [dev-dependencies]
+serde_json.workspace = true
+strassen-kernels-codegen = { path = "codegen" }
 tempfile.workspace = true
 
 [lints]

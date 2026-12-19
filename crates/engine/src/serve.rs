@@ -278,7 +278,14 @@ fn run_machine(
     )?;
     if rental {
         boot.at("rc-autoupdate");
-        crate::machine::rc_autoupdate::sync_cozy_on_boot_entry(&paths, &updates, runtime.handle(), rental, dev);
+        crate::machine::rc_autoupdate::sync_cozy_on_boot_entry(
+            &paths,
+            &grant.home,
+            &updates,
+            runtime.handle(),
+            rental,
+            dev,
+        );
     }
     let (readiness, committing) = (identity.readiness.clone(), updates.clone());
     std::thread::Builder::new()
@@ -329,7 +336,7 @@ fn run_machine(
     if let Some(broken) = &broken {
         lifecycle.broken(&broken.message);
     }
-    updates.set_sidecar_context(grant.home.clone(), gpus.clone(), runtime.handle().clone());
+    updates.set_sidecar_context(grant.home.clone(), gpus.clone(), runtime.handle().clone(), dev);
     if rental {
         boot.at("rc-autoupdate");
         crate::machine::rc_autoupdate::sync_strassen_on_boot(
