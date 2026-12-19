@@ -25,7 +25,7 @@ use cozy_model_catalog::models::flux_2::{
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use cozy_plugin_spec::{
     AspectRatio, ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
-    OutputArtifact, PromptInput, StagedInputs, StagedMedia,
+    OutputArtifact, PromptInput, SchemaError, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
@@ -352,8 +352,36 @@ pub fn flux2_text_encode_request(
 // ============================================================================
 
 #[derive(Debug, Clone)]
+enum PreparedReferenceMedia {
+    Staged(StagedMedia),
+    /// Unstageable raw reference (e.g., raw worker filesystem path like `/etc/passwd`)
+    /// deferred from `prepare` so `resolve_staged_prepared` emits the canonical `cr-359`
+    /// `UnresolvedStagedMedia` (`input_not_staged`) refusal at `Invoke` time without ever
+    /// resolving or touching the host filesystem.
+    Unstageable { field: String, raw: String },
+}
+
+impl PreparedReferenceMedia {
+    fn resolve(&mut self, fallback_field: &str, staged: &StagedInputs) -> Result<()> {
+        match self {
+            Self::Staged(media) => {
+                media.resolve(fallback_field, MediaKind::Image, staged)?;
+                Ok(())
+            }
+            Self::Unstageable { field, raw } => Err(ModelError::Schema(
+                SchemaError::UnresolvedStagedMedia {
+                    field: field.clone(),
+                    id: raw.clone(),
+                    expected_kind: MediaKind::Image,
+                },
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct PreparedReference {
-    media: StagedMedia,
+    media: PreparedReferenceMedia,
     is_edit: bool,
 }
 
@@ -405,7 +433,45 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_direct_reference_values(raw: Vec<Value>) -> Result<Vec<PreparedReference>> {
+fn parse_wire_reference_media(field: &str, value: Value) -> Result<PreparedReferenceMedia> {
+    match StagedMedia::from_wire_value(field, value) {
+        Ok(media) => Ok(PreparedReferenceMedia::Staged(media)),
+        Err(SchemaError::InvalidStagedMediaRef {
+            field: err_field,
+            value: raw,
+            reason,
+        }) => {
+            // Empty/whitespace strings, control characters, and inline `data:` URIs fail
+            // immediately at `PrepareRequest`; raw host paths / traversal paths / file URIs
+            // are captured as `Unstageable` so `Invoke` refuses them with `input_not_staged`
+            // (`cr-359`) without ever consulting the filesystem.
+            let lower = raw.to_ascii_lowercase();
+            let is_malformed_immediate = raw.is_empty()
+                || raw.trim() != raw
+                || raw.bytes().any(|b| b == 0 || b.is_ascii_control())
+                || lower.starts_with("data:");
+            if is_malformed_immediate {
+                Err(ModelError::Schema(SchemaError::InvalidStagedMediaRef {
+                    field: err_field,
+                    value: raw,
+                    reason,
+                }))
+            } else {
+                Ok(PreparedReferenceMedia::Unstageable {
+                    field: err_field,
+                    raw,
+                })
+            }
+        }
+        Err(other) => Err(ModelError::Schema(other)),
+    }
+}
+
+fn parse_direct_reference_values(
+    field_prefix: &str,
+    single: bool,
+    raw: Vec<Value>,
+) -> Result<Vec<PreparedReference>> {
     if raw.len() > MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
             "FLUX.2 supports at most {MAX_REFERENCES} reference images (got {})",
@@ -415,7 +481,11 @@ fn parse_direct_reference_values(raw: Vec<Value>) -> Result<Vec<PreparedReferenc
     let mut out = Vec::with_capacity(raw.len());
     let mut edit_idx: Option<usize> = None;
     for (i, item) in raw.into_iter().enumerate() {
-        let field = format!("references[{i}]");
+        let field = if single {
+            field_prefix.to_owned()
+        } else {
+            format!("{field_prefix}[{i}]")
+        };
         let (is_edit, media) = match item {
             Value::Object(mut obj) => {
                 let role_str = match obj.remove("role") {
@@ -431,11 +501,11 @@ fn parse_direct_reference_values(raw: Vec<Value>) -> Result<Vec<PreparedReferenc
                     parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
                 let _ = obj.remove("key");
                 let _ = obj.remove("name");
-                let media = StagedMedia::from_wire_value(&field, Value::Object(obj))?;
+                let media = parse_wire_reference_media(&field, Value::Object(obj))?;
                 (is_edit, media)
             }
             other => {
-                let media = StagedMedia::from_wire_value(&field, other)?;
+                let media = parse_wire_reference_media(&field, other)?;
                 (false, media)
             }
         };
@@ -473,7 +543,7 @@ fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedR
             edit_idx = Some(out.len());
         }
         out.push(PreparedReference {
-            media: pref.media,
+            media: PreparedReferenceMedia::Staged(pref.media),
             is_edit,
         });
     }
@@ -571,6 +641,11 @@ fn normalize_flux2_request(
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux2Request> {
     let _ = negative_prompt;
+    if meta.single_image_output && num_images > 1 {
+        return Err(ModelError::InvalidInput(format!(
+            "entrypoint {entrypoint:?} declares a single-image output schema and cannot return num_images={num_images}"
+        )));
+    }
     let variant_name = if meta.variant_name.is_empty() {
         "flux-2-klein-9b".to_owned()
     } else {
@@ -583,7 +658,7 @@ fn normalize_flux2_request(
     let mut references = Vec::new();
     if let Some(media) = upscale_image {
         references.push(PreparedReference {
-            media,
+            media: PreparedReferenceMedia::Staged(media),
             is_edit: false,
         });
     }
@@ -591,17 +666,17 @@ fn normalize_flux2_request(
         match img_val {
             Value::Null => {}
             Value::Array(items) => {
-                references.extend(parse_direct_reference_values(items)?);
+                references.extend(parse_direct_reference_values("image", false, items)?);
             }
             other => {
-                references.extend(parse_direct_reference_values(vec![other])?);
+                references.extend(parse_direct_reference_values("image", true, vec![other])?);
             }
         }
     }
     if let Some(raw_refs) = direct_references
         && !raw_refs.is_empty()
     {
-        references.extend(parse_direct_reference_values(raw_refs)?);
+        references.extend(parse_direct_reference_values("references", false, raw_refs)?);
     }
     if references.is_empty() {
         references = prompt_refs;
@@ -1935,7 +2010,17 @@ fn synthetic_latent_preview_rgb(latent_f32: &[f32], width: u32, height: u32) -> 
     rgb
 }
 
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+fn decode_staged_image_rgb(media: &PreparedReferenceMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+    let media = match media {
+        PreparedReferenceMedia::Staged(media) => media,
+        PreparedReferenceMedia::Unstageable { field, raw } => {
+            return Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia {
+                field: field.clone(),
+                id: raw.clone(),
+                expected_kind: MediaKind::Image,
+            }));
+        }
+    };
     let resolved = media.resolved().ok_or_else(|| {
         ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
     })?;
@@ -2115,8 +2200,7 @@ impl ModelPlugin for Flux2Plugin {
                 ModelError::InvalidInput("FLUX.2 received mismatched prepared request type".into())
             })?;
         for (i, r) in req.references.iter_mut().enumerate() {
-            r.media
-                .resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
+            r.media.resolve(&format!("references[{i}]"), staged)?;
         }
         if req.denoise.is_some_and(|d| d < 1.0) && req.references.is_empty() {
             return Err(ModelError::InvalidInput(
@@ -2145,11 +2229,8 @@ impl ModelPlugin for Flux2Plugin {
         let meta = PrepareMeta::default();
         let mut req = consume_generate_inputs(inputs, None, &meta)?;
         for (i, r) in req.references.iter_mut().enumerate() {
-            r.media.resolve(
-                &format!("references[{i}]"),
-                MediaKind::Image,
-                ctx.staged_inputs(),
-            )?;
+            r.media
+                .resolve(&format!("references[{i}]"), ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
     }
@@ -2319,6 +2400,63 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // 6. Single-image output schema refuses `num_images > 1` and allows `num_images == 1`.
+        let single_meta = PrepareMeta {
+            single_image_output: true,
+            ..klein_meta.clone()
+        };
+        let err = plugin
+            .prepare(
+                "generate",
+                json!({"width": 64, "height": 64, "steps": 2, "num_images": 2}),
+                &single_meta,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("single-image output schema"));
+        assert!(
+            plugin
+                .prepare(
+                    "generate",
+                    json!({"width": 64, "height": 64, "steps": 2, "num_images": 1}),
+                    &single_meta,
+                )
+                .is_ok()
+        );
+
+        // 7. Raw worker paths defer to `UnresolvedStagedMedia` (`input_not_staged`) at resolve
+        //    time and can never resolve, while inline `data:` URIs still fail at prepare time.
+        let mut raw_prep = plugin
+            .prepare(
+                "generate",
+                json!({"prompt": "restyle", "image": "/etc/passwd"}),
+                &klein_meta,
+            )
+            .expect("raw path defers to resolve_staged_prepared for input_not_staged");
+        let mut poisoned_staged = StagedInputs::new();
+        poisoned_staged.insert(ResolvedStagedMedia::from_path(
+            "/etc/passwd",
+            MediaKind::Image,
+            PathBuf::from("/etc/passwd"),
+        ));
+        let resolve_err =
+            ModelPlugin::resolve_staged_prepared(&plugin, &mut raw_prep, &poisoned_staged)
+                .expect_err("unstageable raw path must never resolve");
+        assert!(matches!(
+            resolve_err,
+            ModelError::Schema(SchemaError::UnresolvedStagedMedia { ref field, ref id, .. })
+                if field == "image" && id == "/etc/passwd"
+        ));
+        assert!(matches!(
+            plugin
+                .prepare(
+                    "generate",
+                    json!({"prompt": "restyle", "image": "data:image/png;base64,AAAA"}),
+                    &klein_meta,
+                )
+                .unwrap_err(),
+            ModelError::Schema(SchemaError::InvalidStagedMediaRef { .. })
+        ));
     }
 
     #[test]

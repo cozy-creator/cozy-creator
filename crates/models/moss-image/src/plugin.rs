@@ -2447,6 +2447,13 @@ impl ModelPlugin for MossImagePlugin {
             }
         };
 
+        if meta.single_image_output && normalized.num_images > 1 {
+            return Err(ModelError::InvalidInput(format!(
+                "entrypoint {ep:?} declares a single-image output schema and cannot return num_images={}",
+                normalized.num_images
+            )));
+        }
+
         Ok(build_prepared_invocation(normalized, meta))
     }
 

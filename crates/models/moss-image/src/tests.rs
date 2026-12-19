@@ -1057,3 +1057,29 @@ fn moss_plugin_cfg_runs_single_batch_te_emits_taps_preempts_bit_identically_and_
     );
     assert_eq!(harness.sink.progress_events.len(), 1);
 }
+
+#[test]
+fn moss_plugin_single_image_schema_refuses_num_images_gt_1() {
+    let plugin = MossImagePlugin::new();
+    let single_meta = PrepareMeta {
+        single_image_output: true,
+        ..PrepareMeta::default()
+    };
+    let err = plugin
+        .prepare(
+            "generate",
+            json!({"prompt": "a quiet forest", "num_images": 2}),
+            &single_meta,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("single-image output schema"));
+    assert!(
+        plugin
+            .prepare(
+                "generate",
+                json!({"prompt": "a quiet forest", "num_images": 1}),
+                &single_meta,
+            )
+            .is_ok()
+    );
+}
