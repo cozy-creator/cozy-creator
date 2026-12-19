@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::failure::{fail, Failure, Kind, Result};
-use crate::format::{self, Body, ObjectRef};
+use crate::format::{self, Body, ObjectRef, PartBytes};
 use crate::store::retention::Hold;
 use crate::store::{Checkpoint as Stored, Store};
 
@@ -571,19 +571,33 @@ impl Component {
         })
     }
 
-    /// A plain tensor's logical bytes in its dtype. Encoded tensors must be read by stored part
-    /// (`read` / `read_into` with `role`) or decoded offline via `tensorfs-tools`.
+    /// A tensor's logical bytes in its dtype, as Python's `read(decode=True)`: an encoded
+    /// tensor goes through its scheme's pure-Rust reference decode.
     pub fn read_decoded(&self, key: &str) -> Result<Vec<u8>> {
-        match self.read(key)? {
-            Read::Plain(bytes) => Ok(bytes),
-            Read::Encoded { encoding, .. } => fail(
-                Kind::Unsupported,
-                format!(
-                    "tensor {key:?} uses encoding {}; offline CPU decoding lives in `tensorfs-tools`",
-                    encoding.scheme
-                ),
-            ),
-        }
+        let tensor = self.data.raw.tensor(&self.name, key)?;
+        let (encoding, parts) = match (self.read(key)?, &tensor.body) {
+            (Read::Plain(bytes), _) => return Ok(bytes),
+            (
+                Read::Encoded {
+                    encoding, parts, ..
+                },
+                Body::Encoded { parts: stored, .. },
+            ) => (encoding, (parts, stored)),
+            _ => unreachable!("a read follows the tensor's body"),
+        };
+        let (bytes, stored) = parts;
+        let views = stored
+            .iter()
+            .map(|p| {
+                let view = PartBytes {
+                    dtype: &p.dtype,
+                    shape: &p.shape,
+                    bytes: &bytes[&p.role],
+                };
+                (p.role.as_str(), view)
+            })
+            .collect();
+        Ok(format::decode(&tensor.dtype, &tensor.shape, &encoding, &views)?)
     }
 
     /// `out.len()` bytes of `key` from `offset`, as Python's `read_into`: a plain tensor's data,

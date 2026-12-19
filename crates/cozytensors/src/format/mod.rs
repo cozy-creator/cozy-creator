@@ -3,6 +3,7 @@
 //! Pure zero-network, zero-async, zero-quantizer runtime format layer.
 
 mod cbor;
+pub mod decode;
 mod doc;
 mod dtype;
 pub mod json;
@@ -11,6 +12,7 @@ mod role;
 pub mod tables;
 mod value;
 
+pub use decode::{check, decode, PartBytes, SCHEMES};
 pub use doc::{
     is_digest, segment, Body, ClassRef, Component, Encoding, GlobalScale, GroupDescriptor, Header,
     Location, Metadata, NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span,

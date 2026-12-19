@@ -1138,13 +1138,13 @@ mod tests {
             "src/session/quantize_bf16.rs",
             "src/session/writer.rs",
             "src/writer.rs",
-            "src/format/decode/elem.rs",
-            "src/format/decode/mod.rs",
-            "src/format/decode/plan.rs",
-            "src/format/decode/fp8.rs",
-            "src/format/decode/int8.rs",
-            "src/format/decode/affine.rs",
-            "src/format/decode/grid.rs",
+            "../cozytensors/src/format/decode/elem.rs",
+            "../cozytensors/src/format/decode/mod.rs",
+            "../cozytensors/src/format/decode/plan.rs",
+            "../cozytensors/src/format/decode/fp8.rs",
+            "../cozytensors/src/format/decode/int8.rs",
+            "../cozytensors/src/format/decode/affine.rs",
+            "../cozytensors/src/format/decode/grid.rs",
         ] {
             let bytes = std::fs::read(root.join(rel)).unwrap();
             expected.update(&(bytes.len() as u64).to_le_bytes());

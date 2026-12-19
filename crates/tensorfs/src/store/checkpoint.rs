@@ -14,8 +14,9 @@ use platform::durable;
 use super::retention::{self, Hold};
 use super::{fail, invalid, Error, Result, Store};
 use crate::format::{
-    self, is_header, tensor_key_matches_pattern, Body, Component, Header, Location, ObjectRef,
-    Pipeline, TableEntry, TableIndex, Tensor, Tree, CHUNKS_DIR, TABLE_INDEX_PATH,
+    self, decode, is_header, tensor_key_matches_pattern, Body, Component, Header, Location,
+    ObjectRef, PartBytes, Pipeline, TableEntry, TableIndex, Tensor, Tree, CHUNKS_DIR,
+    TABLE_INDEX_PATH,
 };
 
 pub use cozytensors::store::Selection;
@@ -975,8 +976,8 @@ impl Checkpoint {
         Ok(())
     }
 
-    /// A plain tensor's logical bytes, in its dtype. Encoded tensors must be read by raw parts
-    /// (`read_part` / `DirectReader`) at runtime or decoded offline via `tensorfs-tools`.
+    /// A tensor's logical bytes, in its dtype: encoded parts go through the pure-Rust reference
+    /// decoder ([`cozytensors::format::decode`]).
     pub fn read(&self, component: &str, key: &str) -> Result<Vec<u8>> {
         let tensor = self.tensor(component, key)?;
         let raw = |at: &Location| {
@@ -986,12 +987,25 @@ impl Checkpoint {
         };
         match &tensor.body {
             Body::Data(at) => raw(at),
-            Body::Encoded { encoding, .. } => Err(Error::Format(format::Error::UnknownScheme(
-                format!(
-                    "{} (offline CPU decoding lives in `tensorfs-tools`; runtime loaders read raw parts directly)",
-                    encoding.scheme
-                ),
-            ))),
+            Body::Encoded { encoding, parts } => {
+                let bytes = parts
+                    .iter()
+                    .map(|p| raw(&p.at()))
+                    .collect::<Result<Vec<_>>>()?;
+                let views: BTreeMap<&str, PartBytes<'_>> = parts
+                    .iter()
+                    .zip(&bytes)
+                    .map(|(p, b)| {
+                        let view = PartBytes {
+                            dtype: &p.dtype,
+                            shape: &p.shape,
+                            bytes: b,
+                        };
+                        (p.role.as_str(), view)
+                    })
+                    .collect();
+                Ok(decode(&tensor.dtype, &tensor.shape, encoding, &views)?)
+            }
         }
     }
 }
@@ -2235,5 +2249,81 @@ mod tests {
         assert!(store.holds(&c_core));
         assert!(!store.holds(&c_adaln), "excluded adaln chunk must remain un-downloaded");
         assert_eq!(ck.read("transformer", "transformer_blocks.0.attn.to_q.weight").unwrap(), core_bytes);
+    }
+
+    #[test]
+    fn read_decodes_int8_convrot_text_encoder_tensor_pure_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Mirrors live SDXL `text_encoder` CLIP-L `int8.convrot` weight read (`Checkpoint::read`).
+        let w_codes: [i8; 8] = [10, 20, 30, 40, -4, 8, -12, 16];
+        let w_bytes: Vec<u8> = w_codes.iter().map(|&v| v as u8).collect();
+        let s_bytes: Vec<u8> = [0.25f32, 0.5f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let mut chunk = vec![0u8; 8192];
+        chunk[..w_bytes.len()].copy_from_slice(&w_bytes);
+        chunk[4096..4096 + s_bytes.len()].copy_from_slice(&s_bytes);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let key = "text_model.encoder.layers.1.self_attn.k_proj.weight";
+        let comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.44.0", "CLIPTextModel"),
+            tensors: vec![Tensor {
+                key: key.into(),
+                dtype: Dtype::BF16,
+                shape: vec![2, 4],
+                body: Body::Encoded {
+                    encoding: crate::format::Encoding::int8_convrot(4),
+                    parts: vec![
+                        crate::format::Part {
+                            role: "weight".into(),
+                            dtype: Dtype::I8,
+                            shape: vec![2, 4],
+                            chunk: 0,
+                            offset: 0,
+                            length: w_bytes.len() as u64,
+                        },
+                        crate::format::Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: vec![2],
+                            chunk: 0,
+                            offset: 4096,
+                            length: s_bytes.len() as u64,
+                        },
+                    ],
+                },
+            }],
+            ..Default::default()
+        };
+        let header = Header::new(vec![chunk_ref], None, vec![comp], BTreeMap::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+
+        let decoded = ck.read("text_encoder", key).unwrap();
+        let expected: Vec<u8> = [2.5f32, 5.0, 7.5, 10.0, -6.0, 8.0, -2.0, 4.0]
+            .into_iter()
+            .flat_map(|v| crate::format::decode::bf16(v).to_le_bytes())
+            .collect();
+        assert_eq!(decoded, expected);
+
+        #[cfg(feature = "net")]
+        {
+            let sess = crate::session::Checkpoint::from_managed(
+                ck,
+                None,
+                None,
+                Vec::new(),
+                store.clone(),
+            )
+            .unwrap();
+            let comp_handle = sess.component("text_encoder").unwrap();
+            assert_eq!(comp_handle.read_decoded(key).unwrap(), expected);
+        }
     }
 }

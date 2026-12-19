@@ -356,7 +356,7 @@ pub struct Encoding {
 }
 
 impl Encoding {
-    fn of(scheme: &str, params: &[(&str, Value)]) -> Encoding {
+    pub(crate) fn of(scheme: &str, params: &[(&str, Value)]) -> Encoding {
         Encoding {
             scheme: scheme.into(),
             params: params.iter().map(|(k, v)| ((*k).into(), v.clone())).collect(),

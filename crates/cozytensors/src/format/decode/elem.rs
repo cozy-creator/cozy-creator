@@ -3,7 +3,7 @@
 use crate::format::Dtype;
 
 /// 2^n for n in -149..=127, exactly.
-pub(crate) fn pow2(n: i32) -> f32 {
+pub fn pow2(n: i32) -> f32 {
     if n >= -126 {
         f32::from_bits(((n + 127) as u32) << 23)
     } else {
@@ -43,7 +43,7 @@ pub fn e5m2(b: u8) -> f32 {
 }
 
 /// E2M1, the low 4 bits of `n`.
-pub(crate) fn e2m1(n: u8) -> f32 {
+pub fn e2m1(n: u8) -> f32 {
     const MAGNITUDE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     signed(n & 8 != 0, MAGNITUDE[(n & 7) as usize])
 }

@@ -82,7 +82,7 @@ impl Type {
 
     /// `ggml.<type> {block_size}`.
     pub fn encoding(self) -> Encoding {
-        super::super::encode::encoding(
+        Encoding::of(
             &format!("ggml.{}", self.name),
             &[("block_size", self.block.into())],
         )
