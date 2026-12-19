@@ -1312,6 +1312,19 @@ impl Machines {
         })
     }
 
+    /// Deterministically replays `text`'s append-only SQLite `NodeScheduler` event log (`cl-1443`).
+    pub(crate) async fn scheduler_replay(
+        &self,
+        text: &str,
+        from_seq: u64,
+        to_seq: Option<u64>,
+    ) -> Result<v1::SchedulerReplayReport, Error> {
+        let (row, link) = self.linked(text)?;
+        link.scheduler_replay(from_seq, to_seq)
+            .await
+            .map_err(|e| refusal(&row.name, e))
+    }
+
     /// The newest `lines` whole lines (0: all) of a log the machine keeps, of those the ones from `since_ms` on.
     /// A machine that cannot answer (ended, lost, unreachable) answers its own lines Calcifer kept of its engine log.
     pub(crate) async fn logs(&self, text: &str, log: MachineLog, lines: u64, since_ms: Option<i64>) -> Result<Vec<u8>, Error> {
@@ -3210,6 +3223,28 @@ pub(crate) async fn evict(
     Ok(Json(
         api.machines
             .evict(&name, req.resume_prewarm)
+            .await
+            .map_err(Refusal)?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SchedulerReplayQuery {
+    #[serde(default)]
+    from_seq: Option<u64>,
+    #[serde(default)]
+    to_seq: Option<u64>,
+}
+
+pub(crate) async fn scheduler_replay(
+    State(api): State<Arc<Api>>,
+    UrlPath(name): UrlPath<String>,
+    Query(query): Query<SchedulerReplayQuery>,
+) -> Result<Json<v1::SchedulerReplayReport>, Refusal> {
+    let from_seq = query.from_seq.unwrap_or(1);
+    Ok(Json(
+        api.machines
+            .scheduler_replay(&name, from_seq, query.to_seq)
             .await
             .map_err(Refusal)?,
     ))

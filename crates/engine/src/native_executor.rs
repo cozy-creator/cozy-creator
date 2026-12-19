@@ -1203,6 +1203,15 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1496,6 +1505,15 @@ mod tests {
                     store: None,
                     target_devices: Vec::new(),
                     project_scope: None,
+                    job_id: None,
+                    attempt_id: None,
+                    scope_id: None,
+                    worker_incarnation: 0,
+                    gpus: Vec::new(),
+                    group_generation: 0,
+                    vram_budget: None,
+                    host_ram_credit_bytes: 0,
+                    nccl_bootstrap: None,
                 })),
                 &mut Baseline,
             )

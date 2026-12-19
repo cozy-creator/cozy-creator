@@ -13,7 +13,6 @@ use strassen::DenoiseGeometry;
 
 use crate::dispatch::inspect_checkpoint;
 use crate::llm_client::LlmClientConfig;
-use crate::node_daemon::NodeDaemon;
 use crate::server::{DEFAULT_VRAM_BUDGET_BYTES, ServerConfig, serve_connect, serve_listen};
 
 /// Hidden multi-call subcommand intercepted by `cozy` before normal CLI parsing (`#4429`).
@@ -47,9 +46,8 @@ struct Cli {
     )]
     socket: Option<PathBuf>,
 
-    /// Run `--socket` in multi-lane node-wide daemon mode (`cozy-creator#4346`, Phase 3),
-    /// accepting concurrent `executor-api` lane connections inside one process owning all GPUs.
-    #[arg(long = "daemon")]
+    /// Retired legacy multi-lane daemon flag (Option B uses `N` permanent per-GPU workers; `cl-1443`).
+    #[arg(long = "daemon", hide = true)]
     daemon: bool,
 
     /// Optional comma-separated GPU devices owned by the node daemon (e.g. `cuda:0,cuda:1`).
@@ -376,10 +374,9 @@ fn run(cli: Cli) -> strassen::Result<()> {
         return Ok(());
     }
 
-    if cli.isolated_custom_gpu_worker && cli.daemon {
+    if cli.daemon {
         return Err(strassen::Error::Config(
-            "__cozy_wasm_gpu_worker runs as a single isolated child process and cannot use --daemon"
-                .into(),
+            "--daemon multi-lane mode was retired in favor of Option B per-GPU pure-executor workers (cl-1443); omit --daemon".into(),
         ));
     }
 
@@ -440,7 +437,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
-            disable_multi_lane: cli.isolated_custom_gpu_worker,
             isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
             ..ServerConfig::default()
         };
@@ -460,27 +456,9 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
-            disable_multi_lane: cli.isolated_custom_gpu_worker,
             isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
             ..ServerConfig::default()
         };
-        if cli.daemon {
-            let gpu_ids: Vec<i32> = cli
-                .devices
-                .as_deref()
-                .map(|raw| {
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|tok| {
-                            tok.strip_prefix("cuda:").unwrap_or(tok).parse::<i32>().ok()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let daemon = NodeDaemon::new(cfg, &gpu_ids);
-            return daemon.serve_listen(&socket);
-        }
         return serve_listen(&socket, cfg);
     }
 
@@ -506,8 +484,8 @@ mod tests {
         .expect("parse args");
         assert!(cli.isolated_custom_gpu_worker);
         assert!(cli.daemon);
-        let err = run(cli).expect_err("isolated worker must reject --daemon");
-        assert!(err.to_string().contains("__cozy_wasm_gpu_worker"));
+        let err = run(cli).expect_err("retired --daemon mode must fail loudly");
+        assert!(err.to_string().contains("--daemon"));
     }
 
     #[test]

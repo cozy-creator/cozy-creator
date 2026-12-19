@@ -2114,17 +2114,13 @@ impl ExecutorServer {
             }
             Command::Preview(_)
             | Command::Prewarm(_)
-            | Command::Yield(_)
-            | Command::Resume(_)
-            | Command::ExternalGpus(_) => Ok(None),
-            Command::OpenLane(_) => Ok(Some(json!({
-                "reply": "open_lane",
-                "ok": false,
-                "code": "capability_unavailable",
-                "detail": "cozy-llama runs as a per-GPU sidecar and does not host multi-lane daemon streams",
-                "terminal": "refused",
-                "origin": "runtime",
-            }))),
+            | Command::MintNcclUniqueId(_)
+            | Command::InitNcclComm(_)
+            | Command::AbortNcclComm(_)
+            | Command::SuspendGang(_)
+            | Command::YieldLenderVram(_)
+            | Command::RestoreLender(_)
+            | Command::ResumeGang(_) => Ok(None),
             Command::ForgetProject(_) => Ok(Some(json!({
                 "reply": "forget_project",
                 "ok": true,
@@ -8645,6 +8641,15 @@ mod tests {
                     store: None,
                     target_devices: vec![],
                     project_scope: None,
+                    job_id: None,
+                    attempt_id: None,
+                    scope_id: None,
+                    worker_incarnation: 0,
+                    gpus: Vec::new(),
+                    group_generation: 0,
+                    vram_budget: None,
+                    host_ram_credit_bytes: 0,
+                    nccl_bootstrap: None,
                 })),
             )
             .expect("send invoke");
@@ -8725,6 +8730,15 @@ mod tests {
                     store: None,
                     target_devices: vec![],
                     project_scope: None,
+                    job_id: None,
+                    attempt_id: None,
+                    scope_id: None,
+                    worker_incarnation: 0,
+                    gpus: Vec::new(),
+                    group_generation: 0,
+                    vram_budget: None,
+                    host_ram_credit_bytes: 0,
+                    nccl_bootstrap: None,
                 })),
             )
             .expect("send invoke 2");
@@ -9309,6 +9323,15 @@ mod tests {
             store: None,
             target_devices: vec![],
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         };
         let make_output = |text: &str| GenerationOutput {
             text: text.to_owned(),

@@ -113,6 +113,7 @@ fn routes() -> Router<Machine> {
         .route(path::STATUS, get(status))
         .route(path::KEEPALIVE, post(keepalive))
         .route(path::EVICT, post(evict))
+        .route(path::SCHEDULER_REPLAY, get(scheduler_replay))
         .route(path::RUNS, post(update).layer(DefaultBodyLimit::max(16 << 20)).get(list))
         .route(path::RUNS_BATCH, post(submit).layer(DefaultBodyLimit::max(64 << 20)))
         .route(path::EVENTS, get(events))
@@ -647,6 +648,46 @@ async fn evict(State(m): State<Machine>, headers: HeaderMap) -> Answer {
         })
         .await?;
     Ok(json(StatusCode::OK, &evicted))
+}
+
+#[derive(Deserialize)]
+struct ReplayQuery {
+    #[serde(default)]
+    from_seq: Option<u64>,
+    #[serde(default)]
+    to_seq: Option<u64>,
+}
+
+/// `GET /v1/scheduler/replay?from_seq=N&to_seq=M`: owner-only deterministic CPU replay of the
+/// machine's append-only SQLite `NodeScheduler` event log (`cl-1443`).
+async fn scheduler_replay(
+    State(m): State<Machine>,
+    headers: HeaderMap,
+    Query(q): Query<ReplayQuery>,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    m.require_owner(
+        &caller,
+        "replay_owner_only",
+        "only this machine's owner may replay its scheduler event log",
+    )?;
+    let from_seq = q.from_seq.unwrap_or(1);
+    let to_seq = q.to_seq;
+    let report = m
+        .call(move |runs| {
+            let Some(pool) = runs.service.pool() else {
+                return Err(Error::not_found(
+                    "scheduler_unavailable",
+                    "this machine has no active GPU NodeScheduler",
+                ));
+            };
+            pool.node_scheduler()
+                .replay(from_seq, to_seq)
+                .map_err(|e| Error::internal("scheduler_replay_failed", e.to_string()))
+        })
+        .await?;
+    Ok(json(StatusCode::OK, &report))
 }
 
 /// `POST /v1/pair/offer`: owner-only endpoint that mints a short-lived single-use pairing token.

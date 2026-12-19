@@ -24,7 +24,7 @@ pub use executor_api::{
 };
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, ProgressPhase, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef,
+    Output, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef, StagePhase,
     SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
@@ -70,7 +70,7 @@ use crate::model_need::{
     AnswerDemux, FrameSink, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher,
 };
 use crate::moss_image_app::MossImageRequestExtras;
-use crate::node_daemon::{DemotableLaneModel, GpuLaneScheduler, NodeDaemonState};
+use crate::worker_state::WorkerState;
 #[cfg(test)]
 use crate::orbit_app::OrbitRequest;
 #[cfg(test)]
@@ -151,9 +151,6 @@ pub struct ServerConfig {
     pub wasm_sandbox: WasmSandboxConfig,
     /// Optional host callback for `cozy:plugin/host@0.2.0.call` (overrides Engine `ChildCall`).
     pub builtin_handler: Option<BuiltinHandler>,
-    /// When `true`, disables advertising `Hello::multi_lane` and refuses `Command::OpenLane`
-    /// (used for backward-compatibility / legacy single-lane testing).
-    pub disable_multi_lane: bool,
     /// When `true`, this process is an isolated custom-GPU-kernel `.wasm` child worker
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
     /// zero multi-lane sharing, and fail-closed `wasm_module` requirement.
@@ -201,7 +198,6 @@ impl Default for ServerConfig {
             wasm_sha256: None,
             wasm_sandbox: WasmSandboxConfig::default(),
             builtin_handler: None,
-            disable_multi_lane: false,
             isolated_custom_gpu_kernel_worker: false,
         }
     }
@@ -314,99 +310,6 @@ struct LoadedConstruction {
     #[allow(dead_code)]
     store_root: Option<PathBuf>,
     warm_runner: Arc<ConstructionWarmCache>,
-}
-
-/// Cross-lane demotion hook linking a [`LoadedConstruction`]'s [`ConstructionWarmCache`] into
-/// [`NodeDaemonState`] so a multi-GPU Ulysses gang job can demote idle sibling GPU models to
-/// shared Host RAM without IPC roundtrips or lock inversions.
-struct WarmCacheDemoter {
-    construction: String,
-    #[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
-    family: ModelFamily,
-    warm_runner: Weak<ConstructionWarmCache>,
-    fallback_gpu_id: i32,
-    estimated_vram_bytes: u64,
-}
-
-impl DemotableLaneModel for WarmCacheDemoter {
-    fn construction_name(&self) -> &str {
-        &self.construction
-    }
-
-    fn gpu_ids(&self) -> Vec<i32> {
-        let Some(cache) = self.warm_runner.upgrade() else {
-            return vec![self.fallback_gpu_id];
-        };
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        {
-            let mut devs: Vec<i32> = cache
-                .resident_engines()
-                .iter()
-                .map(|e| e.device_ordinal())
-                .collect();
-            devs.sort_unstable();
-            devs.dedup();
-            if !devs.is_empty() {
-                return devs;
-            }
-        }
-        if let Some(key) = cache.cached_key() {
-            return vec![key.device];
-        }
-        vec![self.fallback_gpu_id]
-    }
-
-    fn is_alive(&self) -> bool {
-        self.warm_runner.strong_count() > 0
-    }
-
-    fn is_gpu_resident(&self) -> bool {
-        self.warm_runner
-            .upgrade()
-            .and_then(|c| c.residency())
-            == Some(WarmResidency::Gpu)
-    }
-
-    fn is_host_ram_resident(&self) -> bool {
-        self.warm_runner
-            .upgrade()
-            .and_then(|c| c.residency())
-            == Some(WarmResidency::HostRam)
-    }
-
-    fn demote_to_host_ram(&self) -> u64 {
-        let Some(cache) = self.warm_runner.upgrade() else {
-            return 0;
-        };
-        if cache.residency() != Some(WarmResidency::Gpu) {
-            return 0;
-        }
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        {
-            if cache
-                .demote_to_ram_or_evict(
-                    WarmRunner::supports_host_ram_demotion,
-                    WarmRunner::demote,
-                )
-                .is_changed()
-            {
-                return self.estimated_vram_bytes;
-            }
-            0
-        }
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        {
-            let can_demote = family_supports_host_ram_demotion(self.family);
-            if cache
-                .demote_to_ram_or_evict(|_| can_demote, |_| {})
-                .is_changed()
-            {
-                self.estimated_vram_bytes
-            } else {
-                0
-            }
-        }
-    }
 }
 
 impl LoadedConstruction {
@@ -805,21 +708,19 @@ pub(crate) fn resolve_vram_policy(
 const FALLBACK_LLM_SIDECAR_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-struct NodePreLlmVramHost {
-    node_state: Arc<NodeDaemonState>,
-    protected_construction: String,
+struct WorkerPreLlmVramHost {
+    #[allow(dead_code)]
+    worker_state: Arc<WorkerState>,
 }
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-impl crate::llm_client::PreLlmVramHost for NodePreLlmVramHost {
+impl crate::llm_client::PreLlmVramHost for WorkerPreLlmVramHost {
     fn trim_ephemeral_pools(&self, device: i32) -> u64 {
         crate::gpu_residency::trim_gpu_fast(device)
     }
 
-    fn demote_idle_siblings_until(&self, device: i32, should_stop: &dyn Fn() -> bool) -> usize {
-        let protected = BTreeSet::from([self.protected_construction.clone()]);
-        self.node_state
-            .demote_idle_models_on_gpu_until(device, &protected, should_stop)
+    fn demote_idle_siblings_until(&self, _device: i32, _should_stop: &dyn Fn() -> bool) -> usize {
+        0
     }
 }
 
@@ -1317,7 +1218,7 @@ struct PreparedWasmCall {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Per-lane prepared request state shared with [`NodeDaemonState`]'s `ForgetProject` hook so
+/// Per-session prepared request state shared with [`WorkerState`]'s `ForgetProject` hook so
 /// a `Command::ForgetProject` arriving on the daemon control stream immediately evicts queued
 /// or idle prepared requests belonging to that project across every live lane (`cl-1416` / RB-3).
 #[derive(Default)]
@@ -2181,18 +2082,12 @@ pub struct ExecutorSession {
     llm_client_cache: SharedLlmClientCache,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
-    /// Single authoritative per-GPU memory coordinator (`0..N-1`) tracking model weight pools,
+    /// Single authoritative per-GPU memory coordinator tracking model weight pools,
     /// registered ephemeral/cache pools (`VmmScratchPool`, `SharedFlux2VaeCache`, cuDNN/graph
     /// mempools), and 1:1 `cozy-llama` RPC memory snapshots.
     vram_authority: Arc<GpuMemoryAuthority>,
-    /// Shared process-wide multi-lane node daemon state (single [`GpuMemoryAuthority`],
-    /// [`GpuLaneScheduler`], per-GPU `cozy-llama` sidecars, and cross-lane demotion hooks).
-    node_state: Arc<NodeDaemonState>,
-    /// Unique monotonic lane ID inside `node_state`.
-    lane_id: u64,
-    /// `true` for standalone / daemon-root sessions that own `node_state` teardown; `false` for
-    /// child lanes opened via `Command::OpenLane` or `NodeDaemon::serve_listener`.
-    owns_node_state: bool,
+    /// Option B per-GPU pure-executor worker state (`cl-1443`, `cl-1444`, `cl-1445`).
+    worker_state: Arc<WorkerState>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     reclaim_hooks: BTreeMap<i32, Vec<varena::HookGuard>>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
@@ -2208,10 +2103,7 @@ pub struct ExecutorSession {
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
         let cuda_poisoned = self.is_cuda_poisoned();
-        let any_daemon_poisoned = self.node_state.is_cuda_poisoned();
-        // Unregister this lane's cross-lane demotion hooks, forget hooks, and cooperative donors first.
-        self.node_state.unregister_lane_forget_hook(self.lane_id);
-        self.node_state.unregister_lane_models(self.lane_id);
+        let any_poisoned = self.worker_state.is_cuda_poisoned();
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
             Vec::new()
         } else {
@@ -2228,81 +2120,28 @@ impl Drop for ExecutorSession {
             self.prewarm.shutdown();
         }
         self.constructions.clear();
-        // Remove this lane's dropped constructions from `vram_authority` (matching `on_release`)
-        // BEFORE checking `gpu_model_count == 0` below; otherwise a stale GPU residency entry
-        // keeps `gpu_model_count >= 1` and silently skips `shared_flux2_vae.clear_device`,
-        // `reclaim_gpu_idle`, and idle sidecar reclaim (~532 MiB leaked after Fibo-2 on 24 GB GPUs).
         for name in &dropped_names {
             if session_devs.is_empty() {
                 for ctx in self.vram_authority.device_contexts() {
-                    if !self.node_state.has_other_lane_model_on_gpu(
-                        ctx.gpu_id(),
-                        name,
-                        self.lane_id,
-                    ) {
-                        ctx.remove_model(name);
-                    }
+                    ctx.remove_model(name);
                 }
             } else {
                 for &dev in &session_devs {
-                    if !self
-                        .node_state
-                        .has_other_lane_model_on_gpu(dev, name, self.lane_id)
-                        && let Some(ctx) = self.vram_authority.device(dev)
-                    {
+                    if let Some(ctx) = self.vram_authority.device(dev) {
                         ctx.remove_model(name);
                     }
                 }
             }
         }
-        if self.owns_node_state {
-            // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
-            self.llm_client_cache.shutdown_and_terminate();
-            self.node_state.shutdown_all_llm_clients();
-            if !any_daemon_poisoned {
-                self.node_state.ulysses_runtime().clear_all();
-            }
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !any_daemon_poisoned {
-                for dev in self.shared_flux2_vae.clear() {
-                    reclaim_gpu_idle(dev);
-                }
-            }
-        } else {
-            // Child lane closing inside a running NodeDaemon: only reclaim this lane's GPUs'
-            // shared VAE entries if no sibling lane is active or holds GPU models on that GPU;
-            // never kill sibling GPUs' sidecars and never call `reclaim_gpu_idle` on a poisoned
-            // CUDA context.
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !cuda_poisoned && !session_devs.is_empty() {
-                for &dev in &session_devs {
-                    if self
-                        .node_state
-                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                        && self
-                            .vram_authority
-                            .device(dev)
-                            .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
-                    {
-                        self.node_state
-                            .ulysses_runtime()
-                            .demote_follower_device(dev);
-                        let _ = self.shared_flux2_vae.clear_device(dev);
-                        reclaim_gpu_idle(dev);
-                        #[cfg(all(
-                            feature = "cuda",
-                            any(target_os = "linux", target_os = "windows")
-                        ))]
-                        {
-                            let dev_llm = self.node_state.llm_client_for_gpu(dev);
-                            let _ = dev_llm.reclaim_idle_if_above(
-                                dev,
-                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
-                                false,
-                            );
-                        }
-                    }
-                }
+        self.llm_client_cache.shutdown_and_terminate();
+        self.worker_state.shutdown_all_llm_clients();
+        if !any_poisoned {
+            self.worker_state.ulysses_runtime().clear_all();
+        }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if !any_poisoned {
+            for dev in self.shared_flux2_vae.clear() {
+                reclaim_gpu_idle(dev);
             }
         }
     }
@@ -2310,30 +2149,15 @@ impl Drop for ExecutorSession {
 
 impl ExecutorSession {
     pub fn new(config: ServerConfig) -> Self {
-        let node_state = NodeDaemonState::new(&[]);
-        node_state.discover_and_register_visible_gpus();
-        let lane_id = node_state.allocate_lane_id();
-        Self::build(config, node_state, lane_id, None, true)
+        let worker_state = WorkerState::new(&[]);
+        worker_state.discover_and_register_visible_gpus();
+        Self::with_worker_state(config, worker_state, None)
     }
 
-    /// Create a lane-scoped [`ExecutorSession`] sharing a [`NodeDaemonState`] (single
-    /// [`GpuMemoryAuthority`], [`GpuLaneScheduler`], per-GPU `cozy-llama` sidecars, and global
-    /// Phase 1 pinned host-RAM pool) across all GPUs `0..N-1` inside one `cozy-runtime` process.
-    pub fn new_in_daemon(
-        config: ServerConfig,
-        node_state: Arc<NodeDaemonState>,
-        lane_id: u64,
-        initial_devices: Option<String>,
-    ) -> Self {
-        Self::build(config, node_state, lane_id, initial_devices, false)
-    }
-
-    fn build(
+    pub fn with_worker_state(
         mut config: ServerConfig,
-        node_state: Arc<NodeDaemonState>,
-        lane_id: u64,
+        worker_state: Arc<WorkerState>,
         initial_devices: Option<String>,
-        owns_node_state: bool,
     ) -> Self {
         if config.llm_client.companion_root.is_none() {
             config.llm_client.companion_root = config.root.clone();
@@ -2365,21 +2189,18 @@ impl ExecutorSession {
             root: config.root.clone(),
             llm_client: prewarm_llm_client,
         };
-        let llm_client_cache = node_state.llm_client_for_gpu(primary_gpu);
-        let vram_authority = node_state.vram_authority();
+        let llm_client_cache = worker_state.llm_client_for_gpu(primary_gpu);
+        let vram_authority = worker_state.vram_authority();
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        let shared_flux2_vae = node_state.shared_flux2_vae();
+        let shared_flux2_vae = worker_state.shared_flux2_vae();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
         let prepared_for_forget = Arc::clone(&prepared);
-        node_state.register_lane_forget_hook(
-            lane_id,
-            Arc::new(move |project: &str| {
-                prepared_for_forget
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .forget_project(project)
-            }),
-        );
+        worker_state.register_forget_hook(Arc::new(move |project: &str| {
+            prepared_for_forget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_project(project)
+        }));
         Self {
             config,
             started: false,
@@ -2412,9 +2233,7 @@ impl ExecutorSession {
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae,
             vram_authority,
-            node_state,
-            lane_id,
-            owns_node_state,
+            worker_state,
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             reclaim_hooks: BTreeMap::new(),
             answer_rx: None,
@@ -2442,14 +2261,9 @@ impl ExecutorSession {
         &mut self.plugin_host
     }
 
-    /// Access this session's shared multi-lane [`NodeDaemonState`].
-    pub fn node_state(&self) -> Arc<NodeDaemonState> {
-        Arc::clone(&self.node_state)
-    }
-
-    /// Access this session's shared in-process [`GpuLaneScheduler`].
-    pub fn lane_scheduler(&self) -> Arc<GpuLaneScheduler> {
-        self.node_state.scheduler()
+    /// Access this session's Option B pure-executor [`WorkerState`].
+    pub fn worker_state(&self) -> Arc<WorkerState> {
+        Arc::clone(&self.worker_state)
     }
 
     /// Snapshot authoritative post-command residency across every GPU tracked by this session's
@@ -2503,13 +2317,6 @@ impl ExecutorSession {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                if tier == ResidencyTier::Cold
-                    && self
-                        .node_state
-                        .has_other_lane_model_on_gpu(dev, name, self.lane_id)
-                {
-                    continue;
-                }
                 entries.insert((gpu, name.clone()), (tier, Vec::new()));
             }
         }
@@ -2530,18 +2337,11 @@ impl ExecutorSession {
             }
         }
 
-        // 3. Report warm / host-cached `cozy-llama` sidecar checkpoints across all known GPUs
-        //    (dropping evicted sidecars once `ReclaimIdleLlmSidecar` / `reclaim_gpu` clears VRAM).
-        let te_router = self.node_state.te_placement_router();
+        // 3. Report warm / host-cached `cozy-llama` sidecar checkpoints on this worker's GPU(s).
         let mut all_gpus: BTreeSet<i32> = BTreeSet::new();
         for ctx in self.vram_authority.device_contexts() {
             if ctx.gpu_id() >= 0 {
                 all_gpus.insert(ctx.gpu_id());
-            }
-        }
-        for dev in te_router.known_gpus() {
-            if dev >= 0 {
-                all_gpus.insert(dev);
             }
         }
         for &dev in &session_devs {
@@ -2553,17 +2353,9 @@ impl ExecutorSession {
             let Ok(gpu) = u32::try_from(dev) else {
                 continue;
             };
-            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+            let dev_llm = self.worker_state.llm_client_for_gpu(dev);
             let ctx_llm = self.vram_authority.device(dev).map(|ctx| ctx.llm_residency());
-            let warm_tes = te_router.warm_tes_on_gpu(dev);
             let mut digests: BTreeSet<String> = BTreeSet::new();
-            for te in &warm_tes {
-                if let Some(ref snap) = te.snapshot
-                    && let Some(digest) = extract_checkpoint_digest(snap)
-                {
-                    digests.insert(digest);
-                }
-            }
             if let Some(digest) = dev_llm.loaded_snapshot_digest() {
                 digests.insert(digest);
             }
@@ -2582,9 +2374,6 @@ impl ExecutorSession {
                     }
                 }
                 _ if dev_llm.live_vram_bytes() > 0 => Some(ResidencyTier::Gpu),
-                _ if !warm_tes.is_empty() && !te_router.is_gpu_reclaimed(dev) => {
-                    Some(ResidencyTier::Gpu)
-                }
                 _ => None,
             };
             if let Some(tier) = tier {
@@ -2633,7 +2422,9 @@ impl ExecutorSession {
                     self.vram_cap_bytes,
                     self.vram_budget_bytes,
                 );
-                let dev_llm = self.node_state.llm_client_for_gpu(device);
+                // Strictly bind each GPU's donor & VRAM context to THAT GPU's 1:1 `cozy-llama`
+                // sidecar cache (never registering GPU 0's sidecar as GPU 1's donor).
+                let dev_llm = self.worker_state.llm_client_for_gpu(device);
                 dev_llm.set_gpu_vram_context(device, dev_total);
                 if self.reclaim_hooks.contains_key(&device) {
                     continue;
@@ -2683,12 +2474,7 @@ impl ExecutorSession {
                 let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
                 let target_devs = construction_target_devices(&engine_devs, cached_key_dev, devs);
                 if !target_devs.contains(&dev) {
-                    if !self
-                        .node_state
-                        .has_other_lane_model_on_gpu(dev, name, self.lane_id)
-                    {
-                        ctx.remove_model(name);
-                    }
+                    ctx.remove_model(name);
                     continue;
                 }
                 let mut live_vmm_weight_bytes = 0u64;
@@ -2741,7 +2527,7 @@ impl ExecutorSession {
                     c.warm_runner.last_used_seq().unwrap_or(0),
                 );
             }
-            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+            let dev_llm = self.worker_state.llm_client_for_gpu(dev);
             let llm_snap = dev_llm.last_memory_snapshot();
             let llm_in_flight = dev_llm.is_in_flight();
             let llm_vram = dev_llm.live_vram_bytes();
@@ -2897,9 +2683,9 @@ impl ExecutorSession {
     pub fn is_cuda_poisoned(&self) -> bool {
         let devs = self.session_devices();
         if devs.is_empty() {
-            self.node_state.is_process_cuda_poisoned()
+            self.worker_state.is_process_cuda_poisoned()
         } else {
-            self.node_state.any_device_cuda_poisoned(&devs)
+            self.worker_state.any_device_cuda_poisoned(&devs)
         }
     }
 
@@ -2907,17 +2693,16 @@ impl ExecutorSession {
     /// host-only queued state without running CUDA/NCCL `Drop` impls BEFORE flushing the terminal
     /// `cuda_context_poisoned` IPC reply frame (`cl-1415` / RB-1).
     fn poison_cuda_context_for(&mut self, devices: &[i32], reason: &str) {
-        self.node_state.mark_devices_cuda_poisoned(devices, reason);
+        self.worker_state.mark_devices_cuda_poisoned(devices, reason);
         self.prepared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_all();
         self.prewarm.stop_without_join();
         tracing::error!(
-            lane_id = self.lane_id,
             devices = ?devices,
             reason = %reason,
-            "sticky fatal CUDA context fault detected; latched per-device poison and retiring lane after flushing reply"
+            "sticky fatal CUDA context fault detected; latched per-device poison and retiring worker after flushing reply"
         );
     }
 
@@ -2937,13 +2722,13 @@ impl ExecutorSession {
         let poisoned = if devices.is_empty() {
             self.is_cuda_poisoned()
         } else {
-            self.node_state.any_device_cuda_poisoned(devices)
+            self.worker_state.any_device_cuda_poisoned(devices)
         };
         if !poisoned {
             return None;
         }
         let reason = self
-            .node_state
+            .worker_state
             .cuda_poisoned_reason_for(devices)
             .unwrap_or_else(|| "CUDA context poisoned by a prior sticky fatal driver fault".into());
         Some(Frame {
@@ -3038,36 +2823,148 @@ impl ExecutorSession {
                 frame.resident_models = Some(self.snapshot_resident_models());
                 Ok(Some(frame))
             }
-            Command::OpenLane(open_lane) => Ok(Some(self.on_open_lane(open_lane))),
             Command::ForgetProject(forget) => Ok(Some(self.on_forget_project(&forget.project))),
-            Command::Yield(yield_cmd) => {
-                self.yield_registry
-                    .request_yield(yield_cmd.request_id, None);
+            Command::MintNcclUniqueId(cmd) => Ok(Some(self.on_mint_nccl_unique_id(cmd))),
+            Command::InitNcclComm(cmd) => Ok(Some(self.on_init_nccl_comm(cmd))),
+            Command::AbortNcclComm(cmd) => Ok(Some(self.on_abort_nccl_comm(cmd))),
+            Command::SuspendGang(cmd) => {
+                self.yield_registry.suspend_gang(
+                    cmd,
+                    Arc::clone(&self.worker_state),
+                    None,
+                );
                 Ok(None)
             }
-            Command::Resume(resume_cmd) => {
-                self.yield_registry.resume(&resume_cmd.request_id);
+            Command::YieldLenderVram(cmd) => {
+                self.yield_registry.yield_lender_vram(
+                    cmd,
+                    Arc::clone(&self.worker_state),
+                    None,
+                );
                 Ok(None)
             }
-            Command::ExternalGpus(ext) => {
-                self.node_state
-                    .te_placement_router()
-                    .set_external_busy_gpus(&ext.busy_devices);
+            Command::RestoreLender(cmd) => {
+                self.yield_registry.restore_lender(
+                    cmd,
+                    Arc::clone(&self.worker_state),
+                    None,
+                );
+                Ok(None)
+            }
+            Command::ResumeGang(cmd) => {
+                self.yield_registry.resume_gang(
+                    cmd,
+                    Arc::clone(&self.worker_state),
+                    None,
+                );
                 Ok(None)
             }
         }
     }
 
+    fn on_mint_nccl_unique_id(&mut self, cmd: executor_api::MintNcclUniqueId) -> Frame {
+        let gpu = self.worker_state.gpu_uuid();
+        let inc = self.worker_state.worker_incarnation();
+        if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc {
+            return refusal(
+                "mint_nccl_unique_id",
+                "stale_worker_incarnation",
+                &format!(
+                    "expected incarnation {inc}, got {}",
+                    cmd.worker_incarnation
+                ),
+            );
+        }
+        match self.worker_state.mint_nccl_unique_id(cmd.comm_generation) {
+            Ok(unique_id_b64) => Frame {
+                event: Some(Event::NcclUniqueIdMinted),
+                reply: "mint_nccl_unique_id".into(),
+                ok: true,
+                quiescent: true,
+                gang_gpus: cmd.gang_gpus,
+                comm_generation: cmd.comm_generation,
+                nccl_unique_id_b64: unique_id_b64,
+                hello: executor_api::Hello {
+                    gpu_uuid: gpu.0,
+                    worker_incarnation: inc,
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            },
+            Err(err) => refusal("mint_nccl_unique_id", "nccl_unique_id_failed", &err),
+        }
+    }
+
+    fn on_init_nccl_comm(&mut self, cmd: executor_api::InitNcclComm) -> Frame {
+        let gpu = self.worker_state.gpu_uuid();
+        let inc = self.worker_state.worker_incarnation();
+        if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc {
+            return refusal(
+                "init_nccl_comm",
+                "stale_worker_incarnation",
+                &format!(
+                    "expected incarnation {inc}, got {}",
+                    cmd.worker_incarnation
+                ),
+            );
+        }
+        match self.worker_state.init_nccl_comm(
+            cmd.gang_gpus.clone(),
+            cmd.comm_generation,
+            cmd.rank,
+            cmd.world_size,
+            &cmd.unique_id_b64,
+        ) {
+            Ok(nccl_comm_bytes) => Frame {
+                event: Some(Event::NcclCommReady),
+                reply: "init_nccl_comm".into(),
+                ok: true,
+                quiescent: true,
+                gang_gpus: cmd.gang_gpus,
+                comm_generation: cmd.comm_generation,
+                nccl_comm_bytes,
+                hello: executor_api::Hello {
+                    gpu_uuid: gpu.0,
+                    worker_incarnation: inc,
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            },
+            Err(err) => refusal("init_nccl_comm", "nccl_init_failed", &err),
+        }
+    }
+
+    fn on_abort_nccl_comm(&mut self, cmd: executor_api::AbortNcclComm) -> Frame {
+        let gpu = self.worker_state.gpu_uuid();
+        let inc = self.worker_state.worker_incarnation();
+        let _ = self
+            .worker_state
+            .abort_nccl_comm(cmd.comm_generation, &cmd.reason);
+        Frame {
+            event: Some(Event::NcclCommAborted),
+            reply: "abort_nccl_comm".into(),
+            ok: true,
+            quiescent: true,
+            gang_gpus: cmd.gang_gpus,
+            comm_generation: cmd.comm_generation,
+            hello: executor_api::Hello {
+                gpu_uuid: gpu.0,
+                worker_incarnation: inc,
+                ..executor_api::Hello::default()
+            },
+            ..Frame::default()
+        }
+    }
+
     fn on_forget_project(&mut self, project: &str) -> Frame {
         let (stage_memo_dropped, pre_encode_dropped, prepared_dropped) =
-            self.node_state.forget_project(project);
+            self.worker_state.forget_project(project);
         tracing::info!(
-            lane_id = self.lane_id,
             project = %project,
             stage_memo_dropped,
             pre_encode_dropped,
             prepared_dropped,
-            "evicted project-scoped daemon caches and lane preparations on ForgetProject"
+            "evicted project-scoped worker caches and preparations on ForgetProject"
         );
         Frame {
             reply: "forget_project".into(),
@@ -3083,99 +2980,6 @@ impl ExecutorSession {
         }
     }
 
-    fn on_open_lane(&mut self, open_lane: executor_api::OpenLane) -> Frame {
-        let requested_devs = if open_lane.devices.trim().is_empty() {
-            self.session_devices()
-        } else {
-            parse_all_cuda_devices(&open_lane.devices)
-        };
-        if let Some(frame) =
-            self.poisoned_command_refusal_for("open_lane", String::new(), &requested_devs)
-        {
-            return frame;
-        }
-        if self.config.disable_multi_lane
-            || self.config.isolated_custom_gpu_kernel_worker
-            || self.wasm_plugin.is_some()
-            || self.config.wasm_module.is_some()
-        {
-            return refusal(
-                "open_lane",
-                "unsupported",
-                "multi-lane node daemon mode is unavailable for this executor session",
-            );
-        }
-        if open_lane.socket.as_os_str().is_empty() {
-            return refusal(
-                "open_lane",
-                "invalid_request",
-                "open_lane requires a non-empty IPC socket path",
-            );
-        }
-        let child_lane_id = self.node_state.allocate_lane_id();
-        let lane_cfg = self.config.clone();
-        let lane_state = Arc::clone(&self.node_state);
-        let socket = open_lane.socket.clone();
-        let initial_devices = (!open_lane.devices.trim().is_empty()).then(|| open_lane.devices.clone());
-        let label = open_lane.lane_id.clone();
-        // Dial Engine's bound lane listener synchronously BEFORE replying `ok: true` so any dial
-        // failure surfaces cleanly as a refusal instead of wedging Engine's `accept_unless`.
-        let stream = match connect_local_stream(&socket) {
-            Ok(stream) => stream,
-            Err(err) => {
-                tracing::warn!(
-                    lane_id = child_lane_id,
-                    socket = %socket.display(),
-                    error = %err,
-                    "multi-lane worker failed to dial Engine lane listener"
-                );
-                return refusal(
-                    "open_lane",
-                    "connect_failed",
-                    &format!(
-                        "failed to connect to Engine lane listener {}: {err}",
-                        socket.display()
-                    ),
-                );
-            }
-        };
-        let spawn = std::thread::Builder::new()
-            .name(format!("cozy-runtime-lane-{child_lane_id}"))
-            .spawn(move || {
-                let session = ExecutorSession::new_in_daemon(
-                    lane_cfg,
-                    lane_state,
-                    child_lane_id,
-                    initial_devices,
-                );
-                if let Err(err) = serve_ipc_stream_with_session(stream, session) {
-                    tracing::debug!(
-                        lane_id = child_lane_id,
-                        error = %err,
-                        "multi-lane worker stream ended"
-                    );
-                }
-            });
-        match spawn {
-            Ok(_) => Frame {
-                reply: "open_lane".into(),
-                ok: true,
-                quiescent: true,
-                fields: json!({
-                    "lane_id": child_lane_id,
-                    "label": label,
-                    "devices": open_lane.devices,
-                }),
-                ..Frame::default()
-            },
-            Err(err) => refusal(
-                "open_lane",
-                "spawn_failed",
-                &format!("failed to spawn multi-lane worker thread: {err}"),
-            ),
-        }
-    }
-
     fn on_hello(&self) -> Frame {
         let pid = std::process::id();
         let ppid = platform::process::parent_of(pid).unwrap_or(0);
@@ -3183,9 +2987,8 @@ impl ExecutorSession {
             .iter()
             .map(|&name| (name.to_owned(), std::env::var(name).unwrap_or_default()))
             .collect();
-        let multi_lane = u32::from(
-            !self.config.disable_multi_lane
-                && !self.config.isolated_custom_gpu_kernel_worker
+        let option_b_worker = u32::from(
+            !self.config.isolated_custom_gpu_kernel_worker
                 && self.wasm_plugin.is_none()
                 && self.config.wasm_module.is_none(),
         );
@@ -3202,7 +3005,6 @@ impl ExecutorSession {
         } else {
             crate::ulysses_runtime::compiled_parallel_capabilities()
         };
-        let dedicated_te_gpus = self.node_state.te_placement_router().dedicated_te_gpus();
         let previews = u32::from(self.supports_live_previews());
         Frame {
             reply: "hello".into(),
@@ -3212,18 +3014,18 @@ impl ExecutorSession {
                 pid,
                 ppid,
                 pgid: pid,
-                tid: platform::process::current_tid(),
                 runtime_version,
                 tensorfs_version: tensorfs::VERSION.to_owned(),
                 sealed,
                 previews,
                 releases: 1,
                 prewarms: 1,
-                multi_lane,
+                option_b_worker,
+                gpu_uuid: self.worker_state.gpu_uuid().0,
+                worker_incarnation: self.worker_state.worker_incarnation(),
+                nccl_version: self.worker_state.nccl_version_int(),
                 parallel_capabilities,
-                dedicated_te_gpus,
                 step_yield: 1,
-                external_gpus: 1,
             },
             ..Frame::default()
         }
@@ -3250,7 +3052,7 @@ impl ExecutorSession {
         self.devices = start.devices;
         if !self.devices.trim().is_empty() {
             let primary_dev = parse_first_cuda_device(&self.devices);
-            self.llm_client_cache = self.node_state.llm_client_for_gpu(primary_dev);
+            self.llm_client_cache = self.worker_state.llm_client_for_gpu(primary_dev);
             if self.config.llm_client.devices.is_empty() {
                 self.config.llm_client.devices = format!("cuda:{primary_dev}");
             }
@@ -3380,7 +3182,7 @@ impl ExecutorSession {
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
         self.stage_memo_settings = start.memo;
-        self.node_state.stage_memo_cache().configure(start.memo);
+        self.worker_state.stage_memo_cache().configure(start.memo);
         self.shared_gpu = start.shared;
         strassen::engine::set_default_shared_gpu(self.shared_gpu);
         #[cfg(feature = "cuda")]
@@ -3967,21 +3769,6 @@ impl ExecutorSession {
         let has_pdd8_turbo = pdd8_checkpoint.is_some();
 
         let warm_runner = Arc::new(ConstructionWarmCache::new());
-        let fallback_gpu_id = if self.devices.trim().is_empty() {
-            0
-        } else {
-            parse_first_cuda_device(&self.devices)
-        };
-        self.node_state.register_demotable_model(
-            self.lane_id,
-            Arc::new(WarmCacheDemoter {
-                construction: load.construction.clone(),
-                family,
-                warm_runner: Arc::downgrade(&warm_runner),
-                fallback_gpu_id,
-                estimated_vram_bytes: stored_bytes,
-            }),
-        );
         let face_identity_bindings = extract_face_identity_bindings(
             &primary_checkpoint,
             slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)),
@@ -4088,7 +3875,7 @@ impl ExecutorSession {
             return frame;
         }
         if let Some(scope) = prep.project_scope.as_deref().filter(|s| !s.is_empty()) {
-            self.node_state.record_project_scope(scope);
+            self.worker_state.record_project_scope(scope);
             if !prep.request_id.is_empty() {
                 self.prepared
                     .lock()
@@ -4948,7 +4735,7 @@ impl ExecutorSession {
 
     fn on_cancel(&mut self, request_id: &str) {
         mark_cancelled(&self.cancelled_ids, request_id);
-        self.node_state.pre_encode_cache().cancel_request(request_id);
+        self.worker_state.pre_encode_cache().cancel_request(request_id);
         self.on_cancel_cleanup(request_id);
     }
 
@@ -5177,24 +4964,8 @@ impl ExecutorSession {
         if self.has_active_gpu_construction() || self.llm_client_cache.is_in_flight() {
             return;
         }
-        // Only tear down the GPU's `cozy-llama` sidecar when NO sibling lane in `node_state`
-        // holds an active execution or GPU-resident construction on this GPU (so an empty Gang
-        // lane never kills GPU 0's sidecar out from under Lane 0).
-        let primary_dev = parse_all_cuda_devices(&self.devices)
-            .into_iter()
-            .next()
-            .unwrap_or(0);
-        if !self
-            .node_state
-            .is_gpu_quiescent_across_lanes(primary_dev, Some(self.lane_id))
-        {
-            return;
-        }
         if let Some(client) = self.llm_client_cache.take() {
             drop(client);
-            self.node_state
-                .te_placement_router()
-                .clear_warm_tes(primary_dev);
         }
     }
 
@@ -5363,7 +5134,7 @@ impl ExecutorSession {
             post_te_required_headroom_bytes(verified_peak, weight_bytes, total_vram);
         let preserve_matching_te = incoming.text_encoder_binding.as_ref().is_some_and(
             |(snap, _store, comp)| {
-                let dev_llm = self.node_state.llm_client_for_gpu(dev);
+                let dev_llm = self.worker_state.llm_client_for_gpu(dev);
                 let te_matches = dev_llm.has_loaded_text_encoder(
                     snap,
                     comp,
@@ -5422,7 +5193,7 @@ impl ExecutorSession {
 
         // 2. Pressure-gated Ulysses follower demotion for single-GPU invokes.
         if devs.len() == 1
-            && self.node_state.ulysses_runtime().demote_follower_device_if_short(
+            && self.worker_state.ulysses_runtime().demote_follower_device_if_short(
                 dev,
                 active_required,
                 self.vram_cap_bytes,
@@ -5453,8 +5224,8 @@ impl ExecutorSession {
             .collect();
         gpu_siblings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let reclaim_idle_llm = |node_state: &NodeDaemonState, gpu_ctx: &crate::gpu_residency::GpuDeviceResidency| {
-            let dev_llm = node_state.llm_client_for_gpu(dev);
+        let reclaim_idle_llm = |worker_state: &WorkerState, gpu_ctx: &crate::gpu_residency::GpuDeviceResidency| {
+            let dev_llm = worker_state.llm_client_for_gpu(dev);
             if dev_llm.is_in_flight() {
                 return;
             }
@@ -5463,23 +5234,16 @@ impl ExecutorSession {
             {
                 let _ = dev_llm.probe_shared_daemon_on_disk(dev);
             }
-            let freed =
-                dev_llm.reclaim_idle_if_above(dev, SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, false);
-            let cleared = if let Some(snap) = dev_llm.last_memory_snapshot() {
+            let _ = dev_llm.reclaim_idle_if_above(dev, SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, false);
+            if let Some(snap) = dev_llm.last_memory_snapshot() {
                 gpu_ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
-                snap.loaded_constructions == 0
-            } else {
-                dev_llm.live_vram_bytes() == 0
-            };
-            if freed > 0 || cleared {
-                node_state.te_placement_router().clear_warm_tes(dev);
             }
         };
 
         // 4. If incoming is already warm on GPU, reclaim idle LLM before demoting siblings;
         //    if cold switch, demote stale GPU siblings first so matching TEs stay warm.
         if incoming_weights_still_resident && !preserve_matching_te {
-            reclaim_idle_llm(&self.node_state, &dev_ctx);
+            reclaim_idle_llm(&self.worker_state, &dev_ctx);
         }
 
         // 5. Soft-demote LRU idle GPU siblings to Host RAM (preserving incoming warm weights).
@@ -5498,14 +5262,12 @@ impl ExecutorSession {
             }
         }
 
-        // Also demote cross-lane idle siblings on `dev` if still short.
+        // Demote any idle Ulysses follower DiT cached on `dev` under VRAM pressure before
+        // reclaiming LLM or hard-evicting primary siblings.
         if query_free().is_some_and(|f| f < active_required) {
-            let protected = BTreeSet::from([incoming_name.to_owned()]);
-            let _ = self.node_state.demote_idle_models_on_gpu_until(
-                dev,
-                &protected,
-                &|| query_free().is_some_and(|f| f >= active_required),
-            );
+            self.worker_state
+                .ulysses_runtime()
+                .demote_follower_device(dev);
             for &d in devs {
                 let _ = crate::gpu_residency::trim_gpu_fast(d);
             }
@@ -5514,7 +5276,7 @@ impl ExecutorSession {
         // 6. If still short, reclaim idle LLM sidecar (even if matching TE was initially preserved)
         //    and clear shared Flux2 VAE cache.
         if query_free().is_some_and(|f| f < active_required) {
-            reclaim_idle_llm(&self.node_state, &dev_ctx);
+            reclaim_idle_llm(&self.worker_state, &dev_ctx);
         }
         if query_free().is_some_and(|f| f < active_required)
             && self.shared_flux2_vae.count_on_device(dev) > 0
@@ -5580,37 +5342,18 @@ impl ExecutorSession {
         for name in constructions {
             self.prewarm.release(name);
             if let Some(loaded) = self.constructions.remove(name) {
-                self.node_state.unregister_model(self.lane_id, name);
                 if session_devs.is_empty() {
                     for ctx in self.vram_authority.device_contexts() {
-                        if !self.node_state.has_other_lane_model_on_gpu(
-                            ctx.gpu_id(),
-                            name,
-                            self.lane_id,
-                        ) {
-                            ctx.remove_model(name);
-                        }
+                        ctx.remove_model(name);
                     }
                 } else {
                     for &dev in &session_devs {
-                        if !self
-                            .node_state
-                            .has_other_lane_model_on_gpu(dev, name, self.lane_id)
-                            && let Some(ctx) = self.vram_authority.device(dev)
-                        {
+                        if let Some(ctx) = self.vram_authority.device(dev) {
                             ctx.remove_model(name);
                         }
                     }
                 }
-                let sibling_quiescent = if session_devs.is_empty() {
-                    self.owns_node_state
-                } else {
-                    session_devs.iter().all(|&dev| {
-                        self.node_state
-                            .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                    })
-                };
-                let reclaim_device_idle = !self.has_active_gpu_construction() && sibling_quiescent;
+                let reclaim_device_idle = !self.has_active_gpu_construction();
                 loaded.clear_warm_runner(reclaim_device_idle);
                 drop(loaded);
             }
@@ -5623,38 +5366,23 @@ impl ExecutorSession {
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if self.constructions.is_empty() {
-            if self.owns_node_state && session_devs.is_empty() {
+            if session_devs.is_empty() {
                 for ctx in self.vram_authority.device_contexts() {
                     let dev = ctx.gpu_id();
-                    if self
-                        .node_state
-                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                    {
-                        self.node_state
-                            .ulysses_runtime()
-                            .demote_follower_device(dev);
-                    }
+                    self.worker_state
+                        .ulysses_runtime()
+                        .demote_follower_device(dev);
                 }
                 for dev in self.shared_flux2_vae.clear() {
-                    if self
-                        .node_state
-                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                    {
-                        reclaim_gpu_idle(dev);
-                    }
+                    reclaim_gpu_idle(dev);
                 }
             } else {
                 for &dev in &session_devs {
-                    if self
-                        .node_state
-                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                    {
-                        self.node_state
-                            .ulysses_runtime()
-                            .demote_follower_device(dev);
-                        if self.shared_flux2_vae.clear_device(dev) > 0 {
-                            reclaim_gpu_idle(dev);
-                        }
+                    self.worker_state
+                        .ulysses_runtime()
+                        .demote_follower_device(dev);
+                    if self.shared_flux2_vae.clear_device(dev) > 0 {
+                        reclaim_gpu_idle(dev);
                     }
                 }
             }
@@ -5687,10 +5415,6 @@ impl ExecutorSession {
         let session_devs = parse_all_cuda_devices(&self.devices);
         let any_other_gpu = self.constructions.iter().any(|(name, c)| {
             name != &map.construction && c.warm_runner.residency() == Some(WarmResidency::Gpu)
-        }) || session_devs.iter().any(|&dev| {
-            !self
-                .node_state
-                .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
         });
         if map.level == Level::Ram {
             self.prewarm.release(&map.construction);
@@ -5788,31 +5512,27 @@ impl ExecutorSession {
         if map.level == Level::Ram {
             #[cfg(any(feature = "cuda", feature = "metal"))]
             if !self.has_active_gpu_construction() && !self.is_cuda_poisoned() {
-                let candidate_devs: Vec<i32> =
-                    if self.owns_node_state && self.devices.trim().is_empty() {
-                        let mut devs: Vec<i32> = self
-                            .vram_authority
-                            .device_contexts()
-                            .into_iter()
-                            .map(|ctx| ctx.gpu_id())
-                            .collect();
-                        for dev in self.shared_flux2_vae.visit_all(|_| {}) {
-                            if !devs.contains(&dev) {
-                                devs.push(dev);
-                            }
+                let candidate_devs: Vec<i32> = if self.devices.trim().is_empty() {
+                    let mut devs: Vec<i32> = self
+                        .vram_authority
+                        .device_contexts()
+                        .into_iter()
+                        .map(|ctx| ctx.gpu_id())
+                        .collect();
+                    for dev in self.shared_flux2_vae.visit_all(|_| {}) {
+                        if !devs.contains(&dev) {
+                            devs.push(dev);
                         }
-                        devs
-                    } else {
-                        session_devs.clone()
-                    };
+                    }
+                    devs
+                } else {
+                    session_devs.clone()
+                };
                 for dev in candidate_devs {
                     if self
-                        .node_state
-                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                        && self
-                            .vram_authority
-                            .device(dev)
-                            .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
+                        .vram_authority
+                        .device(dev)
+                        .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
                     {
                         let _ = self.shared_flux2_vae.clear_device(dev);
                         reclaim_gpu_idle(dev);
@@ -5821,7 +5541,7 @@ impl ExecutorSession {
                             any(target_os = "linux", target_os = "windows")
                         ))]
                         {
-                            let dev_llm = self.node_state.llm_client_for_gpu(dev);
+                            let dev_llm = self.worker_state.llm_client_for_gpu(dev);
                             let _ = dev_llm.reclaim_idle_if_above(
                                 dev,
                                 SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
@@ -5905,7 +5625,7 @@ impl ExecutorSession {
                 .map(|c| c.family().as_str())
                 .unwrap_or("strassen");
             let nccl_version = if active_devices.len() > 1 {
-                self.node_state
+                self.worker_state
                     .ulysses_runtime()
                     .nccl_version_for(&active_devices)
             } else {
@@ -5938,7 +5658,7 @@ impl ExecutorSession {
         if self.is_cuda_poisoned() {
             let devs = self.session_devices();
             let reason = self
-                .node_state
+                .worker_state
                 .cuda_poisoned_reason_for(&devs)
                 .unwrap_or_else(|| {
                     "CUDA context poisoned by a prior sticky fatal driver fault".into()
@@ -6040,16 +5760,16 @@ impl ExecutorSession {
                     .remove(&invoke.request_id)
             });
         if let Some(ref scope) = invoke_project_scope {
-            self.node_state.record_project_scope(scope);
+            self.worker_state.record_project_scope(scope);
         }
-        if !target_devs.is_empty() && self.node_state.any_device_cuda_poisoned(&target_devs) {
+        if !target_devs.is_empty() && self.worker_state.any_device_cuda_poisoned(&target_devs) {
             self.prepared
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove_request(&invoke.request_id);
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let reason = self
-                .node_state
+                .worker_state
                 .cuda_poisoned_reason_for(&target_devs)
                 .unwrap_or_else(|| {
                     "CUDA context poisoned by a prior sticky fatal driver fault".into()
@@ -6292,10 +6012,46 @@ impl ExecutorSession {
             }
         }
 
+        // Option B per-GPU pure-executor fencing & host-RAM credit application (`cl-1443`, D2):
+        if invoke.worker_incarnation > 0 {
+            let current_inc = self.worker_state.worker_incarnation();
+            if current_inc > 1 && invoke.worker_incarnation < current_inc {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "stale_worker_incarnation",
+                    &format!(
+                        "stale worker_incarnation {} (worker is at incarnation {current_inc})",
+                        invoke.worker_incarnation
+                    ),
+                ));
+            }
+            self.worker_state
+                .set_worker_incarnation(invoke.worker_incarnation);
+        }
+        if invoke.host_ram_credit_bytes > 0 {
+            self.worker_state
+                .set_host_ram_credit_bytes(invoke.host_ram_credit_bytes);
+        }
+        if let Some(ref boot) = invoke.nccl_bootstrap {
+            if !self.worker_state.has_nccl_comm(boot.comm_generation) {
+                if let Err(err) = self.worker_state.init_nccl_comm(
+                    boot.gang_gpus.clone(),
+                    boot.comm_generation,
+                    boot.rank,
+                    boot.world_size,
+                    &boot.unique_id_b64,
+                ) {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal("invoke", "nccl_init_failed", &err));
+                }
+            }
+        }
+
         // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
-        // arriving DiT or Ulysses gang acquires immediately without waiting behind speculative TE.
+        // arriving DiT or Ulysses gang executes immediately without waiting behind speculative TE.
         if !target_devs.is_empty() {
-            let pre_encode_cache = self.node_state.pre_encode_cache();
+            let pre_encode_cache = self.worker_state.pre_encode_cache();
             for &d in &target_devs {
                 pre_encode_cache.cancel_in_flight_on_gpu(d);
             }
@@ -6304,180 +6060,9 @@ impl ExecutorSession {
         // RAII guard cleaning up any unconsumed pre-encoded tensor or in-flight pre-encode owned
         // by `invoke.request_id` if this invoke exits early due to error, cancellation, or panic.
         let _pre_encode_req_guard = PreEncodeRequestGuard::new(
-            self.node_state.pre_encode_cache(),
+            self.worker_state.pre_encode_cache(),
             invoke.request_id.clone(),
         );
-
-        // Opportunistic pipelined `PreEncodeText` overlap (Disaggregated Serving Phase 2b):
-        // When `R_{i+1}` targets a single `dit_gpu` that is currently busy denoising `R_i` (with
-        // no pending Ulysses gang), run `R_{i+1}`'s text encoding ahead of time on an idle peer or
-        // dedicated TE GPU and stash raw BF16 hidden states in `PreEncodeCache`, so
-        // `resolve_*_hidden_states_cached` gets an instant 0 ms hit once `R_{i+1}` enters `dit_gpu`.
-        if self.node_state.pre_encode_enabled()
-            && target_devs.len() == 1
-            && !cancel_flag.load(Ordering::Acquire)
-        {
-            let dit_gpu = target_devs[0];
-            let scheduler = self.node_state.scheduler();
-            if scheduler.is_gpu_busy(dit_gpu)
-                && !scheduler.has_pending_gang_overlapping(&[dit_gpu])
-                && let Some(loaded) = self.constructions.get(&invoke.construction)
-            {
-                let pre_query = prepared_app.pre_encode_query.clone();
-                if let Some(query) = pre_query {
-                    let mut pre_llm_cfg = resolve_llm_client_config(
-                        &self.config.llm_client,
-                        &devices,
-                        loaded.family(),
-                        loaded.text_encoder_binding.as_ref(),
-                        loaded.text_encoder_weights_fingerprint.as_deref(),
-                    );
-                    if pre_llm_cfg.estimated_weight_bytes.is_none()
-                        && pre_llm_cfg.model_snapshot.as_ref()
-                            == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
-                    {
-                        pre_llm_cfg.estimated_weight_bytes =
-                            loaded.text_encoder_estimated_weight_bytes();
-                    }
-                    if pre_llm_cfg.model_name.is_none()
-                        && pre_llm_cfg.model_snapshot.as_ref()
-                            == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
-                    {
-                        pre_llm_cfg.model_name = loaded.text_encoder_model_name.clone();
-                    }
-                    pre_llm_cfg.project_scope = invoke_project_scope.clone();
-                    let dit_required_vram = loaded
-                        .effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref());
-                    let dit_warm_vram =
-                        if loaded.warm_runner.residency() == Some(WarmResidency::Gpu) {
-                            loaded.estimated_gpu_weight_bytes()
-                        } else {
-                            0
-                        };
-                    let _ = crate::pre_encode::spawn_opportunistic_pre_encode(
-                        &self.node_state.pre_encode_cache(),
-                        &self.node_state.te_placement_router(),
-                        dit_gpu,
-                        dit_required_vram,
-                        dit_warm_vram,
-                        &invoke.request_id,
-                        &pre_llm_cfg,
-                        query,
-                        Arc::clone(&cancel_flag),
-                    );
-                }
-            }
-        }
-
-        // Acquire the in-process lane/gang execution lease from `NodeDaemonState::scheduler()`.
-        // Single-GPU lanes on disjoint GPUs ([0] vs [1]) execute genuinely in parallel; multi-GPU
-        // Ulysses gang jobs ([0, 1]) drain active single-GPU lanes cleanly without process teardown.
-        let _lane_guard = if !target_devs.is_empty() {
-            if self
-                .node_state
-                .scheduler()
-                .has_pending_gang_overlapping(&target_devs)
-            {
-                // Yield idle GPU-resident models in this lane to Host RAM before waiting behind a
-                // queued Ulysses gang so the gang can claim VRAM immediately without stalling.
-                for (name, c) in &mut self.constructions {
-                    if c.warm_runner.residency() == Some(WarmResidency::Gpu) {
-                        let outcome = c.demote_warm_runner_to_ram(false);
-                        let (next_tier, next_host_bytes) = match outcome {
-                            WarmDemoteOutcome::DemotedToHostRam(_) => (
-                                ModelResidencyTier::HostRam,
-                                c.estimated_host_ram_bytes(),
-                            ),
-                            WarmDemoteOutcome::Leased(_) => continue,
-                            WarmDemoteOutcome::EvictedToCold(_) | WarmDemoteOutcome::Empty => {
-                                (ModelResidencyTier::Cold, 0)
-                            }
-                        };
-                        for &d in &target_devs {
-                            if let Some(ctx) = self.vram_authority.device(d) {
-                                ctx.set_model_residency(
-                                    name,
-                                    next_tier,
-                                    0,
-                                    c.effective_verified_peak_vram(),
-                                    next_host_bytes,
-                                    c.warm_runner.last_used_seq().unwrap_or(0),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            match self.node_state.scheduler().acquire_with_cancel(
-                &target_devs,
-                &invoke.request_id,
-                Some(&cancel_flag),
-            ) {
-                Ok(guard) => {
-                    // Pressure-gated follower demotion (`cr-368`): do NOT unconditionally wipe
-                    // warm follower DiT weights on 1-GPU invokes here; `relieve_vram_pressure_for_invoke`
-                    // checks live per-device headroom first and demotes followers only on shortfall.
-                    Some(guard)
-                }
-                Err(_) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-                }
-            }
-        } else {
-            None
-        };
-
-        // Work-conserving handover: for multi-GPU gangs or invokes whose required VRAM headroom
-        // exceeds live free VRAM, reclaim any opportunistically offloaded peer TE cleanly (draining
-        // in-flight TE RPCs and unloading `cozy-llama`). For single-GPU invokes that already fit
-        // inside live free VRAM (e.g. a 0.5 GB BiRefNet or Upscale-DAT2 alongside a 34 GB warm TE),
-        // reserve the GPU and drain in-flight TE RPCs without unloading the warm TE.
-        let _te_reclaim_guards: Vec<_> = if !target_devs.is_empty() {
-            let router = self.node_state.te_placement_router();
-            let is_gang = target_devs.len() > 1;
-            let invoke_geom = prepared_app.geometry.as_ref();
-            let incoming_metrics = self.constructions.get(&invoke.construction).map(|c| {
-                (
-                    c.effective_verified_peak_vram_for_geometry(invoke_geom),
-                    c.estimated_gpu_weight_bytes(),
-                    c.warm_runner.residency() == Some(WarmResidency::Gpu),
-                )
-            });
-            target_devs
-                .iter()
-                .filter(|&&d| is_gang || router.has_opportunistic_te_on(d))
-                .map(|&d| {
-                    let preserve_warm_te = !is_gang
-                        && incoming_metrics.is_some_and(
-                            |(verified_peak, weight_bytes, already_on_gpu)| {
-                                let (live_free, total_vram) =
-                                    self.query_live_vram_for_te_preserve(d);
-                                can_preserve_opportunistic_te_for_invoke(
-                                    is_gang,
-                                    verified_peak,
-                                    weight_bytes,
-                                    already_on_gpu,
-                                    live_free,
-                                    total_vram,
-                                )
-                            },
-                        );
-                    if preserve_warm_te {
-                        tracing::info!(
-                            construction = %invoke.construction,
-                            gpu_ordinal = d,
-                            "TePlacementRouter: preserving warm offloaded TE on peer GPU (live free VRAM fits invoke)"
-                        );
-                        router.reserve_gpu_scoped(d)
-                    } else {
-                        router.reclaim_gpu_scoped(d).1
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         // Ensure every participating GPU has its own immutable physical capacity & software cap
         // registered before gang admission and VRAM reservation (`Codex §1`).
@@ -6488,18 +6073,12 @@ impl ExecutorSession {
             ctx.set_software_vram_cap(self.vram_cap_bytes);
         }
 
-        // Multi-GPU Ulysses gang execution:
-        // 1. Pressure-gated sibling quiescing (`cr-368`): only quiesce unprotected idle siblings on
-        //    ranks where free VRAM (accounted or live cap-aware) is short of the gang target,
-        //    preserving compatible warm weights when they already fit.
-        // 2. Honest atomic gang reservation (`Codex §1`, `UL-6`): reserve the non-evictable minimum
-        //    floor (sharded activations + Ulysses communication workspace + primary-only decode
-        //    floor on rank 0) atomically across every participating rank BEFORE launch. Allow VMM
-        //    weight streaming when the floor fits, and refuse with typed `Error::OutOfMemory`
-        //    naming the short GPU ordinal if even the non-evictable floor exceeds capacity.
+        // Multi-GPU Ulysses gang non-evictable floor reservation (`Codex §1`, `UL-6`): reserve the
+        // non-evictable minimum floor (sharded activations + Ulysses communication workspace +
+        // primary-only decode floor on rank 0) BEFORE launch.
         let _gang_vram_guard = if target_devs.len() > 1 {
             let protected = BTreeSet::from([invoke.construction.clone()]);
-            let (full_per_gpu_bytes, floor_reqs): (u64, Vec<(i32, u64)>) = self
+            let floor_reqs: Vec<(i32, u64)> = self
                 .constructions
                 .get(&invoke.construction)
                 .map(|c| {
@@ -6508,7 +6087,6 @@ impl ExecutorSession {
                     let single_gpu_peak = c.effective_verified_peak_vram_for_geometry(
                         prepared_app.geometry.as_ref(),
                     );
-                    let mut max_coexist = 0u64;
                     let mut floors = Vec::with_capacity(ranks);
                     for (rank_idx, &dev) in target_devs.iter().enumerate() {
                         let usable_bytes = self
@@ -6516,7 +6094,7 @@ impl ExecutorSession {
                             .device(dev)
                             .map(|ctx| ctx.snapshot().usable_capacity_bytes)
                             .unwrap_or(0);
-                        let (decision, non_evictable_floor) = if let Some(plan) = c.dit_plan.as_ref() {
+                        let (_decision, non_evictable_floor) = if let Some(plan) = c.dit_plan.as_ref() {
                             let unsharded_act = match (
                                 prepared_app.geometry.as_ref(),
                                 c.model.as_dit(),
@@ -6554,64 +6132,18 @@ impl ExecutorSession {
                                 rank_idx == 0,
                             )
                         };
-                        max_coexist = max_coexist.max(decision.required_bytes as u64);
                         floors.push((dev, non_evictable_floor));
                     }
-                    (max_coexist, floors)
+                    floors
                 })
-                .unwrap_or_else(|| (0, Vec::new()));
-            let short_devs: Vec<i32> = target_devs
-                .iter()
-                .copied()
-                .filter(|&d| {
-                    let floor_for_dev = floor_reqs
-                        .iter()
-                        .find_map(|&(dev, floor)| (dev == d).then_some(floor))
-                        .unwrap_or(0);
-                    let own_resident_weight_bytes = self
-                        .vram_authority
+                .unwrap_or_default();
+            if floor_reqs.iter().any(|&(_, floor)| floor > 0)
+                && target_devs.iter().all(|&d| {
+                    self.vram_authority
                         .device(d)
-                        .and_then(|ctx| ctx.model(&invoke.construction))
-                        .filter(|rec| rec.residency == ModelResidencyTier::Gpu)
-                        .map_or(0, |rec| rec.weight_vram_bytes);
-                    let needed_for_coexistence = full_per_gpu_bytes
-                        .saturating_sub(own_resident_weight_bytes)
-                        .max(floor_for_dev);
-                    if needed_for_coexistence == 0 {
-                        return false;
-                    }
-                    let accounted_short = self.vram_authority.device(d).is_some_and(|ctx| {
-                        let snap = ctx.snapshot();
-                        snap.effective_capacity_bytes > 0
-                            && snap.accounted_free_vram_bytes < needed_for_coexistence
-                    });
-                    let live_short = self
-                        .query_live_vram_for_te_preserve(d)
-                        .0
-                        .is_some_and(|free| free < needed_for_coexistence);
-                    accounted_short || live_short
+                        .is_some_and(|c| c.effective_capacity_bytes() > 0)
                 })
-                .collect();
-            if !short_devs.is_empty() {
-                let quiesce = self
-                    .node_state
-                    .quiesce_gpus_for_gang(&short_devs, &protected);
-                if !quiesce.demoted_models.is_empty()
-                    || quiesce.trimmed_ephemeral_bytes > 0
-                    || quiesce.reclaimed_llm_bytes > 0
-                {
-                    tracing::info!(
-                        construction = %invoke.construction,
-                        gpus = ?short_devs,
-                        demoted = ?quiesce.demoted_models,
-                        demoted_mib = quiesce.demoted_vram_bytes >> 20,
-                        trimmed_ephemeral_mib = quiesce.trimmed_ephemeral_bytes >> 20,
-                        reclaimed_llm_mib = quiesce.reclaimed_llm_bytes >> 20,
-                        "NodeDaemon: quiesced short sibling GPU lanes to shared Host RAM for Ulysses gang"
-                    );
-                }
-            }
-            if floor_reqs.iter().any(|&(_, floor)| floor > 0) {
+            {
                 match self.vram_authority.reserve_gang_floor_per_gpu(
                     &floor_reqs,
                     &invoke.request_id,
@@ -6628,7 +6160,7 @@ impl ExecutorSession {
                                 .map(|&(d, b)| (d, b >> 20))
                                 .collect::<Vec<_>>(),
                             report = %first_err,
-                            "GpuMemoryAuthority: Ulysses gang non-evictable floor reservation failed; trimming idle pools, quiescing siblings, and retrying"
+                            "GpuMemoryAuthority: Ulysses gang non-evictable floor reservation failed; trimming idle pools and retrying"
                         );
                         let _ = self
                             .prewarm
@@ -6636,9 +6168,6 @@ impl ExecutorSession {
                         for &d in &target_devs {
                             let _ = crate::gpu_residency::trim_gpu_fast(d);
                         }
-                        let _ = self
-                            .node_state
-                            .quiesce_gpus_for_gang(&target_devs, &protected);
                         match self.vram_authority.reserve_gang_floor_per_gpu(
                             &floor_reqs,
                             &invoke.request_id,
@@ -6692,7 +6221,7 @@ impl ExecutorSession {
         };
 
         let invoke_llm_cache = if let Some(&primary_dev) = target_devs.first() {
-            self.node_state.llm_client_for_gpu(primary_dev)
+            self.worker_state.llm_client_for_gpu(primary_dev)
         } else {
             self.llm_client_cache.clone()
         };
@@ -6734,27 +6263,9 @@ impl ExecutorSession {
                     effective_total_vram,
                     incoming_engines,
                 );
-                invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(NodePreLlmVramHost {
-                    node_state: Arc::clone(&self.node_state),
-                    protected_construction: invoke.construction.clone(),
+                invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(WorkerPreLlmVramHost {
+                    worker_state: Arc::clone(&self.worker_state),
                 })));
-                if let Some(&primary_dev) = target_devs.first() {
-                    let dit_warm_vram_bytes = self
-                        .constructions
-                        .get(&invoke.construction)
-                        .filter(|c| c.warm_runner.residency() == Some(WarmResidency::Gpu))
-                        .map_or(0, LoadedConstruction::estimated_gpu_weight_bytes);
-                    invoke_llm_cache.set_te_invoke_route(Some(
-                        crate::llm_client::TeInvokeRouteContext {
-                            dit_gpu: primary_dev,
-                            active_dit_gpus: target_devs.clone(),
-                            dit_required_vram_bytes: required_headroom,
-                            dit_warm_vram_bytes,
-                            request_id: invoke.request_id.clone(),
-                            router: self.node_state.te_placement_router(),
-                        },
-                    ));
-                }
                 let leases: Vec<_> = target_devs
                     .iter()
                     .map(|&d| {
@@ -6830,7 +6341,7 @@ impl ExecutorSession {
         );
         llm_client_cfg.stage_memo = crate::stage_memo::StageMemoHandle(Some(Arc::new(
             crate::stage_memo::StageMemoClient::for_invoke(
-                self.node_state.stage_memo_cache(),
+                self.worker_state.stage_memo_cache(),
                 self.stage_memo_ipc.clone(),
                 Some(invoke.spool.clone()),
                 self.stage_memo_settings,
@@ -6943,7 +6454,7 @@ impl ExecutorSession {
             .with_llm(&llm_client_cfg, Some(llm_cache), None);
             #[cfg(feature = "cuda")]
             {
-                run_ctx = run_ctx.with_ulysses_runtime(self.node_state.ulysses_runtime());
+                run_ctx = run_ctx.with_ulysses_runtime(self.worker_state.ulysses_runtime());
             }
             #[cfg(any(feature = "cuda", feature = "metal"))]
             {
@@ -8302,41 +7813,6 @@ fn vram_safety_headroom_bytes(model_peak_bytes: u64) -> u64 {
     )
 }
 
-/// Decide whether a single-GPU invoke can safely preserve an opportunistically offloaded peer TE
-/// on the target GPU (draining in-flight TE RPCs and holding a reclaim reservation without
-/// unloading `cozy-llama`) because live observed free VRAM already satisfies the invoke's required
-/// headroom. Multi-GPU gangs and unknown-footprint invokes always eagerly reclaim.
-fn can_preserve_opportunistic_te_for_invoke(
-    is_gang: bool,
-    verified_peak_vram: u64,
-    weight_bytes: u64,
-    incoming_already_on_gpu: bool,
-    live_free_vram: Option<u64>,
-    total_vram_bytes: u64,
-) -> bool {
-    if is_gang {
-        return false;
-    }
-    let Some(live_free) = live_free_vram else {
-        return false;
-    };
-    let model_peak = if verified_peak_vram > 0 {
-        verified_peak_vram
-    } else {
-        weight_bytes
-    };
-    if model_peak == 0 && !incoming_already_on_gpu {
-        return false;
-    }
-    let required = required_vram_headroom_bytes(
-        verified_peak_vram,
-        weight_bytes,
-        incoming_already_on_gpu,
-        total_vram_bytes,
-    );
-    live_free >= required
-}
-
 /// Compute required live free VRAM headroom (bytes) before invoking a construction across ALL GPU
 /// sizes (zero GPU-size magic gates or per-family hardcoded tables):
 /// - Uses `verified_peak_vram` directly whenever `verified_peak_vram > 0` (preserving streaming
@@ -8896,33 +8372,13 @@ fn require_orbit_orb360_lora_path(
     })
 }
 
-/// Infer a typed [`ProgressPhase`] from a human-readable stage name so Engine can gate Tier 1
-/// interactive co-tenancy without fragile substring heuristics (`cl-1414` SC-7).
-pub fn infer_progress_phase(stage: &str) -> Option<ProgressPhase> {
-    let lower = stage.to_ascii_lowercase();
-    if lower.contains("vae")
-        || lower.contains("decod")
-        || lower.contains("upscal")
-        || lower.contains("mux")
-        || lower.contains("vocod")
-    {
-        Some(ProgressPhase::Decode)
-    } else if lower.contains("denois") || lower.contains("sampl") {
-        Some(ProgressPhase::Denoise)
-    } else if lower.contains("encod") || lower.contains("prompt") || lower.contains("embed") {
-        Some(ProgressPhase::Encode)
-    } else {
-        None
-    }
-}
-
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with an explicit typed
-/// [`ProgressPhase`] (`cl-1414` SC-7).
+/// [`StagePhase`] (`cl-1443` — zero substring matching).
 pub fn send_stage_frame_with_phase<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
-    phase: ProgressPhase,
+    phase: StagePhase,
 ) -> io::Result<()> {
     let frame = Frame {
         event: Some(Event::Progress),
@@ -8939,6 +8395,8 @@ pub fn send_stage_frame_with_phase<W: Write + ?Sized>(
 
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with no step count or fraction,
 /// used to surface GPU weight loading, prompt encoding, and reference encoding sub-stages cleanly.
+/// Callers in peak-VRAM decode phases MUST call [`send_stage_frame_with_phase`] with
+/// [`StagePhase::PeakDecode`] (zero `"vae"`/`"decod"` substring guessing, `cl-1443`).
 pub fn send_stage_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
@@ -8949,7 +8407,7 @@ pub fn send_stage_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
-        phase: infer_progress_phase(stage),
+        phase: None,
         step_ms: Some(0.0),
         advance: 0,
         ..Frame::default()
@@ -8977,7 +8435,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
-        phase: infer_progress_phase(stage),
+        phase: Some(StagePhase::Denoise),
         position: Some(position),
         total: Some(total),
         stage_fraction: Some(stage_fraction),
@@ -10472,38 +9930,24 @@ fn cached_gpu_uuid(dev: i32) -> String {
 
 struct ActiveYieldEntry {
     gate: Arc<strassen::yield_gate::StepYieldGate>,
-    /// Monotonic generation bumped on every accepted `request_yield`, `resume`, or `cancel` so a
-    /// `Command::Resume` cleanly cancels an in-flight yield waiter without emitting a stale
-    /// `Event::Yielded` frame (`xs-262`).
-    generation: u64,
-    /// Generation of the currently active `cozy-yield-wait` thread (`Some(entry.generation)` while
-    /// waiting), so a cancelled waiter waking asynchronously after `resume()` can neither clear
-    /// a newer waiter's state nor block an immediate back-to-back `Command::Yield`.
-    waiter_generation: Option<u64>,
-    /// Active yield lease held while waiting for or holding a paused worker (at most one).
-    active_handle: Option<Arc<strassen::yield_gate::YieldHandle>>,
 }
 
-/// Out-of-band Tier 2 step-boundary yield coordinator shared between the IPC reader thread and
-/// active `on_invoke` calls (`xs-262`, Owner decision 2026-12-18).
+/// Out-of-band Option B 8-step cross-process gang preemption coordinator shared between the IPC
+/// reader thread and active `on_invoke` calls (`cl-1445`, Owner decision D2 2026-12-18).
 #[derive(Default)]
 pub(crate) struct ActiveYieldRegistry {
     entries: Mutex<BTreeMap<String, ActiveYieldEntry>>,
 }
 
 thread_local! {
-    /// Lane-thread-local active [`StepYieldGate`] bound by [`ActiveYieldGuard`] during `on_invoke`.
-    /// Scoped per lane thread (never a process-global map keyed by bare `request_id`) so concurrent
-    /// lanes serving distinct sealed-vault projects with colliding local run IDs (`"1"`) can never
-    /// overwrite or cancel each other's yield gate (`cl-1413` SC-1 + `xs-262`).
+    /// Thread-local active [`StepYieldGate`] bound by [`ActiveYieldGuard`] during `on_invoke`.
     static LANE_ACTIVE_YIELD_GATE: std::cell::RefCell<
         Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
     > = const { std::cell::RefCell::new(None) };
 }
 
-/// Look up the active [`strassen::yield_gate::StepYieldGate`] for the current lane's in-flight
-/// `request_id` (shared across rank 0 `IpcStepCallbacks` and multi-GPU Ulysses follower callbacks,
-/// `xs-262`).
+/// Look up the active [`strassen::yield_gate::StepYieldGate`] for the current in-flight
+/// `request_id` (`cl-1445`).
 pub(crate) fn active_yield_gate(
     request_id: &str,
 ) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
@@ -10526,9 +9970,6 @@ impl ActiveYieldRegistry {
             request_id.to_owned(),
             ActiveYieldEntry {
                 gate: Arc::clone(&gate),
-                generation: 0,
-                waiter_generation: None,
-                active_handle: None,
             },
         );
         gate
@@ -10542,143 +9983,313 @@ impl ActiveYieldRegistry {
             .remove(request_id);
         if let Some(entry) = removed {
             entry.gate.cancel();
-            if let Some(handle) = entry.active_handle {
-                handle.release_now();
-            }
         }
     }
 
-    fn emit_yielded(
-        sink: Option<&Arc<dyn FrameSink>>,
-        request_id: String,
-        yield_status: &str,
-        step_idx: Option<u64>,
-        freed_bytes: Option<u64>,
-    ) {
+    fn gate_for(&self, request_id: &str) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+            .map(|e| Arc::clone(&e.gate))
+    }
+
+    fn emit_frame(sink: Option<&Arc<dyn FrameSink>>, frame: &Frame) {
         let Some(sink) = sink else {
             return;
         };
-        let frame = Frame {
-            event: Some(Event::Yielded),
-            request_id,
-            yield_status: yield_status.to_owned(),
-            step_idx,
-            freed_bytes,
-            ..Frame::default()
-        };
-        if let Ok(val) = serde_json::to_value(&frame) {
+        if let Ok(val) = serde_json::to_value(frame) {
             let _ = sink.send_frame(&val);
         }
     }
 
-    pub(crate) fn request_yield(
-        self: &Arc<Self>,
-        request_id: String,
+    fn worker_hello(worker_state: &WorkerState) -> executor_api::Hello {
+        executor_api::Hello {
+            gpu_uuid: worker_state.gpu_uuid().0,
+            worker_incarnation: worker_state.worker_incarnation(),
+            ..executor_api::Hello::default()
+        }
+    }
+
+    /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary and emit
+    /// `Event::GangStepStopped` or `Event::AckNotYieldable`.
+    pub(crate) fn suspend_gang(
+        &self,
+        cmd: executor_api::SuspendGang,
+        worker_state: Arc<WorkerState>,
         sink: Option<Arc<dyn FrameSink>>,
     ) {
         let Some(sink) = sink else {
             return;
         };
-        let accepted = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            match map.get_mut(&request_id) {
-                Some(entry) => {
-                    if entry.waiter_generation == Some(entry.generation)
-                        || entry.active_handle.is_some()
-                    {
-                        return;
-                    }
-                    entry.generation = entry.generation.wrapping_add(1);
-                    let my_gen = entry.generation;
-                    let handle = Arc::new(entry.gate.request_yield());
-                    entry.waiter_generation = Some(my_gen);
-                    entry.active_handle = Some(Arc::clone(&handle));
-                    Some((my_gen, handle))
-                }
-                None => None,
-            }
-        };
-        let Some((my_gen, handle)) = accepted else {
-            Self::emit_yielded(Some(&sink), request_id, "unsupported", None, None);
+        if cmd.stamp.worker_incarnation > 0
+            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
+        {
+            return;
+        }
+        let Some(gate) = self.gate_for(&cmd.request_id) else {
+            Self::emit_frame(
+                Some(&sink),
+                &Frame {
+                    event: Some(Event::AckNotYieldable),
+                    request_id: cmd.request_id,
+                    stamp: Some(cmd.stamp),
+                    lending_gpu: Some(cmd.lending_gpu),
+                    not_yieldable_reason: "no_active_yield_gate".into(),
+                    eta_ms: Some(0),
+                    hello: Self::worker_hello(&worker_state),
+                    ..Frame::default()
+                },
+            );
             return;
         };
-        let reg = Arc::clone(self);
         let _ = std::thread::Builder::new()
-            .name("cozy-yield-wait".into())
+            .name("cozy-suspend-gang".into())
             .spawn(move || {
-                let outcome = handle.wait_until_yielded();
-                let emit: Option<(&'static str, Option<u64>, Option<u64>)> = {
-                    let mut map = reg.entries.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = map.get_mut(&request_id) {
-                        if entry.waiter_generation == Some(my_gen) {
-                            entry.waiter_generation = None;
-                        }
-                        if entry.generation != my_gen {
-                            None
-                        } else {
-                            match outcome {
-                                strassen::yield_gate::YieldWaitOutcome::Yielded {
-                                    step_idx,
-                                    freed_vram_bytes,
-                                } => Some((
-                                    "yielded",
-                                    Some(step_idx as u64),
-                                    Some(freed_vram_bytes),
-                                )),
-                                strassen::yield_gate::YieldWaitOutcome::Completed => {
-                                    entry.active_handle = None;
-                                    Some(("completed", None, None))
-                                }
-                                strassen::yield_gate::YieldWaitOutcome::Cancelled => {
-                                    entry.active_handle = None;
-                                    Some(("cancelled", None, None))
-                                }
-                            }
-                        }
-                    } else {
-                        None
+                match gate.request_cross_process_suspend(cmd.stamp.pause_epoch, cmd.is_lender) {
+                    strassen::yield_gate::CrossProcessStopOutcome::Stopped { step_idx } => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::GangStepStopped),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                step_idx: Some(step_idx as u64),
+                                collectives_drained: true,
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
                     }
-                };
-                if let Some((status, step_idx, freed_bytes)) = emit {
-                    Self::emit_yielded(Some(&sink), request_id, status, step_idx, freed_bytes);
-                } else {
-                    handle.release_now();
+                    strassen::yield_gate::CrossProcessStopOutcome::NotYieldable {
+                        reason,
+                        eta_ms,
+                    } => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::AckNotYieldable),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                not_yieldable_reason: reason,
+                                eta_ms: Some(eta_ms),
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
+                    strassen::yield_gate::CrossProcessStopOutcome::Completed
+                    | strassen::yield_gate::CrossProcessStopOutcome::Cancelled => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::AckNotYieldable),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                not_yieldable_reason: "completed_or_cancelled".into(),
+                                eta_ms: Some(0),
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
                 }
             });
     }
 
-    pub(crate) fn resume(&self, request_id: &str) {
-        let handle = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get_mut(request_id) {
-                entry.generation = entry.generation.wrapping_add(1);
-                entry.waiter_generation = None;
-                entry.active_handle.take()
-            } else {
-                None
-            }
+    /// Step 3 (`cl-1445`): ONLY on `lending_gpu`, unmap VMM weights + trim scratch and emit
+    /// `Event::AckYielded` with a fresh post-reclaim free VRAM reading.
+    pub(crate) fn yield_lender_vram(
+        &self,
+        cmd: executor_api::YieldLenderVram,
+        worker_state: Arc<WorkerState>,
+        sink: Option<Arc<dyn FrameSink>>,
+    ) {
+        let Some(sink) = sink else {
+            return;
         };
-        if let Some(h) = handle {
-            h.release_now();
+        if cmd.stamp.worker_incarnation > 0
+            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
+        {
+            return;
+        }
+        let Some(gate) = self.gate_for(&cmd.request_id) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("cozy-yield-lender".into())
+            .spawn(move || {
+                match gate.trigger_cross_process_lender_yield(cmd.stamp.pause_epoch) {
+                    strassen::yield_gate::CrossProcessYieldOutcome::Yielded {
+                        step_idx,
+                        freed_vram_bytes,
+                    } => {
+                        let post_reclaim_free_bytes = worker_state
+                            .vram_authority()
+                            .device(0)
+                            .map_or(0, |ctx| ctx.snapshot().accounted_free_vram_bytes);
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::AckYielded),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                step_idx: Some(step_idx as u64),
+                                freed_vram_bytes: Some(freed_vram_bytes),
+                                post_reclaim_free_bytes: Some(post_reclaim_free_bytes),
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
+                    strassen::yield_gate::CrossProcessYieldOutcome::Failed { error } => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::AckNotYieldable),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                not_yieldable_reason: error,
+                                eta_ms: Some(1_000),
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
+                    strassen::yield_gate::CrossProcessYieldOutcome::Cancelled => {}
+                }
+            });
+    }
+
+    /// Step 6 (`cl-1445`): ONLY on `lending_gpu`, remap VMM weights and emit
+    /// `Event::LenderRestored` (handling restore failure cleanly so no peer rank advances alone).
+    pub(crate) fn restore_lender(
+        &self,
+        cmd: executor_api::RestoreLender,
+        worker_state: Arc<WorkerState>,
+        sink: Option<Arc<dyn FrameSink>>,
+    ) {
+        let Some(sink) = sink else {
+            return;
+        };
+        if cmd.stamp.worker_incarnation > 0
+            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
+        {
+            return;
+        }
+        if cmd.host_ram_credit_bytes > 0 {
+            worker_state.set_host_ram_credit_bytes(cmd.host_ram_credit_bytes);
+        }
+        let Some(gate) = self.gate_for(&cmd.request_id) else {
+            Self::emit_frame(
+                Some(&sink),
+                &Frame {
+                    event: Some(Event::LenderRestored),
+                    request_id: cmd.request_id,
+                    stamp: Some(cmd.stamp),
+                    lending_gpu: Some(cmd.lending_gpu),
+                    restore_ok: Some(false),
+                    registration_valid: Some(false),
+                    detail: "no_active_yield_gate".into(),
+                    hello: Self::worker_hello(&worker_state),
+                    ..Frame::default()
+                },
+            );
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("cozy-restore-lender".into())
+            .spawn(move || {
+                match gate.trigger_cross_process_lender_restore(cmd.stamp.pause_epoch) {
+                    strassen::yield_gate::CrossProcessRestoreOutcome::Restored => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::LenderRestored),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                restore_ok: Some(true),
+                                registration_valid: Some(true),
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
+                    strassen::yield_gate::CrossProcessRestoreOutcome::Failed { error } => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::LenderRestored),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                restore_ok: Some(false),
+                                registration_valid: Some(false),
+                                detail: error,
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
+                    strassen::yield_gate::CrossProcessRestoreOutcome::Cancelled => {
+                        Self::emit_frame(
+                            Some(&sink),
+                            &Frame {
+                                event: Some(Event::LenderRestored),
+                                request_id: cmd.request_id,
+                                stamp: Some(cmd.stamp),
+                                lending_gpu: Some(cmd.lending_gpu),
+                                restore_ok: Some(false),
+                                registration_valid: Some(false),
+                                detail: "cancelled".into(),
+                                hello: Self::worker_hello(&worker_state),
+                                ..Frame::default()
+                            },
+                        );
+                    }
+                }
+            });
+    }
+
+    /// Step 7 (`cl-1445`): commit `ResumeGang` for `pause_epoch`, wake the worker at
+    /// `step_idx + 1`, and emit `Event::GangResumed`.
+    pub(crate) fn resume_gang(
+        &self,
+        cmd: executor_api::ResumeGang,
+        worker_state: Arc<WorkerState>,
+        sink: Option<Arc<dyn FrameSink>>,
+    ) {
+        if cmd.stamp.worker_incarnation > 0
+            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
+        {
+            return;
+        }
+        if let Some(gate) = self.gate_for(&cmd.request_id) {
+            if gate.commit_cross_process_resume(cmd.stamp.pause_epoch) {
+                Self::emit_frame(
+                    sink.as_ref(),
+                    &Frame {
+                        event: Some(Event::GangResumed),
+                        request_id: cmd.request_id,
+                        stamp: Some(cmd.stamp),
+                        step_idx: Some(cmd.step_idx),
+                        hello: Self::worker_hello(&worker_state),
+                        ..Frame::default()
+                    },
+                );
+            }
         }
     }
 
     pub(crate) fn cancel(&self, request_id: &str) {
-        let (gate, handle) = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get_mut(request_id) {
-                entry.generation = entry.generation.wrapping_add(1);
-                entry.waiter_generation = None;
-                (Some(Arc::clone(&entry.gate)), entry.active_handle.take())
-            } else {
-                (None, None)
-            }
-        };
-        if let Some(gate) = gate {
+        if let Some(gate) = self.gate_for(request_id) {
             gate.cancel();
-        }
-        if let Some(h) = handle {
-            h.release_now();
         }
     }
 
@@ -10689,9 +10300,6 @@ impl ActiveYieldRegistry {
         };
         for entry in drained {
             entry.gate.cancel();
-            if let Some(h) = entry.active_handle {
-                h.release_now();
-            }
         }
     }
 }
@@ -10731,9 +10339,10 @@ impl Drop for ActiveYieldGuard {
 }
 
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
-/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`, `Command::Yield`,
-/// `Command::Resume`, and `Command::ExternalGpus` out-of-band and wakes `lane_scheduler` on
-/// cancel/EOF/IO-error so blocked lanes unwind immediately.
+/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`,
+/// `Command::AbortNcclComm`, and the 8-step Option B gang preemption commands (`SuspendGang`,
+/// `YieldLenderVram`, `RestoreLender`, `ResumeGang`) out-of-band so active invokes never block
+/// control frames (`cl-1444`, `cl-1445`).
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
@@ -10753,8 +10362,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
     let prewarm_coord = session.prewarm_coordinator();
-    let lane_scheduler = session.lane_scheduler();
-    let reader_node_state = session.node_state();
+    let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
@@ -10764,7 +10372,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                     Ok(None) => {
                         cancel_all_active(&cancel_reg);
                         yield_reg.cancel_all();
-                        lane_scheduler.notify_all();
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::Eof);
                         break;
@@ -10782,40 +10389,71 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 mark_cancelled(&cancel_reg, &cancel.request_id);
                                 prewarm_coord.clear_handover_for_request(&cancel.request_id);
                                 yield_reg.cancel(&cancel.request_id);
-                                reader_node_state
+                                reader_worker_state
                                     .pre_encode_cache()
                                     .cancel_request(&cancel.request_id);
-                                lane_scheduler.notify_all();
-                                // Send cleanup-only message so the main thread drops any queued
-                                // preparation without re-inserting a stale flag after `on_invoke`
-                                // has already observed cancellation and cleared the registry entry.
                                 if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                                     break;
                                 }
                             }
                             Ok(Command::Prewarm(prewarm)) => {
-                                // Execute out-of-band immediately while active Model A is denoising
-                                // so background CPU weight pre-packing + secondary-stream H2D
-                                // overlap without waiting for `on_invoke` to return — unless poisoned!
-                                if !reader_node_state.is_process_cuda_poisoned() {
+                                if !reader_worker_state.is_process_cuda_poisoned() {
                                     prewarm_coord.submit(*prewarm);
                                 }
                             }
-                            Ok(Command::Yield(yield_cmd)) => {
-                                if yield_sink.is_some() {
-                                    yield_reg.request_yield(
-                                        yield_cmd.request_id,
-                                        yield_sink.clone(),
-                                    );
+                            Ok(Command::AbortNcclComm(abort)) => {
+                                if abort.worker_incarnation == 0
+                                    || abort.worker_incarnation
+                                        == reader_worker_state.worker_incarnation()
+                                {
+                                    let _ = reader_worker_state
+                                        .abort_nccl_comm(abort.comm_generation, &abort.reason);
+                                    if let Some(ref sink) = yield_sink {
+                                        let frame = Frame {
+                                            event: Some(Event::NcclCommAborted),
+                                            comm_generation: abort.comm_generation,
+                                            gang_gpus: abort.gang_gpus,
+                                            hello: executor_api::Hello {
+                                                gpu_uuid: reader_worker_state.gpu_uuid().0,
+                                                worker_incarnation: reader_worker_state
+                                                    .worker_incarnation(),
+                                                ..executor_api::Hello::default()
+                                            },
+                                            ..Frame::default()
+                                        };
+                                        if let Ok(val) = serde_json::to_value(&frame) {
+                                            let _ = sink.send_frame(&val);
+                                        }
+                                    }
                                 }
                             }
-                            Ok(Command::Resume(resume_cmd)) => {
-                                yield_reg.resume(&resume_cmd.request_id);
+                            Ok(Command::SuspendGang(cmd)) => {
+                                yield_reg.suspend_gang(
+                                    cmd,
+                                    Arc::clone(&reader_worker_state),
+                                    yield_sink.clone(),
+                                );
                             }
-                            Ok(Command::ExternalGpus(ext)) => {
-                                reader_node_state
-                                    .te_placement_router()
-                                    .set_external_busy_gpus(&ext.busy_devices);
+                            Ok(Command::YieldLenderVram(cmd)) => {
+                                yield_reg.yield_lender_vram(
+                                    cmd,
+                                    Arc::clone(&reader_worker_state),
+                                    yield_sink.clone(),
+                                );
+                            }
+                            Ok(Command::RestoreLender(cmd)) => {
+                                yield_reg.restore_lender(
+                                    cmd,
+                                    Arc::clone(&reader_worker_state),
+                                    yield_sink.clone(),
+                                );
+                            }
+                            Ok(Command::ResumeGang(cmd)) => {
+                                yield_reg.resume_gang(
+                                    cmd,
+                                    Arc::clone(&reader_worker_state),
+                                    yield_sink.clone(),
+                                );
                             }
                             Ok(cmd) => {
                                 match &cmd {
@@ -10845,7 +10483,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                     Err(err) => {
                         cancel_all_active(&cancel_reg);
                         yield_reg.cancel_all();
-                        lane_scheduler.notify_all();
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::IoError(err));
                         break;
@@ -10895,19 +10532,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     }
     demux.close();
     drop(rx);
-    // RB-5: emit an explicit lane-quiescence acknowledgement on multi-lane daemon worker streams
-    // AFTER any active `handle_command_with_writer` / `on_invoke_inner` has returned and dropped
-    // its `GpuLaneScheduler` execution lease (`_lane_guard`), so Engine never releases a GPU
-    // permit while a zombie decode/GEMM is still executing on this lane.
-    if result.is_ok() && !session.owns_node_state && !session.is_cuda_poisoned() {
-        let quiesced = Frame {
-            event: Some(executor_api::Event::Quiesced),
-            quiescent: true,
-            ..Frame::default()
-        };
-        let _ = write_frame(&mut *writer, &quiesced);
-        let _ = writer.flush();
-    }
     if result.is_ok() && !session.is_cuda_poisoned() {
         let _ = reader_handle.join();
     }
@@ -10967,8 +10591,7 @@ pub fn serve_ipc_stream(stream: LocalStream, config: ServerConfig) -> Result<()>
 }
 
 /// Serve `executor-api` commands over `stream` using a caller-constructed [`ExecutorSession`]
-/// (used by [`crate::node_daemon::NodeDaemon`] and `Command::OpenLane` to share one
-/// [`NodeDaemonState`] across all concurrent GPU lanes).
+/// bound to an Option B [`WorkerState`].
 pub fn serve_ipc_stream_with_session(
     stream: LocalStream,
     mut session: ExecutorSession,
@@ -11784,6 +11407,15 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         }))
     }
 
@@ -12334,6 +11966,15 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         }))
     }
 
@@ -14214,6 +13855,15 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14422,25 +14072,13 @@ mod tests {
         session.poison_cuda_context(reason);
         assert!(session.is_cuda_poisoned());
 
-        // Sibling lane sharing the same `NodeDaemonState` also observes the process-wide poison!
-        let mut sibling = ExecutorSession::new_in_daemon(
+        // Sibling session sharing the same `WorkerState` also observes the process-wide poison!
+        let mut sibling = ExecutorSession::with_worker_state(
             ServerConfig::default(),
-            session.node_state(),
-            2,
+            session.worker_state(),
             Some("cuda:1".into()),
         );
         assert!(sibling.is_cuda_poisoned());
-        let open_lane_reply = sibling
-            .handle_command(Command::OpenLane(executor_api::OpenLane {
-                lane_id: "lane-1".into(),
-                devices: "1".into(),
-                socket: PathBuf::from("/tmp/nonexistent.sock"),
-            }))
-            .expect("open_lane reply");
-        assert!(!open_lane_reply.ok);
-        assert!(!open_lane_reply.quiescent);
-        assert_eq!(open_lane_reply.code, CUDA_CONTEXT_POISONED_CODE);
-        assert!(open_lane_reply.poisoned.contains(reason));
 
         // `Start` and `Load` must also refuse immediately on a poisoned session.
         let start_reply = sibling
@@ -14713,6 +14351,15 @@ mod tests {
                 store: None,
                 target_devices: Vec::new(),
                 project_scope: None,
+                job_id: None,
+                attempt_id: None,
+                scope_id: None,
+                worker_incarnation: 0,
+                gpus: Vec::new(),
+                group_generation: 0,
+                vram_budget: None,
+                host_ram_credit_bytes: 0,
+                nccl_bootstrap: None,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -14943,54 +14590,6 @@ mod tests {
         // 1.5 GiB small model gets capped 512 MiB safety -> 2.0 GiB required.
         let small_req = required_vram_headroom_bytes(1536 * mib, 1200 * mib, false, 80 * gib);
         assert_eq!(small_req, 2 * gib);
-
-        // Single-GPU BiRefNet on 80 GiB GPU holding 34 GiB warm TE (45 GiB free) preserves warm TE!
-        assert!(can_preserve_opportunistic_te_for_invoke(
-            false,
-            512 * mib,
-            450 * mib,
-            false,
-            Some(45 * gib),
-            80 * gib,
-        ));
-
-        // Single-GPU 50 GiB DiT with only 45 GiB free must eagerly reclaim the 34 GiB warm TE.
-        assert!(!can_preserve_opportunistic_te_for_invoke(
-            false,
-            50 * gib,
-            42 * gib,
-            false,
-            Some(45 * gib),
-            80 * gib,
-        ));
-
-        // Multi-GPU gang ALWAYS eagerly reclaims regardless of free VRAM.
-        assert!(!can_preserve_opportunistic_te_for_invoke(
-            true,
-            512 * mib,
-            450 * mib,
-            false,
-            Some(45 * gib),
-            80 * gib,
-        ));
-
-        // Unknown live free VRAM or unknown cold model footprint conservatively reclaims.
-        assert!(!can_preserve_opportunistic_te_for_invoke(
-            false,
-            512 * mib,
-            450 * mib,
-            false,
-            None,
-            80 * gib,
-        ));
-        assert!(!can_preserve_opportunistic_te_for_invoke(
-            false,
-            0,
-            0,
-            false,
-            Some(45 * gib),
-            80 * gib,
-        ));
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -15398,6 +14997,15 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         };
 
         // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
@@ -15706,6 +15314,15 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -16036,6 +15653,15 @@ mod tests {
             store: Some(dir.path().to_path_buf()),
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         };
 
         // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
@@ -16275,75 +15901,6 @@ mod tests {
         assert!(registry.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn snapshot_resident_models_tracks_cozy_llama_sidecar_warm_host_and_evicted_states() {
-        use crate::te_placement::TeModelKey;
-        use crate::gpu_residency::LlmSidecarResidency;
-
-        let mut session = ExecutorSession::new(ServerConfig {
-            ..ServerConfig::default()
-        });
-        assert!(session.handle_command(sample_start_command()).unwrap().ok);
-
-        let digest = "sha256:qwen4sidecar0000000000000000000000000000000000000000000000000000";
-        let gpu1 = session
-            .vram_authority()
-            .get_or_create_device(1, 80 * 1024 * 1024 * 1024);
-        let router = session.node_state().te_placement_router();
-        router.register_gpu_ordinals(&[0, 1]);
-        router.record_warm_te(
-            1,
-            TeModelKey {
-                snapshot: Some(PathBuf::from(digest)),
-                component: Some("text_encoder".into()),
-                weights_fingerprint: None,
-                construction: "qwen4-te".into(),
-            },
-            34 * 1024 * 1024 * 1024,
-        );
-        gpu1.update_llm_residency(LlmSidecarResidency {
-            vram_bytes: 34 * 1024 * 1024 * 1024,
-            host_ram_bytes: 34 * 1024 * 1024 * 1024,
-            active_allocations: 1,
-            loaded_constructions: 1,
-            in_flight: false,
-            source: LlmMemorySource::RpcSnapshot,
-        });
-
-        let warm_snap = session.snapshot_resident_models();
-        let entry = warm_snap
-            .iter()
-            .find(|r| r.gpu == 1 && r.checkpoints == vec![digest.to_owned()])
-            .expect("warm sidecar checkpoint reported on GPU 1");
-        assert_eq!(entry.tier, ResidencyTier::Gpu);
-
-        // After `ReclaimIdleLlmSidecar` demotes sidecar VRAM -> Host RAM (`vram_bytes = 0`, `host_ram_bytes > 0`):
-        gpu1.update_llm_residency(LlmSidecarResidency {
-            vram_bytes: 0,
-            host_ram_bytes: 34 * 1024 * 1024 * 1024,
-            active_allocations: 0,
-            loaded_constructions: 0,
-            in_flight: false,
-            source: LlmMemorySource::RpcSnapshot,
-        });
-        let ram_snap = session.snapshot_resident_models();
-        let entry = ram_snap
-            .iter()
-            .find(|r| r.gpu == 1 && r.checkpoints == vec![digest.to_owned()])
-            .expect("demoted sidecar checkpoint downgraded to Ram");
-        assert_eq!(entry.tier, ResidencyTier::Ram);
-
-        // After full eviction / `clear_warm_tes`: completely absent from snapshot.
-        router.clear_warm_tes(1);
-        let evicted_snap = session.snapshot_resident_models();
-        assert!(
-            !evicted_snap
-                .iter()
-                .any(|r| r.checkpoints.iter().any(|c| c == digest)),
-            "evicted sidecar checkpoint must vanish from resident_models"
-        );
-    }
-
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn on_map_ram_does_not_resurrect_host_ram_when_budget_evicts_to_cold() {
@@ -16431,21 +15988,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("fibo2-drop.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
-        let node_state = NodeDaemonState::new(&[0]);
+        let worker_state = WorkerState::new(&[0]);
         let cfg = ServerConfig::default();
-        let lane_a_id = node_state.allocate_lane_id();
-        let lane_b_id = node_state.allocate_lane_id();
 
-        let mut lane_a = ExecutorSession::new_in_daemon(
+        let mut lane_a = ExecutorSession::with_worker_state(
             cfg.clone(),
-            Arc::clone(&node_state),
-            lane_a_id,
+            Arc::clone(&worker_state),
             Some("cuda:0".into()),
         );
-        let mut lane_b = ExecutorSession::new_in_daemon(
+        let mut lane_b = ExecutorSession::with_worker_state(
             cfg,
-            Arc::clone(&node_state),
-            lane_b_id,
+            Arc::clone(&worker_state),
             Some("cuda:0".into()),
         );
         assert!(lane_a.handle_command(sample_start_command()).unwrap().ok);
@@ -16486,7 +16039,7 @@ mod tests {
                 .ok
         );
 
-        let gpu0 = node_state
+        let gpu0 = worker_state
             .vram_authority()
             .get_or_create_device(0, 24 * 1024 * 1024 * 1024);
         gpu0.set_model_residency(
@@ -16507,8 +16060,6 @@ mod tests {
         );
         assert_eq!(gpu0.snapshot().gpu_model_count, 2);
 
-        // Dropping lane_a removes ONLY its own construction from `vram_authority`; sibling lane_b
-        // stays registered (`gpu_model_count == 1`).
         drop(lane_a);
         assert!(gpu0.model("fibo-2-c").is_none());
         assert_eq!(gpu0.snapshot().gpu_model_count, 1);
@@ -16517,12 +16068,9 @@ mod tests {
             Some(ModelResidencyTier::Gpu)
         );
 
-        // Dropping the last active lane drops `gpu_model_count` to 0 so `shared_flux2_vae` +
-        // `reclaim_gpu_idle` + idle sidecar reclaim run instead of being skipped!
         drop(lane_b);
         assert!(gpu0.model("qwen-img-c").is_none());
         assert_eq!(gpu0.snapshot().gpu_model_count, 0);
-        assert!(node_state.is_gpu_quiescent_across_lanes(0, None));
     }
 
     #[test]
@@ -16530,14 +16078,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("fibo2-map-ram.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
-        let node_state = NodeDaemonState::new(&[0]);
+        let worker_state = WorkerState::new(&[0]);
         let cfg = ServerConfig::default();
-        let lane_id = node_state.allocate_lane_id();
 
-        let mut lane = ExecutorSession::new_in_daemon(
+        let mut lane = ExecutorSession::with_worker_state(
             cfg,
-            Arc::clone(&node_state),
-            lane_id,
+            Arc::clone(&worker_state),
             Some("cuda:0".into()),
         );
         assert!(lane.handle_command(sample_start_command()).unwrap().ok);
@@ -16558,7 +16104,7 @@ mod tests {
             .ok
         );
 
-        let gpu0 = node_state
+        let gpu0 = worker_state
             .vram_authority()
             .get_or_create_device(0, 24 * 1024 * 1024 * 1024);
         gpu0.set_model_residency(
@@ -16585,14 +16131,13 @@ mod tests {
             "Map(Level::Ram) must bring vram_authority gpu_model_count to 0 so VAE/sidecar/GPU reclaim run"
         );
 
-        // On daemon shutdown, `shutdown_all_llm_clients` disarms every GPU's shared sidecar cache.
-        let dev0_llm = node_state.llm_client_for_gpu(0);
+        let dev0_llm = worker_state.llm_client_for_gpu(0);
         *dev0_llm.shared_daemon.lock().unwrap() = Some((
             dir.path().join("cozy-llama-gpu0.ipc"),
             std::process::id(),
         ));
         assert!(dev0_llm.shared_daemon_target().is_some());
-        node_state.shutdown_all_llm_clients();
+        worker_state.shutdown_all_llm_clients();
         assert!(
             dev0_llm.shared_daemon_target().is_none(),
             "shutdown_all_llm_clients must disarm and tear down remembered shared sidecars"
@@ -16914,29 +16459,21 @@ mod tests {
         )
         .expect("write interface");
 
-        // 1. Isolated worker advertises `cozy-wasm-gpu-worker/...`, `multi_lane == 0`, refuses
-        //    `OpenLane`, and requires `wasm_module` in `Start`.
+        // 1. Isolated worker advertises `cozy-wasm-gpu-worker/...`, `option_b_worker == 0`,
+        //    and requires `wasm_module` in `Start`.
         let mut isolated = ExecutorSession::new(ServerConfig {
             isolated_custom_gpu_kernel_worker: true,
-            disable_multi_lane: true,
             ..ServerConfig::default()
         });
         let hello = isolated.on_hello();
         assert!(hello.ok);
-        assert_eq!(hello.hello.multi_lane, 0);
+        assert_eq!(hello.hello.option_b_worker, 0);
         assert!(
             hello
                 .hello
                 .runtime_version
                 .starts_with("cozy-wasm-gpu-worker/")
         );
-        let open_lane = isolated.on_open_lane(executor_api::OpenLane {
-            socket: dir.path().join("lane.sock"),
-            lane_id: "lane-0".into(),
-            devices: "cuda:0".into(),
-        });
-        assert!(!open_lane.ok);
-        assert_eq!(open_lane.code, "unsupported");
         let start_no_wasm = isolated.on_start(executor_api::Start {
             devices: "cuda:0".into(),
             application: "acme:custom_kernel_pkg".into(),
@@ -17104,52 +16641,6 @@ mod tests {
             ModelFamily::Flux3Klein,
         ] {
             assert!(family_supports_host_ram_demotion(fam));
-        }
-
-        // Verify WarmCacheDemoter drops non-VMM utility runners to Cold (is_host_ram_resident == false)
-        // and updates NodeDaemonState's `vram_authority` to `ModelResidencyTier::Cold`.
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        {
-            use crate::warm_cache::WarmRunnerKey;
-
-            let authority = Arc::new(GpuMemoryAuthority::new());
-            let node = NodeDaemonState::with_authority(Arc::clone(&authority), &[0]);
-            let gpu0 = authority.get_or_create_device(0, 32 * 1024 * 1024 * 1024);
-            let warm_runner = Arc::new(ConstructionWarmCache::new());
-            let key = WarmRunnerKey::new(
-                ModelFamily::BiRefNet,
-                0,
-                "birefnet-sha",
-                "",
-                strassen::adapter::QuantPolicy::force_bf16(),
-            );
-            warm_runner.insert(key, ());
-            gpu0.set_model_residency(
-                "birefnet",
-                ModelResidencyTier::Gpu,
-                512 * 1024 * 1024,
-                768 * 1024 * 1024,
-                512 * 1024 * 1024,
-                1,
-            );
-            node.register_demotable_model(
-                1,
-                Arc::new(WarmCacheDemoter {
-                    construction: "birefnet".into(),
-                    family: ModelFamily::BiRefNet,
-                    warm_runner: Arc::downgrade(&warm_runner),
-                    fallback_gpu_id: 0,
-                    estimated_vram_bytes: 512 * 1024 * 1024,
-                }),
-            );
-
-            let freed = node.demote_sibling_model_on_gpu(0, "birefnet", 2);
-            assert_eq!(freed, Some(512 * 1024 * 1024));
-            assert_eq!(warm_runner.residency(), None);
-            let rec = gpu0.model("birefnet").expect("tracked in authority");
-            assert_eq!(rec.residency, ModelResidencyTier::Cold);
-            assert_eq!(rec.weight_vram_bytes, 0);
-            assert_eq!(rec.host_ram_bytes, 0);
         }
     }
 
@@ -18047,22 +17538,19 @@ mod tests {
 
     #[test]
     fn forget_project_on_control_session_evicts_sibling_lane_prepared_requests() {
-        let node_state = crate::node_daemon::NodeDaemonState::new(&[0, 1]);
-        let mut control = ExecutorSession::new_in_daemon(
+        let worker_state = WorkerState::new(&[0, 1]);
+        let mut control = ExecutorSession::with_worker_state(
             ServerConfig::default(),
-            Arc::clone(&node_state),
-            0,
+            Arc::clone(&worker_state),
             None,
         );
-        let child_lane_id = node_state.allocate_lane_id();
-        let child_lane = ExecutorSession::new_in_daemon(
+        let child_lane = ExecutorSession::with_worker_state(
             ServerConfig::default(),
-            Arc::clone(&node_state),
-            child_lane_id,
+            Arc::clone(&worker_state),
             Some("cuda:0".into()),
         );
-        // Simulate two prepared requests queued on the idle child lane: one for `proj-secret`
-        // and one for `proj-keep`.
+        // Simulate two prepared requests queued on a session sharing `WorkerState`: one for
+        // `proj-secret` and one for `proj-keep`.
         {
             let mut prep = child_lane.prepared.lock().unwrap();
             prep.project_scopes
@@ -18094,8 +17582,8 @@ mod tests {
                 },
             );
         }
-        node_state.record_project_scope("proj-secret");
-        node_state.record_project_scope("proj-keep");
+        worker_state.record_project_scope("proj-secret");
+        worker_state.record_project_scope("proj-keep");
 
         // Sending ForgetProject on the daemon CONTROL session must evict the child lane's
         // `proj-secret` prepared state while preserving `proj-keep`.

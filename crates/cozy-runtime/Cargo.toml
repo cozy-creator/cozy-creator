@@ -64,6 +64,7 @@ metal = [
 [dependencies]
 api = { workspace = true, default-features = false }
 anima = { path = "../models/anima" }
+base64.workspace = true
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true
 cozy-plugin-spec.workspace = true

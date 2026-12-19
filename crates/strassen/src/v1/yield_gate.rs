@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -26,7 +27,7 @@ use std::time::Duration;
 use crate::{Error, Result};
 
 /// Outcome of waiting for a running Strassen pipeline to suspend at a step boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YieldWaitOutcome {
     /// Worker completed `on_suspend` after `step_idx` and is now paused with `freed_vram_bytes`
     /// reclaimed until every live [`YieldHandle`] is released or dropped.
@@ -34,11 +35,63 @@ pub enum YieldWaitOutcome {
         step_idx: usize,
         freed_vram_bytes: u64,
     },
+    /// Worker is currently in a non-yieldable phase (`PeakDecode` / final step, `cl-1443`) and
+    /// immediately refused yielding with an estimated remaining duration `eta_ms`.
+    NotYieldable {
+        reason: String,
+        eta_ms: u64,
+    },
     /// Worker finished or exited its denoising loop before reaching another yieldable step
     /// boundary (e.g. it was already on its final step), so the GPU is releasing naturally.
     Completed,
     /// The yield gate or underlying run was cancelled before yielding.
     Cancelled,
+}
+
+/// Outcome of waiting for Step 2 (`GangStepStopped`) in the Option B 8-step cross-process
+/// gang preemption handshake (`cl-1445`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossProcessStopOutcome {
+    Stopped { step_idx: usize },
+    NotYieldable { reason: String, eta_ms: u64 },
+    Completed,
+    Cancelled,
+}
+
+/// Outcome of Step 3 (`YieldLenderVram` -> `AckYielded`) on the lending rank (`cl-1445`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossProcessYieldOutcome {
+    Yielded { step_idx: usize, freed_vram_bytes: u64 },
+    Failed { error: String },
+    Cancelled,
+}
+
+/// Outcome of Step 6 (`RestoreLender` -> `LenderRestored`) on the lending rank (`cl-1445`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossProcessRestoreOutcome {
+    Restored,
+    Failed { error: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundOutcome {
+    Resumed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CrossProcessPhase {
+    Idle,
+    StopRequested { pause_epoch: u64, is_lender: bool },
+    StoppedAtStep { pause_epoch: u64, step_idx: usize, is_lender: bool },
+    YieldVramRequested { pause_epoch: u64, step_idx: usize },
+    Yielded { pause_epoch: u64, step_idx: usize, freed_vram_bytes: u64 },
+    YieldFailed { pause_epoch: u64, error: String },
+    RestoreRequested { pause_epoch: u64, step_idx: usize },
+    Restored { pause_epoch: u64, step_idx: usize },
+    RestoreFailed { pause_epoch: u64, error: String },
+    Resumed { pause_epoch: u64 },
 }
 
 /// Snapshot of [`StepYieldGate`] telemetry & coordination state.
@@ -72,6 +125,12 @@ struct YieldState {
     cancelled: bool,
     yield_count: u64,
     active_loops: usize,
+    /// Immediate non-yieldable phase declaration (`cl-1443`): when `Some((reason, eta_ms))`,
+    /// waiters immediately receive `NotYieldable` instead of blocking for a watchdog timeout.
+    not_yieldable: Option<(String, u64)>,
+    /// Optional single-rank flush target (`cl-1443`): when `Some(rank)`, only that rank unmaps
+    /// and remaps VRAM while peers stay 100% hot.
+    target_rank: Option<usize>,
     /// Multi-rank gang coordination fields (only used when `world_size > 1`, `xs-262`).
     gang_round: u64,
     gang_arrived: usize,
@@ -79,6 +138,11 @@ struct YieldState {
     gang_suspended: usize,
     gang_freed_bytes: u64,
     gang_resumed: usize,
+    /// Per-round committed outcomes (`cl-1443` / `cl-1445` P0 fix): separated from `active_loops`
+    /// drop state so a rank exiting normally after resume commit can never clobber peer wakeups.
+    committed_rounds: BTreeMap<u64, RoundOutcome>,
+    /// Cross-process 8-step gang preemption state (`cl-1445`, Option B per-GPU worker).
+    cross_process: CrossProcessPhase,
 }
 
 /// Lock-free-fast-path step-boundary yield gate coordinating Tier 2 `varena` VMM slab
@@ -130,12 +194,16 @@ impl StepYieldGate {
                 cancelled: false,
                 yield_count: 0,
                 active_loops: 0,
+                not_yieldable: None,
+                target_rank: None,
                 gang_round: 0,
                 gang_arrived: 0,
                 gang_should_yield: false,
                 gang_suspended: 0,
                 gang_freed_bytes: 0,
                 gang_resumed: 0,
+                committed_rounds: BTreeMap::new(),
+                cross_process: CrossProcessPhase::Idle,
             }),
             cv: Condvar::new(),
         }
@@ -173,6 +241,7 @@ impl StepYieldGate {
             state.gang_suspended = 0;
             state.gang_freed_bytes = 0;
             state.gang_resumed = 0;
+            state.committed_rounds.clear();
             if state.phase == WorkerPhase::Finished && !state.cancelled && state.active_loops == 0 {
                 state.phase = WorkerPhase::Running;
             }
@@ -183,6 +252,254 @@ impl StepYieldGate {
             gate: Arc::clone(self),
             prev_world_size,
         }
+    }
+
+    /// Configure single-rank flush target (`target_rank = Some(r)`) for in-process gang runs
+    /// (`cl-1443`): only rank `r` invokes `on_suspend` / `on_resume`; peer ranks keep all weights
+    /// warm in VRAM.
+    pub fn set_target_rank(&self, target_rank: Option<usize>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.target_rank = target_rank;
+    }
+
+    /// Declare that this pipeline has entered a non-yieldable phase (e.g. `StagePhase::PeakDecode`
+    /// or final step), immediately waking any waiting yield/suspend requester with `NotYieldable`
+    /// and `eta_ms` (`cl-1443`, zero 15s watchdog thrash).
+    pub fn mark_not_yieldable(&self, reason: impl Into<String>, eta_ms: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.not_yieldable = Some((reason.into(), eta_ms));
+        self.cv.notify_all();
+    }
+
+    /// Clear any active non-yieldable phase declaration when re-entering a yieldable denoise loop.
+    pub fn clear_not_yieldable(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.not_yieldable = None;
+    }
+
+    /// Option B cross-process Step 1 (`cl-1445`): ask this per-GPU worker to pause at its next
+    /// step boundary for `pause_epoch`, recording whether this GPU is the designated `lending_gpu`.
+    pub fn request_cross_process_suspend(
+        &self,
+        pause_epoch: u64,
+        is_lender: bool,
+    ) -> CrossProcessStopOutcome {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            return CrossProcessStopOutcome::Cancelled;
+        }
+        if let Some((ref reason, eta_ms)) = state.not_yieldable {
+            return CrossProcessStopOutcome::NotYieldable {
+                reason: reason.clone(),
+                eta_ms,
+            };
+        }
+        if state.phase == WorkerPhase::Finished {
+            return CrossProcessStopOutcome::Completed;
+        }
+        state.cross_process = CrossProcessPhase::StopRequested {
+            pause_epoch,
+            is_lender,
+        };
+        self.yield_requested.store(true, Ordering::Release);
+        self.cv.notify_all();
+
+        loop {
+            if state.cancelled {
+                return CrossProcessStopOutcome::Cancelled;
+            }
+            if let Some((reason, eta_ms)) = state.not_yieldable.clone() {
+                if matches!(
+                    state.cross_process,
+                    CrossProcessPhase::StopRequested {
+                        pause_epoch: ep,
+                        ..
+                    } if ep == pause_epoch
+                ) {
+                    state.cross_process = CrossProcessPhase::Idle;
+                    self.yield_requested
+                        .store(state.pending_requests > 0, Ordering::Release);
+                    return CrossProcessStopOutcome::NotYieldable { reason, eta_ms };
+                }
+            }
+            match &state.cross_process {
+                CrossProcessPhase::StoppedAtStep {
+                    pause_epoch: ep,
+                    step_idx,
+                    ..
+                } if *ep == pause_epoch => {
+                    return CrossProcessStopOutcome::Stopped {
+                        step_idx: *step_idx,
+                    };
+                }
+                CrossProcessPhase::Resumed { pause_epoch: ep } if *ep == pause_epoch => {
+                    return CrossProcessStopOutcome::Cancelled;
+                }
+                CrossProcessPhase::Idle => return CrossProcessStopOutcome::Cancelled,
+                _ if state.phase == WorkerPhase::Finished => {
+                    return CrossProcessStopOutcome::Completed;
+                }
+                _ => {
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    /// Option B cross-process Step 3 (`cl-1445`): ONLY on `lending_gpu`, after ALL ranks confirmed
+    /// the exact same `step_idx`, trigger `on_suspend` (VMM unmap + scratch trim) and wait for its
+    /// reclaimed byte count.
+    pub fn trigger_cross_process_lender_yield(
+        &self,
+        pause_epoch: u64,
+    ) -> CrossProcessYieldOutcome {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            return CrossProcessYieldOutcome::Cancelled;
+        }
+        match state.cross_process {
+            CrossProcessPhase::StoppedAtStep {
+                pause_epoch: ep,
+                step_idx,
+                is_lender: true,
+            } if ep == pause_epoch => {
+                state.cross_process = CrossProcessPhase::YieldVramRequested {
+                    pause_epoch,
+                    step_idx,
+                };
+                self.cv.notify_all();
+            }
+            CrossProcessPhase::Yielded {
+                pause_epoch: ep,
+                step_idx,
+                freed_vram_bytes,
+            } if ep == pause_epoch => {
+                return CrossProcessYieldOutcome::Yielded {
+                    step_idx,
+                    freed_vram_bytes,
+                };
+            }
+            _ => return CrossProcessYieldOutcome::Cancelled,
+        }
+        loop {
+            if state.cancelled {
+                return CrossProcessYieldOutcome::Cancelled;
+            }
+            match &state.cross_process {
+                CrossProcessPhase::Yielded {
+                    pause_epoch: ep,
+                    step_idx,
+                    freed_vram_bytes,
+                } if *ep == pause_epoch => {
+                    return CrossProcessYieldOutcome::Yielded {
+                        step_idx: *step_idx,
+                        freed_vram_bytes: *freed_vram_bytes,
+                    };
+                }
+                CrossProcessPhase::YieldFailed {
+                    pause_epoch: ep,
+                    error,
+                } if *ep == pause_epoch => {
+                    return CrossProcessYieldOutcome::Failed {
+                        error: error.clone(),
+                    };
+                }
+                CrossProcessPhase::Idle | CrossProcessPhase::Resumed { .. } => {
+                    return CrossProcessYieldOutcome::Cancelled;
+                }
+                _ if state.phase == WorkerPhase::Finished => {
+                    return CrossProcessYieldOutcome::Cancelled;
+                }
+                _ => {
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    /// Option B cross-process Step 6 (`cl-1445`): ONLY on `lending_gpu`, after interactive borrower
+    /// drains, trigger `on_resume` (VMM remap) and wait for restoration confirmation BEFORE any
+    /// peer rank receives `ResumeGang`.
+    pub fn trigger_cross_process_lender_restore(
+        &self,
+        pause_epoch: u64,
+    ) -> CrossProcessRestoreOutcome {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            return CrossProcessRestoreOutcome::Cancelled;
+        }
+        match state.cross_process {
+            CrossProcessPhase::Yielded {
+                pause_epoch: ep,
+                step_idx,
+                ..
+            } if ep == pause_epoch => {
+                state.cross_process = CrossProcessPhase::RestoreRequested {
+                    pause_epoch,
+                    step_idx,
+                };
+                self.cv.notify_all();
+            }
+            CrossProcessPhase::Restored {
+                pause_epoch: ep, ..
+            } if ep == pause_epoch => {
+                return CrossProcessRestoreOutcome::Restored;
+            }
+            _ => return CrossProcessRestoreOutcome::Cancelled,
+        }
+        loop {
+            if state.cancelled {
+                return CrossProcessRestoreOutcome::Cancelled;
+            }
+            match &state.cross_process {
+                CrossProcessPhase::Restored {
+                    pause_epoch: ep, ..
+                } if *ep == pause_epoch => {
+                    return CrossProcessRestoreOutcome::Restored;
+                }
+                CrossProcessPhase::RestoreFailed {
+                    pause_epoch: ep,
+                    error,
+                } if *ep == pause_epoch => {
+                    return CrossProcessRestoreOutcome::Failed {
+                        error: error.clone(),
+                    };
+                }
+                CrossProcessPhase::Idle | CrossProcessPhase::Resumed { .. } => {
+                    return CrossProcessRestoreOutcome::Cancelled;
+                }
+                _ if state.phase == WorkerPhase::Finished => {
+                    return CrossProcessRestoreOutcome::Cancelled;
+                }
+                _ => {
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    /// Option B cross-process Step 7 (`cl-1445`): commit `ResumeGang` for `pause_epoch` and wake
+    /// the paused worker to continue at `step_idx + 1`. Stale `pause_epoch` values are ignored.
+    pub fn commit_cross_process_resume(&self, pause_epoch: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_epoch = match state.cross_process {
+            CrossProcessPhase::StopRequested { pause_epoch: ep, .. }
+            | CrossProcessPhase::StoppedAtStep { pause_epoch: ep, .. }
+            | CrossProcessPhase::Yielded { pause_epoch: ep, .. }
+            | CrossProcessPhase::Restored { pause_epoch: ep, .. } => ep == pause_epoch,
+            _ => false,
+        };
+        if !matches_epoch {
+            return false;
+        }
+        state.cross_process = CrossProcessPhase::Resumed { pause_epoch };
+        state
+            .committed_rounds
+            .insert(pause_epoch, RoundOutcome::Resumed);
+        self.yield_requested
+            .store(state.pending_requests > 0, Ordering::Release);
+        self.cv.notify_all();
+        true
     }
 
     /// Lock-free check (`1` atomic load) whether any interactive requester is asking to yield.
@@ -206,6 +523,9 @@ impl StepYieldGate {
     pub fn reset(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = false;
+        state.not_yieldable = None;
+        state.committed_rounds.clear();
+        state.cross_process = CrossProcessPhase::Idle;
         if state.phase == WorkerPhase::Finished && state.active_loops == 0 {
             state.phase = WorkerPhase::Running;
         }
@@ -345,21 +665,48 @@ impl StepYieldGate {
             return Err(Error::Cancelled);
         }
 
-        {
+        let cross_process_request = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.cancelled {
                 return Err(Error::Cancelled);
             }
-            if state.pending_requests == 0 {
+            if let CrossProcessPhase::StopRequested {
+                pause_epoch,
+                is_lender,
+            } = state.cross_process
+            {
+                state.cross_process = CrossProcessPhase::StoppedAtStep {
+                    pause_epoch,
+                    step_idx,
+                    is_lender,
+                };
+                state.phase = WorkerPhase::Suspending;
+                self.cv.notify_all();
+                Some((pause_epoch, is_lender))
+            } else if state.pending_requests == 0 {
                 self.yield_requested.store(false, Ordering::Release);
                 return Ok(false);
+            } else {
+                state.phase = WorkerPhase::Suspending;
+                None
             }
-            state.phase = WorkerPhase::Suspending;
+        };
+
+        if let Some((pause_epoch, _is_lender)) = cross_process_request {
+            return self.drive_cross_process_step_pause(
+                pause_epoch,
+                step_idx,
+                cancel,
+                ctx,
+                on_suspend,
+                on_resume,
+            );
         }
 
         // Guard against panics or errors inside `on_suspend` so waiters never hang.
         let mut suspend_guard = PhaseResetOnUnwind {
             gate: self,
+            round: None,
             armed: true,
         };
         let freed_vram_bytes = on_suspend(ctx)?;
@@ -405,6 +752,7 @@ impl StepYieldGate {
 
         let mut resume_guard = PhaseResetOnUnwind {
             gate: self,
+            round: None,
             armed: true,
         };
         on_resume(ctx)?;
@@ -446,7 +794,7 @@ impl StepYieldGate {
         }
 
         // Phase 1: lockstep consensus across all `ws` ranks at this step boundary.
-        let do_yield = {
+        let (my_round, my_rank_slot, do_yield, target_rank) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while state.phase == WorkerPhase::Resuming
                 && !state.cancelled
@@ -466,12 +814,15 @@ impl StepYieldGate {
                 return Err(Error::Cancelled);
             }
             let my_round = state.gang_round;
+            let my_rank_slot = state.gang_arrived;
             state.gang_arrived = state.gang_arrived.saturating_add(1);
             if state.gang_arrived >= ws {
                 let should_yield = state.pending_requests > 0 && !state.cancelled;
                 state.gang_should_yield = should_yield;
                 state.gang_arrived = 0;
                 state.gang_round = state.gang_round.wrapping_add(1);
+                let prune_before = state.gang_round.saturating_sub(64);
+                state.committed_rounds.retain(|&k, _| k >= prune_before);
                 if should_yield {
                     state.phase = WorkerPhase::Suspending;
                     state.gang_suspended = 0;
@@ -499,28 +850,44 @@ impl StepYieldGate {
                 self.cv.notify_all();
                 return Err(Error::Cancelled);
             }
-            state.gang_should_yield
+            (my_round, my_rank_slot, state.gang_should_yield, state.target_rank)
         };
 
         if !do_yield {
             return Ok(false);
         }
 
-        // Phase 2: every rank unmaps its own GPU's VMM slabs concurrently.
+        let should_flush_this_rank = target_rank.is_none_or(|t| t == my_rank_slot);
+
+        // Phase 2: unmap VMM slabs (ONLY on `target_rank` when single-rank flush is configured;
+        // peers keep 100% of weights hot in VRAM).
         let mut suspend_guard = PhaseResetOnUnwind {
             gate: self,
+            round: Some(my_round),
             armed: true,
         };
-        let freed_bytes = on_suspend(ctx)?;
+        let freed_bytes = if should_flush_this_rank {
+            on_suspend(ctx)?
+        } else {
+            0
+        };
         suspend_guard.armed = false;
 
-        // Phase 3: wait until ALL ranks have unmapped before signaling `Yielded`, then wait for
-        // `Command::Resume` (all `YieldHandle`s dropped).
+        // Phase 3: wait until ALL ranks have completed Phase 2 before signaling `Yielded`, then
+        // wait for resume (all `YieldHandle`s dropped).
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+            if state.cancelled
+                || state.phase == WorkerPhase::Finished
+                || state.committed_rounds.get(&my_round) == Some(&RoundOutcome::Cancelled)
+                || is_cancelled()
+            {
                 state.cancelled = true;
                 state.phase = WorkerPhase::Finished;
+                state
+                    .committed_rounds
+                    .entry(my_round)
+                    .or_insert(RoundOutcome::Cancelled);
                 self.yield_requested.store(false, Ordering::Release);
                 self.cv.notify_all();
                 return Err(Error::Cancelled);
@@ -542,6 +909,7 @@ impl StepYieldGate {
             while (state.gang_suspended < ws || state.pending_requests > 0)
                 && !state.cancelled
                 && state.phase != WorkerPhase::Finished
+                && state.committed_rounds.get(&my_round) != Some(&RoundOutcome::Cancelled)
                 && !is_cancelled()
             {
                 let (next, _) = self
@@ -550,9 +918,17 @@ impl StepYieldGate {
                     .unwrap_or_else(|e| e.into_inner());
                 state = next;
             }
-            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+            if state.cancelled
+                || state.phase == WorkerPhase::Finished
+                || state.committed_rounds.get(&my_round) == Some(&RoundOutcome::Cancelled)
+                || is_cancelled()
+            {
                 state.cancelled = true;
                 state.phase = WorkerPhase::Finished;
+                state
+                    .committed_rounds
+                    .entry(my_round)
+                    .or_insert(RoundOutcome::Cancelled);
                 self.yield_requested.store(false, Ordering::Release);
                 self.cv.notify_all();
                 return Err(Error::Cancelled);
@@ -560,49 +936,197 @@ impl StepYieldGate {
             state.phase = WorkerPhase::Resuming;
         }
 
-        // Phase 4: every rank remaps its own GPU's VMM slabs concurrently, then syncs back to Running.
+        // Phase 4: remap VMM slabs (ONLY on `target_rank` when single-rank flush is configured),
+        // then commit per-round `RoundOutcome::Resumed` so a rank exiting normally immediately
+        // after resume can NEVER clobber waiting peers into `Cancelled` (`cl-1443` / `cl-1445` P0).
         let mut resume_guard = PhaseResetOnUnwind {
             gate: self,
+            round: Some(my_round),
             armed: true,
         };
-        on_resume(ctx)?;
+        if should_flush_this_rank {
+            on_resume(ctx)?;
+        }
         resume_guard.armed = false;
 
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+            if state.committed_rounds.get(&my_round) == Some(&RoundOutcome::Resumed) {
+                return Ok(true);
+            }
+            if state.cancelled
+                || state.committed_rounds.get(&my_round) == Some(&RoundOutcome::Cancelled)
+                || is_cancelled()
+            {
                 state.cancelled = true;
                 state.phase = WorkerPhase::Finished;
+                state
+                    .committed_rounds
+                    .entry(my_round)
+                    .or_insert(RoundOutcome::Cancelled);
                 self.yield_requested.store(false, Ordering::Release);
                 self.cv.notify_all();
                 return Err(Error::Cancelled);
             }
             state.gang_resumed = state.gang_resumed.saturating_add(1);
             if state.gang_resumed >= ws {
+                state
+                    .committed_rounds
+                    .insert(my_round, RoundOutcome::Resumed);
                 state.phase = WorkerPhase::Running;
                 self.cv.notify_all();
-            } else {
-                while state.phase == WorkerPhase::Resuming
-                    && !state.cancelled
-                    && !is_cancelled()
-                {
-                    let (next, _) = self
-                        .cv
-                        .wait_timeout(state, Duration::from_millis(20))
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = next;
+                return Ok(true);
+            }
+            while !state.committed_rounds.contains_key(&my_round)
+                && !state.cancelled
+                && state.phase != WorkerPhase::Finished
+                && !is_cancelled()
+            {
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+            if state.committed_rounds.get(&my_round) == Some(&RoundOutcome::Resumed) {
+                return Ok(true);
+            }
+            state.cancelled = true;
+            state.phase = WorkerPhase::Finished;
+            state
+                .committed_rounds
+                .entry(my_round)
+                .or_insert(RoundOutcome::Cancelled);
+            self.yield_requested.store(false, Ordering::Release);
+            self.cv.notify_all();
+            return Err(Error::Cancelled);
+        }
+    }
+
+    /// Drives the Option B cross-process 8-step gang pause/resume sequence inside a per-GPU
+    /// worker's step boundary (`cl-1445`):
+    /// - Non-lender ranks wait cleanly after `StoppedAtStep` until `ResumeGang` (never calling
+    ///   `on_suspend`/`on_resume`, keeping 100% of weights hot in VRAM).
+    /// - Lender rank executes `on_suspend` ONLY when `YieldLenderVram` arrives (after scheduler
+    ///   confirms all ranks stopped at the same `step_idx`), then `on_resume` ONLY when
+    ///   `RestoreLender` arrives, and finally continues ONLY when `ResumeGang` commits the round!
+    fn drive_cross_process_step_pause<C>(
+        &self,
+        pause_epoch: u64,
+        step_idx: usize,
+        cancel: Option<&AtomicBool>,
+        ctx: &mut C,
+        on_suspend: impl FnOnce(&mut C) -> Result<u64>,
+        on_resume: impl FnOnce(&mut C) -> Result<()>,
+    ) -> Result<bool> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let mut suspend_fn = Some(on_suspend);
+        let mut resume_fn = Some(on_resume);
+
+        loop {
+            let action = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if state.committed_rounds.get(&pause_epoch) == Some(&RoundOutcome::Resumed)
+                        || matches!(
+                            state.cross_process,
+                            CrossProcessPhase::Resumed { pause_epoch: ep } if ep == pause_epoch
+                        )
+                    {
+                        state.cross_process = CrossProcessPhase::Idle;
+                        state.phase = WorkerPhase::Running;
+                        self.yield_requested
+                            .store(state.pending_requests > 0, Ordering::Release);
+                        self.cv.notify_all();
+                        return Ok(true);
+                    }
+                    if state.cancelled || is_cancelled() {
+                        state.cancelled = true;
+                        state.phase = WorkerPhase::Finished;
+                        state.cross_process = CrossProcessPhase::Idle;
+                        self.yield_requested.store(false, Ordering::Release);
+                        self.cv.notify_all();
+                        return Err(Error::Cancelled);
+                    }
+                    match state.cross_process {
+                        CrossProcessPhase::YieldVramRequested {
+                            pause_epoch: ep, ..
+                        } if ep == pause_epoch => break 1u8,
+                        CrossProcessPhase::RestoreRequested {
+                            pause_epoch: ep, ..
+                        } if ep == pause_epoch => break 2u8,
+                        CrossProcessPhase::Idle => {
+                            state.phase = WorkerPhase::Running;
+                            return Ok(false);
+                        }
+                        _ => {
+                            let (next, _) = self
+                                .cv
+                                .wait_timeout(state, Duration::from_millis(20))
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = next;
+                        }
+                    }
+                }
+            };
+
+            if action == 1 {
+                let res = match suspend_fn.take() {
+                    Some(f) => f(ctx),
+                    None => Ok(0),
+                };
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok(freed_vram_bytes) => {
+                        state.yield_count = state.yield_count.saturating_add(1);
+                        state.phase = WorkerPhase::Yielded {
+                            step_idx,
+                            freed_vram_bytes,
+                        };
+                        state.cross_process = CrossProcessPhase::Yielded {
+                            pause_epoch,
+                            step_idx,
+                            freed_vram_bytes,
+                        };
+                        self.cv.notify_all();
+                    }
+                    Err(err) => {
+                        state.cross_process = CrossProcessPhase::YieldFailed {
+                            pause_epoch,
+                            error: err.to_string(),
+                        };
+                        state.phase = WorkerPhase::Finished;
+                        self.cv.notify_all();
+                        return Err(err);
+                    }
+                }
+            } else if action == 2 {
+                let res = match resume_fn.take() {
+                    Some(f) => f(ctx),
+                    None => Ok(()),
+                };
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok(()) => {
+                        state.phase = WorkerPhase::Resuming;
+                        state.cross_process = CrossProcessPhase::Restored {
+                            pause_epoch,
+                            step_idx,
+                        };
+                        self.cv.notify_all();
+                    }
+                    Err(err) => {
+                        state.cross_process = CrossProcessPhase::RestoreFailed {
+                            pause_epoch,
+                            error: err.to_string(),
+                        };
+                        state.phase = WorkerPhase::Finished;
+                        self.cv.notify_all();
+                        return Err(err);
+                    }
                 }
             }
-            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
-                state.cancelled = true;
-                state.phase = WorkerPhase::Finished;
-                self.yield_requested.store(false, Ordering::Release);
-                self.cv.notify_all();
-                return Err(Error::Cancelled);
-            }
         }
-
-        Ok(true)
     }
 
     fn release_one_request(&self) {
@@ -617,6 +1141,7 @@ impl StepYieldGate {
 
 struct PhaseResetOnUnwind<'a> {
     gate: &'a StepYieldGate,
+    round: Option<u64>,
     armed: bool,
 }
 
@@ -624,6 +1149,12 @@ impl Drop for PhaseResetOnUnwind<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(round) = self.round {
+                state
+                    .committed_rounds
+                    .entry(round)
+                    .or_insert(RoundOutcome::Cancelled);
+            }
             state.phase = WorkerPhase::Finished;
             self.gate.cv.notify_all();
         }
@@ -694,6 +1225,12 @@ impl YieldHandle {
         loop {
             if state.cancelled || self.released.load(Ordering::Acquire) {
                 return YieldWaitOutcome::Cancelled;
+            }
+            if let Some((ref reason, eta_ms)) = state.not_yieldable {
+                return YieldWaitOutcome::NotYieldable {
+                    reason: reason.clone(),
+                    eta_ms,
+                };
             }
             match state.phase {
                 WorkerPhase::Yielded {
@@ -1049,5 +1586,158 @@ mod tests {
         handle.release_now();
         assert_eq!(waiter.join().unwrap(), YieldWaitOutcome::Cancelled);
         assert!(!gate.is_yield_requested());
+    }
+
+    #[test]
+    fn gang_resume_commit_survives_fast_peer_loop_exit_100_iterations() {
+        // Reproduces the P0 race (`cl-1443` / `cl-1445`): rank 0 commits resume, exits the
+        // denoising loop immediately, and drops `StepYieldLoopGuard` before peers wake up.
+        // Every single iteration MUST commit `Ok(true)` on ALL ranks with 0/100 failures.
+        for iter in 0..100 {
+            let gate = StepYieldGate::new_arc();
+            let _gang = gate.bind_gang(4);
+            let handle = gate.request_yield();
+            let mut threads = Vec::with_capacity(4);
+            for rank in 0..4 {
+                let g = Arc::clone(&gate);
+                threads.push(std::thread::spawn(move || {
+                    let _lg = g.enter_loop();
+                    g.maybe_yield_at_step_boundary(
+                        iter % 5,
+                        None,
+                        || Ok(1024),
+                        || {
+                            if rank == 3 {
+                                std::thread::yield_now();
+                            }
+                            Ok(())
+                        },
+                    )
+                }));
+            }
+            assert!(matches!(
+                handle.wait_until_yielded(),
+                YieldWaitOutcome::Yielded { .. }
+            ));
+            handle.release_yield();
+            for (rank, th) in threads.into_iter().enumerate() {
+                assert_eq!(
+                    th.join().unwrap().unwrap(),
+                    true,
+                    "iteration {iter} rank {rank} falsely failed after committed resume"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cross_process_8_step_lender_only_unmap_and_not_yieldable_handshake() {
+        // Non-lender rank skips on_suspend/on_resume completely; lender runs both in strict order.
+        let non_lender = StepYieldGate::new_arc();
+        let lender = StepYieldGate::new_arc();
+        let nl_susp = Arc::new(AtomicUsize::new(0));
+        let nl_res = Arc::new(AtomicUsize::new(0));
+        let l_susp = Arc::new(AtomicUsize::new(0));
+        let l_res = Arc::new(AtomicUsize::new(0));
+
+        let g_nl = Arc::clone(&non_lender);
+        let nl_s = Arc::clone(&nl_susp);
+        let nl_r = Arc::clone(&nl_res);
+        let armed = Arc::new(std::sync::Barrier::new(3));
+        let armed_nl = Arc::clone(&armed);
+        let t_nl = std::thread::spawn(move || {
+            let _lg = g_nl.enter_loop();
+            armed_nl.wait();
+            g_nl.maybe_yield_at_step_boundary(
+                7,
+                None,
+                || {
+                    nl_s.fetch_add(1, Ordering::Relaxed);
+                    Ok(999)
+                },
+                || {
+                    nl_r.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+        });
+
+        let g_l = Arc::clone(&lender);
+        let l_s = Arc::clone(&l_susp);
+        let l_r = Arc::clone(&l_res);
+        let armed_l = Arc::clone(&armed);
+        let t_l = std::thread::spawn(move || {
+            let _lg = g_l.enter_loop();
+            armed_l.wait();
+            g_l.maybe_yield_at_step_boundary(
+                7,
+                None,
+                || {
+                    l_s.fetch_add(1, Ordering::Relaxed);
+                    Ok(20 << 30)
+                },
+                || {
+                    l_r.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+        });
+
+        // Request suspend on both ranks concurrently (like NodeScheduler sending SuspendGang to
+        // every rank before releasing them into their step boundary).
+        let req_nl = Arc::clone(&non_lender);
+        let req_l = Arc::clone(&lender);
+        let s_nl = std::thread::spawn(move || req_nl.request_cross_process_suspend(1, false));
+        let s_l = std::thread::spawn(move || req_l.request_cross_process_suspend(1, true));
+        while !non_lender.is_yield_requested() || !lender.is_yield_requested() {
+            std::thread::yield_now();
+        }
+        armed.wait();
+        assert_eq!(
+            s_nl.join().unwrap(),
+            CrossProcessStopOutcome::Stopped { step_idx: 7 }
+        );
+        assert_eq!(
+            s_l.join().unwrap(),
+            CrossProcessStopOutcome::Stopped { step_idx: 7 }
+        );
+        // Step 3: ONLY lender unmaps after both ranks confirmed step_idx == 7.
+        assert_eq!(
+            lender.trigger_cross_process_lender_yield(1),
+            CrossProcessYieldOutcome::Yielded {
+                step_idx: 7,
+                freed_vram_bytes: 20 << 30,
+            }
+        );
+        assert_eq!(nl_susp.load(Ordering::Relaxed), 0);
+        assert_eq!(l_susp.load(Ordering::Relaxed), 1);
+
+        // Step 6: ONLY lender restores.
+        assert_eq!(
+            lender.trigger_cross_process_lender_restore(1),
+            CrossProcessRestoreOutcome::Restored
+        );
+        assert_eq!(nl_res.load(Ordering::Relaxed), 0);
+        assert_eq!(l_res.load(Ordering::Relaxed), 1);
+
+        // Step 7: Resume both ranks (stale epoch rejected).
+        assert!(!lender.commit_cross_process_resume(999));
+        assert!(lender.commit_cross_process_resume(1));
+        assert!(non_lender.commit_cross_process_resume(1));
+        assert_eq!(t_nl.join().unwrap().unwrap(), true);
+        assert_eq!(t_l.join().unwrap().unwrap(), true);
+        assert_eq!(nl_susp.load(Ordering::Relaxed), 0);
+        assert_eq!(nl_res.load(Ordering::Relaxed), 0);
+
+        // Non-yieldable phase replies immediately without blocking.
+        let peak_gate = StepYieldGate::new_arc();
+        peak_gate.mark_not_yieldable("peak_decode", 1800);
+        assert_eq!(
+            peak_gate.request_cross_process_suspend(2, true),
+            CrossProcessStopOutcome::NotYieldable {
+                reason: "peak_decode".into(),
+                eta_ms: 1800,
+            }
+        );
     }
 }

@@ -17,7 +17,7 @@ use crate::{
         InputFile, InputMetadata, PrepareRequest, Request, Services, Start,
     },
     execution::{Engine, Stoppable},
-    gpu_allocation::Claims,
+    scheduler::allocation::Claims,
     journal::{
         AssetBinding, Execution, Failure, Outcome, Preparation, State,
     },
@@ -987,37 +987,6 @@ fn canonical_strassen_binary(native: Option<&crate::native_executor::NativeExecu
 /// node daemon (`#4346`, `#4591`).
 ///
 /// Owner decision (2026-12-15):
-/// - Pure-Strassen `.wasm` packages (`uses_custom_gpu_kernels: false`) share Strassen's in-process
-///   CUDA/Metal context via the multi-lane `cozy-runtime` node daemon (0 extra VRAM overhead).
-/// - `.wasm` packages bundling custom `.fatbin`/`.ptx`/`.metallib` GPU kernels
-///   (`uses_custom_gpu_kernels: true`) return `None` so Engine spawns an isolated child OS process
-///   (`cozy __cozy_wasm_gpu_worker`) with its own dedicated CUDA/Metal context and hard `SIGKILL`
-///   watchdog.
-fn node_daemon_strassen_binary(
-    native: Option<&crate::native_executor::NativeExecutor>,
-) -> Option<String> {
-    match native {
-        Some(crate::native_executor::NativeExecutor::Strassen(path)) => {
-            Some(strassen_daemon_key(path, false))
-        }
-        Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
-            Some(strassen_daemon_key(path, true))
-        }
-        Some(crate::native_executor::NativeExecutor::StrassenWasm {
-            binary,
-            multi_call,
-            uses_custom_gpu_kernels: false,
-            ..
-        }) => Some(strassen_daemon_key(binary, *multi_call)),
-        Some(crate::native_executor::NativeExecutor::StrassenWasm {
-            uses_custom_gpu_kernels: true,
-            ..
-        })
-        | Some(crate::native_executor::NativeExecutor::Llm(_))
-        | None => None,
-    }
-}
-
 /// Unified executor key for native Strassen (`cozy-runtime`) on a GPU lane (`#4301`): keyed by
 /// canonical Strassen binary + degree (NOT per model package/generation), eliminating duplicate
 /// ~500 MiB CUDA contexts and unifying the in-process host-RAM LRU & chunk-SHA dedup pools.
@@ -1083,183 +1052,6 @@ impl Drop for ServingHold {
     }
 }
 
-/// Per-binary supervisor entry for Shape A's single node-wide `cozy-runtime` daemon owning all
-/// envelope GPUs `0..N-1` (`cozy-creator#4346`, Phase 3).
-///
-/// Negotiates capability strictly via `Hello::multi_lane`:
-/// - `multi_lane > 0` -> keeps one persistent `cozy-runtime` process alive and opens concurrent
-///   per-GPU and multi-GPU Ulysses gang lanes via `Command::OpenLane` (restarting cleanly on crash).
-/// - `multi_lane == 0` -> refused cleanly (all v0.1 `cozy-runtime` binaries support multi-lane).
-#[derive(Default)]
-struct NodeDaemonEntry {
-    state: Mutex<Option<NodeDaemonState>>,
-    /// Signaled whenever `state` leaves [`NodeDaemonState::Starting`] (`cl-1415` / RB-8).
-    ready: std::sync::Condvar,
-    /// Truthful runtime-advertised multi-GPU capabilities from `Hello::parallel_capabilities`.
-    capabilities: Mutex<Vec<executor_api::ParallelCapability>>,
-    /// Dedicated multi-TE GPU ordinals from `Hello::dedicated_te_gpus`.
-    dedicated_te_gpus: Mutex<Vec<i32>>,
-}
-
-/// Cooldown after a failed cold multi-lane capability probe before another speculative probe
-/// retries the same binary (bypassed by actual run launches in `open_node_daemon_lane` and
-/// cleared by `retire_native_executors` on Strassen hot-swap).
-const NODE_DAEMON_PROBE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
-
-enum NodeDaemonState {
-    /// A `spawn_owned` + `Hello` handshake is currently in flight off-lock (`cl-1415` / RB-8).
-    /// Non-blocking readers (`is_live_node_daemon`, `reap`, `idle_handles`) treat this as
-    /// not-yet-live without blocking unrelated dispatch/settle, while concurrent callers of
-    /// `ensure_node_daemon_for_binary` wait on `NodeDaemonEntry::ready`.
-    Starting,
-    Active {
-        control: Arc<NodeDaemonControl>,
-        seal: Seal,
-        _dir: File,
-        wake_attached: bool,
-    },
-    /// Binary previously negotiated `Hello::multi_lane > 0` on this pool and its daemon was later
-    /// retired or reaped; read-only/cached dispatch checks stay multi-GPU until hot-swap
-    /// (`retire_native_executors`) clears `node_daemons`.
-    MultiLaneKnown,
-    /// A speculative cold capability probe failed to spawn or complete `Hello`; suppresses
-    /// repeated spawn storms during [`NODE_DAEMON_PROBE_COOLDOWN`].
-    ProbeFailed {
-        at: Instant,
-    },
-}
-
-/// Shared handle to a node-wide `cozy-runtime` daemon's control executor (`cl-1415` / `cl-1416`).
-/// Liveness, lane-count, pidfd, and kill queries never lock the control IPC mutex so
-/// `NodeDaemonEntry::state` and `Pool::draining_daemons` are never held across blocking IPC.
-struct NodeDaemonControl {
-    birth: Birth,
-    exact: platform::process::Exact,
-    lanes: device_executor::LaneRegistryHandle,
-    external_gpus: u32,
-    line: device_executor::Line,
-    executor: Mutex<Option<DeviceExecutor>>,
-}
-
-impl NodeDaemonControl {
-    fn new(executor: DeviceExecutor) -> io::Result<Arc<Self>> {
-        let birth = executor.birth.clone();
-        let exact = executor.clone_exact()?;
-        let lanes = executor.lane_registry();
-        let external_gpus = executor.hello.external_gpus;
-        let line = executor.line();
-        Ok(Arc::new(Self {
-            birth,
-            exact,
-            lanes,
-            external_gpus,
-            line,
-            executor: Mutex::new(Some(executor)),
-        }))
-    }
-
-    fn is_alive(&self) -> bool {
-        !self.exact.ended()
-    }
-
-    fn registered_lane_stream_count(&self) -> usize {
-        self.lanes.len()
-    }
-
-    fn has_other_registered_lanes(&self, exclude_token: Option<u64>) -> bool {
-        self.lanes.has_other(exclude_token)
-    }
-
-    fn observer_pidfd(&self) -> io::Result<File> {
-        Ok(self.exact.try_clone()?.into_file())
-    }
-
-    fn kill(&self) -> io::Result<()> {
-        self.exact.kill().map_err(io::Error::from)
-    }
-
-    fn retain_until_exit(&self, resource: impl Send + 'static) {
-        if let Some(exec) = self.executor.lock().unwrap().as_mut() {
-            exec.retain_until_exit(resource);
-        }
-    }
-
-    fn command(
-        &self,
-        cmd: &Command,
-        services: &mut impl device_executor::Services,
-    ) -> io::Result<device_executor::Frame> {
-        let mut guard = self.executor.lock().unwrap();
-        let Some(exec) = guard.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "node daemon control already terminated",
-            ));
-        };
-        if !exec.is_alive() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "node daemon already exited",
-            ));
-        }
-        exec.command(cmd, services)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_lane(
-        &self,
-        lane_root: PathBuf,
-        lane_socket: PathBuf,
-        lane_id: &str,
-        devices: &str,
-        seal: &Seal,
-        generation_hold: Option<Arc<File>>,
-        on_birth: &impl Fn(&Birth, &Cancellation) -> io::Result<()>,
-    ) -> io::Result<DeviceExecutor> {
-        let mut guard = self.executor.lock().unwrap();
-        let Some(exec) = guard.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "node daemon control already terminated",
-            ));
-        };
-        exec.open_lane(
-            lane_root,
-            lane_socket,
-            lane_id,
-            devices,
-            seal,
-            generation_hold,
-            on_birth,
-        )
-    }
-
-    /// Force-terminate the daemon, killing `exact` first so any concurrent off-lock control IPC
-    /// wakes immediately instead of blocking teardown.
-    fn terminate(&self) -> io::Result<Option<device_executor::Ended>> {
-        let _ = self.exact.kill();
-        let exec = self.executor.lock().unwrap().take();
-        exec.map(DeviceExecutor::terminate).transpose()
-    }
-
-    fn terminate_gracefully(
-        &self,
-        grace: std::time::Duration,
-    ) -> io::Result<Option<device_executor::Ended>> {
-        let exec = self.executor.lock().unwrap().take();
-        exec.map(|e| e.terminate_gracefully(grace)).transpose()
-    }
-}
-
-/// A retired node-wide daemon whose CUDA context was poisoned on one GPU, kept alive strictly
-/// while healthy sibling GPU lanes finish their in-flight invokes (`cl-1415` / RB-1; Owner
-/// decision 2026-12-18). Terminated as soon as active sibling lanes reach 0.
-struct DrainingNodeDaemon {
-    control: Arc<NodeDaemonControl>,
-    _dir: File,
-    fault_reason: String,
-}
-
 pub(crate) struct Pool {
     root: PathBuf,
     serving: Arc<Serving>,
@@ -1269,21 +1061,13 @@ pub(crate) struct Pool {
     store: Arc<Store>,
     /// This machine's memory log, in its store's `logs`.
     notes: MemoryLog,
-    /// Each root's lane and each GPU's call (`gpu_allocation`).
-    allocations: Arc<crate::gpu_allocation::Allocations>,
+    /// Single zero-CUDA `Engine::NodeScheduler` authority (`cl-1443`, `cl-1444`, `cl-1445`, D2).
+    node_scheduler: Arc<crate::scheduler::NodeScheduler>,
+    /// Each root's lane and each GPU's call (`scheduler::allocation`).
+    allocations: Arc<crate::scheduler::allocation::Allocations>,
     /// Idle GPU executors by [`SessionKey`] (`env` and lane `start`): a call takes its own out
     /// for its run. One per environment, App, degree and lane.
     sessions: Mutex<BTreeMap<SessionKey, Session>>,
-    /// Supervised node-wide multi-lane `cozy-runtime` daemons keyed by canonical binary path.
-    /// Declared after `sessions` so attached lane sockets close before daemon control processes
-    /// terminate during drop.
-    node_daemons: Mutex<BTreeMap<String, Arc<NodeDaemonEntry>>>,
-    /// Retired node daemons draining active healthy sibling GPU lanes before termination
-    /// (`cl-1415` / RB-1).
-    draining_daemons: Mutex<Vec<DrainingNodeDaemon>>,
-    /// Recorded faulting cause/GPU for retired or crashed node daemons so sibling runs that die
-    /// from a shared-daemon crash/OOM carry the real fault cause instead of generic `signal: 9`.
-    daemon_faults: Mutex<std::collections::HashMap<Birth, String>>,
     /// Idle deviceless executors, least recently used first: any number per `env`, as many as
     /// ran at once. They end with their generation.
     deviceless: Mutex<Vec<Session>>,
@@ -1291,8 +1075,7 @@ pub(crate) struct Pool {
     stopped: std::sync::atomic::AtomicBool,
     /// Exact live executor lane leaders by PID, including sessions taken out for a call.
     leaders: Mutex<BTreeMap<u32, Leader>>,
-    /// Per-lane leaders for multi-lane node-daemon sessions sharing one daemon PID (keyed by
-    /// [`SessionKey`]).
+    /// Per-lane leaders keyed by [`SessionKey`].
     lane_leaders: Mutex<BTreeMap<SessionKey, Leader>>,
     /// Every live executor's constructions and what its calls run on (tfs-303), by PID.
     models: Arc<Mutex<BTreeMap<u32, ExecutorModels>>>,
@@ -1306,8 +1089,6 @@ pub(crate) struct Pool {
     /// its lane `start`): its App, residency level, exact owner, and lane width, retained during
     /// its call.
     levels: Mutex<BTreeMap<ConstructionLaneKey, ResidentLevel>>,
-    /// Active Tier 2 yieldable background GPU invokes keyed by scope-qualified `RunKey` (`xs-262`).
-    active_yieldable: Mutex<BTreeMap<RunKey, Arc<ActiveYieldable>>>,
     /// Each envelope GPU and its measurement book, in envelope order.
     devices: Vec<Device>,
     /// Every pair of its GPUs reaches the other over NVLink (NVML): the link a group crosses.
@@ -1452,9 +1233,8 @@ fn estimate_run_remaining_ms(engine: &Engine, record: &Execution, now_ms: u64) -
 
 /// Returns `true` when `record`'s latest progress indicates a peak-VRAM stage (VAE decode /
 /// encode / upscaling / muxing), during which Tier 1 shared-GPU VLM co-tenancy defers (`cl-1414` SC-7).
-///
-/// Prefers the typed `phase` field emitted by `cozy-runtime` (`"decode"` / `"peak_vram"`), falling
-/// back to `stage` substring matching only when `phase` is absent on older progress JSON.
+/// Strictly typed peak-decode stage detection (`cl-1443`): NEVER matches `"vae"` / `"decod"`
+/// substrings on human stage labels!
 fn is_in_peak_vae_stage(record: &Execution) -> bool {
     let Some(progress) = record
         .progress
@@ -1463,14 +1243,11 @@ fn is_in_peak_vae_stage(record: &Execution) -> bool {
     else {
         return false;
     };
-    if let Some(phase) = progress.get("phase").and_then(serde_json::Value::as_str) {
-        return matches!(phase, "decode" | "peak_vram");
-    }
-    let Some(stage) = progress.get("stage").and_then(serde_json::Value::as_str) else {
+    let Some(phase_val) = progress.get("phase").cloned() else {
         return false;
     };
-    let lower = stage.to_ascii_lowercase();
-    lower.contains("vae") || lower.contains("decod") || lower.contains("upscal")
+    serde_json::from_value::<executor_api::StagePhase>(phase_val)
+        .is_ok_and(executor_api::StagePhase::is_peak)
 }
 
 /// Whether a conflicting idle standalone `cozy-llama` process should be demoted via
@@ -1492,45 +1269,6 @@ fn should_keep_demoted_cozy_llama(
         .saturating_add(COZY_LLAMA_IDLE_CONTEXT_BYTES)
         .saturating_add(COZY_LLAMA_DEMOTE_VRAM_HEADROOM_BYTES);
     total >= needed
-}
-
-/// Residual VRAM held by a live idle `cozy-runtime` node daemon (CUDA primary context +
-/// cuBLAS/cuDNN handles + optional warm companion `cozy-llama` sidecar CUDA context, ~1.4 GiB
-/// observed on RTX 4090 after Fibo-2).
-const COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES: u64 = 1536 * 1024 * 1024;
-/// Minimum extra GPU VRAM headroom (beyond `incoming_gpu_bytes +
-/// COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES`) required to keep an idle `cozy-runtime` node daemon
-/// alive across a cross-executor handoff to a standalone executor (covering incoming KV cache,
-/// compute scratch, and NVIDIA driver reserve; combined with idle context = 4 GiB).
-const COZY_RUNTIME_DAEMON_KEEP_VRAM_HEADROOM_BYTES: u64 = 2560 * 1024 * 1024;
-/// Graceful EOF shutdown wait when terminating an idle `cozy-runtime` node daemon so its
-/// `ExecutorSession::drop` terminates any detached shared `cozy-llama` sidecar (including its
-/// 2s `SIGTERM` -> `SIGKILL` fallback) before Engine kills `cozy-runtime`.
-const NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(5);
-
-/// Whether GPU VRAM is tight enough for `incoming_gpu_bytes` (e.g. Qwen4-35B ~22.8 GB on a
-/// 24 GB RTX 4090) that any idle `cozy-runtime` node daemon (and its companion `cozy-llama`
-/// sidecar) must be terminated to reclaim 100% of VRAM (`0 MiB` residual context) instead of
-/// staying alive with closed/demoted lanes.
-///
-/// On 32 GB+ GPUs (RTX 5090, H100, etc.) where `gpu_total - incoming_gpu_bytes >= 4 GiB`,
-/// returns `false` so the node daemon stays warm for fast lane reuse.
-fn should_terminate_idle_node_daemon_for_vram(
-    gpu_total_bytes: Option<u64>,
-    incoming_gpu_bytes: u64,
-) -> bool {
-    if incoming_gpu_bytes == 0 {
-        return false;
-    }
-    let total = match gpu_total_bytes {
-        Some(total) if total > 0 => total,
-        _ => return false,
-    };
-    let needed = incoming_gpu_bytes
-        .saturating_add(COZY_RUNTIME_DAEMON_IDLE_CONTEXT_BYTES)
-        .saturating_add(COZY_RUNTIME_DAEMON_KEEP_VRAM_HEADROOM_BYTES);
-    total < needed
 }
 
 /// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of THIS machine:
@@ -1693,84 +1431,16 @@ impl Device {
     }
 }
 
-/// Coordination state for a single active Tier 2 yieldable background GPU invoke (`xs-262`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tier2YieldPhase {
-    Running,
-    Pending {
-        for_root: RootKey,
-        requested_at: Instant,
-    },
-    Yielded {
-        for_root: RootKey,
-        freed_bytes: u64,
-        leased: bool,
-    },
-    Declined,
-}
-
-struct ActiveYieldable {
-    run_key: RunKey,
-    lane: std::ops::Range<usize>,
-    priority: api::machine::RequestPriority,
-    line: device_executor::Line,
-    phase: Mutex<Tier2YieldPhase>,
-}
-
-/// RAII registration guard removing an invoke from `Pool::active_yieldable` when `Command::Invoke`
-/// completes, errors, or unwinds (`xs-262`).
-struct ActiveYieldableReg<'a> {
-    pool: &'a Pool,
-    run_key: RunKey,
-    active: Option<Arc<ActiveYieldable>>,
-}
-
-impl Drop for ActiveYieldableReg<'_> {
-    fn drop(&mut self) {
-        if self.active.is_some() {
-            self.pool.active_yieldable.lock().unwrap().remove(&self.run_key);
-        }
-    }
-}
-
-/// RAII drop guard attached to a Tier 2 interactive [`Permit`] (`xs-262`, Owner decision 2026-12-18):
-/// unloads/demotes the interactive `cozy-llama` session on `device` FIRST (so `<44 GiB` GPUs have
-/// full VRAM back before the paused DiT remaps 20+ GiB of VMM slabs), then guarantees
-/// `Command::Resume` is sent to the yielded background invoke whenever the interactive call
-/// finishes, fails, cancels, or unwinds.
-struct Tier2ResumeGuard {
-    pool: Arc<Pool>,
-    device: usize,
-    yieldable: Arc<ActiveYieldable>,
-}
-
-impl Drop for Tier2ResumeGuard {
-    fn drop(&mut self) {
-        self.pool.unload_idle_llm_before_tier2_resume(self.device);
-        {
-            let mut phase = self.yieldable.phase.lock().unwrap();
-            *phase = Tier2YieldPhase::Running;
-        }
-        let _ = self.yieldable.line.send(&Command::Resume(executor_api::Resume {
-            request_id: self.yieldable.run_key.id.clone(),
-        }));
-    }
-}
-
 pub(crate) struct Permit {
     pool: Arc<Pool>,
-    // Drop `_tier2_resume` BEFORE `token` so `cozy-llama` is unloaded and `Command::Resume` is
-    // sent while `yielded_interactive` still holds `device` (preventing a second interactive job
-    // from racing in before the paused DiT resumes).
-    _tier2_resume: Option<Tier2ResumeGuard>,
-    token: crate::gpu_allocation::Permit,
+    token: crate::scheduler::allocation::Permit,
 }
 /// A deviceless root's allocation (Slurm-style), held while its call runs: its children's GPU
 /// steps run in its lane.
 pub(crate) struct RootAllocation {
     pool: Arc<Pool>,
     engine: Weak<Engine>,
-    hold: crate::gpu_allocation::Hold,
+    hold: crate::scheduler::allocation::Hold,
 }
 impl Drop for RootAllocation {
     fn drop(&mut self) {
@@ -1892,13 +1562,62 @@ impl Pool {
                     api::machine::InterconnectClass::PcieSlow
                 }
             };
+            let sched_cfg = crate::scheduler::CoreConfig {
+                node_host_ram_budget_bytes:
+                    crate::scheduler::NodeScheduler::default_node_host_budget_bytes(),
+                ..Default::default()
+            };
+            let node_scheduler = crate::scheduler::NodeScheduler::open(
+                &root.join("scheduler"),
+                sched_cfg.clone(),
+            )
+            .or_else(|_| crate::scheduler::NodeScheduler::in_memory(sched_cfg))
+            .expect("NodeScheduler initialization");
+            for (ord, dev) in devices.iter().enumerate() {
+                let row = memory::row(&dev.entry, &config.inventory);
+                let uuid = row
+                    .map(|r| r.device_uuid.clone())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| dev.entry.clone());
+                let cap_bytes = row.map(|r| r.memory_bytes).unwrap_or(0);
+                node_scheduler.apply_now(crate::scheduler::Event::WorkerRegistered {
+                    gpu: crate::scheduler::PhysicalGpuId(uuid),
+                    local_ordinal: ord as u32,
+                    worker_incarnation: 1,
+                    vram_capacity_bytes: cap_bytes,
+                });
+            }
+            let link_class = match probed_interconnect {
+                api::machine::InterconnectClass::NvSwitchFull => crate::scheduler::LinkClass::NvSwitch,
+                api::machine::InterconnectClass::NvLinkIslands { .. } => crate::scheduler::LinkClass::NvLink,
+                api::machine::InterconnectClass::PcieFast => crate::scheduler::LinkClass::PcieSameSwitch,
+                api::machine::InterconnectClass::PcieSlow => crate::scheduler::LinkClass::PcieCrossRoot,
+            };
+            for i in 0..devices.len() {
+                for j in (i + 1)..devices.len() {
+                    let ua = memory::row(&devices[i].entry, &config.inventory)
+                        .map(|r| r.device_uuid.clone())
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| devices[i].entry.clone());
+                    let ub = memory::row(&devices[j].entry, &config.inventory)
+                        .map(|r| r.device_uuid.clone())
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| devices[j].entry.clone());
+                    node_scheduler.apply_now(crate::scheduler::Event::TopologyLink {
+                        gpu_a: crate::scheduler::PhysicalGpuId(ua),
+                        gpu_b: crate::scheduler::PhysicalGpuId(ub),
+                        link: link_class,
+                    });
+                }
+            }
             Self {
                 exits: std::sync::OnceLock::new(),
                 disk_watch: Mutex::new(None),
                 launcher,
                 root: root.to_path_buf(),
                 serving: Arc::default(),
-                allocations: crate::gpu_allocation::Allocations::new(envelope.len()),
+                node_scheduler,
+                allocations: crate::scheduler::allocation::Allocations::new(envelope.len()),
                 nvlinked: matches!(
                     probed_interconnect,
                     api::machine::InterconnectClass::NvSwitchFull
@@ -1914,9 +1633,6 @@ impl Pool {
                 store,
                 notes,
                 sessions: Mutex::new(BTreeMap::new()),
-                node_daemons: Mutex::new(BTreeMap::new()),
-                draining_daemons: Mutex::new(Vec::new()),
-                daemon_faults: Mutex::new(std::collections::HashMap::new()),
                 deviceless: Mutex::new(Vec::new()),
                 stopped: Default::default(),
                 leaders: Mutex::default(),
@@ -1926,7 +1642,6 @@ impl Pool {
                 members: Mutex::new(BTreeMap::new()),
                 keeping: Mutex::new(()),
                 levels: Mutex::new(BTreeMap::new()),
-                active_yieldable: Mutex::new(BTreeMap::new()),
                 memo,
             private_memos: Mutex::default(),
                 running,
@@ -2183,7 +1898,7 @@ impl Pool {
         incoming_gpu_bytes: u64,
         host_available_bytes: u64,
     ) -> io::Result<usize> {
-        let (mut retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
+        let (retired_count, retired_lane_attached) = self.retire_conflicting_idle_executors(
             engine,
             id,
             incoming,
@@ -2193,111 +1908,7 @@ impl Pool {
             "cross_executor_retired_idle",
             false,
         )?;
-        // On tight-VRAM GPUs (e.g. 24 GB RTX 4090 when incoming `qwen4-35b` needs ~22.8 GB),
-        // merely closing idle `cozy-runtime` lanes leaves ~950 MiB of daemon CUDA primary context
-        // + ~430 MiB of sidecar `cozy-llama` CUDA context on the GPU, forcing partial CPU spill.
-        // When VRAM headroom is tight for a standalone incoming job, gracefully terminate any
-        // completely idle (`registered_lane_stream_count() == 0`) node-wide `cozy-runtime` daemon
-        // so both processes exit cleanly and return 100% of VRAM (`0 MiB` residual).
-        let mut terminated_idle_daemons = 0usize;
-        let run_key = engine.run_key(id);
-        let gpu_shared_with_active = incoming.degree > 0
-            && self
-                .lanes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(run, other_lane)| {
-                    *run != run_key && incoming.lane().any(|d| other_lane.contains(&d))
-                });
-        if incoming.degree > 0 && !incoming.executor.is_lane_attached() && !gpu_shared_with_active {
-            let mut min_gpu_total: Option<u64> = None;
-            let mut all_known = true;
-            for gpu in incoming.lane() {
-                match self.gpu_total_bytes(gpu) {
-                    Some(total) => {
-                        min_gpu_total = Some(match min_gpu_total {
-                            Some(cur) => cur.min(total),
-                            None => total,
-                        });
-                    }
-                    None => {
-                        all_known = false;
-                        break;
-                    }
-                }
-            }
-            let gpu_total = if all_known { min_gpu_total } else { None };
-            if should_terminate_idle_node_daemon_for_vram(gpu_total, incoming_gpu_bytes) {
-                terminated_idle_daemons = self.retire_idle_node_daemons(
-                    engine,
-                    id,
-                    incoming,
-                    "freeing GPUs from an idle executor",
-                    "cross_executor_terminated_idle_node_daemon",
-                );
-                retired_count += terminated_idle_daemons;
-            }
-        }
-        // When a non-daemon standalone executor (e.g. `cozy-llm`, either fresh spawn OR reloading
-        // after `Map(Level::Ram)`) just closed an idle `lane_attached` `cozy-runtime` lane on a
-        // dedicated host (and kept the node daemon alive on a spacious GPU), give the daemon's
-        // async `ExecutorSession::drop` a short bounded window to release VMM slabs/VAE/sidecar
-        // VRAM back to CUDA before `Load` runs (non-fatal on timeout because the live node daemon
-        // retains its primary CUDA context).
-        let incoming_needs_gpu_load =
-            !incoming.started || !incoming.loaded.values().any(|&level| level == Level::Gpu);
-        if retired_count > 0
-            && retired_lane_attached
-            && terminated_idle_daemons == 0
-            && !incoming.executor.is_lane_attached()
-            && incoming_needs_gpu_load
-            && self.config.host.mode == HostMode::Dedicated
-        {
-            let lane = incoming.lane();
-            let other: Vec<_> = self
-                .lanes
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(run, _)| **run != run_key)
-                .map(|(_, lane)| lane.clone())
-                .collect();
-            let check: Vec<_> = lane
-                .filter(|index| !other.iter().any(|lane| lane.contains(index)))
-                .filter_map(|index| {
-                    platform::gpu::Device::open(&self.devices[index].entry)
-                        .ok()
-                        .map(|device| (index, device))
-                })
-                .collect();
-            let deadline = Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                let epoch = engine.activity_epoch();
-                let still_busy = check.iter().any(|(_, device)| {
-                    device.read().ok().is_some_and(|reading| {
-                        !reading.display && reading.total.saturating_sub(reading.free) > IDLE_USE
-                    })
-                });
-                if !still_busy {
-                    break;
-                }
-                if !id.is_empty() && engine.get(id)?.cancel_actor.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "canceled while waiting for GPU memory",
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                engine.wait_activity(
-                    epoch,
-                    Some(remaining.min(std::time::Duration::from_millis(50))),
-                );
-            }
-        }
+        let _ = (retired_lane_attached, incoming_gpu_bytes);
         Ok(retired_count)
     }
 
@@ -2404,24 +2015,13 @@ impl Pool {
         let card = self.devices.first().and_then(|d| self.inventory(&d.entry)).map(|g| g.device_name.clone());
         (card.unwrap_or_default(), self.nvlinked)
     }
+    /// Single zero-CUDA `Engine::NodeScheduler` authority (`cl-1443`, `cl-1444`, `cl-1445`, D2).
+    pub(crate) fn node_scheduler(&self) -> &Arc<crate::scheduler::NodeScheduler> {
+        &self.node_scheduler
+    }
     /// Probed pairwise GPU interconnect topology (probed once at startup via NVML).
     pub(crate) fn interconnect(&self) -> api::machine::InterconnectClass {
         self.interconnect
-    }
-    /// Logical GPU ordinals currently advertised by the live/cached `cozy-runtime` daemon as
-    /// dedicated multi-TE cache GPUs (`Hello::dedicated_te_gpus`).
-    pub(crate) fn dedicated_te_gpus(&self) -> Vec<i32> {
-        let entries: Vec<Arc<NodeDaemonEntry>> = {
-            let map = self.node_daemons.lock().unwrap();
-            map.values().cloned().collect()
-        };
-        for entry in entries {
-            let gpus = entry.dedicated_te_gpus.lock().unwrap();
-            if !gpus.is_empty() {
-                return gpus.clone();
-            }
-        }
-        Vec::new()
     }
     /// The first `degree` GPUs as the lane rule reads them; one the inventory does not name
     /// runs no native format.
@@ -2540,7 +2140,6 @@ impl Pool {
             !(t.plan == env && t.start == start && gone.contains(t.exact.birth())));
         // Only now is what it held free: an asker waits on this, not on its lock dropping.
         self.ledgers_exited();
-        self.sync_external_busy_gpus_to_node_daemons();
     }
     /// Processes with rows in the ledgers exited: each ledger reaps their rows, and what they held is the driver's again.
     pub(crate) fn ledgers_exited(&self) {
@@ -2990,27 +2589,6 @@ impl Pool {
                 }
                 Err(err) => {
                     tracing::warn!(pid, "failed to SIGKILL GPU tenant during driver wedge: {err}");
-                }
-            }
-        }
-        let daemon_entries: Vec<Arc<NodeDaemonEntry>> = {
-            let daemons = self.node_daemons.lock().unwrap_or_else(|e| e.into_inner());
-            daemons.values().cloned().collect()
-        };
-        for entry in daemon_entries {
-            if let Ok(guard) = entry.state.try_lock() {
-                if let Some(NodeDaemonState::Active { control, .. }) = guard.as_ref() {
-                    let pid = control.birth.pid;
-                    if !killed_pids.contains(&pid) {
-                        match control.kill() {
-                            Ok(()) => {
-                                killed_pids.insert(pid);
-                            }
-                            Err(err) => {
-                                tracing::warn!(pid, "failed to SIGKILL cozy-runtime daemon during driver wedge: {err}");
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -3502,7 +3080,7 @@ impl Pool {
             generation: &member.held.record, spool: None, caller: None, calls: None,
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
-            active_yieldable: None,
+            job_id: None,
         };
         let reply = session.executor.command(
             &Command::Map(Map {
@@ -3544,31 +3122,7 @@ impl Pool {
                 self.retire_lane_session(&plan.executor, start, &birth, lane_attached);
                 return Err(error);
             }
-            if level != Level::Gpu {
-                self.sync_external_busy_gpus_to_node_daemons();
-            }
         } else {
-            if cuda_poisoned && session.executor.is_lane_attached() {
-                let cause = reply
-                    .as_ref()
-                    .ok()
-                    .map(|r| {
-                        if !r.poisoned.is_empty() {
-                            r.poisoned.clone()
-                        } else if !r.detail.is_empty() {
-                            r.detail.clone()
-                        } else {
-                            "sticky fatal CUDA fault during warm map".into()
-                        }
-                    })
-                    .unwrap_or_else(|| "sticky fatal CUDA fault during warm map".into());
-                let cause = format!("GPU {} {cause}", self.index(start));
-                self.retire_poisoned_node_daemon_with_context(
-                    &session.executor.birth,
-                    session.executor.lane_stream_token(),
-                    Some(cause),
-                );
-            }
             // A command with no proven completion never returns its GPU permit while its
             // exact executor might still execute. retire_canceled joins every rank's exit.
             self.retire_canceled(engine, preparation.map_or("warm", Stoppable::id), session);
@@ -3651,14 +3205,8 @@ impl Pool {
         self.released(&mut session);
         loop {
             let mut sessions = self.sessions.lock().unwrap();
-            // Check `is_draining_node_daemon` (and process liveness) UNDER `self.sessions` lock so
-            // there is zero TOCTOU window between `retire_poisoned_node_daemon_with_context`
-            // pushing to `draining_daemons` + sweeping `self.sessions` and a healthy sibling
-            // returning idle (`cl-1415` / RB-1).
-            let draining_or_dead = session.executor.is_lane_attached()
-                && (self.is_draining_node_daemon(&session.executor.birth)
-                    || !session.executor.is_alive());
-            if killed || draining_or_dead || self.stopped.load(Ordering::Acquire) {
+            let dead = !session.executor.is_alive();
+            if killed || dead || self.stopped.load(Ordering::Acquire) {
                 drop(sessions);
                 let (plan, start) = (session.env.clone(), session.start);
                 let lane_attached = session.executor.is_lane_attached();
@@ -3757,164 +3305,23 @@ impl Pool {
         self.retire(plan, start, births);
     }
 
-    /// Clean up a retired lane session: if the lane was attached to a still-living shared node-wide
-    /// daemon, drops only this lane's `lane_leaders` and `levels` on `start` without disturbing
-    /// sibling GPU lanes or waiting for the shared daemon PID to exit. If the underlying process
-    /// actually exited (standalone or crashed daemon), runs full `retire`.
-    fn retire_lane_session(&self, env: &str, start: usize, birth: &Birth, lane_attached: bool) {
+    fn retire_lane_session(&self, env: &str, start: usize, birth: &Birth, _lane_attached: bool) {
         let lane_key = SessionKey::new(env, start);
         self.lane_leaders.lock().unwrap().remove(&lane_key);
-        if lane_attached && !birth.ended().unwrap_or(false) {
-            self.levels.lock().unwrap().retain(|key, entry| {
-                !(entry.owner == *birth && key.start == start)
-            });
-            self.reap_draining_node_daemons();
-            self.idle_changed();
-            return;
-        }
         self.retire(env, start, std::slice::from_ref(birth));
-        self.reap_draining_node_daemons();
     }
 
-    /// Record the faulting GPU/cause for a retired or crashed node daemon so sibling runs whose
-    /// IPC stream breaks on daemon death report the real fault cause (`cl-1415` / RB-1).
-    fn record_daemon_fault(&self, birth: &Birth, reason: String) {
-        let mut faults = self.daemon_faults.lock().unwrap();
-        if faults.len() >= 64 {
-            if let Some(oldest) = faults.keys().next().cloned() {
-                faults.remove(&oldest);
-            }
-        }
-        faults.entry(birth.clone()).or_insert(reason);
-    }
-
-    /// Look up any recorded faulting cause for `birth`.
-    fn daemon_fault_reason(&self, birth: &Birth) -> Option<String> {
-        self.daemon_faults.lock().unwrap().get(birth).cloned()
-    }
-
-    /// True when `birth` belongs to a retired node daemon that is currently draining active
-    /// healthy sibling GPU lanes (`cl-1415` / RB-1).
-    fn is_draining_node_daemon(&self, birth: &Birth) -> bool {
-        self.draining_daemons
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|d| d.control.birth == *birth)
-    }
-
-    /// Terminate `executor`, escalating to poisoned-daemon retirement if a `lane_attached` handle
-    /// refuses to quiesce within grace (`TimedOut`) so a hung lane thread never leaks its GPU lease
-    /// inside an active shared daemon (`cl-1415` / RB-5).
     fn terminate_session_executor(
         &self,
         executor: DeviceExecutor,
-        context: &str,
+        _context: &str,
     ) -> io::Result<device_executor::Ended> {
-        let lane_attached = executor.is_lane_attached();
-        let lane_token = executor.lane_stream_token();
-        let birth = executor.birth.clone();
-        let result = executor.terminate();
-        if lane_attached
-            && result
-                .as_ref()
-                .is_err_and(|err| err.kind() == io::ErrorKind::TimedOut)
-        {
-            self.retire_poisoned_node_daemon_with_context(
-                &birth,
-                lane_token,
-                Some(format!("{context}: lane refused to quiesce within grace")),
-            );
-        }
-        result
+        executor.terminate()
     }
 
-    /// Terminate any draining node daemon whose active sibling lanes have reached 0 (or whose
-    /// underlying OS process already exited; `cl-1415` / RB-1).
-    fn reap_draining_node_daemons(&self) {
-        self.reap_draining_node_daemons_excluding(None);
-    }
-
-    /// Like [`Self::reap_draining_node_daemons`], optionally excluding `faulting_lane_token` on
-    /// `poisoned_birth` when called synchronously from `retire_poisoned_node_daemon_with_context`
-    /// before the faulting lane itself has closed its socket.
-    fn reap_draining_node_daemons_excluding(
-        &self,
-        exclude: Option<(&Birth, Option<u64>)>,
-    ) {
-        let ready: Vec<DrainingNodeDaemon> = {
-            let mut draining = self.draining_daemons.lock().unwrap();
-            let mut finished = Vec::new();
-            let mut i = 0;
-            while i < draining.len() {
-                let no_other_lanes = match exclude {
-                    Some((birth, token)) if draining[i].control.birth == *birth => {
-                        !draining[i].control.has_other_registered_lanes(token)
-                    }
-                    _ => draining[i].control.registered_lane_stream_count() == 0,
-                };
-                if !draining[i].control.is_alive() || no_other_lanes {
-                    finished.push(draining.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            finished
-        };
-        for item in ready {
-            let birth = item.control.birth.clone();
-            tracing::info!(
-                pid = birth.pid,
-                fault = %item.fault_reason,
-                "all healthy sibling lanes drained from retired node daemon; terminating daemon"
-            );
-            if let Err(err) = item.control.terminate() {
-                tracing::warn!(
-                    pid = birth.pid,
-                    error = %err,
-                    "terminating drained node-wide cozy-runtime daemon failed"
-                );
-            }
-            self.purge_dead_node_daemon(&birth);
-        }
-    }
-
-    /// True when `birth` belongs to an active or draining, still-alive supervised node-wide
-    /// `cozy-runtime` daemon (which must never be waited on by single-lane `await_executor_exit`
-    /// paths). Non-blocking on [`NodeDaemonState::Starting`] (`cl-1415` / RB-8).
-    fn is_live_node_daemon(&self, birth: &Birth) -> bool {
-        if self
-            .draining_daemons
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|d| d.control.birth == *birth && d.control.is_alive())
-        {
-            return true;
-        }
-        let entries: Vec<Arc<NodeDaemonEntry>> = {
-            self.node_daemons.lock().unwrap().values().cloned().collect()
-        };
-        entries.into_iter().any(|entry| {
-            let state = entry.state.lock().unwrap();
-            matches!(
-                state.as_ref(),
-                Some(NodeDaemonState::Active { control, .. })
-                    if control.birth == *birth && control.is_alive()
-            )
-        })
-    }
-
-    /// Wait for process exit ONLY for births that are NOT a currently-alive supervised node-wide
-    /// daemon (preventing infinite deadlocks on single-lane cancel/error/replace paths).
     fn await_non_daemon_exits(&self, engine: &Arc<Engine>, births: &[Birth]) {
-        let wait_on: Vec<Birth> = births
-            .iter()
-            .filter(|b| !self.is_live_node_daemon(b))
-            .cloned()
-            .collect();
-        if !wait_on.is_empty() {
-            await_executor_exit(engine, &wait_on);
+        if !births.is_empty() {
+            await_executor_exit(engine, births);
         }
     }
 
@@ -3949,9 +3356,6 @@ impl Pool {
                         births.extend(record.process.iter().flat_map(executor_births));
                     }
                 }
-                // Never block waiting for a still-alive supervised node-wide daemon OS process
-                // when only a single lane failed or was canceled!
-                births.retain(|b| !self.is_live_node_daemon(b));
                 if !births.is_empty() {
                     await_executor_exit(engine, &births);
                     self.retire_returned(plan, start, &births);
@@ -4014,21 +3418,6 @@ impl Pool {
     fn idle_handles(&self) -> Vec<std::fs::File> {
         let mut handles: Vec<_> = self.sessions.lock().unwrap().values().filter_map(|s| s.executor.observer_pidfd().ok()).collect();
         handles.extend(self.deviceless.lock().unwrap().iter().filter_map(|s| s.executor.observer_pidfd().ok()));
-        let daemons: Vec<Arc<NodeDaemonEntry>> =
-            self.node_daemons.lock().unwrap().values().cloned().collect();
-        for entry in daemons {
-            let state = entry.state.lock().unwrap();
-            if let Some(NodeDaemonState::Active { control, .. }) = state.as_ref() {
-                if let Ok(fd) = control.observer_pidfd() {
-                    handles.push(fd);
-                }
-            }
-        }
-        for draining in self.draining_daemons.lock().unwrap().iter() {
-            if let Ok(fd) = draining.control.observer_pidfd() {
-                handles.push(fd);
-            }
-        }
         handles
     }
     /// Idle executors that exited leave the pool, and their processes are reaped as they go.
@@ -4049,32 +3438,6 @@ impl Pool {
         for (plan, start, birth) in gone {
             self.retire_returned(&plan, start, &[birth]);
         }
-        let daemons: Vec<Arc<NodeDaemonEntry>> =
-            self.node_daemons.lock().unwrap().values().cloned().collect();
-        for entry in daemons {
-            let dead_control = {
-                let mut state = entry.state.lock().unwrap();
-                match state.as_ref() {
-                    Some(NodeDaemonState::Active { control, .. }) if !control.is_alive() => {
-                        match std::mem::replace(&mut *state, Some(NodeDaemonState::MultiLaneKnown)) {
-                            Some(NodeDaemonState::Active { control, .. }) => Some(control),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(control) = dead_control {
-                let dead_birth = control.birth.clone();
-                tracing::warn!(
-                    pid = dead_birth.pid,
-                    "reaping exited idle node-wide cozy-runtime daemon"
-                );
-                let _ = control.terminate();
-                self.purge_dead_node_daemon(&dead_birth);
-            }
-        }
-        self.reap_draining_node_daemons();
     }
     /// A call's degree as its declaration, this machine, and `generation`'s executor set it:
     /// 0 for `accelerator=False` or a machine with no GPU, else its constructed slots' group,
@@ -4126,15 +3489,14 @@ impl Pool {
         }
     }
 
-    /// Look up truthful multi-GPU degrees for `(package, entrypoint)` solely from the runtime's
-    /// advertised `Hello::parallel_capabilities`. Returns `None` whenever the runtime has not
-    /// advertised multi-GPU support for `(package, entrypoint)` (fail-closed single-GPU).
+    /// Look up truthful multi-GPU degrees for `(package, entrypoint)` under Option B (`cl-1444`:
+    /// arbitrary per-gang NCCL communicators across `N` permanent per-GPU pure-executor workers).
     fn runtime_parallel_degrees(
         &self,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
         package: &str,
         entrypoint: &str,
-        allow_probe: bool,
+        _allow_probe: bool,
     ) -> Option<Vec<u32>> {
         if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
             return None;
@@ -4144,41 +3506,23 @@ impl Pool {
             "ltx-2.5" => "ltx25",
             other => other,
         };
-        let (binary, multi_call) = match native_executor {
-            Some(crate::native_executor::NativeExecutor::Strassen(path)) => (path.as_path(), false),
-            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
-                (path.as_path(), true)
-            }
-            Some(crate::native_executor::NativeExecutor::StrassenWasm {
-                binary,
-                multi_call,
-                uses_custom_gpu_kernels: false,
-                ..
-            }) => (binary.as_path(), *multi_call),
-            _ => return None,
-        };
-        let effective_probe =
-            allow_probe && Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint);
-        if !self.node_daemon_supports_multi_lane(binary, multi_call, effective_probe) {
+        let is_strassen = matches!(
+            native_executor,
+            Some(
+                crate::native_executor::NativeExecutor::Strassen(_)
+                    | crate::native_executor::NativeExecutor::StrassenMultiCall(_)
+                    | crate::native_executor::NativeExecutor::StrassenWasm {
+                        uses_custom_gpu_kernels: false,
+                        ..
+                    }
+            )
+        );
+        if !is_strassen || !Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint) {
             return None;
         }
-        let canonical_path = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-        let daemon_key = strassen_daemon_key(&canonical_path, multi_call);
-        let entry = {
-            let map = self.node_daemons.lock().unwrap();
-            map.get(&daemon_key).cloned()
-        }?;
-        let caps = entry.capabilities.lock().unwrap().clone();
-        if caps.is_empty() {
-            return None;
-        }
-        let cap = caps.iter().find(|cap| {
-            (cap.family == canonical_family || cap.family == leaf)
-                && (cap.entrypoints.is_empty()
-                    || cap.entrypoints.iter().any(|ep| ep == entrypoint))
-        })?;
         let avail = self.devices.len() as u32;
-        let mut degrees = api::estimate::sanitize_ulysses_degrees(&cap.supported_degrees, avail);
+        let all_widths: Vec<u32> = (1..=avail).collect();
+        let mut degrees = api::estimate::sanitize_ulysses_degrees(&all_widths, avail);
         if !degrees.contains(&1) {
             degrees.push(1);
             degrees.sort_unstable();
@@ -4259,82 +3603,23 @@ impl Pool {
     fn supports_multi_gpu_for_native_with_probe(
         &self,
         native: Option<&crate::native_executor::NativeExecutor>,
-        allow_probe: bool,
+        _allow_probe: bool,
     ) -> bool {
+        if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
         match native {
             None => true,
             Some(exec) if exec.supports_multi_gpu_group() => true,
-            Some(crate::native_executor::NativeExecutor::Strassen(bin)) => {
-                self.node_daemon_supports_multi_lane(bin, false, allow_probe)
-            }
-            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(bin)) => {
-                self.node_daemon_supports_multi_lane(bin, true, allow_probe)
-            }
+            Some(
+                crate::native_executor::NativeExecutor::Strassen(_)
+                | crate::native_executor::NativeExecutor::StrassenMultiCall(_)
+                | crate::native_executor::NativeExecutor::StrassenWasm {
+                    uses_custom_gpu_kernels: false,
+                    ..
+                },
+            ) => true,
             Some(_) => false,
-        }
-    }
-
-    /// True when a node-wide `cozy-runtime` daemon for `binary` supports `Hello::multi_lane > 0`
-    /// on this multi-GPU pool.
-    ///
-    /// When `allow_probe` is `true`, a fresh multi-GPU pool before Run #1 has spawned any lane
-    /// (or after a daemon was retired/exited) lazily ensures/probes the node daemon once (`Hello`
-    /// handshake only, zero GPU memory) so Run #1 immediately unlocks multi-GPU Ulysses gang
-    /// scheduling (`degree > 1`). When `allow_probe` is `false`, returns cached capability only
-    /// without spawning any subprocess.
-    pub(crate) fn node_daemon_supports_multi_lane(
-        &self,
-        binary: &Path,
-        multi_call: bool,
-        allow_probe: bool,
-    ) -> bool {
-        if self.stopped.load(Ordering::Acquire) || self.devices.len() <= 1 {
-            return false;
-        }
-        let canonical_path = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-        let daemon_key = strassen_daemon_key(&canonical_path, multi_call);
-        let entry = {
-            let map = self.node_daemons.lock().unwrap();
-            map.get(&daemon_key).cloned()
-        };
-        if let Some(entry) = entry {
-            let state = entry.state.lock().unwrap();
-            match state.as_ref() {
-                Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => return true,
-                Some(NodeDaemonState::Active { .. }) | Some(NodeDaemonState::MultiLaneKnown)
-                    if !allow_probe =>
-                {
-                    return true;
-                }
-                Some(NodeDaemonState::ProbeFailed { at })
-                    if !allow_probe || at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        if !allow_probe || !canonical_path.is_file() {
-            return false;
-        }
-        match self.ensure_node_daemon_for_binary(
-            None,
-            None,
-            &daemon_key,
-            &canonical_path,
-            multi_call,
-            true,
-        ) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(err) => {
-                tracing::debug!(
-                    binary = %daemon_key,
-                    error = %err,
-                    "node-wide cozy-runtime multi-lane capability probe failed; capping to degree=1"
-                );
-                false
-            }
         }
     }
 
@@ -4814,7 +4099,7 @@ impl Pool {
     }
     fn permit(self: &Arc<Self>, root: Option<&RootKey>, family: Option<&RunKey>, devices: std::ops::Range<usize>, claims: &Claims) -> Option<Permit> {
         let token = self.allocations.call(root, family, devices, claims)?;
-        Some(Permit { pool: self.clone(), token, _tier2_resume: None })
+        Some(Permit { pool: self.clone(), token })
     }
     /// Resets transient per-pass interactive waiter state in `Allocations` (`xs-262`).
     pub(crate) fn begin_dispatch_pass(&self) {
@@ -4887,14 +4172,14 @@ impl Pool {
         engine: &Engine,
         root: &RootKey,
         claims: &mut Claims,
-        affinity: &crate::gpu_allocation::GpuAffinity,
+        affinity: &crate::scheduler::allocation::GpuAffinity,
     ) -> Result<std::ops::Range<usize>, Option<String>> {
         let (lane, yielded) = self.allocations.lane_with_affinity(root, claims, affinity);
         for (holder, lane) in yielded {
             self.note_gpus(engine, &holder, "release", lane, Some(root));
         }
         match lane {
-            crate::gpu_allocation::Lane::Held { lane, new } => {
+            crate::scheduler::allocation::Lane::Held { lane, new } => {
                 if new {
                     self.note_gpus(engine, root, "grant", lane.clone(), None);
                     // Its width, chosen as this call went (cl-1187): what its later calls are prepared at and its time is counted at.
@@ -4907,10 +4192,10 @@ impl Pool {
                 }
                 Ok(lane)
             }
-            crate::gpu_allocation::Lane::Waiting { behind, blocker, new } => {
+            crate::scheduler::allocation::Lane::Waiting { behind, blocker, new } => {
                 // Ended, with no thread of it left to drop what it holds, and still holding it: an
                 // attempt's slots end before its thread does, so this order rules out its teardown.
-                if let crate::gpu_allocation::Blocker::Request { root: holder_root, hint: false } = blocker {
+                if let crate::scheduler::allocation::Blocker::Request { root: holder_root, hint: false } = blocker {
                     let holder_id = holder_root.id_string();
                     let holder_result = crate::sealed_vault::within_scope_opt(holder_root.scope.as_deref(), || {
                         engine.get(&holder_id)
@@ -5137,7 +4422,7 @@ impl Pool {
         engine: &Engine,
         plan: &Plan,
         root: &RootKey,
-        affinity: &crate::gpu_allocation::GpuAffinity,
+        affinity: &crate::scheduler::allocation::GpuAffinity,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
     ) -> Option<(usize, Permit)> {
         if plan.degree != 1
@@ -5197,7 +4482,7 @@ impl Pool {
             vlm_ram_warm: bool,
             available: u64,
             device: usize,
-            headroom: crate::gpu_allocation::SharedVramHeadroom,
+            headroom: crate::scheduler::allocation::SharedVramHeadroom,
         }
         let mut candidates: Vec<SharedCandidate> = Vec::new();
         for d in 0..self.devices.len() {
@@ -5212,7 +4497,7 @@ impl Pool {
             let reclaimable_varena_bytes = self.devices[d].idle_bytes();
             let vlm_already_warm = affinity.is_vram_warm(&(d..d + 1));
             let vlm_ram_warm = affinity.ram_lanes.iter().any(|l| l.contains(&d));
-            let headroom = crate::gpu_allocation::SharedVramHeadroom {
+            let headroom = crate::scheduler::allocation::SharedVramHeadroom {
                 gpu_total_bytes,
                 live_free_bytes,
                 reclaimable_varena_bytes,
@@ -5262,372 +4547,10 @@ impl Pool {
                     "vlm_footprint_bytes": headroom.vlm_footprint_bytes,
                     "vlm_already_warm": headroom.vlm_already_warm,
                 }));
-                return Some((device, Permit { pool: self.clone(), token, _tier2_resume: None }));
+                return Some((device, Permit { pool: self.clone(), token }));
             }
         }
         None
-    }
-
-    /// Tier 2 cooperative step-boundary pause/resume admission (`xs-262`, Owner decision 2026-12-18):
-    /// when Tier 0 (free GPU) and Tier 1 (`>=44 GiB` 1-GPU co-tenancy) cannot place an `Interactive`
-    /// LLM/VLM call (e.g. `<44 GiB` consumer GPU or active multi-GPU gang), non-blockingly asks a
-    /// yieldable background invoke to pause at its next step boundary (`Command::Yield`), and on
-    /// the immediate wakeup after `Event::Yielded`, grants an interactive lease with an RAII
-    /// [`Tier2ResumeGuard`] that guarantees `Command::Resume` on completion, error, or cancel.
-    fn try_tier2_yield_interactive_place(
-        self: &Arc<Self>,
-        engine: &Engine,
-        plan: &Plan,
-        root: &RootKey,
-        native_executor: Option<&crate::native_executor::NativeExecutor>,
-    ) -> Option<(usize, Permit)> {
-        if plan.degree != 1
-            || !matches!(native_executor, Some(crate::native_executor::NativeExecutor::Llm(_)))
-            || !self.allocations.free_devices().is_empty()
-        {
-            return None;
-        }
-        let candidates: Vec<Arc<ActiveYieldable>> = {
-            let map = self.active_yieldable.lock().unwrap();
-            let mut list: Vec<Arc<ActiveYieldable>> = map
-                .values()
-                .filter(|y| !y.priority.is_interactive() && !y.lane.is_empty())
-                .cloned()
-                .collect();
-            // Prefer highest GPU index in lane (`N-1`) to keep interactive LLM off GPU 0.
-            list.sort_by_key(|y| std::cmp::Reverse(y.lane.end));
-            list
-        };
-        if candidates.is_empty() {
-            return None;
-        }
-
-        // Pass 1: if any background invoke is ALREADY yielded at a step boundary, claim its
-        // highest-index GPU immediately and attach the RAII `Command::Resume` drop guard!
-        for y in &candidates {
-            let device = y.lane.end.saturating_sub(1);
-            let mut phase = y.phase.lock().unwrap();
-            if let Tier2YieldPhase::Yielded {
-                freed_bytes,
-                leased: false,
-                ..
-            } = *phase
-            {
-                if let Some(token) = self.allocations.call_yielded_interactive(root, device) {
-                    *phase = Tier2YieldPhase::Yielded {
-                        for_root: root.clone(),
-                        freed_bytes,
-                        leased: true,
-                    };
-                    drop(phase);
-                    tracing::info!(
-                        root = ?root,
-                        yielded_run = %y.run_key,
-                        gpu = %self.devices[device].entry,
-                        freed_mib = freed_bytes >> 20,
-                        "tier2 step-boundary yielded GPU leased to interactive VLM (xs-262)"
-                    );
-                    self.notes.note(serde_json::json!({
-                        "event": "tier2_yield_interactive_admit",
-                        "root": root.seq,
-                        "scope": root.scope,
-                        "yielded_run": y.run_key.id,
-                        "yielded_scope": y.run_key.scope,
-                        "plan": plan.construction,
-                        "gpu": self.devices[device].entry,
-                        "freed_bytes": freed_bytes,
-                    }));
-                    return Some((
-                        device,
-                        Permit {
-                            pool: self.clone(),
-                            _tier2_resume: Some(Tier2ResumeGuard {
-                                pool: self.clone(),
-                                device,
-                                yieldable: Arc::clone(y),
-                            }),
-                            token,
-                        },
-                    ));
-                }
-            }
-        }
-
-        // Pass 2: if a yield is already in flight (Pending) for a candidate, wait for its
-        // `Event::Yielded` wakeup without issuing duplicate `Command::Yield` requests.
-        let now = Instant::now();
-        for y in &candidates {
-            let phase = y.phase.lock().unwrap();
-            if matches!(*phase, Tier2YieldPhase::Pending { .. }) {
-                return None;
-            }
-        }
-
-        // Pass 3: non-blockingly send `Command::Yield` to the best eligible background invoke
-        // (skipping runs already in peak VAE decode or declined).
-        for y in &candidates {
-            if engine
-                .get_in_scope(&y.run_key)
-                .ok()
-                .is_some_and(|rec| is_in_peak_vae_stage(&rec))
-            {
-                continue;
-            }
-            let should_send = {
-                let mut phase = y.phase.lock().unwrap();
-                match *phase {
-                    Tier2YieldPhase::Running => {
-                        *phase = Tier2YieldPhase::Pending {
-                            for_root: root.clone(),
-                            requested_at: now,
-                        };
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            if should_send {
-                let sent = y.line.send(&Command::Yield(executor_api::Yield {
-                    request_id: y.run_key.id.clone(),
-                    reason: "interactive_preempt".into(),
-                }));
-                if sent {
-                    tracing::info!(
-                        root = ?root,
-                        target_run = %y.run_key,
-                        lane = ?y.lane,
-                        "tier2 requested cooperative step-boundary yield for interactive VLM (xs-262)"
-                    );
-                    // Safety watchdog: if the interactive waiter is cancelled before claiming a
-                    // yielded GPU, automatically send `Command::Resume` so no render stays stuck.
-                    let watch_y = Arc::clone(y);
-                    let watch_root = root.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("tier2-yield-watchdog".into())
-                        .spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_secs(15));
-                            let resume_unclaimed = {
-                                let mut phase = watch_y.phase.lock().unwrap();
-                                match &*phase {
-                                    Tier2YieldPhase::Yielded {
-                                        for_root,
-                                        leased: false,
-                                        ..
-                                    } if *for_root == watch_root => {
-                                        *phase = Tier2YieldPhase::Running;
-                                        true
-                                    }
-                                    Tier2YieldPhase::Pending {
-                                        for_root,
-                                        requested_at,
-                                    } if *for_root == watch_root && *requested_at == now => {
-                                        *phase = Tier2YieldPhase::Running;
-                                        true
-                                    }
-                                    _ => false,
-                                }
-                            };
-                            if resume_unclaimed {
-                                let _ = watch_y.line.send(&Command::Resume(executor_api::Resume {
-                                    request_id: watch_y.run_key.id.clone(),
-                                }));
-                            }
-                        });
-                    return None;
-                } else {
-                    *y.phase.lock().unwrap() = Tier2YieldPhase::Declined;
-                }
-            }
-        }
-        None
-    }
-
-    /// Unload or demote any idle standalone `cozy-llama` session occupying `device` BEFORE
-    /// sending `Command::Resume` to a Tier 2 step-boundary yielded background render (`xs-262`).
-    ///
-    /// On `>= 44 GiB` GPUs (e.g. 48–192 GiB multi-GPU gangs), prefers `Command::Map(Level::Ram)`
-    /// so `PinnedGgufHostCache` stays warm in host RAM while freeing 100% of GPU weights & KV
-    /// cache; on `< 44 GiB` consumer GPUs (or if `Map(Level::Ram)` declines/fails), terminates the
-    /// idle `cozy-llama` PID so 0 bytes of residual CUDA context remain before the paused DiT
-    /// remaps 20+ GiB of VMM slabs.
-    fn unload_idle_llm_before_tier2_resume(&self, device: usize) {
-        let large_gpu = self
-            .gpu_total_bytes(device)
-            .is_some_and(|total| total >= crate::gpu_allocation::SHARED_INTERACTIVE_MIN_GPU_BYTES);
-        let mut kept_demoted = std::collections::HashSet::<SessionKey>::new();
-        let mut changed = false;
-        loop {
-            let popped = {
-                let mut sessions = self.sessions.lock().unwrap();
-                let key = sessions
-                    .iter()
-                    .find(|(key, session)| {
-                        !kept_demoted.contains(*key)
-                            && session.is_standalone_cozy_llama()
-                            && session.lane().contains(&device)
-                    })
-                    .map(|(key, _)| key.clone());
-                key.and_then(|key| sessions.remove(&key).map(|session| (key, session)))
-            };
-            let Some((key, mut previous)) = popped else { break };
-
-            if large_gpu {
-                let holds_gpu = self.session_holds_gpu_vram(&previous);
-                let keep_alive = if !holds_gpu {
-                    self.session_holds_host_cache(&previous)
-                        && !self.stopped.load(Ordering::Acquire)
-                        && previous.executor.idle()
-                } else {
-                    let demote_reply = previous.executor.command(
-                        &Command::Map(Map {
-                            construction: "*".into(),
-                            level: executor_api::Level::Ram,
-                            request_id: String::new(),
-                            entrypoint: String::new(),
-                            payload: None,
-                            build: Vec::new(),
-                        }),
-                        &mut device_executor::Baseline,
-                    );
-                    match demote_reply {
-                        Ok(ref reply)
-                            if reply.ok
-                                && reply.poisoned.is_empty()
-                                && !is_reply_cuda_poisoned(reply)
-                                && !self.stopped.load(Ordering::Acquire)
-                                && previous.executor.idle() =>
-                        {
-                            match reply.resident_models.as_deref() {
-                                Some(snapshot) => {
-                                    let has_gpu = snapshot
-                                        .iter()
-                                        .any(|m| m.tier == executor_api::ResidencyTier::Gpu);
-                                    let has_ram = snapshot
-                                        .iter()
-                                        .any(|m| m.tier == executor_api::ResidencyTier::Ram);
-                                    if !has_gpu && has_ram {
-                                        self.reconcile_resident_models(&mut previous, snapshot);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                                None => false,
-                            }
-                        }
-                        _ => false,
-                    }
-                };
-                if keep_alive {
-                    let leftover = {
-                        let mut sessions = self.sessions.lock().unwrap();
-                        if !self.stopped.load(Ordering::Acquire) && !sessions.contains_key(&key) {
-                            sessions.insert(key.clone(), previous);
-                            None
-                        } else {
-                            Some(previous)
-                        }
-                    };
-                    if let Some(stale) = leftover {
-                        let plan = stale.env.clone();
-                        let start = stale.start;
-                        let lane_attached = stale.executor.is_lane_attached();
-                        let birth = stale.executor.birth.clone();
-                        let _ = stale.executor.terminate();
-                        self.retire_lane_session(&plan, start, &birth, lane_attached);
-                    }
-                    kept_demoted.insert(key);
-                    changed = true;
-                    continue;
-                }
-            }
-
-            let (plan, start) = (previous.env.clone(), previous.start);
-            let lane_attached = previous.executor.is_lane_attached();
-            let birth = previous.executor.birth.clone();
-            let _ = previous.executor.terminate();
-            self.retire_lane_session(&plan, start, &birth, lane_attached);
-            changed = true;
-        }
-        if changed {
-            self.idle_changed();
-            self.sync_external_busy_gpus_to_node_daemons();
-        }
-    }
-
-    /// Notify every live supervised `cozy-runtime` node daemon that advertises
-    /// `Hello::external_gpus > 0` of which logical GPU ordinals are currently held by external
-    /// non-daemon executors (standalone `cozy-llama`, isolated workers) so `TePlacementRouter`
-    /// never grabs a peer GPU owned by Engine (`cl-1414` SC-8).
-    fn sync_external_busy_gpus_to_node_daemons(&self) {
-        let mut daemon_pids = std::collections::BTreeSet::<u32>::new();
-        let mut lines = Vec::<device_executor::Line>::new();
-        {
-            let daemons = self.node_daemons.lock().unwrap();
-            for entry in daemons.values() {
-                if let Some(NodeDaemonState::Active { control, .. }) = &*entry.state.lock().unwrap() {
-                    daemon_pids.insert(control.birth.pid);
-                    // Capability gate (`cl-1414` SC-8): never send `Command::ExternalGpus` to an
-                    // older node daemon that does not advertise `external_gpus > 0`, or its
-                    // control socket would fail to decode the unknown command.
-                    if control.external_gpus > 0 {
-                        lines.push(control.line.clone());
-                    }
-                }
-            }
-        }
-        if lines.is_empty() {
-            return;
-        }
-        // Snapshot idle external sessions whose constructions are completely demoted off GPU VRAM
-        // (e.g. `cozy-llama` in `Level::Host` RAM cache) without nesting locks.
-        let idle_candidates: Vec<(u32, Birth)> = {
-            let sessions = self.sessions.lock().unwrap();
-            sessions
-                .values()
-                .filter(|s| {
-                    !s.executor.is_lane_attached()
-                        && !s.loaded.values().any(|&level| level == Level::Gpu)
-                })
-                .map(|s| (s.executor.birth.pid, s.executor.birth.clone()))
-                .collect()
-        };
-        let demoted_idle_pids: std::collections::BTreeSet<u32> = if idle_candidates.is_empty() {
-            std::collections::BTreeSet::new()
-        } else {
-            let levels = self.levels.lock().unwrap();
-            idle_candidates
-                .into_iter()
-                .filter(|(_, birth)| {
-                    !levels
-                        .values()
-                        .any(|entry| entry.owner == *birth && entry.level == Level::Gpu)
-                })
-                .map(|(pid, _)| pid)
-                .collect()
-        };
-        let mut busy: Vec<i32> = {
-            let leaders = self.leaders.lock().unwrap();
-            leaders
-                .iter()
-                .filter(|(pid, leader)| {
-                    !daemon_pids.contains(pid)
-                        && !demoted_idle_pids.contains(pid)
-                        && !leader.birth.ended().unwrap_or(true)
-                })
-                .flat_map(|(_, leader)| {
-                    let width = leader.degree.max(1);
-                    (leader.start..leader.start.saturating_add(width))
-                        .filter_map(|gpu| i32::try_from(gpu).ok())
-                })
-                .collect()
-        };
-        busy.sort_unstable();
-        busy.dedup();
-        let cmd = Command::ExternalGpus(executor_api::ExternalGpus { busy_devices: busy });
-        for line in lines {
-            let _ = line.send(&cmd);
-        }
     }
 
     /// Dispatch-time placement extending [`Self::place`] with:
@@ -5691,28 +4614,19 @@ impl Pool {
                 self.note_gpus(engine, &holder, "release", ended, root);
             }
             if let Some(token) = token {
-                placed = Some((*start, Permit { pool: self.clone(), token, _tier2_resume: None }));
+                placed = Some((*start, Permit { pool: self.clone(), token }));
                 break;
             }
         }
         if placed.is_none() && !deferred_soonest && lane.is_none() && priority.is_interactive() {
             if let Some(root_key) = root {
-                placed = self
-                    .try_shared_interactive_place(
-                        engine,
-                        plan,
-                        root_key,
-                        &affinity,
-                        native_executor,
-                    )
-                    .or_else(|| {
-                        self.try_tier2_yield_interactive_place(
-                            engine,
-                            plan,
-                            root_key,
-                            native_executor,
-                        )
-                    });
+                placed = self.try_shared_interactive_place(
+                    engine,
+                    plan,
+                    root_key,
+                    &affinity,
+                    native_executor,
+                );
             }
         }
         match (&placed, root) {
@@ -6023,12 +4937,8 @@ impl Pool {
                         drop(halt);
                         let births = born.into_inner().unwrap();
                         self.await_non_daemon_exits(engine, &births);
-                        let non_daemon: Vec<Birth> = births
-                            .into_iter()
-                            .filter(|b| !self.is_live_node_daemon(b))
-                            .collect();
-                        if !non_daemon.is_empty() {
-                            self.retire_returned(&plan.executor, start, &non_daemon);
+                        if !births.is_empty() {
+                            self.retire_returned(&plan.executor, start, &births);
                         }
                         return Err(error);
                     }
@@ -6053,21 +4963,9 @@ impl Pool {
             }
             Err(error) => {
                 let lane_attached = session.executor.is_lane_attached();
-                let lane_token = session.executor.lane_stream_token();
                 let birth = session.executor.birth.clone();
                 let births = session_exit_births(&session);
-                let daemon_fault = lane_attached
-                    .then(|| self.daemon_fault_reason(&birth))
-                    .flatten();
-                let (error, quiesce_timed_out) =
-                    ended_with(engine, "", error, session.executor, daemon_fault.as_deref());
-                if lane_attached && quiesce_timed_out {
-                    self.retire_poisoned_node_daemon_with_context(
-                        &birth,
-                        lane_token,
-                        Some(format!("warm load on GPU {start} refused to quiesce")),
-                    );
-                }
+                let (error, _) = ended_with(engine, "", error, session.executor, None);
                 self.await_non_daemon_exits(engine, &births);
                 self.retire_lane_session(&key, start, &birth, lane_attached);
                 Err(error)
@@ -6163,51 +5061,12 @@ impl Pool {
                 retired.push((plan, start, births));
             }
         }
-        // Terminate idle supervised node-wide daemons whose active lane count is now 0
-        // (leaving any daemon running an active foreground job untouched).
-        let daemon_entries: Vec<Arc<NodeDaemonEntry>> = self
-            .node_daemons
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        let mut evicted_daemons = 0u32;
-        let mut daemon_births = Vec::new();
-        for entry in daemon_entries {
-            let taken = {
-                let mut guard = entry.state.lock().unwrap();
-                match guard.as_ref() {
-                    Some(NodeDaemonState::Active { control, .. })
-                        if control.registered_lane_stream_count() == 0 =>
-                    {
-                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(NodeDaemonState::Active { control, .. }) = taken {
-                let birth = control.birth.clone();
-                daemon_births.push(birth.clone());
-                if let Err(err) = control.terminate_gracefully(NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT) {
-                    tracing::warn!(pid = birth.pid, error = %err, "evicting idle node daemon failed");
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                } else {
-                    evicted_daemons = evicted_daemons.saturating_add(1);
-                }
-                self.purge_dead_node_daemon(&birth);
-            }
-        }
-        self.reap_draining_node_daemons();
-        if !retired.is_empty() || !daemon_births.is_empty() {
+        if !retired.is_empty() {
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
             while Instant::now() < deadline {
                 if retired
                     .iter()
                     .flat_map(|(_, _, births)| births.iter())
-                    .chain(daemon_births.iter())
                     .all(|birth| birth.ended().unwrap_or(true))
                 {
                     break;
@@ -6226,7 +5085,7 @@ impl Pool {
         let active_runs = self.lanes.lock().unwrap().len() as u32;
         Ok(api::machine::Evicted {
             evicted_executors,
-            evicted_daemons,
+            evicted_daemons: 0,
             active_runs,
         })
     }
@@ -6238,7 +5097,7 @@ impl Pool {
         self.retire_native_executors_inner(true)
     }
 
-    fn retire_native_executors_inner(&self, retire_node_daemons: bool) -> io::Result<()> {
+    fn retire_native_executors_inner(&self, _retire_node_daemons: bool) -> io::Result<()> {
         let mut victims: Vec<Session> = Vec::new();
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -6286,25 +5145,7 @@ impl Pool {
                 retired.push((plan, start, births));
             }
         }
-        // Terminate supervised node-wide daemons when permitted (`retire_node_daemons`) BEFORE
-        // waiting for process exit so lane-attached handles never spin for 5s against a live
-        // daemon and hot-swap never leaves an old binary running. During on-demand JIT sidecar
-        // healing while other GPU lanes are active, skip terminating live shared daemons so we
-        // never SIGTERM active jobs on sibling GPUs.
-        let daemon_births = if retire_node_daemons {
-            match self.terminate_all_node_daemons() {
-                Ok(births) => births,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        if retired.is_empty() && daemon_births.is_empty() {
+        if retired.is_empty() {
             return match first_error {
                 Some(error) => Err(error),
                 None => Ok(()),
@@ -6315,7 +5156,6 @@ impl Pool {
             if retired
                 .iter()
                 .flat_map(|(_, _, births)| births.iter())
-                .chain(daemon_births.iter())
                 .all(|birth| birth.ended().unwrap_or(true))
             {
                 break;
@@ -6333,7 +5173,6 @@ impl Pool {
         let lingering: Vec<u32> = retired
             .iter()
             .flat_map(|(_, _, births)| births.iter())
-            .chain(daemon_births.iter())
             .filter(|birth| !birth.ended().unwrap_or(true))
             .map(|birth| birth.pid)
             .collect();
@@ -6365,7 +5204,6 @@ impl Pool {
             record(session.executor.terminate().map(|_| ()));
             self.ended(&plan, start);
         }
-        record(self.terminate_all_node_daemons().map(|_| ()));
         self.stop_watchers();
         match first_error {
             Some(error) => Err(error),
@@ -6534,7 +5372,6 @@ impl Pool {
         }
         let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition);
         let lane = self.lanes.lock().unwrap().remove(&run_key);
-        self.sync_external_busy_gpus_to_node_daemons();
         self.unstepped(&run_key);
         if let (Ok(Some(post)), Some(lane)) = (&mut result, lane) {
             self.report_faults(lane, post);
@@ -6605,47 +5442,6 @@ impl Pool {
             let (plan, start) = (session.env.clone(), session.start);
             session.executor.terminate()?;
             self.ended(&plan, start);
-        }
-        // Evict all Tier-0 stage-memo, pre-encode, and prepared-request state for `id` inside
-        // every live shared multi-lane node daemon. Clone control handles under lock and perform
-        // blocking `Command::ForgetProject` IPC strictly OFF-LOCK so supervisor mutexes are never
-        // held across IPC (`cl-1416` / RB-3).
-        let forget_cmd = Command::ForgetProject(executor_api::ForgetProject {
-            project: id.clone(),
-        });
-        let entries: Vec<Arc<NodeDaemonEntry>> = {
-            self.node_daemons.lock().unwrap().values().cloned().collect()
-        };
-        let mut active_controls: Vec<Arc<NodeDaemonControl>> = Vec::new();
-        for entry in entries {
-            let guard = entry.state.lock().unwrap();
-            if let Some(NodeDaemonState::Active { control, .. }) = guard.as_ref() {
-                if control.is_alive() {
-                    active_controls.push(Arc::clone(control));
-                }
-            }
-        }
-        let draining_controls: Vec<Arc<NodeDaemonControl>> = {
-            self.draining_daemons
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|d| d.control.is_alive())
-                .map(|d| Arc::clone(&d.control))
-                .collect()
-        };
-        for control in active_controls {
-            if let Err(err) = control.command(&forget_cmd, &mut device_executor::Baseline) {
-                tracing::warn!(
-                    pid = control.birth.pid,
-                    project = %id,
-                    error = %err,
-                    "ForgetProject on live node daemon failed"
-                );
-            }
-        }
-        for control in draining_controls {
-            let _ = control.command(&forget_cmd, &mut device_executor::Baseline);
         }
         self.reap();
         if self.leaders.lock().unwrap().values().any(|leader| leader.private_project.as_ref() == Some(id) && !leader.birth.ended().unwrap_or(false)) {
@@ -6741,12 +5537,7 @@ impl Pool {
                     engine.register_managed(id, birth.clone(), stops(cancel.clone()))
                 };
                 let created = self.new_session(engine, &held, &plan, start, on_birth);
-                let births: Vec<Birth> = born
-                    .into_inner()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|b| !self.is_live_node_daemon(b))
-                    .collect();
+                let births: Vec<Birth> = born.into_inner().unwrap();
                 *disposition = Disposition::Unknown(births.clone());
                 match created {
                     Err(error) if error.kind() == io::ErrorKind::Unsupported => {
@@ -6844,51 +5635,13 @@ impl Pool {
                     return Ok(post);
                 }
                 Err(error) => {
-                    let lane_attached = session.executor.is_lane_attached();
-                    let lane_token = session.executor.lane_stream_token();
-                    let daemon_still_alive = lane_attached && session.executor.is_alive();
-                    let birth = session.executor.birth.clone();
                     let births = session_exit_births(&session);
-                    if daemon_still_alive {
-                        *disposition = Disposition::ProvenEnded(Vec::new());
-                    } else {
-                        *disposition = Disposition::Unknown(births);
-                    }
-                    let daemon_fault = lane_attached
-                        .then(|| self.daemon_fault_reason(&birth))
-                        .flatten();
+                    *disposition = Disposition::Unknown(births);
                     if undelivered(&error) {
-                        let (err, _, quiesce_timed_out) =
-                            ending(error, session.executor, daemon_fault.as_deref());
-                        if lane_attached && quiesce_timed_out {
-                            self.retire_poisoned_node_daemon_with_context(
-                                &birth,
-                                lane_token,
-                                Some(format!("run {id}: lane on GPU {start} refused to quiesce")),
-                            );
-                        }
-                        if daemon_still_alive {
-                            self.retire_lane_session(&fresh.executor, start, &birth, true);
-                        }
+                        let (err, _, _) = ending(error, session.executor, None);
                         err
                     } else {
-                        let (err, quiesce_timed_out) = ended_with(
-                            engine,
-                            id,
-                            error,
-                            session.executor,
-                            daemon_fault.as_deref(),
-                        );
-                        if lane_attached && quiesce_timed_out {
-                            self.retire_poisoned_node_daemon_with_context(
-                                &birth,
-                                lane_token,
-                                Some(format!("run {id}: lane on GPU {start} refused to quiesce")),
-                            );
-                        }
-                        if daemon_still_alive {
-                            self.retire_lane_session(&fresh.executor, start, &birth, true);
-                        }
+                        let (err, _) = ended_with(engine, id, error, session.executor, None);
                         return Err(err);
                     }
                 }
@@ -6909,728 +5662,8 @@ impl Pool {
         self.run_on(engine, id, held, fresh, start, calls, disposition)
     }
 
-    /// Return or create the per-binary supervisor entry for a node-wide `cozy-runtime` daemon.
-    fn node_daemon_entry(&self, binary: &str) -> Arc<NodeDaemonEntry> {
-        let mut daemons = self.node_daemons.lock().unwrap();
-        daemons
-            .entry(binary.to_owned())
-            .or_insert_with(|| Arc::new(NodeDaemonEntry::default()))
-            .clone()
-    }
-
-    /// Purge all stale idle sessions, `levels`, `leaders`, `lane_leaders`, `models`, and `tenants`
-    /// owned by a crashed/exited node daemon incarnation so zero stale leases or warm-affinity
-    /// entries survive daemon restart.
-    fn purge_dead_node_daemon(&self, dead_birth: &Birth) {
-        let removed: Vec<Session> = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let keys: Vec<SessionKey> = sessions
-                .iter()
-                .filter(|(_, s)| s.executor.birth == *dead_birth)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| sessions.remove(&k))
-                .collect()
-        };
-        for session in removed {
-            let _ = session.executor.terminate();
-        }
-        self.levels
-            .lock()
-            .unwrap()
-            .retain(|_, entry| entry.owner != *dead_birth);
-        self.leaders
-            .lock()
-            .unwrap()
-            .retain(|_, leader| leader.birth != *dead_birth);
-        self.lane_leaders
-            .lock()
-            .unwrap()
-            .retain(|_, leader| leader.birth != *dead_birth);
-        self.tenants
-            .lock()
-            .unwrap()
-            .retain(|_, t| t.exact.birth() != dead_birth);
-        self.models.lock().unwrap().remove(&dead_birth.pid);
-        self.ledgers_exited();
-        self.idle_changed();
-    }
-
-    /// Retire a supervised node-wide `cozy-runtime` daemon whose CUDA context has been poisoned
-    /// on a GPU lane (`cl-1415` / RB-1; Owner decision 2026-12-18: Harden Shape A):
-    /// - Marks the supervisor slot back to `MultiLaneKnown` so new lanes spawn a fresh daemon.
-    /// - Immediately closes all idle sessions attached to `poisoned_birth`.
-    /// - If healthy sibling lanes on OTHER GPUs are still actively executing, moves the daemon
-    ///   into `draining_daemons` so they finish their current invoke cleanly, terminating the
-    ///   daemon once active sibling lanes reach 0; otherwise terminates immediately.
-    ///
-    /// Returns `true` when an active daemon matching `poisoned_birth` was found and retired.
-    fn retire_poisoned_node_daemon(&self, poisoned_birth: &Birth) -> bool {
-        self.retire_poisoned_node_daemon_with_context(poisoned_birth, None, None)
-    }
-
-    fn retire_poisoned_node_daemon_with_context(
-        &self,
-        poisoned_birth: &Birth,
-        faulting_lane_token: Option<u64>,
-        fault_reason: Option<String>,
-    ) -> bool {
-        let recorded_reason = fault_reason
-            .unwrap_or_else(|| "sticky fatal CUDA fault poisoned a GPU lane".into());
-        self.record_daemon_fault(poisoned_birth, recorded_reason.clone());
-        let entries: Vec<Arc<NodeDaemonEntry>> = {
-            self.node_daemons.lock().unwrap().values().cloned().collect()
-        };
-        let mut retired = false;
-        let mut taken_daemons: Vec<(Arc<NodeDaemonControl>, File)> = Vec::new();
-        for entry in entries {
-            let taken = {
-                let mut guard = entry.state.lock().unwrap();
-                match guard.as_ref() {
-                    Some(NodeDaemonState::Active { control, .. })
-                        if control.birth == *poisoned_birth =>
-                    {
-                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(NodeDaemonState::Active { control, _dir, .. }) = taken {
-                taken_daemons.push((control, _dir));
-                retired = true;
-            }
-        }
-        // Register `poisoned_birth` in `draining_daemons` BEFORE sweeping `self.sessions` so no
-        // healthy sibling finishing `Ok` in `keep_idle` can observe `is_draining_node_daemon ==
-        // false` and strand an idle lane on the poisoned daemon (`cl-1415` / RB-1 TOCTOU fix).
-        if !taken_daemons.is_empty() {
-            let mut draining = self.draining_daemons.lock().unwrap();
-            for (control, dir) in taken_daemons {
-                draining.push(DrainingNodeDaemon {
-                    control,
-                    _dir: dir,
-                    fault_reason: recorded_reason.clone(),
-                });
-            }
-        }
-        // Close all idle sessions attached to `poisoned_birth` immediately so they cannot be
-        // reused and so only genuinely active in-flight sibling lanes remain registered.
-        let idle_sessions: Vec<Session> = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let keys: Vec<SessionKey> = sessions
-                .iter()
-                .filter(|(_, s)| s.executor.birth == *poisoned_birth)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| sessions.remove(&k))
-                .collect()
-        };
-        for session in idle_sessions {
-            let (env, start) = (session.env.clone(), session.start);
-            let _ = session.executor.terminate();
-            let lane_key = SessionKey::new(&env, start);
-            self.lane_leaders.lock().unwrap().remove(&lane_key);
-            self.levels.lock().unwrap().retain(|key, entry| {
-                !(entry.owner == *poisoned_birth && key.start == start)
-            });
-        }
-        // Reap immediately if no healthy sibling lanes remain (excluding `faulting_lane_token`),
-        // terminating the poisoned daemon and purging its metadata right away; otherwise leave it
-        // in `draining_daemons` until the remaining healthy sibling lanes finish.
-        self.reap_draining_node_daemons_excluding(Some((poisoned_birth, faulting_lane_token)));
-        if self.is_draining_node_daemon(poisoned_birth) {
-            tracing::warn!(
-                pid = poisoned_birth.pid,
-                fault = %recorded_reason,
-                "marking CUDA-poisoned node daemon as draining while healthy sibling GPU lanes finish"
-            );
-            self.idle_changed();
-        } else if !retired {
-            self.purge_dead_node_daemon(poisoned_birth);
-        }
-        retired
-    }
-
-    /// Gracefully terminate every active node-wide `cozy-runtime` daemon that has zero attached
-    /// lanes (`registered_lane_stream_count() == 0`) so tight-VRAM GPUs (e.g. 24 GB RTX 4090
-    /// loading a ~22.8 GB standalone LLM) reclaim 100% of VRAM (daemon primary CUDA context +
-    /// sidecar `cozy-llama` CUDA context). Transitions each retired daemon entry back to
-    /// `MultiLaneKnown` so the next `cozy-runtime` call respawns cleanly without re-probing.
-    fn retire_idle_node_daemons(
-        &self,
-        engine: &Engine,
-        id: &str,
-        incoming: &Session,
-        stage_message: &str,
-        note_event: &str,
-    ) -> usize {
-        let entries: Vec<Arc<NodeDaemonEntry>> = {
-            self.node_daemons.lock().unwrap().values().cloned().collect()
-        };
-        let lane = incoming.lane();
-        let mut terminated = 0usize;
-        for entry in entries {
-            let taken = {
-                let mut guard = entry.state.lock().unwrap();
-                match guard.as_ref() {
-                    Some(NodeDaemonState::Active { control, .. })
-                        if control.birth != incoming.executor.birth
-                            && control.registered_lane_stream_count() == 0 =>
-                    {
-                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(NodeDaemonState::Active { control, .. }) = taken {
-                if !id.is_empty() {
-                    say(engine, id, stage_message);
-                }
-                let birth = control.birth.clone();
-                let pid = birth.pid;
-                tracing::info!(
-                    pid,
-                    incoming = %incoming.env,
-                    gpus = ?lane,
-                    "terminating idle node-wide cozy-runtime daemon to reclaim full VRAM for tight incoming job"
-                );
-                if let Err(err) = control.terminate_gracefully(NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT) {
-                    tracing::warn!(
-                        pid,
-                        error = %err,
-                        "graceful termination of idle node-wide cozy-runtime daemon failed"
-                    );
-                }
-                self.purge_dead_node_daemon(&birth);
-                self.idle_changed();
-                self.notes.note(serde_json::json!({
-                    "event": note_event,
-                    "pid": pid,
-                    "incoming": incoming.env,
-                    "gpus": lane,
-                }));
-                terminated += 1;
-            }
-        }
-        terminated
-    }
-
-    /// Terminate every active supervised node-wide `cozy-runtime` daemon cleanly, returning the
-    /// terminated daemon `Birth`s so callers like `retire_native_executors` can await their exit.
-    fn terminate_all_node_daemons(&self) -> io::Result<Vec<Birth>> {
-        let entries: Vec<Arc<NodeDaemonEntry>> = {
-            let mut daemons = self.node_daemons.lock().unwrap();
-            std::mem::take(&mut *daemons).into_values().collect()
-        };
-        let mut first_error = None;
-        let mut terminated_births = Vec::new();
-        for entry in entries {
-            let state = {
-                let mut guard = entry.state.lock().unwrap();
-                let prev = guard.take();
-                entry.ready.notify_all();
-                prev
-            };
-            if let Some(NodeDaemonState::Active { control, .. }) = state {
-                let birth = control.birth.clone();
-                terminated_births.push(birth.clone());
-                if let Err(err) = control.terminate() {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-                self.purge_dead_node_daemon(&birth);
-            }
-        }
-        let draining = std::mem::take(&mut *self.draining_daemons.lock().unwrap());
-        for item in draining {
-            let birth = item.control.birth.clone();
-            terminated_births.push(birth.clone());
-            if let Err(err) = item.control.terminate() {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            self.purge_dead_node_daemon(&birth);
-        }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(terminated_births),
-        }
-    }
-
-    /// Ensure the single node-wide `cozy-runtime` daemon owning all envelope GPUs `0..N-1` is
-    /// running for `binary`, requiring `Hello::multi_lane > 0`.
-    fn ensure_node_daemon(
-        &self,
-        engine: &Arc<Engine>,
-        held: &HeldGeneration,
-        binary: &str,
-    ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
-        let (binary_path, multi_call) = match held.record.native_executor.as_ref() {
-            Some(crate::native_executor::NativeExecutor::Strassen(path)) => (path.clone(), false),
-            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
-                (path.clone(), true)
-            }
-            Some(crate::native_executor::NativeExecutor::StrassenWasm {
-                binary,
-                multi_call,
-                uses_custom_gpu_kernels: false,
-                ..
-            }) => (binary.clone(), *multi_call),
-            Some(crate::native_executor::NativeExecutor::StrassenWasm {
-                uses_custom_gpu_kernels: true,
-                ..
-            }) => return Ok(None),
-            _ => (PathBuf::from(binary), false),
-        };
-        self.ensure_node_daemon_for_binary(
-            Some(engine),
-            Some(held),
-            binary,
-            &binary_path,
-            multi_call,
-            false,
-        )
-    }
-
-    fn ensure_node_daemon_for_binary(
-        &self,
-        engine: Option<&Arc<Engine>>,
-        held: Option<&HeldGeneration>,
-        binary: &str,
-        binary_path: &Path,
-        multi_call: bool,
-        is_probe: bool,
-    ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
-        struct CleanupDir(Option<PathBuf>);
-        impl Drop for CleanupDir {
-            fn drop(&mut self) {
-                if let Some(path) = self.0.take() {
-                    let _ = fs::remove_dir_all(&path);
-                }
-            }
-        }
-
-        struct StartingGuard<'a> {
-            entry: &'a NodeDaemonEntry,
-            restore: Option<Option<NodeDaemonState>>,
-        }
-        impl Drop for StartingGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(prev) = self.restore.take() {
-                    let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(guard.as_ref(), Some(NodeDaemonState::Starting)) {
-                        *guard = prev;
-                    }
-                    self.entry.ready.notify_all();
-                }
-            }
-        }
-
-        if self.stopped.load(Ordering::Acquire) || self.devices.is_empty() {
-            return Ok(None);
-        }
-        let entry = self.node_daemon_entry(binary);
-        // RB-8: transition to `NodeDaemonState::Starting` and DROP `entry.state` before running
-        // `DeviceExecutor::spawn_owned` + `Hello` so non-blocking readers (`is_live_node_daemon`,
-        // `reap`, `idle_handles`) never stall on daemon startup.
-        let mut starting_guard = loop {
-            let mut guard = entry.state.lock().unwrap();
-            while matches!(guard.as_ref(), Some(NodeDaemonState::Starting)) {
-                if self.stopped.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                guard = entry.ready.wait(guard).unwrap();
-            }
-            if self.stopped.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            match guard.as_mut() {
-                Some(NodeDaemonState::ProbeFailed { at })
-                    if is_probe && at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
-                {
-                    return Ok(None);
-                }
-                Some(NodeDaemonState::Active {
-                    control,
-                    wake_attached,
-                    ..
-                }) if control.is_alive() => {
-                    let attach_wake = if !*wake_attached {
-                        engine
-                            .map(Arc::downgrade)
-                            .or_else(|| self.engine.get().cloned())
-                            .map(|weak| {
-                                *wake_attached = true;
-                                (Arc::clone(control), weak)
-                            })
-                    } else {
-                        None
-                    };
-                    drop(guard);
-                    if let Some((control, weak)) = attach_wake {
-                        control.retain_until_exit(WakeOnExit(weak));
-                    }
-                    return Ok(Some(entry));
-                }
-                Some(NodeDaemonState::Active { .. }) => {
-                    // Unexpected daemon crash: reap dead control handle off-lock, purge stale
-                    // lanes/levels, and retry loop cleanly.
-                    if let Some(NodeDaemonState::Active { control, .. }) =
-                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
-                    {
-                        let dead_birth = control.birth.clone();
-                        drop(guard);
-                        tracing::warn!(
-                            pid = dead_birth.pid,
-                            binary = %binary,
-                            "node-wide cozy-runtime daemon exited unexpectedly; restarting cleanly"
-                        );
-                        let _ = control.terminate();
-                        self.purge_dead_node_daemon(&dead_birth);
-                        continue;
-                    }
-                }
-                Some(NodeDaemonState::MultiLaneKnown)
-                | Some(NodeDaemonState::ProbeFailed { .. })
-                | None => {}
-                Some(NodeDaemonState::Starting) => unreachable!(),
-            }
-            let prev = std::mem::replace(&mut *guard, Some(NodeDaemonState::Starting));
-            drop(guard);
-            break StartingGuard {
-                entry: &entry,
-                restore: Some(prev),
-            };
-        };
-
-        let spawned = (|| -> io::Result<(DeviceExecutor, Seal, File, PathBuf)> {
-            let (root, socket, dir) = match held {
-                Some(held) => self.executor_endpoint(held)?,
-                None => self.endpoint_in(None)?,
-            };
-            // Declare `cleanup_root` before `dir` so on any early error return, `dir` drops first
-            // and `CleanupDir` deletes the `<uuid>/` endpoint directory without leaking.
-            let mut cleanup_root = CleanupDir(Some(root.clone()));
-            let dir = dir;
-            let all_devices = self.all_devices()?;
-            let seal_identity = held.map_or(binary, |h| h.record.identity.as_str());
-            let mut seal = Seal::prepare(&self.root, &self.incarnation, seal_identity, &all_devices)?;
-            seal.group = self.devices.len() > 1;
-            seal.tensorfs_home = Some(self.store.root().to_path_buf());
-            seal.ephemeral_tmp = self.ephemeral_tmp()?;
-            let native = match held {
-                Some(held) => match held.record.native_executor.as_ref() {
-                    Some(crate::native_executor::NativeExecutor::StrassenWasm {
-                        binary,
-                        multi_call,
-                        uses_custom_gpu_kernels: false,
-                        ..
-                    }) => {
-                        if *multi_call {
-                            crate::native_executor::NativeExecutor::StrassenMultiCall(
-                                binary.clone(),
-                            )
-                        } else {
-                            crate::native_executor::NativeExecutor::Strassen(binary.clone())
-                        }
-                    }
-                    Some(crate::native_executor::NativeExecutor::StrassenWasm {
-                        uses_custom_gpu_kernels: true,
-                        ..
-                    }) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Custom-GPU-kernel .wasm packages must run in an isolated process and cannot attach to the shared node daemon.",
-                        ));
-                    }
-                    Some(other) => other.clone(),
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "This cached package installation uses the retired Python runtime and can no longer run. Retry the run to reinstall the native version.",
-                        ));
-                    }
-                },
-                None if multi_call => {
-                    crate::native_executor::NativeExecutor::StrassenMultiCall(binary_path.to_path_buf())
-                }
-                None => crate::native_executor::NativeExecutor::Strassen(binary_path.to_path_buf()),
-            };
-            let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
-            let config = ExecutorConfig {
-                native,
-                root: root.clone(),
-                socket,
-                environment,
-                seal: seal.clone(),
-                generation_hold: held.map(HeldGeneration::retention),
-                cgroup_namespace: Some(platform::contain::namespace(
-                    self.root.parent().unwrap_or(&self.root),
-                )),
-                ephemeral_logs: self.config.zero_trace,
-                sidecar_dir,
-                llm_bin: self.config.llm_bin.clone(),
-            };
-            let control = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
-            cleanup_root.0 = None;
-            Ok((control, seal, dir, root))
-        })();
-
-        let (mut control, seal, dir, root) = match spawned {
-            Ok(parts) => parts,
-            Err(err) => {
-                if is_probe {
-                    let mut guard = entry.state.lock().unwrap();
-                    *guard = Some(NodeDaemonState::ProbeFailed { at: Instant::now() });
-                    starting_guard.restore = None;
-                    entry.ready.notify_all();
-                }
-                return Err(err);
-            }
-        };
-        if control.hello.multi_lane == 0 {
-            tracing::warn!(
-                pid = control.birth.pid,
-                binary = %binary,
-                runtime = %control.hello.runtime_version,
-                "cozy-runtime does not advertise multi_lane in Hello; refusing legacy single-lane binary"
-            );
-            let _ = control.terminate();
-            drop(dir);
-            let _ = fs::remove_dir_all(&root);
-            if is_probe {
-                let mut guard = entry.state.lock().unwrap();
-                *guard = Some(NodeDaemonState::ProbeFailed { at: Instant::now() });
-                starting_guard.restore = None;
-                entry.ready.notify_all();
-            }
-            return Err(io::Error::other(format!(
-                "cozy-runtime ({binary}) does not advertise multi_lane in Hello"
-            )));
-        }
-
-        if self.stopped.load(Ordering::Acquire) {
-            let _ = control.terminate();
-            drop(dir);
-            let _ = fs::remove_dir_all(&root);
-            return Ok(None);
-        }
-        let wake_attached = if let Some(weak) = engine
-            .map(Arc::downgrade)
-            .or_else(|| self.engine.get().cloned())
-        {
-            control.retain_until_exit(WakeOnExit(weak));
-            true
-        } else {
-            false
-        };
-        *entry.capabilities.lock().unwrap() = control.hello.parallel_capabilities.clone();
-        *entry.dedicated_te_gpus.lock().unwrap() = control.hello.dedicated_te_gpus.clone();
-        tracing::info!(
-            pid = control.birth.pid,
-            binary = %binary,
-            devices = %seal.devices,
-            runtime = %control.hello.runtime_version,
-            parallel_families = control.hello.parallel_capabilities.len(),
-            dedicated_te_gpus = ?control.hello.dedicated_te_gpus,
-            "started node-wide multi-lane cozy-runtime daemon (Phase 3 #4346)"
-        );
-        let control = match NodeDaemonControl::new(control) {
-            Ok(control) => control,
-            Err(err) => {
-                drop(dir);
-                let _ = fs::remove_dir_all(&root);
-                return Err(err);
-            }
-        };
-        {
-            let mut guard = entry.state.lock().unwrap();
-            if self.stopped.load(Ordering::Acquire) {
-                *guard = None;
-                starting_guard.restore = None;
-                entry.ready.notify_all();
-                drop(guard);
-                let _ = control.terminate();
-                drop(dir);
-                let _ = fs::remove_dir_all(&root);
-                return Ok(None);
-            }
-            *guard = Some(NodeDaemonState::Active {
-                control,
-                seal,
-                _dir: dir,
-                wake_attached,
-            });
-            starting_guard.restore = None;
-            entry.ready.notify_all();
-        }
-        self.idle_changed();
-        drop(starting_guard);
-        Ok(Some(entry))
-    }
-
-    /// Open a concurrent lane connection (`Command::OpenLane`) on the supervised node-wide
-    /// `cozy-runtime` daemon for `plan` on `start..start+plan.degree`.
-    ///
-    /// Automatically recovers and restarts the daemon once if the existing daemon exited
-    /// unexpectedly between calls. Returns `Ok(None)` when the binary is legacy single-lane
-    /// (`Hello::multi_lane == 0`) or non-Strassen.
-    fn open_node_daemon_lane(
-        &self,
-        engine: &Arc<Engine>,
-        held: &HeldGeneration,
-        plan: &Plan,
-        start: usize,
-        on_birth: impl Fn(&Birth, &Cancellation) -> io::Result<()>,
-    ) -> io::Result<Option<DeviceExecutor>> {
-        if plan.degree == 0 {
-            return Ok(None);
-        }
-        let Some(binary) = node_daemon_strassen_binary(held.record.native_executor.as_ref()) else {
-            return Ok(None);
-        };
-        let devices = self.lane_devices(start, plan.degree)?;
-        let lane_id = format!("lane-{start}-deg-{}", plan.degree);
-
-        for attempt in 0..2 {
-            let Some(entry) = self.ensure_node_daemon(engine, held, &binary)? else {
-                return Ok(None);
-            };
-            let (lane_root, lane_socket, lane_dir) = self.executor_endpoint(held)?;
-            let target = {
-                let guard = entry.state.lock().unwrap();
-                match guard.as_ref() {
-                    Some(NodeDaemonState::Active { control, seal, .. }) => {
-                        Some((Arc::clone(control), seal.clone()))
-                    }
-                    Some(NodeDaemonState::Starting)
-                    | Some(NodeDaemonState::MultiLaneKnown)
-                    | Some(NodeDaemonState::ProbeFailed { .. })
-                    | None => None,
-                }
-            };
-            let opened = match &target {
-                Some((control, seal)) => control.open_lane(
-                    lane_root,
-                    lane_socket,
-                    &lane_id,
-                    &devices,
-                    seal,
-                    Some(held.retention()),
-                    &on_birth,
-                ),
-                None => Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "node daemon state cleared concurrently",
-                )),
-            };
-            match opened {
-                Ok(mut lane) => {
-                    lane.retain_until_exit(lane_dir);
-                    return Ok(Some(lane));
-                }
-                Err(err) if attempt == 0 => {
-                    let err_text = err.to_string();
-                    let daemon_poisoned = err_text.contains(CUDA_CONTEXT_POISONED_CODE)
-                        || is_sticky_cuda_fault(&err_text);
-                    let daemon_dead = match &target {
-                        Some((control, _)) => {
-                            !control.is_alive() || channel_lost(&err) || daemon_poisoned
-                        }
-                        None => true,
-                    };
-                    if !daemon_dead {
-                        return Err(err);
-                    }
-                    if let Some((failed_control, _)) = target {
-                        let taken = {
-                            let mut guard = entry.state.lock().unwrap();
-                            match guard.as_ref() {
-                                Some(NodeDaemonState::Active { control, .. })
-                                    if control.birth == failed_control.birth =>
-                                {
-                                    guard.take()
-                                }
-                                _ => None,
-                            }
-                        };
-                        if let Some(NodeDaemonState::Active { control, .. }) = taken {
-                            let dead_birth = control.birth.clone();
-                            tracing::warn!(
-                                pid = dead_birth.pid,
-                                poisoned = daemon_poisoned,
-                                error = %err,
-                                "node daemon lost or CUDA-poisoned during open_lane; restarting daemon and retrying lane"
-                            );
-                            let _ = control.terminate();
-                            self.purge_dead_node_daemon(&dead_birth);
-                        }
-                    }
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(None)
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn node_daemon_pid_for(&self, binary: &Path) -> Option<u32> {
-        let canonical = fs::canonicalize(binary)
-            .unwrap_or_else(|_| binary.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let entry = self.node_daemons.lock().unwrap().get(&canonical).cloned()?;
-        let state = entry.state.lock().unwrap();
-        match state.as_ref() {
-            Some(NodeDaemonState::Active { control, .. }) => Some(control.birth.pid),
-            _ => None,
-        }
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn node_daemon_registered_lanes_for(&self, binary: &Path) -> Option<usize> {
-        let canonical = fs::canonicalize(binary)
-            .unwrap_or_else(|_| binary.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let entry = self.node_daemons.lock().unwrap().get(&canonical).cloned()?;
-        let state = entry.state.lock().unwrap();
-        match state.as_ref() {
-            Some(NodeDaemonState::Active { control, .. }) => {
-                Some(control.registered_lane_stream_count())
-            }
-            _ => None,
-        }
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn kill_node_daemon_for_test(&self, binary: &Path) -> io::Result<()> {
-        let canonical = fs::canonicalize(binary)
-            .unwrap_or_else(|_| binary.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let entry = self
-            .node_daemons
-            .lock()
-            .unwrap()
-            .get(&canonical)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no node daemon for binary"))?;
-        let state = entry.state.lock().unwrap();
-        match state.as_ref() {
-            Some(NodeDaemonState::Active { control, .. }) => control.kill(),
-            _ => Err(io::Error::new(io::ErrorKind::NotFound, "node daemon not active")),
-        }
-    }
-
-    /// Launch an executor for `plan`'s environment (multi-lane node daemon for native Strassen
-    /// when `Hello::multi_lane > 0`, else spawn) and open its selected metadata sources and
-    /// CPU-buffer grants.
+    /// Launch an isolated per-GPU pure-executor worker for `plan`'s environment (`cl-1443`,
+    /// Option B) and open its selected metadata sources and CPU-buffer grants.
     fn new_session(
         &self,
         engine: &Arc<Engine>,
@@ -7640,25 +5673,15 @@ impl Pool {
         on_birth: impl Fn(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Session> {
         let launched = Instant::now();
-        let daemon_lane = if plan.degree > 0 && held.record.is_native() {
-            self.open_node_daemon_lane(engine, held, plan, start, &on_birth)?
-        } else {
-            None
-        };
-        let (mut executor, mode) = match daemon_lane {
-            Some(lane) => (lane, "node_daemon"),
-            None => {
-                let (root, socket, directory) = self.executor_endpoint(held)?;
-                let config = self.executor_config(held, root, socket, start, plan.degree)?;
-                let mut executor = DeviceExecutor::spawn_owned(
-                    config,
-                    &self.launcher,
-                    &on_birth,
-                )?;
-                executor.retain_until_exit(directory);
-                (executor, "native")
-            }
-        };
+        let (root, socket, directory) = self.executor_endpoint(held)?;
+        let config = self.executor_config(held, root, socket, start, plan.degree)?;
+        let mut executor = DeviceExecutor::spawn_owned(
+            config,
+            &self.launcher,
+            &on_birth,
+        )?;
+        executor.retain_until_exit(directory);
+        let mode = "native";
         let launch = Launch {
             mode,
             ms: launched.elapsed().as_secs_f64() * 1e3,
@@ -7667,11 +5690,9 @@ impl Pool {
         };
         executor.retain_until_exit(WakeOnExit(Arc::downgrade(engine)));
         // A single process's Runtime that takes `release` lets an idle construction go while it runs another (tfs-303).
-        // Multi-lane node daemons handle gang lanes in-process without followers, so GC release lines
-        // are valid for multi-GPU gang lanes too.
         let lane_key = SessionKey::new(&plan.executor, start);
         let line = (executor.hello.releases > 0
-            && (plan.degree <= 1 || executor.hello.multi_lane > 0))
+            && (plan.degree <= 1 || executor.hello.option_b_worker > 0))
             .then(|| executor.line());
         if executor.is_lane_attached() {
             let mut models = self.models.lock().unwrap();
@@ -7836,7 +5857,7 @@ impl Pool {
             calls,
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
-            active_yieldable: None,
+            job_id: None,
         };
         if !session.started {
             if !load_only {
@@ -8002,16 +6023,7 @@ impl Pool {
             } else {
                 "sticky fatal CUDA driver fault poisoned the executor context".into()
             };
-            if session.executor.is_lane_attached() {
-                let cause = format!("GPU {lane} sticky CUDA fault during prepare_request: {detail}");
-                if !self.retire_poisoned_node_daemon_with_context(
-                    &session.executor.birth,
-                    session.executor.lane_stream_token(),
-                    Some(cause),
-                ) {
-                    let _ = session.executor.kill();
-                }
-            } else if let Err(error) = session.executor.kill() {
+            if let Err(error) = session.executor.kill() {
                 tracing::warn!("run {id}: killing CUDA-poisoned executor after prepare_request: {error}");
             }
             if retained {
@@ -8126,6 +6138,15 @@ impl Pool {
             session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
         }
+        let sched_job_id = self.node_scheduler.alloc_job_id();
+        let sched_scope_id = self
+            .node_scheduler
+            .scope_id_for(engine.current_vault_scope().as_deref());
+        let sched_gpu_ordinals: Vec<u32> = (0..gpus.len())
+            .map(|offset| (session.start + offset) as u32)
+            .collect();
+        self.node_scheduler.bind_request_id(sched_job_id, id.into());
+        callbacks.job_id = Some(sched_job_id);
         let invoke_cmd = Command::Invoke(Box::new(Invoke {
             tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
             // A weights output Engine uploads itself, as a commit in its lane (`publish`).
@@ -8153,6 +6174,15 @@ impl Pool {
             store,
             target_devices,
             project_scope,
+            job_id: Some(sched_job_id),
+            attempt_id: Some(executor_api::AttemptId(u64::from(record.attempt.max(1)))),
+            scope_id: Some(sched_scope_id),
+            worker_incarnation: session.executor.hello.worker_incarnation,
+            gpus: sched_gpu_ordinals,
+            group_generation: 0,
+            vram_budget: self.config.gpu_memory_limit,
+            host_ram_credit_bytes: self.node_scheduler.snapshot().host_budget.available_bytes(),
+            nccl_bootstrap: None,
         }));
         // Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally
         // we have some safeguard. But I also don't like magic-number timeouts."
@@ -8169,37 +6199,10 @@ impl Pool {
             .executor
             .set_immediate_kill_on_cancel(uses_custom_gpu_kernels);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
-        self.sync_external_busy_gpus_to_node_daemons();
-        let _yieldable_reg = if degree > 0 && session.executor.hello.step_yield > 0 {
-            let entry = Arc::new(ActiveYieldable {
-                run_key: run_key.clone(),
-                lane: start..start + degree as usize,
-                priority: record.invocation.priority,
-                line: session.executor.line(),
-                phase: Mutex::new(Tier2YieldPhase::Running),
-            });
-            self.active_yieldable
-                .lock()
-                .unwrap()
-                .insert(run_key.clone(), Arc::clone(&entry));
-            callbacks.active_yieldable = Some(Arc::clone(&entry));
-            ActiveYieldableReg {
-                pool: self,
-                run_key,
-                active: Some(entry),
-            }
-        } else {
-            ActiveYieldableReg {
-                pool: self,
-                run_key,
-                active: None,
-            }
-        };
         let reply = session
             .executor
             .command_observed(&invoke_cmd, &mut callbacks, &gpu_entries);
-        callbacks.active_yieldable = None;
-        drop(_yieldable_reg);
+        callbacks.job_id = None;
         session.executor.set_immediate_kill_on_cancel(false);
         engine.set_liveness(id, None);
         drop((invoking, stoppable));
@@ -8266,18 +6269,7 @@ impl Pool {
                         detail = %reason.detail,
                         "sticky fatal CUDA fault detected; retiring poisoned executor instead of keeping it idle"
                     );
-                    if session.executor.is_lane_attached() {
-                        let cause = format!("GPU {lane} sticky CUDA fault: {}", reason.detail);
-                        if !self.retire_poisoned_node_daemon_with_context(
-                            &session.executor.birth,
-                            session.executor.lane_stream_token(),
-                            Some(cause),
-                        ) {
-                            if let Err(error) = session.executor.kill() {
-                                tracing::warn!("run {id}: closing its CUDA-poisoned lane: {error}");
-                            }
-                        }
-                    } else if let Err(error) = session.executor.kill() {
+                    if let Err(error) = session.executor.kill() {
                         tracing::warn!("run {id}: killing its CUDA-poisoned executor: {error}");
                     }
                 } else if let Err(error) = session.executor.kill() {
@@ -8638,27 +6630,20 @@ fn unsettled(reply: &Frame) -> Refused {
 
 /// Every error ends the run once its executor is gone: FAILED with the reason, or CANCELED
 /// when a cancel was journaled. Nothing returns to the queue to fail again.
-fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
+fn settle(_pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
     let record = engine.get(id)?;
     if record.state.terminal() {
         return Ok(());
     }
     if let Some(pending) = record.pending_completion {
-        // A still-living shared node daemon does not exit on a single-lane error: filter live
-        // node-daemon births before checking `ended()` so a held lane outcome finishes verbatim
-        // instead of hanging forever watching the shared daemon PID.
-        let non_daemon: Vec<Birth> = pending
+        let all_exited = pending
             .processes
-            .into_iter()
-            .filter(|b| !pool.is_live_node_daemon(b))
-            .collect();
-        let all_exited = non_daemon
             .iter()
             .try_fold(true, |acc, b| Ok::<bool, io::Error>(acc && b.ended()?))?;
         if all_exited {
             engine.finish(id, pending.outcome)?;
         } else {
-            for birth in non_daemon {
+            for birth in pending.processes {
                 engine.watch_process(birth)?;
             }
         }
@@ -8718,9 +6703,7 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
     // machine shows the process. One whose exit is otherwise unproven holds the outcome until it.
     match record.process {
         Some(birth)
-            if !ended
-                && !pool.is_live_node_daemon(&birth)
-                && !platform::contain::all_stuck(std::slice::from_ref(&birth)) =>
+            if !ended && !platform::contain::all_stuck(std::slice::from_ref(&birth)) =>
         {
             engine.defer_completion(id, outcome, vec![birth])
         }
@@ -9117,50 +7100,174 @@ struct Callbacks<'a> {
     host: Option<&'a memory::Host>,
     /// Tracks whether `busy_without_progress` was already logged for this invoke (Q19).
     reported_busy_without_progress: bool,
-    /// Optional Tier 2 yield state for this invoke (`xs-262`).
-    active_yieldable: Option<Arc<ActiveYieldable>>,
+    /// Machine-global `JobId` registered in `Engine::NodeScheduler` (`cl-1443`).
+    job_id: Option<executor_api::JobId>,
 }
 impl Services for Callbacks<'_> {
     fn is_yielded(&self) -> bool {
-        self.active_yieldable.as_ref().is_some_and(|y| {
-            matches!(*y.phase.lock().unwrap(), Tier2YieldPhase::Yielded { .. })
-        })
-    }
-    fn yielded(&mut self, frame: &Frame) {
-        let Some(ref y) = self.active_yieldable else {
-            return;
+        let Some(job_id) = self.job_id else {
+            return false;
         };
-        let woke = {
-            let mut phase = y.phase.lock().unwrap();
-            match frame.yield_status.as_str() {
-                "yielded" => match &*phase {
-                    Tier2YieldPhase::Pending { for_root, .. } => {
-                        let for_root = for_root.clone();
-                        *phase = Tier2YieldPhase::Yielded {
-                            for_root,
-                            freed_bytes: frame.freed_bytes.unwrap_or(0),
-                            leased: false,
-                        };
-                        true
-                    }
-                    // Never overwrite an active Tier 2 lease (`leased: true`), a duplicate
-                    // `"yielded"` frame, or a late frame after `Command::Resume`.
-                    Tier2YieldPhase::Yielded { .. }
-                    | Tier2YieldPhase::Running
-                    | Tier2YieldPhase::Declined => false,
-                },
-                _ => match &*phase {
-                    Tier2YieldPhase::Pending { .. } => {
-                        *phase = Tier2YieldPhase::Declined;
-                        true
-                    }
-                    Tier2YieldPhase::Yielded { .. }
-                    | Tier2YieldPhase::Running
-                    | Tier2YieldPhase::Declined => false,
-                },
+        self.pool
+            .node_scheduler()
+            .snapshot()
+            .preempt_rounds
+            .contains_key(&job_id)
+    }
+    fn scheduler_event(&mut self, frame: &Frame) {
+        use crate::scheduler::{CommKey, Event as SchedEvent, PhysicalGpuId};
+        use executor_api::{Event as WireEvent, ResidencyTier};
+        let sched = self.pool.node_scheduler();
+        let frame_gpu = || -> Option<PhysicalGpuId> {
+            if !frame.hello.gpu_uuid.is_empty() {
+                Some(PhysicalGpuId(frame.hello.gpu_uuid.clone()))
+            } else {
+                frame.lending_gpu.clone().filter(|g| !g.0.is_empty())
             }
         };
-        if woke {
+        let worker_inc = frame.hello.worker_incarnation.max(1);
+        let mut events = Vec::new();
+        match frame.event {
+            Some(WireEvent::ResidencyReport) => {
+                for r in &frame.gpu_residency {
+                    let vram_models = r
+                        .resident_models
+                        .iter()
+                        .filter(|m| m.tier == ResidencyTier::Gpu)
+                        .map(|m| m.construction.clone())
+                        .collect();
+                    let ram_models = r
+                        .resident_models
+                        .iter()
+                        .filter(|m| m.tier == ResidencyTier::Ram)
+                        .map(|m| m.construction.clone())
+                        .collect();
+                    events.push(SchedEvent::ResidencyUpdated {
+                        gpu: r.gpu.clone(),
+                        worker_incarnation: r.worker_incarnation.max(1),
+                        nvml_free_bytes: r.nvml_free_bytes,
+                        varena_reclaimable_bytes: r.varena_reclaimable_bytes,
+                        varena_pinned_bytes: r.varena_pinned_bytes,
+                        nccl_comm_bytes: r.nccl_comm_bytes,
+                        host_ram_used_bytes: r.host_ram_used_bytes,
+                        vram_models,
+                        ram_models,
+                    });
+                }
+            }
+            Some(WireEvent::NcclUniqueIdMinted) => {
+                let Some(gpu) = frame_gpu() else {
+                    return;
+                };
+                if frame.gang_gpus.is_empty()
+                    || frame.comm_generation == 0
+                    || frame.nccl_unique_id_b64.is_empty()
+                {
+                    return;
+                }
+                events.push(SchedEvent::NcclUniqueIdMinted {
+                    gang_gpus: CommKey::new(frame.gang_gpus.clone()),
+                    comm_generation: frame.comm_generation,
+                    rank0_gpu: gpu,
+                    worker_incarnation: worker_inc,
+                    unique_id_b64: frame.nccl_unique_id_b64.clone(),
+                });
+            }
+            Some(WireEvent::NcclCommReady) => {
+                let Some(gpu) = frame_gpu() else {
+                    return;
+                };
+                if frame.gang_gpus.is_empty() || frame.comm_generation == 0 {
+                    return;
+                }
+                events.push(SchedEvent::NcclCommReady {
+                    gang_gpus: CommKey::new(frame.gang_gpus.clone()),
+                    comm_generation: frame.comm_generation,
+                    gpu,
+                    worker_incarnation: worker_inc,
+                    comm_vram_bytes: frame.nccl_comm_bytes,
+                });
+            }
+            Some(WireEvent::NcclCommAborted) => {
+                let Some(gpu) = frame_gpu() else {
+                    return;
+                };
+                if frame.gang_gpus.is_empty() || frame.comm_generation == 0 {
+                    return;
+                }
+                events.push(SchedEvent::NcclCommAborted {
+                    gang_gpus: CommKey::new(frame.gang_gpus.clone()),
+                    comm_generation: frame.comm_generation,
+                    gpu,
+                    worker_incarnation: worker_inc,
+                });
+            }
+            Some(WireEvent::GangStepStopped) => {
+                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
+                    return;
+                };
+                events.push(SchedEvent::GangStepStopped {
+                    stamp,
+                    gpu,
+                    step_idx: frame.step_idx.unwrap_or(0),
+                    collectives_drained: frame.collectives_drained,
+                });
+            }
+            Some(WireEvent::AckYielded) => {
+                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
+                    return;
+                };
+                events.push(SchedEvent::AckYielded {
+                    stamp,
+                    gpu,
+                    freed_vram_bytes: frame.freed_vram_bytes.unwrap_or(0),
+                    post_reclaim_free_bytes: frame.post_reclaim_free_bytes.unwrap_or(0),
+                });
+            }
+            Some(WireEvent::AckNotYieldable) => {
+                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
+                    return;
+                };
+                let reason = if !frame.not_yieldable_reason.is_empty() {
+                    frame.not_yieldable_reason.clone()
+                } else {
+                    frame.detail.clone()
+                };
+                events.push(SchedEvent::AckNotYieldable {
+                    stamp,
+                    gpu,
+                    reason,
+                    eta_ms: frame.eta_ms.unwrap_or(1_500),
+                });
+            }
+            Some(WireEvent::LenderRestored) => {
+                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
+                    return;
+                };
+                events.push(SchedEvent::LenderRestored {
+                    stamp,
+                    gpu,
+                    ok: frame.restore_ok.unwrap_or(false),
+                    registration_valid: frame.registration_valid.unwrap_or(false),
+                    error: (!frame.detail.is_empty()).then(|| frame.detail.clone()),
+                });
+            }
+            Some(WireEvent::GangResumed) => {
+                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
+                    return;
+                };
+                events.push(SchedEvent::GangResumed {
+                    stamp,
+                    gpu,
+                    step_idx: frame.step_idx.unwrap_or(0),
+                });
+            }
+            _ => {}
+        }
+        if !events.is_empty() {
+            for ev in events {
+                sched.apply_now(ev);
+            }
             self.pool.allocations.notify_freed();
         }
     }
@@ -9982,55 +8089,12 @@ pub(super) mod gpu_affinity_tests {
         assert!(!should_keep_demoted_cozy_llama(None, 0, 64 * GIB));
     }
 
-    #[test]
-    fn should_terminate_idle_node_daemon_for_vram_checks_tight_vs_spacious_gpus() {
-        const GIB: u64 = 1 << 30;
-        const RTX_4090_BYTES: u64 = 25_757_220_864; // ~23.99 GiB
-        const RTX_5090_BYTES: u64 = 34_190_917_632; // ~31.84 GiB
-        const QWEN4_35B_BYTES: u64 = 22_800_000_000; // 22.8 GB decimal (~21.23 GiB)
-
-        // 24 GB RTX 4090 + 22.8 GB Qwen4-35B -> tight (< 4 GiB margin), must terminate idle daemon.
-        assert!(should_terminate_idle_node_daemon_for_vram(
-            Some(RTX_4090_BYTES),
-            QWEN4_35B_BYTES
-        ));
-        // 32 GB RTX 5090 + 22.8 GB Qwen4-35B -> spacious (~10.6 GiB margin), keep daemon alive.
-        assert!(!should_terminate_idle_node_daemon_for_vram(
-            Some(RTX_5090_BYTES),
-            QWEN4_35B_BYTES
-        ));
-        // 80 GB H100 + 22.8 GB Qwen4-35B -> spacious, keep daemon alive.
-        assert!(!should_terminate_idle_node_daemon_for_vram(
-            Some(80 * GIB),
-            QWEN4_35B_BYTES
-        ));
-        // 24 GB RTX 4090 + small 6 GB LLM -> spacious (~18 GiB margin), keep daemon alive.
-        assert!(!should_terminate_idle_node_daemon_for_vram(
-            Some(RTX_4090_BYTES),
-            6 * GIB
-        ));
-        // 32 GB RTX 5090 + huge 29 GiB model -> tight, terminate idle daemon.
-        assert!(should_terminate_idle_node_daemon_for_vram(
-            Some(RTX_5090_BYTES),
-            29 * GIB
-        ));
-        // Zero incoming bytes or unknown GPU capacity -> never terminate proactively.
-        assert!(!should_terminate_idle_node_daemon_for_vram(
-            Some(RTX_4090_BYTES),
-            0
-        ));
-        assert!(!should_terminate_idle_node_daemon_for_vram(
-            None,
-            QWEN4_35B_BYTES
-        ));
-    }
 }
 
 #[cfg(all(test, unix))]
 pub(crate) mod node_daemon_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
     pub(crate) fn write_mock_cozy_runtime(dir: &Path, name: &str, multi_lane: u32) -> PathBuf {
         let path = dir.join(name);
@@ -10210,525 +8274,6 @@ if __name__ == "__main__":
     }
 
     #[test]
-    fn node_daemon_opens_parallel_lanes_unlocks_multi_gpu_and_recovers_from_crash() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-v3", 1);
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-            .expect("gpu config");
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-        let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-        let upscale_entry =
-            api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
-
-        // On a cold 2-GPU pool, `supports_multi_gpu_for` lazily probes `Hello` once (~10ms, zero
-        // GPU VRAM) and subsequent lanes attach to the exact same probed daemon PID without
-        // double-spawning. Static JSON manifests no longer force `degree > 1`, so `degree_for`
-        // stays single-GPU (`1`) until `Hello::parallel_capabilities` advertises wired multi-rank
-        // execution.
-        assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
-        assert!(pool.supports_multi_gpu_for(&held.record));
-        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
-        let probed_pid = pool
-            .node_daemon_pid_for(&mock_bin)
-            .expect("cold capability probe must spawn node daemon once");
-
-        // 1. Open Lane 0 (GPU 0) and Lane 1 (GPU 1) -> BOTH attach to THAT SAME daemon PID!
-        let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
-        let mut lane0 = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("open lane 0");
-        let mut lane1 = pool
-            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
-            .expect("open lane 1");
-
-        assert_eq!(lane0.launch.mode, "node_daemon");
-        assert_eq!(lane1.launch.mode, "node_daemon");
-        assert!(lane0.executor.is_lane_attached());
-        assert!(lane1.executor.is_lane_attached());
-        let daemon_pid = pool
-            .node_daemon_pid_for(&mock_bin)
-            .expect("node daemon pid active");
-        assert_eq!(daemon_pid, probed_pid);
-        assert_eq!(lane0.executor.birth.pid, daemon_pid);
-        assert_eq!(lane1.executor.birth.pid, daemon_pid);
-
-        // Capability negotiated (`Hello::multi_lane == 1`), while static JSON manifests stay
-        // single-GPU (`degree == 1`, `widths == [1]`) until runtime advertises real capabilities.
-        assert!(pool.supports_multi_gpu_for(&held.record));
-        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
-        assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1]);
-
-        // Return Lane 0 and Lane 1 idle with cached models, then open Gang Lane 0..2 on SAME PID.
-        lane0.started = true;
-        lane0.loaded.insert("gpu-img-0".into(), Level::Gpu);
-        lane1.started = true;
-        lane1.loaded.insert("gpu-img-1".into(), Level::Gpu);
-        assert!(matches!(
-            pool.keep_idle(&engine, lane0).expect("keep lane 0 idle"),
-            Disposition::Cached
-        ));
-        assert!(matches!(
-            pool.keep_idle(&engine, lane1).expect("keep lane 1 idle"),
-            Disposition::Cached
-        ));
-
-        let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
-        let mut gang = pool
-            .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
-            .expect("open gang lane 0..2");
-        assert_eq!(gang.launch.mode, "node_daemon");
-        assert_eq!(gang.executor.birth.pid, daemon_pid);
-
-        // `prepare_group_start` and `prepare_gpu_call` must NOT kill idle single-GPU lanes of the same NodeDaemon!
-        pool.prepare_group_start(&engine, "gang-req-1", &gang)
-            .expect("prepare_group_start keeps same-daemon lanes alive");
-        assert_eq!(
-            pool.prepare_gpu_call(&engine, "gang-req-1", &gang)
-                .expect("prepare_gpu_call keeps same-daemon lanes alive"),
-            0
-        );
-        assert_eq!(
-            pool.sessions.lock().unwrap().len(),
-            2,
-            "idle GPU 0 & GPU 1 lanes must stay alive in pool across Ulysses gang start"
-        );
-        // Gang Start succeeds cleanly in-process because `multi_lane == 1`!
-        let start_reply = gang
-            .executor
-            .command(
-                &Command::Start(Start {
-                    devices: "0,1".into(),
-                    application: held.record.application.clone(),
-                    ..Start::default()
-                }),
-                &mut device_executor::Baseline,
-            )
-            .expect("gang Start");
-        assert!(start_reply.ok);
-        drop(gang);
-
-        // 2. Crash & Recovery: unexpectedly kill the node daemon process and verify supervisor
-        //    purges all stale idle lanes/levels and restarts a fresh daemon cleanly!
-        pool.kill_node_daemon_for_test(&mock_bin)
-            .expect("kill node daemon");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let dead = pool
-                .sessions
-                .lock()
-                .unwrap()
-                .values()
-                .next()
-                .is_none_or(|s| !s.executor.is_alive());
-            if dead {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // Opening a lane after unexpected daemon crash must transparently recover with a NEW PID,
-        // purging stale `levels` and idle sessions from `daemon_pid` with zero leaked leases!
-        let recovered_lane0 = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("recover lane 0 after daemon crash");
-        let recovered_lane1 = pool
-            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
-            .expect("recover lane 1 after daemon crash");
-        let new_pid = pool
-            .node_daemon_pid_for(&mock_bin)
-            .expect("new node daemon pid active");
-        assert_ne!(new_pid, daemon_pid, "crashed daemon must be replaced by a fresh PID");
-        assert_eq!(recovered_lane0.executor.birth.pid, new_pid);
-        assert_eq!(recovered_lane1.executor.birth.pid, new_pid);
-        assert!(
-            pool.levels
-                .lock()
-                .unwrap()
-                .values()
-                .all(|lvl| lvl.owner.pid != daemon_pid),
-            "stale levels owned by crashed daemon must be purged completely"
-        );
-
-        drop((recovered_lane0, recovered_lane1));
-        pool.stop().expect("stop pool cleanly");
-    }
-
-    #[test]
-    fn node_daemon_refuses_legacy_single_lane_cozy_runtime() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // Simulate a legacy `cozy-runtime` binary that does NOT advertise `multi_lane` in `Hello`.
-        let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-legacy", 0);
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-            .expect("gpu config");
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-        let held = make_held_strassen_gen(dir.path(), legacy_bin.clone());
-        let plan_1gpu = make_strassen_plan(&held, &legacy_bin, 1);
-
-        let err = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .err()
-            .expect("multi_lane == 0 must be refused without legacy single-lane fallback");
-        assert!(
-            err.to_string().contains("multi_lane"),
-            "expected multi_lane refusal error, got: {err}"
-        );
-        assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
-        assert!(!pool.supports_multi_gpu_for(&held.record));
-        pool.stop().expect("stop pool cleanly");
-    }
-
-    #[test]
-    fn lane_cancel_replace_retire_and_gang_gc_work_cleanly_without_killing_or_leaking_daemon() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-v3-reg", 1);
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-            .expect("gpu config");
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-        let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-        let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
-        let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
-
-        // Open Lane 0 (GPU 0) and Lane 1 (GPU 1) on ONE shared node daemon.
-        let lane0 = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("open lane 0");
-        let mut lane1 = pool
-            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
-            .expect("open lane 1");
-        let daemon_pid = pool
-            .node_daemon_pid_for(&mock_bin)
-            .expect("node daemon pid active");
-        assert_eq!(pool.node_daemon_registered_lanes_for(&mock_bin), Some(2));
-
-        // Fix #11: Node daemon registers a single full-node tenant span (0..2), so Lane 1 does not
-        // clobber Lane 0's tenant coverage.
-        {
-            let tenants = pool.tenants.lock().unwrap();
-            let tenant = tenants.get(&daemon_pid).expect("daemon tenant registered");
-            assert_eq!((tenant.start, tenant.width), (0, 2));
-        }
-
-        // Fix #9: Lane handles share the daemon's real `stderr.log` root so triage reads daemon stderr.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_marker = false;
-        while Instant::now() < deadline {
-            if lane1
-                .executor
-                .stderr_tail()
-                .contains("mock-node-daemon-stderr-marker")
-            {
-                saw_marker = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            saw_marker,
-            "lane_attached handle must read shared daemon stderr.log"
-        );
-
-        // Fix #1 & #2: Cancelling Lane 0 via `Cancellation::cancel` + `retire_canceled` must
-        // return promptly (<2s), NEVER SIGKILL the shared daemon, leave Lane 1 healthy, and
-        // unregister Lane 0's FD from `LaneStreamRegistry` (Fix #5).
-        let cancel_lane0 = lane0.executor.cancellation();
-        cancel_lane0
-            .cancel("req-cancel-lane0")
-            .expect("cancel lane 0");
-        let started_retire = Instant::now();
-        let disp = pool.retire_canceled(&engine, "req-cancel-lane0", lane0);
-        assert!(
-            started_retire.elapsed() < Duration::from_secs(2),
-            "retire_canceled on lane_attached handle must not deadlock waiting for shared daemon exit"
-        );
-        assert!(matches!(disp, Disposition::ProvenEnded(ref b) if b.is_empty()));
-        assert_eq!(pool.node_daemon_registered_lanes_for(&mock_bin), Some(1));
-        assert!(
-            lane1.executor.is_alive(),
-            "cancelling Lane 0 must NEVER kill shared node daemon"
-        );
-        let lane1_start = lane1
-            .executor
-            .command(
-                &Command::Start(Start {
-                    devices: "1".into(),
-                    application: held.record.application.clone(),
-                    ..Start::default()
-                }),
-                &mut device_executor::Baseline,
-            )
-            .expect("Lane 1 must remain responsive after Lane 0 cancel");
-        assert!(lane1_start.ok);
-
-        // Fix #1: Replacing an idle Lane 0 in `keep_idle` returns promptly (<2s) without deadlocking.
-        let mut lane0_a = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("open lane 0a");
-        lane0_a.started = true;
-        lane0_a.loaded.insert("gpu-model-a".into(), Level::Gpu);
-        assert!(matches!(
-            pool.keep_idle(&engine, lane0_a).expect("cache lane 0a"),
-            Disposition::Cached
-        ));
-        let mut lane0_b = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("open lane 0b");
-        lane0_b.started = true;
-        lane0_b.loaded.insert("gpu-model-b".into(), Level::Gpu);
-        let started_replace = Instant::now();
-        assert!(matches!(
-            pool.keep_idle(&engine, lane0_b).expect("replace lane 0a with 0b"),
-            Disposition::Cached
-        ));
-        assert!(
-            started_replace.elapsed() < Duration::from_secs(2),
-            "replacing idle lane_attached session must not deadlock waiting for shared daemon exit"
-        );
-        assert_eq!(pool.node_daemon_registered_lanes_for(&mock_bin), Some(2));
-
-        // Fix #7: Opening a 2-GPU gang lane registers its GC release line in `pool.models` even
-        // though `plan.degree == 2`, because `Hello::multi_lane > 0`.
-        let gang = pool
-            .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
-            .expect("open 2-GPU gang lane");
-        let gang_key = SessionKey::new(&plan_2gpu.executor, 0);
-        {
-            let models = pool.models.lock().unwrap();
-            let entry = models.get(&daemon_pid).expect("daemon models entry");
-            assert!(
-                entry.extra_lines.contains_key(&gang_key),
-                "multi-lane 2-GPU gang lane must register its GC release line"
-            );
-        }
-
-        // Drop all open/cached lane sessions -> `LaneStreamRegistry` returns to 0 (Fix #5: 0 FD leaks).
-        drop((gang, lane1));
-        pool.end_session(&SessionKey::new(&plan_1gpu.executor, 0));
-        assert_eq!(pool.sessions.lock().unwrap().len(), 0);
-        assert_eq!(
-            pool.node_daemon_registered_lanes_for(&mock_bin),
-            Some(0),
-            "closed lane handles must unregister from LaneStreamRegistry with zero FD leaks"
-        );
-
-        // Fix #4: `retire_native_executors()` MUST terminate an idle node daemon even when
-        // `pool.sessions` is empty (`victims.is_empty()`), promptly (<2s) without a 5s spin!
-        let started_hot_swap = Instant::now();
-        pool.retire_native_executors()
-            .expect("retire_native_executors must terminate idle node daemon");
-        assert!(
-            started_hot_swap.elapsed() < Duration::from_secs(2),
-            "retire_native_executors must not spin waiting on already-terminated daemon"
-        );
-        assert!(
-            pool.node_daemon_pid_for(&mock_bin).is_none(),
-            "idle node daemon must be terminated during hot-swap retirement"
-        );
-
-        pool.stop().expect("stop pool cleanly");
-    }
-
-    #[test]
-    fn defer_completion_finishes_cleanly_on_live_shared_node_daemon_without_masking_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-defer", 1);
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-            .expect("gpu config");
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-        let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-        let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
-
-        // Open a lane on a live shared node daemon (`session_exit_births(&lane0)` is empty!).
-        let lane0 = pool
-            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("open lane 0");
-        assert!(
-            session_exit_births(&lane0).is_empty(),
-            "live lane_attached session on shared node daemon must report empty exit births"
-        );
-
-        let inv = crate::journal::Invocation {
-            package: "test/pkg".into(),
-            generation: "gen-1".into(),
-            module: "m".into(),
-            entrypoint: "image".into(),
-            input: serde_json::json!({}),
-            local_private: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            gpus: 0,
-            lane: String::new(),
-            inputs: Vec::new(),
-            degree: 1,
-            widths: vec![1],
-            prepares: false,
-            background: false,
-            parent: String::new(),
-            root: String::new(),
-            family: String::new(),
-            priority: api::machine::RequestPriority::default(),
-        };
-        let accepted = engine
-            .accept_runs(
-                "actor-1",
-                vec![crate::journal::Accepting {
-                    id: "run-media-failed",
-                    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                    invocation: inv,
-                    objects: &[],
-                    spec: &[],
-                }],
-                true,
-            )
-            .expect("accept run");
-        let (record, _) = accepted.into_iter().next().unwrap().expect("accepted record");
-        let id = record.id;
-        engine
-            .with_journal(|j| {
-                assert!(j.claim(&id, 1)?);
-                j.register_process(&id, lane0.executor.birth.clone())?;
-                j.running(&id, None)?;
-                Ok(())
-            })
-            .expect("transition run to Running");
-
-        // 1. Happy lane-return lifecycle on a live shared node daemon:
-        //    `defer_completion` holds the outcome under the exact executor birth so `returned_managed`
-        //    succeeds (allowing `keep_idle` to preserve the warm lane!) and `finish_pending` publishes
-        //    the verbatim `media_failed` error without `executor_invalidated` masking.
-        defer_completion(
-            &engine,
-            &id,
-            &lane0,
-            Outcome::Failed(Failure::executor(
-                "failed",
-                "runtime",
-                "media_failed",
-                "corrupt reference image",
-            )),
-        )
-        .expect("defer_completion must hold outcome with exact executor birth on live node daemon");
-
-        let held_rec = engine.get(&id).expect("held record");
-        assert_eq!(held_rec.state, crate::journal::State::Running);
-        assert!(
-            held_rec.pending_completion.is_some(),
-            "defer_completion must keep run active with pending_completion until returned_managed"
-        );
-
-        engine
-            .returned_managed(&id, &lane0.executor.birth)
-            .expect("returned_managed must succeed so Pool::run_on preserves warm lane via keep_idle");
-        let after_return = engine.get(&id).expect("after_return record");
-        assert!(after_return.process.is_none());
-        assert!(
-            after_return
-                .pending_completion
-                .as_ref()
-                .is_some_and(|p| p.processes.is_empty()),
-            "returned_managed must clear pending_completion.processes"
-        );
-
-        engine
-            .finish_pending(&id)
-            .expect("finish_pending must publish verbatim held outcome");
-
-        let finished = engine.get(&id).expect("finished record");
-        assert_eq!(finished.state, crate::journal::State::Failed);
-        assert!(finished.pending_completion.is_none());
-        let failure_encoded = finished.failure.as_deref().expect("failure recorded");
-        assert!(
-            failure_encoded.contains("media_failed")
-                && failure_encoded.contains("corrupt reference image"),
-            "verbatim executor error must be preserved without executor_invalidated masking, got: {failure_encoded}"
-        );
-        assert!(
-            !failure_encoded.contains("executor_invalidated"),
-            "must not mask media_failed into executor_invalidated"
-        );
-
-        // 2. Post-defer error fallback (`settle()`): if cleanup errors before `returned_managed`,
-        //    `settle` must filter the still-living shared node daemon birth and finish verbatim
-        //    instead of hanging forever waiting for the shared daemon to exit.
-        let inv2 = crate::journal::Invocation {
-            package: "test/pkg".into(),
-            generation: "gen-1".into(),
-            module: "m".into(),
-            entrypoint: "image".into(),
-            input: serde_json::json!({}),
-            local_private: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            gpus: 0,
-            lane: String::new(),
-            inputs: Vec::new(),
-            degree: 1,
-            widths: vec![1],
-            prepares: false,
-            background: false,
-            parent: String::new(),
-            root: String::new(),
-            family: String::new(),
-            priority: api::machine::RequestPriority::default(),
-        };
-        let accepted2 = engine
-            .accept_runs(
-                "actor-1",
-                vec![crate::journal::Accepting {
-                    id: "run-media-failed-settle",
-                    digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-                    invocation: inv2,
-                    objects: &[],
-                    spec: &[],
-                }],
-                true,
-            )
-            .expect("accept run 2");
-        let (record2, _) = accepted2.into_iter().next().unwrap().expect("accepted record 2");
-        let id2 = record2.id;
-        engine
-            .with_journal(|j| {
-                assert!(j.claim(&id2, 1)?);
-                j.register_process(&id2, lane0.executor.birth.clone())?;
-                j.running(&id2, None)?;
-                Ok(())
-            })
-            .expect("transition run 2 to Running");
-        defer_completion(
-            &engine,
-            &id2,
-            &lane0,
-            Outcome::Failed(Failure::executor(
-                "failed",
-                "runtime",
-                "media_failed",
-                "settle path error",
-            )),
-        )
-        .expect("defer_completion run 2");
-        settle(&pool, &engine, &id2, &io::Error::other("post-response cleanup failed"))
-            .expect("settle must finish held outcome when only live node daemon birth remains");
-        let settled = engine.get(&id2).expect("settled record");
-        assert_eq!(settled.state, crate::journal::State::Failed);
-        assert!(settled.pending_completion.is_none());
-        let settled_failure = settled.failure.as_deref().expect("settled failure");
-        assert!(
-            settled_failure.contains("media_failed") && settled_failure.contains("settle path error"),
-            "settle must preserve verbatim error, got: {settled_failure}"
-        );
-
-        drop(lane0);
-        pool.stop().expect("stop pool cleanly");
-    }
-
-    #[test]
     fn sticky_cuda_fault_classifier_and_reply_detection() {
         for msg in [
             "cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700) — GPU illegal memory access",
@@ -10848,706 +8393,6 @@ if __name__ == "__main__":
         assert!(!is_reply_cuda_poisoned(&invalid_input_reply));
     }
 
-    fn write_mock_fault_cozy_runtime(
-        dir: &Path,
-        name: &str,
-        multi_lane: u32,
-        mode: &str,
-        counter_file: &Path,
-    ) -> PathBuf {
-        let path = dir.join(name);
-        let counter_str = counter_file.to_string_lossy();
-        let script = format!(
-            r#"#!/usr/bin/python3
-import json, os, socket, struct, sys, threading
-
-SEALED_NAMES = [
-    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
-]
-MULTI_LANE = {multi_lane}
-MODE = {mode:?}
-COUNTER_FILE = {counter_str:?}
-LOCK = threading.Lock()
-
-def next_invoke_count():
-    with LOCK:
-        try:
-            n = int(open(COUNTER_FILE).read().strip())
-        except Exception:
-            n = 0
-        n += 1
-        with open(COUNTER_FILE, "w") as f:
-            f.write(str(n))
-        return n
-
-def recv_exact(sock, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-def read_frame(sock):
-    hdr = recv_exact(sock, 4)
-    if hdr is None:
-        return None
-    (length,) = struct.unpack(">I", hdr)
-    body = recv_exact(sock, length)
-    if body is None:
-        return None
-    return json.loads(body.decode("utf-8"))
-
-def write_frame(sock, obj):
-    raw = json.dumps(obj).encode("utf-8")
-    sock.sendall(struct.pack(">I", len(raw)) + raw)
-
-def serve_conn(sock):
-    try:
-        while True:
-            cmd = read_frame(sock)
-            if cmd is None:
-                break
-            name = cmd.get("cmd", "")
-            req_id = cmd.get("request_id", "")
-            if name == "hello":
-                sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
-                reply = {{
-                    "reply": "hello",
-                    "ok": True,
-                    "pid": os.getpid(),
-                    "ppid": os.getppid(),
-                    "pgid": os.getpgrp(),
-                    "runtime_version": "cozy-runtime/0.29.0-test",
-                    "tensorfs_version": "0.28.0",
-                    "sealed": sealed,
-                    "previews": 1,
-                    "releases": 1,
-                    "prewarms": 1,
-                }}
-                if MULTI_LANE > 0:
-                    reply["multi_lane"] = MULTI_LANE
-                write_frame(sock, reply)
-            elif name == "open_lane":
-                if MULTI_LANE == 0:
-                    write_frame(sock, {{
-                        "reply": "open_lane", "ok": False,
-                        "code": "unsupported", "detail": "legacy single-lane binary",
-                    }})
-                    continue
-                if MODE == "open_lane_poison_once":
-                    n = next_invoke_count()
-                    if n == 1:
-                        # Simulate a still-alive daemon refusing open_lane with cuda_context_poisoned.
-                        write_frame(sock, {{
-                            "reply": "open_lane", "ok": False,
-                            "code": "cuda_context_poisoned",
-                            "detail": "CUDA context poisoned by prior sticky fault",
-                            "quiescent": False,
-                            "poisoned": "CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
-                        }})
-                        continue
-                target = cmd.get("socket", "")
-                lane_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                lane_sock.connect(target)
-                t = threading.Thread(target=serve_conn, args=(lane_sock,), daemon=True)
-                t.start()
-                write_frame(sock, {{"reply": "open_lane", "ok": True, "quiescent": True}})
-            elif name == "start":
-                write_frame(sock, {{"reply": "start", "ok": True, "quiescent": True}})
-            elif name in ("load", "map"):
-                write_frame(sock, {{"reply": name, "ok": True, "quiescent": True, "resident_models": []}})
-            elif name == "prepare_request":
-                if MODE == "prepare_poison_on_second":
-                    n = next_invoke_count()
-                    if n == 2:
-                        write_frame(sock, {{
-                            "reply": "prepare_request", "ok": False, "request_id": req_id,
-                            "code": "cuda_context_poisoned",
-                            "detail": "CUDA context poisoned by sibling lane",
-                            "terminal": "failed",
-                            "origin": "runtime",
-                            "quiescent": False,
-                            "poisoned": "CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
-                        }})
-                        continue
-                write_frame(sock, {{
-                    "reply": "prepare_request", "ok": True, "request_id": req_id,
-                    "quiescent": True, "features": {{}},
-                }})
-            elif name == "invoke":
-                n = next_invoke_count() if MODE in (
-                    "sticky_cuda_poisoned_code",
-                    "sticky_cuda_raw_msg",
-                    "oom_non_sticky",
-                ) else 0
-                if n == 1 and MODE == "sticky_cuda_poisoned_code":
-                    # Even if a worker left quiescent=true / poisoned="", engine must still recycle!
-                    write_frame(sock, {{
-                        "reply": "invoke", "ok": True, "request_id": req_id,
-                        "quiescent": True,
-                        "resident_models": [],
-                        "outcome": {{
-                            "terminal": "failed",
-                            "origin": "runtime",
-                            "code": "cuda_context_poisoned",
-                            "message": "minimax-h3 execution failed: cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
-                        }},
-                    }})
-                elif n == 1 and MODE == "sticky_cuda_raw_msg":
-                    write_frame(sock, {{
-                        "reply": "invoke", "ok": True, "request_id": req_id,
-                        "quiescent": True,
-                        "resident_models": [],
-                        "outcome": {{
-                            "terminal": "failed",
-                            "origin": "runtime",
-                            "code": "execution_failed",
-                            "message": "minimax-h3 execution failed: cuLaunchKernel failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)",
-                        }},
-                    }})
-                elif n == 1 and MODE == "oom_non_sticky":
-                    write_frame(sock, {{
-                        "reply": "invoke", "ok": True, "request_id": req_id,
-                        "quiescent": True,
-                        "resident_models": [],
-                        "outcome": {{
-                            "terminal": "failed",
-                            "origin": "runtime",
-                            "code": "device_out_of_memory",
-                            "message": "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)",
-                        }},
-                    }})
-                else:
-                    write_frame(sock, {{
-                        "reply": "invoke", "ok": True, "request_id": req_id,
-                        "quiescent": True,
-                        "resident_models": [],
-                        "outcome": {{"terminal": "succeeded", "origin": "", "code": "", "message": ""}},
-                    }})
-            elif name in ("cancel", "release", "preview", "prewarm"):
-                pass
-            else:
-                write_frame(sock, {{"reply": name, "ok": False, "code": "unsupported", "detail": name}})
-    except Exception:
-        pass
-    finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
-
-def main():
-    endpoint = None
-    args = sys.argv[1:]
-    for i, a in enumerate(args):
-        if a in ("--connect", "--socket") and i + 1 < len(args):
-            endpoint = args[i + 1]
-    if not endpoint:
-        sys.exit(2)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(endpoint)
-    serve_conn(s)
-
-if __name__ == "__main__":
-    main()
-"#
-        );
-        fs::write(&path, script).expect("write mock fault cozy-runtime");
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod +x");
-        path
-    }
-
-    fn accept_claimed_test_run(
-        engine: &Arc<Engine>,
-        held: &HeldGeneration,
-        run_id: &str,
-        digest_hex: &str,
-    ) -> String {
-        let inv = crate::journal::Invocation {
-            package: held.record.package.clone(),
-            generation: held.record.identity.clone(),
-            module: held.record.application.clone(),
-            entrypoint: "upscale".into(),
-            input: serde_json::json!({}),
-            local_private: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            gpus: 1,
-            lane: "0".into(),
-            inputs: Vec::new(),
-            degree: 1,
-            widths: vec![1],
-            prepares: false,
-            background: false,
-            parent: String::new(),
-            root: String::new(),
-            family: String::new(),
-            priority: api::machine::RequestPriority::default(),
-        };
-        let accepted = engine
-            .accept_runs(
-                "actor-1",
-                vec![crate::journal::Accepting {
-                    id: run_id,
-                    digest: &format!("sha256:{digest_hex}"),
-                    invocation: inv,
-                    objects: &[],
-                    spec: &[],
-                }],
-                true,
-            )
-            .expect("accept run");
-        let (record, _) = accepted
-            .into_iter()
-            .next()
-            .expect("one accepted entry")
-            .expect("run accepted cleanly");
-        let id = record.id;
-        engine
-            .with_journal(|j| {
-                assert!(j.claim(&id, 1)?);
-                Ok(())
-            })
-            .expect("claim run");
-        id
-    }
-
-    #[test]
-    fn gpu_service_retires_poisoned_node_daemon_and_standalone_executor_but_keeps_oom_idle() {
-        // 1. Multi-lane NodeDaemon returning `cuda_context_poisoned`: must retire & recycle daemon
-        //    (NOT keep idle), preserve verbatim failure on run 1, and spawn a fresh PID on run 2!
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let counter = dir.path().join("counter");
-            let mock_bin = write_mock_fault_cozy_runtime(
-                dir.path(),
-                "mock-node-daemon-poison",
-                1,
-                "sticky_cuda_poisoned_code",
-                &counter,
-            );
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-            let plan = make_strassen_plan(&held, &mock_bin, 1);
-
-            // Seed a second idle lane on GPU 1 of the same daemon to prove sibling lanes are purged too.
-            let lane1 = pool
-                .new_session(&engine, &held, &plan, 1, |_, _| Ok(()))
-                .expect("open sibling lane 1");
-            let first_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("first node daemon pid");
-            pool.keep_idle(&engine, lane1).expect("cache sibling lane 1");
-            assert_eq!(pool.sessions.lock().unwrap().len(), 1);
-
-            let id1 = accept_claimed_test_run(&engine, &held, "run-poison-1", &"a".repeat(64));
-            let mut disp1 = Disposition::Cached;
-            let err1 = pool
-                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
-                .err()
-                .expect("sticky CUDA fault must return Err rather than Ok(None)/keep_idle");
-            settle(&pool, &engine, &id1, &err1).expect("settle run 1");
-
-            let rec1 = engine.get(&id1).expect("run 1 record");
-            assert_eq!(rec1.state, crate::journal::State::Failed);
-            let fail1 = rec1.failure.as_deref().expect("run 1 failure");
-            assert!(
-                fail1.contains(CUDA_CONTEXT_POISONED_CODE)
-                    && fail1.contains("CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)"),
-                "run 1 must record cuda_context_poisoned + verbatim detail, got: {fail1}"
-            );
-            assert!(
-                pool.sessions.lock().unwrap().is_empty(),
-                "poisoned daemon lanes (including idle siblings) must NOT remain cached"
-            );
-            assert!(
-                pool.node_daemon_pid_for(&mock_bin).is_none(),
-                "poisoned node daemon must be retired and removed from supervisor map"
-            );
-
-            // Run 2 immediately spawns a fresh healthy daemon with a NEW PID and succeeds!
-            let id2 = accept_claimed_test_run(&engine, &held, "run-poison-2", &"b".repeat(64));
-            let mut disp2 = Disposition::Cached;
-            let post2 = pool
-                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
-                .expect("run 2 on fresh daemon must succeed");
-            assert!(post2.is_some(), "run 2 must return succeeded Postprocess");
-            let second_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("fresh node daemon pid");
-            assert_ne!(
-                first_pid, second_pid,
-                "run 2 must execute on a freshly spawned NodeDaemon PID"
-            );
-            assert_eq!(
-                pool.sessions.lock().unwrap().len(),
-                1,
-                "healthy fresh lane should stay idle after succeeding"
-            );
-
-            pool.stop().expect("stop pool cleanly");
-        }
-
-        // 2. Standalone (non-daemon `NativeExecutor::Llm`) executor returning raw
-        //    `CUDA_ERROR_ILLEGAL_ADDRESS`: must be retired/killed (NOT kept idle), and run 2
-        //    spawns a fresh PID and succeeds!
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let counter = dir.path().join("counter");
-            let mock_bin = write_mock_fault_cozy_runtime(
-                dir.path(),
-                "mock-standalone-poison",
-                0,
-                "sticky_cuda_raw_msg",
-                &counter,
-            );
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let gens_dir = dir.path().join("gens");
-            fs::create_dir_all(&gens_dir).unwrap();
-            let gen_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-            let h3_builtin =
-                api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
-            crate::published::publish_native_generation(
-                &gens_dir,
-                gen_id,
-                "_/minimax-h3",
-                "0.29.0",
-                &h3_builtin.interface_value(),
-                "sha256:h3-phase3",
-                &crate::native_executor::NativeExecutor::Llm(mock_bin.clone()),
-            )
-            .expect("publish standalone native generation");
-            let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
-            let held = catalog.resolve(gen_id).expect("resolve generation");
-            let mut plan = make_strassen_plan(&held, &mock_bin, 1);
-            plan.executor = "env-llm-standalone".into();
-            plan.executor_binary = None;
-
-            let id1 = accept_claimed_test_run(&engine, &held, "run-standalone-1", &"c".repeat(64));
-            let mut disp1 = Disposition::Cached;
-            let err1 = pool
-                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
-                .err()
-                .expect("standalone sticky CUDA fault must retire executor");
-            settle(&pool, &engine, &id1, &err1).expect("settle standalone run 1");
-
-            let rec1 = engine.get(&id1).expect("standalone run 1");
-            assert_eq!(rec1.state, crate::journal::State::Failed);
-            let fail1 = rec1.failure.as_deref().expect("standalone failure");
-            assert!(
-                fail1.contains(CUDA_CONTEXT_POISONED_CODE)
-                    && fail1.contains("CUDA_ERROR_ILLEGAL_ADDRESS"),
-                "standalone sticky fault must classify as cuda_context_poisoned: {fail1}"
-            );
-            assert!(
-                pool.sessions.lock().unwrap().is_empty(),
-                "poisoned standalone executor must NOT be kept idle"
-            );
-            let pid1 = rec1.executor.as_ref().expect("run 1 executor facts").pid;
-
-            let id2 = accept_claimed_test_run(&engine, &held, "run-standalone-2", &"d".repeat(64));
-            let mut disp2 = Disposition::Cached;
-            let post2 = pool
-                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
-                .expect("standalone run 2 must succeed on fresh process");
-            assert!(post2.is_some());
-            let rec2 = engine.get(&id2).expect("standalone run 2");
-            let pid2 = rec2.executor.as_ref().expect("run 2 executor facts").pid;
-            assert_ne!(pid1, pid2, "standalone run 2 must spawn a fresh process PID");
-
-            pool.stop().expect("stop pool cleanly");
-        }
-
-        // 3. Non-sticky OOM (`CUDA_ERROR_OUT_OF_MEMORY`): executor stays healthy & idle (same PID)!
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let counter = dir.path().join("counter");
-            let mock_bin = write_mock_fault_cozy_runtime(
-                dir.path(),
-                "mock-oom-non-sticky",
-                1,
-                "oom_non_sticky",
-                &counter,
-            );
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-            let plan = make_strassen_plan(&held, &mock_bin, 1);
-
-            let id1 = accept_claimed_test_run(&engine, &held, "run-oom-1", &"e".repeat(64));
-            let mut disp1 = Disposition::Cached;
-            let post1 = pool
-                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
-                .expect("non-sticky OOM must return Ok(None) and keep healthy executor idle");
-            assert!(post1.is_none());
-            assert!(matches!(disp1, Disposition::Cached));
-            let pid1 = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("healthy daemon must remain alive after OOM");
-            assert_eq!(
-                pool.sessions.lock().unwrap().len(),
-                1,
-                "healthy lane must remain cached after non-sticky OOM"
-            );
-            engine.finish_pending(&id1).expect("finish pending OOM");
-
-            let id2 = accept_claimed_test_run(&engine, &held, "run-oom-2", &"f".repeat(64));
-            let mut disp2 = Disposition::Cached;
-            let post2 = pool
-                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
-                .expect("run 2 after OOM must succeed on the same warm daemon");
-            assert!(post2.is_some());
-            let pid2 = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("same daemon still alive");
-            assert_eq!(pid1, pid2, "non-sticky OOM must reuse the same healthy daemon PID");
-
-            pool.stop().expect("stop pool cleanly");
-        }
-    }
-
-    #[test]
-    fn open_node_daemon_lane_recycles_poisoned_daemon_and_prepare_on_retained_lane_auto_retries() {
-        // 1. [P1-3] `open_node_daemon_lane`: when a still-alive daemon refuses `open_lane` with
-        //    `cuda_context_poisoned` on attempt 0, Engine must terminate/purge it and succeed on
-        //    attempt 1 with a brand-new daemon PID!
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let counter = dir.path().join("counter");
-            let mock_bin = write_mock_fault_cozy_runtime(
-                dir.path(),
-                "mock-open-lane-poison",
-                1,
-                "open_lane_poison_once",
-                &counter,
-            );
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-            let plan = make_strassen_plan(&held, &mock_bin, 1);
-
-            // Pre-spawn the daemon so we can capture its first PID before `open_lane` refuses.
-            let binary = canonical_strassen_binary(held.record.native_executor.as_ref())
-                .expect("canonical binary");
-            pool.ensure_node_daemon(&engine, &held, &binary)
-                .expect("spawn initial daemon");
-            let first_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("initial daemon pid");
-
-            let lane = pool
-                .open_node_daemon_lane(&engine, &held, &plan, 0, |_, _| Ok(()))
-                .expect("open_node_daemon_lane must recycle poisoned daemon and succeed on retry")
-                .expect("node daemon lane opened");
-            let second_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("recycled daemon pid");
-            assert_ne!(
-                first_pid, second_pid,
-                "open_node_daemon_lane must replace the poisoned daemon with a fresh PID"
-            );
-            assert_eq!(lane.birth.pid, second_pid);
-            drop(lane);
-            pool.stop().expect("stop pool cleanly");
-        }
-
-        // 2. [P1-4] `PrepareRequest` on a retained lane returning `cuda_context_poisoned`:
-        //    must retire the poisoned daemon and return `Undelivered` so `run_on` automatically
-        //    retries innocent Run B on a freshly spawned healthy daemon!
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let counter = dir.path().join("counter");
-            let mock_bin = write_mock_fault_cozy_runtime(
-                dir.path(),
-                "mock-prepare-poison-retained",
-                1,
-                "prepare_poison_on_second",
-                &counter,
-            );
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-            let plan = make_strassen_plan(&held, &mock_bin, 1);
-
-            // Run 1 succeeds and leaves its lane cached/retained on `first_pid`.
-            let id1 = accept_claimed_test_run(&engine, &held, "run-prep-1", &"1".repeat(64));
-            let mut disp1 = Disposition::Cached;
-            let post1 = pool
-                .run_on(&engine, &id1, held.clone(), plan.clone(), 0, None, &mut disp1)
-                .expect("run 1 must succeed");
-            assert!(post1.is_some());
-            let first_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("first daemon pid");
-            assert_eq!(pool.sessions.lock().unwrap().len(), 1);
-
-            // Run 2 picks up the retained lane, receives `cuda_context_poisoned` on
-            // `prepare_request`, retires `first_pid`, and automatically retries via `Undelivered`
-            // on a fresh daemon (`second_pid != first_pid`) — succeeding transparently!
-            let id2 = accept_claimed_test_run(&engine, &held, "run-prep-2", &"2".repeat(64));
-            let mut disp2 = Disposition::Cached;
-            let post2 = pool
-                .run_on(&engine, &id2, held.clone(), plan.clone(), 0, None, &mut disp2)
-                .expect("run 2 must transparently redeliver on a fresh healthy daemon");
-            assert!(post2.is_some());
-            let second_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("second daemon pid");
-            assert_ne!(
-                first_pid, second_pid,
-                "retained prepare_request poison must recycle daemon and succeed on a fresh PID"
-            );
-
-            pool.stop().expect("stop pool cleanly");
-        }
-    }
-
-    #[test]
-    fn cold_multi_gpu_pool_ignores_static_json_degrees_and_probes_multi_lane_daemon() {
-        // 1. Fresh cold 2-GPU pool with a multi-lane `cozy-runtime` (`Hello::multi_lane == 1`):
-        //    Static JSON `sequence_parallel: { degrees: [2, 4] }` claims are IGNORED (`degree == 1`,
-        //    `widths == [1]`, zero unnecessary daemon probe). Explicit multi-lane capability checks
-        //    (`supports_multi_gpu_for`) still probe once, cache the daemon PID, and survive retirement.
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-ulysses", 1);
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-
-            let single_gpu_entry = serde_json::json!({
-                "name": "single_gpu",
-                "models": [
-                    { "path": "single_gpu.models.base", "class": "SingleGpuModel" }
-                ]
-            });
-            let stale_json_ulysses_entry = serde_json::json!({
-                "name": "ulysses_generate",
-                "models": [
-                    {
-                        "path": "ulysses_generate.models.base",
-                        "class": "UlyssesModel",
-                        "sequence_parallel": { "degrees": [2, 4] }
-                    }
-                ]
-            });
-
-            // Truly cold pool: neither single-GPU nor stale static JSON `sequence_parallel` claims
-            // spawn a daemon or lock GPUs 1..K-1.
-            assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
-            assert_eq!(pool.degree_for(&single_gpu_entry, Some(&held.record), 0), 1);
-            assert_eq!(pool.widths(&single_gpu_entry, &held.record, 0), vec![1]);
-            assert_eq!(pool.degree_for(&stale_json_ulysses_entry, Some(&held.record), 0), 1);
-            assert_eq!(pool.degree_for(&stale_json_ulysses_entry, Some(&held.record), 2), 1);
-            assert_eq!(pool.widths(&stale_json_ulysses_entry, &held.record, 0), vec![1]);
-            assert_eq!(pool.widths(&stale_json_ulysses_entry, &held.record, 2), vec![1]);
-            assert!(
-                pool.node_daemon_pid_for(&mock_bin).is_none(),
-                "stale static JSON sequence_parallel claims must never trigger multi-GPU scheduling or spawn a daemon"
-            );
-
-            // Explicit capability probe unlocks `supports_multi_gpu_for` and caches the daemon PID.
-            assert!(pool.supports_multi_gpu_for(&held.record));
-            assert!(pool.supports_multi_gpu_for_native(held.record.native_executor.as_ref()));
-
-            let probed_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("capability probe must spawn and cache active node daemon");
-
-            // Gang session opens directly on the already-probed daemon PID (zero double-spawn).
-            let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
-            let mut gang = pool
-                .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
-                .expect("open 2-GPU gang lane");
-            assert_eq!(gang.launch.mode, "node_daemon");
-            assert_eq!(gang.executor.birth.pid, probed_pid);
-            let start_reply = gang
-                .executor
-                .command(
-                    &Command::Start(Start {
-                        devices: "0,1".into(),
-                        application: held.record.application.clone(),
-                        ..Start::default()
-                    }),
-                    &mut device_executor::Baseline,
-                )
-                .expect("gang Start");
-            assert!(start_reply.ok);
-
-            // After a poisoned daemon is retired (clearing `node_daemons` state back to `None`),
-            // the next capability probe cleanly spawns a fresh daemon.
-            let old_birth = gang.executor.birth.clone();
-            drop(gang);
-            assert!(pool.retire_poisoned_node_daemon(&old_birth));
-            assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
-            assert!(pool.supports_multi_gpu_for(&held.record));
-            let new_pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("post-retirement probe must spawn fresh daemon");
-            assert_ne!(new_pid, probed_pid);
-
-            pool.stop().expect("stop multi-lane pool cleanly");
-        }
-
-        // 2. Fresh cold 2-GPU pool with a legacy single-lane `cozy-runtime` (`Hello::multi_lane == 0`):
-        //    MUST refuse multi-GPU capability, refuse session launch, and never leave a lingering daemon.
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-legacy", 0);
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), legacy_bin.clone());
-            let ulysses_entry = serde_json::json!({
-                "name": "ulysses_generate",
-                "models": [
-                    { "path": "ulysses_generate.models.base", "class": "UlyssesModel" }
-                ]
-            });
-
-            assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 0), 1);
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 1);
-            assert_eq!(pool.widths(&ulysses_entry, &held.record, 0), vec![1]);
-            assert_eq!(pool.widths(&ulysses_entry, &held.record, 2), vec![1]);
-            assert!(!pool.supports_multi_gpu_for(&held.record));
-            assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
-
-            let plan_1gpu = make_strassen_plan(&held, &legacy_bin, 1);
-            assert!(
-                pool.new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-                    .is_err()
-            );
-            pool.stop().expect("stop legacy pool cleanly");
-        }
-    }
 
     #[test]
     fn lane_target_devices_populates_executor_visible_logical_ordinals_and_empty_for_cpu() {
@@ -11582,288 +8427,6 @@ if __name__ == "__main__":
 
             pool.stop().expect("stop pool");
         }
-    }
-
-    #[test]
-    fn cached_checks_never_spawn_probe_failure_cleans_dir_with_cooldown_and_idle_daemon_reaps() {
-        // 1. Read-only/cached helpers (`widths_cached`, `degree_for_cached`,
-        //    `supports_multi_gpu_cached`) AND pure-CPU (`accelerator: false`, no/empty `calls`)
-        //    entrypoints MUST NEVER spawn a daemon on a cold 2-GPU pool.
-        {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-readonly", 1);
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-                .expect("gpu config");
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-            let ulysses_entry = serde_json::json!({
-                "name": "ulysses_generate",
-                "models": [
-                    { "path": "ulysses_generate.models.base", "class": "UlyssesModel" }
-                ]
-            });
-            let cpu_no_calls = serde_json::json!({
-                "name": "quantize",
-                "accelerator": false,
-                "models": []
-            });
-            let cpu_empty_calls = serde_json::json!({
-                "name": "quantize_empty",
-                "accelerator": false,
-                "calls": [],
-                "models": []
-            });
-
-            assert!(!pool.supports_multi_gpu_cached(&held.record));
-            assert_eq!(pool.degree_for_cached(&ulysses_entry, Some(&held.record), 0), 1);
-            assert_eq!(pool.degree_for_cached(&ulysses_entry, Some(&held.record), 2), 1);
-            assert_eq!(pool.widths_cached(&ulysses_entry, &held.record, 0), vec![1]);
-            assert_eq!(pool.widths_cached(&ulysses_entry, &held.record, 2), vec![1]);
-            assert_eq!(pool.widths(&cpu_no_calls, &held.record, 0), vec![1]);
-            assert_eq!(pool.widths(&cpu_empty_calls, &held.record, 2), vec![1]);
-            assert!(
-                pool.node_daemon_pid_for(&mock_bin).is_none(),
-                "read-only cached checks and pure-CPU entrypoints must never spawn a daemon"
-            );
-
-            // 2. Once probed active, `idle_handles()` includes the daemon's pidfd, and if the
-            //    idle daemon crashes before Run #1, `reap()` reaps it cleanly and preserves
-            //    `supports_multi_gpu_cached == true` (`MultiLaneKnown`) for queued dispatches.
-            assert!(pool.supports_multi_gpu_for(&held.record));
-            let pid = pool
-                .node_daemon_pid_for(&mock_bin)
-                .expect("probed daemon active");
-            assert_eq!(
-                pool.idle_handles().len(),
-                1,
-                "active probed node daemon pidfd must be tracked by idle_handles()"
-            );
-            pool.kill_node_daemon_for_test(&mock_bin)
-                .expect("kill idle probed daemon");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                pool.reap();
-                if pool.node_daemon_pid_for(&mock_bin).is_none() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(
-                pool.node_daemon_pid_for(&mock_bin).is_none(),
-                "reap() must remove dead idle probed daemon (pid={pid})"
-            );
-            assert!(
-                pool.idle_handles().is_empty(),
-                "reaped daemon must no longer appear in idle_handles()"
-            );
-            assert!(
-                pool.supports_multi_gpu_cached(&held.record),
-                "cached capability stays MultiLaneKnown across crash/reap until hot-swap"
-            );
-            // Hot-swap (`retire_native_executors`) clears `MultiLaneKnown`.
-            pool.retire_native_executors().expect("retire native");
-            assert!(!pool.supports_multi_gpu_cached(&held.record));
-            pool.stop().expect("stop pool");
-        }
-
-        // 3. Probe failure cleanup & cooldown: a broken binary leaves ZERO leaked `<uuid>/`
-        //    directories under `pool.root`, suppresses repeated spawns during cooldown, and
-        //    clears cooldown on `retire_native_executors()` (Strassen hot-swap).
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let dir = tempfile::tempdir().expect("tempdir");
-            let counter_file = dir.path().join("probe-count");
-            let broken_bin = dir.path().join("broken-cozy-runtime");
-            fs::write(
-                &broken_bin,
-                format!("#!/bin/sh\necho x >> {}\nexit 1\n", counter_file.display()),
-            )
-            .expect("write broken binary");
-            let mut perms = fs::metadata(&broken_bin).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&broken_bin, perms).expect("chmod");
-
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-                .expect("gpu config");
-            let pool_root = dir.path().join("pool");
-            let pool = Pool::new(&pool_root, cfg, store).expect("pool");
-            let held = make_held_strassen_gen(dir.path(), broken_bin.clone());
-
-            // Snapshot entries in `pool_root` before failed probes.
-            let count_uuid_dirs = || -> usize {
-                fs::read_dir(&pool_root)
-                    .map(|rd| {
-                        rd.filter_map(Result::ok)
-                            .filter(|e| {
-                                let name = e.file_name();
-                                let s = name.to_string_lossy();
-                                s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0)
-            };
-            assert_eq!(count_uuid_dirs(), 0);
-
-            // Call `supports_multi_gpu_for` 4 times back-to-back: broken binary must only be
-            // spawned ONCE due to `ProbeFailed` cooldown, and must leak ZERO `<uuid>/` directories!
-            for _ in 0..4 {
-                assert!(!pool.supports_multi_gpu_for(&held.record));
-            }
-            let launches = fs::read_to_string(&counter_file)
-                .unwrap_or_default()
-                .lines()
-                .count();
-            assert_eq!(
-                launches, 1,
-                "ProbeFailed cooldown must prevent spawn storms on broken binaries"
-            );
-            assert_eq!(
-                count_uuid_dirs(),
-                0,
-                "failed cold probe must remove its temporary <uuid>/ endpoint directory"
-            );
-
-            // Strassen hot-swap (`retire_native_executors`) clears the cooldown so a newly swapped
-            // binary is probed freshly on the next capability check.
-            pool.retire_native_executors().expect("retire native");
-            assert!(!pool.supports_multi_gpu_for(&held.record));
-            let launches_after = fs::read_to_string(&counter_file)
-                .unwrap_or_default()
-                .lines()
-                .count();
-            assert_eq!(
-                launches_after, 2,
-                "retire_native_executors must clear ProbeFailed cooldown for hot-swapped binary"
-            );
-            assert_eq!(count_uuid_dirs(), 0);
-
-            pool.stop().expect("stop pool");
-        }
-    }
-
-    #[test]
-    fn multi_call_node_daemon_uses_subcommand_arg_and_distinct_cache_key() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let argv_file = dir.path().join("argv.json");
-        let mock_cozy = dir.path().join("mock-cozy-multicall");
-        let script = format!(
-            r#"#!/usr/bin/python3
-import json, os, socket, struct, sys
-
-SEALED_NAMES = [
-    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
-]
-
-def recv_exact(sock, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-def read_frame(sock):
-    hdr = recv_exact(sock, 4)
-    if hdr is None:
-        return None
-    (length,) = struct.unpack(">I", hdr)
-    body = recv_exact(sock, length)
-    if body is None:
-        return None
-    return json.loads(body.decode("utf-8"))
-
-def write_frame(sock, obj):
-    raw = json.dumps(obj).encode("utf-8")
-    sock.sendall(struct.pack(">I", len(raw)) + raw)
-
-args = sys.argv[1:]
-with open({argv_path:?}, "w", encoding="utf-8") as f:
-    json.dump(args, f)
-
-# Require hidden multi-call subcommand as argv[1], followed by --connect <endpoint>.
-if len(args) < 3 or args[0] != "__cozy_runtime" or args[1] != "--connect":
-    sys.exit(2)
-
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(args[2])
-try:
-    while True:
-        cmd = read_frame(s)
-        if cmd is None:
-            break
-        if cmd.get("cmd") == "hello":
-            sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
-            write_frame(s, {{
-                "reply": "hello",
-                "ok": True,
-                "pid": os.getpid(),
-                "ppid": os.getppid(),
-                "pgid": os.getpgrp(),
-                "runtime_version": "cozy-runtime/0.29.0-test",
-                "tensorfs_version": "0.28.0",
-                "sealed": sealed,
-                "previews": 1,
-                "releases": 1,
-                "prewarms": 1,
-                "multi_lane": 1,
-            }})
-finally:
-    s.close()
-"#,
-            argv_path = argv_file.to_string_lossy()
-        );
-        fs::write(&mock_cozy, script).expect("write mock multi-call cozy");
-        let mut perms = fs::metadata(&mock_cozy).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_cozy, perms).expect("chmod +x");
-
-        let standalone_exec = crate::native_executor::NativeExecutor::Strassen(mock_cozy.clone());
-        let multi_exec =
-            crate::native_executor::NativeExecutor::StrassenMultiCall(mock_cozy.clone());
-        let standalone_key =
-            canonical_strassen_binary(Some(&standalone_exec)).expect("standalone key");
-        let multi_key = canonical_strassen_binary(Some(&multi_exec)).expect("multi-call key");
-        assert_ne!(standalone_key, multi_key);
-        assert_eq!(multi_key, format!("{standalone_key}:multi_call"));
-
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-            .expect("gpu config");
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
-
-        // Probing `StrassenMultiCall` must pass `argv[1] == "__cozy_runtime"` and cache under `:multi_call`.
-        assert!(
-            pool.supports_multi_gpu_for_native(Some(&multi_exec)),
-            "multi-call node daemon probe must succeed when invoked with __cozy_runtime"
-        );
-        let recorded: Vec<String> =
-            serde_json::from_str(&fs::read_to_string(&argv_file).expect("read recorded argv"))
-                .expect("parse recorded argv");
-        assert_eq!(
-            recorded.first().map(String::as_str),
-            Some(crate::native_executor::RUNTIME_SUBCOMMAND)
-        );
-        assert_eq!(recorded.get(1).map(String::as_str), Some("--connect"));
-
-        {
-            let map = pool.node_daemons.lock().unwrap();
-            assert!(
-                map.contains_key(&multi_key),
-                "node_daemons must cache multi-call daemon under :multi_call key"
-            );
-            assert!(
-                !map.contains_key(&standalone_key),
-                "node_daemons must not collide with standalone binary key"
-            );
-        }
-
-        pool.stop().expect("stop pool");
     }
 
     #[test]
@@ -12153,134 +8716,6 @@ if __name__ == "__main__":
     }
 
     #[test]
-    fn prepare_gpu_call_terminates_idle_node_daemon_on_tight_vram_and_keeps_on_spacious_gpu() {
-        const GIB: u64 = 1 << 30;
-        const RTX_4090_BYTES: u64 = 25_757_220_864;
-        const RTX_5090_BYTES: u64 = 34_190_917_632;
-        const QWEN4_35B_BYTES: u64 = 22_800_000_000;
-
-        let run_case = |gpu_bytes: u64, expect_daemon_terminated: bool| {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let dit_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-vram", 1);
-            let map_log = dir.path().join("map.log");
-            let llama_bin =
-                write_mock_cozy_llama(dir.path(), "mock-cozy-llama-vram", true, &map_log);
-            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-            let mut cfg: GpuConfig =
-                serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("gpu config");
-            cfg.inventory = vec![crate::machine::receipt::Gpu {
-                device_index: 0,
-                device_name: "Mock GPU".into(),
-                device_uuid: "GPU-mock-0".into(),
-                driver_version: "570.0".into(),
-                memory_bytes: gpu_bytes,
-                pci_bus_id: "0000:01:00.0".into(),
-                compute_cap: "8.9".into(),
-                memory_class: "discrete".into(),
-            }];
-            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-
-            let held_dit = make_held_strassen_gen(&dir.path().join("dit-gens"), dit_bin.clone());
-            let dit_plan = make_strassen_plan(&held_dit, &dit_bin, 1);
-            let mut dit_session = pool
-                .new_session(&engine, &held_dit, &dit_plan, 0, |_, _| Ok(()))
-                .expect("open cozy-runtime lane 0");
-            dit_session.started = true;
-            dit_session.loaded.insert("fibo-2".into(), Level::Gpu);
-            let daemon_pid = pool
-                .node_daemon_pid_for(&dit_bin)
-                .expect("node daemon must be running after opening lane 0");
-            let daemon_birth = dit_session.executor.birth.clone();
-            assert_eq!(daemon_birth.pid, daemon_pid);
-            assert!(matches!(
-                pool.keep_idle(&engine, dit_session).expect("keep dit idle"),
-                Disposition::Cached
-            ));
-
-            let gens_dir = dir.path().join("gens-llm");
-            fs::create_dir_all(&gens_dir).unwrap();
-            let qwen4_builtin = api::builtins::find("qwen4").expect("qwen4 builtin");
-            let gen_id = "cccccccccccccccccccccccccccccccc";
-            crate::published::publish_native_generation(
-                &gens_dir,
-                gen_id,
-                "_/qwen4",
-                "0.1.0",
-                &qwen4_builtin.interface_value(),
-                "sha256:qwen4-test",
-                &crate::native_executor::NativeExecutor::Llm(llama_bin),
-            )
-            .expect("publish llm gen");
-            let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
-            let held_llm = catalog.resolve(gen_id).expect("resolve llm gen");
-            let llm_plan = Plan {
-                id: "plan-qwen4".into(),
-                construction: "qwen4-ask".into(),
-                executor: "env-qwen4-ask".into(),
-                executor_binary: None,
-                installation: "qwen4".into(),
-                generation: held_llm.record.identity.clone(),
-                entrypoint: "ask".into(),
-                slots: vec![],
-                sources: vec![],
-                unbound: BTreeMap::new(),
-                degree: 1,
-            };
-            let incoming_llm = pool
-                .new_session(&engine, &held_llm, &llm_plan, 0, |_, _| Ok(()))
-                .expect("spawn standalone cozy-llama");
-
-            let retired = pool
-                .prepare_gpu_call_for_bytes_with_host_avail(
-                    &engine,
-                    "",
-                    &incoming_llm,
-                    QWEN4_35B_BYTES,
-                    64 * GIB,
-                )
-                .expect("prepare_gpu_call_for_bytes");
-
-            if expect_daemon_terminated {
-                assert_eq!(
-                    retired, 2,
-                    "tight VRAM must retire both the idle lane and its idle node daemon"
-                );
-                assert!(
-                    pool.node_daemon_pid_for(&dit_bin).is_none(),
-                    "tight 24 GB GPU must terminate idle cozy-runtime node daemon to free 100% VRAM"
-                );
-                assert!(
-                    daemon_birth.ended().unwrap_or(false),
-                    "terminated idle node daemon OS process must have exited"
-                );
-            } else {
-                assert_eq!(
-                    retired, 1,
-                    "spacious GPU retires only the idle lane while keeping node daemon alive"
-                );
-                assert_eq!(
-                    pool.node_daemon_pid_for(&dit_bin),
-                    Some(daemon_pid),
-                    "spacious 32 GB GPU must keep node daemon alive for fast lane reuse"
-                );
-                assert!(
-                    !daemon_birth.ended().unwrap_or(true),
-                    "node daemon OS process must remain alive on spacious 32 GB GPU"
-                );
-            }
-
-            drop(incoming_llm);
-            pool.stop().expect("stop pool");
-        };
-
-        // RTX 4090 (24 GB) with 22.8 GB Qwen4-35B -> terminates idle node daemon.
-        run_case(RTX_4090_BYTES, true);
-        // RTX 5090 (32 GB) with 22.8 GB Qwen4-35B -> keeps node daemon warm.
-        run_case(RTX_5090_BYTES, false);
-    }
-
-    #[test]
     fn wasm_custom_gpu_kernel_routing_and_vram_accounting() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cozy_bin = dir.path().join("cozy");
@@ -12300,25 +8735,8 @@ if __name__ == "__main__":
             wasm_sha256: "b".repeat(64),
             uses_custom_gpu_kernels: true,
         };
-        let builtin_strassen =
-            crate::native_executor::NativeExecutor::StrassenMultiCall(cozy_bin);
-
-        // 1. Pure-Strassen `.wasm` shares the multi-lane `cozy-runtime` node daemon key with
-        //    built-in Strassen (in-process over shared CUDA/Metal context, 0 extra VRAM).
-        assert_eq!(
-            node_daemon_strassen_binary(Some(&pure_wasm)),
-            node_daemon_strassen_binary(Some(&builtin_strassen)),
-            "pure-Strassen .wasm must attach to the shared cozy-runtime node daemon"
-        );
-        // 2. Custom-GPU-kernel `.wasm` NEVER attaches to the shared node daemon — Engine spawns
-        //    an isolated `cozy __cozy_wasm_gpu_worker` child OS process.
-        assert!(
-            node_daemon_strassen_binary(Some(&custom_gpu_wasm)).is_none(),
-            "custom-GPU-kernel .wasm must bypass shared node daemon and spawn an isolated child worker"
-        );
-
-        // 3. VRAM budget accounting: pure-Strassen `.wasm` adds 0 extra VRAM; isolated
-        //    custom-GPU-kernel worker accounts for +400 MiB base CUDA/Metal context overhead.
+        // VRAM budget accounting: pure-Strassen `.wasm` adds 0 extra VRAM; isolated
+        // custom-GPU-kernel worker accounts for +400 MiB base CUDA/Metal context overhead.
         let plan = Plan {
             id: "plan-wasm-test".into(),
             construction: "c-wasm".into(),
@@ -12423,7 +8841,7 @@ if __name__ == "__main__":
         let _hold_a = pool.allocations.register(holder_root.clone(), 1);
         let _hold_b = pool.allocations.register(waiter_root.clone(), 1);
         let mut claims = vec![None; 1];
-        let affinity = crate::gpu_allocation::GpuAffinity::default();
+        let affinity = crate::scheduler::allocation::GpuAffinity::default();
         let lane = pool
             .root_lane(&engine, &holder_root, &mut claims, &affinity)
             .expect("holder gets lane");
@@ -12573,155 +8991,4 @@ if __name__ == "__main__":
         pool.stop().expect("stop pool");
     }
 
-    #[test]
-    fn active_yieldable_isolates_same_run_id_across_scopes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let mut cfg: GpuConfig =
-            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("gpu config");
-        cfg.inventory = (0..2)
-            .map(|idx| crate::machine::receipt::Gpu {
-                device_index: idx,
-                device_name: "Mock GPU".into(),
-                device_uuid: format!("GPU-yield-{idx}"),
-                driver_version: "570.0".into(),
-                memory_bytes: 24 << 30,
-                pci_bus_id: format!("0000:0{}:00.0", idx + 1),
-                compute_cap: "8.9".into(),
-                memory_class: "discrete".into(),
-            })
-            .collect();
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
-        let engine = Engine::open_with_options(
-            &dir.path().join("exec"),
-            store,
-            false,
-            api::config::EncryptObjects::Ephemeral,
-            false,
-        )
-        .expect("engine");
-        pool.wake_on_freed(&engine);
-        let vault = engine.sealed_vault().expect("sealed vault");
-        vault.unlock_scope("project:yield-a", [0x51; 32], "actor-a").unwrap();
-        vault.unlock_scope("project:yield-b", [0x52; 32], "actor-b").unwrap();
-
-        let accept_in = |scope: &str, actor: &str, req_id: &str| {
-            crate::sealed_vault::within_scope(scope.into(), || {
-                let accepting = crate::journal::Accepting {
-                    id: req_id,
-                    digest: &format!("sha256:{req_id}"),
-                    invocation: crate::journal::Invocation {
-                        package: "org/a".into(),
-                        entrypoint: "generate".into(),
-                        ..Default::default()
-                    },
-                    objects: &[],
-                    spec: b"{}",
-                };
-                engine
-                    .accept_runs(actor, vec![accepting], false)
-                    .unwrap()
-                    .into_iter()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .0
-            })
-        };
-
-        let rec_a = accept_in("project:yield-a", "actor-a", "req-yield-a");
-        let rec_b = accept_in("project:yield-b", "actor-b", "req-yield-b");
-        assert_eq!(rec_a.id, rec_b.id, "both scopes share SQLite autoincrement id == 1");
-
-        // Mark scope B's run "1" (on GPU 1, preferred first by lane.end) as in peak VAE decode;
-        // scope A's run "1" (on GPU 0) stays in normal denoising.
-        crate::sealed_vault::within_scope("project:yield-b".into(), || {
-            engine
-                .observe_progress(
-                    &rec_b.id,
-                    1,
-                    serde_json::json!({"phase": "decode", "stage": "vae_decode"}).to_string(),
-                )
-                .unwrap();
-        });
-
-        let key_a = RunKey::new(Some("project:yield-a".into()), &rec_a.id);
-        let key_b = RunKey::new(Some("project:yield-b".into()), &rec_b.id);
-        let entry_a = Arc::new(ActiveYieldable {
-            run_key: key_a.clone(),
-            lane: 0..1,
-            priority: api::machine::RequestPriority::Background,
-            line: device_executor::Line::closed(),
-            phase: Mutex::new(Tier2YieldPhase::Running),
-        });
-        let entry_b = Arc::new(ActiveYieldable {
-            run_key: key_b.clone(),
-            lane: 1..2,
-            priority: api::machine::RequestPriority::Background,
-            line: device_executor::Line::closed(),
-            phase: Mutex::new(Tier2YieldPhase::Running),
-        });
-
-        {
-            let mut map = pool.active_yieldable.lock().unwrap();
-            map.insert(key_a.clone(), Arc::clone(&entry_a));
-            map.insert(key_b.clone(), Arc::clone(&entry_b));
-            assert_eq!(
-                map.len(),
-                2,
-                "both scopes' id == 1 must coexist in Pool::active_yieldable"
-            );
-        }
-        let reg_a = ActiveYieldableReg {
-            pool: &pool,
-            run_key: key_a.clone(),
-            active: Some(Arc::clone(&entry_a)),
-        };
-        let reg_b = ActiveYieldableReg {
-            pool: &pool,
-            run_key: key_b.clone(),
-            active: Some(Arc::clone(&entry_b)),
-        };
-
-        // Occupy both GPUs so Tier 2 candidate evaluation runs (`free_devices().is_empty()`).
-        let _hold_a = pool.allocations.register(RootKey::new(key_a.scope.clone(), rec_a.root_seq()), 1);
-        let _hold_b = pool.allocations.register(RootKey::new(key_b.scope.clone(), rec_b.root_seq()), 1);
-        let mut claims = vec![None; 2];
-        let _ = pool.allocations.lane(&RootKey::new(key_a.scope.clone(), rec_a.root_seq()), &mut claims);
-        let _ = pool.allocations.lane(&RootKey::new(key_b.scope.clone(), rec_b.root_seq()), &mut claims);
-
-        let llm_exec = crate::native_executor::NativeExecutor::Llm(std::path::PathBuf::from("cozy-llama"));
-        let plan = Plan::weightless("gen", "qwen4", "ask", 1);
-        let interactive_root = RootKey::new(Some("project:yield-a".into()), 99);
-        // No ambient scope set: `try_tier2_yield_interactive_place` must use `engine.get_in_scope(&y.run_key)`.
-        // Scope B's run "1" (lane 1..2, evaluated first) is in `vae_decode` -> skipped (stays Running).
-        // Scope A's run "1" (lane 0..1) is NOT in VAE decode -> attempted (closed Line -> Declined).
-        let _ = pool.try_tier2_yield_interactive_place(
-            &engine,
-            &plan,
-            &interactive_root,
-            Some(&llm_exec),
-        );
-        assert!(
-            matches!(*entry_b.phase.lock().unwrap(), Tier2YieldPhase::Running),
-            "scope B's run 1 in peak VAE decode must be skipped via engine.get_in_scope"
-        );
-        assert!(
-            matches!(*entry_a.phase.lock().unwrap(), Tier2YieldPhase::Declined),
-            "scope A's run 1 (not in VAE decode) must be reached independently"
-        );
-
-        // Dropping reg_a must remove only key_a while keeping key_b registered.
-        drop(reg_a);
-        {
-            let map = pool.active_yieldable.lock().unwrap();
-            assert_eq!(map.len(), 1);
-            assert!(!map.contains_key(&key_a));
-            assert!(map.contains_key(&key_b));
-        }
-        drop(reg_b);
-        assert!(pool.active_yieldable.lock().unwrap().is_empty());
-
-        pool.stop().expect("stop pool");
-    }
 }

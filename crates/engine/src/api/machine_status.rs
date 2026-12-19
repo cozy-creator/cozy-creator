@@ -246,7 +246,8 @@ struct Held {
     serving: u32,
     nvlink: bool,
     interconnect: Option<v1::InterconnectClass>,
-    dedicated_te_gpus: Vec<i32>,
+    /// Per-GPU live Tier 1/2 preemption & residency overlays from `Engine::NodeScheduler`.
+    gpu_overlays: std::collections::BTreeMap<u32, crate::scheduler::GpuOverlay>,
     /// The caller's lists' runs (`ahead`), never among `runs`: their states, and their downloads in its activity.
     ahead: Vec<v1::RunState>,
     /// Non-ephemeral completed run outputs not yet marked durably saved (`cl-1374`). Always 0 while locked.
@@ -297,7 +298,10 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
                 serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
                 nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
                 interconnect: service.pool().map(|pool| pool.interconnect()),
-                dedicated_te_gpus: service.pool().map_or_else(Vec::new, |pool| pool.dedicated_te_gpus()),
+                gpu_overlays: service
+                    .pool()
+                    .map(|pool| pool.node_scheduler().gpu_overlays())
+                    .unwrap_or_default(),
                 ahead: Vec::new(),
                 runs: Vec::new(),
                 environments: Vec::new(),
@@ -346,7 +350,10 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
             serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
             nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
             interconnect: service.pool().map(|pool| pool.interconnect()),
-            dedicated_te_gpus: service.pool().map_or_else(Vec::new, |pool| pool.dedicated_te_gpus()),
+            gpu_overlays: service
+                .pool()
+                .map(|pool| pool.node_scheduler().gpu_overlays())
+                .unwrap_or_default(),
             ahead: {
                 let listed = crate::ahead::listed(&reader);
                 let mut states = listed.iter().filter_map(|id| runs.listed_state(actor, id).ok()).collect();
@@ -449,7 +456,7 @@ fn host() -> &'static (String, u64) {
 }
 
 fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) -> v1::StatusFrame {
-    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, dedicated_te_gpus, mut ahead, unsaved_outputs } = held;
+    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, mut gpu_overlays, mut ahead, unsaved_outputs } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
@@ -523,6 +530,9 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
                 display: drives_display(&g.device_uuid),
                 memory: memory.remove(&g.device_uuid),
                 out_of_service: out.remove(&g.device_uuid).unwrap_or_default(),
+                tier1_capable: gpu_overlays.get(&g.device_index).is_some_and(|o| o.tier1_capable),
+                tier2_yield_eta_ms: gpu_overlays.get(&g.device_index).and_then(|o| o.tier2_yield_eta_ms),
+                residency: gpu_overlays.remove(&g.device_index).map(|o| o.residency),
             })
             .collect(),
         hubs: identity
@@ -558,7 +568,6 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
         serving_gpus: serving,
         nvlink,
         interconnect,
-        dedicated_te_gpus,
         ahead,
         unsaved_outputs,
         ..base

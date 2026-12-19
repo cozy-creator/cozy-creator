@@ -285,6 +285,7 @@ fn roots_in_scope(service: &Service, scope: Option<String>) -> io::Result<Vec<Ro
             bytes_left,
             drive_left: (u128::from(bytes_left) * u128::from(drive.min(left)) / u128::from(left.max(1))) as u64,
             client: crate::clients::name(&actor),
+            priority: invocation.priority,
             ..stepped(record, private)
         };
         roots.push(Root {
@@ -330,7 +331,6 @@ pub(crate) fn widths(
     }
     let (card, nvlink) = pool.hardware_class();
     let interconnect = pool.interconnect();
-    let dedicated_te_gpus = pool.dedicated_te_gpus();
     let link = link(service);
     let (device_states, active_lanes) = pool.physical_device_occupancy();
     let total_gpus = device_states.len();
@@ -342,7 +342,6 @@ pub(crate) fn widths(
         memory: 0,
         nvlink,
         interconnect: Some(interconnect),
-        dedicated_te_gpus: dedicated_te_gpus.clone(),
         times,
         now_ms: crate::machine::lifecycle::now_ms(),
         // Its own packing knows no release's benchmarks (cl-1024): what it never ran here is untimed; Calcifer's quotes know them.
@@ -357,8 +356,7 @@ pub(crate) fn widths(
     let (jobs, _) = machine.queue(&queued);
 
     // Map each currently-running root's estimated remaining time onto the exact physical GPUs it
-    // holds in `pool`, so contiguous-range placement never pretends non-contiguous free GPUs
-    // (e.g. {1, 3} while 0 and 2 are busy) form a free width-2 lane.
+    // holds in `pool`, so placement reflects actual per-GPU availability and preemption overlays.
     let mut root_left: HashMap<RootKey, Option<f64>> = HashMap::new();
     for (root, job) in roots.iter().zip(&jobs) {
         if let Some((_, left)) = job.running {
@@ -397,17 +395,41 @@ pub(crate) fn widths(
         }
     }
 
-    let placed = estimate::pack_auto_on_devices(
-        total_gpus,
-        &jobs,
-        &tokens,
+    let overlays = pool.node_scheduler().gpu_overlays();
+    let gpu_states: Vec<estimate::GpuPlanState> = (0..total_gpus)
+        .map(|d| {
+            let ov = overlays.get(&(d as u32));
+            estimate::GpuPlanState {
+                ordinal: d,
+                free_ms: device_free[d],
+                out_of_service: out_of_service[d],
+                tier1_capable: ov.is_some_and(|o| o.tier1_capable),
+                tier2_yield_eta_ms: ov.and_then(|o| o.tier2_yield_eta_ms),
+                warm_keys: ov
+                    .map(|o| o.residency.warm_models.clone())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect();
+    let plan_jobs: Vec<estimate::PlanQueueJob> = jobs
+        .iter()
+        .zip(&queued)
+        .zip(&tokens)
+        .map(|((job, q), &tok)| estimate::PlanQueueJob {
+            job: job.clone(),
+            priority: q.priority,
+            model_key: (!q.function.is_empty()).then(|| q.function.clone()),
+            workload_tokens: tok,
+        })
+        .collect();
+    let topology = estimate::PlanTopology {
         interconnect,
-        &dedicated_te_gpus,
-        Some(&device_free),
-        &out_of_service,
-    );
+        gpu_states_preseeded: true,
+        ..Default::default()
+    };
+    let placed = estimate::plan_queue(&plan_jobs, &gpu_states, &topology);
     Ok((roots.into_iter().zip(jobs).zip(placed))
-        .filter(|((root, job), place)| job.running.is_none() && root.queued.chooses && place.width > 0)
-        .map(|((root, _), place)| (root.key(), Start { width: place.width, wait_ms: place.start_ms.map(|ms| ms.max(0.0) as u64) }))
+        .filter(|((root, job), place)| job.running.is_none() && root.queued.chooses && place.placed.width > 0)
+        .map(|((root, _), place)| (root.key(), Start { width: place.placed.width, wait_ms: place.placed.start_ms.map(|ms| ms.max(0.0) as u64) }))
         .collect())
 }

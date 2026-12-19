@@ -288,8 +288,37 @@ pub enum NcclRedOp {
     Avg = 4,
 }
 
+/// Exact `ncclUniqueId` C ABI layout (`char internal[128]` in `nccl.h`).
+/// Minted ONLY by the gang's rank-0 worker process (`cl-1444`, Owner decision D2 2026-12-18) so
+/// `Engine::NodeScheduler` stays 100% zero-CUDA / zero-libnccl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NcclUniqueId {
+    pub internal: [u8; 128],
+}
+
+impl Default for NcclUniqueId {
+    fn default() -> Self {
+        Self { internal: [0u8; 128] }
+    }
+}
+
+/// Conservative per-rank NCCL communicator VRAM estimate (`var-047`, PCIe/NVLink measured baseline)
+/// debited from each GPU's capacity when `ncclCommMemStats` is unavailable.
+pub fn estimated_nccl_comm_vram_bytes(world_size: usize) -> u64 {
+    match world_size {
+        0 | 1 => 0,
+        2 => 24 << 20,
+        3..=4 => 64 << 20,
+        _ => 144 << 20,
+    }
+}
+
 type FnNcclGetVersion = unsafe extern "C" fn(*mut c_int) -> NcclResult;
 type FnNcclGetErrorString = unsafe extern "C" fn(NcclResult) -> *const c_char;
+type FnNcclGetUniqueId = unsafe extern "C" fn(*mut NcclUniqueId) -> NcclResult;
+type FnNcclCommInitRank =
+    unsafe extern "C" fn(*mut NcclComm, c_int, NcclUniqueId, c_int) -> NcclResult;
 type FnNcclCommInitAll = unsafe extern "C" fn(*mut NcclComm, c_int, *const c_int) -> NcclResult;
 type FnNcclCommDestroy = unsafe extern "C" fn(NcclComm) -> NcclResult;
 type FnNcclCommAbort = unsafe extern "C" fn(NcclComm) -> NcclResult;
@@ -335,6 +364,8 @@ pub struct NcclLib {
     loaded_from: String,
     nccl_get_version: FnNcclGetVersion,
     nccl_get_error_string: FnNcclGetErrorString,
+    nccl_get_unique_id: Option<FnNcclGetUniqueId>,
+    nccl_comm_init_rank: Option<FnNcclCommInitRank>,
     nccl_comm_init_all: FnNcclCommInitAll,
     nccl_comm_destroy: FnNcclCommDestroy,
     nccl_comm_abort: Option<FnNcclCommAbort>,
@@ -423,6 +454,8 @@ impl NcclLib {
             Ok(Self {
                 nccl_get_version: sym!(b"ncclGetVersion\0", FnNcclGetVersion),
                 nccl_get_error_string: sym!(b"ncclGetErrorString\0", FnNcclGetErrorString),
+                nccl_get_unique_id: opt_sym!(b"ncclGetUniqueId\0", FnNcclGetUniqueId),
+                nccl_comm_init_rank: opt_sym!(b"ncclCommInitRank\0", FnNcclCommInitRank),
                 nccl_comm_init_all: sym!(b"ncclCommInitAll\0", FnNcclCommInitAll),
                 nccl_comm_destroy: sym!(b"ncclCommDestroy\0", FnNcclCommDestroy),
                 nccl_comm_abort: opt_sym!(b"ncclCommAbort\0", FnNcclCommAbort),
@@ -539,6 +572,146 @@ impl NcclLib {
         // SAFETY: Must balance a prior `ncclGroupStart` on the same thread.
         let rc = unsafe { (self.nccl_group_end)() };
         self.check("ncclGroupEnd", rc)
+    }
+
+    /// Mint a fresh 128-byte `ncclUniqueId` in this rank-0 worker process (`cl-1444`, Owner
+    /// decision D2 2026-12-18). The calling process hosts NCCL's bootstrap listener root.
+    pub fn get_unique_id(&self) -> Result<NcclUniqueId> {
+        let f = self.nccl_get_unique_id.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "loaded {} does not export ncclGetUniqueId",
+                self.loaded_from
+            ))
+        })?;
+        let mut id = NcclUniqueId::default();
+        // SAFETY: `id` is a valid aligned `ncclUniqueId` out-pointer matching `nccl.h`.
+        let rc = unsafe { f(&mut id) };
+        self.check("ncclGetUniqueId", rc)?;
+        Ok(id)
+    }
+}
+
+/// Per-GPU worker process NCCL communicator initialized on first use via `ncclCommInitRank`
+/// (`cl-1444`, Owner decision D2 2026-12-18). Never shares an abort flag with communicators for
+/// disjoint GPU sets.
+pub struct NcclProcessRankComm {
+    lib: NcclLib,
+    rank: usize,
+    world_size: usize,
+    comm_generation: u64,
+    comm: RwLock<NcclComm>,
+    aborted: AtomicBool,
+    estimated_vram_bytes: u64,
+}
+
+// SAFETY: `NcclProcessRankComm` owns one `ncclComm_t` guarded by `RwLock<NcclComm>` + atomic abort
+// latch; collective operations acquire read lock while `abort` / `Drop` acquires write lock.
+unsafe impl Send for NcclProcessRankComm {}
+// SAFETY: Same synchronization guarantee as `Send`.
+unsafe impl Sync for NcclProcessRankComm {}
+
+impl NcclProcessRankComm {
+    /// Initialize this rank's communicator in a `world_size`-process gang using the `unique_id`
+    /// minted by rank 0 (`cl-1444`, Owner decision D2 2026-12-18).
+    pub fn init_rank(
+        comm_generation: u64,
+        world_size: usize,
+        rank: usize,
+        unique_id: NcclUniqueId,
+    ) -> Result<Self> {
+        if world_size < 2 || rank >= world_size {
+            return Err(Error::Config(format!(
+                "invalid NCCL rank {rank} for world_size {world_size}"
+            )));
+        }
+        let lib = NcclLib::load()?;
+        let init_fn = lib.nccl_comm_init_rank.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "loaded {} does not export ncclCommInitRank",
+                lib.loaded_from()
+            ))
+        })?;
+        let nranks = c_int::try_from(world_size)
+            .map_err(|_| Error::Config("world_size overflows c_int".to_owned()))?;
+        let my_rank = c_int::try_from(rank)
+            .map_err(|_| Error::Config("rank overflows c_int".to_owned()))?;
+        let mut comm: NcclComm = std::ptr::null_mut();
+        // SAFETY: `comm` is a valid out-pointer; `nranks`, `unique_id`, and `my_rank` match `nccl.h`.
+        let rc = unsafe { init_fn(&mut comm, nranks, unique_id, my_rank) };
+        lib.check("ncclCommInitRank", rc)?;
+        Ok(Self {
+            lib,
+            rank,
+            world_size,
+            comm_generation,
+            comm: RwLock::new(comm),
+            aborted: AtomicBool::new(false),
+            estimated_vram_bytes: estimated_nccl_comm_vram_bytes(world_size),
+        })
+    }
+
+    pub fn comm_generation(&self) -> u64 {
+        self.comm_generation
+    }
+
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        self.estimated_vram_bytes
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    /// Abort and destroy this rank's communicator (idempotent), unblocking any peer collectives.
+    pub fn abort(&self) {
+        if self.aborted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut guard = self.comm.write().unwrap_or_else(|e| e.into_inner());
+        let raw = *guard;
+        if raw.is_null() {
+            return;
+        }
+        *guard = std::ptr::null_mut();
+        if let Some(revoke) = self.lib.nccl_comm_revoke {
+            // SAFETY: Valid communicator owned exclusively under write lock.
+            let _ = unsafe { revoke(raw, NCCL_REVOKE_DEFAULT) };
+        }
+        if let Some(abort) = self.lib.nccl_comm_abort {
+            // SAFETY: Valid communicator owned exclusively under write lock; nulled above.
+            let _ = unsafe { abort(raw) };
+        } else {
+            // SAFETY: Fallback cleanup when `ncclCommAbort` is unavailable.
+            let _ = unsafe { (self.lib.nccl_comm_destroy)(raw) };
+        }
+    }
+}
+
+impl Drop for NcclProcessRankComm {
+    fn drop(&mut self) {
+        let mut guard = self.comm.write().unwrap_or_else(|e| e.into_inner());
+        let raw = *guard;
+        if raw.is_null() {
+            return;
+        }
+        *guard = std::ptr::null_mut();
+        if self.aborted.load(Ordering::Acquire) {
+            if let Some(abort) = self.lib.nccl_comm_abort {
+                // SAFETY: Exclusive access during Drop; handle nulled above.
+                let _ = unsafe { abort(raw) };
+                return;
+            }
+        }
+        // SAFETY: Exclusive access during Drop; handle nulled above.
+        let _ = unsafe { (self.lib.nccl_comm_destroy)(raw) };
     }
 }
 

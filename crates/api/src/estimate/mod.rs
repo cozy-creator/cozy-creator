@@ -21,7 +21,10 @@ pub use benchmarks::{
     Benchmark, BenchmarkRanOn, Left, Pick, References, Runs, Shape, exponents, is_card,
     reference_key, runs_of, scaled,
 };
-pub use pack::{Job, Placed, Scaling, pack, pack_auto, pack_auto_on_devices};
+pub use pack::{
+    GpuPlanState, Job, MAX_COALESCE_BATCH, MAX_INTERACTIVE_CONSECUTIVE, PlanQueueJob,
+    PlanTopology, Placed, PlannedPlacement, Scaling, pack, plan_queue,
+};
 pub use quote::{
     Fetch, HISTORY, INSUFFICIENT_GPUS, Line, Machine, NO_GPU, PCIE_HOST_RELOAD_BYTES_PER_MS, Time,
     busy_ms, card_memory, fetch_ms, learn_reads, quote, time, timed_as, timed_name,

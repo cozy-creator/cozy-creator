@@ -9,7 +9,7 @@ use crate::{
 pub(crate) use executor_api::{
     Answer, Binding, ByteGrant, CallInterface, CallProgress, Cancel, CheckpointItem,
     Command, Construction, Event, Frame, Hello, InputFile, InputMetadata, Invoke, Kind, Load,
-    Map, MemoSettings, ModelNeed, ModelPrefetch, OpenLane, Outcome, Output, PrepareRequest,
+    Map, MemoSettings, ModelNeed, ModelPrefetch, Outcome, Output, PrepareRequest,
     Preview, Publish, Request, SavedFile, StageMemoStore, Start, RESULT_DOCUMENT,
 };
 use serde::{Deserialize, Serialize};
@@ -66,10 +66,11 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
 
 pub(crate) trait Services {
     fn progress(&mut self, _: &Frame) {}
-    /// Tier 2 cooperative step-boundary yield status (`xs-262`).
-    fn yielded(&mut self, _: &Frame) {}
+    /// Option B `NodeScheduler` control/residency event emitted by a per-GPU pure-executor worker
+    /// (`cl-1443`, `cl-1444`, `cl-1445`).
+    fn scheduler_event(&mut self, _: &Frame) {}
     /// Returns `true` while this call is legitimately paused at a Tier 2 step boundary waiting
-    /// for `Command::Resume`, suppressing liveness stall false-positives (`xs-262`).
+    /// for `Command::ResumeGang`, suppressing liveness stall false-positives (`cl-1445`).
     fn is_yielded(&self) -> bool {
         false
     }
@@ -1275,134 +1276,7 @@ impl DeviceExecutor {
         Ok(executor)
     }
 
-    /// Open an additional concurrent `executor-api` lane connection on this multi-lane node-wide
-    /// `cozy-runtime` daemon (`Command::OpenLane`, Phase 3 `#4346`).
-    ///
-    /// The returned [`DeviceExecutor`] shares the daemon's OS process (`birth` & `exact`) with
-    /// `lane_attached = true`: dropping or terminating it closes ONLY its lane socket and leaves
-    /// the shared node daemon and all sibling GPU lanes undisturbed.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_lane(
-        &mut self,
-        root: PathBuf,
-        socket: PathBuf,
-        lane_id: &str,
-        devices: &str,
-        daemon_seal: &Seal,
-        generation_hold: Option<Arc<File>>,
-        on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
-    ) -> io::Result<Self> {
-        fs::create_dir_all(&root)?;
-        platform::durable::set_mode(&root, 0o700)?;
-        let listener = LocalListener::bind(&socket)?;
-        #[cfg(unix)]
-        platform::durable::set_mode(&socket, 0o600)?;
-
-        let reply = self.command(
-            &Command::OpenLane(OpenLane {
-                socket: socket.clone(),
-                lane_id: lane_id.to_owned(),
-                devices: devices.to_owned(),
-            }),
-            &mut Baseline,
-        );
-        match reply {
-            Ok(reply) if reply.ok => {}
-            Ok(reply) => {
-                drop(listener);
-                let _ = fs::remove_file(&socket);
-                return Err(io::Error::other(format!(
-                    "node daemon refused open_lane ({}): {}",
-                    reply.code, reply.detail
-                )));
-            }
-            Err(err) => {
-                drop(listener);
-                let _ = fs::remove_file(&socket);
-                return Err(err);
-            }
-        }
-
-        // Wait for the opened lane connection OR node daemon exit (cl-1376: no magic 10 s clock).
-        let Some(stream) = listener.accept_unless(&self.exact).map_err(|err| {
-            let _ = fs::remove_file(&socket);
-            io::Error::from(err)
-        })? else {
-            drop(listener);
-            let _ = fs::remove_file(&socket);
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "The shared GPU worker exited before opening a new execution lane.",
-            ));
-        };
-        let credential = platform::handles::peer(&stream)?;
-        if credential.pid != self.birth.pid
-            || credential.uid != crate::launch_identity::euid()
-            || credential.gid != crate::launch_identity::egid()
-        {
-            let _ = fs::remove_file(&socket);
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Rejected a lane connection from an unexpected process instead of the shared GPU worker.",
-            ));
-        }
-
-        let exact = self.exact.try_clone()?;
-        let cancellation = Cancellation {
-            enabled: Arc::new(Mutex::new(true)),
-            exact: Arc::new(exact.try_clone()?),
-            serving: Arc::default(),
-            killed: Arc::default(),
-            line: Arc::default(),
-            stopping: Arc::default(),
-            lane_attached: true,
-            immediate_kill_on_cancel: Arc::default(),
-        };
-        let token = self.lane_streams.register(stream.try_clone()?);
-        let mut lane = Self {
-            child: None,
-            lane_attached: true,
-            lane_streams: LaneStreamRegistry::default(),
-            lane_registration: Some((self.lane_streams.clone(), token)),
-            exact,
-            writer: Arc::new(Mutex::new(stream.try_clone()?)),
-            stream,
-            birth: self.birth.clone(),
-            hello: Hello::default(),
-            root,
-            stderr_root: self.stderr_root.clone(),
-            socket,
-            _generation_hold: generation_hold,
-            retained: Vec::new(),
-            cancellation,
-            log_from: 0,
-            call_log: None,
-            memo: None,
-            lookahead: Arc::default(),
-            ephemeral_logs: self.ephemeral_logs,
-        };
-        let _ = lane.cancellation.line.set(lane.line());
-
-        let hello = lane.command(&Command::Hello, &mut Baseline)?;
-        let (mismatched, _) = daemon_seal.mismatches(&hello.hello.sealed);
-        if !hello.ok
-            || hello.hello.pid != self.birth.pid
-            || hello.hello.pgid != self.birth.pid
-            || !mismatched.is_empty()
-        {
-            return Err(io::Error::other(format!(
-                "node daemon lane hello did not identify the sealed daemon process \
-                 (pid {}, group {}; differing sealed names {mismatched:?})",
-                hello.hello.pid, hello.hello.pgid
-            )));
-        }
-        lane.hello = hello.hello;
-        on_birth(&lane.birth, &lane.cancellation)?;
-        Ok(lane)
-    }
-
-    /// True when this executor handle is an attached lane on a shared node-wide `cozy-runtime`
-    /// daemon (closing/terminating it closes only the lane socket, never the shared daemon PID).
+    /// True when this executor handle is an attached lane (always false under Option B per-GPU workers).
     pub(crate) fn is_lane_attached(&self) -> bool {
         self.lane_attached
     }
@@ -1692,9 +1566,6 @@ impl DeviceExecutor {
         } else {
             platform::liveness::ProcessSampler::with_gpus(self.birth.clone(), gpu_entries)
         };
-        if self.lane_attached && self.hello.tid != 0 {
-            sampler = sampler.with_tid(self.hello.tid);
-        }
         let mut tracker = platform::liveness::Tracker::with_floor(Instant::now(), liveness_floor);
         if matches!(command, Command::Invoke(_)) {
             // Owner decision (2026-12-18, cl-1435): automatically kill invokes that sustain
@@ -1771,11 +1642,30 @@ impl DeviceExecutor {
                     noted_progress = true;
                     services.progress(&frame);
                 }
-                Some(Event::Yielded) if !frame.malformed.is_empty() => (),
-                Some(Event::Yielded) if outside => (),
-                Some(Event::Yielded) => {
+                Some(
+                    Event::ResidencyReport
+                    | Event::NcclUniqueIdMinted
+                    | Event::NcclCommReady
+                    | Event::NcclCommAborted
+                    | Event::GangStepStopped
+                    | Event::AckYielded
+                    | Event::AckNotYieldable
+                    | Event::LenderRestored
+                    | Event::GangResumed,
+                ) if !frame.malformed.is_empty() => (),
+                Some(
+                    Event::ResidencyReport
+                    | Event::NcclUniqueIdMinted
+                    | Event::NcclCommReady
+                    | Event::NcclCommAborted
+                    | Event::GangStepStopped
+                    | Event::AckYielded
+                    | Event::AckNotYieldable
+                    | Event::LenderRestored
+                    | Event::GangResumed,
+                ) => {
                     noted_progress = true;
-                    services.yielded(&frame);
+                    services.scheduler_event(&frame);
                 }
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
@@ -1796,7 +1686,7 @@ impl DeviceExecutor {
                     noted_progress = true;
                     self.answer(&frame, services)?;
                 }
-                Some(Event::Quiesced) | Some(Event::Unknown) => (),
+                Some(Event::Unknown) => (),
                 None if frame.reply == command.name() && request.is_none_or(|id|
                     frame.request_id == id
                 ) => {
@@ -2073,7 +1963,7 @@ impl Ending {
             // kernel-stuck state so a hung userland/CUDA/NCCL lane worker never wedges Engine
             // settlement forever.
             let mut quiesced = false;
-            let mut got_quiesced_event = false;
+            let got_quiesced_event = false;
             let mut timed_out = false;
             let mut kernel_stuck = false;
             let mut stream_err: Option<io::Error> = None;
@@ -2103,13 +1993,7 @@ impl Ending {
                         .max(Duration::from_millis(1));
                     let _ = stream.set_read_timeout(Some(slice));
                     match read_frame_with(&mut reader, &mut stream) {
-                        Ok(Some(frame)) => {
-                            if frame.event == Some(Event::Quiesced) {
-                                got_quiesced_event = true;
-                                quiesced = true;
-                                break;
-                            }
-                        }
+                        Ok(Some(_frame)) => {}
                         Ok(None) => {
                             quiesced = true;
                             break;
@@ -2358,7 +2242,15 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
     let event = match fields.get("event").and_then(Value::as_str) {
         Some("request") => Some(Event::Request),
         Some("progress") => Some(Event::Progress),
-        Some("yielded") => Some(Event::Yielded),
+        Some("residency_report") => Some(Event::ResidencyReport),
+        Some("nccl_unique_id_minted") => Some(Event::NcclUniqueIdMinted),
+        Some("nccl_comm_ready") => Some(Event::NcclCommReady),
+        Some("nccl_comm_aborted") => Some(Event::NcclCommAborted),
+        Some("gang_step_stopped") => Some(Event::GangStepStopped),
+        Some("ack_yielded") => Some(Event::AckYielded),
+        Some("ack_not_yieldable") => Some(Event::AckNotYieldable),
+        Some("lender_restored") => Some(Event::LenderRestored),
+        Some("gang_resumed") => Some(Event::GangResumed),
         _ => None,
     };
     let seq = fields.get("seq").and_then(Value::as_u64);
@@ -2379,7 +2271,21 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
             malformed: error.clone(),
             ..Frame::default()
         }),
-        (Some(Event::Progress), _) | (Some(Event::Yielded), _) => Ok(Frame {
+        (
+            Some(
+                Event::Progress
+                | Event::ResidencyReport
+                | Event::NcclUniqueIdMinted
+                | Event::NcclCommReady
+                | Event::NcclCommAborted
+                | Event::GangStepStopped
+                | Event::AckYielded
+                | Event::AckNotYieldable
+                | Event::LenderRestored
+                | Event::GangResumed,
+            ),
+            _,
+        ) => Ok(Frame {
             event,
             malformed: error,
             ..Frame::default()
@@ -3159,41 +3065,6 @@ mod tests {
             0,
             "lane_registration must still be unregistered when quiesce times out"
         );
-    }
-
-    #[test]
-    fn lane_end_with_grace_reassembles_split_quiesced_frame_across_timeouts() {
-        let (mut executor, mut peer_stream) = lane_executor_for_exchange_test("req-split-quiesce");
-        let registry = LaneStreamRegistry::default();
-        let token = registry.register(executor.stream.try_clone().expect("clone stream"));
-        executor.lane_registration = Some((registry.clone(), token));
-
-        let peer = std::thread::spawn(move || {
-            let body = serde_json::to_vec(&serde_json::json!({
-                "event": "quiesced",
-                "quiescent": true,
-            }))
-            .unwrap();
-            let header = (body.len() as u32).to_be_bytes();
-            // Send header byte 0, sleep past the 100ms read-timeout slice, then send remaining
-            // header bytes and body in two halves: `FrameReader` must reassemble without desync.
-            peer_stream.write_all(&header[..1]).unwrap();
-            peer_stream.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(130));
-            peer_stream.write_all(&header[1..]).unwrap();
-            peer_stream.write_all(&body[..body.len() / 2]).unwrap();
-            peer_stream.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(130));
-            peer_stream.write_all(&body[body.len() / 2..]).unwrap();
-            peer_stream.flush().unwrap();
-        });
-
-        let ended = executor
-            .terminate_gracefully(Duration::from_secs(2))
-            .expect("split Event::Quiesced frame across timeouts must reassemble cleanly");
-        peer.join().unwrap();
-        assert!(ended.status.success());
-        assert_eq!(registry.len(), 0);
     }
 
     #[test]
