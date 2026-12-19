@@ -927,7 +927,7 @@ paths:
   /v1/workflows:
     post:
       summary: Launch a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
-      description: Accepts strictly compiled WebAssembly Component Model binaries (`\0asm` magic, max 32 MiB) implementing `cozy:workflow/runtime@0.1.0`. Rejects raw `.py`/`.sh` uploads with 400.
+      description: Accepts strictly compiled WebAssembly Component Model binaries (`\0asm` magic, max 32 MiB) implementing `cozy:workflow@0.2.0`. Rejects raw `.py`/`.sh` uploads with 400.
       operationId: create_workflow
       requestBody:
         required: true

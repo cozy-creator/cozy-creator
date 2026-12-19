@@ -920,6 +920,7 @@ dependencies = [
  "api",
  "birefnet",
  "clap",
+ "cozy-wasm-host",
  "executor-api",
  "face-detailer",
  "face-swap",
@@ -953,6 +954,22 @@ dependencies = [
  "tracing-subscriber",
  "upscale-dat2",
  "varena",
+ "wat",
+]
+
+[[package]]
+name = "cozy-wasm-host"
+version = "0.29.0-dev"
+dependencies = [
+ "executor-api",
+ "hex",
+ "platform",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen-media",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
  "wasmtime",
  "wat",
 ]
@@ -1560,6 +1577,7 @@ dependencies = [
  "base64",
  "bytes",
  "clap",
+ "cozy-wasm-host",
  "executor-api",
  "futures-util",
  "getrandom 0.4.3",
@@ -1593,7 +1611,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "varena",
- "wasmtime",
  "wat",
  "webpki-roots",
  "zeroize",

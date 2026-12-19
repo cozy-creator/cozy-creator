@@ -1,0 +1,31 @@
+[package]
+name = "cozy-wasm-host"
+description = "Unified zero-unsafe, zero-WASI WebAssembly Component Model sandbox host for Cozy plugins (cozy:plugin@0.2.0), workflows (cozy:workflow@0.2.0), and media ops (cozy:media@0.2.0)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["wasm"]
+# Sandboxed WebAssembly Component Model execution via `wasmtime` (zero `unsafe`, zero WASI).
+wasm = ["dep:wasmtime"]
+
+[dependencies]
+executor-api.workspace = true
+hex.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
+sha2.workspace = true
+strassen-media.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+wat = "1.264.0"
+
+[lints]
+workspace = true

@@ -3811,7 +3811,7 @@ mod tests {
             "wasm": {
                 "sha256": wasm_sha,
                 "length": wasm_bytes.len(),
-                "wit_version": "cozy:package@0.1.0",
+                "wit_version": "cozy:plugin@0.2.0",
                 "url": "",
             }
         });
@@ -4696,7 +4696,7 @@ mod tests {
                 "module": {
                     "sha256": wasm_hex,
                     "length": 4096,
-                    "world": "cozy:package/host@0.1.0"
+                    "world": "cozy:plugin@0.2.0"
                 },
                 "functions": []
             },
@@ -4726,7 +4726,7 @@ mod tests {
         assert_eq!(wasm.sha256, wasm_hex);
         assert_eq!(wasm.length, 4096);
         assert_eq!(wasm.url, "https://cdn.example/module.wasm");
-        assert_eq!(wasm.wit_version, "cozy:package/host@0.1.0");
+        assert_eq!(wasm.wit_version, "cozy:plugin@0.2.0");
 
         let card = Card {
             interface,

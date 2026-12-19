@@ -1,15 +1,15 @@
 //! Guest-side SDK bindings and helpers for `wasm32-wasip2` packages targeting
-//! `cozy:package/host@0.1.0` and `cozy:media/ops@0.1.0`.
+//! `cozy:plugin@0.2.0` and `cozy:media/ops@0.2.0`.
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
 /// Canonical versioned WIT host world (`cozy.package/1`).
-pub const WIT_HOST_WORLD: &str = "cozy:package/host@0.1.0";
+pub const WIT_HOST_WORLD: &str = "cozy:plugin@0.2.0";
 /// Canonical versioned WIT native media operations interface.
-pub const WIT_MEDIA_OPS: &str = "cozy:media/ops@0.1.0";
+pub const WIT_MEDIA_OPS: &str = "cozy:media/ops@0.2.0";
 
-/// Host interface matching `cozy:package/host@0.1.0`.
+/// Host interface matching `cozy:plugin/host@0.2.0`.
 pub trait Host {
     /// Stream a progress update to Engine / Calcifer.
     fn report_progress(&mut self, stage: &str, fraction: Option<f32>, detail: Option<&str>);
@@ -43,7 +43,7 @@ pub trait Host {
     }
 }
 
-/// Image metadata returned by `cozy:media/ops@0.1.0.image-meta`.
+/// Image metadata returned by `cozy:media/ops@0.2.0.image-meta`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageInfo {
     pub width: u32,
@@ -51,7 +51,7 @@ pub struct ImageInfo {
     pub channels: u8,
 }
 
-/// Audio metadata returned by `cozy:media/ops@0.1.0.audio-meta`.
+/// Audio metadata returned by `cozy:media/ops@0.2.0.audio-meta`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioInfo {
     pub sample_rate: u32,
@@ -59,7 +59,7 @@ pub struct AudioInfo {
     pub frames: u64,
 }
 
-/// Native-speed media operations matching `cozy:media/ops@0.1.0`.
+/// Native-speed media operations matching `cozy:media/ops@0.2.0`.
 pub trait MediaOps {
     fn decode_image(&mut self, bytes: &[u8]) -> Result<u32, String>;
     fn image_meta(&self, handle: u32) -> Result<ImageInfo, String>;

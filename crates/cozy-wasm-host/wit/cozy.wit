@@ -1,0 +1,260 @@
+package cozy:plugin@0.2.0;
+
+/// Host imports provided by `cozy-runtime` to sandboxed `.wasm` plugins (`cozy:plugin@0.2.0`).
+///
+/// Sandboxed plugins run with zero WASI filesystem, network, process, or environment
+/// capabilities; every interaction with Cozy flows through these explicit, allowlisted
+/// host functions.
+interface host {
+    /// Structured error returned by host imports and plugin entrypoints.
+    record error {
+        code: string,
+        message: string,
+        retryable: bool,
+    }
+
+    /// Severity level for structured guest logs.
+    enum log-level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// Host-managed RAII artifact handle. Dropping the handle notifies the host automatically.
+    resource artifact {
+        /// Canonical artifact identifier (`attempt:<req>/<kind>/<idx>`).
+        id: func() -> string;
+        /// IANA media type of the artifact (e.g. `"image/png"`).
+        media-type: func() -> string;
+        /// Read raw artifact bytes bounded by the sandbox input byte cap.
+        read-bytes: func() -> result<list<u8>, error>;
+    }
+
+    /// Request to a local Cozy LLM/VLM model (e.g. `_/qwen3.6/ask`).
+    record llm-request {
+        model: option<string>,
+        system: option<string>,
+        prompt: string,
+        images: list<string>,
+        max-tokens: option<u32>,
+        temperature: option<f32>,
+        json-schema: option<string>,
+    }
+
+    /// Response returned by `llm-ask`.
+    record llm-response {
+        text: string,
+        model: string,
+        finish-reason: option<string>,
+    }
+
+    /// Stream a progress update to Engine / Calcifer (`Event::Progress`, `kind: "progress"`).
+    /// `fraction` is clamped to `0.0..=1.0` when finite.
+    progress: func(stage: string, fraction: option<f32>, detail: option<string>);
+
+    /// Emit a retained log line to Engine / Calcifer (`Event::Progress`, `kind: "log"`).
+    log: func(level: log-level, msg: string);
+
+    /// Delegate a sub-call to another Cozy package function (built-in or `.wasm`, for example
+    /// `"sdxl/generate"`, `"flux-2/generate"`, or `"birefnet/remove_background"`),
+    /// passing a canonical JSON request string and returning the callee's JSON result.
+    call: func(function: string, request-json: string) -> result<string, error>;
+
+    /// Ask a local Cozy LLM/VLM model a single-turn question.
+    llm-ask: func(req: llm-request) -> result<llm-response, error>;
+
+    /// Read raw bytes of an allowlisted input handle passed to this invocation
+    /// (by field path or digest). Unlisted handles and path traversals are refused.
+    read-input: func(handle: string) -> result<list<u8>, error>;
+
+    /// Stream an intermediate preview image/frame (e.g. PNG/WebP/JPEG) to Engine / Calcifer.
+    report-preview: func(mime: string, bytes: list<u8>) -> result<_, error>;
+
+    /// Write an output artifact into the invocation's spool directory, bounded by
+    /// `max_output_bytes`. Returns an owned `artifact` resource handle for the written output.
+    write-output: func(name: string, mime: string, bytes: list<u8>) -> result<artifact, error>;
+}
+
+/// Unified world implemented by every Cozy `.wasm` plugin component (`cozy:plugin@0.2.0`).
+/// Components may optionally export `describe: func() -> string` to emit `cozy.package/1` metadata.
+world plugin {
+    use host.{error};
+    import host;
+    import cozy:media/ops@0.2.0;
+
+    /// Invoke a declared tool entrypoint with a JSON request object string, returning
+    /// a JSON result object string or a structured `error`.
+    export invoke: func(entrypoint: string, request-json: string) -> result<string, error>;
+}
+
+/// Native-speed media operations backed by `strassen-media` so `.wasm` plugins and
+/// workflows keep pixel and audio buffers in host memory behind native Component Model
+/// RAII resources (`image` and `audio`) with automatic drop cleanup.
+package cozy:media@0.2.0 {
+    interface ops {
+        record image-info {
+            width: u32,
+            height: u32,
+            channels: u8,
+        }
+
+        record audio-info {
+            sample-rate: u32,
+            channels: u16,
+            frames: u64,
+        }
+
+        /// Host-managed decoded RGB8 image resource (reclaimed automatically on drop).
+        resource image;
+
+        /// Host-managed decoded stereo f32 audio resource (reclaimed automatically on drop).
+        resource audio;
+
+        /// Decode PNG, lossless WebP, or PPM (`P6`) bytes into a host-managed `image` resource.
+        decode-image: func(bytes: list<u8>) -> result<image, string>;
+        /// Query dimensions and channel count of a decoded `image`.
+        image-meta: func(img: borrow<image>) -> result<image-info, string>;
+        /// Resize a decoded `image` using `"lanczos3"` (default) or `"bilinear"`, returning a new `image`.
+        resize-image: func(img: borrow<image>, width: u32, height: u32, filter: string) -> result<image, string>;
+        /// Encode a decoded `image` into `"png"`, `"webp"`, or `"ppm"` bytes.
+        encode-image: func(img: borrow<image>, format: string) -> result<list<u8>, string>;
+
+        /// Decode uncompressed RIFF/WAVE PCM16 or float32 bytes into a host-managed `audio` resource.
+        decode-audio: func(bytes: list<u8>) -> result<audio, string>;
+        /// Query sample rate, channel count, and frame length of a decoded `audio`.
+        audio-meta: func(aud: borrow<audio>) -> result<audio-info, string>;
+        /// Encode a decoded `audio` into `"wav"` (RIFF/WAVE PCM16 stereo) bytes.
+        encode-audio: func(aud: borrow<audio>, format: string) -> result<list<u8>, string>;
+    }
+}
+
+/// Detached sandboxed `.wasm` workflow contract (`cozy:workflow@0.2.0`).
+///
+/// Workflows execute on Engine inside an isolated Wasmtime sandbox with zero WASI filesystem,
+/// network, process, or environment capabilities and orchestrate local Cozy tools at 0ms hop latency.
+package cozy:workflow@0.2.0 {
+    interface host {
+        /// Structured error returned by host imports and workflow execution.
+        record error {
+            code: string,
+            message: string,
+            retryable: bool,
+        }
+
+        /// Severity level for structured guest logs.
+        enum log-level {
+            debug,
+            info,
+            warn,
+            error,
+        }
+
+        /// Host-managed RAII artifact handle. Dropping an un-emitted artifact releases
+        /// its host lease immediately.
+        resource artifact {
+            /// Canonical artifact identifier (`run:<child_id>/outputs/<name>` or `artifact:sha256:<hex>`).
+            id: func() -> string;
+            /// IANA media type of the artifact (e.g. `"image/png"`).
+            media-type: func() -> string;
+            /// Read raw artifact bytes bounded by the sandbox input byte cap.
+            read-bytes: func() -> result<list<u8>, error>;
+        }
+
+        /// Specification for a single tool invocation via `call` or `call-batch`.
+        record call-spec {
+            target: string,
+            input-json: string,
+            memo-key: option<string>,
+        }
+
+        /// Output of a completed tool call, including owned RAII `artifact` handles for its outputs.
+        record call-output {
+            result-json: string,
+            artifacts: list<artifact>,
+        }
+
+        /// Request to a local Cozy LLM/VLM model (e.g. `_/qwen3.6/ask`).
+        record llm-request {
+            model: option<string>,
+            system: option<string>,
+            prompt: string,
+            images: list<string>,
+            max-tokens: option<u32>,
+            temperature: option<f32>,
+            json-schema: option<string>,
+        }
+
+        /// Response returned by `llm-ask`.
+        record llm-response {
+            text: string,
+            model: string,
+            finish-reason: option<string>,
+        }
+
+        /// Prompt rewrite request targeting a specific model lineage and optional dialect/style.
+        record rewrite-request {
+            prompt: string,
+            model: string,
+            dialect: option<string>,
+            style: option<string>,
+        }
+
+        /// Rewritten prompt response.
+        record rewrite-response {
+            prompt: string,
+            negative-prompt: option<string>,
+            model: string,
+        }
+
+        /// Invoke a Cozy tool locally (`[org/]package/function`).
+        call: func(spec: call-spec) -> result<call-output, error>;
+
+        /// Invoke a bounded batch of Cozy tools in parallel, returning per-item results in input order.
+        call-batch: func(specs: list<call-spec>) -> result<list<result<call-output, error>>, error>;
+
+        /// Ask a local Cozy LLM/VLM model a single-turn question.
+        llm-ask: func(req: llm-request) -> result<llm-response, error>;
+
+        /// Rewrite or expand a prompt for the target model using its authoritative prompting guide.
+        rewrite: func(req: rewrite-request) -> result<rewrite-response, error>;
+
+        /// Read a memoized byte payload by key from Engine's actor-scoped memo/object store.
+        memo-get: func(key: string) -> result<option<list<u8>>, error>;
+
+        /// Store a memoized byte payload by key in Engine's actor-scoped memo/object store.
+        memo-put: func(key: string, value: list<u8>) -> result<_, error>;
+
+        /// Return the typed JSON object string of all parameters passed to this workflow.
+        params-json: func() -> string;
+
+        /// Acquire an owned RAII `artifact` handle for a named input passed to this workflow.
+        get-input: func(name: string) -> option<artifact>;
+
+        /// Register a named workflow output referencing a borrowed `artifact`, pinning it beyond drop.
+        emit-output: func(name: string, art: borrow<artifact>) -> result<_, error>;
+
+        /// Stream a structured progress update to the workflow's RAM-only SSE event stream.
+        progress: func(stage: string, fraction: option<f32>, detail: option<string>);
+
+        /// Emit a structured log line to the workflow's RAM-only SSE stream.
+        log: func(level: log-level, msg: string);
+
+        /// Discover models, LoRAs, or tools matching `query-json`.
+        discover: func(query-json: string) -> result<string, error>;
+
+        /// Fetch the prompting/lineage guide JSON for `model`.
+        guide: func(model: string) -> result<string, error>;
+    }
+
+    /// World implemented by detached sandboxed `.wasm` workflows (`cozy:workflow@0.2.0`).
+    world workflow {
+        use host.{error};
+        import host;
+        import cozy:media/ops@0.2.0;
+
+        /// Execute the workflow with its typed JSON params object string, returning a JSON
+        /// summary string or a structured `error`.
+        export run: func(params-json: string) -> result<string, error>;
+    }
+}

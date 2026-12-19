@@ -37,7 +37,7 @@ pub(crate) struct Args {
 enum Command {
     /// Launch a compiled sandboxed `.wasm` workflow on a machine.
     Run {
-        /// Path to the compiled `.wasm` workflow component (`cozy:workflow/runtime@0.1.0`).
+        /// Path to the compiled `.wasm` workflow component (`cozy:workflow@0.2.0`).
         #[arg(value_name = "FILE.WASM")]
         file: PathBuf,
         /// Named input asset reference or path (`KEY=PATH`), repeatable.
@@ -572,6 +572,7 @@ fn workflow_ndjson_event(ev: &WorkflowEvent) -> output::TypedEvent<&WorkflowEven
     let kind = match &ev.kind {
         WorkflowEventKind::Status { .. } => "workflow.status",
         WorkflowEventKind::Log { .. } => "workflow.log",
+        WorkflowEventKind::Progress { .. } => "workflow.progress",
         WorkflowEventKind::Step { .. } => "workflow.step",
         WorkflowEventKind::Output { .. } => "workflow.output",
         WorkflowEventKind::Done { .. } => "workflow.done",
@@ -591,6 +592,21 @@ fn render_event(ev: &WorkflowEvent) {
         }
         WorkflowEventKind::Log { level, message } => {
             anstream::println!("[{level}] {message}");
+        }
+        WorkflowEventKind::Progress {
+            stage,
+            fraction,
+            detail,
+        } => {
+            let pct = fraction
+                .map(|f| format!(" ({:.0}%)", f.clamp(0.0, 1.0) * 100.0))
+                .unwrap_or_default();
+            let suffix = detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default();
+            anstream::println!("progress {stage}{pct}{suffix}");
         }
         WorkflowEventKind::Step {
             target,

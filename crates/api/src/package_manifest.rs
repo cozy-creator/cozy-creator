@@ -3,7 +3,7 @@
 //! Owner decision (2026-12-16):
 //! - Adopt `cozy.package/1` with Cargo + Wasm Component Model (`wkg`/OCI/Zed/Spin) conventions:
 //!   - Immutable canonical SemVer versions (`release`);
-//!   - Versioned WIT host world (`cozy:package/host@0.1.0`) inspected from `wasm32-wasip2` components;
+//!   - Versioned WIT host world (`cozy:plugin@0.2.0`) inspected from `wasm32-wasip2` components;
 //!   - Content-addressed media-typed release blobs (`manifest.json`, optional `module.wasm`,
 //!     optional Sigstore attestation, optional custom GPU kernel bundles);
 //!   - Author `cozy.toml` compiled to deterministic `manifest.json` with lockfile/digest pinning
@@ -23,8 +23,8 @@ pub const FORMAT: &str = "cozy.package/1";
 /// Legacy interface format still accepted when reading previously cached release cards.
 pub const LEGACY_INTERFACE_FORMAT: &str = "cozy.package.interface/1";
 
-/// Canonical versioned WIT host world implemented by `cozy-runtime` (`cozy:package/host@0.1.0`).
-pub const WIT_HOST_WORLD: &str = "cozy:package/host@0.1.0";
+/// Canonical versioned WIT host world implemented by `cozy-wasm-host` (`cozy:plugin@0.2.0`).
+pub const WIT_HOST_WORLD: &str = "cozy:plugin@0.2.0";
 
 /// Canonical media type for `manifest.json` release blobs.
 pub const MEDIA_TYPE_MANIFEST: &str = "application/vnd.cozy.package.manifest.v1+json";
@@ -71,7 +71,7 @@ pub struct ModuleArtifact {
     pub sha256: String,
     /// Exact byte length of `module.wasm` (`<= 32 MiB`).
     pub length: u64,
-    /// Versioned WIT host world required by this component (default `"cozy:package/host@0.1.0"`).
+    /// Versioned WIT host world required by this component (default `"cozy:plugin@0.2.0"`).
     #[serde(default = "default_wit_world")]
     pub world: String,
     /// Blob media type (default `"application/wasm"`).
@@ -111,7 +111,7 @@ impl ModuleArtifact {
 pub enum PackageKind {
     /// First-party model app built into `cozy` (`cozy-runtime` or `cozy-llama`), manifest-only release.
     Builtin { family: String },
-    /// Sandboxed `wasm32-wasip2` component package implementing `cozy:package/host@0.1.0`.
+    /// Sandboxed `wasm32-wasip2` component package implementing `cozy:plugin@0.2.0`.
     Wasm {
         module: ModuleArtifact,
         kernels: Vec<CustomKernelBundle>,
@@ -570,9 +570,12 @@ impl PackageManifest {
                         module.length
                     ));
                 }
-                if !module.world.starts_with("cozy:package/") {
+                let valid_world = module.world == WIT_HOST_WORLD
+                    || (module.world.starts_with("cozy:plugin/")
+                        && module.world.ends_with("@0.2.0"));
+                if !valid_world {
                     errors.push(format!(
-                        "module.world {:?} must target a versioned `cozy:package/*` WIT world (e.g. {WIT_HOST_WORLD:?})",
+                        "module.world {:?} must target the versioned `cozy:plugin@0.2.0` WIT world (e.g. {WIT_HOST_WORLD:?})",
                         module.world
                     ));
                 }
@@ -1015,7 +1018,7 @@ mod tests {
             "module": {
                 "sha256": "a".repeat(64),
                 "length": 1024,
-                "world": "cozy:package/host@0.1.0"
+                "world": "cozy:plugin@0.2.0"
             },
             "functions": [{
                 "name": "generate",

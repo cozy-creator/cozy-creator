@@ -36,10 +36,10 @@ pub struct WorkflowRequest {
     /// Optional expected lowercase 64-hex SHA-256 of the decoded `.wasm` bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm_sha256: Option<String>,
-    /// Named JSON parameters exposed to the guest via `get-param(name)`.
+    /// Named JSON parameters exposed to the guest via `run(params-json)` and `params-json()`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, serde_json::Value>,
-    /// Named input asset references or staged digests exposed via `get-input(name)`.
+    /// Named input asset references or staged digests exposed via `get-input(name)` -> `option<artifact>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
     /// Optional wall-clock execution limit in seconds (clamped by Engine).
@@ -149,6 +149,13 @@ pub enum WorkflowEventKind {
     Log {
         level: String,
         message: String,
+    },
+    Progress {
+        stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fraction: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     Step {
         target: String,

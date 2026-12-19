@@ -324,7 +324,7 @@ mod tests {
             "module": {
                 "sha256": "b".repeat(64),
                 "length": 1024,
-                "world": "cozy:package/host@0.1.0"
+                "world": "cozy:plugin@0.2.0"
             },
             "kernels": [sample_bundle(CustomKernelFormat::Fatbin)],
             "functions": []
