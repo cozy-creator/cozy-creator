@@ -441,7 +441,7 @@ mod guide_tests {
 
     #[test]
     fn lineage_guides_list_inspect_parse_and_handle_closed_pipe() {
-        // Omitted value lists all 19 official lineages offline.
+        // Omitted value lists all 21 official lineages offline.
         let list_cli = Cli::try_parse_from(["cozy", "explain", "--guide"]).unwrap();
         let Some(Command::Explain(list_args)) = list_cli.command else {
             panic!("expected explain command");
@@ -472,13 +472,17 @@ mod guide_tests {
         let list_md_str = String::from_utf8(list_md).unwrap();
         assert!(list_md_str.contains("sdxl:pony-v6"));
         assert!(list_md_str.contains("qwen-image-2"));
+        assert!(list_md_str.contains("kandinsky-6"));
+        assert!(list_md_str.contains("hy-nomas"));
         assert!(list_md_str.contains("video-editing"));
 
         let mut list_json = Vec::new();
         assert_eq!(write_guide_request(true, "", &mut list_json), ExitCode::SUCCESS);
         let parsed_list: serde_json::Value = serde_json::from_slice(&list_json).unwrap();
         assert_eq!(parsed_list["schema"], api::guides::PACKAGE_GUIDES_SCHEMA);
-        assert_eq!(parsed_list["guides"].as_array().unwrap().len(), 19);
+        let guides = parsed_list["guides"].as_array().unwrap();
+        assert_eq!(guides.len(), api::guides::all().len());
+        assert_eq!(guides.len(), 21);
 
         // Single lineage output (including JSON schema hint on ideogram-4-6) and BrokenPipe safety.
         let mut pony_md = Vec::new();

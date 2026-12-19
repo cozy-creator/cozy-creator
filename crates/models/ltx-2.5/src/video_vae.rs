@@ -3809,17 +3809,19 @@ mod tests {
         let z_host: Vec<f32> = (0..(4 * 5 * 2 * 2))
             .map(|i| ((i % 13) as f32) * 0.05 - 0.3)
             .collect();
-        let (full_shape, full_px) = vae
-            .decode_denormalized_host_f32_adaptive(&ctx, &z_host, shape, DType::F32, None)
-            .unwrap();
-        assert_eq!(full_shape, [1, 3, 9, 8, 8]);
-        assert!(full_px.iter().all(|v| v.is_finite()));
-
         let untiled_spatial = Ltx25VideoTileConfig {
             enabled: false,
             ..Ltx25VideoTileConfig::default()
         };
-        let (chunk_shape, chunk_px) = vae
+
+        // Default non-causal LTX-2.5 config (`decoder_causal = false`) produces exact expected
+        // frame count and finite pixels for both untiled and temporal-chunked decode.
+        let (noncausal_full_shape, noncausal_full_px) = vae
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_host, shape, DType::F32, None)
+            .unwrap();
+        assert_eq!(noncausal_full_shape, [1, 3, 9, 8, 8]);
+        assert!(noncausal_full_px.iter().all(|v| v.is_finite()));
+        let (noncausal_chunk_shape, noncausal_chunk_px) = vae
             .decode_denormalized_host_f32_once(
                 &ctx,
                 &z_host,
@@ -3830,13 +3832,35 @@ mod tests {
                 untiled_spatial,
             )
             .unwrap();
+        assert_eq!(noncausal_chunk_shape, noncausal_full_shape);
+        assert_eq!(noncausal_chunk_px.len(), noncausal_full_px.len());
+        assert!(noncausal_chunk_px.iter().all(|v| v.is_finite()));
+
+        // Causal frame alignment check (`causal = Some(true)` because `tiny_vae_config()` sets
+        // `decoder_causal = false` to mirror LTX-2.5's symmetric non-causal decoder):
+        // 1. Frames 0..3 from chunk 0 (stride=1, t_ratio=2 -> tile_sample_stride_f + 1 = 3)
+        //    must match untiled decode within tight tolerance (exact causal context).
+        let (full_shape, full_px) = vae
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_host, shape, DType::F32, Some(true))
+            .unwrap();
+        assert_eq!(full_shape, [1, 3, 9, 8, 8]);
+        assert!(full_px.iter().all(|v| v.is_finite()));
+
+        let (chunk_shape, chunk_px) = vae
+            .decode_denormalized_host_f32_once(
+                &ctx,
+                &z_host,
+                shape,
+                DType::F32,
+                Some(true),
+                Some((2, 1)),
+                untiled_spatial,
+            )
+            .unwrap();
         assert_eq!(chunk_shape, full_shape);
         assert_eq!(chunk_px.len(), full_px.len());
         assert!(chunk_px.iter().all(|v| v.is_finite()));
 
-        // Causal frame alignment check:
-        // 1. Frames 0..3 from chunk 0 (stride=1, t_ratio=2 -> tile_sample_stride_f + 1 = 3)
-        //    must match untiled decode within tight tolerance (exact causal context).
         let out_c = full_shape[1];
         let out_t = full_shape[2];
         let px_hw = full_shape[3] * full_shape[4];
@@ -3869,7 +3893,7 @@ mod tests {
             }
         }
         let (_, full_spike_px) = vae
-            .decode_denormalized_host_f32_adaptive(&ctx, &z_spike, shape, DType::F32, None)
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_spike, shape, DType::F32, Some(true))
             .unwrap();
         let (_, chunk_spike_px) = vae
             .decode_denormalized_host_f32_once(
@@ -3877,7 +3901,7 @@ mod tests {
                 &z_spike,
                 shape,
                 DType::F32,
-                None,
+                Some(true),
                 Some((2, 1)),
                 untiled_spatial,
             )

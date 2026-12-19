@@ -4774,9 +4774,13 @@ mod tests {
             .collect();
         assert_eq!(stage_adaln.len(), 50);
         let total_adaln_bytes: u64 = stage_adaln.iter().map(|g| g.aligned_bytes).sum();
-        assert!(
-            total_adaln_bytes > 25 * 1024 * 1024 * 1024,
-            "hoisted adaln_proj stage groups should account for ~26 GB BF16, got {total_adaln_bytes} B"
+        // Exact BF16 size of 50 × (weight [96768, 2688] + bias [96768]): both tensors are exact
+        // multiples of 256 B -> 50 × 520,418,304 = 26,020,915,200 B (26.02 GB / 24.23 GiB).
+        let expected_adaln_bytes: u64 =
+            50 * ((3 * 6 * 5376 * 2688 + 3 * 6 * 5376) * 2);
+        assert_eq!(
+            total_adaln_bytes, expected_adaln_bytes,
+            "hoisted adaln_proj stage groups should account for exact 26.02 GB (24.23 GiB) BF16 ({expected_adaln_bytes} B), got {total_adaln_bytes} B"
         );
         assert!(
             manifest.pinned_bytes() < 2 * 1024 * 1024 * 1024,
