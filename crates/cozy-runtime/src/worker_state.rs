@@ -84,6 +84,29 @@ pub(crate) fn lock_process_worker_incarnation_for_test() -> ProcessWorkerIncarna
     ProcessWorkerIncarnationTestGuard { _lock: lock }
 }
 
+#[cfg(test)]
+pub(crate) struct GlobalPinnedHostBudgetTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved_limit: usize,
+}
+
+#[cfg(test)]
+impl Drop for GlobalPinnedHostBudgetTestGuard {
+    fn drop(&mut self) {
+        varena::global_pinned_host_budget().set_limit_bytes(self.saved_limit);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_global_pinned_host_budget_for_test() -> GlobalPinnedHostBudgetTestGuard {
+    static TEST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let _lock = TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    GlobalPinnedHostBudgetTestGuard {
+        _lock,
+        saved_limit: varena::global_pinned_host_budget().limit_bytes(),
+    }
+}
+
 /// Pure-executor per-GPU worker state (`cl-1443`, Option B).
 pub struct WorkerState {
     gpu_uuid: Mutex<PhysicalGpuId>,
@@ -224,8 +247,34 @@ impl WorkerState {
         }
     }
 
+    /// Clamp an Engine scheduler `host_ram_credit_bytes` grant against the safe physical
+    /// host-RAM ceiling (`min(70% RAM, RAM - os_floor)`).
+    pub fn clamp_host_ram_credit_bytes(credit_bytes: u64, physical_ceiling_bytes: usize) -> usize {
+        usize::try_from(credit_bytes)
+            .unwrap_or(usize::MAX)
+            .min(physical_ceiling_bytes)
+    }
+
     pub fn set_host_ram_credit_bytes(&self, bytes: u64) {
+        let physical_ceiling = varena::compute_host_cache_limit_bytes(
+            varena::detect_total_host_ram_bytes(),
+            None,
+        );
+        self.set_host_ram_credit_bytes_with_ceiling(bytes, physical_ceiling);
+    }
+
+    pub(crate) fn set_host_ram_credit_bytes_with_ceiling(
+        &self,
+        bytes: u64,
+        physical_ceiling_bytes: usize,
+    ) {
         self.host_ram_credit_bytes.store(bytes, Ordering::Release);
+        if bytes > 0 {
+            let clamped = Self::clamp_host_ram_credit_bytes(bytes, physical_ceiling_bytes);
+            varena::global_pinned_host_budget().set_limit_bytes(clamped);
+            self.vram_authority
+                .set_host_ram_budget_bytes(clamped as u64);
+        }
     }
 
     pub fn host_ram_credit_bytes(&self) -> u64 {
@@ -595,6 +644,35 @@ mod tests {
         // Zero is ignored and must not clobber a valid incarnation.
         set_process_worker_incarnation(0);
         assert_eq!(WorkerState::new(&[0]).worker_incarnation(), 42);
+    }
+
+    #[test]
+    fn set_host_ram_credit_bytes_enforces_and_clamps_global_pinned_host_budget() {
+        let _guard = lock_global_pinned_host_budget_for_test();
+        let state = WorkerState::new(&[0]);
+        let mib = 1024 * 1024;
+
+        // Credit below physical ceiling updates WorkerState, authority, and global pinned budget.
+        state.set_host_ram_credit_bytes_with_ceiling((16 * mib) as u64, 64 * mib);
+        assert_eq!(state.host_ram_credit_bytes(), (16 * mib) as u64);
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 16 * mib);
+        assert_eq!(state.vram_authority().host_ram_budget_bytes(), (16 * mib) as u64);
+        assert!(varena::global_pinned_host_budget().try_reserve(16 * mib + 1).is_none());
+        assert!(varena::global_pinned_host_budget().try_reserve(16 * mib).is_some());
+
+        // Oversized credit clamps to the physical ceiling.
+        state.set_host_ram_credit_bytes_with_ceiling((128 * mib) as u64, 64 * mib);
+        assert_eq!(state.host_ram_credit_bytes(), (128 * mib) as u64);
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 64 * mib);
+
+        // Live path clamps against live host physical ceiling regardless of container RAM limit.
+        let live_cap =
+            varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None);
+        state.set_host_ram_credit_bytes((16 * mib) as u64);
+        assert_eq!(
+            varena::global_pinned_host_budget().limit_bytes(),
+            WorkerState::clamp_host_ram_credit_bytes((16 * mib) as u64, live_cap)
+        );
     }
 
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
