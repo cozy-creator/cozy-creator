@@ -191,25 +191,38 @@ static __global__ void strassen_ggml_set_kv_max_kernel(
 
     // 2. Optional device-side causal / valid-length half mask [n_seqs, n_q, kv_capacity].
     if (mask_f16_out != nullptr) {
-        const int64_t total_mask = static_cast<int64_t>(n_seqs) * n_q * kv_capacity;
         const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
         const half zero_h = __float2half(0.0f);
         const half neg_inf_h = __ushort_as_half(static_cast<unsigned short>(0xFC00u));
-        for (int64_t idx = tid; idx < total_mask; idx += stride) {
-            const int32_t k = static_cast<int32_t>(idx % kv_capacity);
-            const int64_t sq = idx / kv_capacity;
-            const int32_t q_col = static_cast<int32_t>(sq % n_q);
-            const int32_t s = static_cast<int32_t>(sq / n_q);
-            int32_t seq_len = d_seq_len[s];
+        if (n_seqs == 1 && n_q == 1) {
+            int32_t seq_len = d_seq_len[0];
             if (seq_len < 0) {
                 seq_len = 0;
             } else if (seq_len > kv_capacity) {
                 seq_len = kv_capacity;
             }
-            // Query q_col (0 <= q_col < n_q) sits at position (seq_len - n_q + q_col).
-            // For single-token decode (n_q == 1), valid keys are 0 <= k < seq_len.
-            const int32_t max_valid_k = seq_len - n_q + q_col;
-            mask_f16_out[idx] = (k <= max_valid_k) ? zero_h : neg_inf_h;
+            const int32_t max_valid_k = seq_len - 1;
+            for (int64_t idx = tid; idx < static_cast<int64_t>(kv_capacity); idx += stride) {
+                mask_f16_out[idx] = (static_cast<int32_t>(idx) <= max_valid_k) ? zero_h : neg_inf_h;
+            }
+        } else {
+            const int64_t total_mask = static_cast<int64_t>(n_seqs) * n_q * kv_capacity;
+            for (int64_t idx = tid; idx < total_mask; idx += stride) {
+                const int32_t k = static_cast<int32_t>(idx % kv_capacity);
+                const int64_t sq = idx / kv_capacity;
+                const int32_t q_col = static_cast<int32_t>(sq % n_q);
+                const int32_t s = static_cast<int32_t>(sq / n_q);
+                int32_t seq_len = d_seq_len[s];
+                if (seq_len < 0) {
+                    seq_len = 0;
+                } else if (seq_len > kv_capacity) {
+                    seq_len = kv_capacity;
+                }
+                // Query q_col (0 <= q_col < n_q) sits at position (seq_len - n_q + q_col).
+                // For single-token decode (n_q == 1), valid keys are 0 <= k < seq_len.
+                const int32_t max_valid_k = seq_len - n_q + q_col;
+                mask_f16_out[idx] = (k <= max_valid_k) ? zero_h : neg_inf_h;
+            }
         }
     }
 }
@@ -677,6 +690,132 @@ __global__ void __launch_bounds__(256) strassen_ggml_rms_norm_q8_1_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) strassen_ggml_add_rms_norm_q8_1_kernel(
+    float * __restrict__ hidden_inout,
+    const float * __restrict__ residual,
+    const void * __restrict__ weight,
+    int32_t weight_dtype,
+    float eps,
+    int32_t add_one_offset,
+    int32_t nrows,
+    int32_t ncols,
+    int32_t nblocks_padded,
+    block_q8_1 * __restrict__ dst_q8_1,
+    float * __restrict__ dst_norm_opt) {
+    __shared__ float s_warp[8];
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u);
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    constexpr int32_t kNumWarps = 8;
+
+    for (int32_t row = static_cast<int32_t>(blockIdx.x);
+         row < nrows;
+         row += static_cast<int32_t>(gridDim.x)) {
+        float * h_row = hidden_inout + static_cast<int64_t>(row) * ncols;
+        const float * r_row = residual + static_cast<int64_t>(row) * ncols;
+        block_q8_1 * y_row = dst_q8_1 + static_cast<int64_t>(row) * nblocks_padded;
+        float * norm_row =
+            (dst_norm_opt != nullptr) ? (dst_norm_opt + static_cast<int64_t>(row) * ncols) : nullptr;
+
+        // Pass 1: fused in-place residual add `hidden_inout += residual` + sum-of-squares reduction.
+        float sum_sq = 0.0f;
+        if ((ncols & 3) == 0 &&
+            ((reinterpret_cast<uintptr_t>(h_row) | reinterpret_cast<uintptr_t>(r_row)) & 15u) == 0u) {
+            float4 * h4 = reinterpret_cast<float4 *>(h_row);
+            const float4 * r4 = reinterpret_cast<const float4 *>(r_row);
+            const int32_t n4 = ncols >> 2;
+            for (int32_t c4 = static_cast<int32_t>(threadIdx.x);
+                 c4 < n4;
+                 c4 += static_cast<int32_t>(blockDim.x)) {
+                float4 hv = h4[c4];
+                const float4 rv = r4[c4];
+                hv.x += rv.x;
+                hv.y += rv.y;
+                hv.z += rv.z;
+                hv.w += rv.w;
+                h4[c4] = hv;
+                sum_sq = fmaf(hv.x, hv.x, sum_sq);
+                sum_sq = fmaf(hv.y, hv.y, sum_sq);
+                sum_sq = fmaf(hv.z, hv.z, sum_sq);
+                sum_sq = fmaf(hv.w, hv.w, sum_sq);
+            }
+        } else {
+            for (int32_t c = static_cast<int32_t>(threadIdx.x);
+                 c < ncols;
+                 c += static_cast<int32_t>(blockDim.x)) {
+                const float h = h_row[c] + r_row[c];
+                h_row[c] = h;
+                sum_sq = fmaf(h, h, sum_sq);
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+        }
+        if (lane == 0) {
+            s_warp[warp] = sum_sq;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float total_sq = (lane < kNumWarps) ? s_warp[lane] : 0.0f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                total_sq += __shfl_xor_sync(0xffffffffu, total_sq, off);
+            }
+            if (lane == 0) {
+                s_warp[0] = rsqrtf(total_sq / static_cast<float>(ncols) + eps);
+            }
+        }
+        __syncthreads();
+        const float inv_rms = s_warp[0];
+
+        // Pass 2: read L1-hot updated `h_row` -> RMSNorm + optional FP32 store + Q8_1 block quantize.
+        for (int32_t b = warp; b < nblocks_padded; b += kNumWarps) {
+            const int32_t c = (b << 5) + lane;
+            float y = 0.0f;
+            if (c < ncols) {
+                float w = 1.0f;
+                if (weight != nullptr) {
+                    w = strassen_load_rmsnorm_weight_f32(weight, weight_dtype, c);
+                    if (add_one_offset != 0) {
+                        w += 1.0f;
+                    }
+                }
+                y = h_row[c] * inv_rms * w;
+                if (norm_row != nullptr) {
+                    norm_row[c] = y;
+                }
+            }
+
+            float amax = fabsf(y);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            }
+            const float d = amax / 127.0f;
+            const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            const int32_t q =
+                (d > 0.0f) ? __float2int_rn(fminf(fmaxf(y * inv_d, -127.0f), 127.0f)) : 0;
+
+            int32_t q_sum = q;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                q_sum += __shfl_xor_sync(0xffffffffu, q_sum, off);
+            }
+
+            block_q8_1 * blk = y_row + b;
+            blk->qs[lane] = static_cast<int8_t>(q);
+            if (lane == 0) {
+                const float s = d * static_cast<float>(q_sum);
+                const uint32_t d_bits = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(d)));
+                const uint32_t s_bits = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(s)));
+                *reinterpret_cast<uint32_t *>(blk) = d_bits | (s_bits << 16);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // ============================================================================
 // Ported upstream host dispatch validation helpers (fail cleanly, never trap!)
 // ============================================================================
@@ -988,6 +1127,45 @@ STRASSEN_EXPORT int strassen_ggml_rms_norm_q8_1(
         constexpr int kThreads = 256;
         strassen_ggml_rms_norm_q8_1_kernel<<<blocks, kThreads, 0, stream>>>(
             x,
+            weight,
+            weight_dtype,
+            eps,
+            add_one_offset,
+            nrows,
+            ncols,
+            nblocks_padded,
+            static_cast<block_q8_1 *>(dst_q8_1),
+            dst_norm_opt);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_add_rms_norm_q8_1(
+        float * hidden_inout, const float * residual, const void * weight, int32_t weight_dtype,
+        float eps, int32_t add_one_offset, int32_t nrows, int32_t ncols,
+        void * dst_q8_1, float * dst_norm_opt, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!hidden_inout || !residual || !dst_q8_1 || nrows <= 0 || ncols <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (weight != nullptr) {
+            const ggml_type wt = static_cast<ggml_type>(weight_dtype);
+            if (wt != GGML_TYPE_F32 && wt != GGML_TYPE_F16 && wt != GGML_TYPE_BF16) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+        }
+        const int64_t ne0_padded_64 =
+            ((static_cast<int64_t>(ncols) + MATRIX_ROW_PADDING - 1) / MATRIX_ROW_PADDING) *
+            MATRIX_ROW_PADDING;
+        if (ne0_padded_64 > INT_MAX) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const int32_t nblocks_padded = static_cast<int32_t>(ne0_padded_64 / QK8_1);
+        const unsigned int blocks = static_cast<unsigned int>(nrows < 65535 ? nrows : 65535);
+        constexpr int kThreads = 256;
+        strassen_ggml_add_rms_norm_q8_1_kernel<<<blocks, kThreads, 0, stream>>>(
+            hidden_inout,
+            residual,
             weight,
             weight_dtype,
             eps,

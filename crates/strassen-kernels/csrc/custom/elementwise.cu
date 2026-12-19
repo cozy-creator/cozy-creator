@@ -363,24 +363,27 @@ __device__ __forceinline__ bool argmax_is_better(
     return (val > best_val) || (val == best_val && idx < best_idx);
 }
 
-__global__ void __launch_bounds__(1024) argmax_f32_kernel(
+__global__ void __launch_bounds__(256) argmax_f32_stage1_kernel(
     const float* __restrict__ logits,
     int32_t vocab_size,
-    int32_t* __restrict__ dst_token_id) {
-    __shared__ float s_val[32];
-    __shared__ int32_t s_idx[32];
+    int32_t* __restrict__ dst_token_id,
+    float* __restrict__ scratch_vals,
+    int32_t* __restrict__ scratch_idxs) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
 
     float best_val = -INFINITY;
     int32_t best_idx = INT_MAX;
 
     const int32_t vec_end = vocab_size & ~3;
     int32_t start_scalar = 0;
+    const int32_t tid = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    const int32_t stride = static_cast<int32_t>(gridDim.x) * 256;
+
     if ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u && vec_end > 0) {
         const float4* __restrict__ logits4 = reinterpret_cast<const float4*>(logits);
         const int32_t n4 = vec_end >> 2;
-        for (int32_t i4 = static_cast<int32_t>(threadIdx.x);
-             i4 < n4;
-             i4 += static_cast<int32_t>(blockDim.x)) {
+        for (int32_t i4 = tid; i4 < n4; i4 += stride) {
             const float4 v4 = logits4[i4];
             const int32_t base = i4 << 2;
             if (argmax_is_better(v4.x, base + 0, best_val, best_idx)) {
@@ -403,9 +406,7 @@ __global__ void __launch_bounds__(1024) argmax_f32_kernel(
         start_scalar = vec_end;
     }
 
-    for (int32_t i = start_scalar + static_cast<int32_t>(threadIdx.x);
-         i < vocab_size;
-         i += static_cast<int32_t>(blockDim.x)) {
+    for (int32_t i = start_scalar + tid; i < vocab_size; i += stride) {
         const float v = logits[i];
         if (argmax_is_better(v, i, best_val, best_idx)) {
             best_val = v;
@@ -432,11 +433,70 @@ __global__ void __launch_bounds__(1024) argmax_f32_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        const int num_warps = static_cast<int>(blockDim.x >> 5);
-        float w_val = (lane < num_warps) ? s_val[lane] : -INFINITY;
-        int32_t w_idx = (lane < num_warps) ? s_idx[lane] : INT_MAX;
+        float w_val = (lane < 8) ? s_val[lane] : -INFINITY;
+        int32_t w_idx = (lane < 8) ? s_idx[lane] : INT_MAX;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
+        for (int off = 4; off > 0; off >>= 1) {
+            const float o_val = __shfl_xor_sync(0xffffffffu, w_val, off);
+            const int32_t o_idx = __shfl_xor_sync(0xffffffffu, w_idx, off);
+            if (argmax_is_better(o_val, o_idx, w_val, w_idx)) {
+                w_val = o_val;
+                w_idx = o_idx;
+            }
+        }
+        if (lane == 0) {
+            if (scratch_vals != nullptr) {
+                scratch_vals[blockIdx.x] = w_val;
+                scratch_idxs[blockIdx.x] = w_idx;
+            } else {
+                dst_token_id[0] = (w_idx == INT_MAX) ? 0 : w_idx;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) argmax_f32_stage2_kernel(
+    const float* __restrict__ scratch_vals,
+    const int32_t* __restrict__ scratch_idxs,
+    int32_t nblocks,
+    int32_t* __restrict__ dst_token_id) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+
+    float best_val = -INFINITY;
+    int32_t best_idx = INT_MAX;
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < nblocks; i += 256) {
+        const float v = scratch_vals[i];
+        const int32_t idx = scratch_idxs[i];
+        if (argmax_is_better(v, idx, best_val, best_idx)) {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o_val = __shfl_xor_sync(0xffffffffu, best_val, off);
+        const int32_t o_idx = __shfl_xor_sync(0xffffffffu, best_idx, off);
+        if (argmax_is_better(o_val, o_idx, best_val, best_idx)) {
+            best_val = o_val;
+            best_idx = o_idx;
+        }
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    if (lane == 0) {
+        s_val[warp] = best_val;
+        s_idx[warp] = best_idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float w_val = (lane < 8) ? s_val[lane] : -INFINITY;
+        int32_t w_idx = (lane < 8) ? s_idx[lane] : INT_MAX;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
             const float o_val = __shfl_xor_sync(0xffffffffu, w_val, off);
             const int32_t o_idx = __shfl_xor_sync(0xffffffffu, w_idx, off);
             if (argmax_is_better(o_val, o_idx, w_val, w_idx)) {
@@ -1023,12 +1083,39 @@ STRASSEN_EXPORT int strassen_argmax_f32(
     const float* logits,
     int32_t vocab_size,
     int32_t* dst_token_id,
+    float* scratch_vals,
+    int32_t* scratch_idxs,
+    int32_t max_blocks,
     cudaStream_t stream) {
-    if (vocab_size <= 0 || logits == nullptr || dst_token_id == nullptr) {
+    if (vocab_size <= 0 || logits == nullptr || dst_token_id == nullptr || max_blocks < 1) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    constexpr int kThreads = 1024;
-    argmax_f32_kernel<<<1, kThreads, 0, stream>>>(logits, vocab_size, dst_token_id);
+    constexpr int32_t kThreads = 256;
+    constexpr int32_t kElemsPerBlock = kThreads * 8;
+    int32_t nblocks = static_cast<int32_t>(
+        (static_cast<int64_t>(vocab_size) + kElemsPerBlock - 1) / kElemsPerBlock);
+    if (nblocks < 1) {
+        nblocks = 1;
+    }
+    if (nblocks > max_blocks) {
+        nblocks = max_blocks;
+    }
+    if (nblocks == 1) {
+        argmax_f32_stage1_kernel<<<1, kThreads, 0, stream>>>(
+            logits, vocab_size, dst_token_id, nullptr, nullptr);
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (scratch_vals == nullptr || scratch_idxs == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    argmax_f32_stage1_kernel<<<static_cast<unsigned int>(nblocks), kThreads, 0, stream>>>(
+        logits, vocab_size, dst_token_id, scratch_vals, scratch_idxs);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return static_cast<int>(err);
+    }
+    argmax_f32_stage2_kernel<<<1, kThreads, 0, stream>>>(
+        scratch_vals, scratch_idxs, nblocks, dst_token_id);
     return static_cast<int>(cudaGetLastError());
 }
 

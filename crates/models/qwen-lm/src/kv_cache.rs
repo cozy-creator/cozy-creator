@@ -3,7 +3,7 @@
 //! Strictly `#![forbid(unsafe_code)]`:
 //! - Allocates per-owned-KV-layer K and V tensors plus `d_seq_len`, `d_kv_max`, and `d_mask_f16`
 //!   exclusively through Strassen persistent buffers (`StepCtx::alloc_persistent`, backed by
-//!   `varena`'s 2 MiB VMM pool on CUDA) so base virtual addresses NEVER move across decode steps
+//!   Strassen's 2 MiB VMM pool on CUDA) so base virtual addresses NEVER move across decode steps
 //!   (zero CUDA Graph re-capture as sequence length grows!).
 //! - Supports all five vendored `ggml-cuda` `fattn-vec` KV cache formats: `F16`, `BF16`, `Q8_0`,
 //!   `Q4_0`, and `FP8 E4M3`.
@@ -27,7 +27,7 @@ use strassen::{Error, Result};
 use crate::config::{LayerAttentionKind, QwenLmConfig};
 use crate::state_machine::KvCacheState;
 
-/// CUDA VMM physical page granularity (`2 MiB`, matching `varena::SLAB_GRANULARITY`).
+/// CUDA VMM physical page granularity (`2 MiB`, matching Strassen's VMM slab granularity).
 pub const KV_VMM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Mandatory KV capacity alignment for vendored `ggml_fattn_vec_graph` and `ggml_set_kv_max`.
@@ -770,23 +770,15 @@ impl DeviceKvCache {
         Ok((&mut slot.k, &mut slot.v))
     }
 
-    /// Update `d_seq_len` in-place via a tiny H2D copy (`4 * n_seqs` bytes) without reallocating
-    /// or moving any persistent buffer VA, and update 2 MiB VMM chunk high-water accounting.
-    pub fn update_seq_len(&mut self, ctx: &StepCtx, new_seq_len: usize) -> Result<()> {
+    /// Update host `seq_len` and 2 MiB VMM chunk high-water accounting without issuing an H2D
+    /// copy (used when the caller coalesces `d_seq_len` into a single step-input upload buffer).
+    pub fn set_seq_len_host_only(&mut self, new_seq_len: usize) -> Result<()> {
         if new_seq_len > self.plan.kv_capacity {
             return Err(Error::Config(format!(
-                "DeviceKvCache::update_seq_len {new_seq_len} exceeds kv_capacity {}",
+                "DeviceKvCache::set_seq_len_host_only {new_seq_len} exceeds kv_capacity {}",
                 self.plan.kv_capacity
             )));
         }
-        let seq_i32 = i32::try_from(new_seq_len)
-            .map_err(|_| Error::Config("DeviceKvCache seq_len overflows i32".into()))?;
-        let mut bytes = Vec::with_capacity(self.plan.n_seqs * 4);
-        for _ in 0..self.plan.n_seqs {
-            bytes.extend_from_slice(&seq_i32.to_le_bytes());
-        }
-        let host = Tensor::from_host_bytes(bytes, [self.plan.n_seqs], DType::I32)?;
-        copy_into(ctx, &host, &mut self.d_seq_len)?;
         self.seq_len = new_seq_len;
         let chunks = self.plan.vmm_growth_plan(new_seq_len).active_chunks_2m;
         if chunks > self.high_water_chunks_2m {
@@ -795,15 +787,42 @@ impl DeviceKvCache {
         Ok(())
     }
 
-    /// Update `d_kv_max` and `d_mask_f16` from `d_seq_len` for batch width `n_q` (`1..=max_batch_m`).
+    /// Update `d_seq_len` in-place via a tiny H2D copy (`4 * n_seqs` bytes) without reallocating
+    /// or moving any persistent buffer VA, and update 2 MiB VMM chunk high-water accounting.
+    pub fn update_seq_len(&mut self, ctx: &StepCtx, new_seq_len: usize) -> Result<()> {
+        self.set_seq_len_host_only(new_seq_len)?;
+        let seq_i32 = i32::try_from(new_seq_len)
+            .map_err(|_| Error::Config("DeviceKvCache seq_len overflows i32".into()))?;
+        let mut bytes = Vec::with_capacity(self.plan.n_seqs * 4);
+        for _ in 0..self.plan.n_seqs {
+            bytes.extend_from_slice(&seq_i32.to_le_bytes());
+        }
+        let host = Tensor::from_host_bytes(bytes, [self.plan.n_seqs], DType::I32)?;
+        copy_into(ctx, &host, &mut self.d_seq_len)
+    }
+
+    /// Update `d_kv_max` and `d_mask_f16` from this cache's own `d_seq_len` for batch width `n_q`.
+    pub fn refresh_kv_max_on_device(&mut self, ctx: &StepCtx, n_q: usize) -> Result<()> {
+        let seq = self.d_seq_len.clone();
+        self.refresh_kv_max_from_seq_len(ctx, &seq, n_q)
+    }
+
+    /// Update `d_kv_max` and `d_mask_f16` from an arbitrary fixed-VA `I32 [n_seqs]` device
+    /// `d_seq_len` tensor (e.g. a sub-view of `DecodeGraphBuffers::d_step_meta`) for batch width
+    /// `n_q` (`1..=max_batch_m`).
     ///
     /// On CUDA with vendored ggml ops, executes [`ggml_set_kv_max`] directly on device (100%
     /// CUDA-graph-capturable with zero host sync!). On CPU, writes the bit-identical `KV_max[]`
     /// and causal FP16 mask matching `strassen_ggml_set_kv_max_kernel`.
-    pub fn refresh_kv_max_on_device(&mut self, ctx: &StepCtx, n_q: usize) -> Result<()> {
+    pub fn refresh_kv_max_from_seq_len(
+        &mut self,
+        ctx: &StepCtx,
+        d_seq_len: &Tensor,
+        n_q: usize,
+    ) -> Result<()> {
         if n_q == 0 || n_q > self.plan.max_batch_m {
             return Err(Error::Config(format!(
-                "DeviceKvCache::refresh_kv_max_on_device n_q={n_q} outside 1..={}",
+                "DeviceKvCache::refresh_kv_max_from_seq_len n_q={n_q} outside 1..={}",
                 self.plan.max_batch_m
             )));
         }
@@ -818,7 +837,7 @@ impl DeviceKvCache {
         if ctx.engine().is_cuda() && has_ggml_ops(ctx) {
             return ggml_set_kv_max(
                 ctx,
-                &self.d_seq_len,
+                d_seq_len,
                 &mut kv_max_mut,
                 Some(&mut mask_mut),
                 n_q,
@@ -830,7 +849,7 @@ impl DeviceKvCache {
         if ctx.is_capturing() {
             return Ok(());
         }
-        let raw_seq = ctx.to_host_bytes(&self.d_seq_len)?;
+        let raw_seq = ctx.to_host_bytes(d_seq_len)?;
         let mut seqs = Vec::with_capacity(self.plan.n_seqs);
         for chunk in raw_seq.as_chunks::<4>().0 {
             let s = i32::from_le_bytes(*chunk).clamp(0, self.plan.kv_capacity as i32);

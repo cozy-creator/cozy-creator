@@ -6277,13 +6277,32 @@ pub fn argmax_f32_into(
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
+        const ARGMAX_MAX_BLOCKS: usize = 128;
+        const ARGMAX_ELEMS_PER_BLOCK: usize = 256 * 8;
         let cuda = ctx.engine().cuda_inner()?;
         let vocab_i32 = i32::try_from(vocab_size)
             .map_err(|_| Error::Config(format!("argmax vocab_size={vocab_size} overflows i32")))?;
+        let needed_blocks = vocab_size
+            .div_ceil(ARGMAX_ELEMS_PER_BLOCK)
+            .clamp(1, ARGMAX_MAX_BLOCKS);
+        let (scratch_vals_va, scratch_idxs_va, max_blocks_i32) = if needed_blocks > 1 {
+            let s_vals = ctx.alloc([needed_blocks], DType::F32)?;
+            let s_idxs = ctx.alloc([needed_blocks], DType::I32)?;
+            (
+                Some(cuda.resolve_va(&s_vals)?),
+                Some(cuda.resolve_va(&s_idxs)?),
+                needed_blocks as i32,
+            )
+        } else {
+            (None, None, 1i32)
+        };
         return cuda.ops().argmax_f32(
             cuda.resolve_va(&logits_c)?,
             vocab_i32,
             cuda.resolve_va(dst_token_id)?,
+            scratch_vals_va,
+            scratch_idxs_va,
+            max_blocks_i32,
             cuda.compute_stream(),
         );
     }

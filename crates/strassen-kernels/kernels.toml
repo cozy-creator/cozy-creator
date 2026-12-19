@@ -5431,6 +5431,9 @@ args = [
     ["logits", "*const f32"],
     ["vocab_size", "i32"],
     ["dst_token_id", "*mut i32"],
+    ["scratch_vals", "*mut f32"],
+    ["scratch_idxs", "*mut i32"],
+    ["max_blocks", "i32"],
     ["stream", "CuStream"],
 ]
 
@@ -5789,6 +5792,32 @@ required_symbol = true
 ret = "CuResult"
 args = [
     ["x", "*const f32"],
+    ["weight", "*const c_void"],
+    ["weight_dtype", "i32"],
+    ["eps", "f32"],
+    ["add_one_offset", "i32"],
+    ["nrows", "i32"],
+    ["ncols", "i32"],
+    ["dst_q8_1", "*mut c_void"],
+    ["dst_norm_opt", "*mut f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "strassen_ggml_add_rms_norm_q8_1"
+fn_type = "FnStrassenGgmlAddRmsNormQ81"
+unit = "shims/ggml_cuda_bridge.cu"
+group = "ggml"
+precision = "fast_math"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["f32", "f16", "bf16", "q8_1"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["hidden_inout", "*mut f32"],
+    ["residual", "*const f32"],
     ["weight", "*const c_void"],
     ["weight_dtype", "i32"],
     ["eps", "f32"],
@@ -6699,6 +6728,7 @@ fields = [
 name = "StrassenGgmlBundle"
 all_optional = false
 fields = [
+    ["add_rms_norm_q8_1", "strassen_ggml_add_rms_norm_q8_1", true],
     ["argsort_f32", "strassen_ggml_argsort_f32", true],
     ["fattn_vec", "strassen_ggml_fattn_vec", true],
     ["fattn_vec_workspace_bytes", "strassen_ggml_fattn_vec_workspace_bytes", true],

@@ -748,6 +748,13 @@ impl Tokenizer {
             }
         };
 
+        let is_bracketed_special = |tok: &str| -> bool {
+            tok.starts_with("<|")
+                && tok.ends_with("|>")
+                && tok.len() >= 5
+                && !tok.bytes().any(|b| b.is_ascii_whitespace())
+        };
+
         if !meta.token_types.is_empty() {
             for (idx, tok) in meta.tokens.iter().enumerate() {
                 let id = idx as u32;
@@ -755,13 +762,21 @@ impl Tokenizer {
                 match tt {
                     3 => register_added(id, tok, true),  // LLAMA_TOKEN_TYPE_CONTROL
                     4 => register_added(id, tok, false), // LLAMA_TOKEN_TYPE_USER_DEFINED
+                    5 => {}                              // LLAMA_TOKEN_TYPE_UNUSED
                     6 => has_byte_type = true,           // LLAMA_TOKEN_TYPE_BYTE
-                    _ => {}
+                    _ => {
+                        // Guard against GGUF exporters that leave `<|...|>` chat/vision control
+                        // tokens marked NORMAL (`1`) or emit a shorter `token_type` array.
+                        if is_bracketed_special(tok) {
+                            register_added(id, tok, true);
+                        }
+                    }
                 }
             }
         } else {
             // Fallback for minimal GGUFs that omit `tokenizer.ggml.token_type`:
-            // register canonical Qwen / chat control tokens atomically when present in vocab.
+            // register canonical Qwen / chat control tokens AND all `<|...|>` control tokens
+            // atomically so `encode()` splits on them before BPE.
             const KNOWN_SPECIAL: &[(&str, bool)] = &[
                 ("<|endoftext|>", true),
                 ("<|im_start|>", true),
@@ -791,6 +806,11 @@ impl Tokenizer {
             for &(tok, is_special) in KNOWN_SPECIAL {
                 if let Some(&id) = vocab.get(tok) {
                     register_added(id, tok, is_special);
+                }
+            }
+            for (idx, tok) in meta.tokens.iter().enumerate() {
+                if is_bracketed_special(tok) {
+                    register_added(idx as u32, tok, true);
                 }
             }
         }
@@ -4188,5 +4208,125 @@ mod tests {
 
         // `encode_with_special_parsing(..., false)` bypasses added tokens.
         assert_ne!(tok.encode_with_special_parsing("<TAG>", false), vec![100]);
+    }
+
+    #[test]
+    fn from_gguf_metadata_splits_control_user_defined_and_bracketed_special_tokens_before_bpe() {
+        let (byte_enc, _) = build_gpt2_byte_tables();
+        let mut tokens: Vec<String> = (0..256).map(|b| byte_enc[b].to_string()).collect();
+        let mut merges: Vec<String> = Vec::new();
+        let mut add_merge = |a: &str, b: &str| -> u32 {
+            merges.push(format!("{a} {b}"));
+            let id = tokens.len() as u32;
+            tokens.push(format!("{a}{b}"));
+            id
+        };
+        // Normal BPE tokens for "user", "Hi", "assistant", and sub-pieces of "<|im_start|>"
+        // to prove BPE would split `<|im_start|>` if it were NOT registered atomically!
+        add_merge("u", "s");
+        add_merge("us", "e");
+        let user_id = add_merge("use", "r");
+        let hi_id = add_merge("H", "i");
+        add_merge("a", "s");
+        add_merge("as", "s");
+        add_merge("ass", "i");
+        add_merge("assi", "s");
+        add_merge("assis", "t");
+        add_merge("assist", "a");
+        add_merge("assista", "n");
+        let assistant_id = add_merge("assistan", "t");
+        add_merge("i", "m");
+        add_merge("s", "t");
+        add_merge("st", "a");
+        add_merge("sta", "r");
+        add_merge("star", "t");
+
+        let nl_id = tokens
+            .iter()
+            .position(|t| t == &byte_enc[b'\n' as usize].to_string())
+            .unwrap() as u32;
+
+        let base_len = tokens.len();
+        let im_start_id = tokens.len() as u32;
+        tokens.push("<|im_start|>".to_owned());
+        let im_end_id = tokens.len() as u32;
+        tokens.push("<|im_end|>".to_owned());
+        let eot_id = tokens.len() as u32;
+        tokens.push("<|endoftext|>".to_owned());
+        let vis_start_id = tokens.len() as u32;
+        tokens.push("<|vision_start|>".to_owned());
+        let vis_end_id = tokens.len() as u32;
+        tokens.push("<|vision_end|>".to_owned());
+        let custom_box_id = tokens.len() as u32;
+        tokens.push("<|box_start|>".to_owned());
+        let user_def_id = tokens.len() as u32;
+        tokens.push("<think>".to_owned());
+
+        let chat = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+        let expected_chat = vec![
+            im_start_id,
+            user_id,
+            nl_id,
+            hi_id,
+            im_end_id,
+            nl_id,
+            im_start_id,
+            assistant_id,
+            nl_id,
+        ];
+
+        // 1. Standard GGUF with `token_type` (`3 = CONTROL`, `4 = USER_DEFINED`).
+        let mut tt_explicit = vec![1i32; base_len];
+        tt_explicit.extend([3, 3, 3, 3, 3, 3, 4]);
+        let tok_explicit = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gpt2".to_owned(),
+            pre: Some("qwen2".to_owned()),
+            tokens: tokens.clone(),
+            merges: merges.clone(),
+            token_types: tt_explicit,
+            eos_token_id: Some(im_end_id),
+            ..GgufTokenizerMetadata::default()
+        })
+        .unwrap();
+        assert_eq!(tok_explicit.encode(chat), expected_chat);
+        assert_eq!(
+            tok_explicit.encode("<|vision_start|><|box_start|><think><|vision_end|><|endoftext|>"),
+            vec![vis_start_id, custom_box_id, user_def_id, vis_end_id, eot_id]
+        );
+        // `USER_DEFINED` (`<think>`) remains visible when `skip_special_tokens == true`, while `CONTROL` is stripped.
+        assert_eq!(
+            tok_explicit.decode(&[im_start_id, user_def_id, hi_id, im_end_id], true),
+            "<think>Hi"
+        );
+
+        // 2. Minimal GGUF omitting `tokenizer.ggml.token_type` completely (`token_types = []`).
+        let tok_no_types = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gpt2".to_owned(),
+            pre: Some("qwen2".to_owned()),
+            tokens: tokens.clone(),
+            merges: merges.clone(),
+            token_types: Vec::new(),
+            eos_token_id: Some(im_end_id),
+            ..GgufTokenizerMetadata::default()
+        })
+        .unwrap();
+        assert_eq!(tok_no_types.encode(chat), expected_chat);
+        assert_eq!(
+            tok_no_types.encode("<|vision_start|><|box_start|><|vision_end|>"),
+            vec![vis_start_id, custom_box_id, vis_end_id]
+        );
+
+        // 3. Defective GGUF where `token_type` marks `<|...|>` entries as `1` (NORMAL).
+        let tok_all_normal = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gpt2".to_owned(),
+            pre: Some("qwen2".to_owned()),
+            tokens,
+            merges,
+            token_types: vec![1i32; base_len + 7],
+            eos_token_id: Some(im_end_id),
+            ..GgufTokenizerMetadata::default()
+        })
+        .unwrap();
+        assert_eq!(tok_all_normal.encode(chat), expected_chat);
     }
 }
