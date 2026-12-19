@@ -3005,17 +3005,22 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax-h3"
 version = "0.29.0-dev"
 dependencies = [
+ "base64",
+ "cozy-model-catalog",
  "cozy-plugin-spec",
  "rayon",
  "serde",
  "serde_json",
+ "steppe-h3-video",
  "strassen",
  "strassen-components",
  "strassen-media",
  "strassen-model",
+ "tempfile",
  "tensorfs",
  "tensorfs-tools",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

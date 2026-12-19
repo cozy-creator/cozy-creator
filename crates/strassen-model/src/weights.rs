@@ -225,4 +225,24 @@ impl WeightSlots {
         }
         out
     }
+
+    /// Iterate over all bound slots in deterministic key order.
+    pub fn iter_slots(&self) -> impl Iterator<Item = (&str, &BoundWeightSlot)> {
+        self.slots.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Look up the first bound checkpoint whose slot name or final dot-separated leaf segment
+    /// matches `leaf` (case-sensitive).
+    pub fn checkpoint_by_leaf(&self, leaf: &str) -> Option<&Arc<Checkpoint>> {
+        if let Some(ck) = self.checkpoint(leaf) {
+            return Some(ck);
+        }
+        self.slots
+            .iter()
+            .find(|(k, v)| {
+                v.checkpoint.is_some()
+                    && k.rsplit('.').next().unwrap_or(k.as_str()) == leaf
+            })
+            .and_then(|(_, v)| v.checkpoint.as_ref())
+    }
 }

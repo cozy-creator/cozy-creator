@@ -34,7 +34,7 @@ use std::collections::HashMap;
 #[cfg(feature = "cuda")]
 use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{WarmAdapterKey, WarmRunnerCache};
+use crate::warm_cache::WarmRunnerCache;
 
 /// Supported Ulysses parallelism degrees across all 4 wired DiT families
 /// (Owner decision (2026-12-18): drop degree 3 to match the 11-17 ruling `[1, 2, 4, 7, 8]`).
@@ -1412,15 +1412,11 @@ impl RankPool {
 /// Vocoder, CLIP, or Upsampler weights on follower GPUs — saving 3–5 GiB VRAM per follower).
 #[cfg(feature = "cuda")]
 pub(crate) enum FollowerDitRunner {
-    MinimaxH3 {
+    /// Generic Strassen v1 `ModelPlugin` follower DiT session (used by `minimax-h3`,
+    /// `minimax-h3-image`, and all migrated multi-GPU plugins).
+    Plugin {
         engine: Arc<strassen::engine::Engine>,
-        pipeline: Box<minimax_h3::runner::MinimaxH3Pipeline>,
-        active_adapters: Vec<WarmAdapterKey>,
-        active_turbo: bool,
-    },
-    MinimaxH3Image {
-        pipeline: Box<minimax_h3::image_h3::MinimaxH3ImagePipeline>,
-        active_adapters: Vec<WarmAdapterKey>,
+        session: Box<dyn strassen_model::ModelSession>,
     },
     Ltx25 {
         pipeline: Box<ltx_2_5::runner::Ltx25Pipeline>,
@@ -1435,23 +1431,15 @@ pub(crate) enum FollowerDitRunner {
 impl FollowerDitRunner {
     fn engine(&self) -> &strassen::engine::Engine {
         match self {
-            Self::MinimaxH3 { engine, .. } | Self::Kandinsky6 { engine, .. } => engine,
-            Self::MinimaxH3Image { pipeline, .. } => pipeline.engine(),
+            Self::Plugin { engine, .. } | Self::Kandinsky6 { engine, .. } => engine,
             Self::Ltx25 { pipeline } => pipeline.engine(),
         }
     }
 
     pub(crate) fn release_scratch(&mut self) {
         match self {
-            Self::MinimaxH3 {
-                engine, pipeline, ..
-            } => {
-                pipeline.set_dist(None);
-                pipeline.clear_cached_ctx();
-                engine.release_ephemeral_buffers();
-            }
-            Self::MinimaxH3Image { pipeline, .. } => {
-                pipeline.engine().release_ephemeral_buffers();
+            Self::Plugin { session, .. } => {
+                session.release_scratch();
             }
             Self::Ltx25 { pipeline, .. } => {
                 pipeline.release_streamed_residency();
@@ -1463,8 +1451,15 @@ impl FollowerDitRunner {
     }
 
     pub(crate) fn demote(&mut self) {
-        self.release_scratch();
-        self.engine().reclaim_own_vmm_weights();
+        match self {
+            Self::Plugin { session, .. } => {
+                session.demote();
+            }
+            _ => {
+                self.release_scratch();
+                self.engine().reclaim_own_vmm_weights();
+            }
+        }
     }
 }
 

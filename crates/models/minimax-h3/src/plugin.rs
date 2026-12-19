@@ -23,14 +23,18 @@
 #![deny(unused_variables)]
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use cozy_plugin_spec::{
-    AspectRatio, EntrypointSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputKind,
-    PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, VideoArtifact,
-    entrypoint_spec,
+    AspectRatio, EntrypointSpec, InputFieldSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec,
+    OutputKind, PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedInputs,
+    StagedMedia, VideoArtifact, entrypoint_spec,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
 use strassen::nn::{RopeLayout, RopeTable, copy_into, to_dtype};
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::toolkit::diffusion::{
@@ -47,17 +51,31 @@ use strassen::toolkit::plan::{
 use strassen::{DType, QuantLane};
 use strassen_model::{
     DenoiseConfig, DenoiseLoop, DenoiseStep, DenoiseStepOutput, LatentRgbPreviewer, ModelError,
-    ModelPlugin, Result as ModelResult, RunCtx, TapSample, TextEncodeRequest,
+    ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult, RunCtx,
+    TapSample, TextEncodeRequest, WarmSessionKeySpec, WeightSlots,
 };
 
+use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
+use crate::plates::H3AdapterKind;
+use crate::plugin_video_exec::{
+    H3_VARIANT_NAME_RESOURCE_KEY, MinimaxH3Session, emit_minimax_h3_output,
+    ensure_h3_turbo_overlay_present, execute_minimax_h3_on_session,
+    execute_minimax_h3_upscale_on_session, execute_orbit_on_session,
+    resolve_h3_plate_lora_from_weights, resolve_minimax_h3_vaes,
+    resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
+};
+use crate::plugin_video_req::{
+    MinimaxH3PreparedRequest, parse_minimax_h3_wire_request, wire_fields_for_h3_entrypoint,
+};
 use crate::ref2va::{Ref2VaPackedPlan, RefKind, RefLayoutEntry};
 use crate::runner::MinimaxH3Weights;
 use crate::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS,
     H3_MAX_DURATION_S, H3_MIN_DURATION_S, H3_TURBO_EVALUATIONS, H3ActivationStripeConfig,
     H3DualSchedule, H3SequenceGeometry, KeyframeAnchor, MinimaxH3Config, MinimaxH3Model,
-    MinimaxH3Modulation, align_num_frames, audio_latent_num_frames, build_h3_position_ids,
-    build_h3_rope_tables, frames_for_duration, resolve_canvas_size, video_latent_num_frames,
+    MinimaxH3Modulation, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
+    build_h3_position_ids, build_h3_rope_tables, frames_for_duration, resolve_canvas_size,
+    video_latent_num_frames,
 };
 
 // ============================================================================
@@ -1141,7 +1159,322 @@ impl ModelPlugin for MinimaxH3Plugin {
     type Inputs = MinimaxH3Inputs;
 
     fn spec(&self) -> &'static ModelSpec {
-        &MINIMAX_H3_PLUGIN_SPEC
+        &cozy_model_catalog::models::minimax_h3::SPEC
+    }
+
+    fn parallel_degrees(&self) -> &'static [usize] {
+        &[1, 2, 4, 7, 8]
+    }
+
+    fn manages_own_adapters(&self) -> bool {
+        true
+    }
+
+    fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
+        wire_fields_for_h3_entrypoint(entrypoint)
+    }
+
+    fn default_profile_for_prepared(&self, prepared: &PreparedInvocation) -> InferenceProfile {
+        prepared
+            .request
+            .downcast_ref::<MinimaxH3PreparedRequest>()
+            .map_or(InferenceProfile::Fast, MinimaxH3PreparedRequest::default_profile)
+    }
+
+    fn prepare(
+        &self,
+        entrypoint: &str,
+        payload: Value,
+        meta: &PrepareMeta,
+    ) -> ModelResult<PreparedInvocation> {
+        let staged = StagedInputs::new();
+        let (mut req, pre_encode) =
+            parse_minimax_h3_wire_request(entrypoint, &payload, &staged, "")
+                .map_err(ModelError::InvalidInput)?;
+        if let MinimaxH3PreparedRequest::Standard(ref mut h3_req) = req
+            && matches!(entrypoint.trim().to_ascii_lowercase().as_str(), "" | "generate")
+        {
+            h3_req.offline_wire_payload = Some(payload);
+        }
+
+        let mut features = req.summary_features();
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        let geometry = Some(req.denoise_geometry());
+        let variant_override = match &req {
+            MinimaxH3PreparedRequest::Standard(r) => {
+                Some(minimax_h3_active_variant_name(&meta.variant_name, r.target_trunk()))
+            }
+            MinimaxH3PreparedRequest::Orbit(_) => {
+                Some(minimax_h3_active_variant_name(&meta.variant_name, MinimaxH3Variant::Ref2va))
+            }
+            MinimaxH3PreparedRequest::Upscale(_) => None,
+        };
+        let turbo = req.is_turbo();
+
+        Ok(PreparedInvocation {
+            entrypoint: entrypoint.to_owned(),
+            request: Box::new(req),
+            features,
+            adjustments: Vec::new(),
+            geometry,
+            text_pre_encode: pre_encode,
+            variant_override,
+            turbo,
+            lora_activations: BTreeMap::new(),
+            session_key_tags: BTreeMap::new(),
+        })
+    }
+
+    fn resolve_staged_prepared(
+        &self,
+        prepared: &mut PreparedInvocation,
+        staged: &StagedInputs,
+    ) -> ModelResult<()> {
+        let req = prepared
+            .request
+            .downcast_mut::<MinimaxH3PreparedRequest>()
+            .ok_or_else(|| {
+                ModelError::Execution("unexpected MinimaxH3Plugin prepared payload type".into())
+            })?;
+        req.resolve_staged(staged).map_err(ModelError::Schema)?;
+        prepared.geometry = Some(req.denoise_geometry());
+        Ok(())
+    }
+
+    fn validate_before_load(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+    ) -> ModelResult<()> {
+        let req = prepared
+            .request
+            .downcast_ref::<MinimaxH3PreparedRequest>()
+            .ok_or_else(|| {
+                ModelError::Execution("unexpected MinimaxH3Plugin prepared payload type".into())
+            })?;
+        match req {
+            MinimaxH3PreparedRequest::Standard(h3_req) => {
+                let trunk = h3_req.target_trunk();
+                let checkpoints = select_minimax_h3_checkpoints_from_weights(weights, trunk);
+                ensure_h3_turbo_overlay_present(
+                    h3_req.as_ref(),
+                    checkpoints.pdd8_overlay_bytes.is_some(),
+                    checkpoints.pdd8_checkpoint.is_some(),
+                )?;
+                let has_explicit_plate_lora = h3_req.plate.is_some_and(|mode| {
+                    h3_req
+                        .loras
+                        .iter()
+                        .any(|lora| lora.kind == H3AdapterKind::Plate(mode))
+                });
+                let _ = resolve_h3_plate_lora_from_weights(
+                    weights,
+                    h3_req.plate,
+                    has_explicit_plate_lora,
+                )?;
+                Ok(())
+            }
+            MinimaxH3PreparedRequest::Orbit(orbit_req) => {
+                let checkpoints =
+                    select_minimax_h3_checkpoints_from_weights(weights, MinimaxH3Variant::Ref2va);
+                if orbit_req.turbo && checkpoints.pdd8_checkpoint.is_none() {
+                    return Err(ModelError::InvalidInput(
+                        "minimax-h3 turbo mode (default) requires a bound turbo_lora / PDD-8 overlay; bind turbo_lora or pass turbo=false"
+                            .into(),
+                    ));
+                }
+                let _ = resolve_orbit_orb360_lora_from_weights(weights)?;
+                Ok(())
+            }
+            MinimaxH3PreparedRequest::Upscale(_) => {
+                let primary_ck = weights
+                    .checkpoint("primary")
+                    .or_else(|| weights.checkpoint("transformer"))
+                    .ok_or_else(|| {
+                        ModelError::Weights("minimax-h3/upscale missing primary checkpoint".into())
+                    })?;
+                if primary_ck.header().component("transformer").is_none() {
+                    return Err(ModelError::InvalidInput(
+                        "minimax-h3/upscale requires the FL2VA `transformer` component on primary checkpoint"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn warm_session_key(
+        &self,
+        prepared: &PreparedInvocation,
+        weights: &WeightSlots,
+        profile: InferenceProfile,
+    ) -> Option<WarmSessionKeySpec> {
+        let req = prepared
+            .request
+            .downcast_ref::<MinimaxH3PreparedRequest>()?;
+        let (requested_trunk, vae_int8, require_audio_vae) = match req {
+            MinimaxH3PreparedRequest::Standard(r) => {
+                (r.target_trunk(), profile.allows_consumer_int8_vae(), true)
+            }
+            MinimaxH3PreparedRequest::Orbit(_) => (
+                MinimaxH3Variant::Ref2va,
+                InferenceProfile::Fast.allows_consumer_int8_vae(),
+                true,
+            ),
+            MinimaxH3PreparedRequest::Upscale(_) => (
+                MinimaxH3Variant::Fl2va,
+                profile.allows_consumer_int8_vae(),
+                false,
+            ),
+        };
+        let checkpoints = select_minimax_h3_checkpoints_from_weights(weights, requested_trunk);
+        let primary_ck = checkpoints
+            .primary
+            .as_ref()
+            .or_else(|| weights.checkpoint("primary"))
+            .or_else(|| weights.checkpoint("transformer"))?;
+        let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
+        let (vae_sha, vae_comp_name, audio_sha) = match resolve_minimax_h3_vaes(&checkpoints, false)
+        {
+            Ok((vck, vcomp, ack)) => (
+                vck.id().sha256.clone(),
+                vcomp,
+                ack.map_or_else(|| "none".to_owned(), |c| c.id().sha256.clone()),
+            ),
+            Err(_) => (primary_ck.id().sha256.clone(), "missing", "none".to_owned()),
+        };
+        let requested_trunk_str = match requested_trunk {
+            MinimaxH3Variant::Ref2va => "Ref2va",
+            MinimaxH3Variant::Fl2va => "Fl2va",
+            MinimaxH3Variant::Custom => "Custom",
+        };
+        let mut key = WarmSessionKeySpec::default()
+            .with_primary_sha(primary_ck.id().sha256.clone())
+            .with_vae_tag(vae_sha)
+            .with_flag("video_vae_comp", vae_comp_name)
+            .with_flag("audio_vae", audio_sha.clone())
+            .with_flag("trunk_name", trunk_name)
+            .with_flag("effective_trunk", format!("{effective_trunk:?}"))
+            .with_flag("vae_int8", if vae_int8 { "1" } else { "0" })
+            .with_flag("requested_trunk", requested_trunk_str);
+        if audio_sha == "none" {
+            key = key.with_flag("require_audio_vae", if require_audio_vae { "1" } else { "0" });
+        }
+        Some(key)
+    }
+
+    fn load_session(
+        &self,
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+    ) -> ModelResult<Box<dyn ModelSession>> {
+        let sess = MinimaxH3Session::load_from_weights(
+            engine,
+            weights,
+            MinimaxH3Variant::Fl2va,
+            InferenceProfile::Fast.allows_consumer_int8_vae(),
+            true,
+            self.stripe_override,
+        )?;
+        Ok(Box::new(sess))
+    }
+
+    fn load_session_for(
+        &self,
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        key: Option<&WarmSessionKeySpec>,
+    ) -> ModelResult<Box<dyn ModelSession>> {
+        let flag = |name: &str| -> Option<&str> {
+            key.and_then(|k| {
+                k.extra_flags
+                    .iter()
+                    .find(|(k_name, _)| k_name.as_str() == name)
+                    .map(|(_, v)| v.as_str())
+            })
+        };
+        let requested_trunk = match flag("requested_trunk") {
+            Some("Ref2va") => MinimaxH3Variant::Ref2va,
+            Some("Custom") => MinimaxH3Variant::Custom,
+            _ => MinimaxH3Variant::Fl2va,
+        };
+        let vae_int8 = match flag("vae_int8") {
+            Some("0") => false,
+            Some("1") => true,
+            _ => InferenceProfile::Fast.allows_consumer_int8_vae(),
+        };
+        let require_audio_vae = !matches!(flag("require_audio_vae"), Some("0"));
+        let sess = MinimaxH3Session::load_from_weights(
+            engine,
+            weights,
+            requested_trunk,
+            vae_int8,
+            require_audio_vae,
+            self.stripe_override,
+        )?;
+        Ok(Box::new(sess))
+    }
+
+    fn run_prepared(
+        &self,
+        ctx: &mut RunCtx<'_>,
+        prepared: PreparedInvocation,
+    ) -> ModelResult<ModelOutput> {
+        let req = *prepared
+            .request
+            .downcast::<MinimaxH3PreparedRequest>()
+            .map_err(|_| {
+                ModelError::Execution("unexpected MinimaxH3Plugin prepared payload type".into())
+            })?;
+        let fallback_variant = ctx
+            .weights()
+            .resource::<String>(H3_VARIANT_NAME_RESOURCE_KEY)
+            .map(|s| (*s).clone())
+            .unwrap_or_else(|| "minimax-h3-fl2va".to_owned());
+
+        let live_res = ctx.with_session_split(|sess, split_ctx| {
+            let Some(h3_sess) = sess.as_any_mut().downcast_mut::<MinimaxH3Session>() else {
+                return Err(ModelError::Execution(
+                    "expected MinimaxH3Session attached to RunCtx".into(),
+                ));
+            };
+            match &req {
+                MinimaxH3PreparedRequest::Orbit(orbit_req) => {
+                    execute_orbit_on_session(h3_sess, split_ctx, orbit_req, &fallback_variant)
+                }
+                MinimaxH3PreparedRequest::Upscale(up_req) => {
+                    let out = execute_minimax_h3_upscale_on_session(h3_sess, split_ctx, up_req)?;
+                    emit_minimax_h3_output(split_ctx, fallback_variant, out)
+                }
+                MinimaxH3PreparedRequest::Standard(h3_req) => {
+                    let trunk = h3_req.target_trunk();
+                    let out = execute_minimax_h3_on_session(h3_sess, split_ctx, h3_req)?;
+                    let active_variant = minimax_h3_active_variant_name(&fallback_variant, trunk);
+                    emit_minimax_h3_output(split_ctx, active_variant, out)
+                }
+            }
+        });
+        match live_res {
+            Some(res) => res,
+            None => {
+                if ctx.weights().iter_slots().next().is_none()
+                    && let MinimaxH3PreparedRequest::Standard(h3_req) = req
+                    && let Some(raw_payload) = h3_req.offline_wire_payload
+                {
+                    let mut inputs = MinimaxH3Inputs::from_wire_value(raw_payload)?;
+                    inputs.resolve_staged(ctx.staged_inputs())?;
+                    inputs.validate()?;
+                    return self.run(ctx, inputs);
+                }
+                Err(ModelError::Execution(
+                    "MinimaxH3Plugin::run_prepared requires a loaded MinimaxH3Session".into(),
+                ))
+            }
+        }
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> ModelResult<ModelOutput> {

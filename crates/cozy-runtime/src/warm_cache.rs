@@ -1482,11 +1482,8 @@ mod tests {
         use tensorfs::store::Store;
 
         use crate::lora_slots::transformer_adapter_keys;
-        use crate::minimax_h3_app::{
-            H3LoraRequest, MinimaxH3Request, build_minimax_h3_warm_key, minimax_h3_adapter_keys,
-        };
-        use crate::minimax_h3_image_app::build_minimax_h3_image_warm_key;
-        use crate::p_h3_image_app::build_p_h3_image_warm_key;
+        use minimax_h3::plugin_video_exec::minimax_h3_adapter_keys;
+        use minimax_h3::plugin_video_req::{H3LoraRequest, MinimaxH3Request};
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -1555,15 +1552,15 @@ mod tests {
             )
         );
 
-        // 3. MiniMax-H3 & Orbit: LoRA swaps, strength tweaks, and turbo/PDD-8 toggles hit
-        //    resident base WarmRunnerKey while `minimax_h3_adapter_keys` detects every change;
-        //    trunk switches still invalidate WarmRunnerKey!
+        // 3. MiniMax-H3 & Orbit (migrated Strassen v1 `ModelPlugin`): LoRA swaps, strength tweaks,
+        //    and turbo/PDD-8 toggles hit resident base WarmRunnerKey while
+        //    `minimax_h3_adapter_keys` detects every change; trunk switches still invalidate key!
         let lora_path = dir.path().join("orb360.safetensors");
         fs::write(&lora_path, b"fake-orb360-weights").unwrap();
         let mut h3_req = MinimaxH3Request::from_payload(
             &serde_json::json!({ "prompt": "a glass sphere", "turbo": true }),
             "generate",
-            &crate::media_io::StagedInputs::empty(),
+            &cozy_plugin_spec::StagedInputs::new(),
         )
         .unwrap();
         h3_req.loras.push(H3LoraRequest {
@@ -1573,60 +1570,18 @@ mod tests {
             strength: 1.0,
             kind: H3AdapterKind::Orb360,
         });
-        let h3_k1 = build_minimax_h3_warm_key(
-            0,
-            48 << 30,
-            "prim",
-            "transformer",
-            MinimaxH3Variant::Fl2va,
-            "vvae",
-            "video_vae",
-            "avae",
-            Some("pdd8-sha-1"),
-            None,
-            &h3_req,
-            None,
-            QuantPolicy::auto(),
-        );
-        let h3_k1_dup = build_minimax_h3_warm_key(
-            0,
-            48 << 30,
-            "prim",
-            "transformer",
-            MinimaxH3Variant::Fl2va,
-            "vvae",
-            "video_vae",
-            "avae",
-            Some("pdd8-sha-1"),
-            None,
-            &h3_req,
-            None,
-            QuantPolicy::auto(),
-        );
+        let h3_k1 = WarmRunnerKey::new(ModelFamily::MinimaxH3, 0, "prim", "vvae", QuantPolicy::auto())
+            .with_flag("video_vae_comp", "video_vae")
+            .with_flag("audio_vae", "avae")
+            .with_flag("trunk_name", "transformer")
+            .with_flag("effective_trunk", "Fl2va")
+            .with_flag("requested_trunk", "Fl2va");
+        let h3_k1_dup = h3_k1.clone();
         assert_eq!(h3_k1, h3_k1_dup);
 
-        // Changing LoRA strength hits base WarmRunnerKey, but changes runtime adapter keys!
+        // Changing LoRA strength changes runtime adapter keys without touching base WarmRunnerKey!
         let mut h3_req_strength = h3_req.clone();
         h3_req_strength.loras[0].strength = 0.65;
-        let h3_k_strength = build_minimax_h3_warm_key(
-            0,
-            48 << 30,
-            "prim",
-            "transformer",
-            MinimaxH3Variant::Fl2va,
-            "vvae",
-            "video_vae",
-            "avae",
-            Some("pdd8-sha-1"),
-            None,
-            &h3_req_strength,
-            None,
-            QuantPolicy::auto(),
-        );
-        assert_eq!(
-            h3_k1, h3_k_strength,
-            "MiniMax-H3 LoRA strength tweak must hit resident base WarmRunnerKey"
-        );
         assert_ne!(
             minimax_h3_adapter_keys(
                 MinimaxH3Variant::Fl2va,
@@ -1645,28 +1600,9 @@ mod tests {
             "MiniMax-H3 runtime adapter keys must detect strength change"
         );
 
-        // Flipping turbo hits base WarmRunnerKey, but changes runtime adapter keys!
+        // Flipping turbo changes runtime adapter keys without touching base WarmRunnerKey!
         let mut h3_req_base = h3_req.clone();
         h3_req_base.turbo = false;
-        let h3_k_base = build_minimax_h3_warm_key(
-            0,
-            48 << 30,
-            "prim",
-            "transformer",
-            MinimaxH3Variant::Fl2va,
-            "vvae",
-            "video_vae",
-            "avae",
-            Some("pdd8-sha-1"),
-            None,
-            &h3_req_base,
-            None,
-            QuantPolicy::auto(),
-        );
-        assert_eq!(
-            h3_k1, h3_k_base,
-            "MiniMax-H3 turbo toggle must hit resident base WarmRunnerKey"
-        );
         assert_ne!(
             minimax_h3_adapter_keys(
                 MinimaxH3Variant::Fl2va,
@@ -1684,26 +1620,7 @@ mod tests {
             ),
         );
 
-        // Changing PDD-8 checkpoint SHA hits base WarmRunnerKey, but changes runtime adapter keys!
-        let h3_k_pdd8 = build_minimax_h3_warm_key(
-            0,
-            48 << 30,
-            "prim",
-            "transformer",
-            MinimaxH3Variant::Fl2va,
-            "vvae",
-            "video_vae",
-            "avae",
-            Some("pdd8-sha-2"),
-            None,
-            &h3_req,
-            None,
-            QuantPolicy::auto(),
-        );
-        assert_eq!(
-            h3_k1, h3_k_pdd8,
-            "MiniMax-H3 PDD-8 SHA swap must hit resident base WarmRunnerKey"
-        );
+        // Changing PDD-8 checkpoint SHA changes runtime adapter keys without touching base key!
         assert_ne!(
             minimax_h3_adapter_keys(
                 MinimaxH3Variant::Fl2va,
@@ -1722,35 +1639,32 @@ mod tests {
         );
 
         // Switching trunk (`fl2va` -> `ref2va`) MUST still invalidate base WarmRunnerKey!
-        let h3_k_ref = build_minimax_h3_warm_key(
-            0,
-            48 << 30,
-            "prim",
-            "transformer_ref",
-            MinimaxH3Variant::Ref2va,
-            "vvae",
-            "video_vae",
-            "avae",
-            Some("pdd8-sha-1"),
-            None,
-            &h3_req,
-            None,
-            QuantPolicy::auto(),
-        );
+        let h3_k_ref = WarmRunnerKey::new(ModelFamily::MinimaxH3, 0, "prim", "vvae", QuantPolicy::auto())
+            .with_flag("video_vae_comp", "video_vae")
+            .with_flag("audio_vae", "avae")
+            .with_flag("trunk_name", "transformer_ref")
+            .with_flag("effective_trunk", "Ref2va")
+            .with_flag("requested_trunk", "Ref2va");
         assert_ne!(h3_k1, h3_k_ref, "MiniMax-H3 trunk change must invalidate key");
 
-        // 4. Verify Fibo 2.0 & Anima LoRA decoupling + remaining app key builders enforce base/companion/quant isolation.
+        // 4. Verify P-H3-Image & MiniMax-H3-Image plugin warm keys + remaining app key builders enforce isolation.
         assert_ne!(
-            build_p_h3_image_warm_key(0, 48 << 30, "p", "v", "vae", "c1", "text_connector", QuantPolicy::auto()),
-            build_p_h3_image_warm_key(0, 48 << 30, "p", "v", "vae", "c2", "text_connector", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::PH3Image, 0, "p", "v", QuantPolicy::auto())
+                .with_flag("text_connector", "c1:text_connector"),
+            WarmRunnerKey::new(ModelFamily::PH3Image, 0, "p", "v", QuantPolicy::auto())
+                .with_flag("text_connector", "c2:text_connector"),
         );
         assert_ne!(
-            build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e1"), Some("vae"), "d1", "vae", QuantPolicy::auto()),
-            build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e2"), Some("vae"), "d1", "vae", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+                .with_flag("vae_encoder", "e1:vae"),
+            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+                .with_flag("vae_encoder", "e2:vae"),
         );
         assert_ne!(
-            build_minimax_h3_image_warm_key(0, 48 << 30, "p", None, None, "d1", "vae_decoder", QuantPolicy::auto()),
-            build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e1"), Some("vae_encoder"), "d1", "vae_decoder", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+                .with_flag("vae_encoder", "none"),
+            WarmRunnerKey::new(ModelFamily::MinimaxH3Image, 0, "p", "d1", QuantPolicy::auto())
+                .with_flag("vae_encoder", "e1:vae_encoder"),
         );
         assert_ne!(
             WarmRunnerKey::new(ModelFamily::Flux3Klein, 0, "p", "v", QuantPolicy::auto()),

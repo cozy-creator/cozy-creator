@@ -22,8 +22,9 @@ pub mod text_encoder;
 pub mod weights;
 
 pub use crate::ctx::{
-    BoundReferenceRecord, EmittedImage, EmittedVideo, LocalRunHarness, NoopProgressSink,
-    RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink,
+    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, LocalRunHarness,
+    NoopProgressSink, RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink,
+    UlyssesDriver, VramReliever,
 };
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
@@ -33,12 +34,12 @@ pub use crate::oracle::{
 };
 pub use crate::plugin::{
     ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    StatelessSession,
+    StatelessSession, WarmSessionKeySpec,
 };
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
     NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
-    TextEncoderService,
+    TextEncodeVideoClip, TextEncoderService,
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,

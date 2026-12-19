@@ -14,20 +14,30 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / NCCL Ulysses / varena VMM GPU execution.
-cuda = ["strassen/cuda", "strassen-components/cuda"]
+cuda = [
+    "strassen/cuda",
+    "strassen-components/cuda",
+    "strassen-model/cuda",
+    "steppe-h3-video/cuda",
+]
 
 [dependencies]
+base64.workspace = true
+cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 rayon = "1.12.0"
+steppe-h3-video = { path = "../steppe-h3-video" }
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
 strassen-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tensorfs = { workspace = true, default-features = false }
 tensorfs-tools.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true
