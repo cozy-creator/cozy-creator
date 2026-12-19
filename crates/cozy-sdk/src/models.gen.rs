@@ -942,7 +942,8 @@ pub struct HunyuanImage3GeneratePicturesItem {
 /// Request payload for `hunyuan-image-3/generate`: HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HunyuanImage3GenerateRequest {
-    pub prompt: PromptInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<Vec<HunyuanImage3GeneratePicturesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -971,7 +972,8 @@ pub struct HunyuanImage3GenerateTurboPicturesItem {
 /// Request payload for `hunyuan-image-3/generate_turbo`: HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HunyuanImage3GenerateTurboRequest {
-    pub prompt: PromptInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<Vec<HunyuanImage3GenerateTurboPicturesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1072,7 +1074,8 @@ pub struct HyNomasGenerateCameraWasd {
 /// Request payload for `hy-nomas/generate`: Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HyNomasGenerateRequest {
-    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_frame: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1200,7 +1203,8 @@ impl ModelRequest for Ideogram46QuantizeRequest {
 /// Request payload for `kandinsky-6/generate`: Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Kandinsky6GenerateRequest {
-    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1397,7 +1401,8 @@ pub struct Ltx25GeneratePickup {
 /// Request payload for `ltx-2.5/generate`: LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ltx25GenerateRequest {
-    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_frame: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

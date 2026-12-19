@@ -362,7 +362,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     application: "hunyuan_image_3:app",
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_TURBO_SLOTS,
-    parallel_degrees: &[1, 2, 4],
+    parallel_degrees: &[1],
     canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
         dialect: "natural",

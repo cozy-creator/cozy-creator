@@ -1582,7 +1582,7 @@ export interface HidreamO1QuantizeRequest {
 
 /** Request payload for `hunyuan-image-3/generate`: HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures. */
 export interface HunyuanImage3GenerateRequest {
-  prompt: ModelPromptInput;
+  prompt?: ModelPromptInput;
   pictures?: Array<{ name: string; image: ModelMediaInput }>;
   aspect_ratio?: string | null;
   megapixels?: number | null;
@@ -1593,7 +1593,7 @@ export interface HunyuanImage3GenerateRequest {
 
 /** Request payload for `hunyuan-image-3/generate_turbo`: HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures. */
 export interface HunyuanImage3GenerateTurboRequest {
-  prompt: ModelPromptInput;
+  prompt?: ModelPromptInput;
   pictures?: Array<{ name: string; image: ModelMediaInput }>;
   aspect_ratio?: string | null;
   megapixels?: number | null;
@@ -1633,7 +1633,7 @@ export interface HunyuanImage3ThinkRequest {
 
 /** Request payload for `hy-nomas/generate`: Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option. */
 export interface HyNomasGenerateRequest {
-  prompt: string;
+  prompt?: string;
   first_frame?: ModelMediaInput | null;
   session_id?: string;
   reset_session?: boolean;
@@ -1689,7 +1689,7 @@ export interface Ideogram46QuantizeRequest {
 
 /** Request payload for `kandinsky-6/generate`: Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley. */
 export interface Kandinsky6GenerateRequest {
-  prompt: string;
+  prompt?: string;
   negative_prompt?: string;
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
@@ -1771,7 +1771,7 @@ export interface Krea2QuantizeRequest {
 
 /** Request payload for `ltx-2.5/generate`: LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made. */
 export interface Ltx25GenerateRequest {
-  prompt: string;
+  prompt?: string;
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
   duration_s?: number;
@@ -2604,14 +2604,14 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: HidreamO1QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly hunyuan_image_3: {
-    readonly generate: <TJson = JsonValue>(input: HunyuanImage3GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate_turbo: <TJson = JsonValue>(input: HunyuanImage3GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly generate: <TJson = JsonValue>(input?: HunyuanImage3GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly generate_turbo: <TJson = JsonValue>(input?: HunyuanImage3GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly image: <TJson = JsonValue>(input?: HunyuanImage3ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: HunyuanImage3QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly think: <TJson = JsonValue>(input?: HunyuanImage3ThinkRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly hy_nomas: {
-    readonly generate: <TJson = JsonValue>(input: HyNomasGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly generate: <TJson = JsonValue>(input?: HyNomasGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: HyNomasQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly ideogram_4_6: {
@@ -2620,7 +2620,7 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly kandinsky_6: {
-    readonly generate: <TJson = JsonValue>(input: Kandinsky6GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly generate: <TJson = JsonValue>(input?: Kandinsky6GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: Kandinsky6QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Kandinsky6UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
@@ -2631,7 +2631,7 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: Krea2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly ltx_2_5: {
-    readonly generate: <TJson = JsonValue>(input: Ltx25GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: Ltx25QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly retake: <TJson = JsonValue>(input: Ltx25RetakeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
@@ -2757,14 +2757,14 @@ export function createModels(client: CozyClient): CozyModels {
       quantize: <TJson = JsonValue>(input: HidreamO1QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("hidream-o1/quantize", { ...options, input: toRawInput(input) }),
     },
     hunyuan_image_3: {
-      generate: <TJson = JsonValue>(input: HunyuanImage3GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/generate", { ...options, input: toRawInput(input) }),
-      generate_turbo: <TJson = JsonValue>(input: HunyuanImage3GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/generate_turbo", { ...options, input: toRawInput(input) }),
+      generate: <TJson = JsonValue>(input?: HunyuanImage3GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/generate", { ...options, input: toRawInput(input) }),
+      generate_turbo: <TJson = JsonValue>(input?: HunyuanImage3GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/generate_turbo", { ...options, input: toRawInput(input) }),
       image: <TJson = JsonValue>(input?: HunyuanImage3ImageRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/image", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: HunyuanImage3QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/quantize", { ...options, input: toRawInput(input) }),
       think: <TJson = JsonValue>(input?: HunyuanImage3ThinkRequest, options?: ModelCallOptions) => client.run<TJson>("hunyuan-image-3/think", { ...options, input: toRawInput(input) }),
     },
     hy_nomas: {
-      generate: <TJson = JsonValue>(input: HyNomasGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hy-nomas/generate", { ...options, input: toRawInput(input) }),
+      generate: <TJson = JsonValue>(input?: HyNomasGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("hy-nomas/generate", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: HyNomasQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("hy-nomas/quantize", { ...options, input: toRawInput(input) }),
     },
     ideogram_4_6: {
@@ -2773,7 +2773,7 @@ export function createModels(client: CozyClient): CozyModels {
       quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/quantize", { ...options, input: toRawInput(input) }),
     },
     kandinsky_6: {
-      generate: <TJson = JsonValue>(input: Kandinsky6GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/generate", { ...options, input: toRawInput(input) }),
+      generate: <TJson = JsonValue>(input?: Kandinsky6GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/generate", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: Kandinsky6QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: Kandinsky6UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("kandinsky-6/upscale", { ...options, input: toRawInput(input) }),
     },
@@ -2784,7 +2784,7 @@ export function createModels(client: CozyClient): CozyModels {
       quantize: <TJson = JsonValue>(input: Krea2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("krea-2/quantize", { ...options, input: toRawInput(input) }),
     },
     ltx_2_5: {
-      generate: <TJson = JsonValue>(input: Ltx25GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/generate", { ...options, input: toRawInput(input) }),
+      generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/generate", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: Ltx25QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/quantize", { ...options, input: toRawInput(input) }),
       retake: <TJson = JsonValue>(input: Ltx25RetakeRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/retake", { ...options, input: toRawInput(input) }),
     },

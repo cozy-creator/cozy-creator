@@ -3779,7 +3779,7 @@ class HunyuanImage3Models:
 
     def generate(
         self,
-        request: HunyuanImage3GenerateRequest,
+        request: HunyuanImage3GenerateRequest | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -3812,7 +3812,7 @@ class HunyuanImage3Models:
 
     def generate_turbo(
         self,
-        request: HunyuanImage3GenerateTurboRequest,
+        request: HunyuanImage3GenerateTurboRequest | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -3951,7 +3951,7 @@ class HyNomasModels:
 
     def generate(
         self,
-        request: HyNomasGenerateRequest,
+        request: HyNomasGenerateRequest | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -4130,7 +4130,7 @@ class Kandinsky6Models:
 
     def generate(
         self,
-        request: Kandinsky6GenerateRequest,
+        request: Kandinsky6GenerateRequest | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -4375,7 +4375,7 @@ class Ltx25Models:
 
     def generate(
         self,
-        request: Ltx25GenerateRequest,
+        request: Ltx25GenerateRequest | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
