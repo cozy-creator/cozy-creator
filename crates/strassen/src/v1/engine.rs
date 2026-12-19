@@ -1732,7 +1732,7 @@ impl Engine {
             .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() });
         let cublas = CublasLt::load_with_sidecar_dir(sidecar_dir)?;
         let sidecar = Arc::new(match &config.sidecar_path {
-            Some(path) => crate::kernels::abi::KernelSidecarBundle::load(path)?,
+            Some(path) => crate::kernels::abi::KernelSidecarBundle::load_for_arch(path, Some(arch))?,
             None => crate::kernels::abi::KernelSidecarBundle::discover_and_load(arch)?,
         });
         let ops = StrassenKernelOps::from_bundle(Arc::clone(&sidecar))?;

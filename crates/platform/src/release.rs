@@ -418,7 +418,8 @@ pub const STRASSEN_APPLE_METALLIB: &str = "strassen_kernels_apple.metallib";
 
 /// Whether `name` refers to a protected per-SM CUDA kernel sidecar library.
 /// Per-SM CUDA sidecars (`libstrassen_kernels_sm*.so`, `strassen_kernels_sm*.dll`) are NEVER
-/// modified by live Strassen hot-swap updates.
+/// modified by archive-based Strassen runtime updates (dev single-file hot-swaps are validated
+/// separately via [`is_exact_cuda_sidecar_filename`] + ABI `SIDECAR_SCHEMA_HASH` probing).
 ///
 /// The exact universal Apple Silicon Metal shader library (`strassen_kernels_apple.metallib`)
 /// is NOT a per-SM CUDA sidecar and is allowed as a bundled Strassen runtime library.
@@ -430,6 +431,29 @@ pub fn is_strassen_sidecar_name(name: &str) -> bool {
     lower.starts_with("libstrassen_kernels_sm")
         || lower.starts_with("strassen_kernels_sm")
         || lower.contains("strassen_kernels")
+}
+
+/// Whether `name` is an exact, single-segment precompiled per-SM CUDA kernel sidecar filename
+/// (`libstrassen_kernels_sm{80,86,89,90,100,103,120,121}.so` or
+/// `strassen_kernels_sm{86,89,120}.dll`), with zero path separators or traversal (`cr-404`).
+///
+/// Used exclusively to permit dev-gated single-file `--strassen <local.so|.dll>` hot-swaps while
+/// keeping untrusted `.tar.gz`/`.zip` archive extraction strictly protected against sidecars.
+pub fn is_exact_cuda_sidecar_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "libstrassen_kernels_sm80.so"
+            | "libstrassen_kernels_sm86.so"
+            | "libstrassen_kernels_sm89.so"
+            | "libstrassen_kernels_sm90.so"
+            | "libstrassen_kernels_sm100.so"
+            | "libstrassen_kernels_sm103.so"
+            | "libstrassen_kernels_sm120.so"
+            | "libstrassen_kernels_sm121.so"
+            | "strassen_kernels_sm86.dll"
+            | "strassen_kernels_sm89.dll"
+            | "strassen_kernels_sm120.dll"
+    )
 }
 
 /// Whether `name` is an allowed Strassen bundle archive filename (`.tar.gz`, `.tgz`, `.zip`).
@@ -1083,6 +1107,40 @@ mod tests {
             StrassenFileKind::Library
         );
         assert!(!is_strassen_sidecar_name("strassen_kernels_apple.metallib"));
+
+        // Exact CUDA sidecar filenames allowed for dev-gated single-file hot-swap (`cr-404`).
+        for exact in [
+            "libstrassen_kernels_sm80.so",
+            "libstrassen_kernels_sm86.so",
+            "libstrassen_kernels_sm89.so",
+            "libstrassen_kernels_sm90.so",
+            "libstrassen_kernels_sm100.so",
+            "libstrassen_kernels_sm103.so",
+            "libstrassen_kernels_sm120.so",
+            "libstrassen_kernels_sm121.so",
+            "strassen_kernels_sm86.dll",
+            "strassen_kernels_sm89.dll",
+            "strassen_kernels_sm120.dll",
+        ] {
+            assert!(is_exact_cuda_sidecar_filename(exact), "expected exact match for {exact}");
+        }
+        for not_exact in [
+            "",
+            "libstrassen_kernels_sm75.so",
+            "libstrassen_kernels_sm99.so",
+            "libstrassen_kernels_sm89.dylib",
+            "strassen_kernels_sm80.dll",
+            "strassen_kernels_sm90.dll",
+            "strassen_kernels_apple.metallib",
+            "../libstrassen_kernels_sm89.so",
+            "sub/libstrassen_kernels_sm89.so",
+            "/tmp/libstrassen_kernels_sm89.so",
+            "LIBSTRASSEN_KERNELS_SM89.SO",
+            "libstrassen_kernels_sm89.so.bak",
+            "cozy-llama",
+        ] {
+            assert!(!is_exact_cuda_sidecar_filename(not_exact), "expected rejection for {not_exact}");
+        }
 
         // Llama libs allowed only for verified releases.
         assert!(classify_strassen_file("libllama.so.0", false).is_err());

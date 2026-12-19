@@ -282,7 +282,8 @@ pub(crate) fn check_cozy_llama_replacement(
 /// `__cozy_runtime --check-sidecar-abi <path>` probe with `lib_dirs` on the loader search path.
 ///
 /// Fails closed if `kernel_table()` is missing, if `abi_version != SIDECAR_ABI_VERSION`, if
-/// `struct_size` mismatches, if the library cannot be loaded, or if the probe stalls.
+/// `struct_size` mismatches `size_of::<RawKernelTable>()`, if `schema_hash != SIDECAR_SCHEMA_HASH`,
+/// if the library cannot be loaded, or if the probe stalls.
 pub(crate) fn check_strassen_sidecar_abi_with_exe(
     cozy_exe: &Path,
     path: &Path,
@@ -302,7 +303,8 @@ pub(crate) fn check_strassen_sidecar_abi_with_exe(
 }
 
 /// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
-/// `strassen_kernels_sm*.dll`) using the current multi-call `cozy` executable.
+/// `strassen_kernels_sm*.dll`) against `abi_version`, `struct_size`, and `SIDECAR_SCHEMA_HASH`
+/// using the current multi-call `cozy` executable.
 pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Result<(), String> {
     let exe = platform::exe::running()
         .or_else(|_| std::env::current_exe())
@@ -310,47 +312,31 @@ pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Res
     check_strassen_sidecar_abi_with_exe(&exe, path, lib_dirs)
 }
 
-/// Queries the compiled `SIDECAR_ABI_VERSION` required by `cozy_exe` via
-/// `<cozy_exe> __cozy_runtime --sidecar-abi-version`. Returns `None` if `cozy_exe` predates
-/// `--sidecar-abi-version`.
-pub(crate) fn probe_cozy_required_sidecar_abi(cozy_exe: &Path) -> Option<u32> {
+/// Queries the compiled-in content-addressed kernel sidecar pins carried by `cozy_exe` via
+/// `<cozy_exe> __cozy_runtime --print-kernel-pins` (`cr-404`).
+pub(crate) fn probe_cozy_kernel_pins(
+    cozy_exe: &Path,
+) -> Result<strassen_kernels::pins::KernelPinsReport, String> {
     let out = probe_command_progressing(
         cozy_exe,
         &[
             std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
-            std::ffi::OsStr::new("--sidecar-abi-version"),
+            std::ffi::OsStr::new("--print-kernel-pins"),
         ],
         &[],
     )
-    .ok()?;
-    out.trim().parse::<u32>().ok()
-}
-
-/// Extracts `N` from an ABI-mismatch error containing `"expected v<N>"` (fallback when probing
-/// a candidate `cozy` binary that predates `--sidecar-abi-version`).
-pub(crate) fn parse_expected_abi_from_error(err: &str) -> Option<u32> {
-    let idx = err.find("expected v")?;
-    let digits: String = err[idx + "expected v".len()..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u32>().ok()
-}
-
-/// Returns `true` when a `--check-sidecar-abi` probe error indicates the candidate `cozy` binary
-/// either was compiled without `--features cuda` or predates `--check-sidecar-abi`.
-pub(crate) fn is_sidecar_abi_probe_unsupported(err: &str) -> bool {
-    if err.contains("requires cozy-runtime compiled with --features cuda") {
-        return true;
-    }
-    err.contains("--check-sidecar-abi")
-        && (err.contains("unexpected argument")
-            || err.contains("wasn't expected")
-            || err.contains("unrecognized")
-            || err.contains("unknown option"))
+    .map_err(|e| {
+        format!(
+            "failed to query kernel pins from {}: {e}",
+            cozy_exe.display()
+        )
+    })?;
+    serde_json::from_str(&out).map_err(|e| {
+        format!(
+            "invalid kernel pins JSON from {}: {e}",
+            cozy_exe.display()
+        )
+    })
 }
 
 fn probe_command_progressing(
@@ -614,30 +600,5 @@ mod tests {
             ok,
             CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())
         );
-    }
-
-    #[test]
-    fn sidecar_abi_error_helpers_parse_expected_version_and_unsupported_probes() {
-        assert_eq!(
-            parse_expected_abi_from_error(
-                "sidecar libstrassen_kernels_sm90.so is missing required `kernel_table` export (expected v2)"
-            ),
-            Some(2)
-        );
-        assert_eq!(
-            parse_expected_abi_from_error("sidecar ABI mismatch: expected v12, got v2"),
-            Some(12)
-        );
-        assert_eq!(parse_expected_abi_from_error("unrelated error"), None);
-
-        assert!(is_sidecar_abi_probe_unsupported(
-            "CUDA sidecar ABI probe for x.so requires cozy-runtime compiled with --features cuda"
-        ));
-        assert!(is_sidecar_abi_probe_unsupported(
-            "error: unexpected argument '--check-sidecar-abi' found"
-        ));
-        assert!(!is_sidecar_abi_probe_unsupported(
-            "sidecar ABI mismatch for sm90.so: expected v2, got v1"
-        ));
     }
 }

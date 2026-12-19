@@ -161,6 +161,21 @@ jobs:
           path: web/app/dist
           if-no-files-found: error
 
+  # HAND-EDITED (dist-workspace.toml, cr-404): build or reuse content-addressed CUDA/Metal kernel
+  # blobs for all shipped targets and emit verified `kernel-pins.toml` baked into every release binary.
+  kernels:
+    needs:
+      - plan
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    uses: ./.github/workflows/_build-kernels.yaml
+    with:
+      platform_set: all
+      sha: ${{ github.sha }}
+
   # Build and packages all the platform-specific things
   build-local-artifacts:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
@@ -169,6 +184,8 @@ jobs:
       - plan
       # HAND-EDITED (dist-workspace.toml): the page each target embeds.
       - page
+      # HAND-EDITED (dist-workspace.toml, cr-404): compiled-in content-addressed kernel sidecar pins.
+      - kernels
     if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') || inputs.tag == 'dry-run' }}
     strategy:
       fail-fast: false
@@ -209,6 +226,18 @@ jobs:
       - name: The page is there
         shell: bash
         run: test -f web/app/dist/index.html
+      # HAND-EDITED (dist-workspace.toml, cr-404): bake verified content-addressed kernel pins into every release binary.
+      - name: Fetch kernel pins manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.kernels.outputs.pins_artifact_name }}
+          path: .kernel-pins
+      - name: Configure kernel pins input file (strictness enforced in code under dist profile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$GITHUB_WORKSPACE/.kernel-pins/kernel-pins.toml"
+          echo "COZY_KERNEL_PINS_FILE=$GITHUB_WORKSPACE/.kernel-pins/kernel-pins.toml" >> "$GITHUB_ENV"
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -338,14 +367,15 @@ jobs:
   host:
     needs:
       - plan
-      # HAND-EDITED (dist-workspace.toml): a failed page skips the builds, and below a skipped build still releases.
+      # HAND-EDITED (dist-workspace.toml): a failed page or kernels job skips the builds, and below a skipped build still releases.
       - page
+      - kernels
       - build-local-artifacts
       - build-global-artifacts
       # The attestation bundles `cozy update` verifies; host releases them.
       - custom-cozy-attestations
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.page.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-cozy-attestations.result == 'skipped' || needs.custom-cozy-attestations.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.page.result == 'success' && needs.kernels.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-cozy-attestations.result == 'skipped' || needs.custom-cozy-attestations.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-24.04"

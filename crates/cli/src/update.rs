@@ -46,6 +46,8 @@ struct Updated {
     channel: Option<String>,
     calcifer: Step,
     machine: Adopted,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kernels: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -187,7 +189,15 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
     let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "Downloading Cozy");
     bar.phase("Downloading and checking archive");
     let mut moved = |at: u64| bar.update(crate::progress::TransferCounts { files_done: 0, files_total: Some(1), bytes_done: at, bytes_total: None, bytes_moved: at });
-    let installed = api::update::install(&dir, download_url.is_some(), &release, &binary, &mut moved).await;
+    let installed = api::update::install(
+        &ctx.home,
+        &dir,
+        download_url.as_deref(),
+        &release,
+        &binary,
+        &mut moved,
+    )
+    .await;
     bar.finish_and_clear();
     let installed = installed?;
     finish_install(ctx, current, installed, None).await
@@ -262,7 +272,15 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<Pat
             bytes_moved: at,
         });
     };
-    let installed = api::update::install_rc(&dir, &release, &binary, &mut moved).await;
+    let installed = api::update::install_rc(
+        &ctx.home,
+        &dir,
+        download_url.as_deref(),
+        &release,
+        &binary,
+        &mut moved,
+    )
+    .await;
     bar.finish_and_clear();
     let installed = installed?;
     finish_install(ctx, current, installed, Some(channel)).await
@@ -295,6 +313,7 @@ async fn finish_install(
         },
         adopted => adopted,
     };
+    let kernels = installed.kernels;
     let updated = Updated {
         from,
         to: version,
@@ -305,6 +324,7 @@ async fn finish_install(
         channel,
         calcifer,
         machine,
+        kernels,
     };
     if ctx.json {
         println!(
@@ -335,6 +355,9 @@ async fn finish_install(
         }
         println!("  calcifer: {}", step(&updated.calcifer));
         println!("  machine: {}", adopted(&updated.machine));
+        if !updated.kernels.is_empty() {
+            println!("  kernels: {}", updated.kernels.join(", "));
+        }
         if let Adopted::Moves = updated.machine {
             crate::output::next(ctx, &["cozy machine show local"]);
         }

@@ -8,8 +8,6 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{c_int, c_void};
-
-#[cfg(any(feature = "cuda", test))]
 use std::path::Path;
 
 #[cfg(feature = "cuda")]
@@ -192,11 +190,51 @@ fn load_raw_kernel_table(
     Ok((table, actual_arch))
 }
 
+/// Parse the expected [`crate::SmArch`] encoded in a canonical Strassen kernel sidecar filename
+/// (`libstrassen_kernels_sm89.so`, `strassen_kernels_sm89.dll`,
+/// `libstrassen_kernels_sm89-linux-x86_64-<hash>.so`, etc.).
+///
+/// Used at `dlopen`/`LoadLibrary` and `--check-sidecar-abi` probe time so a dev hot-swap of an
+/// `sm86` blob renamed to `libstrassen_kernels_sm89.so` fails closed even when no explicit
+/// `--arch` flag was passed (`cl-1446`).
+pub fn expected_arch_from_sidecar_filename(path: &Path) -> Option<crate::SmArch> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name
+        .strip_prefix("libstrassen_kernels_sm")
+        .or_else(|| name.strip_prefix("strassen_kernels_sm"))?;
+    let digit_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let suffix = &rest[digit_end..];
+    if !(suffix.starts_with('.') || suffix.starts_with('-')) {
+        return None;
+    }
+    let sm_code: u32 = rest[..digit_end].parse().ok()?;
+    crate::SmArch::from_sm_code(sm_code)
+}
+
+/// Verified header metadata returned by [`probe_sidecar_abi`].
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarProbeInfo {
+    pub abi_version: u32,
+    pub schema_hash: u64,
+    pub built_sm: crate::SmArch,
+}
+
 /// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`
 /// export against [`SIDECAR_ABI_VERSION`], `size_of::<RawKernelTable>()`, [`SIDECAR_SCHEMA_HASH`],
-/// compiled `(built_sm, built_os)`, and required non-null slots.
+/// compiled `(built_sm, built_os)` (checking explicit `expected_arch` or the SM encoded in `path`'s
+/// filename), and required non-null slots.
 #[cfg(feature = "cuda")]
-pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
+pub fn probe_sidecar_abi(
+    path: &Path,
+    expected_arch: Option<crate::SmArch>,
+) -> Result<SidecarProbeInfo> {
     // SAFETY: Loading a staged/installed native Strassen kernel sidecar to probe its
     // single `kernel_table() -> *const RawKernelTable` export.
     let lib = unsafe { Library::new(path) }.map_err(|e| {
@@ -205,20 +243,33 @@ pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
             path.display()
         ))
     })?;
-    let (table, _arch) = load_raw_kernel_table(&lib, path, None)?;
-    Ok(table.abi_version)
+    let effective_expected = expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
+    let (table, built_sm) = load_raw_kernel_table(&lib, path, effective_expected)?;
+    Ok(SidecarProbeInfo {
+        abi_version: table.abi_version,
+        schema_hash: table.schema_hash,
+        built_sm,
+    })
+}
+
+/// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`
+/// export against [`SIDECAR_ABI_VERSION`], `size_of::<RawKernelTable>()`, [`SIDECAR_SCHEMA_HASH`],
+/// compiled `(built_sm, built_os)` (including filename-encoded SM), and required non-null slots.
+#[cfg(feature = "cuda")]
+pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
+    probe_sidecar_abi(path, None).map(|info| info.abi_version)
 }
 
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
     /// Open a precompiled C-ABI kernel sidecar library and load every kernel launcher in a single
-    /// `dlsym("kernel_table")` lookup.
+    /// `dlsym("kernel_table")` lookup, verifying any SM architecture encoded in `path`'s filename.
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_for_arch(path, None)
+        Self::load_for_arch(path, expected_arch_from_sidecar_filename(path))
     }
 
     /// Open a precompiled C-ABI kernel sidecar library and verify it was compiled for `expected_arch`
-    /// (when provided) before constructing the bundle.
+    /// (falling back to any SM encoded in `path`'s filename) before constructing the bundle.
     pub fn load_for_arch(path: &Path, expected_arch: Option<crate::SmArch>) -> Result<Self> {
         // SAFETY: Loading a user/deployment-supplied native Strassen kernel library.
         let lib = unsafe { Library::new(path) }.map_err(|e| {
@@ -227,7 +278,9 @@ impl KernelSidecarBundle {
                 path.display()
             ))
         })?;
-        let (table, built_sm) = load_raw_kernel_table(&lib, path, expected_arch)?;
+        let effective_expected =
+            expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
+        let (table, built_sm) = load_raw_kernel_table(&lib, path, effective_expected)?;
         Ok(Self {
             _lib: lib,
             built_sm,
@@ -735,6 +788,121 @@ mod tests {
         assert!(missing_slots.contains(&"rms_norm_bf16"));
         assert!(missing_slots.contains(&"cudnn_sdpa_prepare_desc"));
         assert!(missing_slots.contains(&"gemm_fp8_tma"));
+
+        assert_eq!(
+            expected_arch_from_sidecar_filename(Path::new("/opt/libstrassen_kernels_sm89.so")),
+            Some(crate::SmArch::Sm89)
+        );
+        assert_eq!(
+            expected_arch_from_sidecar_filename(Path::new(
+                "/tmp/libstrassen_kernels_sm120-linux-x86_64-0123456789ab.so"
+            )),
+            Some(crate::SmArch::Sm120)
+        );
+        assert_eq!(
+            expected_arch_from_sidecar_filename(Path::new("strassen_kernels_sm86.dll")),
+            Some(crate::SmArch::Sm86)
+        );
+        assert_eq!(
+            expected_arch_from_sidecar_filename(Path::new("strassen_kernels_sm75.dll")),
+            None
+        );
+        assert_eq!(
+            expected_arch_from_sidecar_filename(Path::new("libvarena.so")),
+            None
+        );
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn dlopen_rejects_wrong_built_sm_even_when_renamed_to_matching_filename() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let build_fake_sidecar = |built_sm: u32, filename: &str| -> std::path::PathBuf {
+            let src = dir.path().join(format!("fake_sm{built_sm}.c"));
+            let out = dir.path().join(filename);
+            let slot_count = KERNEL_TABLE_SLOT_COUNT;
+            let struct_size = size_of::<RawKernelTable>();
+            let code = format!(
+                r#"
+#include <stdint.h>
+static int dummy_fn(void) {{ return 0; }}
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t schema_hash;
+    uint32_t built_sm;
+    uint32_t built_os;
+    void* slots[{slot_count}];
+}} FakeKernelTable;
+
+static FakeKernelTable kTable;
+__attribute__((constructor)) static void init_table(void) {{
+    kTable.abi_version = {abi}u;
+    kTable.struct_size = {struct_size}u;
+    kTable.schema_hash = 0x{hash:016x}ULL;
+    kTable.built_sm = {built_sm}u;
+    kTable.built_os = {os_code}u;
+    for (unsigned i = 0; i < {slot_count}u; ++i) {{
+        kTable.slots[i] = (void*)&dummy_fn;
+    }}
+}}
+const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
+"#,
+                abi = SIDECAR_ABI_VERSION,
+                hash = SIDECAR_SCHEMA_HASH,
+                os_code = SIDECAR_TARGET_OS_LINUX,
+            );
+            std::fs::write(&src, code).expect("write fake sidecar C source");
+            let status = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(&out)
+                .arg(&src)
+                .status()
+                .expect("invoke C compiler for fake sidecar dlopen test");
+            assert!(status.success(), "cc failed compiling fake sidecar");
+            out
+        };
+
+        // 1. An sm86 sidecar renamed to `libstrassen_kernels_sm89.so` MUST fail loudly on
+        //    both `--check-sidecar-abi` (`probe_sidecar_abi_version`) and `KernelSidecarBundle::load`!
+        let renamed_sm86 = build_fake_sidecar(86, "libstrassen_kernels_sm89.so");
+        let err = probe_sidecar_abi_version(&renamed_sm86).unwrap_err();
+        assert!(
+            err.to_string().contains("SM architecture mismatch"),
+            "unexpected probe error: {err}"
+        );
+        let err = match KernelSidecarBundle::load(&renamed_sm86) {
+            Ok(_) => panic!("renamed sm86 sidecar must be rejected by KernelSidecarBundle::load"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("SM architecture mismatch"),
+            "unexpected load error: {err}"
+        );
+
+        // 2. A genuinely built sm89 sidecar passes for sm89, and fails loudly if loaded for sm120.
+        let genuine_sm89 = build_fake_sidecar(89, "libstrassen_kernels_sm89.so");
+        let probed = probe_sidecar_abi(&genuine_sm89, None).expect("genuine sm89 probe must pass");
+        assert_eq!(probed.built_sm, crate::SmArch::Sm89);
+        assert_eq!(probed.abi_version, SIDECAR_ABI_VERSION);
+        assert_eq!(probed.schema_hash, SIDECAR_SCHEMA_HASH);
+
+        let bundle = KernelSidecarBundle::load_for_arch(&genuine_sm89, Some(crate::SmArch::Sm89))
+            .expect("genuine sm89 load_for_arch(Sm89) must pass");
+        assert_eq!(bundle.built_sm(), crate::SmArch::Sm89);
+        drop(bundle);
+
+        let wrong_gpu_err =
+            match KernelSidecarBundle::load_for_arch(&genuine_sm89, Some(crate::SmArch::Sm120)) {
+                Ok(_) => panic!("sm89 sidecar must fail loudly when loaded for sm120 GPU"),
+                Err(e) => e,
+            };
+        assert!(
+            wrong_gpu_err
+                .to_string()
+                .contains("SM architecture mismatch"),
+            "unexpected wrong-GPU error: {wrong_gpu_err}"
+        );
     }
 
     #[cfg(all(feature = "cuda", unix))]

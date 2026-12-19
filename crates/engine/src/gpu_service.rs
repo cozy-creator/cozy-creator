@@ -6434,12 +6434,19 @@ impl Pool {
         let mut sidecar_dir = self.config.sidecar_dir.clone();
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
-            if let Some(provisioned) = healer.ensure_ready() {
-                crate::machine::local_sidecars::apply_executor_env_refresh(
-                    &mut environment,
-                    &provisioned,
-                );
-                sidecar_dir = Some(provisioned.lib_dir);
+            match healer.ensure_ready() {
+                Some(provisioned) => {
+                    crate::machine::local_sidecars::apply_executor_env_refresh(
+                        &mut environment,
+                        &provisioned,
+                    );
+                    sidecar_dir = Some(provisioned.lib_dir);
+                }
+                None => {
+                    // Fail closed: never fall back to a stale cached sidecar directory when
+                    // strict kernel verification/healing failed.
+                    sidecar_dir = None;
+                }
             }
         }
         (environment, sidecar_dir)

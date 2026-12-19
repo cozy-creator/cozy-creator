@@ -476,9 +476,12 @@ build_local() {
     exec 8>"$CARGO_TARGET_DIR/build.lock"
     flock 8
 
-    local profile_flag=() out_subdir=debug
+    local profile_flag=() feature_flag=() out_subdir=debug
     if [[ $profile == release ]]; then
         profile_flag=(--release)
+        if [[ -z "${COZY_KERNEL_PINS_FILE:-}" ]]; then
+            feature_flag=(--features dev-unpinned-kernels)
+        fi
         out_subdir=release
     fi
     local jobs="${COZY_DEV_JOBS:-4}"
@@ -492,7 +495,7 @@ build_local() {
             --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
         export COZY_SECUREFS_REQUIRED=1
     fi
-    cargo build --locked "${profile_flag[@]}" --jobs "$jobs" --package cozy --bin cozy
+    cargo build --locked "${profile_flag[@]}" "${feature_flag[@]}" --jobs "$jobs" --package cozy --bin cozy
     cp "$CARGO_TARGET_DIR/$out_subdir/cozy" "$staging/cozy"
     chmod 0755 "$staging/cozy"
 
@@ -565,7 +568,11 @@ if [ -f scripts/prepare-securefs.py ] && command -v python3 >/dev/null 2>&1; the
         --target "$host_target" --out-dir "$target/vault-helper")
     export COZY_SECUREFS_ARCHIVE COZY_SECUREFS_REQUIRED=1
 fi
-cargo build --locked ${profile_flag:+$profile_flag} --jobs "$jobs" --package cozy --bin cozy
+extra_features=""
+if [ -n "$profile_flag" ] && [ -z "${COZY_KERNEL_PINS_FILE:-}" ]; then
+    extra_features="--features dev-unpinned-kernels"
+fi
+cargo build --locked ${profile_flag:+$profile_flag} ${extra_features:+$extra_features} --jobs "$jobs" --package cozy --bin cozy
 cp "$target/$out_subdir/cozy" "$stage/cozy"
 chmod 0755 "$stage/cozy"
 

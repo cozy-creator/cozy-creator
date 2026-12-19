@@ -1,24 +1,30 @@
-//! Automatic on-demand local GPU sidecar provisioning (`#4429` Phase 2).
+//! Automatic on-demand local GPU sidecar provisioning (`cr-404`, two orthogonal tracks).
 //!
 //! Regular users install one `cozy` binary and run it. When a local GPU is present
-//! (`!rental && !gpus.is_empty()`), this module ensures the native C++/CUDA/Metal sidecars
-//! matching **only this host** are present and verified:
-//! - Linux / Windows NVIDIA: per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{arch}.so` /
-//!   `strassen_kernels_sm{arch}.dll` for the detected local GPU SM arch only),
-//!   `cozy-llama` + `libllama`/`libggml-*`/`libmtmd`, and Windows CUDA redistrib DLLs.
-//! - macOS Apple Silicon: `strassen_kernels_apple.metallib` + `cozy-llama` + Metal llama dylibs.
-//! - CPU-only hosts: zero downloads and zero network traffic.
+//! (`!gpus.is_empty()`), this module provisions native GPU assets matching **only this host**
+//! across two completely independent tracks:
 //!
-//! Security & durability invariants:
-//! - Every `strassen-v*` release verifies `STRASSEN-SHA256SUMS` against
-//!   `STRASSEN-SHA256SUMS.sigstore.jsonl` (pinned to `strassen-publish.yaml`) before downloading.
-//! - Every `strassen-rc-dev` refresh verifies `strassen-rc-dev-manifest.json` against
-//!   `strassen-rc-dev-manifest.json.sigstore.jsonl` (pinned to `strassen-rc-dev.yaml`) before
-//!   downloading.
-//! - Every downloaded archive and per-SM sidecar is SHA-256 verified in a temporary staging
-//!   directory, header/`--version` validated, and atomically swapped with full rollback on error.
-//! - Always fail-open on offline / rate-limit / verification failure: logs a clear actionable
-//!   warning and lets the machine continue booting.
+//! 1. **Kernel Sidecars Track (100% `KERNEL_PINS`-driven):**
+//!    - Linux / Windows NVIDIA: per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{arch}.so` /
+//!      `strassen_kernels_sm{arch}.dll` for the detected local GPU SM arch only).
+//!    - macOS Apple Silicon: universal `strassen_kernels_apple.metallib` (`sm = "apple"`).
+//!    - Pinned by exact compiled-in `(sha256, schema_hash, url)` inside `strassen_kernels::pins`.
+//!      Warm matches (`file_sha256 == pin.sha256` and passing ABI/header probe) perform zero
+//!      network calls. Missing or mismatched blobs fetch directly from `pin.url` (honoring
+//!      `COZY_DOWNLOAD_URL` mirror override if set), verify `actual_sha256 == pin.sha256`,
+//!      validate native/metallib header + `--check-sidecar-abi`, and atomically swap.
+//!    - Manual `--strassen` dev overrides are verified for presence + ABI and never overwritten.
+//!    - Unpinned local `cargo build` binaries (`!KERNEL_PINS_STRICT`) check presence + ABI only
+//!      without hitting GitHub releases, emitting an actionable `cmake --preset sm<SM>` hint.
+//!
+//! 2. **Legacy Runtime Track (`// LEGACY(cr-401)`):**
+//!    - `cozy-llama` + `libllama`/`libggml-*`/`libmtmd` + CUDA/cuDNN redistrib libs, isolated
+//!      inside `provision_legacy_llama_runtime` until `cr-401` deletes `crates/llm`.
+//!    - NEVER touches `libstrassen_kernels_sm*` or `strassen_kernels_apple.metallib`.
+//!
+//! - CPU-only hosts: zero downloads and zero network traffic.
+//! - Always fail-open on offline / rate-limit / verification failure at boot: logs a clear
+//!   actionable warning and lets the machine continue booting.
 
 use std::{
     collections::BTreeMap,
@@ -44,7 +50,10 @@ use super::{
         MANIFEST_ASSET, MANIFEST_ASSET_OLD, MANIFEST_BUNDLES_ASSET, MANIFEST_BUNDLES_ASSET_OLD,
     },
     receipt::Gpu,
-    update::{backup_strassen_targets, swap_strassen_items, Paths, StrassenSwapItem, Updates},
+    update::{
+        backup_strassen_targets, cleanup_strassen_backups, swap_strassen_items, Paths,
+        StrassenSwapItem, Updates,
+    },
 };
 
 /// GitHub Releases list API endpoint used to discover the newest verified `strassen-v*` release.
@@ -64,10 +73,12 @@ const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 pub(crate) use ::api::sidecars::{CompletenessReport, GpuBackend, SidecarDirs};
 use ::api::sidecars::{
     ProvisionOptions, ProvisionOutcome, ProvisionStatus, classify_gpu_capabilities,
-    has_versioned_so_major, sidecar_asset_and_local_name, system_cuda_lib_dirs,
+    has_versioned_so_major, kernel_pin_targets_for_backend, parse_schema_hash_hex,
+    resolve_pin_download_url, sidecar_asset_and_local_name, system_cuda_lib_dirs,
 };
 #[cfg(test)]
 use ::api::sidecars::parse_sm_arch;
+use strassen_kernels::pins::{KernelPinsReport, current_pins_report, is_valid_sha256_hex};
 
 /// Acquires the single cross-process exclusive file lock (`~/.cozy/sidecars/.install.lock`)
 /// serializing all GPU sidecar installs/refreshes across Engine boot, `SidecarHealer`,
@@ -150,7 +161,6 @@ pub(crate) struct ProvisionReport {
     pub(crate) signer: Option<String>,
     pub(crate) installed_items: Vec<String>,
     pub(crate) rc_dev_updated: Vec<String>,
-    pub(crate) unavailable_sm_arches: Vec<String>,
 }
 
 /// Resolved sidecar directory & GPU backend handed to executor environment setup.
@@ -360,24 +370,39 @@ pub(crate) fn runtime_archive_asset(target: &str) -> Option<&'static str> {
 
 /// Checks whether all required native sidecars for `(target, backend)` are already installed.
 ///
-/// The Strassen runtime is always embedded inside `cozy` (`cozy __cozy_runtime`, `cl-1359`), so:
-/// - Standalone `cozy-runtime` / `cozy-runtime.exe` is NEVER required.
-/// - Existing per-SM CUDA sidecars are probed with `check_strassen_sidecar_abi` so stale ABI
-///   sidecars (e.g. missing `cozy_kernels_abi_version`) are flagged for automatic replacement.
-/// - Existing `cozy-llama` binaries are probed with `check_cozy_llama_self_check` (`cr-361`) so
-///   stub or broken binaries are flagged for automatic replacement.
+/// Splits cleanly into two orthogonal checks:
+/// - **Legacy Runtime (`missing_runtime_items`, `// LEGACY(cr-401)`):** `cozy-llama` +
+///   `libllama`/`libggml-*` + CUDA/cuDNN redistrib libs, probed via `check_cozy_llama_self_check`.
+/// - **Kernel Sidecars (`missing_sm_arches`):** per-SM CUDA sidecars (`sm*`) and macOS
+///   `strassen_kernels_apple.metallib` (`apple`), verified against compiled-in `KERNEL_PINS`
+///   SHA-256 (when pinned and `!manual_strassen_override`) + ABI/header probes.
 pub(crate) fn check_completeness(
     dirs: &SidecarDirs,
     target: &str,
     backend: &GpuBackend,
 ) -> CompletenessReport {
+    check_completeness_for_host(dirs, target, backend, false)
+}
+
+pub(crate) fn check_completeness_for_host(
+    dirs: &SidecarDirs,
+    target: &str,
+    backend: &GpuBackend,
+    manual_strassen_override: bool,
+) -> CompletenessReport {
     let require_gpu = matches!(backend, GpuBackend::Cuda(_)) && cuda_devices_visible();
-    check_completeness_with_probes(
+    let pins = current_pins_report();
+    check_completeness_with_pins(
         dirs,
         target,
         backend,
+        &pins,
+        manual_strassen_override,
         super::binary::check_strassen_sidecar_abi,
-        |path, lib_dirs| super::binary::check_cozy_llama_self_check(path, lib_dirs, require_gpu).map(drop),
+        |path, lib_dirs| {
+            super::binary::check_cozy_llama_self_check(path, lib_dirs, require_gpu).map(drop)
+        },
+        super::binary::check_metallib_header,
     )
 }
 
@@ -421,6 +446,37 @@ where
     F: Fn(&Path, &[&Path]) -> Result<(), String>,
     L: Fn(&Path, &[&Path]) -> Result<(), String>,
 {
+    let pins = current_pins_report();
+    check_completeness_with_pins(
+        dirs,
+        target,
+        backend,
+        &pins,
+        false,
+        probe_sidecar_abi,
+        probe_llama,
+        |_| Ok(()),
+    )
+}
+
+/// Full injectable completeness check parameterized by [`KernelPinsReport`],
+/// `manual_strassen_override`, and ABI/llama/metallib probes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_completeness_with_pins<F, L, M>(
+    dirs: &SidecarDirs,
+    target: &str,
+    backend: &GpuBackend,
+    pins: &KernelPinsReport,
+    manual_strassen_override: bool,
+    probe_sidecar_abi: F,
+    probe_llama: L,
+    check_metallib: M,
+) -> CompletenessReport
+where
+    F: Fn(&Path, &[&Path]) -> Result<(), String>,
+    L: Fn(&Path, &[&Path]) -> Result<(), String>,
+    M: Fn(&Path) -> Result<(), String>,
+{
     let bin_dirs = dirs.all_bin_dirs();
     let lib_dirs = dirs.all_lib_dirs();
     let sys_cuda_dirs = if cfg!(test) {
@@ -438,6 +494,8 @@ where
     let mut missing_runtime = Vec::new();
     let mut missing_sm = Vec::new();
 
+    // LEGACY(cr-401): `cozy-llama` + `libllama`/`libggml-*` + CUDA/cuDNN redistrib libs.
+    // Never tracks `libstrassen_kernels_sm*` or `strassen_kernels_apple.metallib`.
     let llama_bin_name = match target {
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
             if !has_any_file(&bin_dirs, &["cozy-llama"]) {
@@ -485,9 +543,6 @@ where
             if !has_any_file(&bin_dirs, &["cozy-llama"]) {
                 missing_runtime.push("cozy-llama".to_owned());
             }
-            if !has_any_file(&lib_dirs, &[STRASSEN_APPLE_METALLIB]) {
-                missing_runtime.push(STRASSEN_APPLE_METALLIB.to_owned());
-            }
             for lib in ["libllama", "libggml"] {
                 if !has_shared_lib_prefix(&lib_dirs, lib, ".dylib") {
                     missing_runtime.push(format!("{lib}.dylib"));
@@ -513,22 +568,64 @@ where
         }
     }
 
-    if let GpuBackend::Cuda(sm_arches) = backend {
-        for sm in sm_arches {
-            if let Some((_, local_name)) = sidecar_asset_and_local_name(target, sm) {
-                match find_existing_file(&lib_dirs, &local_name) {
-                    None => missing_sm.push(sm.clone()),
-                    Some(existing_path) => {
-                        if let Err(why) = probe_sidecar_abi(&existing_path, &lib_dirs) {
+    // Kernel Sidecars Track (CUDA `.so`/`.dll` + macOS `.metallib`), driven by `KERNEL_PINS`.
+    let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash);
+    for sm in kernel_pin_targets_for_backend(target, backend) {
+        let pin = pins.pins.iter().find(|p| p.target == target && p.sm == sm);
+        let local_name = pin
+            .map(|p| p.local_name.clone())
+            .or_else(|| sidecar_asset_and_local_name(target, &sm).map(|(_, local)| local));
+        let Some(local_name) = local_name else {
+            continue;
+        };
+        let is_metal = local_name == STRASSEN_APPLE_METALLIB;
+        match find_existing_file(&lib_dirs, &local_name) {
+            None => missing_sm.push(sm),
+            Some(existing_path) => {
+                if !manual_strassen_override {
+                    let valid_pin = pin.filter(|p| {
+                        is_valid_sha256_hex(&p.sha256)
+                            && expected_schema_hash == Some(p.schema_hash)
+                    });
+                    if let Some(pin) = valid_pin {
+                        let digest_matches = file_sha256(&existing_path)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256));
+                        if !digest_matches {
                             tracing::warn!(
                                 target: crate::config::MACHINE,
                                 sm = %sm,
                                 path = %existing_path.display(),
-                                "installed CUDA kernel sidecar failed ABI check and will be replaced: {why}"
+                                "installed kernel sidecar digest does not match compiled-in pin and will be replaced"
                             );
-                            missing_sm.push(sm.clone());
+                            missing_sm.push(sm);
+                            continue;
                         }
+                    } else if pins.strict {
+                        tracing::warn!(
+                            target: crate::config::MACHINE,
+                            sm = %sm,
+                            path = %existing_path.display(),
+                            "compiled-in strict KERNEL_PINS has no valid pin for required GPU target"
+                        );
+                        missing_sm.push(sm);
+                        continue;
                     }
+                }
+                let probe_res = if is_metal {
+                    check_metallib(&existing_path)
+                } else {
+                    probe_sidecar_abi(&existing_path, &lib_dirs)
+                };
+                if let Err(why) = probe_res {
+                    tracing::warn!(
+                        target: crate::config::MACHINE,
+                        sm = %sm,
+                        path = %existing_path.display(),
+                        "installed kernel sidecar failed verification and will be replaced: {why}"
+                    );
+                    missing_sm.push(sm);
                 }
             }
         }
@@ -825,95 +922,446 @@ fn fetch_with_fallback(
     ))
 }
 
-/// Core testable local GPU sidecar provisioning engine (`cl-1370`):
-/// 1. Checks completeness of installed native sidecars (`check_completeness_with_probes`).
-/// 2. If any required llama/metallib/DLL or per-SM CUDA sidecar is missing (or `force` is true):
-///    - Resolves the verified `strassen-v*` (or `strassen-rc-*`) release (pinned, Hub, or GitHub).
-///    - Fetches & Sigstore-verifies `STRASSEN-SHA256SUMS`.
-///    - Downloads ONLY what is missing (or whose digest changed when `force` is true) into a
-///      temporary staging dir, verifying SHA-256 on every file.
-///    - Validates every staged binary/library header (`cozy-llama --self-check` on `cozy-llama`,
-///      `--check-sidecar-abi` on per-SM CUDA sidecars).
-///    - Atomically commits with backup + rollback on mid-batch error.
-/// 3. If on `ReleaseChannel::RcDev` on `x86_64-unknown-linux-gnu` and `run_rc_dev_refresh` is true:
-///    - Fetches & Sigstore-verifies `strassen-rc-dev-manifest.json` and atomically updates only
-///      changed `cozy-llama` / `libvarena.so` / per-SM sidecars.
+/// **Track 1 — Kernel Sidecars (`cr-404`, 100% `KERNEL_PINS`-driven):**
+/// Provisions precompiled per-SM CUDA kernel sidecars (`libstrassen_kernels_sm*.so` / `.dll`) and
+/// macOS Apple Silicon Metal shader libraries (`strassen_kernels_apple.metallib`) exclusively from
+/// the compiled-in content-addressed `KERNEL_PINS` table:
+/// - If `manual_strassen_override` is active: checks file presence + ABI/header probe and never
+///   overwrites a valid dev hot-swap.
+/// - If `kernel_pin(target, sm)` has a valid 64-hex `sha256` and matching `schema_hash`:
+///   - Warm match (`file_sha256 == pin.sha256` AND passing ABI/header probe) -> **0 network calls**.
+///   - Missing or mismatched -> direct HTTPS GET from `pin.url` (honoring `COZY_DOWNLOAD_URL`
+///     mirror override if set), verify `actual_sha256 == pin.sha256`, `chmod 0755`, verify
+///     native/metallib header + `check_strassen_sidecar_abi`, backup + atomic swap + cleanup.
+/// - Offline / unpinned local `cargo build` (`!pins.strict` or empty `pin.sha256`):
+///   checks file presence + ABI/header probe only (never lists or fetches arbitrary GitHub
+///   releases; emits an actionable hint to build locally via `cmake --preset sm<SM>`).
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(super) fn provision_with<VS, VM, VB>(
+pub(super) fn provision_pinned_kernels_with<PA, CH>(
     target: &str,
     backend: &GpuBackend,
-    channel: &ReleaseChannel,
-    run_rc_dev_refresh: bool,
-    pinned_tag: Option<&str>,
-    hub_software_url: Option<&str>,
-    releases_api_url: &str,
-    release_base_override: Option<&str>,
-    rc_dev_base_url: &str,
+    pins: &KernelPinsReport,
+    manual_strassen_override: bool,
+    download_url_override: Option<&str>,
     allow_http_loopback: bool,
     dirs: &SidecarDirs,
     staging_parent: &Path,
     transport: &dyn Transport,
-    verify_release_sums: VS,
-    verify_rc_dev_manifest: VM,
-    validate_item: VB,
-) -> Result<ProvisionReport, ProvisionError>
-where
-    VS: Fn(&str, &str, &str, &str) -> Result<String, ProvisionError>,
-    VM: Fn(&str, &str, &str) -> Result<String, ProvisionError>,
-    VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
-{
-    provision_with_probes(
-        target,
-        backend,
-        channel,
-        run_rc_dev_refresh,
-        false,
-        pinned_tag,
-        hub_software_url,
-        releases_api_url,
-        release_base_override,
-        rc_dev_base_url,
-        allow_http_loopback,
-        dirs,
-        staging_parent,
-        transport,
-        verify_release_sums,
-        verify_rc_dev_manifest,
-        validate_item,
-        |_, _| Ok(()),
-        |_, _| Ok(()),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(super) fn provision_with_probe<VS, VM, VB, PA>(
-    target: &str,
-    backend: &GpuBackend,
-    channel: &ReleaseChannel,
-    run_rc_dev_refresh: bool,
-    pinned_tag: Option<&str>,
-    hub_software_url: Option<&str>,
-    releases_api_url: &str,
-    release_base_override: Option<&str>,
-    rc_dev_base_url: &str,
-    allow_http_loopback: bool,
-    dirs: &SidecarDirs,
-    staging_parent: &Path,
-    transport: &dyn Transport,
-    verify_release_sums: VS,
-    verify_rc_dev_manifest: VM,
-    validate_item: VB,
     probe_sidecar_abi: PA,
+    check_header: CH,
+) -> Result<Vec<String>, ProvisionError>
+where
+    PA: Fn(&Path, &[&Path]) -> Result<(), String>,
+    CH: Fn(&Path, &str) -> Result<(), String>,
+{
+    let required_sms = kernel_pin_targets_for_backend(target, backend);
+    if required_sms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash).ok_or_else(|| {
+        ProvisionError::new(
+            "kernel_pin_invalid",
+            format!("unparseable compiled-in schema_hash {:?}", pins.schema_hash),
+        )
+    })?;
+    let all_lib_dirs = dirs.all_lib_dirs();
+    let validate_installed = |path: &Path, local_name: &str| -> Result<(), String> {
+        if local_name == STRASSEN_APPLE_METALLIB {
+            check_header(path, local_name)
+        } else {
+            probe_sidecar_abi(path, &all_lib_dirs)
+        }
+    };
+
+    let mut pending_downloads: Vec<&strassen_kernels::pins::OwnedKernelPin> = Vec::new();
+    for sm in &required_sms {
+        let pin = pins.pins.iter().find(|p| p.target == target && p.sm == *sm);
+        let local_name = pin
+            .map(|p| p.local_name.clone())
+            .or_else(|| sidecar_asset_and_local_name(target, sm).map(|(_, local)| local))
+            .ok_or_else(|| {
+                ProvisionError::new(
+                    "unsupported_target",
+                    format!("no kernel sidecar mapping for ({target}, {sm})"),
+                )
+            })?;
+        let existing = find_existing_file(&all_lib_dirs, &local_name);
+
+        if manual_strassen_override {
+            match existing {
+                Some(path) => {
+                    validate_installed(&path, &local_name).map_err(|why| {
+                        ProvisionError::new(
+                            "sidecar_abi_mismatch",
+                            format!(
+                                "manual --strassen override is active, but installed {} failed ABI check ({why}); push a matching sidecar via `cozy machine update --strassen <path>`",
+                                path.display()
+                            ),
+                        )
+                    })?;
+                    continue;
+                }
+                None => {
+                    return Err(ProvisionError::new(
+                        "sidecar_abi_mismatch",
+                        format!(
+                            "manual --strassen override is active, but required kernel sidecar {local_name} is missing"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let valid_pin = pin.filter(|p| {
+            is_valid_sha256_hex(&p.sha256) && p.schema_hash == expected_schema_hash
+        });
+        if let Some(pin) = valid_pin {
+            let is_metal = pin.local_name == STRASSEN_APPLE_METALLIB;
+            if !is_metal && !release::is_exact_cuda_sidecar_filename(&pin.local_name) {
+                return Err(ProvisionError::new(
+                    "strassen_sidecar_protected",
+                    format!("refusing unsafe pinned kernel filename {:?}", pin.local_name),
+                ));
+            }
+            if let Some(ref existing_path) = existing {
+                let sha_ok = file_sha256(existing_path)
+                    .map_err(|e| {
+                        ProvisionError::new(
+                            "local_hash_error",
+                            format!("cannot hash {}: {e}", existing_path.display()),
+                        )
+                    })?
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256));
+                if sha_ok && validate_installed(existing_path, &pin.local_name).is_ok() {
+                    continue;
+                }
+            }
+            pending_downloads.push(pin);
+        } else if pins.strict {
+            return Err(ProvisionError::new(
+                "kernel_pin_invalid",
+                format!(
+                    "compiled-in KERNEL_PINS is missing a valid strict pin for ({target}, {sm}) (schema_hash {})",
+                    pins.schema_hash
+                ),
+            ));
+        } else {
+            // Unpinned local `cargo build`: check file presence + ABI/header only; never hit GitHub.
+            let build_hint = if sm == "apple" {
+                "build strassen_kernels_apple.metallib locally in crates/strassen-kernels, or install a release `cozy` binary".to_owned()
+            } else {
+                format!(
+                    "build locally via `cmake --preset {sm} && cmake --build --preset {sm}` in crates/strassen-kernels, or install a release `cozy` binary"
+                )
+            };
+            match existing {
+                Some(path) => {
+                    validate_installed(&path, &local_name).map_err(|why| {
+                        ProvisionError::new(
+                            "sidecar_abi_mismatch",
+                            format!(
+                                "unpinned local build: {} failed ABI verification ({why}); {build_hint}",
+                                path.display()
+                            ),
+                        )
+                    })?;
+                }
+                None => {
+                    return Err(ProvisionError::new(
+                        "unpinned_kernel_missing",
+                        format!(
+                            "unpinned local build: {local_name} not found in {:?}; {build_hint}",
+                            all_lib_dirs
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if pending_downloads.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let staging_dir = create_staging_dir(staging_parent, "pinned-kernels")?;
+    let _cleanup = StagingCleanup(staging_dir.clone());
+
+    let mut lib_dir_bufs = vec![staging_dir.clone()];
+    for dir in &all_lib_dirs {
+        let p = dir.to_path_buf();
+        if !lib_dir_bufs.contains(&p) {
+            lib_dir_bufs.push(p);
+        }
+    }
+    let probe_lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
+
+    let mut swap_items = Vec::with_capacity(pending_downloads.len());
+    for pin in pending_downloads {
+        let url = resolve_pin_download_url(pin, download_url_override);
+        let loopback_ok = allow_http_loopback
+            && (url.starts_with("http://127.0.0.1:")
+                || url.starts_with("http://127.0.0.1/")
+                || url.starts_with("http://localhost:")
+                || url.starts_with("http://localhost/"));
+        if !(url.starts_with("https://") || loopback_ok) {
+            return Err(ProvisionError::new(
+                "kernel_pin_invalid",
+                format!("pinned kernel {} URL must use https:// (got {url:?})", pin.local_name),
+            ));
+        }
+
+        let staged = staging_dir.join(&pin.local_name);
+        let actual_sha = transport.download_to_file(&url, &staged)?;
+        if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
+            return Err(ProvisionError::new(
+                "sha256_mismatch",
+                format!(
+                    "{}: downloaded sha256 {actual_sha} does not match compiled-in pin {}",
+                    pin.local_name, pin.sha256
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
+                ProvisionError::new("io_error", format!("chmod {}: {e}", staged.display()))
+            })?;
+        }
+        check_header(&staged, &pin.local_name).map_err(|why| {
+            ProvisionError::new("binary_incompatible", format!("{}: {why}", pin.local_name))
+        })?;
+        if pin.local_name != STRASSEN_APPLE_METALLIB {
+            probe_sidecar_abi(&staged, &probe_lib_dirs).map_err(|why| {
+                ProvisionError::new("sidecar_abi_mismatch", format!("{}: {why}", pin.local_name))
+            })?;
+        }
+        swap_items.push(StrassenSwapItem {
+            name: pin.local_name.clone(),
+            kind: StrassenFileKind::Library,
+            staged,
+            symlink_target: None,
+            target: dirs.lib_dir.join(&pin.local_name),
+        });
+    }
+
+    let backups = backup_strassen_targets(&swap_items).map_err(|e| {
+        ProvisionError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
+    })?;
+    swap_strassen_items(&swap_items, &backups).map_err(|e| {
+        ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
+    })?;
+    cleanup_strassen_backups(&backups);
+
+    Ok(swap_items.into_iter().map(|i| i.name).collect())
+}
+
+/// Verifies that every required GPU kernel sidecar on disk in `dirs` satisfies the active
+/// `KERNEL_PINS` contract (exact `sha256` + `schema_hash` when pinned or `pins.strict` and not
+/// under an explicit `manual_strassen_override`, plus native/metallib header and ABI check).
+/// Fails closed with an explicit [`ProvisionError`] if ANY required GPU kernel is missing,
+/// digest-mismatched, or fails verification.
+pub(super) fn verify_pinned_kernels_on_disk_with<PA, CH>(
+    dirs: &SidecarDirs,
+    target: &str,
+    backend: &GpuBackend,
+    pins: &KernelPinsReport,
+    manual_strassen_override: bool,
+    probe_sidecar_abi: PA,
+    check_header: CH,
+) -> Result<(), ProvisionError>
+where
+    PA: Fn(&Path, &[&Path]) -> Result<(), String>,
+    CH: Fn(&Path, &str) -> Result<(), String>,
+{
+    let required_sms = kernel_pin_targets_for_backend(target, backend);
+    if required_sms.is_empty() {
+        return Ok(());
+    }
+    let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash);
+    let lib_dirs = dirs.all_lib_dirs();
+    for sm in required_sms {
+        let pin = pins.pins.iter().find(|p| p.target == target && p.sm == sm);
+        let local_name = pin
+            .map(|p| p.local_name.clone())
+            .or_else(|| sidecar_asset_and_local_name(target, &sm).map(|(_, local)| local))
+            .ok_or_else(|| {
+                ProvisionError::new(
+                    "unsupported_target",
+                    format!("no kernel sidecar mapping for ({target}, {sm})"),
+                )
+            })?;
+        let Some(existing_path) = find_existing_file(&lib_dirs, &local_name) else {
+            return Err(ProvisionError::new(
+                "sidecar_abi_mismatch",
+                format!("required kernel sidecar {local_name} for ({target}, {sm}) is missing"),
+            ));
+        };
+        if !manual_strassen_override {
+            let valid_pin = pin.filter(|p| {
+                is_valid_sha256_hex(&p.sha256) && expected_schema_hash == Some(p.schema_hash)
+            });
+            if let Some(pin) = valid_pin {
+                let actual_sha = file_sha256(&existing_path)
+                    .map_err(|e| {
+                        ProvisionError::new(
+                            "local_hash_error",
+                            format!("cannot hash {}: {e}", existing_path.display()),
+                        )
+                    })?
+                    .unwrap_or_default();
+                if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
+                    return Err(ProvisionError::new(
+                        "sha256_mismatch",
+                        format!(
+                            "refusing to expose {}: installed {} sha256 {actual_sha} does not match compiled-in pin {}",
+                            existing_path.parent().unwrap_or(dirs.lib_dir.as_path()).display(),
+                            local_name,
+                            pin.sha256
+                        ),
+                    ));
+                }
+            } else if pins.strict {
+                return Err(ProvisionError::new(
+                    "kernel_pin_invalid",
+                    format!(
+                        "compiled-in strict KERNEL_PINS has no valid pin for ({target}, {sm}) (schema_hash {})",
+                        pins.schema_hash
+                    ),
+                ));
+            }
+        }
+        check_header(&existing_path, &local_name).map_err(|why| {
+            ProvisionError::new(
+                "binary_incompatible",
+                format!("{}: {why}", existing_path.display()),
+            )
+        })?;
+        if local_name != STRASSEN_APPLE_METALLIB {
+            probe_sidecar_abi(&existing_path, &lib_dirs).map_err(|why| {
+                ProvisionError::new(
+                    "sidecar_abi_mismatch",
+                    format!("{}: {why}", existing_path.display()),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Provisions missing/mismatched pinned GPU kernels and verifies the resulting sidecar directory
+/// fail-closed: returns `Ok((ProvisionedEnv, installed))` ONLY when every required GPU kernel
+/// passes strict digest + header + ABI verification; never returns a directory containing a
+/// digest-mismatched pinned blob on failed replacement.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub(super) fn ensure_boot_pinned_kernels_env_with<PA, CH>(
+    target: &str,
+    target_os: &'static str,
+    backend: &GpuBackend,
+    pins: &KernelPinsReport,
+    manual_strassen_override: bool,
+    download_url_override: Option<&str>,
+    allow_http_loopback: bool,
+    dirs: &SidecarDirs,
+    staging_parent: &Path,
+    transport: &dyn Transport,
+    probe_sidecar_abi: PA,
+    check_header: CH,
+) -> Result<(ProvisionedEnv, Vec<String>), ProvisionError>
+where
+    PA: Fn(&Path, &[&Path]) -> Result<(), String> + Copy,
+    CH: Fn(&Path, &str) -> Result<(), String> + Copy,
+{
+    let installed = if verify_pinned_kernels_on_disk_with(
+        dirs,
+        target,
+        backend,
+        pins,
+        manual_strassen_override,
+        probe_sidecar_abi,
+        check_header,
+    )
+    .is_ok()
+    {
+        Vec::new()
+    } else {
+        provision_pinned_kernels_with(
+            target,
+            backend,
+            pins,
+            manual_strassen_override,
+            download_url_override,
+            allow_http_loopback,
+            dirs,
+            staging_parent,
+            transport,
+            probe_sidecar_abi,
+            check_header,
+        )?
+    };
+    verify_pinned_kernels_on_disk_with(
+        dirs,
+        target,
+        backend,
+        pins,
+        manual_strassen_override,
+        probe_sidecar_abi,
+        check_header,
+    )?;
+    Ok((
+        ProvisionedEnv {
+            lib_dir: resolve_active_lib_dir(dirs, target, backend),
+            backend: backend.clone(),
+            target_os,
+        },
+        installed,
+    ))
+}
+
+/// Validates a staged kernel file header (`check_metallib_header` for `.metallib`, else
+/// `check_native_header`).
+pub(super) fn check_kernel_file_header(path: &Path, name: &str) -> Result<(), String> {
+    if name == STRASSEN_APPLE_METALLIB {
+        super::binary::check_metallib_header(path)
+    } else {
+        super::binary::check_native_header(path)
+    }
+}
+
+/// **Track 2 (`// LEGACY(cr-401)`):** Isolated provisioning engine for `cozy-llama` +
+/// `libllama`/`libggml-*`/`libmtmd` + CUDA/cuDNN redistrib runtime libraries until `cr-401`
+/// deletes `crates/llm`.
+///
+/// Invariant: NEVER touches `libstrassen_kernels_sm*`, `strassen_kernels_sm*`, or
+/// `strassen_kernels_apple.metallib` — those are owned exclusively by Track 1 (`KERNEL_PINS`).
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub(super) fn provision_legacy_llama_runtime_with<VS, VM, VB>(
+    target: &str,
+    backend: &GpuBackend,
+    channel: &ReleaseChannel,
+    run_rc_dev_refresh: bool,
+    pinned_tag: Option<&str>,
+    hub_software_url: Option<&str>,
+    releases_api_url: &str,
+    release_base_override: Option<&str>,
+    rc_dev_base_url: &str,
+    allow_http_loopback: bool,
+    dirs: &SidecarDirs,
+    staging_parent: &Path,
+    transport: &dyn Transport,
+    verify_release_sums: VS,
+    verify_rc_dev_manifest: VM,
+    validate_item: VB,
 ) -> Result<ProvisionReport, ProvisionError>
 where
     VS: Fn(&str, &str, &str, &str) -> Result<String, ProvisionError>,
     VM: Fn(&str, &str, &str) -> Result<String, ProvisionError>,
     VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
-    PA: Fn(&Path, &[&Path]) -> Result<(), String>,
 {
-    provision_with_probes(
+    provision_legacy_llama_runtime(
         target,
         backend,
         channel,
@@ -931,13 +1379,14 @@ where
         verify_release_sums,
         verify_rc_dev_manifest,
         validate_item,
-        probe_sidecar_abi,
         |_, _| Ok(()),
     )
 }
 
+// LEGACY(cr-401): Provisions `cozy-llama` + `libllama`/`libggml-*` + CUDA/cuDNN redistrib libs
+// only. Never downloads, validates, or swaps per-SM CUDA sidecars or `.metallib`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn provision_with_probes<VS, VM, VB, PA, PL>(
+pub(super) fn provision_legacy_llama_runtime<VS, VM, VB, PL>(
     target: &str,
     backend: &GpuBackend,
     channel: &ReleaseChannel,
@@ -955,99 +1404,37 @@ pub(super) fn provision_with_probes<VS, VM, VB, PA, PL>(
     verify_release_sums: VS,
     verify_rc_dev_manifest: VM,
     validate_item: VB,
-    probe_sidecar_abi: PA,
     probe_llama: PL,
 ) -> Result<ProvisionReport, ProvisionError>
 where
     VS: Fn(&str, &str, &str, &str) -> Result<String, ProvisionError>,
     VM: Fn(&str, &str, &str) -> Result<String, ProvisionError>,
     VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
-    PA: Fn(&Path, &[&Path]) -> Result<(), String>,
     PL: Fn(&Path, &[&Path]) -> Result<(), String>,
 {
-    let mut completeness = check_completeness_with_probes(
-        dirs,
-        target,
-        backend,
-        &probe_sidecar_abi,
-        &probe_llama,
-    );
+    let completeness = check_completeness_with_probes(dirs, target, backend, |_, _| Ok(()), &probe_llama);
     let mut report = ProvisionReport {
         release_tag: None,
         signer: None,
         installed_items: Vec::new(),
         rc_dev_updated: Vec::new(),
-        unavailable_sm_arches: Vec::new(),
     };
 
-    // Fast path on `-dev`/`-rc` Linux x86_64 when ONLY per-SM CUDA sidecars are missing/ABI-stale
-    // and no explicit release tag is pinned: try the attested `strassen-rc-dev` manifest first so
-    // an ABI bump published on `strassen-rc-dev` heals immediately without waiting for a new
-    // immutable `strassen-v*` release.
-    let mut rc_dev_sidecar_healed = false;
-    if !force
-        && !completeness.is_complete()
-        && completeness.missing_runtime_items.is_empty()
-        && !completeness.missing_sm_arches.is_empty()
-        && pinned_tag.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && run_rc_dev_refresh
-        && target == "x86_64-unknown-linux-gnu"
-    {
-        if let ReleaseChannel::RcDev { rc_minor } = channel {
-            match sync_rc_dev_local(
-                rc_dev_base_url,
-                target,
-                backend,
-                rc_minor.as_deref(),
-                allow_http_loopback,
-                Some(&completeness.missing_sm_arches),
-                true,
-                dirs,
-                staging_parent,
-                transport,
-                &verify_rc_dev_manifest,
-                &validate_item,
-                &probe_sidecar_abi,
-            ) {
-                Ok(updated) if !updated.is_empty() => {
-                    report.release_tag = Some("strassen-rc-dev".to_owned());
-                    report.installed_items.extend(updated);
-                    completeness = check_completeness_with_probes(
-                        dirs,
-                        target,
-                        backend,
-                        &probe_sidecar_abi,
-                        &probe_llama,
-                    );
-                    rc_dev_sidecar_healed = completeness.is_complete();
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::debug!(
-                        target: crate::config::MACHINE,
-                        "strassen-rc-dev sidecar pre-check skipped (falling back to strassen-v*): {err}"
-                    );
-                }
-            }
-        }
-    }
-
-    // Phase A: Provision missing (or outdated when `force` is true) base llama/metallib/DLL and/or
-    // per-SM CUDA sidecars from a verified `strassen-v*` (or pinned/Hub `strassen-rc-*`) release.
-    if !completeness.is_complete() || force {
+    // Phase A: Provision missing (or outdated when `force` is true) legacy `cozy-llama` +
+    // `libllama`/`libggml-*` + CUDA/cuDNN redistrib libs from a verified `strassen-v*` release.
+    if !completeness.missing_runtime_items.is_empty() || force {
         let is_tag_fallback_error = |err: &ProvisionError| -> bool {
             matches!(
                 err.code,
                 "unattested"
                     | "sums_missing"
                     | "release_not_found"
-                    | "sidecar_abi_mismatch"
                     | "binary_incompatible"
                     | "llama_downgrade_refused"
             )
         };
 
-        let install_tag = |tag: String| -> Result<(String, String, Vec<String>, Vec<String>), ProvisionError> {
+        let install_tag = |tag: String| -> Result<(String, String, Vec<String>), ProvisionError> {
             let base_url = match release_base_override {
                 Some(custom) => format!("{}/{tag}", custom.trim_end_matches('/')),
                 None => release::strassen_dir(&tag)
@@ -1072,16 +1459,9 @@ where
                 target: crate::config::MACHINE,
                 tag = %tag,
                 signer = %signer,
-                "verified Strassen release STRASSEN-SHA256SUMS signature"
+                "verified Strassen release STRASSEN-SHA256SUMS signature for legacy llama runtime"
             );
 
-            let staging_dir = create_staging_dir(staging_parent, "local-sidecars")?;
-            let _cleanup = StagingCleanup(staging_dir.clone());
-            let extract_dir = staging_dir.join("extracted");
-
-            let mut runtime_items: Vec<StrassenSwapItem> = Vec::new();
-            let mut sidecar_items: Vec<StrassenSwapItem> = Vec::new();
-            let mut unavailable_sms: Vec<String> = Vec::new();
             let runtime_stamp = dirs.lib_dir.join(".strassen-runtime.sha256");
             let need_runtime = if !completeness.missing_runtime_items.is_empty() {
                 true
@@ -1100,214 +1480,106 @@ where
                 false
             };
 
-            let mut installed_runtime_sha: Option<String> = None;
-            if need_runtime {
-                let archive_name = runtime_archive_asset(target).ok_or_else(|| {
-                    ProvisionError::new(
-                        "unsupported_target",
-                        format!("no Strassen runtime release archive exists for target {target:?}"),
-                    )
-                })?;
-                let expected_sha = release::parse_sha256sums(&sums, archive_name).ok_or_else(|| {
-                    ProvisionError::new(
-                        "release_not_found",
-                        format!("Strassen release {tag} STRASSEN-SHA256SUMS is missing `{archive_name}`"),
-                    )
-                })?;
-                let archive_url = format!("{base_url}/{archive_name}");
-                let staged_archive = staging_dir.join(archive_name);
-                let actual_sha = transport.download_to_file(&archive_url, &staged_archive)?;
-                if actual_sha != expected_sha {
-                    return Err(ProvisionError::new(
-                        "sha256_mismatch",
-                        format!(
-                            "{archive_name}: downloaded sha256 {actual_sha} does not match STRASSEN-SHA256SUMS {expected_sha}"
-                        ),
-                    ));
-                }
-                let extracted = release::extract_strassen_archive(&staged_archive, &extract_dir, true)
-                    .map_err(|e| ProvisionError::new(e.code, e.message))?;
-                for entry in extracted {
-                    // Multi-call `cozy` embeds `cozy-runtime` behind `__cozy_runtime` (cl-1359)
-                    // and `cozy-llm` alias is retired (cr-361).
-                    if matches!(
-                        entry.name.as_str(),
-                        "cozy-runtime" | "cozy-runtime.exe" | "cozy-llm" | "cozy-llm.exe"
-                    ) {
-                        continue;
-                    }
-                    let target_path = match entry.kind {
-                        StrassenFileKind::Executable => dirs.bin_dir.join(&entry.name),
-                        StrassenFileKind::Library => dirs.lib_dir.join(&entry.name),
-                    };
-                    runtime_items.push(StrassenSwapItem {
-                        name: entry.name,
-                        kind: entry.kind,
-                        staged: entry.path,
-                        symlink_target: entry.symlink_target,
-                        target: target_path,
-                    });
-                }
-                installed_runtime_sha = Some(expected_sha);
+            if !need_runtime {
+                return Ok((tag, signer, Vec::new()));
             }
 
-            let sm_candidates: Vec<String> = if force {
-                match backend {
-                    GpuBackend::Cuda(arches) => arches.clone(),
-                    GpuBackend::Metal => Vec::new(),
-                }
-            } else {
-                completeness.missing_sm_arches.clone()
-            };
-            for sm in &sm_candidates {
-                let Some((remote_asset, local_name)) = sidecar_asset_and_local_name(target, sm) else {
-                    continue;
-                };
-                let Some(expected_sha) = release::parse_sha256sums(&sums, &remote_asset) else {
-                    tracing::warn!(
-                        target: crate::config::MACHINE,
-                        tag = %tag,
-                        sm = %sm,
-                        asset = %remote_asset,
-                        "no prebuilt CUDA kernel sidecar `{remote_asset}` in Strassen release {tag}; skipping {sm}"
-                    );
-                    unavailable_sms.push(sm.clone());
-                    continue;
-                };
-                let target_path = dirs.lib_dir.join(&local_name);
-                if force && !completeness.missing_sm_arches.contains(sm) {
-                    let already_exact = file_sha256(&target_path)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|local_sha| local_sha.eq_ignore_ascii_case(&expected_sha));
-                    if already_exact {
-                        continue;
-                    }
-                }
-                let sidecar_url = format!("{base_url}/{remote_asset}");
-                let staged_sidecar = staging_dir.join(&local_name);
-                let actual_sha = transport.download_to_file(&sidecar_url, &staged_sidecar)?;
-                if actual_sha != expected_sha {
-                    return Err(ProvisionError::new(
-                        "sha256_mismatch",
-                        format!(
-                            "{remote_asset}: downloaded sha256 {actual_sha} does not match STRASSEN-SHA256SUMS {expected_sha}"
-                        ),
-                    ));
-                }
-                #[cfg(unix)]
+            let staging_dir = create_staging_dir(staging_parent, "legacy-llama-runtime")?;
+            let _cleanup = StagingCleanup(staging_dir.clone());
+            let extract_dir = staging_dir.join("extracted");
+
+            let archive_name = runtime_archive_asset(target).ok_or_else(|| {
+                ProvisionError::new(
+                    "unsupported_target",
+                    format!("no Strassen runtime release archive exists for target {target:?}"),
+                )
+            })?;
+            let expected_sha = release::parse_sha256sums(&sums, archive_name).ok_or_else(|| {
+                ProvisionError::new(
+                    "release_not_found",
+                    format!("Strassen release {tag} STRASSEN-SHA256SUMS is missing `{archive_name}`"),
+                )
+            })?;
+            let archive_url = format!("{base_url}/{archive_name}");
+            let staged_archive = staging_dir.join(archive_name);
+            let actual_sha = transport.download_to_file(&archive_url, &staged_archive)?;
+            if actual_sha != expected_sha {
+                return Err(ProvisionError::new(
+                    "sha256_mismatch",
+                    format!(
+                        "{archive_name}: downloaded sha256 {actual_sha} does not match STRASSEN-SHA256SUMS {expected_sha}"
+                    ),
+                ));
+            }
+            let extracted = release::extract_strassen_archive(&staged_archive, &extract_dir, true)
+                .map_err(|e| ProvisionError::new(e.code, e.message))?;
+            let mut runtime_items: Vec<StrassenSwapItem> = Vec::new();
+            for entry in extracted {
+                // Multi-call `cozy` embeds `cozy-runtime` (`cl-1359`), `cozy-llm` is retired (`cr-361`),
+                // and kernel sidecars / `.metallib` are owned exclusively by Track 1 (`cr-404`).
+                if matches!(
+                    entry.name.as_str(),
+                    "cozy-runtime"
+                        | "cozy-runtime.exe"
+                        | "cozy-llm"
+                        | "cozy-llm.exe"
+                        | STRASSEN_APPLE_METALLIB
+                ) || release::is_strassen_sidecar_name(&entry.name)
                 {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    fs::set_permissions(&staged_sidecar, fs::Permissions::from_mode(0o755)).map_err(
-                        |e| {
-                            ProvisionError::new(
-                                "io_error",
-                                format!("chmod {}: {e}", staged_sidecar.display()),
-                            )
-                        },
-                    )?;
+                    continue;
                 }
-                sidecar_items.push(StrassenSwapItem {
-                    name: local_name.clone(),
-                    kind: StrassenFileKind::Library,
-                    staged: staged_sidecar,
-                    symlink_target: None,
+                let target_path = match entry.kind {
+                    StrassenFileKind::Executable => dirs.bin_dir.join(&entry.name),
+                    StrassenFileKind::Library => dirs.lib_dir.join(&entry.name),
+                };
+                runtime_items.push(StrassenSwapItem {
+                    name: entry.name,
+                    kind: entry.kind,
+                    staged: entry.path,
+                    symlink_target: entry.symlink_target,
                     target: target_path,
                 });
             }
 
-            if !runtime_items.is_empty() || !sidecar_items.is_empty() {
-                let mut lib_dir_bufs = Vec::new();
-                if extract_dir.is_dir() {
-                    lib_dir_bufs.push(extract_dir.clone());
-                }
-                lib_dir_bufs.push(staging_dir.clone());
-                for dir in dirs.all_lib_dirs() {
-                    let p = dir.to_path_buf();
-                    if !lib_dir_bufs.contains(&p) {
-                        lib_dir_bufs.push(p);
-                    }
-                }
-                let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
-
-                let mut runtime_err: Option<ProvisionError> = None;
-                for item in &runtime_items {
-                    if item.symlink_target.is_none() {
-                        if let Err(err) = validate_item(item, &lib_dirs) {
-                            runtime_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-
-                let mut valid_sidecars: Vec<StrassenSwapItem> = Vec::with_capacity(sidecar_items.len());
-                let mut sidecar_err: Option<ProvisionError> = None;
-                for item in sidecar_items {
-                    if item.symlink_target.is_none() {
-                        match validate_item(&item, &lib_dirs) {
-                            Ok(()) => valid_sidecars.push(item),
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: crate::config::MACHINE,
-                                    tag = %tag,
-                                    item = %item.name,
-                                    "skipping incompatible CUDA sidecar from Strassen release {tag}: {err}"
-                                );
-                                if sidecar_err.is_none() {
-                                    sidecar_err = Some(err);
-                                }
-                            }
-                        }
-                    } else {
-                        valid_sidecars.push(item);
-                    }
-                }
-
-                let mut swap_items: Vec<StrassenSwapItem> = Vec::new();
-                match runtime_err {
-                    None => swap_items.extend(runtime_items),
-                    Some(err) if !valid_sidecars.is_empty() => {
-                        tracing::warn!(
-                            target: crate::config::MACHINE,
-                            tag = %tag,
-                            "skipping incompatible runtime archive from Strassen release {tag}; installing valid CUDA sidecars only: {err}"
-                        );
-                        installed_runtime_sha = None;
-                    }
-                    Some(err) => return Err(err),
-                }
-                swap_items.extend(valid_sidecars);
-
-                if swap_items.is_empty() {
-                    if let Some(err) = sidecar_err {
-                        return Err(err);
-                    }
-                    return Ok((tag, signer, Vec::new(), unavailable_sms));
-                }
-
-                let backups = backup_strassen_targets(&swap_items).map_err(|e| {
-                    ProvisionError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
-                })?;
-                swap_strassen_items(&swap_items, &backups).map_err(|e| {
-                    ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
-                })?;
-                cleanup_strassen_backups(&swap_items);
-                if let Some(sha) = installed_runtime_sha {
-                    let _ = platform::durable::replace(&runtime_stamp, sha.as_bytes(), 0o644);
-                }
-
-                Ok((
-                    tag,
-                    signer,
-                    swap_items.into_iter().map(|i| i.name).collect(),
-                    unavailable_sms,
-                ))
-            } else {
-                Ok((tag, signer, Vec::new(), unavailable_sms))
+            if runtime_items.is_empty() {
+                return Ok((tag, signer, Vec::new()));
             }
+
+            let mut lib_dir_bufs = Vec::new();
+            if extract_dir.is_dir() {
+                lib_dir_bufs.push(extract_dir.clone());
+            }
+            lib_dir_bufs.push(staging_dir.clone());
+            for dir in dirs.all_lib_dirs() {
+                let p = dir.to_path_buf();
+                if !lib_dir_bufs.contains(&p) {
+                    lib_dir_bufs.push(p);
+                }
+            }
+            let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
+            for item in &runtime_items {
+                if item.symlink_target.is_none() {
+                    validate_item(item, &lib_dirs)?;
+                }
+            }
+
+            let backups = backup_strassen_targets(&runtime_items).map_err(|e| {
+                ProvisionError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
+            })?;
+            swap_strassen_items(&runtime_items, &backups).map_err(|e| {
+                ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
+            })?;
+            cleanup_strassen_backups(&backups);
+            let _ = platform::durable::replace(&runtime_stamp, expected_sha.as_bytes(), 0o644);
+
+            Ok((
+                tag,
+                signer,
+                runtime_items.into_iter().map(|i| i.name).collect(),
+            ))
         };
 
-        let phase_a = (|| -> Result<(String, String, Vec<String>, Vec<String>), ProvisionError> {
+        let phase_a = (|| -> Result<(String, String, Vec<String>), ProvisionError> {
             if let Some(explicit) = pinned_tag.map(str::trim).filter(|s| !s.is_empty()) {
                 let tag = normalize_hub_strassen_tag(explicit).ok_or_else(|| {
                     ProvisionError::new(
@@ -1330,7 +1602,7 @@ where
                                 target: crate::config::MACHINE,
                                 tag = %resolved,
                                 url = %software_url,
-                                "resolved Strassen sidecar release tag from TensorHub /v1/software"
+                                "resolved Strassen release tag from TensorHub /v1/software for legacy llama runtime"
                             );
                             match install_tag(resolved.clone()) {
                                 Ok(ok) => return Ok(ok),
@@ -1338,7 +1610,7 @@ where
                                     tracing::warn!(
                                         target: crate::config::MACHINE,
                                         tag = %resolved,
-                                        "Strassen release {resolved} from TensorHub could not be used ({err}); checking GitHub releases for a newer verified release"
+                                        "Strassen release {resolved} from TensorHub could not be used ({err}); checking GitHub releases"
                                     );
                                     tried_hub_tag = Some(resolved);
                                     first_err = Some(err);
@@ -1401,88 +1673,35 @@ where
                     "no verified Strassen release could be installed",
                 )
             }))
-        })();
+        })()?;
 
-        match phase_a {
-            Ok((tag, signer, items, unavailable_sms)) => {
-                report.release_tag = Some(tag);
-                report.signer = Some(signer);
-                report.installed_items.extend(items);
-                report.unavailable_sm_arches.extend(unavailable_sms);
-            }
-            Err(err)
-                if is_tag_fallback_error(&err)
-                    && !completeness.missing_sm_arches.is_empty()
-                    && pinned_tag.map(str::trim).filter(|s| !s.is_empty()).is_none()
-                    && target == "x86_64-unknown-linux-gnu" =>
-            {
-                // The latest `strassen-v*` release failed attestation/ABI/compatibility checks.
-                // Fall back to attested `strassen-rc-dev` in `sidecars_only` mode (never touching
-                // manually hot-swapped `cozy-llama`) when running on an RcDev channel.
-                if let ReleaseChannel::RcDev { rc_minor } = channel {
-                    let healed = sync_rc_dev_local(
-                        rc_dev_base_url,
-                        target,
-                        backend,
-                        rc_minor.as_deref(),
-                        allow_http_loopback,
-                        Some(&completeness.missing_sm_arches),
-                        true,
-                        dirs,
-                        staging_parent,
-                        transport,
-                        &verify_rc_dev_manifest,
-                        &validate_item,
-                        &probe_sidecar_abi,
-                    )?;
-                    if healed.is_empty() {
-                        return Err(err);
-                    }
-                    report.release_tag = Some("strassen-rc-dev".to_owned());
-                    report.installed_items.extend(healed);
-                    rc_dev_sidecar_healed = true;
-                } else {
-                    return Err(err);
-                }
-            }
-            Err(err) => return Err(err),
-        }
+        let (tag, signer, items) = phase_a;
+        report.release_tag = Some(tag);
+        report.signer = Some(signer);
+        report.installed_items.extend(items);
     }
 
-    // Phase B: On `-dev`/`-rc` Linux x86_64 builds (when enabled and not overridden by a manual
-    // `--strassen` hot-swap), also check moving `strassen-rc-dev` manifest for newer verified
-    // `cozy-llama` / `libvarena.so` / per-SM sidecars.
+    // Phase B (`// LEGACY(cr-401)`): On `-dev`/`-rc` Linux x86_64 builds (when enabled and not
+    // overridden by a manual `--strassen` hot-swap), check moving `strassen-rc-dev` manifest for
+    // newer verified `cozy-llama` / `libvarena.so` ONLY (never kernel sidecars).
     if run_rc_dev_refresh {
         if let ReleaseChannel::RcDev { rc_minor } = channel {
             if target == "x86_64-unknown-linux-gnu" {
                 match sync_rc_dev_local(
                     rc_dev_base_url,
                     target,
-                    backend,
                     rc_minor.as_deref(),
                     allow_http_loopback,
-                    None,
-                    false,
                     dirs,
                     staging_parent,
                     transport,
                     &verify_rc_dev_manifest,
                     &validate_item,
-                    &probe_sidecar_abi,
                 ) {
                     Ok(updated) => {
-                        if rc_dev_sidecar_healed {
-                            report.rc_dev_updated = updated
-                                .into_iter()
-                                .filter(|name| !report.installed_items.contains(name))
-                                .collect();
-                        } else {
-                            report.rc_dev_updated = updated;
-                        }
+                        report.rc_dev_updated = updated;
                     }
                     Err(err) => {
-                        // If Phase A already installed base sidecars (or they were already present),
-                        // a transient RC-dev manifest failure stays non-fatal.
                         tracing::warn!(
                             target: crate::config::MACHINE,
                             "local strassen-rc-dev refresh skipped: {err}"
@@ -1496,26 +1715,23 @@ where
     Ok(report)
 }
 
+// LEGACY(cr-401): Refreshes only `cozy-llama` / `libvarena.so` from `strassen-rc-dev`; never
+// touches per-SM CUDA sidecars or `.metallib`.
 #[allow(clippy::too_many_arguments)]
-fn sync_rc_dev_local<VM, VB, PA>(
+fn sync_rc_dev_local<VM, VB>(
     base_url: &str,
     expected_target: &str,
-    backend: &GpuBackend,
     expected_rc_minor: Option<&str>,
     allow_http_loopback: bool,
-    only_sm_arches: Option<&[String]>,
-    sidecars_only: bool,
     dirs: &SidecarDirs,
     staging_parent: &Path,
     transport: &dyn Transport,
     verify_rc_dev_manifest: &VM,
     validate_item: &VB,
-    probe_sidecar_abi: &PA,
 ) -> Result<Vec<String>, ProvisionError>
 where
     VM: Fn(&str, &str, &str) -> Result<String, ProvisionError>,
     VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
-    PA: Fn(&Path, &[&Path]) -> Result<(), String>,
 {
     let (_manifest_url, manifest_text) =
         fetch_with_fallback(transport, base_url, MANIFEST_ASSET, MANIFEST_ASSET_OLD)?;
@@ -1529,7 +1745,7 @@ where
     tracing::debug!(
         target: crate::config::MACHINE,
         signer = %signer,
-        "verified strassen-rc-dev manifest for local GPU host"
+        "verified strassen-rc-dev manifest for legacy llama runtime"
     );
 
     let pinned_prefix = base_url.trim_end_matches('/').to_owned();
@@ -1542,46 +1758,12 @@ where
     )
     .map_err(|e| ProvisionError::new(e.code, e.message))?;
 
-    let allowed_sidecars: Vec<String> = match only_sm_arches {
-        Some(arches) => arches
-            .iter()
-            .filter_map(|sm| sidecar_asset_and_local_name(expected_target, sm).map(|(_, local)| local))
-            .collect(),
-        None => match backend {
-            GpuBackend::Cuda(arches) => arches
-                .iter()
-                .filter_map(|sm| {
-                    sidecar_asset_and_local_name(expected_target, sm).map(|(_, local)| local)
-                })
-                .collect(),
-            GpuBackend::Metal => Vec::new(),
-        },
-    };
-    let all_lib_dirs = dirs.all_lib_dirs();
-
     let mut pending = Vec::new();
     for (name, entry) in &manifest.binaries {
-        if matches!(
-            name.as_str(),
-            "cozy-runtime" | "cozy-runtime.exe" | "cozy-llm" | "cozy-llm.exe"
-        ) {
-            continue;
-        }
-        let is_sidecar = super::rc_autoupdate::is_allowed_linux_cuda_sidecar(name);
-        if sidecars_only && !is_sidecar {
-            continue;
-        }
-        let kind = if is_sidecar {
-            if !allowed_sidecars.iter().any(|allowed| allowed == name) {
-                continue;
-            }
-            StrassenFileKind::Library
-        } else {
-            match name.as_str() {
-                "cozy-llama" => StrassenFileKind::Executable,
-                "libvarena.so" => StrassenFileKind::Library,
-                _ => continue,
-            }
+        let kind = match name.as_str() {
+            "cozy-llama" => StrassenFileKind::Executable,
+            "libvarena.so" => StrassenFileKind::Library,
+            _ => continue,
         };
         let dest = match kind {
             StrassenFileKind::Executable => {
@@ -1598,17 +1780,7 @@ where
                 if !dirs.lib_dir.join(name).is_file()
                     && dirs.extra_lib_dirs.iter().any(|d| d.join(name).is_file())
                 {
-                    // For per-SM sidecars, if the read-only system copy fails ABI check, DO NOT
-                    // skip — install the ABI-compatible sidecar into writable `dirs.lib_dir`!
-                    let shadowed_ok = if is_sidecar {
-                        find_existing_file(&all_lib_dirs, name)
-                            .is_some_and(|p| probe_sidecar_abi(&p, &all_lib_dirs).is_ok())
-                    } else {
-                        true
-                    };
-                    if shadowed_ok {
-                        continue;
-                    }
+                    continue;
                 }
                 dirs.lib_dir.join(name)
             }
@@ -1617,10 +1789,7 @@ where
             ProvisionError::new("local_hash_error", format!("cannot hash {}: {e}", dest.display()))
         })?;
         if local_sha.as_deref() == Some(entry.sha256.as_str()) {
-            let abi_ok = !is_sidecar || probe_sidecar_abi(&dest, &all_lib_dirs).is_ok();
-            if abi_ok {
-                continue;
-            }
+            continue;
         }
         pending.push((name.clone(), kind, dest, entry.url.clone(), entry.sha256.clone()));
     }
@@ -1722,18 +1891,9 @@ where
     swap_strassen_items(&valid_items, &backups).map_err(|e| {
         ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
-    cleanup_strassen_backups(&valid_items);
+    cleanup_strassen_backups(&backups);
 
     Ok(valid_items.into_iter().map(|i| i.name).collect())
-}
-
-/// Removes `.<name>-previous` backups left beside targets after an atomic swap has succeeded so
-/// repeated refreshes do not accumulate stale multi-megabyte hidden binaries in `~/.cozy/bin`.
-fn cleanup_strassen_backups(items: &[StrassenSwapItem]) {
-    for item in items {
-        let prev = item.target.with_file_name(format!(".{}-previous", item.name));
-        let _ = fs::remove_file(&prev);
-    }
 }
 
 /// Production validator for staged Strassen executables, shared libraries, per-SM sidecars, and `.metallib`.
@@ -1793,7 +1953,18 @@ fn validate_staged_item(
 /// `/usr/local/bin`, `/opt/homebrew/bin`, `Program Files`). Dedicated writable pod/custom prefixes
 /// keep `paths.strassen_bin_dir()` / `paths.strassen_lib_dir()`.
 pub(super) fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
-    let sidecars_dir = home.sidecars_versioned(env!("CARGO_PKG_VERSION"));
+    resolve_dirs_for_version(paths, home, env!("CARGO_PKG_VERSION"))
+}
+
+/// Like [`resolve_dirs`], targeting `version` (stripping `+...` build metadata) so engine
+/// upgrades stage pinned kernels directly into the candidate binary's versioned sidecar directory.
+pub(super) fn resolve_dirs_for_version(
+    paths: &Paths,
+    home: &Home,
+    version: &str,
+) -> io::Result<SidecarDirs> {
+    let pkg_version = version.split('+').next().unwrap_or(version);
+    let sidecars_dir = home.sidecars_versioned(pkg_version);
     let legacy_user_bin = home.root().join("bin");
     let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);
     let primary_bin = paths.strassen_bin_dir();
@@ -1932,6 +2103,7 @@ pub(crate) fn ensure_on_boot(
     hub_origin: Option<&str>,
     dev: bool,
     rental: bool,
+    allow_unpinned_kernels: bool,
 ) -> Option<ProvisionedEnv> {
     let backend = detect_gpu_backend(gpus, std::env::consts::OS)?;
     let dirs = match resolve_dirs(paths, home) {
@@ -1945,6 +2117,9 @@ pub(crate) fn ensure_on_boot(
         }
     };
 
+    let manual_override = updates.has_manual_strassen_override() || allow_unpinned_kernels;
+    let pins = current_pins_report();
+
     let _lock = match acquire_sidecars_lock(home) {
         Ok(lock) => lock,
         Err(err) => {
@@ -1952,6 +2127,21 @@ pub(crate) fn ensure_on_boot(
                 target: crate::config::MACHINE,
                 "GPU sidecar provisioning skipped (could not acquire sidecars lock): {err}"
             );
+            if let Err(verify_err) = verify_pinned_kernels_on_disk_with(
+                &dirs,
+                release::TARGET,
+                &backend,
+                &pins,
+                manual_override,
+                super::binary::check_strassen_sidecar_abi,
+                check_kernel_file_header,
+            ) {
+                tracing::error!(
+                    target: crate::config::MACHINE,
+                    "failing closed on GPU sidecars after lock failure: {verify_err}"
+                );
+                return None;
+            }
             let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
             return Some(ProvisionedEnv {
                 lib_dir,
@@ -1962,7 +2152,6 @@ pub(crate) fn ensure_on_boot(
     };
 
     let channel = select_release_channel(::api::VERSION, dev);
-    let manual_override = updates.has_manual_strassen_override();
     let allow_rc_dev = matches!(channel, ReleaseChannel::RcDev { .. })
         && release::TARGET == "x86_64-unknown-linux-gnu"
         && !manual_override;
@@ -1976,17 +2165,19 @@ pub(crate) fn ensure_on_boot(
     let pinned_tag: Option<String> = None;
     let rc_dev_base = release::strassen_rc_dev_dir();
     let staging_parent = paths.update("local-sidecars");
+    let download_url_override = ::api::env::environment()
+        .get("COZY_DOWNLOAD_URL")
+        .map(String::as_str);
 
-    let initial = check_completeness(&dirs, release::TARGET, &backend);
+    let initial = check_completeness_for_host(&dirs, release::TARGET, &backend, manual_override);
     if initial.is_complete() {
         // Warm boot: never block `serve` or Calcifer's `InProcessHost::boot_local` on GitHub.
-        // On non-rental `-dev`/`-rc` Linux x86_64 hosts, run Phase B refresh asynchronously in
-        // the background (rentals already synced synchronously in `rc_autoupdate::sync_strassen_on_boot`).
+        // LEGACY(cr-401): on non-rental `-dev`/`-rc` Linux x86_64 hosts, run `cozy-llama`-only
+        // background refresh (rentals already synced synchronously in `rc_autoupdate::sync_strassen_on_boot`).
         if !rental && allow_rc_dev {
             let rc_minor = channel.preferred_minor().map(str::to_owned);
             let bg_dirs = dirs.clone();
             let bg_home = home.clone();
-            let bg_backend = backend.clone();
             let bg_updates = Arc::clone(updates);
             let bg_runtime = runtime.clone();
             runtime.spawn_blocking(move || {
@@ -1999,10 +2190,7 @@ pub(crate) fn ensure_on_boot(
                 match sync_rc_dev_local(
                     &rc_dev_base,
                     release::TARGET,
-                    &bg_backend,
                     rc_minor.as_deref(),
-                    false,
-                    None,
                     false,
                     &bg_dirs,
                     &staging_parent,
@@ -2012,13 +2200,12 @@ pub(crate) fn ensure_on_boot(
                             .map_err(|e| ProvisionError::new(e.code, e.message))
                     },
                     &validate_staged_item,
-                    &super::binary::check_strassen_sidecar_abi,
                 ) {
                     Ok(updated) if !updated.is_empty() => {
                         bg_updates.invalidate_strassen_sha256();
                         tracing::info!(
                             target: crate::config::MACHINE,
-                            "refreshed local GPU binaries from strassen-rc-dev [{}]",
+                            "refreshed legacy llama binaries from strassen-rc-dev [{}]",
                             updated.join(", ")
                         );
                     }
@@ -2045,80 +2232,147 @@ pub(crate) fn ensure_on_boot(
         rental,
         missing_runtime = ?initial.missing_runtime_items,
         missing_sm = ?initial.missing_sm_arches,
-        "provisioning missing or ABI-incompatible GPU sidecars on demand"
+        "provisioning missing or incompatible GPU sidecars on demand"
     );
 
     let transport = HttpTransport {
         runtime: runtime.clone(),
     };
-    let hub_software_url = hub_origin
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|origin| format!("{}/v1/software", origin.trim_end_matches('/')));
-    let require_gpu = matches!(backend, GpuBackend::Cuda(_)) && cuda_devices_visible();
+    let mut swapped_any = false;
+    let mut kernel_provision_err: Option<ProvisionError> = None;
 
-    match provision_with_probes(
-        release::TARGET,
-        &backend,
-        &channel,
-        allow_rc_dev,
-        false,
-        pinned_tag.as_deref(),
-        hub_software_url.as_deref(),
-        RELEASES_API_URL,
-        None,
-        &rc_dev_base,
-        false,
-        &dirs,
-        &staging_parent,
-        &transport,
-        |tag, sums, bundles_url, lines| {
-            release::strassen_sums(tag, sums, bundles_url, lines)
-                .map_err(|e| ProvisionError::new(e.code, e.message))
-        },
-        |manifest, bundles_url, lines| {
-            release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
-                .map_err(|e| ProvisionError::new(e.code, e.message))
-        },
-        validate_staged_item,
-        super::binary::check_strassen_sidecar_abi,
-        |path, lib_dirs| super::binary::check_cozy_llama_self_check(path, lib_dirs, require_gpu).map(drop),
-    ) {
-        Ok(report) => {
-            if !report.installed_items.is_empty() || !report.rc_dev_updated.is_empty() {
-                updates.invalidate_strassen_sha256();
-            }
-            if !report.installed_items.is_empty() {
+    // Track 1: Kernel Sidecars (CUDA `.so`/`.dll` + macOS `.metallib`), 100% `KERNEL_PINS`-driven.
+    if !initial.missing_sm_arches.is_empty() {
+        match provision_pinned_kernels_with(
+            release::TARGET,
+            &backend,
+            &pins,
+            manual_override,
+            download_url_override,
+            false,
+            &dirs,
+            &staging_parent,
+            &transport,
+            super::binary::check_strassen_sidecar_abi,
+            check_kernel_file_header,
+        ) {
+            Ok(installed) if !installed.is_empty() => {
+                swapped_any = true;
                 tracing::info!(
                     target: crate::config::MACHINE,
-                    tag = report.release_tag.as_deref().unwrap_or("unknown"),
-                    bin_dir = %dirs.bin_dir.display(),
                     lib_dir = %dirs.lib_dir.display(),
-                    "provisioned GPU sidecars [{}]",
-                    report.installed_items.join(", ")
+                    kernel_input_hash = %pins.kernel_input_hash,
+                    "provisioned pinned GPU kernel sidecars [{}]",
+                    installed.join(", ")
                 );
             }
-            if !report.rc_dev_updated.is_empty() {
-                tracing::info!(
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(
                     target: crate::config::MACHINE,
-                    "refreshed GPU binaries from strassen-rc-dev [{}]",
-                    report.rc_dev_updated.join(", ")
+                    "pinned GPU kernel sidecar provisioning failed: {err}"
                 );
+                kernel_provision_err = Some(err);
             }
-            if !report.unavailable_sm_arches.is_empty() {
+        }
+    }
+
+    // Track 2 (`// LEGACY(cr-401)`): `cozy-llama` + `libllama`/`libggml-*` + CUDA/cuDNN redistrib libs.
+    if !initial.missing_runtime_items.is_empty() {
+        let hub_software_url = hub_origin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|origin| format!("{}/v1/software", origin.trim_end_matches('/')));
+        let require_gpu = matches!(backend, GpuBackend::Cuda(_)) && cuda_devices_visible();
+
+        match provision_legacy_llama_runtime(
+            release::TARGET,
+            &backend,
+            &channel,
+            allow_rc_dev,
+            false,
+            pinned_tag.as_deref(),
+            hub_software_url.as_deref(),
+            RELEASES_API_URL,
+            None,
+            &rc_dev_base,
+            false,
+            &dirs,
+            &staging_parent,
+            &transport,
+            |tag, sums, bundles_url, lines| {
+                release::strassen_sums(tag, sums, bundles_url, lines)
+                    .map_err(|e| ProvisionError::new(e.code, e.message))
+            },
+            |manifest, bundles_url, lines| {
+                release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
+                    .map_err(|e| ProvisionError::new(e.code, e.message))
+            },
+            validate_staged_item,
+            |path, lib_dirs| {
+                super::binary::check_cozy_llama_self_check(path, lib_dirs, require_gpu).map(drop)
+            },
+        ) {
+            Ok(report) => {
+                if !report.installed_items.is_empty() || !report.rc_dev_updated.is_empty() {
+                    swapped_any = true;
+                }
+                if !report.installed_items.is_empty() {
+                    tracing::info!(
+                        target: crate::config::MACHINE,
+                        tag = report.release_tag.as_deref().unwrap_or("unknown"),
+                        bin_dir = %dirs.bin_dir.display(),
+                        lib_dir = %dirs.lib_dir.display(),
+                        "provisioned legacy llama runtime sidecars [{}]",
+                        report.installed_items.join(", ")
+                    );
+                }
+                if !report.rc_dev_updated.is_empty() {
+                    tracing::info!(
+                        target: crate::config::MACHINE,
+                        "refreshed legacy llama binaries from strassen-rc-dev [{}]",
+                        report.rc_dev_updated.join(", ")
+                    );
+                }
+            }
+            Err(err) => {
                 tracing::warn!(
                     target: crate::config::MACHINE,
-                    "no prebuilt CUDA kernel sidecar published for GPU arch(es) [{}]",
-                    report.unavailable_sm_arches.join(", ")
+                    "legacy llama runtime provisioning skipped (offline or unavailable): {err}"
                 );
             }
         }
-        Err(err) => {
-            tracing::warn!(
-                target: crate::config::MACHINE,
-                "GPU sidecar provisioning skipped (offline or unavailable): {err}"
-            );
-        }
+    }
+
+    if swapped_any {
+        updates.invalidate_strassen_sha256();
+    }
+
+    // Fail closed: NEVER return a sidecar directory containing a missing, digest-mismatched,
+    // or unverified pinned kernel sidecar when replacement failed.
+    if let Some(err) = kernel_provision_err {
+        tracing::error!(
+            target: crate::config::MACHINE,
+            "refusing to expose unverified GPU sidecar directory {}: {err}",
+            dirs.lib_dir.display()
+        );
+        return None;
+    }
+    if let Err(err) = verify_pinned_kernels_on_disk_with(
+        &dirs,
+        release::TARGET,
+        &backend,
+        &pins,
+        manual_override,
+        super::binary::check_strassen_sidecar_abi,
+        check_kernel_file_header,
+    ) {
+        tracing::error!(
+            target: crate::config::MACHINE,
+            "refusing to expose unverified GPU sidecar directory {}: {err}",
+            dirs.lib_dir.display()
+        );
+        return None;
     }
 
     let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
@@ -2245,9 +2499,30 @@ fn provision_local_blocking(
     let rc_dev_base = release::strassen_rc_dev_dir();
     let staging_parent = home.tmp_dir();
     let transport = HttpTransport { runtime };
-    let require_gpu = matches!(backend, GpuBackend::Cuda(_)) && cuda_devices_visible();
+    let download_url_override = ::api::env::environment()
+        .get("COZY_DOWNLOAD_URL")
+        .map(String::as_str);
 
-    let report = provision_with_probes(
+    // Track 1: Kernel Sidecars (100% `KERNEL_PINS`-driven).
+    let pins = current_pins_report();
+    let kernel_installed = provision_pinned_kernels_with(
+        release::TARGET,
+        &backend,
+        &pins,
+        false,
+        download_url_override,
+        false,
+        &dirs,
+        &staging_parent,
+        &transport,
+        super::binary::check_strassen_sidecar_abi,
+        check_kernel_file_header,
+    )
+    .map_err(provision_error_to_api)?;
+
+    // Track 2 (`// LEGACY(cr-401)`): `cozy-llama` + `libllama`/`libggml-*` + CUDA/cuDNN redistrib libs.
+    let require_gpu = matches!(backend, GpuBackend::Cuda(_)) && cuda_devices_visible();
+    let report = provision_legacy_llama_runtime(
         release::TARGET,
         &backend,
         &channel,
@@ -2271,12 +2546,14 @@ fn provision_local_blocking(
                 .map_err(|e| ProvisionError::new(e.code, e.message))
         },
         validate_staged_item,
-        super::binary::check_strassen_sidecar_abi,
-        |path, lib_dirs| super::binary::check_cozy_llama_self_check(path, lib_dirs, require_gpu).map(drop),
+        |path, lib_dirs| {
+            super::binary::check_cozy_llama_self_check(path, lib_dirs, require_gpu).map(drop)
+        },
     )
     .map_err(provision_error_to_api)?;
 
-    let mut installed_items = report.installed_items;
+    let mut installed_items = kernel_installed;
+    installed_items.extend(report.installed_items);
     installed_items.extend(report.rc_dev_updated);
     let status = if installed_items.is_empty() {
         ProvisionStatus::UpToDate
@@ -2290,7 +2567,7 @@ fn provision_local_blocking(
         bin_dir: Some(dirs.bin_dir),
         lib_dir: Some(dirs.lib_dir),
         installed_items,
-        unavailable_sm_arches: report.unavailable_sm_arches,
+        unavailable_sm_arches: Vec::new(),
         unsupported_sm_arches: probe.unsupported_sm_arches,
         signer: report.signer,
         note: None,
@@ -2301,12 +2578,13 @@ fn provision_error_to_api(err: ProvisionError) -> ::api::error::Error {
     use ::api::error::{Error, Kind};
     let kind = match err.code {
         "invalid_release_tag" => Kind::Usage,
-        "release_not_found" | "sums_missing" => Kind::NotFound,
+        "release_not_found" | "sums_missing" | "unpinned_kernel_missing" => Kind::NotFound,
         "unattested"
         | "sha256_mismatch"
         | "binary_incompatible"
         | "llama_downgrade_refused"
         | "sidecar_abi_mismatch"
+        | "kernel_pin_invalid"
         | "strassen_sidecar_protected"
         | "strassen_file_refused" => Kind::Validation,
         "io_error" | "swap_backup_failed" | "swap_failed" | "local_hash_error" => Kind::Internal,
@@ -2367,6 +2645,7 @@ pub(crate) struct SidecarHealer {
     hub_origin: Option<String>,
     dev: bool,
     rental: bool,
+    allow_unpinned_kernels: bool,
     state: Mutex<HealerState>,
 }
 
@@ -2381,6 +2660,7 @@ impl SidecarHealer {
         hub_origin: Option<String>,
         dev: bool,
         rental: bool,
+        allow_unpinned_kernels: bool,
     ) -> Option<Self> {
         let backend = detect_gpu_backend(&gpus, std::env::consts::OS)?;
         Some(Self {
@@ -2393,6 +2673,7 @@ impl SidecarHealer {
             hub_origin,
             dev,
             rental,
+            allow_unpinned_kernels,
             state: Mutex::new(HealerState::default()),
         })
     }
@@ -2446,7 +2727,11 @@ impl SidecarHealer {
         }
 
         // Fast check without network if completeness + ABI probe already pass.
-        if check_completeness(&dirs, release::TARGET, &self.backend).is_complete() {
+        let manual_override =
+            self.updates.has_manual_strassen_override() || self.allow_unpinned_kernels;
+        if check_completeness_for_host(&dirs, release::TARGET, &self.backend, manual_override)
+            .is_complete()
+        {
             if let Some(stamps) = collect_sidecar_stamps(&dirs, release::TARGET, &self.backend) {
                 guard.verified_stamps = stamps;
             }
@@ -2470,8 +2755,15 @@ impl SidecarHealer {
             self.hub_origin.as_deref(),
             self.dev,
             self.rental,
+            self.allow_unpinned_kernels,
         );
-        let healed = if check_completeness(&dirs, release::TARGET, &self.backend).is_complete() {
+        let post = check_completeness_for_host(
+            &dirs,
+            release::TARGET,
+            &self.backend,
+            manual_override,
+        );
+        let healed = if post.is_complete() {
             if let Some(stamps) = collect_sidecar_stamps(&dirs, release::TARGET, &self.backend) {
                 guard.verified_stamps = stamps;
             }
@@ -2482,8 +2774,15 @@ impl SidecarHealer {
             guard.last_failed = Some(Instant::now());
             false
         };
-        guard.last_env = env.clone();
-        (env, healed)
+        let safe_env = if post.missing_sm_arches.is_empty() {
+            env
+        } else {
+            // Fail closed: never return or cache a sidecar directory containing a missing,
+            // digest-mismatched, or ABI-mismatched kernel sidecar.
+            None
+        };
+        guard.last_env = safe_env.clone();
+        (safe_env, healed)
     }
 }
 
@@ -2838,10 +3137,13 @@ mod tests {
         let mac_r0 = check_completeness_with(&mac_dirs, "aarch64-apple-darwin", &GpuBackend::Metal);
         assert!(!mac_r0.is_complete());
         assert!(!mac_r0.missing_runtime_items.contains(&"cozy-runtime".to_owned()));
-        assert!(mac_r0
+        assert!(!mac_r0
             .missing_runtime_items
             .contains(&STRASSEN_APPLE_METALLIB.to_owned()));
-        assert!(mac_r0.missing_sm_arches.is_empty());
+        assert_eq!(mac_r0.missing_sm_arches, vec!["apple".to_owned()]);
+        assert!(mac_r0
+            .missing_summary("aarch64-apple-darwin")
+            .contains(&STRASSEN_APPLE_METALLIB.to_owned()));
         fs::write(mac_tmp.path().join("cozy-llama"), b"bin").unwrap();
         fs::write(mac_tmp.path().join(STRASSEN_APPLE_METALLIB), b"MTLB").unwrap();
         fs::write(mac_tmp.path().join("libllama.0.dylib"), b"dylib").unwrap();
@@ -2911,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_install_provisions_only_matching_sm_and_rolls_back_on_sha256_mismatch() {
+    fn legacy_llama_runtime_installs_only_llama_libs_never_touches_kernel_sidecars() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         let lib_dir = tmp.path().join("lib");
@@ -2929,7 +3231,6 @@ mod tests {
         let backend = GpuBackend::Cuda(vec!["sm89".into()]);
         let channel = select_release_channel("0.29.0", false);
 
-        // Build a valid runtime archive containing cozy-runtime + cozy-llama + libvarena + llama shared libs.
         let archive_bytes = make_zip(&[
             ("strassen-runtime/cozy-runtime", b"new-cozy-runtime"),
             ("strassen-runtime/cozy-llama", b"new-cozy-llama"),
@@ -2941,10 +3242,9 @@ mod tests {
             ("strassen-runtime/libcublas.so.13", b"new-libcublas"),
             ("strassen-runtime/libcublasLt.so.13", b"new-libcublasLt"),
             ("strassen-runtime/libcudnn.so.9", b"new-libcudnn"),
+            ("strassen-runtime/strassen_kernels_apple.metallib", b"MTLB-ignored"),
         ]);
-        let sm89_bytes = b"verified-sm89-sidecar-bytes".to_vec();
         let archive_sha = sha256_bytes(&archive_bytes);
-        let sm89_sha = sha256_bytes(&sm89_bytes);
 
         let tag = "strassen-v0.29.14";
         let base_override = "https://example.test/releases/download";
@@ -2958,13 +3258,13 @@ mod tests {
         ])
         .to_string();
 
-        // 1. SHA-256 mismatch on per-SM sidecar MUST refuse before modifying bin_dir or lib_dir!
+        // 1. SHA-256 mismatch on runtime archive MUST refuse before modifying bin_dir or lib_dir!
         fs::write(lib_dir.join("libvarena.so"), b"existing-varena").unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"pinned-sm89-untouched").unwrap();
         let bad_transport = MockTransport::new();
         bad_transport.set_text(RELEASES_API_URL, Ok(Some(releases_json.clone())));
         let bad_sums = format!(
-            "{archive_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n\
-             {bad_sha}  libstrassen_kernels_sm89-linux-x86_64.so\n",
+            "{bad_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n",
             bad_sha = "f".repeat(64)
         );
         bad_transport.set_text(format!("{tag_base}/STRASSEN-SHA256SUMS"), Ok(Some(bad_sums)));
@@ -2976,12 +3276,8 @@ mod tests {
             format!("{tag_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
             archive_bytes.clone(),
         );
-        bad_transport.set_blob(
-            format!("{tag_base}/libstrassen_kernels_sm89-linux-x86_64.so"),
-            sm89_bytes.clone(),
-        );
 
-        let err = provision_with(
+        let err = provision_legacy_llama_runtime_with(
             target,
             &backend,
             &channel,
@@ -3001,19 +3297,16 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "sha256_mismatch");
-        // Original libvarena.so untouched; neither cozy-llama nor sm89 sidecar installed.
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), b"existing-varena");
         assert!(!bin_dir.join("cozy-llama").exists());
-        assert!(!lib_dir.join("libstrassen_kernels_sm89.so").exists());
 
-        // 2. Valid SHA-256 + signature installs runtime + ONLY sm89 sidecar atomically (skipping standalone cozy-runtime).
+        // 2. Valid SHA-256 installs legacy llama runtime only — never touches sm89 or metallib!
         let ok_transport = MockTransport::new();
         ok_transport.set_text(RELEASES_API_URL, Ok(Some(releases_json)));
         let good_sums = format!(
             "{archive_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n\
-             {sm89_sha}  libstrassen_kernels_sm89-linux-x86_64.so\n\
-             {other_sha}  libstrassen_kernels_sm120-linux-x86_64.so\n",
-            other_sha = "1".repeat(64)
+             {sm89_sha}  libstrassen_kernels_sm89-linux-x86_64.so\n",
+            sm89_sha = "1".repeat(64)
         );
         ok_transport.set_text(format!("{tag_base}/STRASSEN-SHA256SUMS"), Ok(Some(good_sums)));
         ok_transport.set_text(
@@ -3024,12 +3317,8 @@ mod tests {
             format!("{tag_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
             archive_bytes,
         );
-        ok_transport.set_blob(
-            format!("{tag_base}/libstrassen_kernels_sm89-linux-x86_64.so"),
-            sm89_bytes.clone(),
-        );
 
-        let report = provision_with(
+        let report = provision_legacy_llama_runtime_with(
             target,
             &backend,
             &channel,
@@ -3049,27 +3338,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.release_tag.as_deref(), Some(tag));
-        assert!(report
-            .installed_items
-            .contains(&"libstrassen_kernels_sm89.so".to_owned()));
         assert!(!bin_dir.join("cozy-runtime").exists());
+        assert!(!lib_dir.join(STRASSEN_APPLE_METALLIB).exists());
         assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), b"new-cozy-llama");
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), b"new-libvarena");
         assert_eq!(
             fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_bytes
+            b"pinned-sm89-untouched"
         );
-        // Temporary `.*-previous` backup files are cleaned up after successful swap.
-        assert!(!lib_dir.join(".libvarena.so-previous").exists());
-        // Never fetched sm120 (not present on this RTX 4070 host).
         assert!(ok_transport
             .downloads()
             .iter()
-            .all(|u| !u.contains("sm120")));
+            .all(|u| !u.contains("libstrassen_kernels_")));
 
-        // 3. Second boot on Stable channel is now complete -> ZERO network calls!
+        // 3. Second boot is now complete -> ZERO network calls!
         let second_transport = MockTransport::new();
-        let report2 = provision_with(
+        let report2 = provision_legacy_llama_runtime_with(
             target,
             &backend,
             &channel,
@@ -3283,7 +3567,7 @@ mod tests {
 
         // When `run_rc_dev_refresh` is false (manual `--strassen` override active), zero requests!
         let skipped_transport = MockTransport::new();
-        let skipped = provision_with(
+        let skipped = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &backend,
             &channel,
@@ -3306,7 +3590,7 @@ mod tests {
         assert!(skipped_transport.text_requests().is_empty());
         assert!(skipped_transport.downloads().is_empty());
 
-        let report = provision_with(
+        let report = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &backend,
             &channel,
@@ -3358,28 +3642,26 @@ mod tests {
             extra_bin_dirs: vec![],
             extra_lib_dirs: vec![],
         };
-        let sm89_bytes = b"not-an-elf-header".to_vec();
-        let sm89_sha = sha256_bytes(&sm89_bytes);
+        let archive_bytes = make_zip(&[
+            ("strassen-runtime/cozy-llama", b"not-an-elf-header"),
+            ("strassen-runtime/libllama.so", b"llama"),
+            ("strassen-runtime/libggml.so", b"ggml"),
+            ("strassen-runtime/libggml-cuda.so", b"ggml-cuda"),
+            ("strassen-runtime/libcudart.so.13", b"cudart"),
+            ("strassen-runtime/libcublas.so.13", b"cublas"),
+            ("strassen-runtime/libcublasLt.so.13", b"cublasLt"),
+            ("strassen-runtime/libcudnn.so.9", b"cudnn"),
+        ]);
+        let archive_sha = sha256_bytes(&archive_bytes);
         let tag = "strassen-v0.29.14";
         let base_override = "https://example.test/releases/download";
         let tag_base = format!("{base_override}/{tag}");
-
-        // Runtime already complete; only sm89 sidecar missing.
-        fs::write(bin_dir.join("cozy-runtime"), b"runtime").unwrap();
-        fs::write(bin_dir.join("cozy-llama"), b"llama").unwrap();
-        fs::write(lib_dir.join("libllama.so"), b"llama").unwrap();
-        fs::write(lib_dir.join("libggml.so"), b"ggml").unwrap();
-        fs::write(lib_dir.join("libggml-cuda.so"), b"ggml-cuda").unwrap();
-        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
-        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
 
         let transport = MockTransport::new();
         transport.set_text(
             format!("{tag_base}/STRASSEN-SHA256SUMS"),
             Ok(Some(format!(
-                "{sm89_sha}  libstrassen_kernels_sm89-linux-x86_64.so\n"
+                "{archive_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n"
             ))),
         );
         transport.set_text(
@@ -3387,11 +3669,11 @@ mod tests {
             Ok(Some("{\"bundle\":true}\n".into())),
         );
         transport.set_blob(
-            format!("{tag_base}/libstrassen_kernels_sm89-linux-x86_64.so"),
-            sm89_bytes,
+            format!("{tag_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
+            archive_bytes,
         );
 
-        let err = provision_with(
+        let err = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &GpuBackend::Cuda(vec!["sm89".into()]),
             &select_release_channel("0.29.0", false),
@@ -3416,7 +3698,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "binary_incompatible");
-        assert!(!lib_dir.join("libstrassen_kernels_sm89.so").exists());
+        assert!(!bin_dir.join("cozy-llama").exists());
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), b"keep-me");
         // Staging subdir was cleaned up by StagingCleanup drop guard.
         let leftover: Vec<_> = fs::read_dir(&staging_parent)
@@ -3601,7 +3883,7 @@ mod tests {
             newer_varena.clone(),
         );
 
-        let report = provision_with(
+        let report = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &sm89,
             &select_release_channel("0.29.0-dev+g12345678", false),
@@ -3637,7 +3919,8 @@ mod tests {
         assert_eq!(report.rc_dev_updated, vec!["libvarena.so".to_owned()]);
         assert!(
             check_completeness_with(&cold_dirs, "x86_64-unknown-linux-gnu", &sm89)
-                .is_complete()
+                .missing_runtime_items
+                .is_empty()
         );
     }
 
@@ -3669,25 +3952,24 @@ mod tests {
         let staging_parent = tmp.path().join("staging");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&lib_dir).unwrap();
-        // Base runtime already installed; only sm120 sidecar missing.
-        fs::write(bin_dir.join("cozy-llama"), b"llama").unwrap();
-        fs::write(lib_dir.join("libvarena.so"), b"varena").unwrap();
-        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
-        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
-        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
-        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
-        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
 
         let dirs = SidecarDirs {
-            bin_dir,
+            bin_dir: bin_dir.clone(),
             lib_dir: lib_dir.clone(),
             extra_bin_dirs: vec![],
             extra_lib_dirs: vec![],
         };
-        let sm120_bytes = b"verified-sm120-v010".to_vec();
-        let sm120_sha = sha256_bytes(&sm120_bytes);
+        let archive_bytes = make_zip(&[
+            ("strassen-runtime/cozy-llama", b"verified-llama-v010"),
+            ("strassen-runtime/libllama.so", b"llama"),
+            ("strassen-runtime/libggml.so", b"ggml"),
+            ("strassen-runtime/libggml-cuda.so", b"ggml-cuda"),
+            ("strassen-runtime/libcudart.so.13", b"cudart"),
+            ("strassen-runtime/libcublas.so.13", b"cublas"),
+            ("strassen-runtime/libcublasLt.so.13", b"cublasLt"),
+            ("strassen-runtime/libcudnn.so.9", b"cudnn"),
+        ]);
+        let archive_sha = sha256_bytes(&archive_bytes);
         let base_override = "https://example.test/releases/download";
         let hub_url = "https://tensorhub.test/v1/software";
 
@@ -3702,7 +3984,7 @@ mod tests {
         transport.set_text(
             format!("{tag_base}/STRASSEN-SHA256SUMS"),
             Ok(Some(format!(
-                "{sm120_sha}  libstrassen_kernels_sm120-linux-x86_64.so\n"
+                "{archive_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n"
             ))),
         );
         transport.set_text(
@@ -3710,11 +3992,11 @@ mod tests {
             Ok(Some("{\"bundle\":true}\n".into())),
         );
         transport.set_blob(
-            format!("{tag_base}/libstrassen_kernels_sm120-linux-x86_64.so"),
-            sm120_bytes.clone(),
+            format!("{tag_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
+            archive_bytes.clone(),
         );
 
-        let report = provision_with(
+        let report = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &GpuBackend::Cuda(vec!["sm120".into()]),
             &select_release_channel("0.1.0", false),
@@ -3735,11 +4017,11 @@ mod tests {
         .unwrap();
         assert_eq!(report.release_tag.as_deref(), Some("strassen-v0.1.0"));
         assert!(transport.text_requests().iter().all(|u| u != RELEASES_API_URL));
-        assert_eq!(fs::read(lib_dir.join("libstrassen_kernels_sm120.so")).unwrap(), sm120_bytes);
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), b"verified-llama-v010");
 
         // 2. When Hub `/v1/software` is offline, falls back cleanly to GitHub Releases API
         //    and selects `strassen-rc-0.29.0` on RcDev channel.
-        fs::remove_file(lib_dir.join("libstrassen_kernels_sm120.so")).unwrap();
+        fs::remove_file(bin_dir.join("cozy-llama")).unwrap();
         let fallback_transport = MockTransport::new();
         fallback_transport.set_text(
             hub_url,
@@ -3763,7 +4045,7 @@ mod tests {
         fallback_transport.set_text(
             format!("{rc_tag_base}/STRASSEN-SHA256SUMS"),
             Ok(Some(format!(
-                "{sm120_sha}  libstrassen_kernels_sm120-linux-x86_64.so\n"
+                "{archive_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n"
             ))),
         );
         fallback_transport.set_text(
@@ -3771,11 +4053,11 @@ mod tests {
             Ok(Some("{\"bundle\":true}\n".into())),
         );
         fallback_transport.set_blob(
-            format!("{rc_tag_base}/libstrassen_kernels_sm120-linux-x86_64.so"),
-            sm120_bytes.clone(),
+            format!("{rc_tag_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
+            archive_bytes,
         );
 
-        let rc_report = provision_with(
+        let rc_report = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &GpuBackend::Cuda(vec!["sm120".into()]),
             &select_release_channel("0.29.0-dev+g12345678", false),
@@ -3795,7 +4077,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rc_report.release_tag.as_deref(), Some("strassen-rc-0.29.0"));
-        assert_eq!(fs::read(lib_dir.join("libstrassen_kernels_sm120.so")).unwrap(), sm120_bytes);
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), b"verified-llama-v010");
     }
 
     #[test]
@@ -3823,7 +4105,7 @@ mod tests {
             Err(ProvisionError::new("network_error", "offline")),
         );
 
-        let err = provision_with(
+        let err = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &GpuBackend::Cuda(vec!["sm89".into()]),
             &select_release_channel("0.1.0", false),
@@ -3848,238 +4130,249 @@ mod tests {
     }
 
     #[test]
-    fn abi_probe_failure_marks_existing_sidecar_incomplete_and_self_heals() {
+    fn pinned_kernels_warm_match_fetch_mirror_manual_override_and_unpinned_local_build() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         let lib_dir = tmp.path().join("lib");
         let staging_parent = tmp.path().join("staging");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&lib_dir).unwrap();
-
-        let old_sm90 = b"stale-abi-v0-sm90".to_vec();
-        let new_sm90 = b"verified-abi-v1-sm90".to_vec();
-        fs::write(bin_dir.join("cozy-llama"), b"llama").unwrap();
-        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
-        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
-        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
-        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
-        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
-        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &old_sm90).unwrap();
-
         let dirs = SidecarDirs {
             bin_dir,
             lib_dir: lib_dir.clone(),
             extra_bin_dirs: vec![],
             extra_lib_dirs: vec![],
         };
-        let backend = GpuBackend::Cuda(vec!["sm90".into()]);
-        let probe = |path: &Path, _libs: &[&Path]| -> Result<(), String> {
-            let bytes = fs::read(path).map_err(|e| e.to_string())?;
-            if bytes == new_sm90 {
-                Ok(())
-            } else {
-                Err("missing required cozy_kernels_abi_version export (expected v1)".into())
-            }
+
+        let schema_hash: u64 = 0x1122_3344_5566_7788;
+        let sm90_bytes = b"verified-pinned-sm90-kernel".to_vec();
+        let sm90_sha = sha256_bytes(&sm90_bytes);
+        let pin_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-deadbeef1234/libstrassen_kernels_sm90-deadbeef1234.so";
+        let strict_pins = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "deadbeef1234".into(),
+            strict: true,
+            pins: vec![strassen_kernels::pins::OwnedKernelPin {
+                target: "x86_64-unknown-linux-gnu".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                sm: "sm90".into(),
+                local_name: "libstrassen_kernels_sm90.so".into(),
+                asset_name: "libstrassen_kernels_sm90-deadbeef1234.so".into(),
+                sha256: sm90_sha.clone(),
+                schema_hash,
+                kernel_input_hash: "deadbeef1234".into(),
+                url: pin_url.into(),
+            }],
         };
+        let backend = GpuBackend::Cuda(vec!["sm90".into()]);
 
-        // Existing ABI-v0 sidecar on disk is flagged incomplete even though file exists.
-        let initial = check_completeness_with_probe(
-            &dirs,
+        // 1. Tampered bytes from pin URL refused with `sha256_mismatch` before touching disk.
+        let bad_transport = MockTransport::new();
+        bad_transport.set_blob(pin_url, b"tampered-kernel".to_vec());
+        let err = provision_pinned_kernels_with(
             "x86_64-unknown-linux-gnu",
             &backend,
-            probe,
-        );
-        assert!(initial.missing_runtime_items.is_empty());
-        assert_eq!(initial.missing_sm_arches, vec!["sm90".to_owned()]);
-
-        let tag = "strassen-v0.29.16";
-        let base_override = "https://example.test/releases/download";
-        let tag_base = format!("{base_override}/{tag}");
-        let transport = MockTransport::new();
-        transport.set_text(
-            format!("{tag_base}/STRASSEN-SHA256SUMS"),
-            Ok(Some(format!(
-                "{}  libstrassen_kernels_sm90-linux-x86_64.so\n",
-                sha256_bytes(&new_sm90)
-            ))),
-        );
-        transport.set_text(
-            format!("{tag_base}/STRASSEN-SHA256SUMS.sigstore.jsonl"),
-            Ok(Some("{\"bundle\":true}\n".into())),
-        );
-        transport.set_blob(
-            format!("{tag_base}/libstrassen_kernels_sm90-linux-x86_64.so"),
-            new_sm90.clone(),
-        );
-
-        let report = provision_with_probe(
-            "x86_64-unknown-linux-gnu",
-            &backend,
-            &select_release_channel("0.29.0", false),
+            &strict_pins,
             false,
-            Some(tag),
             None,
-            RELEASES_API_URL,
-            Some(base_override),
-            "https://example.test/rc-dev",
             false,
             &dirs,
             &staging_parent,
-            &transport,
-            |_, _, _, _| Ok("verified".into()),
-            |_, _, _| Ok("unused".into()),
+            &bad_transport,
             |_, _| Ok(()),
-            probe,
+            |_, _| Ok(()),
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(err.code, "sha256_mismatch");
+        assert!(!lib_dir.join("libstrassen_kernels_sm90.so").exists());
 
-        assert_eq!(report.installed_items, vec!["libstrassen_kernels_sm90.so".to_owned()]);
-        assert_eq!(fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(), new_sm90);
-        assert!(check_completeness_with_probe(
-            &dirs,
+        // 2. Cold fetch honors COZY_DOWNLOAD_URL mirror override, verifies sha256 + header + ABI, swaps atomically.
+        let mirror_url = "https://mirror.internal/dl/libstrassen_kernels_sm90-deadbeef1234.so";
+        let ok_transport = MockTransport::new();
+        ok_transport.set_blob(mirror_url, sm90_bytes.clone());
+        let installed = provision_pinned_kernels_with(
             "x86_64-unknown-linux-gnu",
             &backend,
-            probe
+            &strict_pins,
+            false,
+            Some("https://mirror.internal/dl/"),
+            false,
+            &dirs,
+            &staging_parent,
+            &ok_transport,
+            |p, _| {
+                if fs::read(p).unwrap() == sm90_bytes {
+                    Ok(())
+                } else {
+                    Err("bad abi".into())
+                }
+            },
+            |_, _| Ok(()),
         )
-        .is_complete());
-    }
+        .unwrap();
+        assert_eq!(installed, vec!["libstrassen_kernels_sm90.so"]);
+        assert_eq!(ok_transport.downloads(), vec![mirror_url]);
+        assert!(ok_transport.text_requests().is_empty());
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            sm90_bytes
+        );
 
-    #[test]
-    fn sidecar_abi_mismatch_in_release_falls_back_to_rc_dev_without_touching_manual_override() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        let lib_dir = tmp.path().join("lib");
-        let staging_parent = tmp.path().join("staging");
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&lib_dir).unwrap();
+        // 3. Warm match (`file_sha256 == pin.sha256` + passing ABI) -> 0 network calls!
+        let warm_transport = MockTransport::new();
+        let warm = provision_pinned_kernels_with(
+            "x86_64-unknown-linux-gnu",
+            &backend,
+            &strict_pins,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &warm_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(warm.is_empty());
+        assert!(warm_transport.downloads().is_empty());
+        assert!(warm_transport.text_requests().is_empty());
 
-        let custom_llama = b"manual-hotswapped-cozy-llama".to_vec();
-        let old_sm90 = b"stale-abi-v0-sm90".to_vec();
-        let new_sm90 = b"fresh-rc-dev-abi-v1-sm90".to_vec();
-        fs::write(bin_dir.join("cozy-llama"), &custom_llama).unwrap();
-        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
-        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
-        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
-        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
-        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
-        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &old_sm90).unwrap();
+        // 4. `manual_strassen_override` preserves a valid dev `.so` even when digest differs from pin!
+        let dev_so = b"dev-hotswap-sm90-custom-kernel".to_vec();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &dev_so).unwrap();
+        let manual_transport = MockTransport::new();
+        let kept = provision_pinned_kernels_with(
+            "x86_64-unknown-linux-gnu",
+            &backend,
+            &strict_pins,
+            true,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &manual_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(kept.is_empty());
+        assert!(manual_transport.downloads().is_empty());
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            dev_so
+        );
 
-        let dirs = SidecarDirs {
-            bin_dir: bin_dir.clone(),
-            lib_dir: lib_dir.clone(),
+        // 5. Unpinned local `cargo build` (`strict = false`, empty `sha256`) never hits network
+        //    and emits an actionable `cmake --preset sm90` hint when missing!
+        let unpinned = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: String::new(),
+            strict: false,
+            pins: vec![strassen_kernels::pins::OwnedKernelPin {
+                target: "x86_64-unknown-linux-gnu".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                sm: "sm90".into(),
+                local_name: "libstrassen_kernels_sm90.so".into(),
+                asset_name: String::new(),
+                sha256: String::new(),
+                schema_hash,
+                kernel_input_hash: String::new(),
+                url: String::new(),
+            }],
+        };
+        let unpinned_transport = MockTransport::new();
+        // Existing valid local .so succeeds offline.
+        assert!(provision_pinned_kernels_with(
+            "x86_64-unknown-linux-gnu",
+            &backend,
+            &unpinned,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &unpinned_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap()
+        .is_empty());
+        // Missing local .so emits `cmake --preset sm90` hint with zero network calls.
+        fs::remove_file(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap();
+        let err = provision_pinned_kernels_with(
+            "x86_64-unknown-linux-gnu",
+            &backend,
+            &unpinned,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &unpinned_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unpinned_kernel_missing");
+        assert!(err.message.contains("cmake --preset sm90"));
+        assert!(unpinned_transport.downloads().is_empty());
+        assert!(unpinned_transport.text_requests().is_empty());
+
+        // 6. macOS Apple Silicon `.metallib` pinned provisioning (`sm = "apple"`).
+        let mac_tmp = tempfile::tempdir().unwrap();
+        let mac_dirs = SidecarDirs {
+            bin_dir: mac_tmp.path().to_path_buf(),
+            lib_dir: mac_tmp.path().to_path_buf(),
             extra_bin_dirs: vec![],
             extra_lib_dirs: vec![],
         };
-        let backend = GpuBackend::Cuda(vec!["sm90".into()]);
-        let tag = "strassen-v0.29.15";
-        let base_override = "https://example.test/releases/download";
-        let tag_base = format!("{base_override}/{tag}");
-        let rc_base = "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev";
-        let releases_json = serde_json::json!([
-            {
-                "tag_name": tag,
-                "draft": false,
-                "assets": [{ "name": "STRASSEN-SHA256SUMS" }]
-            }
-        ])
-        .to_string();
-
-        let transport = MockTransport::new();
-        transport.set_text(RELEASES_API_URL, Ok(Some(releases_json)));
-        transport.set_text(
-            format!("{tag_base}/STRASSEN-SHA256SUMS"),
-            Ok(Some(format!(
-                "{}  libstrassen_kernels_sm90-linux-x86_64.so\n",
-                sha256_bytes(&old_sm90)
-            ))),
-        );
-        transport.set_text(
-            format!("{tag_base}/STRASSEN-SHA256SUMS.sigstore.jsonl"),
-            Ok(Some("{\"bundle\":true}\n".into())),
-        );
-        transport.set_blob(
-            format!("{tag_base}/libstrassen_kernels_sm90-linux-x86_64.so"),
-            old_sm90.clone(),
-        );
-        let rc_manifest = serde_json::json!({
-            "schema_version": 1,
-            "channel": "strassen-rc-dev",
-            "rc_branch": "rc/0.29.0",
-            "commit": "abcdef1234567890abcdef1234567890abcdef12",
-            "target": "x86_64-unknown-linux-gnu",
-            "binaries": {
-                "cozy-llama": {
-                    "sha256": sha256_bytes(b"different-rc-dev-llama"),
-                    "url": format!("{rc_base}/cozy-llama-abcdef12-linux-x86_64"),
-                    "kind": "executable"
-                },
-                "libstrassen_kernels_sm90.so": {
-                    "sha256": sha256_bytes(&new_sm90),
-                    "url": format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
-                    "kind": "library"
-                }
-            }
-        })
-        .to_string();
-        transport.set_text(format!("{rc_base}/{MANIFEST_ASSET}"), Ok(Some(rc_manifest)));
-        transport.set_text(
-            format!("{rc_base}/{MANIFEST_BUNDLES_ASSET}"),
-            Ok(Some("{\"bundle\":true}\n".into())),
-        );
-        transport.set_blob(
-            format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
-            new_sm90.clone(),
-        );
-
-        let probe = |path: &Path, _libs: &[&Path]| -> Result<(), String> {
-            let bytes = fs::read(path).map_err(|e| e.to_string())?;
-            if bytes == new_sm90 {
-                Ok(())
-            } else {
-                Err("missing required cozy_kernels_abi_version export".into())
-            }
+        let metallib_bytes = b"MTLB-pinned-apple-metal-kernels".to_vec();
+        let metallib_sha = sha256_bytes(&metallib_bytes);
+        let mac_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-deadbeef1234/strassen_kernels_apple-deadbeef1234.metallib";
+        let mac_pins = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "deadbeef1234".into(),
+            strict: true,
+            pins: vec![strassen_kernels::pins::OwnedKernelPin {
+                target: "aarch64-apple-darwin".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                sm: "apple".into(),
+                local_name: STRASSEN_APPLE_METALLIB.into(),
+                asset_name: "strassen_kernels_apple-deadbeef1234.metallib".into(),
+                sha256: metallib_sha,
+                schema_hash,
+                kernel_input_hash: "deadbeef1234".into(),
+                url: mac_url.into(),
+            }],
         };
-        let validate = |item: &StrassenSwapItem, libs: &[&Path]| -> Result<(), ProvisionError> {
-            if release::is_strassen_sidecar_name(&item.name) {
-                probe(&item.staged, libs)
-                    .map_err(|why| ProvisionError::new("sidecar_abi_mismatch", why))
-            } else {
-                Ok(())
-            }
-        };
-
-        // Even with `run_rc_dev_refresh = false` (manual `--strassen` override active), ABI
-        // mismatch in `strassen-v*` heals ONLY the sm90 sidecar from `strassen-rc-dev` while
-        // preserving the manually hot-swapped `cozy-llama` untouched!
-        let report = provision_with_probe(
-            "x86_64-unknown-linux-gnu",
-            &backend,
-            &select_release_channel("0.29.0-dev+g12345678", false),
+        let mac_transport = MockTransport::new();
+        mac_transport.set_blob(mac_url, metallib_bytes.clone());
+        let mac_installed = provision_pinned_kernels_with(
+            "aarch64-apple-darwin",
+            &GpuBackend::Metal,
+            &mac_pins,
             false,
             None,
-            None,
-            RELEASES_API_URL,
-            Some(base_override),
-            rc_base,
             false,
-            &dirs,
+            &mac_dirs,
             &staging_parent,
-            &transport,
-            |_, _, _, _| Ok("verified".into()),
-            |_, _, _| Ok("verified-rc-dev".into()),
-            validate,
-            probe,
+            &mac_transport,
+            |_, _| panic!("CUDA ABI probe must not run for macOS .metallib"),
+            check_kernel_file_header,
         )
         .unwrap();
-
-        assert_eq!(report.release_tag.as_deref(), Some("strassen-rc-dev"));
-        assert_eq!(report.installed_items, vec!["libstrassen_kernels_sm90.so".to_owned()]);
-        assert_eq!(fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(), new_sm90);
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), custom_llama);
+        assert_eq!(mac_installed, vec![STRASSEN_APPLE_METALLIB]);
+        assert_eq!(
+            fs::read(mac_tmp.path().join(STRASSEN_APPLE_METALLIB)).unwrap(),
+            metallib_bytes
+        );
     }
 
     #[test]
@@ -4242,7 +4535,7 @@ mod tests {
             new_sm89.clone(),
         );
 
-        let report = provision_with_probes(
+        let report = provision_legacy_llama_runtime(
             "x86_64-unknown-linux-gnu",
             &sm89,
             &select_release_channel("0.29.0", false),
@@ -4261,15 +4554,15 @@ mod tests {
             |_, _, _| Ok("unused".into()),
             |_, _| Ok(()),
             |_, _| Ok(()),
-            |_, _| Ok(()),
         )
         .unwrap();
         assert_eq!(report.release_tag.as_deref(), Some(tag));
         assert_eq!(report.signer.as_deref(), Some("sigstore-signer"));
         assert!(report.installed_items.contains(&"cozy-llama".to_owned()));
-        assert!(report.installed_items.contains(&"libstrassen_kernels_sm89.so".to_owned()));
+        assert!(!report.installed_items.contains(&"libstrassen_kernels_sm89.so".to_owned()));
         assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), b"new-llama");
-        assert_eq!(fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(), new_sm89);
+        // Legacy llama track NEVER overwrites pinned CUDA sidecars.
+        assert_eq!(fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(), b"old-sm89");
 
         // Second forced run against same tag downloads ZERO blobs (digest stamps match).
         let second_transport = MockTransport::new();
@@ -4281,7 +4574,7 @@ mod tests {
             format!("{tag_base}/STRASSEN-SHA256SUMS.sigstore.jsonl"),
             Ok(Some("{\"bundle\":true}\n".into())),
         );
-        let report2 = provision_with_probes(
+        let report2 = provision_legacy_llama_runtime(
             "x86_64-unknown-linux-gnu",
             &sm89,
             &select_release_channel("0.29.0", false),
@@ -4300,7 +4593,6 @@ mod tests {
             |_, _, _| Ok("unused".into()),
             |_, _| Ok(()),
             |_, _| Ok(()),
-            |_, _| Ok(()),
         )
         .unwrap();
         assert!(report2.installed_items.is_empty());
@@ -4315,22 +4607,23 @@ mod tests {
         let staging_parent = tmp.path().join("staging");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&lib_dir).unwrap();
-        fs::write(bin_dir.join("cozy-llama"), b"llama").unwrap();
-        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
-        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
-        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
-        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
-        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
 
         let dirs = SidecarDirs {
-            bin_dir,
+            bin_dir: bin_dir.clone(),
             lib_dir: lib_dir.clone(),
             extra_bin_dirs: vec![],
             extra_lib_dirs: vec![],
         };
-        let sm90_v16 = b"verified-sm90-v02916".to_vec();
+        let archive_v16 = make_zip(&[
+            ("strassen-runtime/cozy-llama", b"verified-llama-v02916"),
+            ("strassen-runtime/libllama.so", b"llama"),
+            ("strassen-runtime/libggml.so", b"ggml"),
+            ("strassen-runtime/libggml-cuda.so", b"ggml-cuda"),
+            ("strassen-runtime/libcudart.so.13", b"cudart"),
+            ("strassen-runtime/libcublas.so.13", b"cublas"),
+            ("strassen-runtime/libcublasLt.so.13", b"cublasLt"),
+            ("strassen-runtime/libcudnn.so.9", b"cudnn"),
+        ]);
         let base_override = "https://example.test/releases/download";
         let hub_url = "https://tensorhub.test/v1/software";
 
@@ -4346,8 +4639,8 @@ mod tests {
         transport.set_text(
             format!("{v15_base}/STRASSEN-SHA256SUMS"),
             Ok(Some(format!(
-                "{}  libstrassen_kernels_sm90-linux-x86_64.so\n",
-                sha256_bytes(b"old-sm90")
+                "{}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n",
+                sha256_bytes(b"old-archive")
             ))),
         );
         transport.set_text(
@@ -4374,8 +4667,8 @@ mod tests {
         transport.set_text(
             format!("{v16_base}/STRASSEN-SHA256SUMS"),
             Ok(Some(format!(
-                "{}  libstrassen_kernels_sm90-linux-x86_64.so\n",
-                sha256_bytes(&sm90_v16)
+                "{}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n",
+                sha256_bytes(&archive_v16)
             ))),
         );
         transport.set_text(
@@ -4383,11 +4676,11 @@ mod tests {
             Ok(Some("{\"good\":\"tag-ref\"}\n".into())),
         );
         transport.set_blob(
-            format!("{v16_base}/libstrassen_kernels_sm90-linux-x86_64.so"),
-            sm90_v16.clone(),
+            format!("{v16_base}/strassen-runtime-x86_64-unknown-linux-gnu.tar.gz"),
+            archive_v16,
         );
 
-        let report = provision_with(
+        let report = provision_legacy_llama_runtime_with(
             "x86_64-unknown-linux-gnu",
             &GpuBackend::Cuda(vec!["sm90".into()]),
             &select_release_channel("0.29.0", false),
@@ -4417,15 +4710,15 @@ mod tests {
         .expect("must fall back from unattested Hub tag to newer verified GitHub release");
 
         assert_eq!(report.release_tag.as_deref(), Some("strassen-v0.29.16"));
-        assert_eq!(report.installed_items, vec!["libstrassen_kernels_sm90.so"]);
+        assert!(report.installed_items.contains(&"cozy-llama".to_owned()));
         assert_eq!(
-            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            sm90_v16
+            fs::read(bin_dir.join("cozy-llama")).unwrap(),
+            b"verified-llama-v02916"
         );
     }
 
     #[test]
-    fn incompatible_cozy_llama_in_rc_dev_does_not_block_valid_sm_sidecar() {
+    fn local_rc_dev_sync_ignores_kernel_sidecars_and_updates_only_legacy_llama_runtime() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         let lib_dir = tmp.path().join("lib");
@@ -4434,18 +4727,10 @@ mod tests {
         fs::create_dir_all(&lib_dir).unwrap();
 
         let baked_llama = b"baked-llama";
-        let old_sm90 = b"stale-sm90";
-        let bad_llama = b"incompatible-llama";
-        let good_sm90 = b"good-sm90-v1";
+        let pinned_sm90 = b"pinned-sm90-untouched";
+        let new_llama = b"fresh-llama-v2";
         fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
-        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
-        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
-        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
-        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
-        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
-        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), old_sm90).unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), pinned_sm90).unwrap();
 
         let dirs = SidecarDirs {
             bin_dir: bin_dir.clone(),
@@ -4462,12 +4747,12 @@ mod tests {
             "target": "x86_64-unknown-linux-gnu",
             "binaries": {
                 "cozy-llama": {
-                    "sha256": sha256_bytes(bad_llama),
+                    "sha256": sha256_bytes(new_llama),
                     "url": format!("{rc_base}/cozy-llama-abcdef12-linux-x86_64"),
                     "kind": "executable"
                 },
                 "libstrassen_kernels_sm90.so": {
-                    "sha256": sha256_bytes(good_sm90),
+                    "sha256": sha256_bytes(b"ignored-rc-dev-sm90"),
                     "url": format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
                     "kind": "library"
                 }
@@ -4483,45 +4768,29 @@ mod tests {
         );
         transport.set_blob(
             format!("{rc_base}/cozy-llama-abcdef12-linux-x86_64"),
-            bad_llama.to_vec(),
-        );
-        transport.set_blob(
-            format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
-            good_sm90.to_vec(),
+            new_llama.to_vec(),
         );
 
         let updated = sync_rc_dev_local(
             rc_base,
             "x86_64-unknown-linux-gnu",
-            &GpuBackend::Cuda(vec!["sm90".into()]),
             Some("0.29.0"),
-            false,
-            None,
             false,
             &dirs,
             &staging_parent,
             &transport,
             &|_, _, _| Ok("verified-rc-dev".into()),
-            &|item, _| {
-                if item.name == "cozy-llama" {
-                    Err(ProvisionError::new(
-                        "binary_incompatible",
-                        "cozy-llama: unexpected argument '--self-check'",
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
             &|_, _| Ok(()),
         )
-        .expect("incompatible cozy-llama must not block valid SM90 sidecar");
+        .unwrap();
 
-        assert_eq!(updated, vec!["libstrassen_kernels_sm90.so"]);
+        assert_eq!(updated, vec!["cozy-llama"]);
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), new_llama);
         assert_eq!(
             fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            good_sm90
+            pinned_sm90,
+            "legacy strassen-rc-dev sync must never touch pinned CUDA sidecars"
         );
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
     }
 
     #[test]
@@ -4553,7 +4822,6 @@ mod tests {
             "rc_branch": "rc/0.29.0",
             "commit": "abcdef1234567890",
             "target": "x86_64-unknown-linux-gnu",
-            "sidecar_abi_version": 2,
             "binaries": {
                 "cozy-llama": {
                     "sha256": sha256_bytes(legacy_llama),
@@ -4578,10 +4846,7 @@ mod tests {
         let err = sync_rc_dev_local(
             rc_base,
             "x86_64-unknown-linux-gnu",
-            &GpuBackend::Cuda(vec!["sm90".to_owned()]),
             Some("0.29.0"),
-            false,
-            None,
             false,
             &dirs,
             &staging_parent,
@@ -4613,10 +4878,180 @@ mod tests {
                     Ok(())
                 }
             },
-            &|_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "llama_downgrade_refused");
         assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), modern_llama);
+    }
+
+    #[test]
+    fn strict_pinned_digest_mismatch_fails_closed_on_failed_repair_and_preserves_multi_gpu_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib");
+        let staging_parent = tmp.path().join("staging");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        let dirs = SidecarDirs {
+            bin_dir,
+            lib_dir: lib_dir.clone(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+
+        let schema_hash: u64 = 0xaaaa_bbbb_cccc_dddd;
+        let expected_sm89 = b"verified-release-sm89-blob".to_vec();
+        let expected_sm90 = b"verified-release-sm90-blob".to_vec();
+        let stale_sm89 = b"stale-matching-schema-sm89-blob".to_vec();
+        let stale_sm90 = b"stale-matching-schema-sm90-blob".to_vec();
+
+        // Pre-populate disk with digest-mismatched blobs that STILL pass schema/ABI checks.
+        fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), &stale_sm89).unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &stale_sm90).unwrap();
+
+        let sm89_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/libstrassen_kernels_sm89-1234.so";
+        let sm90_url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/libstrassen_kernels_sm90-1234.so";
+        let strict_pins = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "1234".into(),
+            strict: true,
+            pins: vec![
+                strassen_kernels::pins::OwnedKernelPin {
+                    target: "x86_64-unknown-linux-gnu".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    sm: "sm89".into(),
+                    local_name: "libstrassen_kernels_sm89.so".into(),
+                    asset_name: "libstrassen_kernels_sm89-1234.so".into(),
+                    sha256: sha256_bytes(&expected_sm89),
+                    schema_hash,
+                    kernel_input_hash: "1234".into(),
+                    url: sm89_url.into(),
+                },
+                strassen_kernels::pins::OwnedKernelPin {
+                    target: "x86_64-unknown-linux-gnu".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    sm: "sm90".into(),
+                    local_name: "libstrassen_kernels_sm90.so".into(),
+                    asset_name: "libstrassen_kernels_sm90-1234.so".into(),
+                    sha256: sha256_bytes(&expected_sm90),
+                    schema_hash,
+                    kernel_input_hash: "1234".into(),
+                    url: sm90_url.into(),
+                },
+            ],
+        };
+        let multi_gpu = GpuBackend::Cuda(vec!["sm89".into(), "sm90".into()]);
+
+        // 1. Completeness check flags both SMs even when ABI probe succeeds (matching schema != digest).
+        let report = check_completeness_with_pins(
+            &dirs,
+            "x86_64-unknown-linux-gnu",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert_eq!(report.missing_sm_arches, vec!["sm89", "sm90"]);
+
+        // 2. Partial multi-GPU failure: sm89 downloads OK, sm90 download fails (404 / offline).
+        //    MUST fail closed (NEVER return `ProvisionedEnv` / `lib_dir`) AND preserve BOTH
+        //    prior on-disk blobs untouched!
+        let partial_transport = MockTransport::new();
+        partial_transport.set_blob(sm89_url, expected_sm89.clone());
+        let err = ensure_boot_pinned_kernels_env_with(
+            "x86_64-unknown-linux-gnu",
+            "linux",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &partial_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "http_error");
+        // Neither on-disk blob was partially overwritten!
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            stale_sm89
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            stale_sm90
+        );
+        // On-disk verification STILL fails closed with `sha256_mismatch`.
+        let verify_err = verify_pinned_kernels_on_disk_with(
+            &dirs,
+            "x86_64-unknown-linux-gnu",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(verify_err.code, "sha256_mismatch");
+
+        // 3. Strict mode with a missing pin for an installed SM also fails closed.
+        let missing_pin_report = KernelPinsReport {
+            abi_version: 3,
+            schema_hash: format!("0x{schema_hash:016x}"),
+            kernel_input_hash: "1234".into(),
+            strict: true,
+            pins: vec![strict_pins.pins[0].clone()], // sm90 pin missing
+        };
+        let missing_check = check_completeness_with_pins(
+            &dirs,
+            "x86_64-unknown-linux-gnu",
+            &multi_gpu,
+            &missing_pin_report,
+            false,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert!(missing_check.missing_sm_arches.contains(&"sm90".to_owned()));
+
+        // 4. Once both verified blobs are available, replacement succeeds and returns `lib_dir`.
+        let ok_transport = MockTransport::new();
+        ok_transport.set_blob(sm89_url, expected_sm89.clone());
+        ok_transport.set_blob(sm90_url, expected_sm90.clone());
+        let (env, installed) = ensure_boot_pinned_kernels_env_with(
+            "x86_64-unknown-linux-gnu",
+            "linux",
+            &multi_gpu,
+            &strict_pins,
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &ok_transport,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("verified multi-GPU repair must succeed");
+        assert_eq!(env.lib_dir, lib_dir);
+        assert_eq!(
+            installed,
+            vec!["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm90.so"]
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
+            expected_sm89
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            expected_sm90
+        );
     }
 }

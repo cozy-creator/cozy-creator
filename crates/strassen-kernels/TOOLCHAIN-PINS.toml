@@ -1,0 +1,40 @@
+# Single source of truth for pinned CUDA and Metal kernel build toolchains consumed by
+# `.github/workflows/_build-kernels.yaml` and hashed by `scripts/kernel-input-hash.sh` (`cr-404`).
+# Never scrape `.github/workflows/*.yaml` for container images, toolkit versions, or checksums.
+
+schema_version = 1
+
+[linux]
+cuda_version = "13.2.0"
+cuda_container_image = "nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a"
+cudnn_version = "9.29.0.40"
+cudnn_headers_x86_64_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz"
+cudnn_headers_x86_64_sha256 = "2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6"
+cudnn_headers_aarch64_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz"
+cudnn_headers_aarch64_sha256 = "1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518"
+
+[windows]
+runner = "windows-2025"
+cuda_version = "13.2.51"
+cuda_cccl_version = "13.2.27"
+msvc_toolset = "14.44"
+cuda_redist_base = "https://developer.download.nvidia.com/compute/cuda/redist"
+cuda_nvcc_path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"
+cuda_nvcc_sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661"
+cuda_cudart_path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"
+cuda_cudart_sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6"
+cuda_crt_path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"
+cuda_crt_sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7"
+cuda_cccl_path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip"
+cuda_cccl_sha256 = "fb61bbca384ea9e5722f3b77cfdd635c916f33593d187562510ce14831aa629a"
+libnvvm_path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip"
+libnvvm_sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372"
+libnvfatbin_path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"
+libnvfatbin_sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a"
+cudnn_version = "9.29.0.40"
+cudnn_headers_url = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
+cudnn_headers_sha256 = "45ef0ef560be027d3d3febacf6c1025a055766ff029f585bdd80481ec6078e3a"
+
+[macos]
+runner = "macos-15"
+msl_std = "metal3.1"

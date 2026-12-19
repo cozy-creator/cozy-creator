@@ -523,11 +523,14 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
+        if platform::release::is_exact_cuda_sidecar_filename(name) {
+            return Ok(StrassenArg::File(path.to_path_buf()));
+        }
         if platform::release::is_strassen_sidecar_name(name) {
             return Err(Error::new(
                 Kind::Validation,
                 "strassen_sidecar_protected",
-                format!("refusing to push protected per-SM CUDA kernel sidecar `{name}`"),
+                format!("refusing to push unrecognized or unsafe CUDA kernel sidecar `{name}`"),
             ));
         }
         if matches!(name, "cozy-runtime" | "cozy-runtime.exe") {
@@ -548,7 +551,7 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
             Kind::Validation,
             "strassen_file_refused",
             format!(
-                "`{name}` is not an allowed Strassen sidecar binary or archive (expected cozy-llama, libvarena.so, varena.dll, or .tar.gz/.zip)"
+                "`{name}` is not an allowed Strassen sidecar binary, CUDA kernel sidecar, or archive (expected cozy-llama, libstrassen_kernels_sm*.so, strassen_kernels_sm*.dll, libvarena.so, varena.dll, or .tar.gz/.zip)"
             ),
         ));
     }
@@ -852,13 +855,34 @@ mod tests {
             StrassenArg::File(bundle)
         );
 
-        // Protected CUDA sidecar explicitly refused.
+        // Exact per-SM CUDA sidecars are accepted as dev single-file hot-swaps (`cr-404`,
+        // gated on `dev = true` by `require_dev_path` in `strassen_component`).
         let sidecar = dir.path().join("libstrassen_kernels_sm89.so");
         std::fs::write(&sidecar, b"so").unwrap();
         assert_eq!(
-            classify_strassen_arg(sidecar.to_str().unwrap()).unwrap_err().code,
-            "strassen_sidecar_protected"
+            classify_strassen_arg(sidecar.to_str().unwrap()).unwrap(),
+            StrassenArg::File(sidecar.clone())
         );
+        let win_sidecar = dir.path().join("strassen_kernels_sm120.dll");
+        std::fs::write(&win_sidecar, b"dll").unwrap();
+        assert_eq!(
+            classify_strassen_arg(win_sidecar.to_str().unwrap()).unwrap(),
+            StrassenArg::File(win_sidecar)
+        );
+        // Unrecognized or non-exact CUDA sidecar filenames remain explicitly refused.
+        for bad_name in [
+            "libstrassen_kernels_sm99.so",
+            "libstrassen_kernels_sm89.dylib",
+            "strassen_kernels_evil.so",
+        ] {
+            let bad_sidecar = dir.path().join(bad_name);
+            std::fs::write(&bad_sidecar, b"bad").unwrap();
+            assert_eq!(
+                classify_strassen_arg(bad_sidecar.to_str().unwrap()).unwrap_err().code,
+                "strassen_sidecar_protected",
+                "expected refusal for {bad_name}"
+            );
+        }
 
         // Pre-built artifact directory.
         assert_eq!(

@@ -17,16 +17,24 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         flags: Flags,
     }
     let serve = <Serve as clap::Parser>::parse_from(args);
-    machine_with_home(serve.flags.lifetime(), serve.flags.home.as_deref())
+    machine_with_flags(
+        serve.flags.lifetime(),
+        serve.flags.home.as_deref(),
+        serve.flags.allow_unpinned_kernels,
+    )
 }
 
 /// The machine's stable parent and supervised service. Exits the process on failure.
 pub fn machine(lifetime: Lifetime) -> ExitCode {
-    machine_with_home(lifetime, None)
+    machine_with_flags(lifetime, None, false)
 }
 
-fn machine_with_home(lifetime: Lifetime, explicit_home: Option<&std::path::Path>) -> ExitCode {
-    if let Err(error) = run(lifetime, explicit_home) {
+fn machine_with_flags(
+    lifetime: Lifetime,
+    explicit_home: Option<&std::path::Path>,
+    allow_unpinned_kernels: bool,
+) -> ExitCode {
+    if let Err(error) = run(lifetime, explicit_home, allow_unpinned_kernels) {
         config::init_logs(None);
         tracing::error!("{error}");
         crate::machine::supervise::leave(1);
@@ -34,7 +42,11 @@ fn machine_with_home(lifetime: Lifetime, explicit_home: Option<&std::path::Path>
     ExitCode::SUCCESS
 }
 
-fn run(lifetime: Lifetime, explicit_home: Option<&std::path::Path>) -> io::Result<()> {
+fn run(
+    lifetime: Lifetime,
+    explicit_home: Option<&std::path::Path>,
+    allow_unpinned_kernels: bool,
+) -> io::Result<()> {
     use crate::machine::{identity, provider::ProviderSelf, ssh, supervise, update};
     // Sanitize the daemon environment before any thread starts (cl-1379): retired security env
     // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
@@ -59,6 +71,7 @@ fn run(lifetime: Lifetime, explicit_home: Option<&std::path::Path>) -> io::Resul
         platform::process::reserve_handed()?;
     }
     let mut config = config::load(lifetime, explicit_home)?;
+    config.allow_unpinned_kernels = allow_unpinned_kernels;
     config::init_logs(Some(&config.logs));
     for warning in pre_warnings.iter().chain(config.warnings.iter()) {
         tracing::warn!("{warning}");
@@ -165,8 +178,15 @@ fn run_machine(
         vault_enabled,
         vault_quota_bytes,
         encrypt_objects,
+        allow_unpinned_kernels,
         ..
     } = config;
+    if allow_unpinned_kernels {
+        tracing::warn!(
+            target: crate::config::MACHINE,
+            "--allow-unpinned-kernels active: bypassing pinned kernel SHA-256 digest enforcement (ABI/schema_hash/SM checks remain enforced)"
+        );
+    }
     // A shared computer's own programs come first: from this thread, before the runtime's, the
     // background priority reaches every thread and process the machine starts (executors too).
     if mode == ::api::config::MachineMode::Shared {
@@ -278,7 +298,15 @@ fn run_machine(
     )?;
     if rental {
         boot.at("rc-autoupdate");
-        crate::machine::rc_autoupdate::sync_cozy_on_boot_entry(&paths, &updates, runtime.handle(), rental, dev);
+        crate::machine::rc_autoupdate::sync_cozy_on_boot_entry(
+            &paths,
+            &grant.home,
+            &updates,
+            runtime.handle(),
+            rental,
+            dev,
+            allow_unpinned_kernels,
+        );
     }
     let (readiness, committing) = (identity.readiness.clone(), updates.clone());
     std::thread::Builder::new()
@@ -329,7 +357,13 @@ fn run_machine(
     if let Some(broken) = &broken {
         lifecycle.broken(&broken.message);
     }
-    updates.set_sidecar_context(grant.home.clone(), gpus.clone(), runtime.handle().clone());
+    updates.set_sidecar_context(
+        grant.home.clone(),
+        gpus.clone(),
+        runtime.handle().clone(),
+        dev,
+        allow_unpinned_kernels,
+    );
     if rental {
         boot.at("rc-autoupdate");
         crate::machine::rc_autoupdate::sync_strassen_on_boot(
@@ -353,6 +387,7 @@ fn run_machine(
             Some(hub_url.as_str()),
             dev,
             rental,
+            allow_unpinned_kernels,
         )
     } else {
         None
@@ -414,6 +449,7 @@ fn run_machine(
                     Some(hub_url.clone()),
                     dev,
                     rental,
+                    allow_unpinned_kernels,
                 ) {
                     pool.set_sidecar_healer(Arc::new(healer));
                 }

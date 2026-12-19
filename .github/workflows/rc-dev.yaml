@@ -36,7 +36,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       build: ${{ steps.changed.outputs.build }}
-      sidecar_abi_version: ${{ steps.changed.outputs.sidecar_abi_version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -68,7 +67,7 @@ jobs:
           }
           build=
           deps=$(closure cozy)
-          if moved cozy $deps vendor crates/cozy-runtime crates/strassen crates/models crates/calcifer crates/engine web; then build=cozy; fi
+          if moved cozy $deps vendor crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine web; then build=cozy; fi
           sidecar_abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --spec crates/strassen-kernels/kernels.toml --print-abi-version)"
           if [ -z "$sidecar_abi_version" ]; then
             echo "::error::failed to extract abi_version from crates/strassen-kernels/kernels.toml"
@@ -80,11 +79,25 @@ jobs:
             exit 1
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "sidecar_abi_version=$sidecar_abi_version" >> "$GITHUB_OUTPUT"
-          echo "builds: ${build:-none (nothing in the unified cozy binary changed)} (required sidecar ABI: v${sidecar_abi_version})" >> "$GITHUB_STEP_SUMMARY"
+          echo "builds: ${build:-none (nothing in the unified cozy binary changed)}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Build or reuse content-addressed Linux x86_64 CUDA kernel blobs (`kernel-blobs-<hash12>`)
+  # and emit verified `kernel-pins.toml` baked into `cozy` (`cr-404`).
+  kernels:
+    needs: changed
+    if: needs.changed.outputs.build != ''
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    uses: ./.github/workflows/_build-kernels.yaml
+    with:
+      platform_set: linux-x86_64
+      sha: ${{ github.sha }}
 
   build:
-    needs: changed
+    needs: [changed, kernels]
     if: needs.changed.outputs.build != ''
     concurrency:
       group: rc-dev-build-${{ github.ref_name }}
@@ -93,7 +106,9 @@ jobs:
     with:
       ref: ${{ github.sha }}
       build: ${{ needs.changed.outputs.build }}
+      features: strict-kernel-pins-linux-x86_64
       profile: rc-dev
+      kernel_pins_artifact: ${{ needs.kernels.outputs.pins_artifact_name }}
 
   publish:
     needs: [changed, build]
@@ -108,115 +123,6 @@ jobs:
       attestations: write
       id-token: write
     steps:
-      # ABI-match gate (cl-1433): refuse to advance `rc-<x.y.z>` before matching CUDA sidecars
-      # are published on `strassen-rc-dev`, so fresh rental pods never boot with skewed `cozy`
-      # and `libstrassen_kernels_sm*.so` ABIs.
-      - name: Verify strassen-rc-dev sidecars match required SIDECAR_ABI_VERSION
-        env:
-          REQUIRED_ABI: ${{ needs.changed.outputs.sidecar_abi_version }}
-          STRASSEN_TAG: strassen-rc-dev
-        run: |
-          set -euo pipefail
-          if [ -z "$REQUIRED_ABI" ]; then
-            echo "::error::missing required sidecar ABI version from changed job"
-            exit 1
-          fi
-          manifest="$(gh release download "$STRASSEN_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
-            || gh release download "$STRASSEN_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null \
-            || true)"
-          if [ -z "$manifest" ]; then
-            echo "::error::Refusing to advance rc-${BRANCH#rc/}: published '$STRASSEN_TAG' release has no strassen-rc-dev-manifest.json (required sidecar ABI v${REQUIRED_ABI}). Wait for strassen-rc-dev (publish-sidecars) to finish publishing matching sidecars first, then re-run rc-dev.yaml."
-            exit 1
-          fi
-
-          probe_info="$(MANIFEST="$manifest" REQUIRED_ABI="$REQUIRED_ABI" python3 - <<'PY'
-          import json, os, sys
-
-          required = int(os.environ["REQUIRED_ABI"])
-          try:
-              m = json.loads(os.environ["MANIFEST"])
-          except Exception as exc:
-              print(f"::error::Refusing to advance rc-dev: invalid strassen-rc-dev-manifest.json ({exc})", file=sys.stderr)
-              sys.exit(1)
-
-          bins = m.get("binaries") if isinstance(m, dict) else None
-          if not isinstance(bins, dict):
-              print("::error::Refusing to advance rc-dev: strassen-rc-dev-manifest.json has no binaries map", file=sys.stderr)
-              sys.exit(1)
-
-          sidecars = sorted(
-              k for k in bins
-              if k.startswith("libstrassen_kernels_sm") and k.endswith(".so")
-          )
-          if not sidecars:
-              print(f"::error::Refusing to advance rc-dev: strassen-rc-dev-manifest.json contains no per-SM CUDA sidecars (required sidecar ABI v{required}). Wait for strassen-rc-dev publish-sidecars first.", file=sys.stderr)
-              sys.exit(1)
-
-          published_abi = m.get("sidecar_abi_version")
-          if isinstance(published_abi, int) and not isinstance(published_abi, bool):
-              if published_abi != required:
-                  print(
-                      f"::error::Refusing to advance rc-dev: cozy requires sidecar ABI v{required}, "
-                      f"but published strassen-rc-dev manifest has sidecar_abi_version=v{published_abi}. "
-                      f"Wait for strassen-rc-dev (publish-sidecars) to finish publishing v{required} sidecars first, "
-                      f"then re-run rc-dev.yaml.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              print(f"MATCH:{published_abi}:{len(sidecars)}")
-              sys.exit(0)
-
-          # Bootstrap fallback for manifests published before `sidecar_abi_version` was recorded:
-          # for ABI v2, download the published sm90 (or first) sidecar and verify `kernel_table` export.
-          if required != 2:
-              print(
-                  f"::error::Refusing to advance rc-dev: strassen-rc-dev-manifest.json is missing sidecar_abi_version "
-                  f"(required v{required}). Wait for strassen-rc-dev (publish-sidecars) to publish v{required} sidecars first.",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-
-          chosen = "libstrassen_kernels_sm90.so" if "libstrassen_kernels_sm90.so" in bins else sidecars[0]
-          entry = bins[chosen]
-          asset = str(entry.get("url", "")).rsplit("/", 1)[-1]
-          sha = str(entry.get("sha256", "")).strip().lower()
-          if not asset or len(sha) != 64:
-              print(f"::error::Refusing to advance rc-dev: malformed manifest entry for {chosen}", file=sys.stderr)
-              sys.exit(1)
-          print(f"BOOTSTRAP_PROBE:{chosen}:{asset}:{sha}")
-          PY
-          )"
-
-          case "$probe_info" in
-            MATCH:*)
-              IFS=':' read -r _ pub_abi sidecar_count <<< "$probe_info"
-              echo "Verified strassen-rc-dev sidecar ABI v${pub_abi} matches required v${REQUIRED_ABI} (${sidecar_count} per-SM sidecars present)."
-              ;;
-            BOOTSTRAP_PROBE:*)
-              IFS=':' read -r _ chosen_name chosen_asset expected_sha <<< "$probe_info"
-              probe_dir="$(mktemp -d)"
-              trap 'rm -rf "$probe_dir"' EXIT
-              echo "strassen-rc-dev-manifest.json predates sidecar_abi_version; probing published ${chosen_asset} for v2 kernel_table export..."
-              gh release download "$STRASSEN_TAG" -R "$REPO" -p "$chosen_asset" -D "$probe_dir" --clobber
-              actual_sha="$(sha256sum "$probe_dir/$chosen_asset" | awk '{print $1}')"
-              if [ "$actual_sha" != "$expected_sha" ]; then
-                echo "::error::Refusing to advance rc-dev: downloaded ${chosen_asset} sha256 ${actual_sha} != manifest ${expected_sha}"
-                exit 1
-              fi
-              syms_file="$probe_dir/exported_syms.txt"
-              nm -D --defined-only "$probe_dir/$chosen_asset" | awk '$2 == "T" { print $3 }' > "$syms_file"
-              if ! grep -Fxq "kernel_table" "$syms_file"; then
-                echo "::error::Refusing to advance rc-${BRANCH#rc/}: cozy requires sidecar ABI v${REQUIRED_ABI} (kernel_table export), but published ${chosen_asset} on ${STRASSEN_TAG} is missing 'kernel_table' (stale v1 sidecar). Wait for strassen-rc-dev (publish-sidecars) to finish publishing v${REQUIRED_ABI} sidecars first, then re-run rc-dev.yaml."
-                exit 1
-              fi
-              echo "Bootstrap probe verified published ${chosen_asset} exports 'kernel_table' (ABI v2)."
-              ;;
-            *)
-              echo "::error::Unexpected ABI gate probe result: $probe_info"
-              exit 1
-              ;;
-          esac
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-${{ github.sha }}'
@@ -241,6 +147,8 @@ jobs:
             chmod +x "$bin"
             version=$("$bin" --version | awk '{print $2}')
             case $version in *"+dev.g${SHA:0:8}" | *"-dev+g${SHA:0:8}") ;; *) echo "::error::the dev cozy says $version"; exit 1 ;; esac
+            "$bin" __cozy_runtime --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
+              || { echo "::error::RC cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
             cozy_asset="cozy-$version-linux-x86_64"
             cp "$bin" "up/$cozy_asset"
           fi

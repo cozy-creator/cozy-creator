@@ -217,7 +217,7 @@ fn stage(
         cohort.validate_source(&spec.inputs, owns, updates.accepts_source())?;
     }
     // The file an input binds to `member`, staged as `file` and held to its digest.
-    let held = |member: &str, file: &str| -> Result<Option<Choice>, Error> {
+    let held = |member: &str, file: &str, allow_dev_sidecar: bool| -> Result<Option<Choice>, Error> {
         let Some(input) = spec.inputs.iter().find(|i| i.field == member) else {
             return Ok(None);
         };
@@ -236,7 +236,7 @@ fn stage(
             )
         })?;
         let (staged, _) = updates
-            .stage(file, &mut object)
+            .stage_for_update(file, &mut object, allow_dev_sidecar)
             .map_err(|(code, message)| refusal(code, message))?;
         if staged != sha256 {
             return Err(Error::internal("custody_corrupt", "the staged file differs from its object"));
@@ -248,17 +248,18 @@ fn stage(
         }))
     };
     // A staged input file when the run carries one for `member`, else a release version.
-    let choose = |member: &str, file: &str, value: Option<String>| -> Result<Option<Choice>, Error> {
+    let choose = |member: &str, file: &str, value: Option<String>, allow_dev_sidecar: bool| -> Result<Option<Choice>, Error> {
         let Some(value) = value else { return Ok(None) };
         let file = if file.is_empty() { value.as_str() } else { file };
-        Ok(Some(held(member, file)?.unwrap_or(Choice { version: value, ..Default::default() })))
+        Ok(Some(held(member, file, allow_dev_sidecar)?.unwrap_or(Choice { version: value, ..Default::default() })))
     };
     let source = if let Some(target) = cohort.source {
-        let archive = held("source", v1::DEV_SOURCE)?.ok_or_else(|| Error::validation("invalid_source", "missing source archive"))?;
+        let archive = held("source", v1::DEV_SOURCE, false)?.ok_or_else(|| Error::validation("invalid_source", "missing source archive"))?;
         Some((target, archive))
     } else { None };
-    let binary = choose("engine", BINARY, cohort.engine)?;
-    let strassen = choose("strassen", "", cohort.strassen)?;
+    let binary = choose("engine", BINARY, cohort.engine, false)?;
+    let allow_dev_sidecar = binary.as_ref().is_some_and(|b| !b.file.is_empty());
+    let strassen = choose("strassen", "", cohort.strassen, allow_dev_sidecar)?;
     if let Some(choice) = &strassen {
         if choice.file.is_empty() && !platform::release::strassen_tag_valid(&choice.version) {
             return Err(Error::validation(
