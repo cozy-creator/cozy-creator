@@ -470,7 +470,14 @@ impl NcclLib {
 
     /// Query `ncclCommMemStats(comm, stat, &value)` when exported by `libnccl.so.2`.
     /// Returns `Ok(None)` cleanly on older NCCL versions that do not export `ncclCommMemStats`.
-    pub fn comm_mem_stat(&self, comm: NcclComm, stat: NcclCommMemStat) -> Result<Option<u64>> {
+    ///
+    /// # Safety
+    /// `comm` must either be null or a valid, live NCCL communicator handle created by this library.
+    pub unsafe fn comm_mem_stat(
+        &self,
+        comm: NcclComm,
+        stat: NcclCommMemStat,
+    ) -> Result<Option<u64>> {
         let Some(f) = self.nccl_comm_mem_stats else {
             return Ok(None);
         };
@@ -765,8 +772,8 @@ impl NcclWorld {
         let world_tag = next_nccl_world_tag();
         let mut comm_mem_bytes = Vec::with_capacity(devices.len());
         for (idx, &comm) in comms.iter().enumerate() {
-            let from_stats = lib
-                .comm_mem_stat(comm, NcclCommMemStat::GpuMemTotal)
+            // SAFETY: `comm` was just initialized in `comms` and has not been destroyed.
+            let from_stats = unsafe { lib.comm_mem_stat(comm, NcclCommMemStat::GpuMemTotal) }
                 .ok()
                 .flatten()
                 .filter(|&b| b > 0);
@@ -827,7 +834,8 @@ impl NcclWorld {
     /// Query live `ncclCommMemStats(comm, ncclStatGpuMemTotal)` for `rank` if exported.
     pub fn query_live_comm_mem_bytes(&self, rank: usize) -> Result<Option<u64>> {
         let guard = self.read_live_comm(rank)?;
-        self.lib.comm_mem_stat(*guard, NcclCommMemStat::GpuMemTotal)
+        // SAFETY: `guard` holds a read lock on a live communicator handle created by `self.lib`.
+        unsafe { self.lib.comm_mem_stat(*guard, NcclCommMemStat::GpuMemTotal) }
     }
 
     /// Number of GPUs / ranks in this NCCL world.

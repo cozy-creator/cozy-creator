@@ -13345,6 +13345,7 @@ pub mod varena_bridge {
                 // SAFETY: Primary context is live for `self.ctx`'s lifetime; push/pop balances cleanly.
                 let _ctx = unsafe { self.ctx.driver.ctx_push_current(self.ctx.context) };
                 if self.needs_stream_sync {
+                    // SAFETY: `self.ctx.copy_stream` is a live CUDA stream owned by `self.ctx` on the active context.
                     let _ = unsafe { self.ctx.driver.stream_synchronize(self.ctx.copy_stream) };
                     for slot in self.slots.iter_mut() {
                         slot.in_flight = false;
@@ -13354,9 +13355,11 @@ pub mod varena_bridge {
                     for slot in self.slots.iter_mut() {
                         if slot.in_flight {
                             if !synced_stream
+                                // SAFETY: `slot.done_event` is a valid CUDA event owned by `self.ctx` on the active context.
                                 && unsafe { self.ctx.driver.event_synchronize(slot.done_event) }
                                     .is_err()
                             {
+                                // SAFETY: `self.ctx.copy_stream` is a live CUDA stream owned by `self.ctx`.
                                 let _ = unsafe {
                                     self.ctx.driver.stream_synchronize(self.ctx.copy_stream)
                                 };
