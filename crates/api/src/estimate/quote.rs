@@ -7,7 +7,10 @@ use crate::machine::{self as v1, Basis, EstimateJob, JobSize, Queued, Quote, Sta
 use super::{
     INSTALL_MS, LINK, median, unheld_widths,
     benchmarks::{References, Runs, Shape, known, runs_of, switched},
-    pack::{Job, MAX_COALESCE_BATCH, Scaling, pack, pack_auto, pack_warm_coalescing},
+    pack::{
+        GpuPlanState, Job, MAX_COALESCE_BATCH, MAX_INTERACTIVE_CONSECUTIVE, PlanQueueJob,
+        PlanTopology, Scaling, pack, plan_queue,
+    },
     width::estimate_workload_tokens,
 };
 
@@ -110,8 +113,6 @@ pub struct Machine<'r> {
     pub nvlink: bool,
     /// Probed GPU-to-GPU interconnect topology (`None` falls back to `InterconnectClass::from_nvlink`).
     pub interconnect: Option<v1::InterconnectClass>,
-    /// Dedicated multi-TE GPU ordinals reported by `cozy-runtime` (`Hello::dedicated_te_gpus`).
-    pub dedicated_te_gpus: Vec<i32>,
     /// Each function's newest runs there.
     pub times: HashMap<String, Vec<TimedRun>>,
     /// Its clock now, Unix ms.
@@ -205,7 +206,6 @@ impl<'r> Machine<'r> {
             memory: card_memory(frame),
             nvlink: frame.nvlink,
             interconnect: frame.interconnect,
-            dedicated_te_gpus: frame.dedicated_te_gpus.clone(),
             times,
             now_ms,
             references: Some(references),
@@ -612,13 +612,23 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
     let machine = Machine::of(frame, now_ms, references);
     let queue = frame.queue.as_deref().unwrap_or_default();
     let (mut packed, mut line) = machine.queue(queue);
-    let mut pack_keys: Vec<Option<String>> = queue
-        .iter()
-        .map(|root| (!root.function.is_empty()).then(|| root.function.clone()))
-        .collect();
-    let mut pack_tokens: Vec<usize> = queue
-        .iter()
-        .map(|root| estimate_workload_tokens(&root.function, &root.size))
+    let mut plan_jobs: Vec<PlanQueueJob> = packed
+        .drain(..)
+        .enumerate()
+        .map(|(idx, job)| {
+            let q = queue.get(idx);
+            let function = q.map(|r| r.function.clone()).unwrap_or_default();
+            let tokens = q
+                .map(|r| estimate_workload_tokens(&r.function, &r.size))
+                .unwrap_or(0);
+            let priority = q.map(|r| r.priority).unwrap_or_default();
+            PlanQueueJob {
+                job,
+                priority,
+                model_key: (!function.is_empty()).then_some(function),
+                workload_tokens: tokens,
+            }
+        })
         .collect();
     let mut running_slots: usize = 0;
     let mut running_by_fn: HashMap<String, usize> = HashMap::new();
@@ -785,25 +795,46 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         quote.prepare_ms = ready as u64;
         // After work whose end is unknown, its start is too.
         let ready_ms = (!job.after_untimed).then_some(ready);
-        packed.push(Job { widths, one_ms: time.one_ms, scaling: time.scaling, ready_ms, running: None });
-        pack_tokens.push(estimate_workload_tokens(&timed_as, &job.size));
-        pack_keys.push((!function.is_empty()).then_some(function));
-        asked.push((Some(packed.len() - 1), quote));
+        plan_jobs.push(PlanQueueJob {
+            job: Job { widths, one_ms: time.one_ms, scaling: time.scaling, ready_ms, running: None },
+            priority: job.priority,
+            model_key: (!function.is_empty()).then_some(function),
+            workload_tokens: estimate_workload_tokens(&timed_as, &job.size),
+        });
+        asked.push((Some(plan_jobs.len() - 1), quote));
     }
-    let placed = if machine.gpus > 1 {
-        pack_auto(
-            machine.gpus,
-            &packed,
-            &pack_tokens,
-            machine.interconnect_class(),
-            &machine.dedicated_te_gpus,
-        )
+    let gpu_states: Vec<GpuPlanState> = if frame.gpus.is_empty() {
+        (0..machine.gpus).map(GpuPlanState::idle).collect()
     } else {
-        pack_warm_coalescing(machine.gpus, &packed, &pack_keys, MAX_COALESCE_BATCH)
+        frame
+            .gpus
+            .iter()
+            .enumerate()
+            .map(|(i, g)| GpuPlanState {
+                ordinal: i,
+                free_ms: Some(0.0),
+                out_of_service: !g.out_of_service.is_empty(),
+                tier1_capable: g.tier1_capable,
+                tier2_yield_eta_ms: g.tier2_yield_eta_ms,
+                warm_keys: g
+                    .residency
+                    .as_ref()
+                    .map(|r| r.warm_models.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
     };
+    let topology = PlanTopology {
+        interconnect: machine.interconnect_class(),
+        max_coalesce_batch: MAX_COALESCE_BATCH,
+        max_interactive_consecutive: MAX_INTERACTIVE_CONSECUTIVE,
+        prior_interactive_overtakes: 0,
+        gpu_states_preseeded: false,
+    };
+    let placed = plan_queue(&plan_jobs, &gpu_states, &topology);
     (asked.into_iter())
         .map(|(at, mut quote)| {
-            if let Some(place) = at.map(|at| placed[at]) {
+            if let Some(place) = at.map(|at| placed[at].placed) {
                 let ms = |at: Option<f64>| at.map(|ms| ms.max(0.0) as u64);
                 (quote.width, quote.start_ms, quote.finish_ms) = (place.width, ms(place.start_ms), ms(place.finish_ms));
                 quote.queue_position = place.position as u32;

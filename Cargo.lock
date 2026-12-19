@@ -942,6 +942,7 @@ version = "0.29.0-dev"
 dependencies = [
  "anima",
  "api",
+ "base64",
  "birefnet",
  "clap",
  "cozy-plugin-spec",

@@ -38,7 +38,6 @@ pub mod minimax_h3_image_app;
 pub mod model_app;
 pub(crate) mod model_need;
 pub mod moss_image_app;
-pub mod node_daemon;
 pub mod orbit_app;
 pub mod p_h3_image_app;
 pub mod plugin_host;
@@ -49,11 +48,11 @@ pub mod relayvsr_app;
 pub mod sdxl_app;
 pub mod server;
 pub mod stage_memo;
-pub mod te_placement;
 pub mod ulysses_runtime;
 pub mod upscale_dat2_app;
 pub mod gpu_residency;
 pub mod warm_cache;
+pub mod worker_state;
 
 pub use cli::{
     MULTI_CALL_SUBCOMMAND, WASM_GPU_WORKER_SUBCOMMAND, run_from_args,

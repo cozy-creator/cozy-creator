@@ -2376,7 +2376,7 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
                 writer,
                 request_id,
                 "decoding",
-                executor_api::ProgressPhase::Decode,
+                executor_api::StagePhase::PeakDecode,
             );
             let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             let v_shape = [
@@ -2695,7 +2695,7 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
         writer,
         request_id,
         "decoding",
-        executor_api::ProgressPhase::Decode,
+        executor_api::StagePhase::PeakDecode,
     );
     let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
     let v_shape = [

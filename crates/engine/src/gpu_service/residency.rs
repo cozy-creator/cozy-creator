@@ -73,13 +73,13 @@ pub(super) struct ResidentLevel {
     pub(super) manifests: Vec<String>,
 }
 
-/// Build a [`crate::gpu_allocation::GpuAffinity`] hint for `target` from a snapshot of resident
+/// Build a [`crate::scheduler::allocation::GpuAffinity`] hint for `target` from a snapshot of resident
 /// `(construction, lane, level)` entries across the machine's GPUs.
 fn affinity_from_levels<'a>(
     target: &str,
     entries: impl IntoIterator<Item = (&'a str, std::ops::Range<usize>, Level)>,
-) -> crate::gpu_allocation::GpuAffinity {
-    let mut affinity = crate::gpu_allocation::GpuAffinity::default();
+) -> crate::scheduler::allocation::GpuAffinity {
+    let mut affinity = crate::scheduler::allocation::GpuAffinity::default();
     for (construction, lane, level) in entries {
         if lane.is_empty() {
             continue;
@@ -112,7 +112,7 @@ fn affinity_from_levels<'a>(
 pub(super) fn rank_placement_starts(
     starts: std::ops::Range<usize>,
     degree: usize,
-    affinity: &crate::gpu_allocation::GpuAffinity,
+    affinity: &crate::scheduler::allocation::GpuAffinity,
     hosts: &[usize],
     room: &BTreeMap<usize, u64>,
 ) -> Vec<usize> {
@@ -418,7 +418,6 @@ impl Pool {
                         }
                         self.idle_changed();
                         if holds_gpu {
-                            self.sync_external_busy_gpus_to_node_daemons();
                             self.notes.note(serde_json::json!({
                                 "event": "cross_executor_demoted_idle_to_ram",
                                 "pid": pid,
@@ -901,24 +900,6 @@ impl Pool {
             )
     }
 
-    /// PID of the active shared multi-lane `cozy-runtime` node daemon serving `plan`, if any.
-    pub(super) fn active_node_daemon_pid(
-        &self,
-        plan: &Plan,
-        native_executor: Option<&crate::native_executor::NativeExecutor>,
-    ) -> Option<u32> {
-        let daemon_key = node_daemon_strassen_binary(native_executor)
-            .or_else(|| plan.executor_binary.clone())?;
-        let entry = self.node_daemons.lock().unwrap().get(&daemon_key).cloned()?;
-        let state = entry.state.lock().unwrap();
-        match state.as_ref() {
-            Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => {
-                Some(control.birth.pid)
-            }
-            _ => None,
-        }
-    }
-
     /// GPU lanes currently holding a warm (`Level::Host` or `Level::Gpu`) model in a *conflicting*
     /// executor family (e.g. standalone `cozy-llama` when `plan` targets `cozy-runtime`, or
     /// `cozy-runtime` when `plan` targets standalone `cozy-llama`), excluding `plan.construction`
@@ -926,9 +907,8 @@ impl Pool {
     pub(super) fn conflicting_executor_lanes(
         &self,
         plan: &Plan,
-        native_executor: Option<&crate::native_executor::NativeExecutor>,
+        _native_executor: Option<&crate::native_executor::NativeExecutor>,
     ) -> Vec<std::ops::Range<usize>> {
-        let incoming_daemon_pid = self.active_node_daemon_pid(plan, native_executor);
         let mut owners: std::collections::HashMap<(Birth, usize), (String, bool)> =
             std::collections::HashMap::new();
         {
@@ -972,17 +952,12 @@ impl Pool {
             if construction == plan.construction || construction.starts_with(SIDECAR_LLM_PREFIX) {
                 continue;
             }
-            let Some((owner_env, owner_lane_attached)) =
+            let Some((owner_env, _owner_lane_attached)) =
                 owners.get(&(entry.owner.clone(), start))
             else {
                 continue;
             };
             if *owner_env == plan.executor {
-                continue;
-            }
-            if *owner_lane_attached
-                && incoming_daemon_pid.is_some_and(|daemon_pid| daemon_pid == entry.owner.pid)
-            {
                 continue;
             }
             let lane = start..start + entry.width.max(1);
@@ -995,7 +970,7 @@ impl Pool {
 
     /// Per-GPU warm affinity hint for `construction`, distinguishing VRAM (`Level::Gpu`) and host
     /// RAM (`Level::Host`) residency across all live GPU lanes.
-    pub(crate) fn gpu_affinity(&self, construction: &str) -> crate::gpu_allocation::GpuAffinity {
+    pub(crate) fn gpu_affinity(&self, construction: &str) -> crate::scheduler::allocation::GpuAffinity {
         let levels = self.levels.lock().unwrap();
         affinity_from_levels(
             construction,
@@ -1014,7 +989,7 @@ impl Pool {
         engine: &Engine,
         plan: &Plan,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
-    ) -> crate::gpu_allocation::GpuAffinity {
+    ) -> crate::scheduler::allocation::GpuAffinity {
         let mut affinity = self.gpu_affinity(&plan.construction);
         affinity.conflicting_executor_lanes =
             self.conflicting_executor_lanes(plan, native_executor);
@@ -1150,7 +1125,7 @@ mod tests {
         let _hold_b = pool.allocations.register(RootKey::unscoped(10), 1);
         let mut claims = vec![None; 2];
         let (lane, _) = pool.allocations.lane_with_affinity(&RootKey::unscoped(10), &mut claims, &aff_b);
-        assert_eq!(lane, crate::gpu_allocation::Lane::Held { lane: 1..2, new: true });
+        assert_eq!(lane, crate::scheduler::allocation::Lane::Held { lane: 1..2, new: true });
         pool.allocations.release(&RootKey::unscoped(10));
 
         let plan_b = test_plan("model-b", "env-shared", 1);
@@ -1235,7 +1210,7 @@ mod tests {
         let _hold_b = pool.allocations.register(RootKey::unscoped(20), 2);
         let mut claims = vec![None; 4];
         let (lane, _) = pool.allocations.lane_with_affinity(&RootKey::unscoped(20), &mut claims, &aff_b);
-        assert_eq!(lane, crate::gpu_allocation::Lane::Held { lane: 2..4, new: true });
+        assert_eq!(lane, crate::scheduler::allocation::Lane::Held { lane: 2..4, new: true });
         pool.allocations.release(&RootKey::unscoped(20));
 
         let plan_b = test_plan("model-b-2x", "env-2x", 2);
@@ -1250,7 +1225,7 @@ mod tests {
 
     #[test]
     fn rank_placement_starts_preserves_env_and_room_tiebreakers_on_cold_gpus() {
-        let empty = crate::gpu_allocation::GpuAffinity::default();
+        let empty = crate::scheduler::allocation::GpuAffinity::default();
         // When both GPUs are equally cold, an idle executor of the same env wins.
         assert_eq!(rank_placement_starts(0..2, 1, &empty, &[1], &BTreeMap::new()), vec![1, 0]);
         // When neither hosts the env, the GPU with more free VRAM room wins (cl-1119).
@@ -1259,7 +1234,7 @@ mod tests {
         // When all else is equal, lowest GPU index wins.
         assert_eq!(rank_placement_starts(0..3, 1, &empty, &[], &BTreeMap::new()), vec![0, 1, 2]);
         // Interactive LLM (`prefer_high_gpu = true`) picks the highest cold GPU index first.
-        let llm_cold = crate::gpu_allocation::GpuAffinity {
+        let llm_cold = crate::scheduler::allocation::GpuAffinity {
             prefer_high_gpu: true,
             ..Default::default()
         };

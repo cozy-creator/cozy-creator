@@ -3095,17 +3095,8 @@ pub(crate) fn relieve_vram_for_llm_load_with(
     )
 }
 
-/// Per-invoke opportunistic TE placement context armed by `server.rs::on_invoke` on `dit_gpu`'s
-/// [`SharedLlmClientCache`] and cleared automatically on `PostTeHeadroomGuard::drop`.
-#[derive(Clone)]
-pub struct TeInvokeRouteContext {
-    pub dit_gpu: i32,
-    pub active_dit_gpus: Vec<i32>,
-    pub dit_required_vram_bytes: u64,
-    pub dit_warm_vram_bytes: u64,
-    pub request_id: String,
-    pub router: Arc<crate::te_placement::TePlacementRouter>,
-}
+/// Default multi-TE slot ceiling for a shared `cozy-llama --multi-client` daemon when a VRAM cap is set.
+pub(crate) const MULTI_TE_DEFAULT_MAX_LOADED: usize = 8;
 
 /// Extract a TensorFS checkpoint manifest digest (`sha256:<hex>`) from a snapshot path or
 /// inline digest string, if present.
@@ -3184,14 +3175,9 @@ pub struct SharedLlmClientCache {
     /// Optional per-invoke host callback for Tier-1 ephemeral pool trimming and Tier-2 idle sibling
     /// demotion before `cozy-llama` loads a model under tight live VRAM.
     pub(crate) pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
-    /// Persistent daemon-level fallback [`PreLlmVramHost`] wired onto every per-GPU cache owned by
-    /// `NodeDaemonState` (never cleared by `clear_post_te_headroom_context`), so idle peer GPUs
-    /// hosting an unleased warm DiT cleanly trim ephemera / demote idle DiTs before loading a TE.
+    /// Persistent fallback [`PreLlmVramHost`] wired onto every per-GPU cache owned by `WorkerState`.
     pub(crate) default_pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
-    /// Optional per-invoke intra-node multi-GPU TE placement routing context.
-    pub(crate) te_invoke_route: Arc<Mutex<Option<TeInvokeRouteContext>>>,
-    /// Optional process-wide pipelined `PreEncodeText` cache (wired by `NodeDaemonState`,
-    /// bypassed in 1 atomic load when empty or unset).
+    /// Optional process-wide pipelined `PreEncodeText` cache.
     pub(crate) pre_encode_cache: Arc<Mutex<Option<Arc<crate::pre_encode::PreEncodeCache>>>>,
 }
 
@@ -3236,7 +3222,6 @@ impl SharedLlmClientCache {
             incoming_engines: Arc::new(Mutex::new(Vec::new())),
             pre_llm_vram_host: Arc::new(Mutex::new(None)),
             default_pre_llm_vram_host: Arc::new(Mutex::new(None)),
-            te_invoke_route: Arc::new(Mutex::new(None)),
             pre_encode_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -3390,16 +3375,7 @@ impl SharedLlmClientCache {
         guard.len()
     }
 
-    /// Arm or disarm the per-invoke intra-node opportunistic TE placement routing context.
-    /// Cleared automatically by [`Self::clear_post_te_headroom_context`].
-    pub fn set_te_invoke_route(&self, route: Option<TeInvokeRouteContext>) {
-        *self
-            .te_invoke_route
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = route;
-    }
-
-    /// Attach or detach the daemon-wide pipelined [`crate::pre_encode::PreEncodeCache`].
+    /// Attach or detach the worker's pipelined [`crate::pre_encode::PreEncodeCache`].
     /// Never cleared by [`Self::clear_post_te_headroom_context`].
     pub fn set_pre_encode_cache(&self, cache: Option<Arc<crate::pre_encode::PreEncodeCache>>) {
         *self
@@ -3546,10 +3522,6 @@ impl SharedLlmClientCache {
             .clear();
         *self
             .pre_llm_vram_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .te_invoke_route
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -3981,111 +3953,15 @@ impl SharedLlmClientCache {
         f(guard.as_mut())
     }
 
-    /// Run `f` with exclusive RAII checkout of a [`CozyLlamaClient`], opportunistically routing
-    /// heavy TE/PE RPCs onto an idle peer GPU via [`crate::te_placement::TePlacementRouter`] when
-    /// armed by `server.rs::on_invoke` on a multi-GPU host.
-    ///
-    /// Zero-overhead fallback to `self` (`dit_gpu`) on single-GPU hosts, when
-    /// `COZY_TE_PLACEMENT=colocated`, when `config.endpoint` is explicitly pinned, when co-locating
-    /// does not thrash `dit_gpu`, or when all peer GPUs are busy running DiTs.
+    /// Run `f` with exclusive RAII checkout of this per-GPU worker's [`CozyLlamaClient`]
+    /// (Option B: `Engine::NodeScheduler` owns all cross-GPU placement; `cozy-runtime` is a
+    /// pure per-GPU executor).
     pub fn with_checked_out_routed<T>(
         &self,
         config: &LlmClientConfig,
         f: impl FnOnce(&mut Option<CozyLlamaClient>, &LlmClientConfig) -> T,
     ) -> T {
-        let route = self
-            .te_invoke_route
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(route) = route else {
-            return self.with_checked_out_for(config, |slot| f(slot, config));
-        };
-        let te_vram = estimate_config_llm_weight_bytes(config)
-            .map_or(0, |stored| required_llm_vram_bytes(stored, 0));
-        let req = crate::te_placement::TePlacementRequest {
-            dit_gpu: route.dit_gpu,
-            active_dit_gpus: route.active_dit_gpus.clone(),
-            dit_required_vram_bytes: route.dit_required_vram_bytes,
-            dit_warm_vram_bytes: route.dit_warm_vram_bytes,
-            te_estimated_vram_bytes: te_vram,
-            te_model: crate::te_placement::TeModelKey::from_config(config),
-            explicit_endpoint: config.endpoint.is_some(),
-        };
-        let grant = route.router.acquire_for_te_rpc(&req, &route.request_id);
-        let decision = grant.decision();
-        if !decision.is_offloaded() {
-            let residency_policy = route
-                .router
-                .sidecar_residency_policy(route.dit_gpu, false);
-            drop(grant);
-            if config.shared_daemon
-                && residency_policy.is_multi_te()
-                && config.shared_daemon_max_vram_bytes.is_none()
-                && config.shared_daemon_max_loaded.is_none()
-            {
-                let mut local_cfg = config.clone();
-                local_cfg.shared_daemon_max_loaded = Some(residency_policy.max_loaded);
-                local_cfg.shared_daemon_max_vram_bytes = residency_policy.max_vram_bytes;
-                return self.with_checked_out_for(&local_cfg, |slot| f(slot, &local_cfg));
-            }
-            return self.with_checked_out_for(config, |slot| f(slot, config));
-        }
-        let te_gpu = decision.te_gpu;
-        let Some(peer_cache) = route.router.llm_client_for_gpu(te_gpu) else {
-            drop(grant);
-            return self.with_checked_out_for(config, |slot| f(slot, config));
-        };
-        let peer_total_vram = route.router.total_vram_bytes(te_gpu);
-        if peer_total_vram > 0 {
-            peer_cache.set_gpu_vram_context(te_gpu, peer_total_vram);
-        }
-        let residency_policy = route.router.sidecar_residency_policy(te_gpu, true);
-        let mut routed_cfg = config.clone();
-        routed_cfg.devices = format!("cuda:{te_gpu}");
-        if routed_cfg.shared_daemon
-            && residency_policy.is_multi_te()
-            && routed_cfg.shared_daemon_max_vram_bytes.is_none()
-            && routed_cfg.shared_daemon_max_loaded.is_none()
-        {
-            routed_cfg.shared_daemon_max_loaded = Some(residency_policy.max_loaded);
-            routed_cfg.shared_daemon_max_vram_bytes = residency_policy.max_vram_bytes;
-        }
-        tracing::info!(
-            dit_gpu = route.dit_gpu,
-            te_gpu,
-            reason = ?decision.reason,
-            construction = %routed_cfg.construction,
-            te_vram_mib = te_vram >> 20,
-            multi_te_max_loaded = routed_cfg.shared_daemon_max_loaded.unwrap_or(1),
-            multi_te_max_vram_mib = routed_cfg.shared_daemon_max_vram_bytes.map_or(0, |b| b >> 20),
-            "opportunistic intra-node TE placement: routing cozy-llama RPC to idle peer GPU"
-        );
-        // Panic-safe RAII recorder: declared AFTER `grant` so it drops BEFORE `grant` on every
-        // exit path (normal return, `Err`, or panic/unwind), ensuring `TePlacementRouter` never
-        // misses a loaded or spawned `cozy-llama` sidecar on `te_gpu` during reclaim.
-        struct RecordPeerTeOnExit<'a> {
-            grant: &'a crate::te_placement::TeRpcGrant,
-            peer_cache: &'a SharedLlmClientCache,
-        }
-        impl Drop for RecordPeerTeOnExit<'_> {
-            fn drop(&mut self) {
-                if self.peer_cache.has_loaded_client()
-                    || self.peer_cache.live_vram_bytes() > 0
-                    || self.peer_cache.shared_daemon_target().is_some()
-                {
-                    self.grant.record_post_rpc_state(
-                        self.peer_cache.live_vram_bytes(),
-                        self.peer_cache.last_memory_snapshot(),
-                    );
-                }
-            }
-        }
-        let _record_guard = RecordPeerTeOnExit {
-            grant: &grant,
-            peer_cache: &peer_cache,
-        };
-        peer_cache.with_checked_out_for(&routed_cfg, |slot| f(slot, &routed_cfg))
+        self.with_checked_out_for(config, |slot| f(slot, config))
     }
 
     /// Extract BF16 hidden states for `(config, query)`, checking [`crate::pre_encode::PreEncodeCache`]
@@ -4872,6 +4748,15 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         })))?;
 
         if !invoke_reply.ok {
@@ -5091,6 +4976,15 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: 0,
+            nccl_bootstrap: None,
         })))?;
 
         if !invoke_reply.ok {
@@ -7348,7 +7242,7 @@ pub(crate) fn shared_daemon_spawn_args(
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
             if max_vram.is_some() {
-                crate::te_placement::MULTI_TE_DEFAULT_MAX_LOADED
+                MULTI_TE_DEFAULT_MAX_LOADED
             } else {
                 1
             }
@@ -7444,7 +7338,7 @@ fn connect_or_spawn_shared_llama(
         root = %root_dir.display(),
         devices = %config.devices,
         child_cuda_visible = child_cuda_visible.as_deref().unwrap_or(""),
-        max_loaded = config.shared_daemon_max_loaded.unwrap_or(if config.shared_daemon_max_vram_bytes.is_some_and(|b| b > 0) { crate::te_placement::MULTI_TE_DEFAULT_MAX_LOADED } else { 1 }),
+        max_loaded = config.shared_daemon_max_loaded.unwrap_or(if config.shared_daemon_max_vram_bytes.is_some_and(|b| b > 0) { MULTI_TE_DEFAULT_MAX_LOADED } else { 1 }),
         max_vram_mib = config.shared_daemon_max_vram_bytes.map_or(0, |b| b >> 20),
         "spawning shared multi-client per-GPU cozy-llama daemon"
     );

@@ -7,7 +7,7 @@ use crate::{
     gpu_service::{Plan, Pool},
     journal::Execution,
     others::{Others, Read},
-    queue::QueuedRun,
+    scheduler::allocation::QueuedRun,
     sealed_vault::{RootKey, RunKey},
 };
 use serde_json::Value;
@@ -55,7 +55,7 @@ pub(crate) struct Service {
     /// This machine's birth: a fenced leader's group members born before it are its
     /// previous incarnation's followers.
     started_ticks: u64,
-    queue: Mutex<crate::queue::Queue>,
+    queue: Mutex<crate::scheduler::allocation::Queue>,
     /// While it holds (an update activating), no new root run starts: queued runs are journaled
     /// and start after the restart.
     held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -1059,7 +1059,7 @@ impl Service {
                 // confirms it stuck in D state (cl-1376); never fail queued runs on a 10-min clock.
                 if !(held && root || invocation.degree > 0 && gpu_fenced) && admit()?
                     && self.offer(&pool, record, width, &mut claims, calls.clone(), admit)? {
-                    if crate::queue::job(record) {
+                    if crate::scheduler::allocation::job(record) {
                         self.queue.lock().unwrap().started_scoped(&item);
                     }
                     self.went(&key, record);
@@ -1225,7 +1225,26 @@ impl Service {
                 "The package installed on this machine isn't the one this run was prepared with. Run it again.")?;
             return Ok(false);
         }
-        let plan = self.plan(pool, record)?;
+        let plan = match self.plan(pool, record) {
+            Ok(plan) => plan,
+            Err(error) => {
+                // Per-run `PlanFailed` isolation (`cl-1443`): NEVER propagate one broken
+                // preparation error out of `offer()` / `dispatch_ready()`, which would stall
+                // healthy runs from other projects/scopes!
+                let reason = format!("run preparation plan failed: {error}");
+                let sched = pool.node_scheduler();
+                let job_id = sched.alloc_job_id();
+                let scope_id = sched.scope_id_for(self.engine.current_vault_scope().as_deref());
+                sched.apply_now(crate::scheduler::Event::PlanFailed {
+                    job_id,
+                    scope_id,
+                    code: "plan_failed".into(),
+                    reason: reason.clone(),
+                });
+                self.engine.fail_unstarted(&record.id, "plan_failed", reason)?;
+                return Ok(false);
+            }
+        };
         pool.dispatch(&self.engine, record, held.application(&record.invocation.module)?, plan, width, claims, calls, admit)
     }
 }

@@ -4547,27 +4547,20 @@ mod tests {
         };
 
         // Malformed interface, missing entrypoint, 1-GPU pool, and single-GPU-only entrypoint
-        // MUST all return `false` WITHOUT spawning/probing a node daemon.
+        // MUST all return `false`. (Shape A multi-lane NodeDaemon was removed under Option B /
+        // Owner decision D2 2026-12-18; capability probing uses Option B per-GPU worker Hello.)
         assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &corrupt_inst, "generate", 2, Some(&multi_native)));
         assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "missing_ep", 2, Some(&multi_native)));
         assert!(!plan_supports_multi_gpu_group(&service, &pool_1gpu, &valid_inst, "generate", 2, Some(&multi_native)));
         assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "single", 2, Some(&multi_native)));
-        assert!(
-            pool_2gpu.node_daemon_pid_for(&multi_bin).is_none(),
-            "malformed/missing/single-GPU plan checks must never trigger a node daemon probe"
-        );
 
         // Static JSON `sequence_parallel.degrees` claims are no longer trusted: even on a 2-GPU
-        // pool with a multi-lane binary, `plan_supports_multi_gpu_group` MUST return `false` and
-        // MUST NOT eagerly probe a daemon based on static JSON manifests.
+        // pool with an Option B worker binary, `plan_supports_multi_gpu_group` MUST return `false`.
         assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "generate", 2, Some(&multi_native)));
-        assert!(pool_2gpu.node_daemon_pid_for(&multi_bin).is_none());
 
-        // Direct multi-lane capability probe still distinguishes multi-lane vs legacy binaries.
+        // Direct capability probe distinguishes Option B multi-GPU worker vs legacy binary.
         assert!(pool_2gpu.supports_multi_gpu_for_native(Some(&multi_native)));
-        assert!(pool_2gpu.node_daemon_pid_for(&multi_bin).is_some());
         assert!(!pool_2gpu.supports_multi_gpu_for_native(Some(&legacy_native)));
-        assert!(pool_2gpu.node_daemon_pid_for(&legacy_bin).is_none());
 
         // `machine_row(gpu, true)` vs `machine_row(gpu, false)` must produce distinct cache keys
         // so stale `degree=1` resolutions never shadow multi-lane Ulysses plans.

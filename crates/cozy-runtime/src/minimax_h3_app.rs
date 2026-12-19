@@ -4361,7 +4361,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         writer,
         request_id,
         "decoding",
-        executor_api::ProgressPhase::Decode,
+        executor_api::StagePhase::PeakDecode,
     );
     let decode_t0 = Instant::now();
     let (audio_left, audio_right) = if let Some(avae) = audio_vae {

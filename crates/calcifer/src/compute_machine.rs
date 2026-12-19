@@ -107,6 +107,13 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Halts speculative load-ahead and terminates idle GPU executors/daemons without restarting.
     fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>>;
 
+    /// Deterministically replays this machine's append-only SQLite `NodeScheduler` event log (`cl-1443`).
+    fn scheduler_replay(
+        &self,
+        from_seq: u64,
+        to_seq: Option<u64>,
+    ) -> BoxFuture<'_, Result<v1::SchedulerReplayReport, MachineError>>;
+
     /// Removes a cached model from the machine's store.
     fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>>;
 
@@ -413,6 +420,14 @@ impl ComputeMachine for RemoteMachine {
 
     fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>> {
         Box::pin(self.machine.evict())
+    }
+
+    fn scheduler_replay(
+        &self,
+        from_seq: u64,
+        to_seq: Option<u64>,
+    ) -> BoxFuture<'_, Result<v1::SchedulerReplayReport, MachineError>> {
+        Box::pin(self.machine.scheduler_replay(from_seq, to_seq))
     }
 
     fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
@@ -835,6 +850,19 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.evict().await.map_err(map_in_process_error) })
     }
 
+    fn scheduler_replay(
+        &self,
+        from_seq: u64,
+        to_seq: Option<u64>,
+    ) -> BoxFuture<'_, Result<v1::SchedulerReplayReport, MachineError>> {
+        Box::pin(async move {
+            self.inner
+                .scheduler_replay(from_seq, to_seq)
+                .await
+                .map_err(map_in_process_error)
+        })
+    }
+
     fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
         let asked = asked.clone();
         Box::pin(async move { self.inner.remove_model(asked).await.map_err(map_in_process_error) })
@@ -1213,6 +1241,20 @@ mod tests {
 
         fn evict(&self) -> BoxFuture<'_, Result<v1::Evicted, MachineError>> {
             Box::pin(async { Ok(v1::Evicted::default()) })
+        }
+
+        fn scheduler_replay(
+            &self,
+            from_seq: u64,
+            to_seq: Option<u64>,
+        ) -> BoxFuture<'_, Result<v1::SchedulerReplayReport, MachineError>> {
+            Box::pin(async move {
+                Ok(v1::SchedulerReplayReport {
+                    from_seq,
+                    to_seq,
+                    ..Default::default()
+                })
+            })
         }
 
         fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {

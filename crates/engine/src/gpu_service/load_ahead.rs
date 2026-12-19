@@ -900,8 +900,7 @@ impl Pool {
             .flatten()
             .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
             .collect();
-        let plan_node_daemon_pid =
-            self.active_node_daemon_pid(plan, item.predicted.held.record.native_executor.as_ref());
+        let plan_node_daemon_pid: Option<u32> = None;
         let displaced_peers = item.state.lock().unwrap().displaced_peers.clone();
         let devices: Vec<(usize, Option<u64>, u64)> = lane
             .clone()

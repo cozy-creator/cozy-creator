@@ -469,6 +469,20 @@ paths:
         '200':
           description: Idle GPU executors evicted.
           content: {application/json: {schema: {type: object}}}
+  /v1/scheduler/replay:
+    get:
+      summary: >-
+        Owner-only; deterministically replays this machine's append-only SQLite NodeScheduler event log on CPU
+        from sequence 1 through optional `to_seq`, returning emitted commands from `from_seq` and final state SHA-256
+        (cl-1443).
+      operationId: schedulerReplay
+      parameters:
+        - {name: from_seq, in: query, required: false, schema: {type: integer, minimum: 1}}
+        - {name: to_seq, in: query, required: false, schema: {type: integer, minimum: 1}}
+      responses:
+        '200':
+          description: Deterministic NodeScheduler replay summary.
+          content: {application/json: {schema: {type: object}}}
   /v1/runs/{id}/cancel:
     post:
       summary: >-

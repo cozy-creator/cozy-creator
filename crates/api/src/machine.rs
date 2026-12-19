@@ -191,6 +191,7 @@ pub mod path {
     /// `POST`: halts speculative load-ahead and terminates idle GPU executors/daemons without
     /// restarting the machine or disturbing active foreground runs (`ev-025`).
     pub const EVICT: &str = "/v1/evict";
+    pub const SCHEDULER_REPLAY: &str = "/v1/scheduler/replay";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
     /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
@@ -747,16 +748,19 @@ pub struct WarmSet {
     pub items: Vec<WarmItem>,
 }
 
-/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17; `cl-1426`, Owner decision 2026-12-18):
-/// speculative draft preparation (`Speculative`) stays strictly below standard renders (`Background`),
-/// and live user-blocked interactive requests (`Interactive`) take priority over both.
+/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17; `cl-1426` / `cl-1443`,
+/// Owner decision 2026-12-18): speculative draft preparation (`Speculative`) stays strictly below
+/// standard renders (`Background` / alias `"normal"`), and live user-blocked interactive requests
+/// (`Interactive`) take priority over both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPriority {
     /// Speculative background preparation while the user drafts (`cl-1426`): strictly below active/queued renders.
+    #[serde(alias = "low")]
     Speculative,
     /// Standard generation / batch render (default for backward compatibility).
     #[default]
+    #[serde(alias = "normal")]
     Background,
     /// Live user-blocked interactive request (`qwen4/ask`, prompt enhancer, auto-route, caption).
     Interactive,
@@ -1434,6 +1438,9 @@ pub struct EstimateJob {
     /// its size (`estimate::Shape`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub formula_at: Vec<(JobSize, f64)>,
+    /// Scheduling priority class for unified `api::estimate::plan_queue` Tier 0/1/2 modeling (`cl-1443`).
+    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
+    pub priority: RequestPriority,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1762,10 +1769,6 @@ pub struct StatusFrame {
     /// Probed GPU-to-GPU interconnect class (reported once from startup NVML topology probe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interconnect: Option<InterconnectClass>,
-    /// Logical GPU ordinals currently designated by the runtime as dedicated multi-TE cache GPUs
-    /// (e.g. `[3]` on 4x nodes, `[7]` on 8x nodes).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dedicated_te_gpus: Vec<i32>,
     /// The caller's lists' items (`PUT /v1/upcoming`, `/v1/prepare`), each as its run stands: ready once it succeeded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<RunState>,
@@ -1935,6 +1938,28 @@ pub struct Queued {
     /// Machine GPU indices this run currently holds (empty while queued or on CPU).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<u32>,
+    /// Scheduling priority class of this queued or running root (`cl-1443`).
+    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
+    pub priority: RequestPriority,
+}
+
+/// Deterministic scheduler replay summary returned by `GET /v1/scheduler/replay` (`cl-1443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchedulerReplayReport {
+    pub from_seq: u64,
+    pub to_seq: Option<u64>,
+    pub replayed_events: u64,
+    pub commands_emitted: u64,
+    pub final_state_sha256: String,
+    pub healthy_gpus: u32,
+    pub out_gpus: u32,
+    pub active_jobs: u32,
+    pub queued_jobs: u32,
+    pub live_nccl_comms: u32,
+    pub stale_events_rejected: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_names: Vec<String>,
 }
 
 fn is_zero_i64(n: &i64) -> bool {
@@ -2195,6 +2220,19 @@ pub struct Checkpoint {
     pub drive_bytes: u64,
 }
 
+/// Concise per-GPU residency & preemption summary carried on [`Gpu`] in [`StatusFrame`]
+/// (`cl-1443`) so Calcifer can price warm Tier 0/1/2 interactive placement accurately.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuResidencySummary {
+    pub nvml_free_bytes: u64,
+    pub varena_reclaimable_bytes: u64,
+    pub varena_pinned_bytes: u64,
+    pub nccl_comm_bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warm_models: Vec<String>,
+}
+
 /// One GPU, as measured at boot: identity, memory, driver and family.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2221,6 +2259,15 @@ pub struct Gpu {
     /// machine's start by processes it doesn't run. Empty: in service.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub out_of_service: String,
+    /// True when this GPU can admit a 0 ms Tier 1 interactive co-resident call (`cl-1443`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tier1_capable: bool,
+    /// Estimated Tier 2 cooperative step-boundary yield latency in ms when busy (`cl-1443`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier2_yield_eta_ms: Option<u64>,
+    /// Latest authoritative residency & VRAM/communicator summary (`cl-1443`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency: Option<GpuResidencySummary>,
 }
 
 /// What a machine's NVIDIA GPUs are doing now (`path::GPUS`, cl-1100): one reading each; none from a machine without one.

@@ -335,6 +335,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         )
         .route("/v1/machines/{name}/keepalive", post(machines::keepalive))
         .route("/v1/machines/{name}/evict", post(machines::evict))
+        .route("/v1/machines/{name}/scheduler/replay", get(machines::scheduler_replay))
         .route("/v1/machines/{name}/logs/{log}", get(machines::logs))
         .route("/v1/machines/{name}/gpus", get(machines::gpus))
         .route("/v1/machines/{name}/gpus/now", get(machines::gpus_now))
