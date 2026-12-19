@@ -1700,13 +1700,33 @@ pub struct KernelPinsBuildFeatures {
     pub dev_unpinned: bool,
 }
 
+/// Extract the actual Cargo profile directory name (`debug`, `release`, `rc-dev`, `dist`, ...)
+/// from Cargo's `OUT_DIR` layout `<target_dir>[/<triple>]/<profile_dir>/build/<pkg>-<hash>/out`.
+///
+/// Cargo ALWAYS sets `PROFILE=release` for every custom profile inheriting from `release`
+/// (including `[profile.dist]` and `[profile.rc-dev]`), never `PROFILE=dist` (`cl-1446`).
+/// Checking the exact structural parent of `build/<pkg>-<hash>/out` avoids false positives from
+/// unrelated ancestor path components (e.g. a checkout under `/tmp/dist/`).
+pub fn detect_cargo_profile_dir(out_dir: &Path) -> Option<&str> {
+    if out_dir.file_name()?.to_str()? != "out" {
+        return None;
+    }
+    let pkg_dir = out_dir.parent()?;
+    let build_dir = pkg_dir.parent()?;
+    if build_dir.file_name()?.to_str()? != "build" {
+        return None;
+    }
+    build_dir.parent()?.file_name()?.to_str()
+}
+
 pub fn resolve_kernel_pins_build_policy(
     profile: &str,
+    profile_dir: Option<&str>,
     features: KernelPinsBuildFeatures,
 ) -> Result<KernelPinsBuildPolicy, String> {
     let profile = profile.trim();
     let is_debug_profile = profile == "debug";
-    let is_dist_profile = profile == "dist";
+    let is_dist_profile = profile_dir.map(str::trim) == Some("dist");
 
     if features.dev_unpinned && (features.strict_all || features.strict_linux_x86_64) {
         return Err(
@@ -3068,9 +3088,37 @@ fields = [
 
     #[test]
     fn code_driven_build_policy_and_shipped_sm_lists() {
-        // Release packaging (`dist`) is ALWAYS strict All and refuses `dev-unpinned-kernels`.
+        // Cargo sets `PROFILE=release` for `[profile.dist]` and `[profile.rc-dev]`; the actual
+        // profile directory is extracted structurally from `OUT_DIR` (`<profile>/build/<pkg>/out`).
         assert_eq!(
-            resolve_kernel_pins_build_policy("dist", KernelPinsBuildFeatures::default()).unwrap(),
+            detect_cargo_profile_dir(Path::new(
+                "/work/target/x86_64-unknown-linux-gnu/dist/build/strassen-kernels-abc123/out"
+            )),
+            Some("dist")
+        );
+        assert_eq!(
+            detect_cargo_profile_dir(Path::new(
+                "/tmp/dist/repo/target/debug/build/strassen-kernels-abc123/out"
+            )),
+            Some("debug")
+        );
+        assert_eq!(
+            detect_cargo_profile_dir(Path::new(
+                "/work/target/rc-dev/build/strassen-kernels-abc123/out"
+            )),
+            Some("rc-dev")
+        );
+        assert_eq!(detect_cargo_profile_dir(Path::new("/tmp/dist/out")), None);
+
+        // Release packaging (`PROFILE=release`, `profile_dir=Some("dist")`) is ALWAYS strict All
+        // and refuses `dev-unpinned-kernels`.
+        assert_eq!(
+            resolve_kernel_pins_build_policy(
+                "release",
+                Some("dist"),
+                KernelPinsBuildFeatures::default()
+            )
+            .unwrap(),
             KernelPinsBuildPolicy {
                 strict: true,
                 platform_set: PlatformSet::All,
@@ -3078,7 +3126,8 @@ fields = [
         );
         assert!(
             resolve_kernel_pins_build_policy(
-                "dist",
+                "release",
+                Some("dist"),
                 KernelPinsBuildFeatures {
                     dev_unpinned: true,
                     ..Default::default()
@@ -3093,21 +3142,21 @@ fields = [
             ..Default::default()
         };
         assert_eq!(
-            resolve_kernel_pins_build_policy("debug", cozy_default).unwrap(),
+            resolve_kernel_pins_build_policy("debug", Some("debug"), cozy_default).unwrap(),
             KernelPinsBuildPolicy {
                 strict: false,
                 platform_set: PlatformSet::All,
             }
         );
         assert_eq!(
-            resolve_kernel_pins_build_policy("release", cozy_default).unwrap(),
+            resolve_kernel_pins_build_policy("release", Some("release"), cozy_default).unwrap(),
             KernelPinsBuildPolicy {
                 strict: true,
                 platform_set: PlatformSet::All,
             }
         );
         assert_eq!(
-            resolve_kernel_pins_build_policy("rc-dev", cozy_default).unwrap(),
+            resolve_kernel_pins_build_policy("release", Some("rc-dev"), cozy_default).unwrap(),
             KernelPinsBuildPolicy {
                 strict: true,
                 platform_set: PlatformSet::All,
@@ -3117,6 +3166,7 @@ fields = [
         assert_eq!(
             resolve_kernel_pins_build_policy(
                 "release",
+                Some("release"),
                 KernelPinsBuildFeatures {
                     strict_release: true,
                     dev_unpinned: true,
@@ -3133,7 +3183,8 @@ fields = [
         // `rc-dev.yaml` feature `strict-kernel-pins-linux-x86_64` enforces LinuxX86_64.
         assert_eq!(
             resolve_kernel_pins_build_policy(
-                "rc-dev",
+                "release",
+                Some("rc-dev"),
                 KernelPinsBuildFeatures {
                     strict_release: true,
                     strict_linux_x86_64: true,
@@ -3150,6 +3201,7 @@ fields = [
         assert!(
             resolve_kernel_pins_build_policy(
                 "debug",
+                Some("debug"),
                 KernelPinsBuildFeatures {
                     strict_all: true,
                     dev_unpinned: true,

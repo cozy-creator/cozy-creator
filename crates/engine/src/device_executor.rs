@@ -1046,6 +1046,23 @@ fn llm_cli_caps(binary: &Path, environment: &BTreeMap<String, String>) -> LlmCli
     caps
 }
 
+/// Fail closed (`cl-1446`, reopens `cr-397`): refuse starting a strict-pinned GPU executor
+/// without an explicitly verified `--sidecar` / `--metallib` directory unless an explicit dev
+/// override is active, preventing `cozy-runtime` from falling back to unverified cached sidecars.
+fn validate_sidecar_dir_for_spawn(
+    sidecar_dir: Option<&Path>,
+    requires_gpu: bool,
+    strict_pins: bool,
+    allow_unpinned: bool,
+) -> io::Result<()> {
+    if requires_gpu && strict_pins && !allow_unpinned && sidecar_dir.is_none() {
+        return Err(io::Error::other(
+            "refusing to start strict-pinned GPU executor without a verified --sidecar / --metallib directory (sidecar_abi_mismatch): local kernel sidecar verification failed or sidecar is missing; run `cozy doctor --install-gpu` or pass `--allow-unpinned-kernels` for local dev",
+        ));
+    }
+    Ok(())
+}
+
 impl DeviceExecutor {
 
     pub(crate) fn spawn_owned(
@@ -1093,6 +1110,16 @@ impl DeviceExecutor {
                 }
             }
             _ => {
+                let allow_unpinned =
+                    crate::machine::local_sidecars::allow_unpinned_kernels_for_executors()
+                        || strassen_kernels::pins::allow_unpinned_kernels_active();
+                let requires_gpu = !config.seal.devices.trim().is_empty();
+                validate_sidecar_dir_for_spawn(
+                    config.sidecar_dir.as_deref(),
+                    requires_gpu,
+                    strassen_kernels::pins::strict_kernel_pins_enabled(),
+                    allow_unpinned,
+                )?;
                 if let Some(sidecar_dir) = &config.sidecar_dir {
                     if cfg!(target_os = "macos") {
                         args.push("--metallib".into());
@@ -1100,6 +1127,9 @@ impl DeviceExecutor {
                         args.push("--sidecar".into());
                     }
                     args.push(sidecar_dir.as_os_str().to_os_string());
+                }
+                if allow_unpinned {
+                    args.push("--allow-unpinned-kernels".into());
                 }
                 if let Some(llm_bin) = &config.llm_bin {
                     args.push("--llm-bin".into());
@@ -3138,5 +3168,23 @@ mod tests {
         drop(invoking);
         assert_eq!(ahead.current(), None);
         assert!(!ahead.active());
+    }
+
+    #[test]
+    fn strict_gpu_spawn_refuses_missing_sidecar_dir_unless_dev_override() {
+        let verified = Path::new("/home/user/.cozy/sidecars/v0.29.0");
+        // Strict GPU spawn with None sidecar_dir fails closed.
+        let err = validate_sidecar_dir_for_spawn(None, true, true, false).unwrap_err();
+        assert!(err.to_string().contains("strict-pinned GPU executor"));
+        assert!(err.to_string().contains("sidecar_abi_mismatch"));
+
+        // Verified sidecar_dir passes.
+        validate_sidecar_dir_for_spawn(Some(verified), true, true, false).unwrap();
+        // CPU-only / non-GPU probe (devices == "") passes without sidecar_dir.
+        validate_sidecar_dir_for_spawn(None, false, true, false).unwrap();
+        // Unpinned local dev build passes.
+        validate_sidecar_dir_for_spawn(None, true, false, false).unwrap();
+        // Explicit dev override passes.
+        validate_sidecar_dir_for_spawn(None, true, true, true).unwrap();
     }
 }

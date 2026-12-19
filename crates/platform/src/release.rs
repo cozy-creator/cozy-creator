@@ -3,8 +3,9 @@
 //! (`<archive>.sigstore.jsonl`, one Sigstore bundle per line) must verify as this repo's release
 //! workflow run from that release's own tag, pinned by GitHub repository id so a rename keeps
 //! verifying and a repo that takes an old name never does. Rolling RC `cozy` builds (`rc-dev.yaml`)
-//! and Strassen releases (`strassen-publish.yaml`, `strassen-rc-dev.yaml`) are verified the same way
-//! (xs-248).
+//! and `cozy-llama` / Strassen runtime releases (`cozy-publish.yaml`, `rc-dev.yaml`,
+//! `_build-llama.yaml`, plus legacy `strassen-publish.yaml`, `strassen-rc-dev.yaml`) are verified
+//! the same way (xs-248).
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -23,14 +24,14 @@ const ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// cozy-creator's GitHub id, which a rename keeps.
 const REPOSITORY_ID: &str = "1345607976";
 
-/// Who may sign: a repository's workflow (`.github/workflows/<file>`), run from one of `refs`.
+/// Who may sign: one of a repository's workflows (`.github/workflows/<file>`), run from one of `refs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workflow {
     repository_id: &'static str,
-    file: &'static str,
+    files: &'static [&'static str],
     refs: Vec<String>,
     /// Also allow release-candidate branches `refs/heads/rc/<X.Y.Z>` of the pinned repository
-    /// (used only by moving `strassen-rc-dev` until sidecars fold into the `cozy` release).
+    /// (used only by moving `strassen-rc-dev` until `cozy-llama` is retired by D3).
     allow_rc_branches: bool,
 }
 
@@ -40,7 +41,7 @@ impl Workflow {
     pub fn cozy(version: &str) -> Self {
         Self {
             repository_id: REPOSITORY_ID,
-            file: "cozy-publish.yaml",
+            files: &["cozy-publish.yaml"],
             refs: vec![format!("refs/tags/v{version}")],
             allow_rc_branches: false,
         }
@@ -51,52 +52,90 @@ impl Workflow {
     pub fn rc_dev(rc_version: &str) -> Self {
         Self {
             repository_id: REPOSITORY_ID,
-            file: "rc-dev.yaml",
+            files: &["rc-dev.yaml"],
             refs: vec![format!("refs/heads/rc/{rc_version}")],
             allow_rc_branches: false,
         }
     }
 
-    /// The workflow that publishes Strassen native runtime releases (`strassen-v*` / `strassen-rc-*`)
-    /// in `cozy-creator/cozy-creator`.
-    /// Versioned `strassen-v*` releases verify ONLY when signed at their exact `refs/tags/<tag>`
-    /// (xs-248); rolling `strassen-rc-<X.Y.Z>` releases verify at `refs/tags/<tag>` or their exact
-    /// matching `refs/heads/rc/<X.Y.Z>` branch.
+    /// The workflows that publish `cozy-llama` / Strassen native runtime releases (`strassen-v*` /
+    /// `strassen-rc-*`) in `cozy-creator/cozy-creator` (`_build-llama.yaml`, `cozy-publish.yaml`,
+    /// legacy `strassen-publish.yaml`, and `rc-dev.yaml` for `strassen-rc-*`).
+    /// Versioned `strassen-v<ver>` releases verify ONLY when signed at exact `refs/tags/strassen-v<ver>`
+    /// or their paired release tag `refs/tags/v<ver>` (xs-248); rolling `strassen-rc-<X.Y.Z>`
+    /// releases verify at `refs/tags/<tag>` or their exact matching `refs/heads/rc/<X.Y.Z>` branch.
     pub fn strassen(tag: &str) -> Self {
         let mut refs = vec![format!("refs/tags/{tag}")];
-        if let Some(rc) = tag.strip_prefix("strassen-rc-") {
+        let files: &'static [&'static str] = if let Some(ver) = tag.strip_prefix("strassen-v") {
+            if !ver.is_empty() {
+                refs.push(format!("refs/tags/v{ver}"));
+            }
+            &["strassen-publish.yaml", "cozy-publish.yaml", "_build-llama.yaml"]
+        } else if let Some(rc) = tag.strip_prefix("strassen-rc-") {
             if is_rc_branch_version(rc) {
                 refs.push(format!("refs/heads/rc/{rc}"));
             }
-        }
+            &[
+                "strassen-publish.yaml",
+                "cozy-publish.yaml",
+                "rc-dev.yaml",
+                "_build-llama.yaml",
+            ]
+        } else {
+            &["strassen-publish.yaml", "cozy-publish.yaml", "_build-llama.yaml"]
+        };
         Self {
             repository_id: REPOSITORY_ID,
-            file: "strassen-publish.yaml",
+            files,
             refs,
             allow_rc_branches: false,
         }
     }
 
-    /// The workflow that publishes moving Strassen RC-dev release bundles (`strassen-rc-dev`)
-    /// in `cozy-creator/cozy-creator` (from an `rc/X.Y.Z` branch).
+    /// The workflows that publish moving `cozy-llama` RC-dev bundles (`strassen-rc-dev`)
+    /// in `cozy-creator/cozy-creator` from an `rc/X.Y.Z` branch (`_build-llama.yaml`,
+    /// `rc-dev.yaml`, and legacy `strassen-rc-dev.yaml`).
     pub fn strassen_rc_dev() -> Self {
         Self {
             repository_id: REPOSITORY_ID,
-            file: "strassen-rc-dev.yaml",
+            files: &["strassen-rc-dev.yaml", "rc-dev.yaml", "_build-llama.yaml"],
             refs: vec![],
             allow_rc_branches: true,
         }
     }
 
+    fn matches_signer(&self, repository: &str, signer: &str) -> bool {
+        if repository.is_empty() {
+            return false;
+        }
+        let exact = self.files.iter().any(|file| {
+            self.refs
+                .iter()
+                .any(|at| signer == format!("{repository}/.github/workflows/{file}@{at}"))
+        });
+        let rc_branch = self.allow_rc_branches
+            && self.files.iter().any(|file| {
+                signer
+                    .strip_prefix(&format!("{repository}/.github/workflows/{file}@refs/heads/rc/"))
+                    .is_some_and(is_rc_branch_version)
+            });
+        exact || rc_branch
+    }
+
     fn said(&self) -> String {
+        let workflows = self.files.join(" or ");
         if self.refs.is_empty() && self.allow_rc_branches {
             return format!(
-                "{} of GitHub repository {} from refs/heads/rc/*",
-                self.file, self.repository_id
+                "{workflows} of GitHub repository {} from refs/heads/rc/*",
+                self.repository_id
             );
         }
         let rc = if self.allow_rc_branches { " or refs/heads/rc/*" } else { "" };
-        format!("{} of GitHub repository {} from {}{rc}", self.file, self.repository_id, self.refs.join(" or "))
+        format!(
+            "{workflows} of GitHub repository {} from {}{rc}",
+            self.repository_id,
+            self.refs.join(" or ")
+        )
     }
 }
 
@@ -310,12 +349,7 @@ fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<Verifie
     let repository = claims.and_then(|c| c.source_repository_uri.as_deref()).unwrap_or_default();
     let id = claims.and_then(|c| c.source_repository_identifier.as_deref()).unwrap_or_default();
     let commit = claims.and_then(|c| c.source_repository_digest.as_deref()).unwrap_or_default();
-    let exact = workflow.refs.iter().any(|at| signer == format!("{repository}/.github/workflows/{}@{at}", workflow.file));
-    let rc_branch = workflow.allow_rc_branches
-        && signer
-            .strip_prefix(&format!("{repository}/.github/workflows/{}@refs/heads/rc/", workflow.file))
-            .is_some_and(is_rc_branch_version);
-    let ours = !repository.is_empty() && (exact || rc_branch);
+    let ours = workflow.matches_signer(repository, signer);
     if result.certificate_verified() && id == workflow.repository_id && ours {
         Ok(VerifiedBundle {
             signer: signer.to_owned(),
@@ -1028,10 +1062,12 @@ mod tests {
         assert!(!strassen_tag_valid("strassen-v0.29..5"));
 
         let wf = Workflow::strassen_rc_dev();
-        assert_eq!(wf.file, "strassen-rc-dev.yaml");
+        assert_eq!(wf.files, &["strassen-rc-dev.yaml", "rc-dev.yaml", "_build-llama.yaml"]);
         assert!(wf.allow_rc_branches);
         assert!(wf.refs.is_empty());
         assert!(wf.said().contains("strassen-rc-dev.yaml"));
+        assert!(wf.said().contains("rc-dev.yaml"));
+        assert!(wf.said().contains("_build-llama.yaml"));
         assert!(wf.said().contains("refs/heads/rc/*"));
         assert_eq!(
             strassen_rc_dev_dir(),
@@ -1041,26 +1077,50 @@ mod tests {
         let err = strassen_rc_dev_manifest("{}", "bundles.jsonl", "").unwrap_err();
         assert_eq!(err.code, "unattested");
 
+        let repo = "https://github.com/cozy-creator/cozy-creator";
+        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/strassen-rc-dev.yaml@refs/heads/rc/0.29.0")));
+        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
+        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
+        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/master")));
+        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/feature")));
+        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/heads/rc/0.29.0")));
+
         // xs-248: versioned releases verify ONLY at their own exact tag (no master, no wildcard rc/*).
         let cozy_wf = Workflow::cozy("0.29.0");
-        assert_eq!(cozy_wf.file, "cozy-publish.yaml");
+        assert_eq!(cozy_wf.files, &["cozy-publish.yaml"]);
         assert_eq!(cozy_wf.refs, vec!["refs/tags/v0.29.0"]);
         assert!(!cozy_wf.allow_rc_branches);
+        assert!(cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/cozy-publish.yaml@refs/tags/v0.29.0")));
+        assert!(!cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.0")));
 
         let sv_wf = Workflow::strassen("strassen-v0.29.17");
-        assert_eq!(sv_wf.file, "strassen-publish.yaml");
-        assert_eq!(sv_wf.refs, vec!["refs/tags/strassen-v0.29.17"]);
+        assert_eq!(sv_wf.files, &["strassen-publish.yaml", "cozy-publish.yaml", "_build-llama.yaml"]);
+        assert_eq!(sv_wf.refs, vec!["refs/tags/strassen-v0.29.17", "refs/tags/v0.29.17"]);
         assert!(!sv_wf.allow_rc_branches);
+        assert!(sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/strassen-publish.yaml@refs/tags/strassen-v0.29.17")));
+        assert!(sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/cozy-publish.yaml@refs/tags/v0.29.17")));
+        assert!(sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.17")));
+        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.16")));
+        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
+        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/master")));
+        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/tags/v0.29.17")));
 
         let src_wf = Workflow::strassen("strassen-rc-0.29.0");
+        assert_eq!(
+            src_wf.files,
+            &["strassen-publish.yaml", "cozy-publish.yaml", "rc-dev.yaml", "_build-llama.yaml"]
+        );
         assert_eq!(
             src_wf.refs,
             vec!["refs/tags/strassen-rc-0.29.0", "refs/heads/rc/0.29.0"]
         );
         assert!(!src_wf.allow_rc_branches);
+        assert!(src_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
+        assert!(src_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
+        assert!(!src_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.30.0")));
 
         let rc_wf = Workflow::rc_dev("0.29.0");
-        assert_eq!(rc_wf.file, "rc-dev.yaml");
+        assert_eq!(rc_wf.files, &["rc-dev.yaml"]);
         assert_eq!(rc_wf.refs, vec!["refs/heads/rc/0.29.0"]);
         assert!(!rc_wf.allow_rc_branches);
 

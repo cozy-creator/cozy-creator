@@ -7,7 +7,9 @@
 
 use std::path::PathBuf;
 
-use strassen_kernels_codegen::{KernelPinsBuildFeatures, resolve_kernel_pins_build_policy};
+use strassen_kernels_codegen::{
+    KernelPinsBuildFeatures, detect_cargo_profile_dir, resolve_kernel_pins_build_policy,
+};
 
 fn main() {
     let manifest_dir =
@@ -46,8 +48,9 @@ fn main() {
         );
     }
 
-    // 3. Resolve code-driven strictness policy from Cargo profile + Cargo features.
+    // 3. Resolve code-driven strictness policy from Cargo profile + `OUT_DIR` profile dir + features.
     let profile = std::env::var("PROFILE").expect("PROFILE not set by Cargo");
+    let profile_dir = detect_cargo_profile_dir(&out_dir);
     let features = KernelPinsBuildFeatures {
         strict_all: std::env::var_os("CARGO_FEATURE_STRICT_KERNEL_PINS").is_some(),
         strict_linux_x86_64: std::env::var_os("CARGO_FEATURE_STRICT_KERNEL_PINS_LINUX_X86_64")
@@ -55,7 +58,7 @@ fn main() {
         strict_release: std::env::var_os("CARGO_FEATURE_STRICT_KERNEL_PINS_RELEASE").is_some(),
         dev_unpinned: std::env::var_os("CARGO_FEATURE_DEV_UNPINNED_KERNELS").is_some(),
     };
-    let policy = resolve_kernel_pins_build_policy(&profile, features)
+    let policy = resolve_kernel_pins_build_policy(&profile, profile_dir, features)
         .unwrap_or_else(|e| panic!("invalid kernel pins build configuration: {e}"));
 
     // 4. Generate compiled-in `KERNEL_PINS` table from `COZY_KERNEL_PINS_FILE` (or default `kernel-pins.toml`).

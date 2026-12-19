@@ -129,6 +129,20 @@ jobs:
       platform_set: linux-x86_64
       sha: ${{ github.sha }}
 
+  # Hash-cached `cozy-llama` builder/publisher onto `strassen-rc-dev` (retained while D3 keeps
+  # `cozy-llama` in service; skips in ~10s whenever `cozy-llm`'s crate closure is unchanged).
+  llama:
+    needs: changed
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    uses: ./.github/workflows/_build-llama.yaml
+    with:
+      mode: rc-dev
+      sha: ${{ github.sha }}
+
   build:
     needs: [changed, kernels]
     if: needs.changed.outputs.build != ''

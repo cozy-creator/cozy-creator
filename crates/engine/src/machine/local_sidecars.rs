@@ -32,9 +32,26 @@ use std::{
     fs::{self, File},
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
+
+/// Process-local flag mirroring whether the running Engine permits dev-only unpinned kernel
+/// sidecars (`--allow-unpinned-kernels` or an active manual `--strassen` hot-swap), consulted by
+/// `device_executor` when deciding whether to fail closed on missing `--sidecar` or pass
+/// `--allow-unpinned-kernels` to spawned `cozy-runtime` children (`cl-1446`).
+static ALLOW_UNPINNED_KERNELS_FOR_EXECUTORS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_allow_unpinned_kernels_for_executors(allow: bool) {
+    ALLOW_UNPINNED_KERNELS_FOR_EXECUTORS.store(allow, Ordering::Release);
+}
+
+pub(crate) fn allow_unpinned_kernels_for_executors() -> bool {
+    ALLOW_UNPINNED_KERNELS_FOR_EXECUTORS.load(Ordering::Acquire)
+}
 
 use futures_util::StreamExt as _;
 use platform::{
@@ -2119,6 +2136,7 @@ pub(crate) fn ensure_on_boot(
     };
 
     let manual_override = updates.has_manual_strassen_override() || allow_unpinned_kernels;
+    set_allow_unpinned_kernels_for_executors(manual_override);
     let pins = current_pins_report();
 
     let _lock = match acquire_sidecars_lock(home) {
@@ -2611,6 +2629,7 @@ pub(crate) fn is_sidecar_error(message: &str) -> bool {
     lower.contains("cozy_kernels_abi_version")
         || lower.contains("kernel_table")
         || lower.contains("sidecar_abi_mismatch")
+        || lower.contains("sidecar sha-256 digest mismatch")
         || ((lower.contains("libstrassen_kernels_sm") || lower.contains("strassen_kernels_sm"))
             && (lower.contains("missing")
                 || lower.contains("not found")
@@ -2705,6 +2724,9 @@ impl SidecarHealer {
 
     fn ensure_ready_inner(&self, force: bool) -> (Option<ProvisionedEnv>, bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let manual_override =
+            self.updates.has_manual_strassen_override() || self.allow_unpinned_kernels;
+        set_allow_unpinned_kernels_for_executors(manual_override);
         let Ok(dirs) = resolve_dirs(&self.paths, &self.home) else {
             return (None, false);
         };
@@ -2728,8 +2750,6 @@ impl SidecarHealer {
         }
 
         // Fast check without network if completeness + ABI probe already pass.
-        let manual_override =
-            self.updates.has_manual_strassen_override() || self.allow_unpinned_kernels;
         if check_completeness_for_host(&dirs, release::TARGET, &self.backend, manual_override)
             .is_complete()
         {

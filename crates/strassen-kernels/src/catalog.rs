@@ -954,11 +954,67 @@ pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
     )
 }
 
-/// Return the first existing Strassen kernel sidecar file on disk for `arch`.
+/// Return the first existing Strassen kernel sidecar file on disk for `arch` that satisfies
+/// the active compiled-in `KERNEL_PINS` SHA-256 contract (`cl-1446`).
+///
+/// In strict builds (when no explicit `--allow-unpinned-kernels` dev override is active),
+/// candidates whose SHA-256 digest does not match [`crate::pins::expected_sha256_for_arch`] are
+/// skipped and never silently returned; if no valid pin exists for `arch`, returns `None`.
 pub fn discover_sidecar_path(arch: SmArch) -> Option<PathBuf> {
-    sidecar_search_candidates(arch)
-        .into_iter()
-        .find(|p| p.is_file())
+    discover_sidecar_path_from_candidates(
+        sidecar_search_candidates(arch),
+        arch,
+        crate::pins::strict_kernel_pins_enabled(),
+        crate::pins::allow_unpinned_kernels_active(),
+        crate::pins::expected_sha256_for_arch,
+    )
+}
+
+fn discover_sidecar_path_from_candidates(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    arch: SmArch,
+    strict_pins: bool,
+    allow_unpinned: bool,
+    expected_sha_lookup: impl Fn(SmArch) -> Option<&'static str>,
+) -> Option<PathBuf> {
+    let required_sha = if allow_unpinned {
+        None
+    } else {
+        match expected_sha_lookup(arch) {
+            Some(sha) => Some(sha),
+            None if strict_pins => return None,
+            None => None,
+        }
+    };
+    candidates.into_iter().find(|p| {
+        if !p.is_file() {
+            return false;
+        }
+        let Some(expected_sha) = required_sha else {
+            return true;
+        };
+        match crate::pins::sha256_file(p) {
+            Ok(actual_sha) if actual_sha.eq_ignore_ascii_case(expected_sha) => true,
+            Ok(actual_sha) => {
+                tracing::warn!(
+                    path = %p.display(),
+                    sm = arch.as_str(),
+                    expected = expected_sha,
+                    actual = %actual_sha,
+                    "skipping unverified kernel sidecar candidate with mismatched SHA-256 digest"
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %p.display(),
+                    sm = arch.as_str(),
+                    "skipping unreadable kernel sidecar candidate: {err}"
+                );
+                false
+            }
+        }
+    })
 }
 
 /// Functional category of a native CUDA kernel.
@@ -1966,5 +2022,56 @@ mod tests {
                 PathBuf::from("cublasLt64_12.dll"),
             ]
         );
+    }
+
+    #[test]
+    fn discover_sidecar_path_fails_closed_on_mismatched_sha256_in_strict_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale_sm120.so");
+        let good = dir.path().join("good_sm120.so");
+        std::fs::write(&stale, b"stale-unverified-blob").unwrap();
+        std::fs::write(&good, b"verified-pinned-blob").unwrap();
+        let good_sha = crate::pins::sha256_file(&good).unwrap();
+        let good_sha_static: &'static str = Box::leak(good_sha.into_boxed_str());
+
+        // Strict mode skips stale blob and finds the verified blob.
+        let found = discover_sidecar_path_from_candidates(
+            vec![stale.clone(), good.clone()],
+            SmArch::Sm120,
+            true,
+            false,
+            |_| Some(good_sha_static),
+        );
+        assert_eq!(found, Some(good.clone()));
+
+        // Strict mode with ONLY a stale blob returns None (never returns unverified blob!).
+        let none = discover_sidecar_path_from_candidates(
+            vec![stale.clone()],
+            SmArch::Sm120,
+            true,
+            false,
+            |_| Some(good_sha_static),
+        );
+        assert_eq!(none, None);
+
+        // Strict mode with missing pin returns None even when files exist.
+        let missing_pin = discover_sidecar_path_from_candidates(
+            vec![good.clone()],
+            SmArch::Sm120,
+            true,
+            false,
+            |_| None,
+        );
+        assert_eq!(missing_pin, None);
+
+        // Explicit dev-only allow_unpinned permits the first existing file.
+        let override_found = discover_sidecar_path_from_candidates(
+            vec![stale.clone(), good],
+            SmArch::Sm120,
+            true,
+            true,
+            |_| Some(good_sha_static),
+        );
+        assert_eq!(override_found, Some(stale));
     }
 }
