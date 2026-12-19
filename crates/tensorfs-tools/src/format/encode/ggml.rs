@@ -4,6 +4,8 @@
 //! fuses a multiply-add; Rust never does. Without an importance matrix these are what
 //! llama-quantize writes (`ggml_quantize_chunk`), so a lane's bytes equal its output.
 
+use rayon::prelude::*;
+
 use super::{part, value_rows, Input, QuantizationStats, Quantized};
 use crate::format::decode::ggml::{Type, STRUCTS};
 use crate::format::{Dtype, Error, Result};
@@ -73,17 +75,8 @@ pub(super) fn reference(input: &Input) -> Result<Quantized> {
         }
         Ok(stats)
     };
-    #[cfg(feature = "svdq")]
-    let each: Vec<Result<QuantizationStats>> = {
-        use rayon::prelude::*;
-        out.par_chunks_mut(blocks * size)
-            .enumerate()
-            .map(encode)
-            .collect()
-    };
-    #[cfg(not(feature = "svdq"))]
     let each: Vec<Result<QuantizationStats>> = out
-        .chunks_mut(blocks * size)
+        .par_chunks_mut(blocks * size)
         .enumerate()
         .map(encode)
         .collect();

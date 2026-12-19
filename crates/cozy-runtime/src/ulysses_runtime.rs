@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -28,15 +28,69 @@ use executor_api::ParallelCapability;
 use strassen::engine::ProcessGroup;
 use strassen::{Error, Result};
 
+use crate::plugin_host::PluginRegistry;
+
 #[cfg(feature = "cuda")]
 use std::collections::HashMap;
 
 #[cfg(feature = "cuda")]
 use crate::warm_cache::WarmRunnerCache;
 
-/// Supported Ulysses parallelism degrees across all 4 wired DiT families
-/// (Owner decision (2026-12-18): drop degree 3 to match the 11-17 ruling `[1, 2, 4, 7, 8]`).
-pub const DEFAULT_ULYSSES_DEGREES: &[u32] = &[1, 2, 4, 7, 8];
+/// Wired multi-GPU Ulysses `(family, entrypoints)` pairs.
+///
+/// Supported parallelism degrees for each wired family are never duplicated here; they are
+/// derived from the registered [`strassen_model::ModelPlugin::parallel_degrees`] (which defaults
+/// to [`cozy_model_catalog::ALL_SPECS`] `spec.parallel_degrees`) via [`PluginRegistry`].
+const ULYSSES_WIRED_FAMILIES: &[(&str, &[&str])] = &[
+    (
+        "minimax-h3",
+        &[
+            "generate",
+            "fl2va_segment",
+            "ref2va_segment",
+            "edit",
+            "retake",
+            "regenerate_shot",
+            "orbit",
+        ],
+    ),
+    ("minimax-h3-image", &["generate", "edit"]),
+    ("ltx25", &["generate", "retake"]),
+    ("kandinsky-6", &["generate"]),
+];
+
+fn builtin_plugin_registry() -> &'static PluginRegistry {
+    static REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(PluginRegistry::default_builtin)
+}
+
+fn supported_degrees_for_wired_family(family: &str, nccl_revoke_ready: bool) -> Vec<u32> {
+    if !nccl_revoke_ready {
+        return vec![1];
+    }
+    let raw_degrees: &'static [usize] = builtin_plugin_registry()
+        .resolve(family)
+        .map(|plugin| plugin.parallel_degrees())
+        .or_else(|| {
+            let norm = normalize_parallel_family(family);
+            cozy_model_catalog::ALL_SPECS
+                .iter()
+                .find(|spec| normalize_parallel_family(spec.family) == norm)
+                .map(|spec| spec.parallel_degrees)
+        })
+        .unwrap_or(&[1]);
+    let mut degrees: Vec<u32> = raw_degrees
+        .iter()
+        .copied()
+        .filter_map(|d| u32::try_from(d).ok().filter(|&v| v >= 1))
+        .collect();
+    degrees.sort_unstable();
+    degrees.dedup();
+    if degrees.is_empty() {
+        degrees.push(1);
+    }
+    degrees
+}
 
 /// Default minimum packed sequence token count before engaging Ulysses on NVLink/NVSwitch.
 pub const DEFAULT_MIN_TOKENS_NVLINK: usize = 10_000;
@@ -86,9 +140,10 @@ pub fn nccl_multi_gpu_ready() -> bool {
 /// Return the truthful, compiled-in multi-GPU [`ParallelCapability`] list advertised in `Hello`.
 ///
 /// - Strictly returns an empty list when compiled without `--features cuda` (fail closed).
-/// - Under `--features cuda`, advertises degrees `> 1` (`DEFAULT_ULYSSES_DEGREES`) ONLY when
-///   the cached startup NCCL probe reports `libnccl.so.2` loaded AND `has_comm_revoke() == true`;
-///   otherwise advertises only `[1]`.
+/// - Under `--features cuda`, derives per-family degrees from [`PluginRegistry`] /
+///   [`cozy_model_catalog::ALL_SPECS`] (restricted to families with wired Ulysses multi-rank
+///   support) and advertises degrees `> 1` ONLY when the cached startup NCCL probe reports
+///   `libnccl.so.2` loaded AND `has_comm_revoke() == true`; otherwise advertises only `[1]`.
 pub fn compiled_parallel_capabilities() -> Vec<ParallelCapability> {
     parallel_capabilities_for_probe(cfg!(feature = "cuda"), nccl_multi_gpu_ready())
 }
@@ -106,49 +161,16 @@ pub fn parallel_capabilities_for_probe(
     if !cuda_compiled {
         return Vec::new();
     }
-    let supported_degrees = if nccl_revoke_ready {
-        DEFAULT_ULYSSES_DEGREES.to_vec()
-    } else {
-        vec![1]
-    };
-    vec![
-        ParallelCapability {
-            family: "minimax-h3".to_owned(),
-            entrypoints: vec![
-                "generate".to_owned(),
-                "fl2va_segment".to_owned(),
-                "ref2va_segment".to_owned(),
-                "edit".to_owned(),
-                "retake".to_owned(),
-                "regenerate_shot".to_owned(),
-                "orbit".to_owned(),
-            ],
-            supported_degrees: supported_degrees.clone(),
+    ULYSSES_WIRED_FAMILIES
+        .iter()
+        .map(|&(family, entrypoints)| ParallelCapability {
+            family: family.to_owned(),
+            entrypoints: entrypoints.iter().map(|&ep| ep.to_owned()).collect(),
+            supported_degrees: supported_degrees_for_wired_family(family, nccl_revoke_ready),
             min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
             min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
-        },
-        ParallelCapability {
-            family: "minimax-h3-image".to_owned(),
-            entrypoints: vec!["generate".to_owned(), "edit".to_owned()],
-            supported_degrees: supported_degrees.clone(),
-            min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
-            min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
-        },
-        ParallelCapability {
-            family: "ltx25".to_owned(),
-            entrypoints: vec!["generate".to_owned(), "retake".to_owned()],
-            supported_degrees: supported_degrees.clone(),
-            min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
-            min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
-        },
-        ParallelCapability {
-            family: "kandinsky-6".to_owned(),
-            entrypoints: vec!["generate".to_owned()],
-            supported_degrees,
-            min_tokens_nvlink: DEFAULT_MIN_TOKENS_NVLINK,
-            min_tokens_pcie: DEFAULT_MIN_TOKENS_PCIE,
-        },
-    ]
+        })
+        .collect()
 }
 
 /// Normalize external package/family slugs (`"ltx-2.5"` -> `"ltx25"`) to canonical runtime family.
@@ -2501,10 +2523,54 @@ mod tests {
 
         // Single-GPU models & non-Ulysses entrypoints stay strictly absent (fail closed!)
         assert!(lookup_parallel_capability_in(&caps, "minimax-h3", "latent_upscale").is_none());
+        assert!(lookup_parallel_capability_in(&caps, "hunyuan-image-3", "generate").is_none());
         assert!(lookup_parallel_capability_in(&caps, "flux2", "generate").is_none());
         assert!(lookup_parallel_capability_in(&caps, "sdxl", "generate").is_none());
         assert!(lookup_parallel_capability_in(&caps, "qwen-image-2", "generate").is_none());
         assert!(lookup_parallel_capability_in(&caps, "birefnet", "remove_background").is_none());
+    }
+
+    #[test]
+    fn compiled_parallel_capabilities_agrees_with_plugin_registry_and_catalog_specs() {
+        let caps_ready = parallel_capabilities_for_probe(true, true);
+        let caps_no_nccl = parallel_capabilities_for_probe(true, false);
+        assert_eq!(caps_ready.len(), ULYSSES_WIRED_FAMILIES.len());
+        for cap in &caps_no_nccl {
+            assert_eq!(cap.supported_degrees, vec![1], "{} must clamp to [1] without NCCL revoke", cap.family);
+        }
+
+        let registry = PluginRegistry::default_builtin();
+        for cap in &caps_ready {
+            let plugin = registry.resolve(&cap.family).expect("advertised family in PluginRegistry");
+            let plugin_deg: Vec<u32> = plugin.parallel_degrees().iter().map(|&d| d as u32).collect();
+            assert_eq!(cap.supported_degrees, plugin_deg, "family {} degrees mismatch", cap.family);
+
+            let spec = cozy_model_catalog::ALL_SPECS
+                .iter()
+                .copied()
+                .find(|s| normalize_parallel_family(s.family) == normalize_parallel_family(&cap.family))
+                .expect("advertised family in ALL_SPECS");
+            for &deg in spec.parallel_degrees {
+                assert!(cap.supported_degrees.contains(&(deg as u32)), "{} missing catalog degree {deg}", cap.family);
+            }
+        }
+
+        let deg_of = |fam: &str| caps_ready.iter().find(|c| c.family == fam).unwrap().supported_degrees.clone();
+        let spec_deg = |s: &cozy_plugin_spec::ModelSpec| s.parallel_degrees.iter().map(|&d| d as u32).collect::<Vec<_>>();
+        assert_eq!(deg_of("ltx25"), spec_deg(&cozy_model_catalog::models::ltx_2_5::SPEC));
+        assert_eq!(deg_of("ltx25"), vec![1, 2]);
+        assert_eq!(deg_of("kandinsky-6"), spec_deg(&cozy_model_catalog::models::kandinsky_6::SPEC));
+        assert_eq!(deg_of("kandinsky-6"), vec![1, 2]);
+        assert_eq!(deg_of("minimax-h3"), vec![1, 2, 4, 7, 8]);
+        assert_eq!(deg_of("minimax-h3-image"), vec![1, 2, 4, 8]);
+
+        // Models without Ulysses runtime wiring (`hunyuan-image-3`) stay single-GPU in ALL_SPECS and unadvertised.
+        assert_eq!(cozy_model_catalog::models::hunyuan_image_3::SPEC.parallel_degrees, &[1]);
+        assert!(caps_ready.iter().all(|c| c.family != "hunyuan-image-3"));
+        assert_eq!(
+            compiled_parallel_capabilities(),
+            parallel_capabilities_for_probe(cfg!(feature = "cuda"), nccl_multi_gpu_ready())
+        );
     }
 
     #[test]

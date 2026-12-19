@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cozy_wasm_host::{
@@ -145,6 +145,8 @@ fn build_full_plugin_component() -> Vec<u8> {
     (data (i32.const 340) "{\"ok\":true,\"wit\":\"cozy:plugin@0.2.0\"}")
     (data (i32.const 400) "err_code")
     (data (i32.const 420) "failed")
+    (data (i32.const 430) "builtin_failed")
+    (data (i32.const 450) "output_write_failed")
     (data (i32.const 500) "{\"format\":\"cozy.package/1\",\"package\":\"acme/demo\",\"release\":\"0.2.0\",\"functions\":[]}")
     (data (i32.const 900) "../escape")
     (data (i32.const 950) "describe this image")
@@ -155,14 +157,18 @@ fn build_full_plugin_component() -> Vec<u8> {
       (i32.const 4096)
     )
 
-    (func $fail (result i32)
+    (func $fail_with (param $code_ptr i32) (param $code_len i32) (result i32)
       (i32.store8 (i32.const 4200) (i32.const 1))
-      (i32.store (i32.const 4204) (i32.const 400))
-      (i32.store (i32.const 4208) (i32.const 8))
+      (i32.store (i32.const 4204) (local.get $code_ptr))
+      (i32.store (i32.const 4208) (local.get $code_len))
       (i32.store (i32.const 4212) (i32.const 420))
       (i32.store (i32.const 4216) (i32.const 6))
       (i32.store8 (i32.const 4220) (i32.const 0))
       (i32.const 4200)
+    )
+
+    (func $fail (result i32)
+      (call $fail_with (i32.const 400) (i32.const 8))
     )
 
     (func (export "invoke") (param $ep_ptr i32) (param $ep_len i32) (param $req_ptr i32) (param $req_len i32) (result i32)
@@ -188,7 +194,7 @@ fn build_full_plugin_component() -> Vec<u8> {
       ;; 5. call("sdxl/generate", "{\"prompt\":\"from-wasm\"}")
       (call $call (i32.const 200) (i32.const 13) (i32.const 220) (i32.const 22) (i32.const 2100))
       (if (i32.ne (i32.load8_u (i32.const 2100)) (i32.const 0))
-        (then (return (call $fail)))
+        (then (return (call $fail_with (i32.const 430) (i32.const 14))))
       )
 
       ;; 6. llm-ask({ model: None, system: None, prompt: "describe this image", images: [], max-tokens: None, temperature: None, json-schema: None })
@@ -223,7 +229,7 @@ fn build_full_plugin_component() -> Vec<u8> {
       ;; 8. write-output("image", "image/png", bytes) -> owned artifact resource handle
       (call $write_output (i32.const 260) (i32.const 5) (i32.const 270) (i32.const 9) (i32.const 290) (i32.const 12) (i32.const 2260))
       (if (i32.ne (i32.load8_u (i32.const 2260)) (i32.const 0))
-        (then (return (call $fail)))
+        (then (return (call $fail_with (i32.const 450) (i32.const 19))))
       )
       (local.set $art (i32.load (i32.const 2264)))
       ;; Exercise RAII artifact methods: id(), media-type(), read-bytes(), then drop!
@@ -1091,4 +1097,383 @@ fn media_handle_table_roundtrips_images_audio_and_rejects_oom_bombs() {
     png_bomb.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
     assert!(table.decode_image(&png_bomb).unwrap_err().contains("media_buffer_limit_exceeded"));
     assert!(table.decode_image(b"P6\n5000 5000\n255\n\x00\x00\x00").unwrap_err().contains("media_buffer_limit_exceeded"));
+}
+
+fn test_invoke_ctx(request_id: &str, entrypoint: &str, spool: std::path::PathBuf) -> PluginInvokeContext {
+    PluginInvokeContext {
+        request_id: request_id.into(),
+        entrypoint: entrypoint.into(),
+        request_json: "{}".into(),
+        spool,
+        max_output_bytes: 1024 * 1024,
+        allowed_inputs: StagedInputs::empty(),
+        cancel: CancelSignal::new(),
+        deadline: None,
+        previews_enabled: false,
+    }
+}
+
+/// Real Component Model `.wasm` (`cozy:plugin@0.2.0`) that attempts to dynamically grow linear
+/// memory by 64 pages (4 MiB) and traps if growth is denied.
+fn build_memory_bomb_component() -> Vec<u8> {
+    wat_bytes(
+        r#"
+(component
+  (import "cozy:plugin/host@0.2.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $m
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (i32.const 64)))
+      (local.get $p)
+    )
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (if (i32.eq (memory.grow (i32.const 64)) (i32.const -1)) (then (unreachable)))
+      (i32.const 0)
+    )
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "cabi_realloc" (core func $realloc))
+  (alias core export $i "invoke" (core func $c_invoke))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    )
+}
+
+#[test]
+fn wasm_sandbox_memory_limit_rejected() {
+    let wasm = build_memory_bomb_component();
+    let cfg = WasmSandboxConfig {
+        max_memory_bytes: 1024 * 1024, // 1 MiB cap; guest tries to grow by 4 MiB (64 pages)
+        ..WasmSandboxConfig::default()
+    };
+    let plugin = CompiledPlugin::from_bytes(&wasm, None, cfg).expect("compile mem bomb");
+    let tmp = tempfile::tempdir().unwrap();
+    let err = plugin
+        .invoke(
+            test_invoke_ctx("req-mem", "run", tmp.path().to_path_buf()),
+            Box::new(NullEventSink),
+            Box::new(UnavailablePluginBackend),
+        )
+        .expect_err("4 MiB growth must fail under 1 MiB cap");
+    assert!(matches!(err, WasmError::MemoryLimitExceeded(_)), "expected MemoryLimitExceeded, got: {err:?}");
+    assert_eq!(err.code(), "wasm_memory_limit_exceeded");
+}
+
+#[test]
+fn wasm_sandbox_enforces_cumulative_memory_cap_across_multiple_memories() {
+    // Two separate core modules each requesting 16 pages (1 MiB) -> 2 MiB total.
+    // With max_memory_bytes = 1.5 MiB, neither memory alone exceeds the limit,
+    // so only cumulative tracking catches it.
+    let wasm = wat_bytes(
+        r#"
+(component
+  (import "cozy:plugin/host@0.2.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $m1
+    (memory (export "memory") 16)
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 2048) (i32.const 0))
+      (i32.store (i32.const 2052) (i32.const 0))
+      (i32.store (i32.const 2056) (i32.const 0))
+      (i32.const 2048)
+    )
+  )
+  (core module $m2 (memory (export "memory2") 16))
+  (core instance $i1 (instantiate $m1))
+  (core instance $i2 (instantiate $m2))
+  (alias core export $i1 "memory" (core memory $mem))
+  (alias core export $i1 "cabi_realloc" (core func $realloc))
+  (alias core export $i1 "invoke" (core func $c_inv))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_inv) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    );
+    let plugin = CompiledPlugin::from_bytes(
+        &wasm,
+        None,
+        WasmSandboxConfig {
+            max_memory_bytes: 1_572_864, // 1.5 MiB
+            ..WasmSandboxConfig::default()
+        },
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let err = plugin
+        .invoke(
+            test_invoke_ctx("cum-mem", "run", tmp.path().to_path_buf()),
+            Box::new(NullEventSink),
+            Box::new(UnavailablePluginBackend),
+        )
+        .unwrap_err();
+    assert!(matches!(err, WasmError::MemoryLimitExceeded(_)), "expected cumulative MemoryLimitExceeded, got {err:?}");
+    assert_eq!(err.code(), "wasm_memory_limit_exceeded");
+}
+
+#[test]
+fn wasm_sandbox_prevents_guest_from_swallowing_cancellation() {
+    let wasm = wat_bytes(
+        r#"
+(component
+  (import "cozy:plugin/host@0.2.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error $err)))))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "cabi_realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (i32.and (i32.add (local.get $new_sz) (i32.const 7)) (i32.const -8))))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+  (alias export $host "call" (func $f_call))
+  (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
+  (core instance $host_core (export "call" (func $c_call)))
+  (core module $m
+    (import "mem" "memory" (memory 1))
+    (import "host" "call" (func $call_builtin (param i32 i32 i32 i32 i32)))
+    (data (i32.const 100) "sdxl/generate")
+    (data (i32.const 120) "{}")
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      ;; Call host, ignore Err(cancelled), and try to return Ok("{}")
+      (call $call_builtin (i32.const 100) (i32.const 13) (i32.const 120) (i32.const 2) (i32.const 512))
+      (i32.store8 (i32.const 1024) (i32.const 0))
+      (i32.store (i32.const 1028) (i32.const 120))
+      (i32.store (i32.const 1032) (i32.const 2))
+      (i32.const 1024)
+    )
+  )
+  (core instance $mi (instantiate $m (with "mem" (instance $mem_inst)) (with "host" (instance $host_core))))
+  (alias core export $mi "invoke" (core func $c_inv))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_inv) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    );
+    let plugin = CompiledPlugin::from_bytes(&wasm, None, WasmSandboxConfig::default()).unwrap();
+    let cancel = CancelSignal::new();
+
+    struct CancellingBackend(CancelSignal);
+    impl PluginHostBackend for CancellingBackend {
+        fn call(&mut self, _function: &str, _request_json: &str) -> Result<String, HostError> {
+            self.0.cancel();
+            Err(HostError::cancelled())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = test_invoke_ctx("no-swallow-cancel", "run", tmp.path().to_path_buf());
+    ctx.cancel = cancel.clone();
+    let err = plugin
+        .invoke(ctx, Box::new(NullEventSink), Box::new(CancellingBackend(cancel)))
+        .unwrap_err();
+    assert!(matches!(err, WasmError::Cancelled), "expected Cancelled even when guest ignores Err, got {err:?}");
+    assert_eq!(err.code(), "cancelled");
+}
+
+#[test]
+fn wasm_sandbox_enforces_builtin_call_output_count_and_result_json_caps() {
+    let wasm = build_full_plugin_component();
+    let tmp = tempfile::tempdir().unwrap();
+    let input_file = tmp.path().join("in.txt");
+    fs::write(&input_file, b"ok").unwrap();
+    let mut input_map = BTreeMap::new();
+    input_map.insert(
+        "prompt_file".into(),
+        InputFile {
+            local: input_file,
+            digest: "sha256:abc".into(),
+            media_type: "text/plain".into(),
+            length: 2,
+            order: 0,
+        },
+    );
+    let allowed = StagedInputs::from_invoke(&input_map);
+
+    struct OkBackend;
+    impl PluginHostBackend for OkBackend {
+        fn call(&mut self, _f: &str, _r: &str) -> Result<String, HostError> {
+            Ok(r#"{"ok":true}"#.into())
+        }
+        fn llm_ask(&mut self, _req: LlmRequest) -> Result<LlmResponse, HostError> {
+            Ok(LlmResponse { text: "ok".into(), model: "_/qwen3.6/ask".into(), finish_reason: Some("stop".into()) })
+        }
+    }
+
+    // 1. max_tool_calls = 0 blocks the guest's `call` attempt
+    let plugin = CompiledPlugin::from_bytes(&wasm, None, WasmSandboxConfig { max_tool_calls: 0, ..WasmSandboxConfig::default() }).unwrap();
+    let spool1 = tmp.path().join("spool1");
+    fs::create_dir_all(&spool1).unwrap();
+    let mut ctx1 = test_invoke_ctx("cap-builtin", "run", spool1);
+    ctx1.allowed_inputs = allowed.clone();
+    let err = plugin.invoke(ctx1, Box::new(NullEventSink), Box::new(OkBackend)).unwrap_err();
+    assert!(matches!(err, WasmError::GuestError { ref code, .. } if code == "builtin_failed"), "expected GuestError(builtin_failed), got {err:?}");
+
+    // 2. max_output_count = 0 blocks write-output inode spam
+    let plugin = CompiledPlugin::from_bytes(&wasm, None, WasmSandboxConfig { max_output_count: 0, ..WasmSandboxConfig::default() }).unwrap();
+    let spool2 = tmp.path().join("spool2");
+    fs::create_dir_all(&spool2).unwrap();
+    let mut ctx2 = test_invoke_ctx("cap-outputs", "run", spool2);
+    ctx2.allowed_inputs = allowed.clone();
+    let err = plugin.invoke(ctx2, Box::new(NullEventSink), Box::new(OkBackend)).unwrap_err();
+    assert!(matches!(err, WasmError::GuestError { ref code, .. } if code == "output_write_failed"), "expected GuestError(output_write_failed), got {err:?}");
+
+    // 3. max_result_json_bytes caps returned response JSON
+    let plugin = CompiledPlugin::from_bytes(&wasm, None, WasmSandboxConfig { max_result_json_bytes: 8, ..WasmSandboxConfig::default() }).unwrap();
+    let spool3 = tmp.path().join("spool3");
+    fs::create_dir_all(&spool3).unwrap();
+    let mut ctx3 = test_invoke_ctx("cap-json", "run", spool3);
+    ctx3.allowed_inputs = allowed;
+    let err = plugin.invoke(ctx3, Box::new(NullEventSink), Box::new(OkBackend)).unwrap_err();
+    assert!(matches!(err, WasmError::OutputLimitExceeded(_)), "expected OutputLimitExceeded, got {err:?}");
+    assert_eq!(err.code(), "wasm_output_limit_exceeded");
+}
+
+#[test]
+fn shared_engine_epoch_timeout_does_not_interrupt_sibling_invocation() {
+    // Component sharing one compiled Engine across concurrent stores:
+    // - entrypoint "spin" executes an infinite loop (timed out by Store A's deadline)
+    // - entrypoint "work" parks in `call` while Store A triggers engine.increment_epoch(),
+    //   then resumes a 100k-iteration Wasm loop that crosses the bumped engine epoch and MUST
+    //   continue via its per-store callback to return Ok("{\"done\":true}").
+    let wasm = wat_bytes(
+        r#"
+(component
+  (import "cozy:plugin/host@0.2.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error $err)))))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "cabi_realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (i32.and (i32.add (local.get $new_sz) (i32.const 7)) (i32.const -8))))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+  (alias export $host "call" (func $f_call))
+  (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
+  (core instance $host_core (export "call" (func $c_call)))
+  (core module $m
+    (import "mem" "memory" (memory 1))
+    (import "host" "call" (func $call_host (param i32 i32 i32 i32 i32)))
+    (data (i32.const 100) "wait_a")
+    (data (i32.const 120) "{}")
+    (data (i32.const 140) "{\"done\":true}")
+    (func (export "invoke") (param $ep_ptr i32) (param $ep_len i32) (param $req_ptr i32) (param $req_len i32) (result i32)
+      (local $i i32)
+      (if (i32.and (i32.gt_u (local.get $ep_len) (i32.const 0)) (i32.eq (i32.load8_u (local.get $ep_ptr)) (i32.const 115)))
+        (then (loop $spin (br $spin)))
+      )
+      (call $call_host (i32.const 100) (i32.const 6) (i32.const 120) (i32.const 2) (i32.const 512))
+      (local.set $i (i32.const 0))
+      (loop $work
+        (i32.store (i32.const 600) (local.get $i))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $work (i32.lt_u (local.get $i) (i32.const 100000)))
+      )
+      (i32.store8 (i32.const 1024) (i32.const 0))
+      (i32.store (i32.const 1028) (i32.const 140))
+      (i32.store (i32.const 1032) (i32.const 13))
+      (i32.const 1024)
+    )
+  )
+  (core instance $mi (instantiate $m (with "mem" (instance $mem_inst)) (with "host" (instance $host_core))))
+  (alias core export $mi "invoke" (core func $c_inv))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_inv) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    );
+    let plugin = Arc::new(CompiledPlugin::from_bytes(&wasm, None, WasmSandboxConfig::default()).expect("compile shared-engine component"));
+    let tmp = tempfile::tempdir().unwrap();
+    let sync = Arc::new((Mutex::new((false, false)), Condvar::new()));
+
+    struct SiblingSyncBackend(Arc<(Mutex<(bool, bool)>, Condvar)>);
+    impl PluginHostBackend for SiblingSyncBackend {
+        fn call(&mut self, _f: &str, _r: &str) -> Result<String, HostError> {
+            let (lock, cv) = &*self.0;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv.wait(state).unwrap();
+            }
+            Ok(r#"{"proceed":true}"#.into())
+        }
+    }
+
+    let plugin_b = Arc::clone(&plugin);
+    let sync_b = Arc::clone(&sync);
+    let spool_b = tmp.path().join("spool-b");
+    fs::create_dir_all(&spool_b).unwrap();
+    let handle_b = std::thread::spawn(move || {
+        let mut ctx = test_invoke_ctx("req-sibling", "work", spool_b);
+        ctx.deadline = Some(Instant::now() + Duration::from_secs(10));
+        plugin_b.invoke(ctx, Box::new(NullEventSink), Box::new(SiblingSyncBackend(sync_b)))
+    });
+
+    {
+        let (lock, cv) = &*sync;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    // Store A times out after 30ms on the SAME shared Engine -> must return TimedOut (NOT Cancelled).
+    let spool_a = tmp.path().join("spool-a");
+    fs::create_dir_all(&spool_a).unwrap();
+    let mut ctx_a = test_invoke_ctx("req-timeout", "spin", spool_a);
+    ctx_a.deadline = Some(Instant::now() + Duration::from_millis(30));
+    let err = plugin.invoke(ctx_a, Box::new(NullEventSink), Box::new(UnavailablePluginBackend)).unwrap_err();
+    assert!(matches!(err, WasmError::TimedOut), "expected TimedOut, got: {err:?}");
+    assert_eq!(err.code(), "workflow_timeout");
+
+    {
+        let (lock, cv) = &*sync;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+
+    let sibling_res = handle_b
+        .join()
+        .expect("sibling thread must not panic")
+        .expect("Store A's epoch timeout must not interrupt sibling Store B");
+    assert_eq!(sibling_res.response_json, r#"{"done":true}"#);
+    assert!(sibling_res.fuel_consumed > 0);
 }
