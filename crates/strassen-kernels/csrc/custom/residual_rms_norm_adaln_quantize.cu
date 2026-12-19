@@ -3,6 +3,7 @@
 // Compiled with CUDA C++20 without `--use_fast_math` (exact IEEE-754).
 
 #include "block_quant_common.cuh"
+#include "kernel_table.hpp"
 
 using namespace block_quant_detail;
 

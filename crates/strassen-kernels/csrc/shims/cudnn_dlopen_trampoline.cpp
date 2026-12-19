@@ -7,6 +7,7 @@
 
 #include "export.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -47,9 +48,25 @@ struct LoaderState {
     std::mutex mu;
     LibHandle libs[4] = {nullptr, nullptr, nullptr, nullptr};
     int num_libs = 0;
-    bool attempted = false;
+    bool warned = false;
     bool graph_ready = false;
     size_t version = 0;
+
+    void close_all_locked() {
+        for (int i = 0; i < num_libs; ++i) {
+            if (libs[i] != nullptr) {
+#ifdef _WIN32
+                FreeLibrary(libs[i]);
+#else
+                dlclose(libs[i]);
+#endif
+                libs[i] = nullptr;
+            }
+        }
+        num_libs = 0;
+        version = 0;
+        graph_ready = false;
+    }
 
     void try_open(const char* name, bool altered_search = false) {
         if (num_libs >= 4 || name == nullptr || name[0] == '\0') return;
@@ -75,9 +92,11 @@ struct LoaderState {
         return nullptr;
     }
 
-    void load_once_locked() {
-        if (attempted) return;
-        attempted = true;
+    void load_locked() {
+        // Short-circuit only once cuDNN 9 graph API is fully loaded; transient lookup failures
+        // remain retryable on subsequent calls without permanently wedging the loader.
+        if (graph_ready) return;
+        close_all_locked();
 #ifdef _WIN32
         HMODULE self_mod = nullptr;
         if (GetModuleHandleExA(
@@ -146,23 +165,41 @@ struct LoaderState {
         }
 #endif
         if (num_libs == 0) {
-            std::fprintf(stderr, "[strassen_cudnn] WARNING: cuDNN 9 not found; falling back to Strassen kernels\n");
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "[strassen_cudnn] WARNING: cuDNN 9 not found; falling back to Strassen kernels\n");
+            }
             return;
         }
         auto get_ver = reinterpret_cast<size_t(CUDNNWINAPI*)()>(find_sym("cudnnGetVersion"));
         if (!get_ver || !find_sym("cudnnCreate") || !find_sym("cudnnDestroy") || !find_sym("cudnnSetStream")) {
-            std::fprintf(stderr, "[strassen_cudnn] WARNING: loaded cuDNN missing core symbols\n");
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "[strassen_cudnn] WARNING: loaded cuDNN missing core symbols\n");
+            }
+            close_all_locked();
             return;
         }
         version = get_ver();
         if (version < 90000) {
-            std::fprintf(stderr, "[strassen_cudnn] WARNING: loaded cuDNN %zu < 90000\n", version);
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "[strassen_cudnn] WARNING: loaded cuDNN %zu < 90000\n", version);
+            }
+            close_all_locked();
             return;
         }
         graph_ready =
             find_sym("cudnnBackendCreateDescriptor") && find_sym("cudnnBackendDestroyDescriptor") &&
             find_sym("cudnnBackendSetAttribute") && find_sym("cudnnBackendGetAttribute") &&
             find_sym("cudnnBackendFinalize") && find_sym("cudnnBackendExecute");
+        if (!graph_ready) {
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "[strassen_cudnn] WARNING: loaded cuDNN %zu missing backend graph API symbols\n", version);
+            }
+            close_all_locked();
+        }
     }
 
     static void anchor() {}
@@ -177,8 +214,8 @@ template <typename Fn>
 Fn resolve(const char* sym) {
     auto& l = loader();
     std::lock_guard<std::mutex> lk(l.mu);
-    l.load_once_locked();
-    return reinterpret_cast<Fn>(l.find_sym(sym));
+    l.load_locked();
+    return l.graph_ready ? reinterpret_cast<Fn>(l.find_sym(sym)) : nullptr;
 }
 
 }  // namespace
@@ -186,38 +223,64 @@ Fn resolve(const char* sym) {
 STRASSEN_EXPORT bool ensure_loaded() {
     auto& l = loader();
     std::lock_guard<std::mutex> lk(l.mu);
-    l.load_once_locked();
+    l.load_locked();
     return l.graph_ready;
 }
 
 STRASSEN_EXPORT size_t loaded_version() {
     auto& l = loader();
     std::lock_guard<std::mutex> lk(l.mu);
-    l.load_once_locked();
+    l.load_locked();
     return l.version;
 }
 
 }  // namespace strassen_cudnn_loader
 
-#define STRASSEN_CUDNN_CALL(fn, ...)                                                            \
-    static auto pfn = strassen_cudnn_loader::resolve<decltype(&::fn)>(#fn);                     \
-    return pfn ? pfn(__VA_ARGS__) : CUDNN_STATUS_NOT_INITIALIZED
+#define STRASSEN_CUDNN_CALL(fn, ...)                                                                \
+    do {                                                                                            \
+        using Fn = decltype(&::fn);                                                                 \
+        static std::atomic<Fn> cached{nullptr};                                                     \
+        Fn pfn = cached.load(std::memory_order_acquire);                                            \
+        if (!pfn) {                                                                                 \
+            pfn = strassen_cudnn_loader::resolve<Fn>(#fn);                                          \
+            if (pfn) cached.store(pfn, std::memory_order_release);                                  \
+        }                                                                                           \
+        return pfn ? pfn(__VA_ARGS__) : CUDNN_STATUS_NOT_INITIALIZED;                               \
+    } while (0)
 
 extern "C" {
 
 STRASSEN_EXPORT size_t CUDNNWINAPI cudnnGetVersion(void) {
-    static auto pfn = strassen_cudnn_loader::resolve<size_t(CUDNNWINAPI*)()>("cudnnGetVersion");
+    using Fn = size_t(CUDNNWINAPI*)();
+    static std::atomic<Fn> cached{nullptr};
+    Fn pfn = cached.load(std::memory_order_acquire);
+    if (!pfn) {
+        pfn = strassen_cudnn_loader::resolve<Fn>("cudnnGetVersion");
+        if (pfn) cached.store(pfn, std::memory_order_release);
+    }
     return pfn ? pfn() : 0u;
 }
 
 STRASSEN_EXPORT const char* CUDNNWINAPI cudnnGetErrorString(cudnnStatus_t status) {
-    static auto pfn = strassen_cudnn_loader::resolve<const char*(CUDNNWINAPI*)(cudnnStatus_t)>("cudnnGetErrorString");
+    using Fn = const char*(CUDNNWINAPI*)(cudnnStatus_t);
+    static std::atomic<Fn> cached{nullptr};
+    Fn pfn = cached.load(std::memory_order_acquire);
+    if (!pfn) {
+        pfn = strassen_cudnn_loader::resolve<Fn>("cudnnGetErrorString");
+        if (pfn) cached.store(pfn, std::memory_order_release);
+    }
     return pfn ? pfn(status) : "cuDNN 9 not loaded";
 }
 
 #if !defined(CUDNN_VERSION) || CUDNN_VERSION >= 90000
 STRASSEN_EXPORT void CUDNNWINAPI cudnnGetLastErrorString(char* message, size_t max_size) {
-    static auto pfn = strassen_cudnn_loader::resolve<void(CUDNNWINAPI*)(char*, size_t)>("cudnnGetLastErrorString");
+    using Fn = void(CUDNNWINAPI*)(char*, size_t);
+    static std::atomic<Fn> cached{nullptr};
+    Fn pfn = cached.load(std::memory_order_acquire);
+    if (!pfn) {
+        pfn = strassen_cudnn_loader::resolve<Fn>("cudnnGetLastErrorString");
+        if (pfn) cached.store(pfn, std::memory_order_release);
+    }
     if (pfn) {
         pfn(message, max_size);
     } else if (message && max_size > 0) {

@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "kernel_table.hpp"
+
 namespace cozy_int8 {
 
 // Scratch for a GEMM that needs it (stream-K partials), from the caller's allocator.
@@ -22,29 +24,20 @@ constexpr int kGemvRows = 4;
 // The widest K a row's rotated values stay in registers for (512 threads x 4 x 16).
 constexpr int kMaxK = 32768;
 
-enum { kNormNone = 0, kNormLayer = 1, kNormRms = 2 };
-enum { kActNone = 0, kActGelu = 1, kActGeluTanh = 2, kActSitu = 3, kActSwiglu = 4 };
-
-// What the producer of `x` would have done to it, done here instead: `activation(norm(x) *
-// (1 + scale) + shift)`. The norm has no affine; `scale` and `shift` are tables in x's dtype
-// whose rows are `*_stride` elements apart (16-byte aligned) and row r of x reads table row
-// r / rows_per_entry. Each part is optional. kActSitu is gated and stands alone: `x` is
-// [M, 2K], each row its [hidden | gate] halves, and the K-wide row quantized is
-// `4 tanh(g / 4) sigmoid(g) * 25 tanh(h / 25)` (MOSS-Image's SiTU). kActSwiglu stands alone too:
-// `x` is the gate rows [M, K], `up` the up rows, and the row quantized is `silu(gate) * up`,
-// each product rounded to the row dtype as an eager SwiGLU writes it. Without `up` it is gated as
-// SiTU is: `x` is [M, 2K], each row its [up | gate] halves (one fused projection, Diffusers'
-// `SwiGLU`).
-struct Prologue {
-    const void* scale = nullptr;
-    const void* shift = nullptr;
-    int64_t scale_stride = 0, shift_stride = 0;
-    int rows_per_entry = 1;
-    int norm = kNormNone;
-    float eps = 0.f;
-    int activation = kActNone;
-    const void* up = nullptr;
+enum {
+    kNormNone = Prologue::NORM_NONE,
+    kNormLayer = Prologue::NORM_LAYER,
+    kNormRms = Prologue::NORM_RMS,
 };
+enum {
+    kActNone = Prologue::ACT_NONE,
+    kActGelu = Prologue::ACT_GELU,
+    kActGeluTanh = Prologue::ACT_GELU_TANH,
+    kActSitu = Prologue::ACT_SITU,
+    kActSwiglu = Prologue::ACT_SWIGLU,
+};
+
+// `struct Prologue` is generated directly from `kernels.toml` inside `kernel_table.hpp`.
 
 // Each 256-group of every row of `x` [M, K] (after `prologue`) times the regular Hadamard / 16,
 // then per-row int8: `q` [M, K], `scales` [M]. K % 256 == 0, K <= kMaxK.

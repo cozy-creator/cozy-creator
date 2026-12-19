@@ -79,6 +79,7 @@ inline CUresult encode_tiled(
 #include <type_traits>
 
 #include "export.h"
+#include "kernel_table.hpp"
 #include "../ptx/wgmma_sm90.hpp"
 
 namespace strassen_evt_sm120 {

@@ -18,6 +18,7 @@
 #endif
 
 #include "export.h"
+#include "kernel_table.hpp"
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_NA3D
 extern "C" void launch_na3d_kernel(
@@ -421,7 +422,7 @@ namespace {
 constexpr int kNa3dMaxWindows = 8;
 
 inline bool na3d_head_dim_ok(int head_dim) {
-    return head_dim == 16 || head_dim == 32 || head_dim == 48 || head_dim == 64 || head_dim == 128;
+    return strassen::kernels::neighborhood_attention_3d_supports_head_dim(head_dim);
 }
 
 inline size_t align_up_128(size_t n) {
@@ -505,7 +506,7 @@ inline bool compute_sage_workspace_plan(
     SageWorkspacePlan* plan) {
     if (plan == nullptr || batch <= 0 || heads <= 0 || kv_heads <= 0 ||
         (heads % kv_heads) != 0 || seq_q <= 0 || seq_k <= 0 ||
-        (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
+        !strassen::kernels::ck_attention_int8_mma_supports_head_dim(head_dim)) {
         return false;
     }
     const int cta_k = select_sage_cta_k(head_dim, seq_k);
@@ -711,7 +712,7 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
         head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (head_dim != 128) {
+    if (!strassen::kernels::ck_block_sparse_attention_int8_mma_supports_head_dim(head_dim)) {
         return static_cast<int>(cudaErrorNotSupported);
     }
     if (static_cast<int64_t>(batch) * heads > 65535 ||
@@ -759,7 +760,7 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
         batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (head_dim != 128) {
+    if (!strassen::kernels::ck_block_sparse_attention_int8_mma_supports_head_dim(head_dim)) {
         return static_cast<int>(cudaErrorNotSupported);
     }
     const int eff_q_start = (q_start_row > 0) ? ((q_start_row < seq_q) ? q_start_row : seq_q) : 0;

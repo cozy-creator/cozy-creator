@@ -10,6 +10,7 @@
 // so non-Hopper SMs compile cleanly with zero warnings. Compiled WITHOUT `--use_fast_math`.
 
 #include "attention_common.cuh"
+#include "kernel_table.hpp"
 #include "../ptx/wgmma_sm90.hpp"
 
 #include <atomic>

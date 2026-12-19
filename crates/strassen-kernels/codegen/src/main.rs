@@ -19,7 +19,7 @@ use strassen_kernels_codegen::{
 
 fn usage() {
     eprintln!(
-        "Usage: strassen-kernels-codegen --spec <kernels.toml> --sm <arch> --os <linux|windows> --out-dir <dir> [--rust-out <file>]"
+        "Usage: strassen-kernels-codegen --spec <kernels.toml> [--sm <arch> --os <linux|windows> --out-dir <dir>] [--rust-out <file>] [--print-hash] [--print-abi-version]"
     );
 }
 
@@ -31,6 +31,7 @@ fn run() -> Result<(), String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut rust_out: Option<PathBuf> = None;
     let mut print_hash = false;
+    let mut print_abi_version = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -58,6 +59,9 @@ fn run() -> Result<(), String> {
             "--print-hash" => {
                 print_hash = true;
             }
+            "--print-abi-version" => {
+                print_abi_version = true;
+            }
             "-h" | "--help" => {
                 usage();
                 return Ok(());
@@ -70,6 +74,13 @@ fn run() -> Result<(), String> {
 
     let spec_path = spec_path.ok_or("missing required `--spec <kernels.toml>`")?;
     let spec = load_spec_from_path(&spec_path)?;
+
+    if print_abi_version {
+        println!("{}", spec.abi_version);
+        if !print_hash && out_dir.is_none() && rust_out.is_none() {
+            return Ok(());
+        }
+    }
 
     if print_hash {
         println!("0x{:016x}", compute_schema_hash(&spec));
@@ -97,7 +108,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
 
         let hpp = generate_cpp_header(&spec)?;
-        let cu = generate_cpp_source(&spec)?;
+        let cu = generate_cpp_source(&spec, &sm, &os)?;
         let cmake = generate_cmake_required_symbols(&spec, &sm, &os)?;
 
         std::fs::write(dir.join("kernel_table.hpp"), hpp)

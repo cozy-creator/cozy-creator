@@ -43,6 +43,7 @@ pub type FnKernelTable = unsafe extern "C" fn() -> *const RawKernelTable;
 #[cfg(feature = "cuda")]
 pub struct KernelSidecarBundle {
     _lib: Library,
+    built_sm: crate::SmArch,
     elementwise: Option<StrassenElementwiseBundle>,
     cudnn: Option<StrassenCudnnBundle>,
     ltx_ops: Option<StrassenLtxOpsBundle>,
@@ -82,13 +83,59 @@ fn validate_sidecar_schema_hash(schema_hash: u64, path: &Path) -> Result<()> {
     }
 }
 
+/// Validate the compiled `(built_sm, built_os)` header reported by a loaded sidecar.
+#[cfg(any(feature = "cuda", test))]
+fn validate_sidecar_built_target(
+    built_sm: u32,
+    built_os: u32,
+    expected_arch: Option<crate::SmArch>,
+    expected_is_windows: bool,
+    path: &Path,
+) -> Result<crate::SmArch> {
+    let expected_os = if expected_is_windows {
+        SIDECAR_TARGET_OS_WINDOWS
+    } else {
+        SIDECAR_TARGET_OS_LINUX
+    };
+    if built_os != expected_os {
+        return Err(Error::Kernel(format!(
+            "sidecar target OS mismatch for {}: expected os_code={expected_os}, got {built_os}",
+            path.display()
+        )));
+    }
+    let Some(actual_arch) = crate::SmArch::from_sm_code(built_sm) else {
+        return Err(Error::Kernel(format!(
+            "sidecar {} reports unsupported compiled SM architecture sm_{built_sm}",
+            path.display()
+        )));
+    };
+    if let Some(expected) = expected_arch
+        && actual_arch != expected
+    {
+        return Err(Error::Kernel(format!(
+            "sidecar SM architecture mismatch for {}: expected {} (sm_{}), got {} (sm_{built_sm})",
+            path.display(),
+            expected.as_str(),
+            expected.sm_code(),
+            actual_arch.as_str(),
+        )));
+    }
+    Ok(actual_arch)
+}
+
 /// Resolve the single exported `kernel_table()` symbol from `lib`, validate its `abi_version`,
-/// `struct_size`, and `schema_hash`, and copy the function-pointer table by value.
+/// `struct_size`, `schema_hash`, `(built_sm, built_os)`, and required non-null function slots,
+/// and copy the function-pointer table by value.
 #[cfg(feature = "cuda")]
-fn load_raw_kernel_table(lib: &Library, path: &Path) -> Result<RawKernelTable> {
+fn load_raw_kernel_table(
+    lib: &Library,
+    path: &Path,
+    expected_arch: Option<crate::SmArch>,
+) -> Result<(RawKernelTable, crate::SmArch)> {
     // SAFETY: `kernel_table` is the sole public `extern "C"` symbol exported by every
     // `crates/strassen-kernels/` sidecar (`kernel_table.hpp`), returning a pointer to a static
-    // `KernelTable` struct whose header starts with `(abi_version: u32, struct_size: u32, schema_hash: u64)`.
+    // `KernelTable` struct whose 24-byte header is
+    // `(abi_version: u32, struct_size: u32, schema_hash: u64, built_sm: u32, built_os: u32)`.
     let ptr = unsafe {
         let Ok(func) = lib.get::<FnKernelTable>(b"kernel_table\0") else {
             return Err(Error::Kernel(format!(
@@ -121,15 +168,33 @@ fn load_raw_kernel_table(lib: &Library, path: &Path) -> Result<RawKernelTable> {
         )));
     }
     // SAFETY: `abi_version == SIDECAR_ABI_VERSION` (v3+) and `struct_size == size_of::<RawKernelTable>()`,
-    // so `schema_hash` at offset 8 is valid to read.
-    let schema_hash = unsafe { std::ptr::addr_of!((*ptr).schema_hash).read() };
+    // so `schema_hash`, `built_sm`, and `built_os` at offsets 8..24 are valid to read.
+    let (schema_hash, built_sm, built_os) = unsafe {
+        (
+            std::ptr::addr_of!((*ptr).schema_hash).read(),
+            std::ptr::addr_of!((*ptr).built_sm).read(),
+            std::ptr::addr_of!((*ptr).built_os).read(),
+        )
+    };
     validate_sidecar_schema_hash(schema_hash, path)?;
-    // SAFETY: `abi_version`, `struct_size`, and `schema_hash` all match `kernels.toml` exactly.
-    Ok(unsafe { ptr.read() })
+    let actual_arch =
+        validate_sidecar_built_target(built_sm, built_os, expected_arch, cfg!(windows), path)?;
+    // SAFETY: `abi_version`, `struct_size`, `schema_hash`, and target `(built_sm, built_os)` all match.
+    let table = unsafe { ptr.read() };
+    if let Err(missing) = table.validate_required_slots(Some(actual_arch), cfg!(windows)) {
+        return Err(Error::Kernel(format!(
+            "sidecar {} ({}) is missing required non-null kernel_table slots: {}",
+            path.display(),
+            actual_arch.as_str(),
+            missing.join(", ")
+        )));
+    }
+    Ok((table, actual_arch))
 }
 
 /// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`
-/// export against [`SIDECAR_ABI_VERSION`], `size_of::<RawKernelTable>()`, and [`SIDECAR_SCHEMA_HASH`].
+/// export against [`SIDECAR_ABI_VERSION`], `size_of::<RawKernelTable>()`, [`SIDECAR_SCHEMA_HASH`],
+/// compiled `(built_sm, built_os)`, and required non-null slots.
 #[cfg(feature = "cuda")]
 pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
     // SAFETY: Loading a staged/installed native Strassen kernel sidecar to probe its
@@ -140,7 +205,7 @@ pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
             path.display()
         ))
     })?;
-    let table = load_raw_kernel_table(&lib, path)?;
+    let (table, _arch) = load_raw_kernel_table(&lib, path, None)?;
     Ok(table.abi_version)
 }
 
@@ -149,6 +214,12 @@ impl KernelSidecarBundle {
     /// Open a precompiled C-ABI kernel sidecar library and load every kernel launcher in a single
     /// `dlsym("kernel_table")` lookup.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_for_arch(path, None)
+    }
+
+    /// Open a precompiled C-ABI kernel sidecar library and verify it was compiled for `expected_arch`
+    /// (when provided) before constructing the bundle.
+    pub fn load_for_arch(path: &Path, expected_arch: Option<crate::SmArch>) -> Result<Self> {
         // SAFETY: Loading a user/deployment-supplied native Strassen kernel library.
         let lib = unsafe { Library::new(path) }.map_err(|e| {
             Error::Kernel(format!(
@@ -156,9 +227,10 @@ impl KernelSidecarBundle {
                 path.display()
             ))
         })?;
-        let table = load_raw_kernel_table(&lib, path)?;
+        let (table, built_sm) = load_raw_kernel_table(&lib, path, expected_arch)?;
         Ok(Self {
             _lib: lib,
+            built_sm,
             elementwise: StrassenElementwiseBundle::try_from_table(&table),
             cudnn: StrassenCudnnBundle::try_from_table(&table),
             ltx_ops: StrassenLtxOpsBundle::try_from_table(&table),
@@ -168,6 +240,12 @@ impl KernelSidecarBundle {
             attn_sol: StrassenAttnSolBundle::from_table(&table),
             quant: StrassenQuantOpsBundle::from_table(&table),
         })
+    }
+
+    /// Compiled SM architecture reported by the loaded sidecar's `kernel_table()`.
+    #[inline]
+    pub fn built_sm(&self) -> crate::SmArch {
+        self.built_sm
     }
 
     /// Auto-discover and open the OS-appropriate per-SM kernel sidecar library for `arch`.
@@ -183,7 +261,7 @@ impl KernelSidecarBundle {
                 searched.join(", ")
             ))
         })?;
-        Self::load(&path)
+        Self::load_for_arch(&path, Some(arch))
     }
 
     #[inline]
@@ -494,8 +572,10 @@ impl KernelSidecarBundle {
 
     #[inline]
     pub fn has_int8_attn(&self) -> bool {
-        self.has_attn_fwd()
-            || (self.attn_sol.workspace_bytes.is_some() && self.attn_sol.int8_dense_bf16.is_some())
+        self.built_sm != crate::SmArch::Sm103
+            && (self.has_attn_fwd()
+                || (self.attn_sol.workspace_bytes.is_some()
+                    && self.attn_sol.int8_dense_bf16.is_some()))
     }
 
     #[inline]
@@ -576,23 +656,39 @@ mod tests {
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 215);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 216);
         assert_eq!(
             size_of::<RawKernelTable>(),
-            16 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
-            "RawKernelTable size must match C++20 KernelTable (16-byte header + N pointers)"
+            24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
+            "RawKernelTable size must match C++20 KernelTable (24-byte header + N pointers)"
         );
         let empty = RawKernelTable::empty();
         assert_eq!(empty.abi_version, SIDECAR_ABI_VERSION);
         assert_eq!(empty.struct_size as usize, size_of::<RawKernelTable>());
         assert_eq!(empty.schema_hash, SIDECAR_SCHEMA_HASH);
+        assert_eq!(empty.built_sm, 0);
+        assert_eq!(empty.built_os, 0);
 
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(size_of::<CozyInt8Prologue>(), 56);
             assert_eq!(size_of::<StrassenLoraBakeDelta>(), 112);
             assert_eq!(size_of::<StrassenAttnDesc>(), 136);
+            assert_eq!(size_of::<StrassenCudnnSdpaDesc>(), 120);
         }
+
+        // Shared generated head_dim capability predicates from kernels.toml
+        assert!(attention_forward_supports_head_dim(64));
+        assert!(attention_forward_supports_head_dim(128));
+        assert!(attention_forward_supports_head_dim(256));
+        assert!(!attention_forward_supports_head_dim(96));
+        assert!(ck_attention_int8_mma_supports_head_dim(64));
+        assert!(ck_attention_int8_mma_supports_head_dim(128));
+        assert!(ck_attention_int8_mma_supports_head_dim(256));
+        assert!(!ck_attention_int8_mma_supports_head_dim(80));
+        assert!(neighborhood_attention_3d_supports_head_dim(16));
+        assert!(neighborhood_attention_3d_supports_head_dim(128));
+        assert!(!neighborhood_attention_3d_supports_head_dim(256));
 
         let default_prologue = CozyInt8Prologue::default();
         assert_eq!(default_prologue.norm, CozyInt8Prologue::NORM_NONE);
@@ -601,10 +697,14 @@ mod tests {
         assert!(default_prologue.scale.is_null());
         assert!(default_prologue.shift.is_null());
         assert!(default_prologue.up.is_null());
+
+        let default_sdpa = StrassenCudnnSdpaDesc::default();
+        assert_eq!(default_sdpa.dtype, StrassenCudnnSdpaDesc::DTYPE_BF16);
+        assert_eq!(default_sdpa.q_batch_stride, -1);
     }
 
     #[test]
-    fn sidecar_abi_version_and_schema_hash_validation_fail_closed() {
+    fn sidecar_abi_version_schema_hash_built_sm_and_slots_fail_closed() {
         let p = Path::new("/tmp/libstrassen_kernels_sm120.so");
         validate_sidecar_abi_version(Some(SIDECAR_ABI_VERSION), p).unwrap();
         let missing = validate_sidecar_abi_version(None, p).unwrap_err();
@@ -615,13 +715,33 @@ mod tests {
         validate_sidecar_schema_hash(SIDECAR_SCHEMA_HASH, p).unwrap();
         let bad_hash = validate_sidecar_schema_hash(SIDECAR_SCHEMA_HASH ^ 1, p).unwrap_err();
         assert!(bad_hash.to_string().contains("schema_hash mismatch"));
+
+        assert_eq!(
+            validate_sidecar_built_target(120, SIDECAR_TARGET_OS_LINUX, Some(crate::SmArch::Sm120), false, p).unwrap(),
+            crate::SmArch::Sm120
+        );
+        let sm_mismatch =
+            validate_sidecar_built_target(89, SIDECAR_TARGET_OS_LINUX, Some(crate::SmArch::Sm120), false, p).unwrap_err();
+        assert!(sm_mismatch.to_string().contains("SM architecture mismatch"));
+        let bad_sm = validate_sidecar_built_target(75, SIDECAR_TARGET_OS_LINUX, None, false, p).unwrap_err();
+        assert!(bad_sm.to_string().contains("unsupported compiled SM"));
+        let bad_os = validate_sidecar_built_target(120, SIDECAR_TARGET_OS_WINDOWS, None, false, p).unwrap_err();
+        assert!(bad_os.to_string().contains("target OS mismatch"));
+
+        let empty = RawKernelTable::empty();
+        let missing_slots = empty
+            .validate_required_slots(Some(crate::SmArch::Sm120), false)
+            .unwrap_err();
+        assert!(missing_slots.contains(&"rms_norm_bf16"));
+        assert!(missing_slots.contains(&"cudnn_sdpa_prepare_desc"));
+        assert!(missing_slots.contains(&"gemm_fp8_tma"));
     }
 
     #[cfg(all(feature = "cuda", unix))]
     #[test]
     fn optional_symbol_resolution_handles_non_sidecar_library_gracefully() {
         let this_lib: Library = libloading::os::unix::Library::this().into();
-        assert!(load_raw_kernel_table(&this_lib, Path::new("<self>")).is_err());
+        assert!(load_raw_kernel_table(&this_lib, Path::new("<self>"), None).is_err());
 
         let empty = RawKernelTable::empty();
         assert!(StrassenElementwiseBundle::try_from_table(&empty).is_none());
@@ -635,6 +755,7 @@ mod tests {
         let quant = StrassenQuantOpsBundle::from_table(&empty);
         let bundle = KernelSidecarBundle {
             _lib: this_lib,
+            built_sm: crate::SmArch::Sm120,
             elementwise: None,
             cudnn: None,
             ltx_ops: None,

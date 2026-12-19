@@ -31,6 +31,7 @@
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/svdq.cu`).
 // Adapted from mit-han-lab/nunchaku commit 302e0e9 (`gemm_w4a4.cuh`, Apache-2.0).
 #include "export.h"
+#include "kernel_table.hpp"
 #include "svdquant.h"
 #include "../ptx/mma_sm80.hpp"
 

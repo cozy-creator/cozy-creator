@@ -42,6 +42,7 @@
 #include <cstdint>
 
 #include "export.h"
+#include "kernel_table.hpp"
 #include "../ptx/mma_sm80.hpp"
 #include "../ptx/wgmma_sm90.hpp"
 

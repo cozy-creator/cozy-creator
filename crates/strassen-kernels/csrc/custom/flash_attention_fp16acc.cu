@@ -31,6 +31,7 @@
 #include <cstdint>
 
 #include "export.h"
+#include "kernel_table.hpp"
 #include "../ptx/mma_sm80.hpp"
 
 namespace strassen_fp16_sdpa {

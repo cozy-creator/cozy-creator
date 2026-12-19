@@ -11,6 +11,7 @@
 // Compiled WITHOUT `--use_fast_math`.
 
 #include "attention_common.cuh"
+#include "kernel_table.hpp"
 #include "../ptx/tcgen05_sm100.hpp"
 #include "../ptx/wgmma_sm90.hpp"
 

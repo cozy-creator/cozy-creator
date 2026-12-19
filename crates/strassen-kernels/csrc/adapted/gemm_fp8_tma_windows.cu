@@ -57,6 +57,7 @@ inline CUresult encode_tiled(CUtensorMap* map, CUtensorMapDataType type, cuuint3
 #include <type_traits>
 
 #include "export.h"
+#include "kernel_table.hpp"
 #include "gemm_int8.h"
 #include "../ptx/wgmma_sm90.hpp"
 

@@ -20,6 +20,7 @@
 
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/w4a8.cu`).
 #include "export.h"
+#include "kernel_table.hpp"
 #include "gemm_int8.h"
 #include "../ptx/mma_sm80.hpp"
 

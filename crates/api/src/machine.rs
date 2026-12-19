@@ -40,12 +40,20 @@ pub fn dev_source_file(name: &str) -> bool {
         return false;
     }
     if matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml"
+        | "TOOLCHAIN-PINS.toml" | "kernel-pins.toml"
         | "crates/cli/skills/cozy/SKILL.md" | "crates/engine/src/machine/update/dev-toolchain.sh"
         | "crates/project-mount/helper/LICENSE.securefs.md" | "crates/project-mount/helper/NOTICE.md"
         | "crates/project-mount/helper/manifest.json" | "crates/project-mount/helper/licenses/sources.json"
+        | "crates/strassen-kernels/kernels.toml" | "crates/strassen-kernels/UPSTREAM-PINS.toml"
+        | "crates/strassen-kernels/TOOLCHAIN-PINS.toml" | "crates/strassen-kernels/kernel-pins.toml"
+        | "crates/strassen-kernels/CMakeLists.txt" | "crates/strassen-kernels/CMakePresets.json"
         | "crates/tensorfs/keeps.json"
+        | "scripts/ci/kernel-spill-allowlist.txt"
         | "vendor/faer/TENSORFS-PATCH.json")
     {
+        return true;
+    }
+    if name.starts_with("crates/strassen-kernels/cmake/") && name.ends_with(".cmake") {
         return true;
     }
     if name.starts_with("crates/project-mount/helper/licenses/") && name.ends_with(".txt") {
@@ -57,7 +65,7 @@ pub fn dev_source_file(name: &str) -> bool {
     }
     (name.starts_with("crates/") || name.starts_with("vendor/"))
         && (name.ends_with("/Cargo.toml") || name.rsplit_once('.').is_some_and(|(_, ext)|
-            matches!(ext, "rs" | "cu" | "c" | "cpp" | "h" | "hpp" | "metal" | "wit")))
+            matches!(ext, "rs" | "cu" | "cuh" | "c" | "cpp" | "h" | "hpp" | "metal" | "wit" | "cmake")))
 }
 
 /// The one DNS name every machine's self-signed leaf carries; clients pin the leaf itself.
@@ -2656,5 +2664,30 @@ mod tests {
         let wire = serde_json::to_value(&running).unwrap();
         assert_eq!(wire["gpus"], serde_json::json!([0, 1]));
         assert_eq!(serde_json::from_value::<Queued>(wire).unwrap().gpus, vec![0, 1]);
+    }
+
+    #[test]
+    fn dev_source_file_includes_strassen_kernels_spec_pins_cmake_and_headers() {
+        for required in [
+            "crates/strassen-kernels/kernels.toml",
+            "crates/strassen-kernels/UPSTREAM-PINS.toml",
+            "crates/strassen-kernels/TOOLCHAIN-PINS.toml",
+            "crates/strassen-kernels/kernel-pins.toml",
+            "TOOLCHAIN-PINS.toml",
+            "kernel-pins.toml",
+            "crates/strassen-kernels/CMakeLists.txt",
+            "crates/strassen-kernels/CMakePresets.json",
+            "crates/strassen-kernels/cmake/verify_sidecar.cmake",
+            "crates/strassen-kernels/cmake/check_ptxas_spills.cmake",
+            "crates/strassen-kernels/csrc/include/cuda_common.cuh",
+            "crates/strassen-kernels/csrc/ptx/mma_sm80.hpp",
+            "crates/strassen-kernels/codegen/Cargo.toml",
+            "crates/strassen-kernels/codegen/src/lib.rs",
+            "scripts/ci/kernel-spill-allowlist.txt",
+        ] {
+            assert!(dev_source_file(required), "dev_source_file must include `{required}`");
+        }
+        assert!(!dev_source_file("crates/strassen-kernels/target/debug/foo.rs"));
+        assert!(!dev_source_file("web/app/package.json"));
     }
 }

@@ -1,10 +1,11 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.27)
 
 # Per-SM C-ABI CUDA sidecar build (`libstrassen_kernels_sm<SM>.so` / `strassen_kernels_sm<SM>.dll`).
-# Zero Python/PyTorch/Triton dependencies; 3 precision-isolated OBJECT libraries:
-#   - sk_exact:    IEEE-754 exact custom kernels (NEVER compiled with --use_fast_math)
-#   - sk_cudnn:    NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (zero DT_NEEDED libcudnn)
-#   - sk_upstream: CUTLASS + comfy-kitchen + conv3d_int8_mma with exact upstream compiler flags
+# Zero Python/PyTorch/Triton dependencies; 4 precision/standard-isolated OBJECT libraries:
+#   - sk_exact:    IEEE-754 exact custom kernels (C++20, NEVER compiled with --use_fast_math)
+#   - sk_cudnn:    NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (C++20, zero DT_NEEDED libcudnn)
+#   - sk_adapted:  Cozy-owned CUTLASS adapted kernels + comfy-kitchen shim (C++20)
+#   - sk_upstream: Third-party upstream comfy-kitchen units only (C++17; ops/adaln.cu NEVER --use_fast_math)
 
 set(STRASSEN_SM "89" CACHE STRING "Target NVIDIA SM architecture (80|86|89|90|100|103|120|121)")
 string(REGEX REPLACE "^sm_?" "" STRASSEN_SM "${STRASSEN_SM}")
@@ -67,7 +68,7 @@ sk_require_dep(CUTLASS_DIR "include/cutlass/cutlass.h" "${REPO_ROOT}/third_party
 sk_require_dep(COMFY_KITCHEN_DIR "comfy_kitchen/backends/cuda/ops/na3d.cu" "${REPO_ROOT}/third_party/comfy-kitchen" "/tmp/comfy-kitchen-0244" "/opt/comfy-kitchen")
 sk_require_dep(CUDNN_FRONTEND_DIR "include/cudnn_frontend.h" "${REPO_ROOT}/third_party/cudnn-frontend" "/opt/cudnn-frontend")
 if(NOT CUDNN_INCLUDE_DIR)
-    foreach(_cand "${REPO_ROOT}/third_party/cudnn-include" "/usr/local/cuda/include")
+    foreach(_cand "${REPO_ROOT}/third_party/cudnn-include" "/usr/local/cuda/include" "/usr/include/x86_64-linux-gnu" "/usr/include")
         if(EXISTS "${_cand}/cudnn.h")
             set(CUDNN_INCLUDE_DIR "${_cand}")
             break()
@@ -96,7 +97,9 @@ find_program(CARGO_EXECUTABLE cargo REQUIRED)
 file(GLOB_RECURSE _codegen_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/*.rs")
 add_custom_command(
     OUTPUT "${GEN_DIR}/kernel_table.hpp" "${GEN_DIR}/kernel_table.cu" "${GEN_DIR}/required_symbols.cmake"
-    COMMAND "${CARGO_EXECUTABLE}" run --quiet --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml" --
+    COMMAND "${CARGO_EXECUTABLE}" run --quiet
+        --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml"
+        --target-dir "${CMAKE_CURRENT_BINARY_DIR}/codegen-target" --
         --spec "${CMAKE_CURRENT_SOURCE_DIR}/kernels.toml" --sm "${STRASSEN_SM}" --os "${STRASSEN_OS}" --out-dir "${GEN_DIR}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels.toml" "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml" ${_codegen_srcs}
     COMMENT "[strassen-kernels] generating kernel_table.{hpp,cu} + required_symbols.cmake (sm${STRASSEN_SM}, ${STRASSEN_OS})"
@@ -104,7 +107,7 @@ add_custom_command(
 )
 add_custom_target(sk_codegen DEPENDS "${GEN_DIR}/kernel_table.hpp" "${GEN_DIR}/kernel_table.cu" "${GEN_DIR}/required_symbols.cmake")
 
-function(sk_apply_common target std)
+function(sk_apply_common target std enforce_spills)
     set_target_properties(${target} PROPERTIES
         POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
         CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
@@ -114,12 +117,17 @@ function(sk_apply_common target std)
         "${CSRC_DIR}/custom" "${CSRC_DIR}/adapted" "${CUDAToolkit_INCLUDE_DIRS}")
     if(MSVC)
         target_compile_options(${target} PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /EHsc>
-            $<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /Zc:__cplusplus>
-            $<$<COMPILE_LANGUAGE:CXX>:/EHsc /Zc:__cplusplus>)
+            "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>"
+            "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
+            "$<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>")
     endif()
     if(STRASSEN_CHECK_SPILLS)
-        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v>)
+        target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v>")
+        if(enforce_spills)
+            set_property(TARGET ${target} PROPERTY RULE_LAUNCH_COMPILE
+                "\"${CMAKE_COMMAND}\" \"-DSPILL_ALLOWANCES_CMAKE=${GEN_DIR}/required_symbols.cmake\" \"-DSPILL_ALLOWLIST_TXT=${REPO_ROOT}/scripts/ci/kernel-spill-allowlist.txt\" -P \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_ptxas_spills.cmake\" --")
+        endif()
     endif()
     add_dependencies(${target} sk_codegen)
 endfunction()
@@ -149,34 +157,34 @@ if(NOT STRASSEN_SM STREQUAL "103")
     set_property(SOURCE "${CSRC_DIR}/custom/attention_int8_mma.cu" APPEND PROPERTY COMPILE_DEFINITIONS STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL)
 endif()
 add_library(sk_exact OBJECT ${EXACT_SOURCES})
-sk_apply_common(sk_exact 20)
-target_compile_options(sk_exact PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+sk_apply_common(sk_exact 20 TRUE)
+target_compile_options(sk_exact PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
 
-# 2. sk_cudnn: NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (zero DT_NEEDED libcudnn)
+# 2. sk_cudnn: NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (C++20, zero DT_NEEDED libcudnn)
 add_library(sk_cudnn OBJECT "${CSRC_DIR}/shims/cudnn_fe.cu" "${CSRC_DIR}/shims/cudnn_dlopen_trampoline.cpp")
-sk_apply_common(sk_cudnn 20)
+sk_apply_common(sk_cudnn 20 TRUE)
 target_compile_definitions(sk_cudnn PRIVATE CUDNN_FRONTEND_SKIP_JSON_LIB)
 target_include_directories(sk_cudnn PRIVATE "${CSRC_DIR}/shims" "${CUDNN_FRONTEND_DIR}/include")
 if(CUDNN_INCLUDE_DIR)
     target_include_directories(sk_cudnn PRIVATE "${CUDNN_INCLUDE_DIR}")
 endif()
 
-# 3. sk_upstream: CUTLASS + comfy-kitchen + conv3d_int8_mma (exact upstream compiler flags)
-set(UPSTREAM_SOURCES "")
+# 3. sk_adapted: Cozy-owned CUTLASS adapted kernels + conv3d_int8_mma + comfy_kitchen shim (C++20)
+set(ADAPTED_SOURCES "")
 set(_cutlass_incs "${CUTLASS_DIR}/include" "${CUTLASS_DIR}/tools/util/include")
 set(_cutlass_opts --expt-relaxed-constexpr)
 if(MSVC)
-    list(APPEND _cutlass_opts "SHELL:-Xcompiler /Zc:preprocessor")
+    list(APPEND _cutlass_opts "-Xcompiler=/Zc:preprocessor")
 endif()
 macro(sk_add_cutlass_unit src)
-    list(APPEND UPSTREAM_SOURCES "${src}")
+    list(APPEND ADAPTED_SOURCES "${src}")
     set_property(SOURCE "${src}" APPEND PROPERTY COMPILE_OPTIONS ${_cutlass_opts})
     set_property(SOURCE "${src}" APPEND PROPERTY COMPILE_DEFINITIONS ${ARGN})
     set_property(SOURCE "${src}" APPEND PROPERTY INCLUDE_DIRECTORIES ${_cutlass_incs})
 endmacro()
 
 if(NOT STRASSEN_SM STREQUAL "103")
-    list(APPEND UPSTREAM_SOURCES "${CSRC_DIR}/custom/conv3d_int8_mma.cu")
+    list(APPEND ADAPTED_SOURCES "${CSRC_DIR}/custom/conv3d_int8_mma.cu")
     set_property(SOURCE "${CSRC_DIR}/custom/conv3d_int8_mma.cu" APPEND PROPERTY COMPILE_OPTIONS --use_fast_math --expt-relaxed-constexpr)
     list(APPEND TABLE_DEFINES HAVE_CONV3D_INT8_MMA)
 endif()
@@ -214,41 +222,52 @@ if(_cozy_family)
     list(APPEND TABLE_DEFINES HAVE_GEMM_FP8_TMA)
 endif()
 
-set(_ck_opts -DNDEBUG --use_fast_math --expt-relaxed-constexpr --expt-extended-lambda
+# 4. sk_upstream: Third-party upstream comfy-kitchen units ONLY (C++17).
+# AdaLN (`ops/adaln.cu`) is NEVER compiled with `--use_fast_math` (exact IEEE-754 precision, `cr-414`).
+set(_ck_exact_opts -DNDEBUG --expt-relaxed-constexpr --expt-extended-lambda
     -U__CUDA_NO_HALF_OPERATORS__ -U__CUDA_NO_HALF_CONVERSIONS__
     -U__CUDA_NO_BFLOAT16_OPERATORS__ -U__CUDA_NO_BFLOAT16_CONVERSIONS__
     -U__CUDA_NO_BFLOAT162_OPERATORS__ -U__CUDA_NO_BFLOAT162_CONVERSIONS__)
 if(MSVC)
-    list(APPEND _ck_opts "SHELL:-Xcompiler /Zc:preprocessor" --diag-suppress=177)
+    list(APPEND _ck_exact_opts "-Xcompiler=/Zc:preprocessor" "--diag-suppress=177")
 endif()
+set(_ck_fast_opts ${_ck_exact_opts} --use_fast_math)
+
 # Omit 0-caller `cutlass_conv3d_fp16.cu` and `cutlass_gemm_int8.cu` (~30% compile time savings; `adapted/gemm_int8_mma.cu` is canonical).
-set(_ck_units "${KITCHEN_CUDA}/ops/na3d.cu" "${KITCHEN_CUDA}/ops/adaln.cu"
-    "${KITCHEN_CUDA}/ops/group_norm_pad3d.cu")
+set(_ck_exact_units "${KITCHEN_CUDA}/ops/adaln.cu")
+set(_ck_fast_units "${KITCHEN_CUDA}/ops/na3d.cu" "${KITCHEN_CUDA}/ops/group_norm_pad3d.cu")
 set(_ck_shim_defs STRASSEN_HAVE_COMFY_KITCHEN_NA3D STRASSEN_HAVE_COMFY_KITCHEN_ADALN
     STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D)
 list(APPEND TABLE_DEFINES HAVE_COMFY_KITCHEN_NA3D HAVE_COMFY_KITCHEN_ADALN
     HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D)
 if(NOT STRASSEN_SM STREQUAL "103")
     foreach(_u ${_ck_sage_units})
-        list(APPEND _ck_units "${KITCHEN_CUDA}/sage_attention/${_u}.cu")
+        list(APPEND _ck_fast_units "${KITCHEN_CUDA}/sage_attention/${_u}.cu")
     endforeach()
     list(APPEND _ck_shim_defs STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL)
     list(APPEND TABLE_DEFINES HAVE_COMFY_KITCHEN_SAGE_SOL)
 endif()
-set_property(SOURCE ${_ck_units} APPEND PROPERTY COMPILE_OPTIONS ${_ck_opts})
+set(_ck_units ${_ck_exact_units} ${_ck_fast_units})
+set_property(SOURCE ${_ck_exact_units} APPEND PROPERTY COMPILE_OPTIONS ${_ck_exact_opts})
+set_property(SOURCE ${_ck_fast_units} APPEND PROPERTY COMPILE_OPTIONS ${_ck_fast_opts})
 set_property(SOURCE ${_ck_units} APPEND PROPERTY INCLUDE_DIRECTORIES "${KITCHEN_CUDA}" "${KITCHEN_CUDA}/ops" "${KITCHEN_CUDA}/sage_attention")
-list(APPEND UPSTREAM_SOURCES ${_ck_units} "${CSRC_DIR}/shims/comfy_kitchen.cu")
+
+list(APPEND ADAPTED_SOURCES "${CSRC_DIR}/shims/comfy_kitchen.cu")
 set_property(SOURCE "${CSRC_DIR}/shims/comfy_kitchen.cu" APPEND PROPERTY COMPILE_DEFINITIONS ${_ck_shim_defs})
 set_property(SOURCE "${CSRC_DIR}/shims/comfy_kitchen.cu" APPEND PROPERTY INCLUDE_DIRECTORIES "${KITCHEN_CUDA}")
 
-add_library(sk_upstream OBJECT ${UPSTREAM_SOURCES})
-sk_apply_common(sk_upstream 17)
+add_library(sk_adapted OBJECT ${ADAPTED_SOURCES})
+sk_apply_common(sk_adapted 20 TRUE)
 
-# 4. Final per-SM SHARED sidecar library + POST_BUILD verification
+add_library(sk_upstream OBJECT ${_ck_units})
+sk_apply_common(sk_upstream 17 FALSE)
+
+# 5. Final per-SM SHARED sidecar library + POST_BUILD verification
 set(SIDECAR_TARGET "strassen_kernels_sm${STRASSEN_SM}")
 add_library("${SIDECAR_TARGET}" SHARED "${GEN_DIR}/kernel_table.cu"
-    $<TARGET_OBJECTS:sk_exact> $<TARGET_OBJECTS:sk_cudnn> $<TARGET_OBJECTS:sk_upstream>)
-sk_apply_common("${SIDECAR_TARGET}" 20)
+    $<TARGET_OBJECTS:sk_exact> $<TARGET_OBJECTS:sk_cudnn>
+    $<TARGET_OBJECTS:sk_adapted> $<TARGET_OBJECTS:sk_upstream>)
+sk_apply_common("${SIDECAR_TARGET}" 20 FALSE)
 target_compile_definitions("${SIDECAR_TARGET}" PRIVATE ${TABLE_DEFINES})
 if(UNIX AND NOT APPLE)
     target_link_options("${SIDECAR_TARGET}" PRIVATE -Wl,-Bsymbolic)

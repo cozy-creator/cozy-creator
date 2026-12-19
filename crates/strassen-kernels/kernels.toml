@@ -113,6 +113,39 @@ consts = [
     ["MODE_SOL_FP8", "i32", 5],
 ]
 
+[[struct]]
+name = "StrassenCudnnSdpaDesc"
+c_name = "StrassenCudnnSdpaDesc"
+default = true
+fields = [
+    ["dtype", "i32", "Self::DTYPE_BF16"],
+    ["batch", "i32", "0"],
+    ["h_q", "i32", "0"],
+    ["h_kv", "i32", "0"],
+    ["seq_q", "i32", "0"],
+    ["seq_k", "i32", "0"],
+    ["head_dim", "i32", "0"],
+    ["causal", "i32", "0"],
+    ["q_batch_stride", "i64", "-1"],
+    ["q_seq_stride", "i64", "0"],
+    ["k_batch_stride", "i64", "-1"],
+    ["k_seq_stride", "i64", "0"],
+    ["v_batch_stride", "i64", "-1"],
+    ["v_seq_stride", "i64", "0"],
+    ["o_batch_stride", "i64", "-1"],
+    ["o_seq_stride", "i64", "0"],
+    ["has_bias", "i32", "0"],
+    ["bias_b", "i32", "0"],
+    ["bias_h", "i32", "0"],
+    ["bias_q", "i32", "0"],
+    ["bias_k", "i32", "0"],
+    ["bias_is_f32", "i32", "0"],
+]
+consts = [
+    ["DTYPE_F16", "i32", 2],
+    ["DTYPE_BF16", "i32", 9],
+]
+
 # ============================================================================
 # Kernel table entries (215 C-ABI slots in alphabetical order)
 # ============================================================================
@@ -438,6 +471,7 @@ group = "attn_sol"
 precision = "ieee"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
 os = ["linux", "windows"]
+head_dims = [64, 128, 256]
 optional = false
 ret = "CuResult"
 args = [
@@ -496,6 +530,7 @@ precision = "ieee"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["int8"]
+head_dims = [64, 128, 256]
 optional = false
 required_symbol = true
 ret = "CuResult"
@@ -625,6 +660,7 @@ precision = "ieee"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["int8"]
+head_dims = [128]
 optional = false
 required_symbol = true
 ret = "CuResult"
@@ -749,7 +785,7 @@ name = "ck_adaln_layer_norm_bf16"
 fn_type = "FnStrassenCkAdalnBf16"
 unit = "shims/comfy_kitchen.cu"
 group = "elementwise"
-precision = "comfy_kitchen"
+precision = "ieee"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["bf16"]
@@ -775,7 +811,7 @@ name = "ck_adaln_rms_norm_bf16"
 fn_type = "FnStrassenCkAdalnBf16"
 unit = "shims/comfy_kitchen.cu"
 group = "elementwise"
-precision = "comfy_kitchen"
+precision = "ieee"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["bf16"]
@@ -805,6 +841,7 @@ precision = "comfy_kitchen"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["int8"]
+head_dims = [64, 128, 256]
 optional = true
 guard = "COMFY_KITCHEN_SAGE_SOL"
 required_symbol = true
@@ -840,6 +877,7 @@ precision = "comfy_kitchen"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["int8"]
+head_dims = [64, 128, 256]
 optional = true
 guard = "COMFY_KITCHEN_SAGE_SOL"
 ret = "CuResult"
@@ -2287,6 +2325,22 @@ args = [
     ["k_seq_stride", "i64"],
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
+]
+
+[[kernel]]
+name = "cudnn_sdpa_prepare_desc"
+fn_type = "FnStrassenCudnnSdpaPrepareDesc"
+unit = "shims/cudnn_fe.cu"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["desc", "*const StrassenCudnnSdpaDesc"],
+    ["out_workspace_bytes", "*mut usize"],
 ]
 
 [[kernel]]
@@ -4101,6 +4155,7 @@ group = "attn_sol"
 precision = "comfy_kitchen"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
 os = ["linux", "windows"]
+head_dims = [16, 32, 48, 64, 128]
 optional = true
 guard = "COMFY_KITCHEN_NA3D"
 required_symbol = true
@@ -5330,6 +5385,7 @@ group = "attn_sol"
 precision = "comfy_kitchen"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
 os = ["linux", "windows"]
+head_dims = [16, 32, 48, 64, 128]
 optional = true
 guard = "COMFY_KITCHEN_NA3D"
 required_symbol = true
@@ -5534,6 +5590,7 @@ precision = "comfy_kitchen"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["bf16", "int8"]
+head_dims = [128]
 optional = true
 guard = "COMFY_KITCHEN_SAGE_SOL"
 required_symbol = true
@@ -5710,6 +5767,7 @@ all_optional = false
 fields = [
     ["sdpa_available", "cudnn_sdpa_available", true],
     ["sdpa_prepare", "cudnn_sdpa_prepare", true],
+    ["sdpa_prepare_desc", "cudnn_sdpa_prepare_desc", true],
     ["sdpa_bf16", "cudnn_sdpa_bf16", true],
     ["sdpa_causal_prepare", "cudnn_sdpa_causal_prepare", false],
     ["sdpa_causal_bf16", "cudnn_sdpa_causal_bf16", false],

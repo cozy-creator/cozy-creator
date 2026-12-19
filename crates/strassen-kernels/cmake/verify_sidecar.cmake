@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.27)
+
 # POST_BUILD sidecar verifier invoked by CMakeLists.txt (`cr-403`):
 #   1. Enforces zero Python/PyTorch/nanobind includes across `csrc/` and zero raw
 #      `asm` / `asm volatile` outside `csrc/ptx/` in `csrc/{custom,adapted}/`.
@@ -55,6 +57,19 @@ foreach(_sub custom adapted)
             if(_stripped MATCHES "${_raw_asm_re}")
                 message(FATAL_ERROR
                     "verify_sidecar: raw inline PTX `asm` / `asm volatile` found outside csrc/ptx/ in ${_file}; move inline PTX wrappers into crates/strassen-kernels/csrc/ptx/")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+
+foreach(_sub custom adapted shims)
+    if(IS_DIRECTORY "${CSRC_DIR}/${_sub}")
+        file(GLOB_RECURSE _owned_cu LIST_DIRECTORIES false "${CSRC_DIR}/${_sub}/*.cu")
+        foreach(_file ${_owned_cu})
+            file(STRINGS "${_file}" _kt_inc REGEX "^[ \t]*#[ \t]*include[ \t]*\"kernel_table\\.hpp\"")
+            if(NOT _kt_inc)
+                message(FATAL_ERROR
+                    "verify_sidecar: first-party CUDA unit ${_file} must #include \"kernel_table.hpp\" to enforce kernels.toml C-ABI signatures")
             endif()
         endforeach()
     endif()
@@ -185,6 +200,8 @@ elseif(STRASSEN_OS STREQUAL "windows")
     endif()
 
     # Zero dynamic dependency on cudnn, python, or torch DLLs.
+    # Parse ONLY the imported DLL lines under `Image has the following dependencies:` up to
+    # `Summary` so directory paths (e.g. a worktree named `...cudnn...`) can never false-match.
     execute_process(
         COMMAND "${DUMPBIN_EXECUTABLE}" /NOLOGO /DEPENDENTS "${SIDECAR_PATH}"
         RESULT_VARIABLE _dep_rc
@@ -194,10 +211,27 @@ elseif(STRASSEN_OS STREQUAL "windows")
     if(NOT _dep_rc EQUAL 0)
         message(FATAL_ERROR "verify_sidecar: dumpbin /DEPENDENTS failed (${_dep_rc}): ${_dep_err}")
     endif()
-    string(TOLOWER "${_dep_out}" _dep_lc)
-    if(_dep_lc MATCHES "(cudnn|python|torch)[^ \t\r\n]*\\.dll")
-        message(FATAL_ERROR "verify_sidecar: forbidden DLL dependency '${CMAKE_MATCH_0}' in ${SIDECAR_PATH}")
-    endif()
+    string(REPLACE "\r\n" "\n" _dep_out "${_dep_out}")
+    string(REPLACE ";" "__SEMI__" _dep_out "${_dep_out}")
+    string(REPLACE "\n" ";" _dep_lines "${_dep_out}")
+    set(_in_deps FALSE)
+    set(_imported_dlls "")
+    foreach(_line ${_dep_lines})
+        if(_line MATCHES "Image has the following dependencies:")
+            set(_in_deps TRUE)
+        elseif(_in_deps)
+            if(_line MATCHES "^[ \t]*Summary[ \t]*$")
+                set(_in_deps FALSE)
+            elseif(_line MATCHES "^[ \t]+([^ \t\r\n]+\\.[Dd][Ll][Ll])[ \t]*$")
+                set(_dll "${CMAKE_MATCH_1}")
+                list(APPEND _imported_dlls "${_dll}")
+                string(TOLOWER "${_dll}" _dll_lc)
+                if(_dll_lc MATCHES "(cudnn|python|torch)")
+                    message(FATAL_ERROR "verify_sidecar: forbidden DLL dependency '${_dll}' in ${SIDECAR_PATH}")
+                endif()
+            endif()
+        endif()
+    endforeach()
 
     # On MSVC, every non-null symbol referenced in generated kernel_table.cu is strictly
     # link-verified by link.exe (LNK2019); confirm kernel_table itself is present in required list.

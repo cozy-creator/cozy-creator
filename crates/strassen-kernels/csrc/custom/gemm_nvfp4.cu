@@ -48,6 +48,7 @@
 #include <cstdlib>
 
 #include "export.h"
+#include "kernel_table.hpp"
 #include "../ptx/mma_sm80.hpp"
 
 #if defined(__CUDA_ARCH__) &&                                                      \

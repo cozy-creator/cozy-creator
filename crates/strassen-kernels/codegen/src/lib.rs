@@ -62,6 +62,7 @@ pub struct KernelEntry {
     pub sm: Vec<String>,
     pub os: Vec<String>,
     pub domain: Vec<String>,
+    pub head_dims: Vec<i32>,
     pub max_spill_bytes: u32,
     pub optional: bool,
     pub guard: Option<String>,
@@ -229,9 +230,31 @@ impl Fnv1a64 {
         self.write_bytes(&v.to_le_bytes());
     }
 
+    fn write_i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.write_u32(u32::from(v));
+    }
+
     fn write_str(&mut self, s: &str) {
         self.write_u32(s.len() as u32);
         self.write_bytes(s.as_bytes());
+    }
+
+    fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.write_bool(true);
+                self.write_str(v);
+            }
+            None => self.write_bool(false),
+        }
     }
 
     fn finish(self) -> u64 {
@@ -239,30 +262,44 @@ impl Fnv1a64 {
     }
 }
 
-/// Compute the deterministic 64-bit FNV-1a `SIDECAR_SCHEMA_HASH` over
-/// `(abi_version, structs, kernel names, precision, sm predicates, os predicates, domain predicates,
-/// exact arg types, return types)`.
+/// Compute the deterministic 64-bit FNV-1a `SIDECAR_SCHEMA_HASH` over the complete execution
+/// contract:
+/// `(abi_version, structs + field defaults + struct constants, all kernels including table_slot,
+/// fn_type, precision, optionality, guard, required_symbol, sm/os/domain/head_dims predicates,
+/// exact arg names + types, return types)`.
 pub fn compute_schema_hash(spec: &KernelSpec) -> u64 {
     let mut h = Fnv1a64::new();
-    h.write_str("strassen-kernels-abi");
+    h.write_str("strassen-kernels-abi-v3-full");
     h.write_u32(spec.abi_version);
 
     h.write_u32(spec.structs.len() as u32);
     for st in &spec.structs {
         h.write_str(&st.name);
         h.write_str(&st.c_name);
+        h.write_bool(st.derive_default);
         h.write_u32(st.fields.len() as u32);
         for f in &st.fields {
             h.write_str(&f.name);
             h.write_str(&f.ty);
+            h.write_opt_str(f.default_expr.as_deref());
+        }
+        h.write_u32(st.consts.len() as u32);
+        for c in &st.consts {
+            h.write_str(&c.name);
+            h.write_str(&c.ty);
+            h.write_i64(c.value);
         }
     }
 
-    let table_kernels: Vec<&KernelEntry> = spec.kernels.iter().filter(|k| k.table_slot).collect();
-    h.write_u32(table_kernels.len() as u32);
-    for k in table_kernels {
+    h.write_u32(spec.kernels.len() as u32);
+    for k in &spec.kernels {
         h.write_str(&k.name);
+        h.write_bool(k.table_slot);
+        h.write_str(&k.fn_type);
         h.write_str(&k.precision);
+        h.write_bool(k.optional);
+        h.write_opt_str(k.guard.as_deref());
+        h.write_bool(k.required_symbol);
         h.write_u32(k.sm.len() as u32);
         for sm in &k.sm {
             h.write_str(sm);
@@ -275,9 +312,14 @@ pub fn compute_schema_hash(spec: &KernelSpec) -> u64 {
         for d in &k.domain {
             h.write_str(d);
         }
+        h.write_u32(k.head_dims.len() as u32);
+        for &hd in &k.head_dims {
+            h.write_i32(hd);
+        }
         h.write_str(&k.ret);
         h.write_u32(k.args.len() as u32);
         for a in &k.args {
+            h.write_str(&a.name);
             h.write_str(&a.ty);
         }
     }
@@ -371,6 +413,7 @@ pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
         let sm = tbl.req_str_array("sm")?;
         let os = tbl.req_str_array("os")?;
         let domain = tbl.opt_str_array("domain")?.unwrap_or_default();
+        let head_dims = tbl.opt_i32_array("head_dims")?.unwrap_or_default();
         let max_spill_bytes = tbl.opt_u32("max_spill_bytes")?.unwrap_or(0);
         let optional = tbl.opt_bool("optional")?.unwrap_or(false);
         let guard = tbl.opt_str("guard")?;
@@ -398,6 +441,7 @@ pub fn parse_spec(src: &str) -> Result<KernelSpec, String> {
             sm,
             os,
             domain,
+            head_dims,
             max_spill_bytes,
             optional,
             guard,
@@ -480,6 +524,21 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), String> {
                 return Err(format!("kernel `{}` has invalid OS `{os}`", k.name));
             }
         }
+        let mut seen_hds = BTreeSet::new();
+        for &hd in &k.head_dims {
+            if hd <= 0 {
+                return Err(format!(
+                    "kernel `{}` has non-positive head_dim `{hd}`",
+                    k.name
+                ));
+            }
+            if !seen_hds.insert(hd) {
+                return Err(format!(
+                    "kernel `{}` has duplicate head_dim `{hd}`",
+                    k.name
+                ));
+            }
+        }
         map_abi_type(&k.ret, &spec.structs)
             .map_err(|e| format!("kernel `{}` ret: {e}", k.name))?;
         let mut arg_tys = Vec::with_capacity(k.args.len());
@@ -559,12 +618,42 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
     .unwrap();
     writeln!(out, "pub const SIDECAR_SCHEMA_HASH: u64 = 0x{schema_hash:016x};").unwrap();
     writeln!(out, "/// Number of function-pointer slots in [`RawKernelTable`].").unwrap();
+    writeln!(out, "pub const SIDECAR_TARGET_OS_LINUX: u32 = 1;").unwrap();
+    writeln!(out, "pub const SIDECAR_TARGET_OS_WINDOWS: u32 = 2;").unwrap();
     writeln!(
         out,
         "pub const KERNEL_TABLE_SLOT_COUNT: usize = {};\n",
         table_kernels.len()
     )
     .unwrap();
+
+    // Shared shape/domain capability predicates declared in `kernels.toml` (e.g. attention head dims).
+    for k in &spec.kernels {
+        if k.head_dims.is_empty() {
+            continue;
+        }
+        let upper = k.name.to_ascii_uppercase();
+        let list: Vec<String> = k.head_dims.iter().map(|d| d.to_string()).collect();
+        writeln!(
+            out,
+            "/// Declared supported `head_dim` values for `{}` (from `kernels.toml`).",
+            k.name
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "pub const {upper}_HEAD_DIMS: &[i32] = &[{}];",
+            list.join(", ")
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "#[inline]\npub const fn {}_supports_head_dim(head_dim: i32) -> bool {{\n    matches!(head_dim, {})\n}}\n",
+            k.name,
+            list.join(" | ")
+        )
+        .unwrap();
+    }
 
     // C-ABI structs + compile-time 64-bit sizeof/offset_of assertions
     for st in &spec.structs {
@@ -658,6 +747,8 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
     writeln!(out, "    pub abi_version: u32,").unwrap();
     writeln!(out, "    pub struct_size: u32,").unwrap();
     writeln!(out, "    pub schema_hash: u64,").unwrap();
+    writeln!(out, "    pub built_sm: u32,").unwrap();
+    writeln!(out, "    pub built_os: u32,").unwrap();
     for k in &table_kernels {
         writeln!(out, "    pub {}: Option<{}>,", k.name, k.fn_type).unwrap();
     }
@@ -671,10 +762,52 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
     writeln!(out, "            abi_version: SIDECAR_ABI_VERSION,").unwrap();
     writeln!(out, "            struct_size: std::mem::size_of::<Self>() as u32,").unwrap();
     writeln!(out, "            schema_hash: SIDECAR_SCHEMA_HASH,").unwrap();
+    writeln!(out, "            built_sm: 0,").unwrap();
+    writeln!(out, "            built_os: 0,").unwrap();
     for k in &table_kernels {
         writeln!(out, "            {}: None,", k.name).unwrap();
     }
     writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}\n").unwrap();
+
+    writeln!(
+        out,
+        "    /// Verify that every required non-optional function slot (and every target-required\n\
+         /// symbol for `(arch, is_windows)`) is populated and non-null."
+    )
+    .unwrap();
+    writeln!(out, "    #[allow(dead_code)]").unwrap();
+    writeln!(
+        out,
+        "    pub fn validate_required_slots(&self, arch: Option<crate::SmArch>, is_windows: bool) -> std::result::Result<(), Vec<&'static str>> {{"
+    )
+    .unwrap();
+    writeln!(out, "        let mut missing = Vec::new();").unwrap();
+    writeln!(out, "        let sm = arch.map(crate::SmArch::as_str);").unwrap();
+    writeln!(out, "        let os = if is_windows {{ \"windows\" }} else {{ \"linux\" }};").unwrap();
+    for k in &table_kernels {
+        if !k.optional {
+            writeln!(
+                out,
+                "        if self.{0}.is_none() {{ missing.push({0:?}); }}",
+                k.name
+            )
+            .unwrap();
+        } else if k.required_symbol {
+            let sm_list: Vec<String> = k.sm.iter().map(|s| format!("{s:?}")).collect();
+            let os_list: Vec<String> = k.os.iter().map(|o| format!("{o:?}")).collect();
+            writeln!(
+                out,
+                "        if sm.is_some_and(|s| matches!(s, {})) && matches!(os, {}) && self.{}.is_none() {{ missing.push({:?}); }}",
+                sm_list.join(" | "),
+                os_list.join(" | "),
+                k.name,
+                k.name
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "        if missing.is_empty() {{ Ok(()) }} else {{ Err(missing) }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
 
@@ -779,6 +912,20 @@ pub fn generate_rust(spec: &KernelSpec) -> Result<String, String> {
 // C++20 codegen (`kernel_table.hpp`, `kernel_table.cu`) & CMake (`required_symbols.cmake`)
 // ----------------------------------------------------------------------------
 
+fn rust_default_to_cpp(expr: &str, ty: &str) -> String {
+    let e = expr.trim();
+    if e == "std::ptr::null()" || e == "std::ptr::null_mut()" {
+        return "nullptr".to_string();
+    }
+    if let Some(const_name) = e.strip_prefix("Self::") {
+        return const_name.to_string();
+    }
+    if ty == "f32" && !e.ends_with('f') && !e.ends_with('F') {
+        return format!("{e}f");
+    }
+    e.to_string()
+}
+
 fn emit_cpp_struct_and_checks(
     out: &mut String,
     st: &StructSpec,
@@ -791,26 +938,46 @@ fn emit_cpp_struct_and_checks(
     );
     writeln!(out, "#ifndef {guard_macro}").unwrap();
     writeln!(out, "#define {guard_macro}").unwrap();
+
+    let emit_body = |out: &mut String| -> Result<(), String> {
+        for c in &st.consts {
+            let c_mt = map_abi_type(&c.ty, all_structs)?;
+            writeln!(out, "    static constexpr {} {} = {};", c_mt.cpp, c.name, c.value).unwrap();
+        }
+        for f in &st.fields {
+            let mt = map_abi_type(&f.ty, all_structs)?;
+            if st.derive_default
+                && let Some(def) = f.default_expr.as_deref()
+            {
+                let cpp_def = rust_default_to_cpp(def, &f.ty);
+                writeln!(out, "    {} {} = {};", mt.cpp, f.name, cpp_def).unwrap();
+            } else {
+                writeln!(out, "    {} {};", mt.cpp, f.name).unwrap();
+            }
+        }
+        Ok(())
+    };
+
     if let Some((ns, ty)) = st.c_name.split_once("::") {
         writeln!(out, "namespace {ns} {{").unwrap();
         writeln!(out, "struct {ty} {{").unwrap();
-        for f in &st.fields {
-            let mt = map_abi_type(&f.ty, all_structs)?;
-            writeln!(out, "    {} {};", mt.cpp, f.name).unwrap();
-        }
+        emit_body(out)?;
         writeln!(out, "}};").unwrap();
         writeln!(out, "}}  // namespace {ns}").unwrap();
     } else {
         writeln!(out, "struct {} {{", st.c_name).unwrap();
-        for f in &st.fields {
-            let mt = map_abi_type(&f.ty, all_structs)?;
-            writeln!(out, "    {} {};", mt.cpp, f.name).unwrap();
-        }
+        emit_body(out)?;
         writeln!(out, "}};").unwrap();
     }
     writeln!(out, "#endif  // {guard_macro}").unwrap();
 
-    // Compile-time sizeof & offsetof layout assertions matching Rust `#[repr(C)]`
+    // Compile-time standard-layout, sizeof & offsetof layout assertions matching Rust `#[repr(C)]`
+    writeln!(
+        out,
+        "static_assert(std::is_standard_layout_v<{}>, \"{} must be standard-layout C-ABI\");",
+        st.c_name, st.c_name
+    )
+    .unwrap();
     writeln!(
         out,
         "static_assert(sizeof(void*) != 8u || sizeof({}) == {}u, \"{} sizeof mismatch vs kernels.toml\");",
@@ -829,8 +996,9 @@ fn emit_cpp_struct_and_checks(
     Ok(())
 }
 
-/// Generate strongly-typed C++20 `kernel_table.hpp` with ZERO `void (*)(void)` / `reinterpret_cast`
-/// and compile-time `sizeof` + `offsetof` `static_assert`s for every C-ABI struct and `KernelTable`.
+/// Generate strongly-typed C++17/C++20 include-safe `kernel_table.hpp` with ZERO
+/// `void (*)(void)` / `reinterpret_cast` and compile-time `sizeof` + `offsetof` `static_assert`s
+/// for every C-ABI struct, capability predicate, kernel declaration, and `KernelTable`.
 pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
     let schema_hash = compute_schema_hash(spec);
     let table_kernels: Vec<&KernelEntry> = spec.kernels.iter().filter(|k| k.table_slot).collect();
@@ -843,7 +1011,8 @@ pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
          // Generated from crates/strassen-kernels/kernels.toml by strassen-kernels-codegen.\n\
          #pragma once\n\n\
          #include <cstddef>\n\
-         #include <cstdint>\n\n\
+         #include <cstdint>\n\
+         #include <type_traits>\n\n\
          #if defined(__has_include)\n\
          #if __has_include(<cuda_runtime.h>)\n\
          #include <cuda_runtime.h>\n\
@@ -880,12 +1049,44 @@ pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
         table_kernels.len()
     )
     .unwrap();
+    for k in &spec.kernels {
+        if k.head_dims.is_empty() {
+            continue;
+        }
+        let vals: Vec<String> = k.head_dims.iter().map(|d| d.to_string()).collect();
+        let checks: Vec<String> = k
+            .head_dims
+            .iter()
+            .map(|d| format!("head_dim == {d}"))
+            .collect();
+        writeln!(
+            out,
+            "inline constexpr int32_t kHeadDims_{}[] = {{ {} }};",
+            k.name,
+            vals.join(", ")
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "inline constexpr bool {}_supports_head_dim(int32_t head_dim) {{ return {}; }}",
+            k.name,
+            checks.join(" || ")
+        )
+        .unwrap();
+    }
     writeln!(out, "}}  // namespace strassen::kernels\n").unwrap();
+
+    writeln!(
+        out,
+        "static_assert(SIDECAR_ABI_VERSION == strassen::kernels::kAbiVersion,\n\
+         \"export.h SIDECAR_ABI_VERSION must match kernels.toml abi_version\");\n"
+    )
+    .unwrap();
 
     writeln!(out, "extern \"C\" {{\n").unwrap();
 
-    // Typed `extern "C"` declarations
-    for k in &table_kernels {
+    // Typed `extern "C"` declarations for ALL kernels (both table_slot=true and internal required symbols)
+    for k in &spec.kernels {
         let ret_mt = map_abi_type(&k.ret, &spec.structs)?;
         if k.args.is_empty() {
             writeln!(out, "STRASSEN_EXPORT {} {}(void);", ret_mt.cpp, k.name).unwrap();
@@ -908,6 +1109,8 @@ pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
     writeln!(out, "    uint32_t abi_version;").unwrap();
     writeln!(out, "    uint32_t struct_size;").unwrap();
     writeln!(out, "    uint64_t schema_hash;").unwrap();
+    writeln!(out, "    uint32_t built_sm;").unwrap();
+    writeln!(out, "    uint32_t built_os;").unwrap();
     for k in &table_kernels {
         writeln!(out, "    decltype(&::{0}) {0};", k.name).unwrap();
     }
@@ -921,8 +1124,10 @@ pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
         "static_assert(offsetof(KernelTable, abi_version) == 0u, \"KernelTable::abi_version offset\");\n\
          static_assert(offsetof(KernelTable, struct_size) == 4u, \"KernelTable::struct_size offset\");\n\
          static_assert(offsetof(KernelTable, schema_hash) == 8u, \"KernelTable::schema_hash offset\");\n\
+         static_assert(offsetof(KernelTable, built_sm) == 16u, \"KernelTable::built_sm offset\");\n\
+         static_assert(offsetof(KernelTable, built_os) == 20u, \"KernelTable::built_os offset\");\n\
          static_assert(\n\
-             sizeof(KernelTable) == 16u + strassen::kernels::kKernelTableSlotCount * sizeof(void*),\n\
+             sizeof(KernelTable) == 24u + strassen::kernels::kKernelTableSlotCount * sizeof(void*),\n\
              \"KernelTable C-ABI layout must match Rust RawKernelTable\");"
     )
     .unwrap();
@@ -930,9 +1135,30 @@ pub fn generate_cpp_header(spec: &KernelSpec) -> Result<String, String> {
     Ok(out)
 }
 
+/// Parse numeric SM architecture (`"89"`, `"sm89"`, `"sm_89"` -> `89`).
+pub fn parse_sm_number(raw: &str) -> Result<u32, String> {
+    let canonical = normalize_sm(raw)?;
+    canonical
+        .strip_prefix("sm")
+        .and_then(|d| d.parse::<u32>().ok())
+        .ok_or_else(|| format!("invalid SM number `{raw}`"))
+}
+
+/// Map normalized OS (`"linux"` -> `1`, `"windows"` -> `2`) for `KernelTable::built_os`.
+pub fn parse_os_code(raw: &str) -> Result<u32, String> {
+    match normalize_os(raw)?.as_str() {
+        "linux" => Ok(1),
+        "windows" => Ok(2),
+        other => Err(format!("unsupported OS `{other}`")),
+    }
+}
+
 /// Generate `kernel_table.cu` populating `static const KernelTable kTable` using C++20 designated
-/// initializers (`.field = &fn`) with ZERO `reinterpret_cast` and `#if defined(STRASSEN_ENABLE_*)` guards.
-pub fn generate_cpp_source(spec: &KernelSpec) -> Result<String, String> {
+/// initializers (`.field = &fn`) with ZERO `reinterpret_cast`, embedded `(built_sm, built_os)`,
+/// and `#if defined(STRASSEN_ENABLE_*)` guards.
+pub fn generate_cpp_source(spec: &KernelSpec, sm_raw: &str, os_raw: &str) -> Result<String, String> {
+    let sm_num = parse_sm_number(sm_raw)?;
+    let os_code = parse_os_code(os_raw)?;
     let table_kernels: Vec<&KernelEntry> = spec.kernels.iter().filter(|k| k.table_slot).collect();
     let mut out = String::with_capacity(32 * 1024);
 
@@ -945,6 +1171,8 @@ pub fn generate_cpp_source(spec: &KernelSpec) -> Result<String, String> {
     writeln!(out, "        .abi_version = strassen::kernels::kAbiVersion,").unwrap();
     writeln!(out, "        .struct_size = static_cast<uint32_t>(sizeof(KernelTable)),").unwrap();
     writeln!(out, "        .schema_hash = strassen::kernels::kSchemaHash,").unwrap();
+    writeln!(out, "        .built_sm = {sm_num}u,").unwrap();
+    writeln!(out, "        .built_os = {os_code}u,").unwrap();
 
     for k in &table_kernels {
         if k.optional {
@@ -1196,6 +1424,20 @@ mod toml_mini {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 out.push(item.as_str(key)?.to_string());
+            }
+            Ok(Some(out))
+        }
+
+        pub(crate) fn opt_i32_array(&self, key: &str) -> Result<Option<Vec<i32>>, String> {
+            let Some(arr) = self.opt_array(key)? else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item.as_int(key)?;
+                let v = i32::try_from(n)
+                    .map_err(|_| format!("key `{key}` element out of i32 range: {n}"))?;
+                out.push(v);
             }
             Ok(Some(out))
         }
@@ -1490,6 +1732,20 @@ fields = [
 ]
 consts = [
     ["NORM_NONE", "c_int", 0],
+    ["NORM_LAYER", "c_int", 1],
+]
+
+[[struct]]
+name = "StrassenAttnDesc"
+c_name = "StrassenAttnDesc"
+default = false
+fields = [
+    ["head_dim", "i32"],
+    ["mode", "i32"],
+]
+consts = [
+    ["MODE_INT8_DENSE", "i32", 0],
+    ["MODE_SOL_INT8", "i32", 1],
 ]
 
 [[kernel]]
@@ -1501,6 +1757,7 @@ precision = "ieee"
 sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
 os = ["linux", "windows"]
 domain = ["bf16"]
+head_dims = [64, 128]
 optional = false
 required_symbol = true
 ret = "CuResult"
@@ -1553,17 +1810,28 @@ fields = [
         assert!(rs.contains(&format!("pub const SIDECAR_SCHEMA_HASH: u64 = 0x{h1:016x};")));
         assert!(rs.contains("pub struct RawKernelTable"));
         assert!(rs.contains("pub schema_hash: u64,"));
+        assert!(rs.contains("pub built_sm: u32,"));
+        assert!(rs.contains("pub const RMS_NORM_BF16_HEAD_DIMS: &[i32] = &[64, 128];"));
+        assert!(rs.contains("pub const fn rms_norm_bf16_supports_head_dim(head_dim: i32) -> bool"));
         assert!(rs.contains("std::mem::offset_of!(CozyInt8Prologue, rows_per_entry) == 8"));
         assert!(rs.contains("pub fn required_sidecar_symbols_for"));
+        assert!(rs.contains("pub fn validate_required_slots"));
 
         let hpp = generate_cpp_header(&spec).unwrap();
         assert!(hpp.contains("decltype(&::rms_norm_bf16) rms_norm_bf16;"));
+        assert!(hpp.contains("static constexpr int NORM_NONE = 0;"));
+        assert!(hpp.contains("static constexpr int32_t MODE_INT8_DENSE = 0;"));
+        assert!(hpp.contains("inline constexpr bool rms_norm_bf16_supports_head_dim(int32_t head_dim)"));
+        assert!(hpp.contains("static_assert(SIDECAR_ABI_VERSION == strassen::kernels::kAbiVersion"));
         assert!(hpp.contains("static_assert(sizeof(void*) != 8u || sizeof(cozy_int8::Prologue) == 16u"));
         assert!(hpp.contains("offsetof(cozy_int8::Prologue, rows_per_entry) == 8u"));
+        assert!(hpp.contains("offsetof(KernelTable, built_sm) == 16u"));
         assert!(!hpp.contains("reinterpret_cast"));
         assert!(!hpp.contains("KernelFnPtr"));
 
-        let cu = generate_cpp_source(&spec).unwrap();
+        let cu = generate_cpp_source(&spec, "sm90", "linux").unwrap();
+        assert!(cu.contains(".built_sm = 90u,"));
+        assert!(cu.contains(".built_os = 1u,"));
         assert!(cu.contains(".rms_norm_bf16 = &rms_norm_bf16,"));
         assert!(cu.contains("#if defined(STRASSEN_ENABLE_GEMM_INT8_TMA)"));
         assert!(cu.contains(".gemm_int8_tma = &gemm_int8_tma,"));
@@ -1578,15 +1846,34 @@ fields = [
     }
 
     #[test]
-    fn schema_hash_changes_on_arg_precision_sm_or_domain_change() {
+    fn schema_hash_changes_on_arg_precision_sm_domain_const_arg_name_guard_or_head_dim_change() {
         let base = compute_schema_hash(&parse_spec(SAMPLE_TOML).unwrap());
         let arg_mod = SAMPLE_TOML.replace("[\"dim\", \"c_int\"]", "[\"dim\", \"i64\"]");
         let prec_mod = SAMPLE_TOML.replace("precision = \"ieee\"", "precision = \"fast_math\"");
         let domain_mod = SAMPLE_TOML.replace("domain = [\"bf16\"]", "domain = [\"bf16\", \"fp16\"]");
         let sm_mod = SAMPLE_TOML.replace("sm = [\"sm90\", \"sm100\"]", "sm = [\"sm90\"]");
+        // Swapping MODE_INT8_DENSE (0) and MODE_SOL_INT8 (1) MUST change SIDECAR_SCHEMA_HASH
+        let mode_swap = SAMPLE_TOML
+            .replace("[\"MODE_INT8_DENSE\", \"i32\", 0]", "[\"MODE_INT8_DENSE\", \"i32\", 1]")
+            .replace("[\"MODE_SOL_INT8\", \"i32\", 1]", "[\"MODE_SOL_INT8\", \"i32\", 0]");
+        // Swapping two same-typed argument names (`x` and `weight`) MUST change SIDECAR_SCHEMA_HASH
+        let arg_name_swap = SAMPLE_TOML
+            .replace("[\"x\", \"*const c_void\"],\n    [\"weight\", \"*const c_void\"]",
+                     "[\"weight\", \"*const c_void\"],\n    [\"x\", \"*const c_void\"]");
+        // Changing declared head_dims capability MUST change SIDECAR_SCHEMA_HASH
+        let head_dim_mod = SAMPLE_TOML.replace("head_dims = [64, 128]", "head_dims = [64, 128, 256]");
+        // Changing optionality / guard MUST change SIDECAR_SCHEMA_HASH
+        let guard_mod = SAMPLE_TOML.replace("guard = \"GEMM_INT8_TMA\"", "guard = \"GEMM_INT8_TMA_V2\"");
+        let opt_mod = SAMPLE_TOML.replace("optional = true", "optional = false");
+
         assert_ne!(base, compute_schema_hash(&parse_spec(&arg_mod).unwrap()));
         assert_ne!(base, compute_schema_hash(&parse_spec(&prec_mod).unwrap()));
         assert_ne!(base, compute_schema_hash(&parse_spec(&domain_mod).unwrap()));
         assert_ne!(base, compute_schema_hash(&parse_spec(&sm_mod).unwrap()));
+        assert_ne!(base, compute_schema_hash(&parse_spec(&mode_swap).unwrap()));
+        assert_ne!(base, compute_schema_hash(&parse_spec(&arg_name_swap).unwrap()));
+        assert_ne!(base, compute_schema_hash(&parse_spec(&head_dim_mod).unwrap()));
+        assert_ne!(base, compute_schema_hash(&parse_spec(&guard_mod).unwrap()));
+        assert_ne!(base, compute_schema_hash(&parse_spec(&opt_mod).unwrap()));
     }
 }

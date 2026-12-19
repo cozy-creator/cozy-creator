@@ -29,7 +29,7 @@ pub use crate::kernels::abi::{
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
-    StrassenLoraBakeDelta,
+    StrassenCudnnSdpaDesc, StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -17855,7 +17855,7 @@ impl StrassenKernelOps {
     fn try_cudnn_sdpa_ex_impl(
         &self,
         is_f16: bool,
-        _device: CuDevice,
+        device: CuDevice,
         q: CuDevicePtr,
         k: CuDevicePtr,
         v: CuDevicePtr,
@@ -17877,7 +17877,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
-        _capturing: bool,
+        capturing: bool,
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<bool> {
@@ -17914,11 +17914,14 @@ impl StrassenKernelOps {
         ) {
             return Ok(false);
         }
-        let Some(sdpa_ex_fn) = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| if is_f16 { c.sdpa_f16_ex } else { c.sdpa_bf16_ex })
-        else {
+        let Some(cudnn) = self.sidecar.cudnn() else {
+            return Ok(false);
+        };
+        let Some(sdpa_ex_fn) = (if is_f16 {
+            cudnn.sdpa_f16_ex
+        } else {
+            cudnn.sdpa_bf16_ex
+        }) else {
             return Ok(false);
         };
 
@@ -17934,8 +17937,68 @@ impl StrassenKernelOps {
             None => (std::ptr::null(), 0, 0, 0, 0, 0),
         };
 
-        // SAFETY: All device pointers, strides, optional bias, workspace, and stream have been
-        // validated above and are live for the duration of the sidecar call.
+        const CUDA_ERROR_INVALID_VALUE: c_int = 1;
+        const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+
+        // Plan & query the exact workspace bytes for this complete SDPA descriptor (GQA,
+        // explicit batch/seq strides, causal, bias shape & dtype) before launching.
+        let desc = StrassenCudnnSdpaDesc {
+            dtype: if is_f16 {
+                StrassenCudnnSdpaDesc::DTYPE_F16
+            } else {
+                StrassenCudnnSdpaDesc::DTYPE_BF16
+            },
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            causal: i32::from(causal),
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            has_bias: i32::from(bias.is_some()),
+            bias_b,
+            bias_h,
+            bias_q,
+            bias_k,
+            bias_is_f32,
+        };
+        let mut needed_ws: usize = 0;
+        // SAFETY: `desc` and `needed_ws` are valid stack values for the duration of the call;
+        // `cudnn.sdpa_prepare_desc` performs zero GPU allocations and returns exact workspace bytes.
+        let prep_rc = unsafe { (cudnn.sdpa_prepare_desc)(&desc, &mut needed_ws) };
+        match prep_rc {
+            0 => {}
+            CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_INVALID_VALUE => return Ok(false),
+            _ => {
+                check_cu("cudnn_sdpa_prepare_desc", prep_rc)?;
+                unreachable!("check_cu returns Err for nonzero rc")
+            }
+        }
+
+        // Use caller's workspace when large enough; otherwise allocate an exact lane-scoped
+        // `varena::working` scratch buffer (never relying on an assumed 32 MiB cuBLAS buffer).
+        let stream_u64 = stream.raw() as u64;
+        let (ws_ptr, ws_bytes, temp_ws_ptr): (*mut c_void, usize, Option<u64>) =
+            if needed_ws <= workspace.bytes() {
+                (workspace.ptr() as *mut c_void, workspace.bytes(), None)
+            } else if capturing {
+                return Ok(false);
+            } else {
+                let ptr = varena::working::alloc(device, needed_ws, stream_u64, None)
+                    .map_err(varena_bridge::map_varena_err)?;
+                (ptr as *mut c_void, needed_ws, Some(ptr))
+            };
+
+        // SAFETY: All device pointers, strides, optional bias, exact-sized workspace, and stream
+        // have been validated above and are live for the duration of the sidecar call.
         let rc = unsafe {
             sdpa_ex_fn(
                 q as *const c_void,
@@ -17964,13 +18027,14 @@ impl StrassenKernelOps {
                 bias_q,
                 bias_k,
                 bias_is_f32,
-                workspace.ptr() as *mut c_void,
-                workspace.bytes(),
+                ws_ptr,
+                ws_bytes,
                 stream.raw(),
             )
         };
-        const CUDA_ERROR_INVALID_VALUE: c_int = 1;
-        const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+        if let Some(ptr) = temp_ws_ptr {
+            let _ = varena::working::free(device, ptr, stream_u64);
+        }
         match rc {
             0 => {
                 crate::v1::telemetry::inc_attn_cudnn9_gqa();

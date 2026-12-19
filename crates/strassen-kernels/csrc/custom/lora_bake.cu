@@ -31,50 +31,22 @@
 #include <limits>
 
 #include "export.h"
+#include "kernel_table.hpp"
 
 extern "C" {
 
 enum StrassenBakeRounding : int32_t {
-    STRASSEN_BAKE_ROUND_NEAREST    = 0,
-    STRASSEN_BAKE_ROUND_FEEDBACK   = 1,
-    STRASSEN_BAKE_ROUND_STOCHASTIC = 2,
+    STRASSEN_BAKE_ROUND_NEAREST    = StrassenLoraBakeDelta::ROUND_NEAREST,
+    STRASSEN_BAKE_ROUND_FEEDBACK   = StrassenLoraBakeDelta::ROUND_FEEDBACK,
+    STRASSEN_BAKE_ROUND_STOCHASTIC = StrassenLoraBakeDelta::ROUND_STOCHASTIC,
 };
 
 enum StrassenBakeGrid : int32_t {
-    STRASSEN_BAKE_GRID_REFIT = 0,
-    STRASSEN_BAKE_GRID_KEEP  = 1,
+    STRASSEN_BAKE_GRID_REFIT = StrassenLoraBakeDelta::GRID_REFIT,
+    STRASSEN_BAKE_GRID_KEEP  = StrassenLoraBakeDelta::GRID_KEEP,
 };
 
-struct StrassenLoraBakeDelta {
-    // Low-rank LoRA term: `alpha * (up[rows, rank] @ down[rank, cols])`.
-    const float* up;              // [rows, rank] FP32 (may be null if rank == 0)
-    const float* down;            // [rank, cols] FP32 (may be null if rank == 0)
-    int32_t rank;
-    float alpha;
-
-    // Optional additive LoKr term: `lokr_scale * kron(w1, w2)` evaluated on-the-fly.
-    const float* lokr_w1;         // [lokr_w1_rows, lokr_w1_cols] FP32, or null
-    const float* lokr_w2;         // [lokr_w2_rows, lokr_w2_cols] FP32, or null
-    const int32_t* lokr_row_idx;  // optional [rows] row index map (null = identity 0..rows)
-    int32_t lokr_w1_rows;
-    int32_t lokr_w1_cols;
-    int32_t lokr_w2_rows;
-    int32_t lokr_w2_cols;
-    float lokr_scale;
-
-    // Optional additive dense delta chunk `[rows, cols]` (BF16 when dense_delta_is_bf16 != 0, else FP32).
-    const void* dense_delta;
-    int32_t dense_delta_is_bf16;
-    float dense_scale;
-
-    // Optional DoRA per-row gain `[rows]` FP32 (multiplies base weight row before adding delta).
-    const float* row_gain;
-
-    // Quantization policy.
-    int32_t rounding_mode;        // StrassenBakeRounding
-    int32_t grid_mode;            // StrassenBakeGrid
-    uint32_t seed;                // Deterministic Philox counter-PRNG seed
-};
+// `struct StrassenLoraBakeDelta` is generated directly from `kernels.toml` inside `kernel_table.hpp`.
 
 }  // extern "C"
 

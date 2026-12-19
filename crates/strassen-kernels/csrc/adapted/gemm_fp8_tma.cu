@@ -3,6 +3,7 @@
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/gemm_fp8.cu`).
 // Adapted from vLLM TMA FP8 tile dispatch + NVIDIA CUTLASS 4.x (Apache-2.0 / BSD-3-Clause).
 #include "export.h"
+#include "kernel_table.hpp"
 #include "gemm_tma.cuh"
 
 namespace cozy_int8::COZY_FAMILY {

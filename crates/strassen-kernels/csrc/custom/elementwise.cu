@@ -3,6 +3,7 @@
 // Compiled WITHOUT `--use_fast_math` (exact IEEE-754 float32 reductions).
 
 #include "cuda_common.cuh"
+#include "kernel_table.hpp"
 
 using namespace strassen_kernels_detail;
 
@@ -471,8 +472,8 @@ STRASSEN_EXPORT int scale_f16(
 }
 
 STRASSEN_EXPORT int add_bias_f32(
-    void* x,
-    const void* bias,
+    float* x,
+    const float* bias,
     int64_t rows,
     int cols,
     cudaStream_t stream) {
@@ -483,8 +484,8 @@ STRASSEN_EXPORT int add_bias_f32(
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
     add_bias_f32_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<float*>(x),
-        static_cast<const float*>(bias),
+        x,
+        bias,
         rows,
         cols);
     return static_cast<int>(cudaGetLastError());

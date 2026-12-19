@@ -6,6 +6,7 @@
 // - Full-GPU chunked FP8 Hadamard-128 quantizer (zero cudaMalloc, CUDA Graph safe)
 
 #include "attention_common.cuh"
+#include "kernel_table.hpp"
 
 namespace strassen_attn {
 namespace {
