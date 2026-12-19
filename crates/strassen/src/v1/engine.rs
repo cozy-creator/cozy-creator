@@ -4177,6 +4177,9 @@ impl Engine {
         }
         match &self.backend {
             EngineBackend::Cpu(cpu) => {
+                if matches!(w.as_tensor().storage(), StorageRef::Persistent(_)) {
+                    return read_strided_f32_cpu(cpu, w.as_tensor());
+                }
                 let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(bytes) = map.get(&(w.group.clone(), w.key.clone())) {
                     return decode_bytes_to_f32(bytes, w.dtype);
