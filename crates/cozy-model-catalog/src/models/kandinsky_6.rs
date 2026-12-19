@@ -7,38 +7,39 @@ use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.")]
 pub struct GenerateInput {
+    #[cozy(default = "", alias = "instructions")]
     pub prompt: String,
     #[cozy(default = "", advanced)]
     pub negative_prompt: String,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "image", alias = "init_image")]
     pub first_frame: Option<StagedMedia>,
     #[cozy(staged_media(image))]
     pub last_frame: Option<StagedMedia>,
     #[cozy(staged_media(audio))]
     pub audio_input: Option<StagedMedia>,
-    #[cozy(staged_media(video))]
+    #[cozy(staged_media(video), alias = "video")]
     pub video_input: Option<StagedMedia>,
-    #[cozy(default = 5.0, range(1.0..=10.0), extra_json = "{\"unit\":\"s\"}")]
+    #[cozy(default = 5.0, range(1.0..=10.0), alias = "duration", extra_json = "{\"unit\":\"s\"}")]
     pub duration_s: f64,
     #[cozy(extra_json = "{\"ratios\":{\"max\":2.5,\"min\":0.4}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(advanced)]
+    #[cozy(advanced, alias = "num_inference_steps")]
     pub steps: Option<i64>,
     #[cozy(advanced)]
     pub guidance_scale: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(default = true, advanced)]
+    #[cozy(default = true, advanced, alias = "decode_audio")]
     pub audio: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "Kandinsky 6.0 VSR 2.0 2-step Full HD video super-resolution (2x / 2.25x / 4x) with Hann-blended spatial tiling and original stereo audio preservation.")]
 pub struct UpscaleInput {
-    #[cozy(staged_media(video))]
+    #[cozy(staged_media(video), alias = "video_input")]
     pub video: StagedMedia,
-    #[cozy(default = 2.25, type_json = "{\"literal\":[2,2.25,4]}")]
+    #[cozy(default = 2.25, alias = "scale", type_json = "{\"literal\":[2,2.25,4]}")]
     pub resolution_scale: f64,
-    #[cozy(range(1..=50), advanced, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(1..=50), advanced, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(default = 0.7, range(0.05..=1.0), advanced)]
     pub lq_noise_scale: f64,

@@ -53,8 +53,6 @@ use crate::llm_client::{
     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path,
     soft_unload_verified_freed_with_rpc, terminate_shared_daemon_pid,
 };
-#[cfg(test)]
-use crate::ltx25_app::Ltx25Request;
 use crate::media_io::ImageFormat;
 #[cfg(test)]
 use crate::minimax_h3_app::{MinimaxH3Request, MinimaxH3UpscaleRequest};
@@ -13511,8 +13509,18 @@ mod tests {
         // Video & H3-Image families also accept Calcifer structured prompts.
         // LTX-2.5 uses fixed distilled schedules and explicitly refuses `steps` (#4845).
         let empty = crate::media_io::StagedInputs::empty();
+        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
+        let ltx_meta = PrepareMeta {
+            application: "ltx_2_5:app",
+            variant_name: "ltx-2.5",
+            block_count: 48,
+            residency_mode: None,
+            output_schema: None,
+        };
         assert!(
-            Ltx25Request::from_payload(&calcifer_payload, "generate", &empty).is_err(),
+            plugin_host
+                .prepare_request("ltx25", "generate", &calcifer_payload, &ltx_meta)
+                .is_err(),
             "LTX-2.5 must refuse explicit `steps`"
         );
         let ltx_payload = json!({
@@ -13523,9 +13531,13 @@ mod tests {
             "aspect_ratio": "1:1",
             "seed": 42
         });
-        let ltx = Ltx25Request::from_payload(&ltx_payload, "generate", &empty)
+        let ltx = plugin_host
+            .prepare_request("ltx25", "generate", &ltx_payload, &ltx_meta)
             .expect("LTX-2.5 must accept Calcifer structured prompt");
-        assert_eq!(ltx.prompt, "A red fox standing in fresh powder snow");
+        assert_eq!(
+            ltx.pre_encode_query.as_ref().map(|q| q.prompt.as_str()),
+            Some("A red fox standing in fresh powder snow")
+        );
 
         let h3 = MinimaxH3Request::from_payload(&calcifer_payload, "generate", &empty)
             .expect("MiniMax-H3 must accept Calcifer structured prompt");
@@ -13577,7 +13589,11 @@ mod tests {
         // Truly invalid non-string / non-object prompts are still refused.
         let bad = json!({ "prompt": 42 });
         assert!(parse_generation_params(&bad, "generate", ModelFamily::Sdxl, "sdxl").is_err());
-        assert!(Ltx25Request::from_payload(&bad, "generate", &empty).is_err());
+        assert!(
+            plugin_host
+                .prepare_request("ltx25", "generate", &bad, &ltx_meta)
+                .is_err()
+        );
         assert!(MinimaxH3Request::from_payload(&bad, "generate", &empty).is_err());
         assert!(MinimaxH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
         assert!(PH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());

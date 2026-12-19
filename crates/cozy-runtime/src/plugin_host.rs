@@ -111,6 +111,12 @@ impl PluginRegistry {
             .expect("built-in Flux2Plugin registration must never collide");
         reg.register(moss_image::MossImagePlugin::new())
             .expect("built-in MossImagePlugin registration must never collide");
+        reg.register(ltx_2_5::Ltx25Plugin::new())
+            .expect("built-in Ltx25Plugin registration must never collide");
+        reg.register(kandinsky_6::Kandinsky6Plugin::new())
+            .expect("built-in Kandinsky6Plugin registration must never collide");
+        reg.register(steppe_h3_video::SteppeH3VideoPlugin::new())
+            .expect("built-in SteppeH3VideoPlugin registration must never collide");
         reg
     }
 
@@ -326,6 +332,12 @@ pub struct WarmPluginRunner {
     session: Box<dyn ModelSession>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    active_loras: Arc<LoraSet>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    active_ltx25_ic_meta: ltx_2_5::Ltx25IcLoraMetadata,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    active_ltx25_non_ic_loras: Arc<LoraSet>,
 }
 
 impl WarmPluginRunner {
@@ -333,6 +345,9 @@ impl WarmPluginRunner {
         Self {
             session,
             active_adapters: Vec::new(),
+            active_loras: LoraSet::empty_arc(),
+            active_ltx25_ic_meta: ltx_2_5::Ltx25IcLoraMetadata::default(),
+            active_ltx25_non_ic_loras: LoraSet::empty_arc(),
         }
     }
 
@@ -453,8 +468,8 @@ pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenSta
             .iter()
             .filter_map(|&idx| usize::try_from(idx).ok())
             .collect(),
-        gemma4_all_layers: None,
-        packing: None,
+        gemma4_all_layers: req.all_layers_count,
+        packing: req.packing.clone(),
         hf_hidden_state_index: req.hf_hidden_state_index,
         include_final_norm: false,
         pre_final_norm: req.pre_final_norm,
@@ -528,10 +543,11 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             Error::Cancelled => ModelError::Cancelled,
             other => ModelError::TextEncoder(other.to_string()),
         })?;
-        Ok(TextEncodeOutput::from_bf16(
+        Ok(TextEncodeOutput::from_bf16_with_mask(
             hs.hidden_states_bf16,
             hs.seq_len,
             hs.hidden_dim,
+            hs.attention_mask,
         ))
     }
 
@@ -566,10 +582,11 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
                     Error::Cancelled => ModelError::Cancelled,
                     other => ModelError::TextEncoder(other.to_string()),
                 })?;
-                out.push(TextEncodeOutput::from_bf16(
+                out.push(TextEncodeOutput::from_bf16_with_mask(
                     hs.hidden_states_bf16,
                     hs.seq_len,
                     hs.hidden_dim,
+                    hs.attention_mask,
                 ));
             }
             return Ok(out);
@@ -658,10 +675,11 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             let hs = slot.ok_or_else(|| {
                 ModelError::TextEncoder("text encoder batch produced missing hidden states".into())
             })?;
-            out.push(TextEncodeOutput::from_bf16(
+            out.push(TextEncodeOutput::from_bf16_with_mask(
                 hs.hidden_states_bf16,
                 hs.seq_len,
                 hs.hidden_dim,
+                hs.attention_mask,
             ));
         }
         Ok(out)
@@ -1037,11 +1055,9 @@ impl PluginHost {
                     .unwrap_or(false);
             let (active_dit, active_vae) = bind.select_dit_and_vae(turbo);
             let vae_source = active_vae.or_else(|| {
-                active_dit
-                    .header()
-                    .component("vae")
-                    .is_some()
-                    .then(|| Arc::clone(&active_dit))
+                (active_dit.header().component("vae").is_some()
+                    || active_dit.header().component("video_vae").is_some())
+                .then(|| Arc::clone(&active_dit))
             });
             let needs_vae = spec
                 .slots
@@ -1054,6 +1070,87 @@ impl PluginHost {
                 )));
             }
 
+            let clip_ckpt = bind
+                .active_slots()
+                .find(|(_, ck)| {
+                    ck.header().component("text_encoder_2").is_some()
+                        || ck.header().component("clip").is_some()
+                })
+                .map(|(_, ck)| Arc::clone(ck));
+            let tok2_ckpt = bind
+                .active_slots()
+                .find(|(_, ck)| ck.header().component("tokenizer_2").is_some())
+                .map(|(_, ck)| Arc::clone(ck));
+            let latent_upscaler_ckpt = if bind.is_slot_leaf_unbound("latent_upscaler")
+                || bind.is_slot_leaf_unbound("latent_upsampler")
+            {
+                None
+            } else {
+                bind.latent_upsampler_checkpoint.clone().or_else(|| {
+                    bind.active_slots()
+                        .find(|(_, ck)| {
+                            ck.header()
+                                .component(kandinsky_6::KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT)
+                                .is_some()
+                        })
+                        .map(|(_, ck)| Arc::clone(ck))
+                })
+            };
+            let detailing_lora_ckpt = bind
+                .active_slots()
+                .find(|(k, _)| ltx_2_5::is_ltx25_detailing_slot(k))
+                .map(|(_, ck)| Arc::clone(ck));
+
+            let populate_companions = |weights: &mut strassen_model::WeightSlots| {
+                if let Some(ref ck) = bind.connectors_checkpoint {
+                    weights.insert_checkpoint("connectors", Arc::clone(ck), Some("connectors".to_owned()));
+                }
+                if let Some(ref ck) = bind.latent_upsampler_checkpoint {
+                    weights.insert_checkpoint(
+                        "latent_upsampler",
+                        Arc::clone(ck),
+                        Some("latent_upsampler".to_owned()),
+                    );
+                }
+                if let Some(ref ck) = latent_upscaler_ckpt {
+                    weights.insert_checkpoint(
+                        "latent_upscaler",
+                        Arc::clone(ck),
+                        Some(kandinsky_6::KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT.to_owned()),
+                    );
+                }
+                if let Some(ref ck) = bind.audio_vae_checkpoint {
+                    weights.insert_checkpoint("audio_vae", Arc::clone(ck), Some("audio_vae".to_owned()));
+                }
+                if let Some(ref ck) = bind.vocoder_checkpoint {
+                    weights.insert_checkpoint("vocoder", Arc::clone(ck), Some("vocoder".to_owned()));
+                }
+                if let Some(ref ck) = bind.text_connector_checkpoint {
+                    weights.insert_checkpoint(
+                        "text_connector",
+                        Arc::clone(ck),
+                        Some("text_connector".to_owned()),
+                    );
+                }
+                if let Some(ref ck) = bind.flash_vsr_checkpoint {
+                    weights.insert_checkpoint("flash_vsr", Arc::clone(ck), Some("flash_vsr".to_owned()));
+                }
+                if let Some(ref ck) = clip_ckpt {
+                    weights.insert_checkpoint(
+                        "text_encoder_2",
+                        Arc::clone(ck),
+                        Some("text_encoder_2".to_owned()),
+                    );
+                }
+                if let Some(ref ck) = tok2_ckpt {
+                    weights.insert_checkpoint(
+                        "tokenizer_2",
+                        Arc::clone(ck),
+                        Some("tokenizer_2".to_owned()),
+                    );
+                }
+            };
+
             let vae_warm_tag = match vae_source.as_ref() {
                 Some(src) if src.header().component("vae").is_some() => {
                     SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src).warm_key_tag()
@@ -1061,7 +1158,7 @@ impl PluginHost {
                 Some(src) => src.id().sha256.clone(),
                 None => String::new(),
             };
-            let warm_key = WarmRunnerKey::new(
+            let mut warm_key = WarmRunnerKey::new(
                 bind.model.family(),
                 load_ctx.device,
                 &active_dit.id().sha256,
@@ -1069,7 +1166,32 @@ impl PluginHost {
                 load_ctx.quant_policy.clone(),
             )
             .with_flag("variant", bind.variant_name);
+            if let Some(ref ck) = bind.connectors_checkpoint {
+                warm_key = warm_key.with_companion("connectors", &ck.id().sha256);
+            }
+            if let Some(ref ck) = bind.latent_upsampler_checkpoint {
+                warm_key = warm_key.with_companion("latent_upsampler", &ck.id().sha256);
+            }
+            if let Some(ref ck) = latent_upscaler_ckpt {
+                warm_key = warm_key.with_companion("latent_upscaler", &ck.id().sha256);
+            }
+            if let Some(ref ck) = bind.audio_vae_checkpoint {
+                warm_key = warm_key.with_companion("audio_vae", &ck.id().sha256);
+            }
+            if let Some(ref ck) = bind.vocoder_checkpoint {
+                warm_key = warm_key.with_companion("vocoder", &ck.id().sha256);
+            }
+            if let Some(ref ck) = clip_ckpt {
+                warm_key = warm_key.with_companion("clip", &ck.id().sha256);
+            }
+            if let Some(ref ck) = tok2_ckpt {
+                warm_key = warm_key.with_companion("tokenizer_2", &ck.id().sha256);
+            }
+            for (tag_k, tag_v) in &call.invocation.session_key_tags {
+                warm_key = warm_key.with_flag(tag_k, tag_v);
+            }
 
+            let session_key_tags = call.invocation.session_key_tags.clone();
             let mut lease = warm_cache.acquire_typed_lease(
                 warm_key,
                 |r| {
@@ -1102,10 +1224,22 @@ impl PluginHost {
                         Some("transformer".to_owned()),
                     );
                     if let Some(ref vae_ckpt) = vae_source {
+                        let vae_comp = if vae_ckpt.header().component("vae").is_some() {
+                            "vae"
+                        } else {
+                            "video_vae"
+                        };
                         load_weights.insert_checkpoint(
                             "vae",
                             Arc::clone(vae_ckpt),
-                            Some("vae".to_owned()),
+                            Some(vae_comp.to_owned()),
+                        );
+                    }
+                    populate_companions(&mut load_weights);
+                    for (tag_k, tag_v) in &session_key_tags {
+                        load_weights.insert_resource(
+                            format!("session_tag:{tag_k}"),
+                            Arc::new(tag_v.clone()),
                         );
                     }
                     load_weights
@@ -1117,18 +1251,23 @@ impl PluginHost {
                 },
             )?;
 
-            // Build per-invoke WeightSlots, attaching pooled Flux2Vae when the VAE component is
-            // AutoencoderKLFlux2 (0s cross-model VAE reuse across FLUX.2, FLUX.3 Klein, Fibo 2,
-            // Ideogram 4.6, MOSS-Image).
+            // Build per-invoke WeightSlots, attaching companion checkpoints and pooled Flux2Vae
+            // when the VAE component is AutoencoderKLFlux2 (0s cross-model VAE reuse).
             let mut run_weights = strassen_model::WeightSlots::new();
             run_weights.insert_checkpoint(
                 "transformer",
                 Arc::clone(&active_dit),
                 Some("transformer".to_owned()),
             );
+            populate_companions(&mut run_weights);
             run_weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
             if let Some(ref vae_ckpt) = vae_source {
-                run_weights.insert_checkpoint("vae", Arc::clone(vae_ckpt), Some("vae".to_owned()));
+                let vae_comp = if vae_ckpt.header().component("vae").is_some() {
+                    "vae"
+                } else {
+                    "video_vae"
+                };
+                run_weights.insert_checkpoint("vae", Arc::clone(vae_ckpt), Some(vae_comp.to_owned()));
                 let is_flux2_vae = vae_ckpt
                     .component("vae")
                     .ok()
@@ -1175,11 +1314,13 @@ impl PluginHost {
             // Hot-swap transformer LoRAs on the warm session without reloading base weights.
             // Combines `Load.models` + per-invoke `Invoke.sources` (needed for companion adapters
             // like `edit_lora`, control LoRAs, and `turbo_lora`) gated by `call.invocation.lora_activations`.
+            let is_ltx25 = bind.model.family() == ModelFamily::Ltx25;
             let invoke_sources = bind.open_invoke_source_checkpoints()?;
             let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
                 &active_dit,
                 bind.active_slots()
-                    .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck))),
+                    .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
+                    .filter(|(k, _)| !is_ltx25 || !ltx_2_5::is_ltx25_detailing_slot(k)),
                 &call.invocation.lora_activations,
             );
             let active_lora_slot_names: Vec<String> = lora_slots
@@ -1193,19 +1334,87 @@ impl PluginHost {
             let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
             if lease.active_adapters != requested_adapters {
                 let t_swap = Instant::now();
-                let lora_set =
-                    crate::lora_slots::load_transformer_lora_set(spec.title, &lora_slots)?;
+                let lora_set = if is_ltx25 {
+                    let mut combined = LoraSet::empty();
+                    let mut non_ic = LoraSet::empty();
+                    let mut ic_meta = ltx_2_5::Ltx25IcLoraMetadata::default();
+                    for slot in &lora_slots {
+                        let slot_meta = slot
+                            .1
+                            .component("transformer")
+                            .map(ltx_2_5::read_ic_lora_metadata_from_component)
+                            .unwrap_or_default();
+                        ic_meta = ic_meta
+                            .merge(slot_meta)
+                            .map_err(|e| Error::Config(e.to_string()))?;
+                        let slot_set = crate::lora_slots::load_transformer_lora_set(
+                            spec.title,
+                            std::slice::from_ref(slot),
+                        )?;
+                        let slot_is_ic = ltx_2_5::is_ic_lora_adapter(&slot.0, slot_meta);
+                        for ad in slot_set.adapters() {
+                            combined.push(ad.clone());
+                            if !slot_is_ic
+                                && !ltx_2_5::is_ic_lora_adapter(
+                                    &ad.name,
+                                    ltx_2_5::Ltx25IcLoraMetadata::default(),
+                                )
+                            {
+                                non_ic.push(ad.clone());
+                            }
+                        }
+                    }
+                    lease.active_ltx25_ic_meta = ic_meta;
+                    lease.active_ltx25_non_ic_loras = Arc::new(non_ic);
+                    Arc::new(combined)
+                } else {
+                    crate::lora_slots::load_transformer_lora_set(spec.title, &lora_slots)?
+                };
                 lease
                     .session
-                    .set_loras(lora_set)
+                    .set_loras(Arc::clone(&lora_set))
                     .map_err(model_error_to_strassen)?;
                 lease.active_adapters = requested_adapters;
+                lease.active_loras = lora_set;
                 tracing::info!(
                     plugin = spec.id,
                     lora_slots = lora_slots.len(),
                     swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
                     "ModelPlugin hot-swapped runtime LoraSet on warm session (0 base weight reload)"
                 );
+            }
+
+            if is_ltx25 {
+                run_weights.insert_resource(
+                    ltx_2_5::LTX25_IC_LORA_META_RESOURCE_KEY,
+                    Arc::new(lease.active_ltx25_ic_meta),
+                );
+                run_weights.insert_resource(
+                    ltx_2_5::LTX25_NON_IC_LORAS_RESOURCE_KEY,
+                    Arc::clone(&lease.active_ltx25_non_ic_loras),
+                );
+                if call.features.get("dfr") == Some(&Value::Bool(true))
+                    && let Some(ref det_ck) = detailing_lora_ckpt
+                {
+                    let extra = crate::lora_slots::load_transformer_lora_set(
+                        "ltx-2.5-dfr",
+                        &[(
+                            "detailing_lora".to_owned(),
+                            Arc::clone(det_ck),
+                            ltx_2_5::DFR_DETAILING_LORA_STRENGTH,
+                        )],
+                    )?;
+                    let meta = det_ck
+                        .component("transformer")
+                        .map(ltx_2_5::read_ic_lora_metadata_from_component)
+                        .unwrap_or_default();
+                    run_weights
+                        .insert_resource(ltx_2_5::LTX25_DETAILING_LORA_SET_RESOURCE_KEY, extra);
+                    run_weights.insert_resource(
+                        ltx_2_5::LTX25_DETAILING_IC_META_RESOURCE_KEY,
+                        Arc::new(meta),
+                    );
+                }
             }
 
             let primary_engine = lease
@@ -1232,6 +1441,33 @@ impl PluginHost {
             let yield_gate = crate::server::active_yield_gate(&request_id);
             let taps_enabled = std::env::var_os("COZY_ORACLE_TAPS")
                 .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+            let work_dir = run_ctx.create_work_dir()?;
+
+            let policies = run_ctx.policies().clone();
+            let target_devices = run_ctx.target_devices();
+            let effective_devices: Vec<i32> = if target_devices.is_empty() {
+                vec![policies.device]
+            } else {
+                target_devices.to_vec()
+            };
+            let _follower_warmup_guard = if effective_devices.len() > 1
+                && let Some(ulysses) = run_ctx.ulysses_runtime()
+            {
+                crate::ulysses_runtime::attach_plugin_multi_rank_drivers(
+                    bind.model.family(),
+                    &effective_devices,
+                    &ulysses,
+                    &active_dit,
+                    policies.vram_cap_bytes,
+                    &policies.sidecar_path,
+                    &load_ctx.quant_policy,
+                    &cancel_token,
+                    &lease.active_loras,
+                    &mut run_weights,
+                )
+            } else {
+                None
+            };
 
             let mut progress_sink =
                 IpcRunProgressSink::new(&request_id, run_ctx.writer_mut(), Arc::clone(&cancel_token));
@@ -1258,11 +1494,13 @@ impl PluginHost {
                     Arc::clone(&cancel_token),
                 )
                 .with_session(&mut *lease.session)
+                .with_work_dir(work_dir.path().to_path_buf())
                 .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone());
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
                 let meta = plugin_ctx.run_meta().clone();
-                let emitted = plugin_ctx.take_emitted_images();
+                let emitted_images = plugin_ctx.take_emitted_images();
+                let emitted_videos = plugin_ctx.take_emitted_videos();
                 drop(plugin_ctx);
 
                 let mut peak_vram_bytes = meta.peak_vram_bytes;
@@ -1278,9 +1516,13 @@ impl PluginHost {
                     Ok(AppOutputs::Cancelled { peak_vram_bytes })
                 } else {
                     match run_res {
-                        Ok(model_out) => {
-                            convert_plugin_output(model_out, emitted, meta, peak_vram_bytes)
-                        }
+                        Ok(model_out) => convert_plugin_output(
+                            model_out,
+                            emitted_images,
+                            emitted_videos,
+                            meta,
+                            peak_vram_bytes,
+                        ),
                         Err(err) => Err(model_error_to_strassen(err)),
                     }
                 }
@@ -1330,6 +1572,7 @@ impl PluginHost {
 fn convert_plugin_output(
     model_out: ModelOutput,
     emitted_images: Vec<strassen_model::EmittedImage>,
+    emitted_videos: Vec<strassen_model::EmittedVideo>,
     meta: strassen_model::RunArtifactMeta,
     peak_vram_bytes: u64,
 ) -> Result<AppOutputs> {
@@ -1366,6 +1609,57 @@ fn convert_plugin_output(
                 guidance_scale: meta.guidance_scale,
                 seed: meta.seed,
                 references,
+                peak_vram_bytes,
+            })
+        }
+        ModelOutput::Video(artifact) => {
+            let vid = emitted_videos.into_iter().next().ok_or_else(|| {
+                Error::Config(format!(
+                    "ModelPlugin returned VideoArtifact `{}` without emitting encoded bytes via RunCtx::emit_video",
+                    artifact.id
+                ))
+            })?;
+            let width = vid.artifact.width;
+            let height = vid.artifact.height;
+            let mut video_fields = meta.video_fields;
+            video_fields
+                .entry("num_frames".into())
+                .or_insert_with(|| Value::from(vid.artifact.frame_count));
+            video_fields
+                .entry("fps".into())
+                .or_insert_with(|| Value::from(vid.artifact.fps));
+            video_fields
+                .entry("has_audio".into())
+                .or_insert_with(|| Value::from(vid.artifact.has_audio));
+            if meta.audio_sample_rate > 0 {
+                video_fields
+                    .entry("audio_sample_rate".into())
+                    .or_insert_with(|| Value::from(meta.audio_sample_rate));
+            }
+            if let Some(seed) = vid.artifact.seed.or(artifact.seed) {
+                video_fields
+                    .entry("seed".into())
+                    .or_insert_with(|| Value::from(seed));
+            }
+            let mut extra_doc_fields = meta.extra_doc_fields;
+            extra_doc_fields
+                .entry("width".into())
+                .or_insert_with(|| Value::from(width));
+            extra_doc_fields
+                .entry("height".into())
+                .or_insert_with(|| Value::from(height));
+            extra_doc_fields
+                .entry("fps".into())
+                .or_insert_with(|| Value::from(vid.artifact.fps));
+            Ok(AppOutputs::Video {
+                bytes: vid.bytes,
+                media_type: "video/mp4",
+                width,
+                height,
+                model_override: meta.model_override,
+                video_fields,
+                sidecars: Vec::new(),
+                extra_doc_fields,
                 peak_vram_bytes,
             })
         }
@@ -1411,7 +1705,7 @@ fn convert_plugin_output(
         }
         ModelOutput::Text(text) => Ok(AppOutputs::Text {
             text: text.text,
-            extra_doc_fields: BTreeMap::new(),
+            extra_doc_fields: meta.extra_doc_fields,
             peak_vram_bytes,
         }),
         other => Err(Error::Unsupported(format!(
@@ -1627,23 +1921,107 @@ mod tests {
             );
         }
 
+        // Wave 3B video models route to their Strassen v1 ModelPlugins FIRST.
+        for (key, expected_id) in [
+            ("ltx25", "_/ltx-2.5"),
+            ("ltx-2.5", "_/ltx-2.5"),
+            ("_/ltx-2.5", "_/ltx-2.5"),
+            ("kandinsky-6", "_/kandinsky-6"),
+            ("_/kandinsky-6", "_/kandinsky-6"),
+            ("kandinsky6", "_/kandinsky-6"),
+            ("steppe-h3-video", "_/steppe-h3-video"),
+            ("_/steppe-h3-video", "_/steppe-h3-video"),
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_route(key),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                ),
+                "expected `{key}` to route to plugin `{expected_id}`"
+            );
+        }
+
         // Unmigrated models still fall back cleanly to `ModelFamily`.
-        for legacy in ["sdxl", "qwen-image-2", "ltx25"] {
+        for legacy in ["sdxl", "qwen-image-2", "minimax-h3"] {
             assert!(
                 matches!(host.resolve_route(legacy), Some(DispatchRoute::LegacyFamily(_))),
                 "expected unmigrated `{legacy}` to stay on LegacyFamily"
             );
         }
 
-        // Validate against the real built-in `cozy.package/1` manifest projected by `api::builtins`.
-        let builtin = api::builtins::all()
-            .into_iter()
-            .find(|b| b.shown() == "flux.3-klein")
-            .expect("built-in flux.3-klein package exists");
-        let doc = builtin.interface_value();
-        host.registry()
-            .validate_package_interface("flux3-klein", &doc)
-            .expect("real built-in flux-3-klein cozy.package/1 manifest must validate cleanly");
+        // Validate real built-in `cozy.package/1` manifests for migrated plugins.
+        for (shown, lookup) in [
+            ("flux.3-klein", "flux3-klein"),
+            ("ltx-2.5", "ltx25"),
+            ("kandinsky-6", "kandinsky-6"),
+        ] {
+            let builtin = api::builtins::all()
+                .into_iter()
+                .find(|b| b.shown() == shown)
+                .unwrap_or_else(|| panic!("built-in `{shown}` package exists"));
+            let doc = builtin.interface_value();
+            host.registry()
+                .validate_package_interface(lookup, &doc)
+                .unwrap_or_else(|e| {
+                    panic!("real built-in `{shown}` cozy.package/1 manifest must validate: {e}")
+                });
+        }
+
+        let assert_query_eq = |actual: Option<&LlmHiddenStateQuery>,
+                               expected: &LlmHiddenStateQuery| {
+            let actual = actual.expect("expected pre_encode_query to be Some");
+            assert_eq!(actual.prompt, expected.prompt);
+            assert_eq!(actual.layers, expected.layers);
+            assert_eq!(actual.gemma4_all_layers, expected.gemma4_all_layers);
+            assert_eq!(actual.packing, expected.packing);
+            assert_eq!(actual.hf_hidden_state_index, expected.hf_hidden_state_index);
+            assert_eq!(actual.include_final_norm, expected.include_final_norm);
+            assert_eq!(actual.pre_final_norm, expected.pre_final_norm);
+            assert_eq!(actual.concat_layers, expected.concat_layers);
+            assert_eq!(actual.add_special_tokens, expected.add_special_tokens);
+            assert_eq!(actual.parse_special, expected.parse_special);
+            assert_eq!(actual.qwen3vl_mode, expected.qwen3vl_mode);
+            assert_eq!(actual.references.len(), expected.references.len());
+            assert_eq!(actual.pad_multiple, expected.pad_multiple);
+            assert_eq!(actual.max_length, expected.max_length);
+            assert_eq!(actual.drop_idx, expected.drop_idx);
+            assert_eq!(actual.return_image_pad_mask, expected.return_image_pad_mask);
+            assert_eq!(actual.dtype, expected.dtype);
+            assert_eq!(actual.max_layer, expected.max_layer);
+            assert_eq!(actual.images.len(), expected.images.len());
+            assert_eq!(actual.expected_hidden_dim, expected.expected_hidden_dim);
+        };
+
+        // Verify LTX-2.5 & Kandinsky 6 pre-encode queries match exact `LlmHiddenStateQuery` presets.
+        let ltx_meta = HostPrepareMeta {
+            application: "ltx_2_5:app",
+            variant_name: "ltx-2.5",
+            block_count: 48,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let ltx_prep = host
+            .prepare_request("ltx25", "generate", &json!({"prompt": "ocean waves at dawn"}), &ltx_meta)
+            .expect("ltx25 prepare_request");
+        assert_query_eq(
+            ltx_prep.pre_encode_query.as_ref(),
+            &LlmHiddenStateQuery::ltx25_gemma("ocean waves at dawn", 48, 1024, None),
+        );
+
+        let k6_meta = HostPrepareMeta {
+            application: "kandinsky_6:app",
+            variant_name: "kandinsky-6",
+            block_count: 32,
+            residency_mode: Some(json!("vmm")),
+            output_schema: None,
+        };
+        let k6_prep = host
+            .prepare_request("kandinsky-6", "generate", &json!({"prompt": "a violin solo"}), &k6_meta)
+            .expect("kandinsky-6 prepare_request");
+        assert_query_eq(
+            k6_prep.pre_encode_query.as_ref(),
+            &LlmHiddenStateQuery::kandinsky6_qwen25vl("a violin solo", None),
+        );
 
         // Validate host envelope + prepare_request + pre_encode_query parity + strict refusal.
         let meta = HostPrepareMeta {

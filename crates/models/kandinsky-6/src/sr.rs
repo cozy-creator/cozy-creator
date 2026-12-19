@@ -619,7 +619,6 @@ impl DitArchitecture for Kandinsky6SRModel {
                         QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
                             elems.div_ceil(2)
                         }
-                        _ => elems.saturating_mul(2),
                     }
                 } else {
                     elems.saturating_mul(2)
@@ -1436,8 +1435,8 @@ impl KvaeSpatialNorm3d {
 
 #[derive(Debug, Clone)]
 enum KvaeNorm {
-    Rms(KvaeRmsNorm5d),
-    Spatial(KvaeSpatialNorm3d),
+    Rms(Box<KvaeRmsNorm5d>),
+    Spatial(Box<KvaeSpatialNorm3d>),
 }
 
 #[derive(Debug, Clone)]
@@ -1477,12 +1476,12 @@ impl KvaeResnetBlock3d {
     ) -> strassen::Result<Self> {
         let (norm1, norm2) = match zq_channels {
             None => (
-                KvaeNorm::Rms(KvaeRmsNorm5d::load(&w.pp("norm1"), in_c)?),
-                KvaeNorm::Rms(KvaeRmsNorm5d::load(&w.pp("norm2"), out_c)?),
+                KvaeNorm::Rms(Box::new(KvaeRmsNorm5d::load(&w.pp("norm1"), in_c)?)),
+                KvaeNorm::Rms(Box::new(KvaeRmsNorm5d::load(&w.pp("norm2"), out_c)?)),
             ),
             Some(zq) => (
-                KvaeNorm::Spatial(KvaeSpatialNorm3d::load(&w.pp("norm1"), in_c, zq)?),
-                KvaeNorm::Spatial(KvaeSpatialNorm3d::load(&w.pp("norm2"), out_c, zq)?),
+                KvaeNorm::Spatial(Box::new(KvaeSpatialNorm3d::load(&w.pp("norm1"), in_c, zq)?)),
+                KvaeNorm::Spatial(Box::new(KvaeSpatialNorm3d::load(&w.pp("norm2"), out_c, zq)?)),
             ),
         };
         let conv1 = KvaeCausalConv3d::load(&w.pp("conv1"), in_c, out_c, (3, 3, 3), (1, 1, 1))?;

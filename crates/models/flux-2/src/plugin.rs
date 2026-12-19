@@ -861,6 +861,7 @@ fn build_prepared_invocation(
         turbo,
         variant_override: None,
         lora_activations,
+        session_key_tags: BTreeMap::new(),
     }
 }
 

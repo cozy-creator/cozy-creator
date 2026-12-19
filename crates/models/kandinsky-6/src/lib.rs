@@ -16,6 +16,7 @@ pub mod clip;
 pub mod config;
 pub mod dit;
 pub mod pipeline;
+pub mod plugin;
 pub mod scheduler;
 pub mod sr;
 pub mod video_vae;
@@ -97,6 +98,14 @@ pub use sr::{
 };
 pub use video_vae::{
     AutoencoderKLHunyuanVideo, HUNYUAN_VIDEO_VAE_TENSOR_COUNT, HunyuanVideoVaeConfig,
+};
+pub use plugin::{
+    KANDINSKY6_MAX_DURATION_SECS, KANDINSKY6_MIN_DURATION_SECS,
+    KANDINSKY6_MULTI_RANK_RESOURCE_KEY, Kandinsky6FollowerPayload, Kandinsky6GenerateInputs,
+    Kandinsky6GenerateInputsFields, Kandinsky6MultiRankDriver, Kandinsky6MultiRankHandle,
+    Kandinsky6Plugin, Kandinsky6Session, Kandinsky6UpscaleInputs, Kandinsky6UpscaleInputsFields,
+    build_kandinsky6_dry_run_tape, build_kandinsky6_graph_key, kandinsky6_text_encode_request,
+    load_wav_mono_44k, resolve_kandinsky6_canvas,
 };
 
 #[cfg(test)]
@@ -462,7 +471,7 @@ mod tests {
             .expect("T2AV pipeline");
         assert_eq!(steps_seen, 2);
         assert_eq!(t2av.video_rgb8.as_ref().unwrap().len(), 5 * 16 * 16 * 3);
-        assert!(t2av.audio_pcm_f32.as_ref().unwrap().len() > 0);
+        assert!(!t2av.audio_pcm_f32.as_ref().unwrap().is_empty());
 
         // 2. I2AV (`tail_cond_first_frame` with 1 pre-encoded ref frame)
         let ref_img_lat = ctx.from_host_f32(&vec![0.3; 2 * 2 * cfg.in_visual_dim], [1, 1, 2, 2, cfg.in_visual_dim]).unwrap();

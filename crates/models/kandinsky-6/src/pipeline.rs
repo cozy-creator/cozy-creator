@@ -816,7 +816,11 @@ impl Kandinsky6Pipeline {
                     let vc_f32 = ctx.to_host_f32(v_c)?;
                     let vel = if let Some(vu_t) = out_uncond.as_ref().and_then(|u| u.video.as_ref()) {
                         let vu_f32 = ctx.to_host_f32(vu_t)?;
-                        FlowMatchEulerScheduler::cfg_blend(&vc_f32, &vu_f32, params.guidance_scale)?
+                        FlowMatchEulerScheduler::cfg_blend_named(strassen::diffusion::CfgArgs {
+                            cond: &vc_f32,
+                            uncond: &vu_f32,
+                            scale: params.guidance_scale,
+                        })?
                     } else {
                         vc_f32
                     };
@@ -840,7 +844,11 @@ impl Kandinsky6Pipeline {
                     let ac_f32 = ctx.to_host_f32(a_c)?;
                     let vel = if let Some(au_t) = out_uncond.as_ref().and_then(|u| u.audio.as_ref()) {
                         let au_f32 = ctx.to_host_f32(au_t)?;
-                        FlowMatchEulerScheduler::cfg_blend(&ac_f32, &au_f32, params.guidance_scale)?
+                        FlowMatchEulerScheduler::cfg_blend_named(strassen::diffusion::CfgArgs {
+                            cond: &ac_f32,
+                            uncond: &au_f32,
+                            scale: params.guidance_scale,
+                        })?
                     } else {
                         ac_f32
                     };

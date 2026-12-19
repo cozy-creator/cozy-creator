@@ -13,12 +13,14 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda"]
+cuda = ["strassen/cuda", "strassen-model/cuda"]
 
 [dependencies]
+cozy-plugin-spec = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
+strassen-model = { workspace = true }
 tensorfs = { workspace = true }
 thiserror.workspace = true
 

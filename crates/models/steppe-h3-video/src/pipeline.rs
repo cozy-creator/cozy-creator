@@ -5,11 +5,14 @@
 //! windowing with optional smooth overlap blending.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
+use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
 use strassen::engine::Engine;
 use strassen::tensor::DType;
+use strassen::StepYieldGate;
 
 use crate::config::{
     STEPPE_H3_LATENTS_PER_CHUNK, SteppeH3VideoConfig, SteppeUpscaleMode, pixel_frames_of,
@@ -325,6 +328,25 @@ pub struct SteppeUpscaleResult {
     pub num_temporal_windows: usize,
 }
 
+/// Step-progress callback signature: `(step_1_based, total_steps, progress_0_to_1)`.
+pub type SteppeStepCallback<'a> = &'a mut dyn FnMut(usize, usize, f64);
+
+/// Parity-tap callback signature: `(name, step_index, shape, f32_values)`.
+pub type SteppeTapCallback<'a> = &'a mut dyn FnMut(&str, Option<usize>, Vec<usize>, &[f32]);
+
+/// Runtime execution hooks for [`SteppeH3VideoPipeline::upscale_with_hooks`].
+///
+/// Wires Tier-2 [`StepYieldGate`] preemption checkpoints, cooperative cancellation, 1-based step
+/// progress callbacks, and optional `cr-420` parity tap recording onto every denoise step without
+/// breaking existing [`SteppeH3VideoPipeline::upscale`] callers.
+#[derive(Default)]
+pub struct SteppeRunHooks<'a> {
+    pub yield_gate: Option<Arc<StepYieldGate>>,
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_step: Option<SteppeStepCallback<'a>>,
+    pub on_tap: Option<SteppeTapCallback<'a>>,
+}
+
 /// High-level inference runner owning an [`Engine`] and loaded [`SteppeH3VideoTransformer`].
 pub struct SteppeH3VideoPipeline {
     engine: Arc<Engine>,
@@ -383,6 +405,25 @@ impl SteppeH3VideoPipeline {
         opts: &SteppeUpscaleOptions,
         initial_noise: Option<&[f32]>,
     ) -> Result<SteppeUpscaleResult> {
+        self.upscale_with_hooks(
+            src_ncthw_f32,
+            shape,
+            opts,
+            initial_noise,
+            SteppeRunHooks::default(),
+        )
+    }
+
+    /// Upscale normalized MiniMax-H3 video latents with preemption [`StepYieldGate`] checkpoints,
+    /// cooperative cancellation, progress reporting, and `cr-420` parity tap recording.
+    pub fn upscale_with_hooks(
+        &self,
+        src_ncthw_f32: &[f32],
+        shape: [usize; 5],
+        opts: &SteppeUpscaleOptions,
+        initial_noise: Option<&[f32]>,
+        mut hooks: SteppeRunHooks<'_>,
+    ) -> Result<SteppeUpscaleResult> {
         let [batch, c, t_src, h_src, w_src] = shape;
         let cfg = self.model.config();
         if batch == 0 || c != cfg.in_channels || t_src == 0 || h_src == 0 || w_src == 0 {
@@ -440,6 +481,14 @@ impl SteppeH3VideoPipeline {
             }
             None => sample_gaussian_f32(noise_numel, opts.seed, opts.noise_scale),
         };
+        if let Some(ref mut on_tap) = hooks.on_tap {
+            on_tap(
+                "initial_noise",
+                None,
+                vec![batch, c, t_out, h_pad_out, w_pad_out],
+                &clip_noise,
+            );
+        }
 
         let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?;
         let stats = self.model.read_residual_stats(&ctx)?;
@@ -451,6 +500,9 @@ impl SteppeH3VideoPipeline {
 
         // Assemble final cropped output `[batch, c, t_out, h_out, w_out]`.
         let mut out_full = vec![0.0f32; batch * c * t_out * h_out * w_out];
+        let total_global_steps = windows.len().saturating_mul(steps);
+        let mut global_step: usize = 0;
+        let _yield_loop_guard = hooks.yield_gate.as_ref().map(|g| g.enter_loop());
 
         for win in &windows {
             let t_s_win = win.src_len();
@@ -535,6 +587,12 @@ impl SteppeH3VideoPipeline {
 
             // Rectified-flow Euler loop in FP32 latent state.
             for step_idx in 0..steps {
+                if hooks
+                    .cancel
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Err(SteppeH3VideoError::Strassen(strassen::Error::Cancelled));
+                }
                 let sigma = sigmas[step_idx];
                 let next_sigma = sigmas[step_idx + 1];
                 let dt = next_sigma - sigma;
@@ -593,11 +651,16 @@ impl SteppeH3VideoPipeline {
                     )?;
                     let v_neg = ctx.to_host_f32(&v_neg_t)?;
 
-                    v_neg
-                        .iter()
-                        .zip(v_pos.iter())
-                        .map(|(&vn, &vp)| vn + opts.guidance * (vp - vn))
-                        .collect::<Vec<f32>>()
+                    let mut blended = vec![0.0f32; v_pos.len()];
+                    cfg_blend_slice_f32(
+                        CfgArgs {
+                            cond: v_pos.as_slice(),
+                            uncond: v_neg.as_slice(),
+                            scale: opts.guidance,
+                        },
+                        &mut blended,
+                    )?;
+                    blended
                 } else {
                     let v_t = self.model.forward_velocity(
                         &mut ctx,
@@ -616,6 +679,34 @@ impl SteppeH3VideoPipeline {
 
                 for (s_val, &v_val) in sample_f32.iter_mut().zip(vel_f32.iter()) {
                     *s_val += dt * v_val;
+                }
+
+                let step_zero_based = global_step;
+                global_step = global_step.saturating_add(1);
+                if let Some(ref mut on_tap) = hooks.on_tap {
+                    on_tap(
+                        "denoise_step",
+                        Some(step_zero_based),
+                        vec![batch, c, t_t_win, h_pad_out, w_pad_out],
+                        &sample_f32,
+                    );
+                }
+                if let Some(ref mut on_step) = hooks.on_step {
+                    on_step(global_step, total_global_steps, f64::from(sigma));
+                }
+                if let Some(ref gate) = hooks.yield_gate
+                    && global_step < total_global_steps
+                {
+                    let engine = Arc::clone(&self.engine);
+                    gate.maybe_yield_at_step_boundary(
+                        step_zero_based,
+                        hooks.cancel,
+                        || {
+                            let _ = engine.sync_compute();
+                            Ok(engine.reclaim_own_vmm_weights() as u64)
+                        },
+                        || Ok(()),
+                    )?;
                 }
             }
 
@@ -661,6 +752,16 @@ impl SteppeH3VideoPipeline {
             }
         }
 
+        drop(_yield_loop_guard);
+        if let Some(ref mut on_tap) = hooks.on_tap {
+            on_tap(
+                "final_latents",
+                None,
+                vec![batch, c, t_out, h_out, w_out],
+                &out_full,
+            );
+        }
+
         let pixel_frames_out = pixel_frames_of(t_out)?;
         Ok(SteppeUpscaleResult {
             latents_f32: out_full,
@@ -703,7 +804,7 @@ fn slice_frames_ncthw(
 }
 
 /// Deterministic Box-Muller standard normal sampler (SplitMix64 PRNG) scaled by `noise_scale`.
-fn sample_gaussian_f32(n: usize, seed: u64, noise_scale: f32) -> Vec<f32> {
+pub(crate) fn sample_gaussian_f32(n: usize, seed: u64, noise_scale: f32) -> Vec<f32> {
     let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
     let mut next_u64 = || -> u64 {
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);

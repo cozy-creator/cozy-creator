@@ -1486,7 +1486,6 @@ mod tests {
         use crate::fibo2_app::{build_fibo2_warm_key, fibo2_adapter_keys};
         use crate::krea2_app::build_krea2_warm_key;
         use crate::lora_slots::transformer_adapter_keys;
-        use crate::ltx25_app::build_ltx25_warm_key;
         use crate::minimax_h3_app::{
             H3LoraRequest, MinimaxH3Request, build_minimax_h3_warm_key, minimax_h3_adapter_keys,
         };
@@ -1835,8 +1834,16 @@ mod tests {
             build_sdxl_warm_key(0, 16 << 30, "p", "v", Some("te1-b"), Some("te2"), false, QuantPolicy::auto()),
         );
         assert_ne!(
-            build_ltx25_warm_key(0, 48 << 30, "p", "c", "connectors", "u", "upsampler", "vv", "vae", "av", "audio_vae", "voc1", "vocoder", QuantPolicy::auto()),
-            build_ltx25_warm_key(0, 48 << 30, "p", "c", "connectors", "u", "upsampler", "vv", "vae", "av", "audio_vae", "voc2", "vocoder", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Ltx25, 0, "p", "vv", QuantPolicy::auto())
+                .with_companion("connectors", "c")
+                .with_companion("latent_upsampler", "u")
+                .with_companion("audio_vae", "av")
+                .with_companion("vocoder", "voc1"),
+            WarmRunnerKey::new(ModelFamily::Ltx25, 0, "p", "vv", QuantPolicy::auto())
+                .with_companion("connectors", "c")
+                .with_companion("latent_upsampler", "u")
+                .with_companion("audio_vae", "av")
+                .with_companion("vocoder", "voc2"),
         );
         assert_ne!(
             build_relayvsr_warm_key(0, 24 << 30, "p", "f1", "flash", QuantPolicy::auto()),

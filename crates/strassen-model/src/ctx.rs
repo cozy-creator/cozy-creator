@@ -4,10 +4,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cozy_plugin_spec::{ImageArtifact, ImageFormat, StagedInputs};
+use cozy_plugin_spec::{ImageArtifact, ImageFormat, StagedInputs, VideoArtifact};
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::{Engine, StepCtx, StepYieldGate};
@@ -71,6 +73,13 @@ pub struct EmittedImage {
     pub bytes: Vec<u8>,
 }
 
+/// Encoded video artifact + raw container bytes emitted via [`RunCtx::emit_video`].
+#[derive(Debug, Clone)]
+pub struct EmittedVideo {
+    pub artifact: VideoArtifact,
+    pub bytes: Vec<u8>,
+}
+
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundReferenceRecord {
@@ -91,6 +100,10 @@ pub struct RunArtifactMeta {
     pub references: Vec<BoundReferenceRecord>,
     pub peak_vram_bytes: u64,
     pub adjustments: Vec<Value>,
+    pub audio_sample_rate: u32,
+    pub model_override: Option<String>,
+    pub video_fields: BTreeMap<String, Value>,
+    pub extra_doc_fields: BTreeMap<String, Value>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -119,6 +132,8 @@ pub struct RunCtx<'a> {
     max_output_bytes: u64,
     total_emitted_bytes: u64,
     emitted_images: Vec<EmittedImage>,
+    emitted_videos: Vec<EmittedVideo>,
+    work_dir: Option<PathBuf>,
     run_meta: RunArtifactMeta,
 }
 
@@ -155,6 +170,8 @@ impl<'a> RunCtx<'a> {
             max_output_bytes: 0,
             total_emitted_bytes: 0,
             emitted_images: Vec::new(),
+            emitted_videos: Vec::new(),
+            work_dir: None,
             run_meta: RunArtifactMeta::default(),
         }
     }
@@ -188,6 +205,18 @@ impl<'a> RunCtx<'a> {
     pub fn with_max_output_bytes(mut self, max_output_bytes: u64) -> Self {
         self.max_output_bytes = max_output_bytes;
         self
+    }
+
+    /// Attach a host-managed temporary scratch directory for streaming media muxing.
+    pub fn with_work_dir(mut self, work_dir: PathBuf) -> Self {
+        self.work_dir = Some(work_dir);
+        self
+    }
+
+    /// Optional host-managed temporary scratch directory for streaming media muxing.
+    #[inline]
+    pub fn work_dir(&self) -> Option<&Path> {
+        self.work_dir.as_deref()
     }
 
     /// Strassen execution engine backing this invocation.
@@ -232,6 +261,25 @@ impl<'a> RunCtx<'a> {
             self.local_session.as_deref_mut()
         };
         (&mut self.step_ctx, sess)
+    }
+
+    /// Disjointly borrow the active [`ModelSession`], live [`RunProgressSink`], and
+    /// [`TapRecorder`] so multi-stage video pipelines stream progress, previews, and parity taps
+    /// in real time while mutably driving their warm session.
+    #[inline]
+    pub fn split_session_sink_and_taps_mut(
+        &mut self,
+    ) -> (
+        Option<&mut dyn ModelSession>,
+        &mut dyn RunProgressSink,
+        &mut TapRecorder,
+    ) {
+        let sess = if let Some(s) = self.session.as_deref_mut() {
+            Some(s)
+        } else {
+            self.local_session.as_deref_mut()
+        };
+        (sess, self.sink, &mut self.tap_recorder)
     }
 
     /// Named weight slots & shared sub-model resources bound for this invocation.
@@ -388,6 +436,66 @@ impl<'a> RunCtx<'a> {
     /// Drain all encoded image artifacts emitted during this run (for host spool writing).
     pub fn take_emitted_images(&mut self) -> Vec<EmittedImage> {
         std::mem::take(&mut self.emitted_images)
+    }
+
+    /// Record an encoded video artifact and return its canonical [`VideoArtifact`] descriptor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_video(
+        &mut self,
+        bytes: Vec<u8>,
+        media_type: impl Into<String>,
+        width: u32,
+        height: u32,
+        fps: f64,
+        frame_count: u32,
+        has_audio: bool,
+        seed: Option<u64>,
+        prompt: Option<String>,
+    ) -> Result<VideoArtifact> {
+        let byte_len = bytes.len() as u64;
+        let next_total = self.total_emitted_bytes.saturating_add(byte_len);
+        if self.max_output_bytes > 0 && next_total > self.max_output_bytes {
+            return Err(ModelError::Execution(format!(
+                "encoded output bytes ({next_total}) exceed max_output_bytes ({})",
+                self.max_output_bytes
+            )));
+        }
+        self.total_emitted_bytes = next_total;
+        let sha256 = sha256_hex(&bytes);
+        let idx = self.emitted_videos.len();
+        let artifact = VideoArtifact {
+            id: format!("video-{idx}"),
+            media_type: media_type.into(),
+            width,
+            height,
+            fps,
+            frame_count,
+            has_audio,
+            seed,
+            prompt,
+            byte_len,
+            sha256: Some(sha256.clone()),
+        };
+        if self.tap_recorder.is_enabled() && idx == 0 {
+            self.tap_recorder
+                .set_output_digest(format!("sha256:{sha256}"));
+        }
+        self.emitted_videos.push(EmittedVideo {
+            artifact: artifact.clone(),
+            bytes,
+        });
+        Ok(artifact)
+    }
+
+    /// Inspect all encoded video artifacts emitted during this run.
+    #[inline]
+    pub fn emitted_videos(&self) -> &[EmittedVideo] {
+        &self.emitted_videos
+    }
+
+    /// Drain all encoded video artifacts emitted during this run (for host spool writing).
+    pub fn take_emitted_videos(&mut self) -> Vec<EmittedVideo> {
+        std::mem::take(&mut self.emitted_videos)
     }
 
     /// Structured run metadata recorded by the plugin for the host's result manifest.

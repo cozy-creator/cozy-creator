@@ -961,7 +961,7 @@ impl DitArchitecture for Kandinsky6Model {
             .into_iter()
             .filter(|t| t.key.starts_with(&block_prefix))
             .map(|t| {
-                let elems: u64 = t.shape.iter().map(|&d| d as u64).product();
+                let elems: u64 = t.shape.iter().copied().product();
                 if t.quantizable {
                     match lane {
                         QuantLane::Bf16 | QuantLane::Fp16 => elems.saturating_mul(2),
@@ -971,7 +971,6 @@ impl DitArchitecture for Kandinsky6Model {
                         QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
                             elems.div_ceil(2)
                         }
-                        _ => elems.saturating_mul(2),
                     }
                 } else {
                     elems.saturating_mul(2)

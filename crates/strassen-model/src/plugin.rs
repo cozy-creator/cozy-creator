@@ -104,6 +104,8 @@ pub struct PreparedInvocation {
     /// Explicit companion LoRA slot activations `(slot_name -> strength)` requested by the plugin
     /// for this invocation (e.g., `"turbo_lora" => 1.0`, `"edit_lora" => 1.0`, `"depth" => 0.85`).
     pub lora_activations: BTreeMap<String, f32>,
+    /// Optional warm-session cache discriminator tags (e.g. `"mode" => "vsr"`, `"ulysses" => "2"`).
+    pub session_key_tags: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for PreparedInvocation {
@@ -117,6 +119,7 @@ impl std::fmt::Debug for PreparedInvocation {
             .field("turbo", &self.turbo)
             .field("variant_override", &self.variant_override)
             .field("lora_activations", &self.lora_activations)
+            .field("session_key_tags", &self.session_key_tags)
             .finish()
     }
 }
@@ -184,6 +187,7 @@ pub trait ModelPlugin: Send + Sync {
             turbo: false,
             variant_override: None,
             lora_activations: BTreeMap::new(),
+            session_key_tags: BTreeMap::new(),
         })
     }
 

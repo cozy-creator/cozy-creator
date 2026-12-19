@@ -1208,9 +1208,7 @@ impl AppRegistry {
         reg.register(crate::krea2_app::Krea2App);
         reg.register(crate::p_h3_image_app::PH3ImageApp);
         reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
-        reg.register(crate::ltx25_app::Ltx25App);
         reg.register(crate::hy_nomas_app::HyNomasApp);
-        reg.register(crate::kandinsky_6_app::Kandinsky6App);
         reg.register(crate::minimax_h3_app::MinimaxH3App);
         reg.register(crate::relayvsr_app::RelayVsrApp);
         reg
@@ -2051,9 +2049,7 @@ mod tests {
             "krea2",
             "p-h3-image",
             "minimax-h3-image",
-            "ltx25",
             "hy-nomas",
-            "kandinsky-6",
             "minimax-h3",
             "relay-vsr",
         ];
@@ -2061,7 +2057,7 @@ mod tests {
         for fam in expected_legacy_families {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
         }
-        for migrated in ["flux3-klein", "flux2", "moss-image"] {
+        for migrated in ["flux3-klein", "flux2", "moss-image", "ltx25", "kandinsky-6"] {
             assert!(
                 plugins.registry().contains(migrated) && !reg.contains(migrated),
                 "{migrated} must be served exclusively by PluginRegistry (legacy *_app.rs deleted)"
@@ -2682,10 +2678,10 @@ mod tests {
             .expect("hy-nomas must reject unknown field");
         assert!(hn_err.contains("rogue_field") || hn_err.contains("unknown field"));
 
-        // 3. Kandinsky 6 (`kandinsky-6`): supports `generate` & `upscale`, exposes multi-GPU
-        //    Ulysses `parallel_degrees`, enforces HOST_ENVELOPE_FIELDS & deny_unknown_fields.
-        let k6 = reg.get("kandinsky-6").expect("kandinsky-6 registered");
-        assert_eq!(k6.info().parallel_degrees, &[1, 2, 4, 7, 8]);
+        // 3. Kandinsky 6 (`kandinsky-6`) — migrated onto Strassen v1 `ModelPlugin` (`cr-408` Wave 3B):
+        //    supports `generate` & `upscale`, enforces HOST_ENVELOPE_FIELDS & strict unknown-field refusal.
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
+        assert!(!reg.contains("kandinsky-6"));
         let k6_meta = PrepareMeta {
             application: "kandinsky_6:app",
             variant_name: "kandinsky-6",
@@ -2703,41 +2699,32 @@ mod tests {
                 .unwrap()
                 .insert((*field).into(), json!(null));
         }
-        let k6_prep = k6
-            .parse_prepared("generate", &k6_payload, &staged, &k6_meta)
-            .expect("kandinsky-6 generate parse_prepared");
-        let k6_req = k6_prep
-            .request
-            .downcast_ref::<crate::kandinsky_6_app::Kandinsky6Request>()
-            .expect("Kandinsky6Request");
-        assert!(!k6_req.upscale);
-        assert_eq!(
-            k6_prep.geometry,
-            Some(DenoiseGeometry::video(k6_req.width, k6_req.height, k6_req.num_frames))
-        );
-        let k6_up_prep = k6
-            .parse_prepared("upscale", &json!({"video": {"asset": "v0"}}), &staged, &k6_meta)
-            .expect("kandinsky-6 upscale parse_prepared");
-        let k6_up_req = k6_up_prep
-            .request
-            .downcast_ref::<crate::kandinsky_6_app::Kandinsky6Request>()
-            .expect("Kandinsky6Request upscale");
-        assert!(k6_up_req.upscale);
-        let k6_err = k6
-            .parse_prepared(
+        let k6_prep = plugins
+            .prepare_request("kandinsky-6", "generate", &k6_payload, &k6_meta)
+            .expect("kandinsky-6 generate prepare_request via PluginHost");
+        assert_eq!(k6_prep.features["upscale"], json!(false));
+        let k6_w = k6_prep.features["width"].as_u64().unwrap() as u32;
+        let k6_h = k6_prep.features["height"].as_u64().unwrap() as u32;
+        let k6_f = k6_prep.features["num_frames"].as_u64().unwrap() as u32;
+        assert_eq!(k6_prep.geometry, Some(DenoiseGeometry::video(k6_w, k6_h, k6_f)));
+        let k6_up_prep = plugins
+            .prepare_request("kandinsky-6", "upscale", &json!({"video": {"asset": "v0"}}), &k6_meta)
+            .expect("kandinsky-6 upscale prepare_request via PluginHost");
+        assert_eq!(k6_up_prep.features["upscale"], json!(true));
+        let k6_err = plugins
+            .prepare_request(
+                "kandinsky-6",
                 "generate",
                 &json!({"prompt": "hi", "rogue_field": 9}),
-                &staged,
                 &k6_meta,
             )
             .err()
             .expect("kandinsky-6 must reject unknown field");
         assert!(k6_err.contains("rogue_field") || k6_err.contains("unknown field"));
 
-        // 4. LTX-2.5 (`ltx25`): preserves 1080p default (`cl-1384`), multi-GPU Ulysses
-        //    `parallel_degrees`, Rule #2 retired `negative_prompt` refusal, and deny_unknown_fields.
-        let ltx = reg.get("ltx25").expect("ltx25 registered");
-        assert_eq!(ltx.info().parallel_degrees, &[1, 2, 4, 7, 8]);
+        // 4. LTX-2.5 (`ltx25`) — migrated onto Strassen v1 `ModelPlugin` (`cr-408` Wave 3B):
+        //    preserves 1080p default (`cl-1384`), Rule #2 `negative_prompt` refusal, and unknown-field refusal.
+        assert!(!reg.contains("ltx25"));
         let ltx_meta = PrepareMeta {
             application: "ltx_2_5:app",
             variant_name: "ltx-2.5",
@@ -2755,37 +2742,33 @@ mod tests {
                 .unwrap()
                 .insert((*field).into(), json!(null));
         }
-        let ltx_prep = ltx
-            .parse_prepared("generate", &ltx_payload, &staged, &ltx_meta)
-            .expect("ltx25 default 1080p parse_prepared");
-        let ltx_req = ltx_prep
-            .request
-            .downcast_ref::<crate::ltx25_app::Ltx25Request>()
-            .expect("Ltx25Request");
+        let ltx_prep = plugins
+            .prepare_request("ltx25", "generate", &ltx_payload, &ltx_meta)
+            .expect("ltx25 default 1080p prepare_request via PluginHost");
+        let ltx_w = ltx_prep.features["width"].as_u64().unwrap() as u32;
+        let ltx_h = ltx_prep.features["height"].as_u64().unwrap() as u32;
+        let ltx_f = ltx_prep.features["num_frames"].as_u64().unwrap() as u32;
         assert_eq!(
-            (ltx_req.width, ltx_req.height),
+            (ltx_w, ltx_h),
             (1920, 1088),
             "ltx25 default resolution must remain 1080p (1920x1088, cl-1384)"
         );
-        assert_eq!(
-            ltx_prep.geometry,
-            Some(DenoiseGeometry::video(ltx_req.width, ltx_req.height, ltx_req.num_frames))
-        );
-        let ltx_ret_err = ltx
-            .parse_prepared(
+        assert_eq!(ltx_prep.geometry, Some(DenoiseGeometry::video(ltx_w, ltx_h, ltx_f)));
+        let ltx_ret_err = plugins
+            .prepare_request(
+                "ltx25",
                 "generate",
                 &json!({"prompt": "hi", "negative_prompt": "blurry"}),
-                &staged,
                 &ltx_meta,
             )
             .err()
             .expect("ltx25 must refuse retired negative_prompt");
         assert!(ltx_ret_err.contains("negative_prompt"));
-        let ltx_err = ltx
-            .parse_prepared(
+        let ltx_err = plugins
+            .prepare_request(
+                "ltx25",
                 "generate",
                 &json!({"prompt": "hi", "rogue_field": "x"}),
-                &staged,
                 &ltx_meta,
             )
             .err()
