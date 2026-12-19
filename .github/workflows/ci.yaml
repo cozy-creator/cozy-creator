@@ -1,0 +1,54 @@
+name: ci
+# Clean-slate fast compile & correctness CI (xs-275, $0/day on free ubuntu-24.04).
+# Verifies web/app build, web/journeys typecheck, Rust workspace compile + clippy correctness,
+# and ts-rs web type parity (scripts/web-types.sh).
+on:
+  merge_group:
+  push:
+    branches:
+      - master
+      - 'rc/*'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Web build, Rust workspace check & clippy correctness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
+      - name: Build web/app
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app build
+      - name: Typecheck web/journeys
+        run: |
+          pnpm --dir web/journeys install
+          pnpm --dir web/journeys typecheck
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+      - name: Verify web/app API types match crates/api
+        run: scripts/web-types.sh
+      - name: Verify pinned GitHub Actions & memory safety boundaries
+        run: |
+          scripts/ci/pinned-actions.sh
+          scripts/memory-safety.sh
+      - name: Check Rust workspace
+        run: cargo check --workspace --locked
+      - name: Clippy correctness across workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness

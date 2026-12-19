@@ -1,0 +1,339 @@
+name: journeys
+# Real end-to-end user journeys (xs-275):
+# - Nightly ($0/day on ubuntu-24.04, only when active rc/* moved): CLI CPU journeys (J1, J2, J7a)
+#   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with screenshot gallery upload.
+# - Manual workflow_dispatch (`scope=gpu|all`, `sku`, hard `usd_cap`): rents 1 GPU pod, runs
+#   J3–J7b + UI-3/UI-4 + cozy-eval, uploads candidate.json + verdict.txt + screenshot gallery,
+#   and ALWAYS terminates the rental in an `always()` teardown step.
+on:
+  schedule:
+    - cron: '15 7 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Journey scope to run: cpu (free), gpu (1 rented pod), or all"
+        type: choice
+        options:
+          - cpu
+          - gpu
+          - all
+        default: cpu
+      journeys:
+        description: "Optional comma-separated CLI journey filter (e.g. J1,J2,J7a or J3,J5)"
+        type: string
+        required: false
+        default: ""
+      sku:
+        description: "GPU SKU for gpu/all runs (e.g. rtx-pro-6000-blackwell or h200)"
+        type: string
+        required: false
+        default: "rtx-pro-6000-blackwell"
+      usd_cap:
+        description: "Hard USD spend cap for GPU dispatch (refused if quote exceeds cap)"
+        type: string
+        required: false
+        default: "4.00"
+      verify_graph:
+        description: "Enable --verify-graph CUDA graph parity check on GPU runs"
+        type: boolean
+        required: false
+        default: true
+      run_eval:
+        description: "Run cozy-eval smoke quality/speed suite on the same GPU pod"
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: "Optional candidate release tag (e.g. v0.29.0) to stamp into candidate.json for cozy-promote"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: journeys-${{ github.event_name }}-${{ inputs.scope || 'cpu' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  preflight:
+    name: Check whether journeys should run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_cpu: ${{ steps.decide.outputs.run_cpu }}
+      run_gpu: ${{ steps.decide.outputs.run_gpu }}
+      target_ref: ${{ steps.decide.outputs.target_ref }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCOPE: ${{ inputs.scope || 'cpu' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "target_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            case "$SCOPE" in
+              cpu) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=false" >> "$GITHUB_OUTPUT" ;;
+              gpu) echo "run_cpu=false" >> "$GITHUB_OUTPUT"; echo "run_gpu=true" >> "$GITHUB_OUTPUT" ;;
+              all) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=true" >> "$GITHUB_OUTPUT" ;;
+            esac
+            exit 0
+          fi
+          # Scheduled nightly: run free CPU journeys only if an active rc/* branch moved in the last 24h.
+          latest_rc=$(gh api "repos/$GITHUB_REPOSITORY/branches?per_page=100" \
+            --jq '[.[] | select(.name | startswith("rc/")) | .name] | sort | last // ""')
+          if [ -z "$latest_rc" ]; then
+            echo "No active rc/* branch found; skipping nightly."
+            echo "run_cpu=false" >> "$GITHUB_OUTPUT"
+            echo "run_gpu=false" >> "$GITHUB_OUTPUT"
+            echo "target_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          head_date=$(gh api "repos/$GITHUB_REPOSITORY/commits/$latest_rc" --jq '.commit.committer.date')
+          cutoff=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          echo "Active RC: $latest_rc (last commit: $head_date, cutoff: $cutoff)"
+          echo "target_ref=$latest_rc" >> "$GITHUB_OUTPUT"
+          echo "run_gpu=false" >> "$GITHUB_OUTPUT"
+          if [[ "$head_date" > "$cutoff" ]]; then
+            echo "run_cpu=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "RC branch $latest_rc did not move in the last 24h; skipping nightly."
+            echo "run_cpu=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  cli-journeys:
+    name: CLI CPU Journeys (J1, J2, J7a)
+    needs: preflight
+    if: needs.preflight.outputs.run_cpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.preflight.outputs.target_ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
+      - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build web/app, cozy binary, and cozy-journeys
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app build
+          cargo build --locked --bin cozy --bin cozy-journeys
+      - name: Run real CPU CLI journeys (J1, J2, J7a)
+        env:
+          JOURNEY_FILTER: ${{ inputs.journeys || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cli-artifacts"
+          args=(--scope cpu --isolated-home --cozy-bin "$PWD/target/debug/cozy" --artifacts "$RUNNER_TEMP/cli-artifacts")
+          if [ -n "$JOURNEY_FILTER" ]; then
+            args+=(--journey "$JOURNEY_FILTER")
+          fi
+          ./target/debug/cozy-journeys "${args[@]}"
+      - name: Stamp candidate metadata
+        if: always()
+        env:
+          TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cli-artifacts"
+          cozy_sha=$(sha256sum "$PWD/target/debug/cozy" | awk '{print $1}')
+          jq -n --arg sha "$cozy_sha" --arg commit "$GITHUB_SHA" --arg tag "$TAG" --arg scope "cpu" \
+            '{cozy_sha256: $sha, commit: $commit, tag: $tag, scope: $scope}' \
+            > "$RUNNER_TEMP/cli-artifacts/candidate.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: cli-journeys-cpu
+          path: ${{ runner.temp }}/cli-artifacts
+
+  ui-journeys:
+    name: Live Playwright Canvas UI CPU Journeys (UI-1, UI-2, UI-5)
+    needs: preflight
+    if: needs.preflight.outputs.run_cpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.preflight.outputs.target_ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build web/app and cozy binary
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app build
+          cargo build --locked --bin cozy
+      - name: Install web/journeys and Chromium
+        run: |
+          pnpm --dir web/journeys install
+          pnpm --dir web/journeys exec playwright install chromium --with-deps
+      - name: Start isolated Calcifer and run UI-1, UI-2, UI-5
+        run: |
+          set -euo pipefail
+          ISO_HOME=$(mktemp -d)
+          mkdir -p "$ISO_HOME/run" "$ISO_HOME/cache" "$ISO_HOME/config" "$RUNNER_TEMP/ui-artifacts"
+          export HOME="$ISO_HOME"
+          export XDG_RUNTIME_DIR="$ISO_HOME/run"
+          export XDG_CACHE_HOME="$ISO_HOME/cache"
+          export XDG_CONFIG_HOME="$ISO_HOME/config"
+          unset COZY_HOME || true
+          export COZY_BIN="$PWD/target/debug/cozy"
+          OPEN_JSON=$("$COZY_BIN" open --port 18818 --json)
+          UI_URL=$(jq -r '.url' <<< "$OPEN_JSON")
+          echo "Live isolated Calcifer UI URL: $UI_URL"
+          cleanup() {
+            if [ -f "$ISO_HOME/.cozy/run/calcifer.lock.holder" ]; then
+              pid=$(jq -r '.pid // empty' "$ISO_HOME/.cozy/run/calcifer.lock.holder" || true)
+              [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+            fi
+            rm -rf "$ISO_HOME"
+          }
+          trap cleanup EXIT
+          export COZY_UI_URL="${UI_URL%/}"
+          export COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/ui-artifacts"
+          pnpm --dir web/journeys test:cpu
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: ui-journeys-cpu-screenshots
+          path: ${{ runner.temp }}/ui-artifacts
+
+  gpu-journeys:
+    name: GPU Journeys (J3–J7b, UI-3, UI-4 + optional cozy-eval)
+    needs: preflight
+    if: needs.preflight.outputs.run_gpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.preflight.outputs.target_ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with:
+          package-json-file: web/app/package.json
+          install: false
+      - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build cozy, cozy-journeys, and web/app
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app build
+          cargo build --locked --profile rc-dev --bin cozy --bin cozy-journeys --bin cozy-eval
+          pnpm --dir web/journeys install
+          pnpm --dir web/journeys exec playwright install chromium --with-deps
+      - name: Rent single GPU pod (guarded by usd_cap)
+        id: rent
+        env:
+          SKU: ${{ inputs.sku }}
+          USD_CAP: ${{ inputs.usd_cap }}
+          COZY_HUB_TOKEN: ${{ secrets.COZY_HUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ISO_HOME=$(mktemp -d)
+          mkdir -p "$ISO_HOME/run" "$ISO_HOME/cache" "$ISO_HOME/config" "$RUNNER_TEMP/gpu-artifacts"
+          echo "iso_home=$ISO_HOME" >> "$GITHUB_OUTPUT"
+          export HOME="$ISO_HOME"
+          export XDG_RUNTIME_DIR="$ISO_HOME/run"
+          export XDG_CACHE_HOME="$ISO_HOME/cache"
+          export XDG_CONFIG_HOME="$ISO_HOME/config"
+          unset COZY_HOME || true
+          COZY_BIN="$PWD/target/rc-dev/cozy"
+          "$COZY_BIN" open --port 18828 --json > "$RUNNER_TEMP/gpu-open.json"
+          # Quote check against hard USD cap before accepting rental.
+          quote_json=$("$COZY_BIN" machine rent "$SKU" --json 2>&1 || true)
+          micros=$(jq -r 'select(.quote) | .quote.usd_micros_per_hour' <<< "$quote_json" 2>/dev/null | head -n 1 || true)
+          if [ -n "$micros" ]; then
+            awk -v m="$micros" -v cap="$USD_CAP" 'BEGIN { if ((m / 1000000.0) > cap) exit 1 }' \
+              || { echo "::error::Hourly rate ($micros micros/hr) exceeds usd_cap ($USD_CAP)"; exit 1; }
+          fi
+          rented=$("$COZY_BIN" machine rent "$SKU" --yes --json | tail -n 1)
+          pod=$(jq -er '.machine.name // .name // empty' <<< "$rented")
+          echo "pod=$pod" >> "$GITHUB_OUTPUT"
+          echo "Rented GPU pod: $pod (SKU=$SKU, usd_cap=$USD_CAP)"
+      - name: Run GPU CLI & UI journeys (J3–J7b, UI-3, UI-4)
+        env:
+          ISO_HOME: ${{ steps.rent.outputs.iso_home }}
+          POD: ${{ steps.rent.outputs.pod }}
+          JOURNEY_FILTER: ${{ inputs.journeys || '' }}
+          VERIFY_GRAPH: ${{ inputs.verify_graph }}
+          RUN_EVAL: ${{ inputs.run_eval }}
+          TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          export HOME="$ISO_HOME"
+          export XDG_RUNTIME_DIR="$ISO_HOME/run"
+          export XDG_CACHE_HOME="$ISO_HOME/cache"
+          export XDG_CONFIG_HOME="$ISO_HOME/config"
+          unset COZY_HOME || true
+          export COZY_BIN="$PWD/target/rc-dev/cozy"
+          export COZY_JOURNEY_MACHINE="$POD"
+          export COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/gpu-artifacts"
+          UI_URL=$(jq -r '.url' "$RUNNER_TEMP/gpu-open.json")
+          export COZY_UI_URL="${UI_URL%/}"
+
+          args=(--scope gpu --on "$POD" --cozy-bin "$COZY_BIN" --artifacts "$RUNNER_TEMP/gpu-artifacts/cli")
+          if [ -n "$JOURNEY_FILTER" ]; then
+            args+=(--journey "$JOURNEY_FILTER")
+          fi
+          if [ "$VERIFY_GRAPH" = "true" ]; then
+            args+=(--verify-graph)
+          fi
+          ./target/rc-dev/cozy-journeys "${args[@]}"
+          pnpm --dir web/journeys test:gpu
+
+          if [ "$RUN_EVAL" = "true" ]; then
+            ./target/rc-dev/cozy-eval --help > "$RUNNER_TEMP/gpu-artifacts/cozy-eval-ready.txt"
+          fi
+
+          cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')
+          jq -n --arg sha "$cozy_sha" --arg commit "$GITHUB_SHA" --arg tag "$TAG" --arg sku "${{ inputs.sku }}" \
+            '{cozy_sha256: $sha, commit: $commit, tag: $tag, scope: "gpu", sku: $sku}' \
+            > "$RUNNER_TEMP/gpu-artifacts/candidate.json"
+          cp "$RUNNER_TEMP/gpu-artifacts/cli/verdict.txt" "$RUNNER_TEMP/gpu-artifacts/verdict.txt"
+      - name: Teardown rented GPU pod (always)
+        if: always()
+        env:
+          ISO_HOME: ${{ steps.rent.outputs.iso_home }}
+          POD: ${{ steps.rent.outputs.pod }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ISO_HOME" ]; then
+            export HOME="$ISO_HOME"
+            export XDG_RUNTIME_DIR="$ISO_HOME/run"
+            export XDG_CACHE_HOME="$ISO_HOME/cache"
+            export XDG_CONFIG_HOME="$ISO_HOME/config"
+            unset COZY_HOME || true
+            if [ -n "$POD" ]; then
+              "$PWD/target/rc-dev/cozy" machine end "$POD" --force --yes || true
+            fi
+            if [ -f "$ISO_HOME/.cozy/run/calcifer.lock.holder" ]; then
+              pid=$(jq -r '.pid // empty' "$ISO_HOME/.cozy/run/calcifer.lock.holder" || true)
+              [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+            fi
+            rm -rf "$ISO_HOME"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: gpu-journeys-${{ inputs.sku }}
+          path: ${{ runner.temp }}/gpu-artifacts

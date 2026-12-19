@@ -1,0 +1,292 @@
+import { expect, type Page, type TestInfo } from "@playwright/test"
+import { execFileSync } from "node:child_process"
+import crypto from "node:crypto"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+export const SCRATCH_PREFIX = "_journey_"
+export const COZY_BIN = process.env.COZY_BIN ?? "cozy"
+export const GPU_MACHINE = process.env.COZY_JOURNEY_MACHINE ?? "local"
+export const IMAGE_TOOL = process.env.COZY_JOURNEY_IMAGE_TOOL ?? "flux.3-klein/image"
+export const VIDEO_TOOL = process.env.COZY_JOURNEY_VIDEO_TOOL ?? "ltx-2.5/generate"
+
+export interface CanvasInspectionHandle {
+  camera(): { x: number; y: number; zoom: number }
+  names(): string[]
+  selectedNames(): string[]
+  cards(): Array<{
+    name: string
+    shownName: string
+    selected: boolean
+    state: string | null
+    drawn: boolean
+    bounds: { x: number; y: number; width: number; height: number }
+    body: { x: number; y: number; width: number; height: number }
+    title: { x: number; y: number; width: number; height: number }
+    rendered: {
+      chips: Array<{ text: string; missing: boolean }>
+      media: { ready: boolean; failed: boolean; width: number; height: number }
+    } | null
+  }>
+  pointFor(name: string, part: string): { x: number; y: number } | null
+  interaction(): { active: boolean; dragging: boolean; focused: string | null }
+  idleNow(): boolean
+  idle(): Promise<void>
+  resources(): {
+    textures: number
+    totalCards: number
+    loadedCards: number
+    graphics: { backend: string; state: string } | null
+  }
+}
+
+/** Guard against touching non-scratch paths or running with COZY_HOME override. */
+export function assertSafeEnvironment(): void {
+  if (process.env.COZY_HOME) {
+    throw new Error(
+      "COZY_HOME is set; unset COZY_HOME so web/journeys always talks to the real ~/.cozy Calcifer (or ephemeral HOME in CI).",
+    )
+  }
+}
+
+export function assertScratchPath(dir: string): void {
+  const base = path.basename(dir)
+  if (!base.startsWith(SCRATCH_PREFIX)) {
+    throw new Error(`Protected-path guard refused non-scratch directory: ${dir}`)
+  }
+  const abs = path.resolve(dir)
+  const tmp = path.resolve(os.tmpdir())
+  if (!abs.startsWith(tmp + path.sep)) {
+    throw new Error(`Protected-path guard refused directory outside tmpdir (${tmp}): ${abs}`)
+  }
+}
+
+export function allocateScratchDir(tag: string): { projectDir: string; supportDir: string } {
+  assertSafeEnvironment()
+  const root = path.join(os.tmpdir(), "cozy-journeys-ui")
+  fs.mkdirSync(root, { recursive: true })
+  const rand = crypto.randomBytes(4).toString("hex")
+  const stamp = new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15)
+  const id = `${SCRATCH_PREFIX}${tag}_${stamp}_${rand}`
+  const projectDir = path.join(root, id)
+  const supportDir = path.join(root, `${id}_support`)
+  assertScratchPath(projectDir)
+  fs.mkdirSync(supportDir, { recursive: true })
+  return { projectDir, supportDir }
+}
+
+/** Run real `cozy` CLI command (never setting COZY_HOME). */
+export function runCozy(args: string[], cwd: string, input?: string): string {
+  assertSafeEnvironment()
+  const env = { ...process.env }
+  delete env.COZY_HOME
+  return execFileSync(COZY_BIN, args, {
+    cwd,
+    env,
+    input,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+}
+
+export interface ScratchProjectHandle {
+  projectDir: string
+  supportDir: string
+  passphrase: string
+  passphraseFile: string
+  code: string
+  url: string
+  cleanup(): void
+}
+
+/** Create an encrypted scratch project via the real `cozy new` CLI with RAII cleanup. */
+export function createScratchProject(tag: string): ScratchProjectHandle {
+  const { projectDir, supportDir } = allocateScratchDir(tag)
+  const passphrase = `cozy-ui-${crypto.randomBytes(8).toString("hex")}`
+  const passphraseFile = path.join(supportDir, "pass.txt")
+  fs.writeFileSync(passphraseFile, `${passphrase}\n`, { mode: 0o600 })
+  const raw = runCozy(
+    ["new", projectDir, "--passphrase-file", passphraseFile, "--no-open", "--json"],
+    supportDir,
+  )
+  const created = JSON.parse(raw.trim().split("\n").pop() ?? "{}") as {
+    code: string
+    url?: string
+  }
+  if (!created.code) {
+    throw new Error(`cozy new did not return a project code: ${raw}`)
+  }
+  return {
+    projectDir,
+    supportDir,
+    passphrase,
+    passphraseFile,
+    code: created.code,
+    url: `/p/${created.code}`,
+    cleanup() {
+      cleanupScratchDir(projectDir, supportDir)
+    },
+  }
+}
+
+export function cleanupScratchDir(projectDir: string, supportDir: string): void {
+  assertScratchPath(projectDir)
+  try {
+    if (fs.existsSync(projectDir)) {
+      runCozy(["lock", projectDir], fs.existsSync(supportDir) ? supportDir : os.tmpdir())
+    }
+  } catch {
+    // Best-effort lock before deleting scratch dir.
+  }
+  try {
+    fs.rmSync(projectDir, { recursive: true, force: true })
+  } catch {
+    // ignore
+  }
+  try {
+    fs.rmSync(supportDir, { recursive: true, force: true })
+  } catch {
+    // ignore
+  }
+}
+
+/** Captures console errors, uncaught pageerrors, and unexpected HTTP 5xx responses on `page`. */
+export class PageHealthGuard {
+  readonly consoleErrors: string[] = []
+  readonly pageErrors: string[] = []
+  readonly http5xx: string[] = []
+  private expectedNetworkStatuses = new Set<number>()
+
+  constructor(private readonly page: Page) {
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        const text = msg.text()
+        const isExpectedNetwork = [...this.expectedNetworkStatuses].some((status) =>
+          text.includes(`status of ${status}`),
+        )
+        if (!isExpectedNetwork) {
+          this.consoleErrors.push(text)
+        }
+      }
+    })
+    page.on("pageerror", (err) => {
+      this.pageErrors.push(String(err))
+    })
+    page.on("response", (res) => {
+      if (res.status() >= 500) {
+        this.http5xx.push(`${res.status()} ${res.request().method()} ${res.url()}`)
+      }
+    })
+  }
+
+  /** Temporarily permit Chromium's built-in console log for an expected 4xx response (e.g. 409 project_locked). */
+  async expectHttpStatus<T>(status: number, fn: () => Promise<T>): Promise<T> {
+    if (status >= 500) {
+      throw new Error(`PageHealthGuard never permits HTTP 5xx (${status})`)
+    }
+    this.expectedNetworkStatuses.add(status)
+    try {
+      return await fn()
+    } finally {
+      this.expectedNetworkStatuses.delete(status)
+    }
+  }
+
+  assertClean(context: string): void {
+    const problems: string[] = []
+    if (this.consoleErrors.length) {
+      problems.push(`console.error (${this.consoleErrors.length}):\n  ${this.consoleErrors.join("\n  ")}`)
+    }
+    if (this.pageErrors.length) {
+      problems.push(`pageerror (${this.pageErrors.length}):\n  ${this.pageErrors.join("\n  ")}`)
+    }
+    if (this.http5xx.length) {
+      problems.push(`HTTP 5xx (${this.http5xx.length}):\n  ${this.http5xx.join("\n  ")}`)
+    }
+    if (problems.length) {
+      throw new Error(`PageHealthGuard failed (${context}):\n${problems.join("\n")}`)
+    }
+  }
+}
+
+/** Numbered screenshot helper saving `step_01_<slug>.png`, `step_02_<slug>.png`, ... */
+export class StepScreenshots {
+  private seq = 0
+  private readonly dir: string
+
+  constructor(journeySlug: string, testInfo: TestInfo) {
+    const root = process.env.COZY_JOURNEY_ARTIFACTS ?? path.resolve("artifacts")
+    this.dir = path.join(root, "screenshots", journeySlug)
+    fs.mkdirSync(this.dir, { recursive: true })
+    void testInfo
+  }
+
+  async snap(page: Page, slug: string): Promise<string> {
+    this.seq += 1
+    const num = String(this.seq).padStart(2, "0")
+    const out = path.join(this.dir, `step_${num}_${slug}.png`)
+    await page.screenshot({ path: out, fullPage: false })
+    return out
+  }
+}
+
+/** Wait until `.canvas-root` is mounted, PixiJS renderer is ready, and `canvasInspection.idle()` settles. */
+export async function waitForCanvasReady(page: Page): Promise<void> {
+  await expect(page.locator(".canvas-root")).toBeVisible({ timeout: 25_000 })
+  await page.waitForFunction(() => {
+    const root = document.querySelector(".canvas-root") as (HTMLDivElement & { canvasInspection?: CanvasInspectionHandle }) | null
+    const insp = root?.canvasInspection
+    if (!insp) return false
+    const res = insp.resources()
+    return res.graphics?.state === "ready"
+  }, { timeout: 25_000 })
+  await page.evaluate(async () => {
+    const root = document.querySelector(".canvas-root") as (HTMLDivElement & { canvasInspection?: CanvasInspectionHandle }) | null
+    await root?.canvasInspection?.idle()
+  })
+}
+
+export async function readInspection<T>(
+  page: Page,
+  fn: (insp: CanvasInspectionHandle) => T,
+): Promise<T> {
+  return page.evaluate((fnSrc) => {
+    const root = document.querySelector(".canvas-root") as (HTMLDivElement & { canvasInspection?: CanvasInspectionHandle }) | null
+    const insp = root?.canvasInspection
+    if (!insp) throw new Error("canvasInspection not attached to .canvas-root")
+    const runner = new Function("insp", `return (${fnSrc})(insp)`) as (i: CanvasInspectionHandle) => T
+    return runner(insp)
+  }, fn.toString())
+}
+
+/** Measure luma stddev of an HTMLImageElement or HTMLVideoElement drawn onto an offscreen 2D canvas. */
+export async function sampleElementPixelStddev(page: Page, selector: string): Promise<{ width: number; height: number; stddev: number }> {
+  return page.evaluate((sel) => {
+    const el = document.querySelector(sel) as HTMLImageElement | HTMLVideoElement | null
+    if (!el) throw new Error(`media element not found: ${sel}`)
+    const w = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth
+    const h = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight
+    if (!w || !h) return { width: w, height: h, stddev: 0 }
+    const sw = Math.min(w, 160)
+    const sh = Math.min(h, 160)
+    const canvas = document.createElement("canvas")
+    canvas.width = sw
+    canvas.height = sh
+    const ctx = canvas.getContext("2d")
+    if (!ctx) throw new Error("2d context unavailable")
+    ctx.drawImage(el, 0, 0, sw, sh)
+    const data = ctx.getImageData(0, 0, sw, sh).data
+    let sum = 0
+    let sumSq = 0
+    const count = sw * sh
+    for (let i = 0; i < data.length; i += 4) {
+      const y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]
+      sum += y
+      sumSq += y * y
+    }
+    const mean = sum / count
+    const variance = Math.max(0, sumSq / count - mean * mean)
+    return { width: w, height: h, stddev: Math.sqrt(variance) }
+  }, selector)
+}
