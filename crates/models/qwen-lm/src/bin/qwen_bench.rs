@@ -162,7 +162,6 @@ struct ContextDecodeGate {
     prefill_ms: f64,
     first_token: u32,
     prompt_text: Option<String>,
-    prompt_ids_sha256: String,
     decode_tokens: usize,
     passed: bool,
 }
@@ -2436,8 +2435,10 @@ fn measure_context_decode_gate(
         make_repeated_prompt_tokens(seed_tokens, requested_ctx, model.config.vocab_size)
     };
     let verify = verify_graph(ctx, model, bank, decoder, &prompt, args.kv_dtype, capacity, None, args.warmup)?;
-    let ids = serde_json::to_vec(&prompt).map_err(|e| Error::Config(e.to_string()))?;
-    let prompt_ids_sha256 = cozytensors::sha256::hex(&cozytensors::sha256::digest(&ids));
+    let digest = |tokens: &[u32]| -> Result<String> {
+        let ids = serde_json::to_vec(tokens).map_err(|e| Error::Config(e.to_string()))?;
+        Ok(cozytensors::sha256::hex(&cozytensors::sha256::digest(&ids)))
+    };
     // Verification sessions have dropped before measuring a single user's decode.
     let samples = VramSamples::start(engine)?;
     engine.sync_compute()?;
@@ -2456,13 +2457,13 @@ fn measure_context_decode_gate(
     );
     // Match b13235 server-common.h::n_gen_steps(). Emit the first token from
     // the prompt logits. Decode throughput counts only subsequent tokens.
-    let first_token = tok;
+    let mut generated = Vec::with_capacity(args.max_tokens);
+    generated.push(tok);
     let ttft = request_start.elapsed();
     let mut timed = GraphVerification::default();
-    let mut decode_tokens = 0;
     let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
     let start = Instant::now();
-    while decode_tokens < args.max_tokens - 1 {
+    while generated.len() < args.max_tokens {
         let anchor = tok;
         let (committed, width, outcome) = if decoder.is_enabled() {
             let (step, next) = decoder.step_from_logits(
@@ -2483,11 +2484,13 @@ fn measure_context_decode_gate(
         }
         // committed[0] was already emitted. Each verified suffix token and the
         // next sampled anchor are new, subject to the requested output limit.
-        decode_tokens += committed.len().min(args.max_tokens - 1 - decode_tokens);
+        let remaining = args.max_tokens - generated.len();
+        generated.extend(committed[1..].iter().copied().chain([tok]).take(remaining));
         timed.observe(width, cuda, outcome);
     }
     engine.sync_compute()?;
     let secs = start.elapsed().as_secs_f64().max(1e-9);
+    let decode_tokens = generated.len() - 1;
     let stats = sess.graph_cache.stats();
     let width = args.mtp_steps + 1;
     let passed = decoder.active_steps() == args.mtp_steps && verify.passed(width)
@@ -2495,6 +2498,9 @@ fn measure_context_decode_gate(
     Ok(ContextDecodeGate {
         measurement: ContextProof {
             prompt_tokens: prompt.len(),
+            generated_tokens: generated.len(),
+            prompt_ids_sha256: digest(&prompt)?,
+            generated_ids_sha256: digest(&generated)?,
             ttft_ms: ttft.as_secs_f64() * 1000.0,
             prefill_tok_s: prompt.len() as f64 / pre_s,
             decode_tok_s: decode_tokens as f64 / secs,
@@ -2506,8 +2512,8 @@ fn measure_context_decode_gate(
             graph_max_abs_diff: verify.max_abs_diff,
             graph_mean_abs_diff: verify.mean_abs_diff,
         },
-        first_token, prefill_ms: pre_s * 1000.0, decode_tokens,
-        prompt_text: tokenizer.map(|t| t.decode(&prompt, false)), prompt_ids_sha256,
+        first_token: generated[0], prefill_ms: pre_s * 1000.0, decode_tokens,
+        prompt_text: tokenizer.map(|t| t.decode(&prompt, false)),
         passed,
     })
 }
@@ -2902,8 +2908,8 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
             baseline, ctx_1k: ctx_1k.measurement.clone(), ctx_16k: ctx_16k.measurement.clone(),
             verify_width: args.mtp_steps + 1,
             mtp_greedy_parity_verified: mtp_comparison.mtp_greedy_matches_baseline
-                && mtp_comparison.active_steps == args.mtp_steps
-                && (args.mtp_steps == 0 || mtp_comparison.stats.total_drafts_proposed > 0),
+                && mtp_comparison.mtp_enabled && mtp_comparison.active_steps == args.mtp_steps
+                && mtp_comparison.stats.total_drafts_proposed > 0,
             boundary_parity_verified: prefill_boundary_63_64_65.passed && kv_boundary_255_256_257.passed,
             json_grammar_verified: json_grammar_check.enabled && json_grammar_check.valid,
             vram_cap_verified: cap.is_some_and(|mib| observed_peak > 0.0 && observed_peak <= mib),
@@ -3744,6 +3750,8 @@ mod tests {
         assert_eq!(rep.ctx_1k.measurement.graph_replays_by_width.get(&3), Some(&0));
         assert!(rep.ctx_1k.measurement.ttft_ms > rep.ctx_1k.prefill_ms);
         assert_eq!(rep.ctx_1k.decode_tokens, 3);
+        assert_eq!(rep.ctx_1k.measurement.generated_tokens, 4);
+        assert_eq!(rep.ctx_1k.measurement.generated_ids_sha256.len(), 64);
         assert!(rep.load_ms > 0.0);
         assert!(rep.prefill_boundary_63_64_65.passed);
         assert!(!rep.kv_boundary_255_256_257.passed);

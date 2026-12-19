@@ -4334,7 +4334,7 @@ fn d3_key() -> crate::QualificationKey {
         gpu_arch: "Sm120".into(),
         os: crate::TargetPlatform::LinuxCuda,
         memory_regime: crate::MemoryRegime::Resident,
-        execution_impl: crate::selector::ExecutionImpl { mode: crate::DecodeStepMode::SingleStepOverlap, kv_dtype: crate::KvDType::F16 },
+        execution_impl: crate::selector::ExecutionImpl { mode: crate::DecodeStepMode::HostSyncMtp { draft_len: 1 }, kv_dtype: crate::KvDType::F16 },
     }
 }
 
@@ -4343,19 +4343,25 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
     use crate::selector::*;
     let mut selector = NativeLlmSelector::default();
     let key = d3_key();
+    let stock = |prompt_tokens| StockContext {
+        prompt_tokens, generated_tokens: 129,
+        prompt_ids_sha256: "a".repeat(64), generated_ids_sha256: "b".repeat(64),
+        decode_tok_s: 175.0, ttft_ms: 85.0, peak_vram_mib: 5120.0,
+    };
     let context = |prompt_tokens| ContextProof {
+        generated_tokens: 129, prompt_ids_sha256: "a".repeat(64), generated_ids_sha256: "b".repeat(64),
         prompt_tokens, decode_tok_s: 175.0, prefill_tok_s: 320.0, ttft_ms: 85.0,
         peak_vram_mib: 5120.0, graph_segments: 1, graph_has_eager_segments: false,
         graph_max_abs_diff: 0.0, graph_mean_abs_diff: 0.0,
-        graph_replays_by_width: [(1, 2)].into(), timed_replays_by_width: [(1, 1)].into(),
+        graph_replays_by_width: [(2, 2)].into(), timed_replays_by_width: [(2, 1)].into(),
     };
     let proof = D3QualificationProof {
         baseline: StockBaseline {
             key: key.clone(),
             llama_commit: "6790357d4f99d81e3ead72b4e7f64e33467d6066".into(),
-            mtp_enabled: true, decode_tok_s_1k: 175.0, decode_tok_s_16k: 160.0,
+            mtp_enabled: true, ctx_1k: stock(1024), ctx_16k: stock(16384),
         },
-        ctx_1k: context(1024), ctx_16k: context(16384), verify_width: 1,
+        ctx_1k: context(1024), ctx_16k: context(16384), verify_width: 2,
         mtp_greedy_parity_verified: true, boundary_parity_verified: true,
         json_grammar_verified: true, vram_cap_verified: true,
         measured_commit_sha: "a".repeat(40),
@@ -4375,6 +4381,24 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
     let mut bad = proof.clone();
     bad.measured_commit_sha = "qualify:Qwen3-8B".into();
     assert!(!bad.meets_d3_cutover_gate());
+    let mut rates_only = serde_json::to_value(&proof.baseline).unwrap();
+    rates_only["ctx_1k"].as_object_mut().unwrap().remove("ttft_ms");
+    assert!(serde_json::from_value::<StockBaseline>(rates_only).is_err());
+    let cases: &[fn(&mut D3QualificationProof)] = &[
+        |p| p.baseline.ctx_1k.ttft_ms -= 1.0,
+        |p| p.baseline.ctx_16k.peak_vram_mib -= 1.0,
+        |p| p.baseline.ctx_16k.ttft_ms = f64::INFINITY,
+        |p| p.baseline.ctx_1k.generated_tokens -= 1,
+        |p| p.baseline.ctx_16k.prompt_ids_sha256 = "c".repeat(64),
+        |p| p.baseline.ctx_1k.generated_ids_sha256 = "f".repeat(64),
+        |p| p.baseline.mtp_enabled = false,
+        |p| p.baseline.key.execution_impl.mode = crate::DecodeStepMode::SingleStepOverlap,
+    ];
+    for change in cases {
+        let mut rejected = proof.clone();
+        change(&mut rejected);
+        assert!(!rejected.meets_d3_cutover_gate());
+    }
     assert_eq!(selector.record_qualification_proof(&key, proof.clone()).unwrap(), LlmBackendChoice::NativeStrassen);
     assert!(selector.select(&key).meets_d3_gate);
     for different in [

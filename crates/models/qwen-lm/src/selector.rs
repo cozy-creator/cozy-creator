@@ -183,13 +183,28 @@ pub struct StockBaseline {
     pub key: QualificationKey,
     pub llama_commit: String,
     pub mtp_enabled: bool,
-    pub decode_tok_s_1k: f64,
-    pub decode_tok_s_16k: f64,
+    pub ctx_1k: StockContext,
+    pub ctx_16k: StockContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StockContext {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prompt_ids_sha256: String,
+    pub generated_ids_sha256: String,
+    pub decode_tok_s: f64,
+    pub ttft_ms: f64,
+    pub peak_vram_mib: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextProof {
     pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prompt_ids_sha256: String,
+    pub generated_ids_sha256: String,
     pub decode_tok_s: f64,
     pub prefill_tok_s: f64,
     pub ttft_ms: f64,
@@ -203,18 +218,18 @@ pub struct ContextProof {
 }
 
 impl ContextProof {
-    fn passes(&self, tokens: usize, baseline: f64, width: usize) -> bool {
-        self.prompt_tokens == tokens
-            && [
-                self.decode_tok_s,
-                self.prefill_tok_s,
-                self.ttft_ms,
-                self.peak_vram_mib,
-                baseline,
-            ]
-            .iter()
-            .all(|x| x.is_finite() && *x > 0.0)
-            && self.decode_tok_s >= baseline
+    fn passes(&self, tokens: usize, stock: &StockContext, width: usize) -> bool {
+        let valid_digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        self.prompt_tokens == tokens && stock.prompt_tokens == tokens
+            && self.generated_tokens > 1 && self.generated_tokens == stock.generated_tokens
+            && valid_digest(&self.prompt_ids_sha256) && self.prompt_ids_sha256 == stock.prompt_ids_sha256
+            && valid_digest(&self.generated_ids_sha256) && self.generated_ids_sha256 == stock.generated_ids_sha256
+            && [self.decode_tok_s, self.prefill_tok_s, self.ttft_ms, self.peak_vram_mib,
+                stock.decode_tok_s, stock.ttft_ms, stock.peak_vram_mib]
+                .iter().all(|x| x.is_finite() && *x > 0.0)
+            && self.decode_tok_s >= stock.decode_tok_s
+            && self.ttft_ms <= stock.ttft_ms
+            && self.peak_vram_mib <= stock.peak_vram_mib
             && (0.0..=1e-3).contains(&self.graph_max_abs_diff)
             && (0.0..=1e-3).contains(&self.graph_mean_abs_diff)
             && self.graph_segments == 1
@@ -250,13 +265,13 @@ impl D3QualificationProof {
                 .any(|line| line.strip_prefix("commit=") == Some(stock.llama_commit.as_str()))
             && stock.mtp_enabled
             && self.verify_width == stock.key.execution_impl.mode.draft_len() + 1
-            && (self.verify_width == 1 || stock.key.memory_regime.allows_mtp())
+            && self.verify_width > 1 && stock.key.memory_regime.allows_mtp()
             && self
                 .ctx_1k
-                .passes(1024, stock.decode_tok_s_1k, self.verify_width)
+                .passes(1024, &stock.ctx_1k, self.verify_width)
             && self
                 .ctx_16k
-                .passes(16384, stock.decode_tok_s_16k, self.verify_width)
+                .passes(16384, &stock.ctx_16k, self.verify_width)
             && self.mtp_greedy_parity_verified
             && self.boundary_parity_verified
             && self.json_grammar_verified
