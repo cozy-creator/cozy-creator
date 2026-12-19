@@ -73,10 +73,11 @@ use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunne
 pub mod native_te_adapter;
 
 pub use native_te_adapter::{
-    HybridTextEncoder, NativeTeCacheKey, NativeTeEligibility, NativeTeFallbackReason,
-    NativeTeSourceKind, ResolvedNativeTeSource, SharedNativeTeCache, TeParityMetrics,
-    evaluate_native_te_eligibility, is_native_te_arch_eligible, resolve_native_te_source,
-    te_parity_diff,
+    HybridTextEncoder, NATIVE_TE_QUALIFIED_ARCHES, NativeTeCacheKey, NativeTeEligibility,
+    NativeTeFallbackReason, NativeTeSourceKind, ResolvedNativeTeSource, SharedNativeTeCache,
+    TeParityMetrics, evaluate_native_te_eligibility,
+    evaluate_native_te_eligibility_with_qualified, is_native_te_arch_eligible,
+    is_native_te_candidate_arch, resolve_native_te_source, te_parity_diff,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -1775,7 +1776,7 @@ impl PluginHost {
     /// Execute a prepared migrated [`ModelPlugin`] end-to-end on the live runtime host:
     /// warm session cache, shared `Flux2Vae` pooling, hot-swapped LoRAs, `cozy-llama`
     /// `TextEncoderService`, 1-based IPC progress, cooperative cancel, `StepYieldGate`
-    /// preemption, optional `COZY_ORACLE_TAPS` oracle recording, and spool output conversion.
+    /// preemption, and spool output conversion.
     pub(crate) fn execute_prepared(
         &self,
         id_or_family: &str,
@@ -2392,8 +2393,6 @@ impl PluginHost {
             let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
-            let taps_enabled = std::env::var_os("COZY_ORACLE_TAPS")
-                .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
 
             let policies = run_ctx.policies().clone();
             let target_devices = run_ctx.target_devices();
@@ -2467,7 +2466,7 @@ impl PluginHost {
                     None => &fallback_te,
                 };
                 let empty_staged = PluginStagedInputs::new();
-                let tap_recorder = strassen_model::TapRecorder::new(taps_enabled);
+                let tap_recorder = strassen_model::TapRecorder::disabled();
                 let active_loras = Arc::clone(&lease.active_loras);
                 let mut plugin_ctx = PluginRunCtx::new(
                     Arc::clone(&primary_engine),

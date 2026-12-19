@@ -1,17 +1,21 @@
-//! Production D3 cutover adapter routing eligible diffusion text encoders directly to native
-//! in-process Strassen [`qwen_lm::NativeTextEncoderService`] inside the worker's existing
+//! Production D3 cutover adapter routing parity-qualified diffusion text encoders directly to
+//! native in-process Strassen [`qwen_lm::NativeTextEncoderService`] inside the worker's existing
 //! `Engine` / `varena::GpuMemoryManager`, with automatic fail-safe fallback to
 //! [`crate::plugin_host::LlmClientTextEncoder`] (`cozy-llama`) (`cr-418`, D3).
 //!
 //! Strictly `#![forbid(unsafe_code)]`:
+//! - **Fail-closed parity gate**: [`NATIVE_TE_QUALIFIED_ARCHES`] defaults to empty (`&[]`) until
+//!   per-layer hidden-state parity against `cozy-llama` is verified on real CUDA hardware, routing
+//!   all diffusion text encoding safely through `cozy-llama` with
+//!   [`NativeTeFallbackReason::ParityUnverified`].
 //! - **CUDA only**: requires `#[cfg(feature = "cuda")]`, non-macOS, live CUDA [`Engine`], and
 //!   runtime `has_ggml_ops()`. macOS Metal and CPU always fall back cleanly to `cozy-llama`.
 //! - **VRAM single-authority**: native TE weights live inside `primary_engine`'s `varena` budget
 //!   (no second process CUDA context, no unmanaged 14 GiB sidecar leak on 6 GiB pods).
-//! - **Fail-safe fallback**: any `precomputed_override`, PEFT LoRA TE adapter, unsupported
-//!   architecture/format, missing native vision projector, or pre-execution `Error::Unsupported`
-//!   routes cleanly to `cozy-llama` with a crisp `tracing::info!` / `warn!` reason — NEVER
-//!   swallowing errors after partial execution!
+//! - **Fail-safe fallback**: any `precomputed_override`, PEFT LoRA TE adapter, unqualified or
+//!   unsupported architecture/format, missing native vision projector, or pre-execution
+//!   `Error::Unsupported` routes cleanly to `cozy-llama` with a crisp `tracing::info!` / `warn!`
+//!   reason — NEVER swallowing errors after partial execution!
 
 #![forbid(unsafe_code)]
 
@@ -54,6 +58,7 @@ pub enum NativeTeFallbackReason {
     CudaGgmlOpsUnavailable,
     PeftLoraAdapterRequested,
     MissingCheckpointSource,
+    ParityUnverified,
     UnsupportedArchitecture,
     UnsupportedCheckpointFormat,
     MultimodalVisionUnavailable,
@@ -83,12 +88,19 @@ impl NativeTeEligibility {
     }
 }
 
-/// Whether `arch` is approved for the D3 diffusion text-encoder native cutover:
+/// Architectures that have passed real-GPU per-layer hidden-state parity against `cozy-llama`
+/// (`cr-418`, D3) and are approved for live production native TE dispatch.
+///
+/// Intentionally empty (fail-closed) until `prefill_hidden_states_cuda` layer-aliasing / BF16
+/// residual parity fixes land and per-architecture real-GPU parity evidence is recorded.
+pub const NATIVE_TE_QUALIFIED_ARCHES: &[QwenArch] = &[];
+
+/// Whether `arch` is a D3 candidate diffusion text-encoder family:
 /// `Qwen3` (FLUX.2 Klein, Anima), `Qwen25Vl` (Kandinsky-6, Hy-Nomas), `Qwen3Vl` (FLUX.3-Klein,
 /// Qwen-Image-2, Krea-2, Fibo-2, Ideogram-4.6, MiniMax-H3 / Image / P-H3), `Qwen35` (MOSS-Image),
 /// `Mistral3` (FLUX.2 Dev), and `Gemma4` (LTX-2.5).
 #[inline]
-pub const fn is_native_te_arch_eligible(arch: QwenArch) -> bool {
+pub const fn is_native_te_candidate_arch(arch: QwenArch) -> bool {
     matches!(
         arch,
         QwenArch::Qwen3
@@ -98,6 +110,27 @@ pub const fn is_native_te_arch_eligible(arch: QwenArch) -> bool {
             | QwenArch::Mistral3
             | QwenArch::Gemma4
     )
+}
+
+/// Whether `arch` is currently parity-qualified for production D3 diffusion text-encoder native
+/// cutover.
+///
+/// Fail-closed (`false` for all architectures while [`NATIVE_TE_QUALIFIED_ARCHES`] is empty)
+/// until per-layer hidden-state parity against `cozy-llama` passes on real CUDA hardware
+/// (`cr-418`).
+#[inline]
+pub const fn is_native_te_arch_eligible(arch: QwenArch) -> bool {
+    if !is_native_te_candidate_arch(arch) {
+        return false;
+    }
+    let mut i = 0;
+    while i < NATIVE_TE_QUALIFIED_ARCHES.len() {
+        if arch as usize == NATIVE_TE_QUALIFIED_ARCHES[i] as usize {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Resolved native TE weight source (either an opened TensorFS `.cozytensors` [`Checkpoint`] or
@@ -382,7 +415,8 @@ pub fn evaluate_native_te_eligibility(
     )
 }
 
-/// Parameterized D3 cutover policy evaluator supporting deterministic cross-platform unit tests.
+/// Parameterized D3 cutover policy evaluator using the production [`NATIVE_TE_QUALIFIED_ARCHES`]
+/// allowlist for deterministic cross-platform unit tests.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_native_te_eligibility_with_env(
     cuda_feature_compiled: bool,
@@ -392,6 +426,32 @@ pub fn evaluate_native_te_eligibility_with_env(
     cfg: &LlmClientConfig,
     precomputed_override: Option<&Path>,
     resolved_source: Option<&ResolvedNativeTeSource>,
+) -> NativeTeEligibility {
+    evaluate_native_te_eligibility_with_qualified(
+        cuda_feature_compiled,
+        is_macos,
+        engine_is_cuda,
+        cuda_ggml_ops_available,
+        cfg,
+        precomputed_override,
+        resolved_source,
+        NATIVE_TE_QUALIFIED_ARCHES,
+    )
+}
+
+/// Parameterized D3 cutover policy evaluator with an explicit parity-qualified architecture
+/// allowlist. Production callers always pass [`NATIVE_TE_QUALIFIED_ARCHES`]; tests and per-arch
+/// parity harnesses can pass an explicit slice without global state or environment variables.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_native_te_eligibility_with_qualified(
+    cuda_feature_compiled: bool,
+    is_macos: bool,
+    engine_is_cuda: bool,
+    cuda_ggml_ops_available: bool,
+    cfg: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    resolved_source: Option<&ResolvedNativeTeSource>,
+    qualified_arches: &[QwenArch],
 ) -> NativeTeEligibility {
     if precomputed_override.is_some() || cfg.precomputed_safetensors.is_some() {
         return NativeTeEligibility::FallbackToCozyLlama {
@@ -440,14 +500,25 @@ pub fn evaluate_native_te_eligibility_with_env(
         };
     };
     match source.inspect_arch() {
-        Ok(arch) if is_native_te_arch_eligible(arch) => NativeTeEligibility::Eligible {
-            arch,
-            source: source.kind(),
-        },
+        Ok(arch) if is_native_te_candidate_arch(arch) && qualified_arches.contains(&arch) => {
+            NativeTeEligibility::Eligible {
+                arch,
+                source: source.kind(),
+            }
+        }
+        Ok(arch) if is_native_te_candidate_arch(arch) => {
+            NativeTeEligibility::FallbackToCozyLlama {
+                reason: NativeTeFallbackReason::ParityUnverified,
+                detail: format!(
+                    "architecture `{}` native TE cutover gated off pending real-GPU per-layer parity verification (cr-418)",
+                    arch.as_str()
+                ),
+            }
+        }
         Ok(arch) => NativeTeEligibility::FallbackToCozyLlama {
             reason: NativeTeFallbackReason::UnsupportedArchitecture,
             detail: format!(
-                "architecture `{}` is not yet qualified for native TE cutover",
+                "architecture `{}` is not supported for native TE cutover",
                 arch.as_str()
             ),
         },
@@ -1262,8 +1333,8 @@ mod tests {
 
         let base_cfg = LlmClientConfig::default();
 
-        // 1. Eligible CUDA + ggml ops + Qwen3 -> Eligible!
-        let ok = evaluate_native_te_eligibility_with_env(
+        // 1. Eligible CUDA + ggml ops + explicitly parity-qualified Qwen3 -> Eligible!
+        let ok = evaluate_native_te_eligibility_with_qualified(
             true,
             false,
             true,
@@ -1271,6 +1342,7 @@ mod tests {
             &base_cfg,
             None,
             Some(&qwen3_src),
+            &[QwenArch::Qwen3],
         );
         assert_eq!(
             ok,
@@ -1406,7 +1478,7 @@ mod tests {
             }
         ));
 
-        // 7. All 6 D3 architecture families are approved.
+        // 7. All 6 D3 candidate architecture families are recognized; non-candidates stay rejected.
         for arch in [
             QwenArch::Qwen3,
             QwenArch::Qwen25Vl,
@@ -1415,10 +1487,59 @@ mod tests {
             QwenArch::Mistral3,
             QwenArch::Gemma4,
         ] {
-            assert!(is_native_te_arch_eligible(arch), "{arch:?} must be eligible");
+            assert!(is_native_te_candidate_arch(arch), "{arch:?} must be a D3 candidate");
         }
-        assert!(!is_native_te_arch_eligible(QwenArch::Qwen4Exp));
-        assert!(!is_native_te_arch_eligible(QwenArch::Qwen35Moe));
+        assert!(!is_native_te_candidate_arch(QwenArch::Qwen4Exp));
+        assert!(!is_native_te_candidate_arch(QwenArch::Qwen35Moe));
+    }
+
+    #[test]
+    fn default_production_policy_gates_all_six_arches_off_until_parity_verified() {
+        assert!(NATIVE_TE_QUALIFIED_ARCHES.is_empty());
+        for arch in [
+            QwenArch::Qwen3,
+            QwenArch::Qwen25Vl,
+            QwenArch::Qwen3Vl,
+            QwenArch::Qwen35,
+            QwenArch::Mistral3,
+            QwenArch::Gemma4,
+            QwenArch::Qwen4Exp,
+            QwenArch::Qwen35Moe,
+        ] {
+            assert!(!is_native_te_arch_eligible(arch), "{arch:?} must stay gated off");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_cfg = LlmClientConfig::default();
+        for (gguf_arch, expected_arch) in [
+            ("qwen3", QwenArch::Qwen3),
+            ("qwen25vl", QwenArch::Qwen25Vl),
+            ("qwen3vl", QwenArch::Qwen3Vl),
+            ("qwen35", QwenArch::Qwen35),
+            ("mistral3", QwenArch::Mistral3),
+            ("gemma4", QwenArch::Gemma4),
+        ] {
+            let gguf_path = dir.path().join(format!("{gguf_arch}.gguf"));
+            write_minimal_gguf_header(&gguf_path, gguf_arch);
+            let src = ResolvedNativeTeSource::GgufFile {
+                path: gguf_path,
+                fingerprint: format!("fp-{gguf_arch}"),
+            };
+            assert_eq!(src.inspect_arch().unwrap(), expected_arch);
+            let res = evaluate_native_te_eligibility_with_env(
+                true, false, true, true, &base_cfg, None, Some(&src),
+            );
+            assert!(
+                matches!(
+                    res,
+                    NativeTeEligibility::FallbackToCozyLlama {
+                        reason: NativeTeFallbackReason::ParityUnverified,
+                        ..
+                    }
+                ),
+                "expected ParityUnverified fallback for {expected_arch:?}, got {res:?}"
+            );
+        }
     }
 
     #[test]
