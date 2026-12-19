@@ -1117,6 +1117,19 @@ struct LoadedBundle {
     is_synthetic: bool,
 }
 
+fn json_grammar(bundle: &LoadedBundle) -> Result<GrammarState> {
+    let vocab = bundle.model.config.vocab_size;
+    let tokenizer = bundle.qwen_tokenizer.as_ref();
+    let eos = if bundle.is_synthetic {
+        vocab.saturating_sub(1) as u32
+    } else {
+        tokenizer.and_then(QwenTokenizer::eos_token_id).ok_or_else(|| {
+            Error::Config("--json-schema requires a model tokenizer with an EOS token".into())
+        })?
+    };
+    GrammarState::json_probe(tokenizer, vocab, eos).map_err(|e| Error::Config(e.to_string()))
+}
+
 fn resolve_tokenizer(
     preferred: Option<QwenTokenizer>,
     vocab_size: usize,
@@ -1802,19 +1815,6 @@ fn infer_d3_family(cfg: &QwenLmConfig) -> LlmModelFamily {
     }
 }
 
-fn json_grammar(bundle: &LoadedBundle) -> Result<GrammarState> {
-    let vocab = bundle.model.config.vocab_size;
-    let tokenizer = bundle.qwen_tokenizer.as_ref();
-    let eos = if bundle.is_synthetic {
-        vocab.saturating_sub(1) as u32
-    } else {
-        tokenizer.and_then(QwenTokenizer::eos_token_id).ok_or_else(|| {
-            Error::Config("--json-schema requires a model tokenizer with an EOS token".into())
-        })?
-    };
-    GrammarState::json_probe(tokenizer, vocab, eos).map_err(|e| Error::Config(e.to_string()))
-}
-
 fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let vram_cap_bytes = args.vram_cap_mib.map(|m| m * 1024 * 1024);
     let effective_vram_gib = args
@@ -1842,6 +1842,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let tokenized = bundle.tokenizer.tokenize(&effective_prompt, 4096)?;
     let prompt_tokens = tokenized.input_ids;
     let bank_ref = bundle.ggml_bank.as_ref();
+    let grammar = args.json_schema.then(|| json_grammar(&bundle)).transpose()?;
 
     // Resolve MemoryRegime (`StreamedExperts` if VRAM cap triggered expert offloading, else `HostPle`
     // if PLE is host-resident, else `Resident`).
@@ -1898,7 +1899,6 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         MtpSpeculativeDecoder::new(&bundle.model, bank_ref, 0, memory_regime)?
     };
 
-    let grammar = args.json_schema.then(|| json_grammar(&bundle)).transpose()?;
     // Warmup must not consume the opening tokens of a constrained answer.
     let mut args = args.clone();
     if grammar.is_some() {
