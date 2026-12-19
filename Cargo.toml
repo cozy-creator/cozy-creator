@@ -37,6 +37,7 @@ members = [
     "crates/models/minimax-h3",
     "crates/models/moss-image",
     "crates/models/qwen-image-2",
+    "crates/models/qwen-lm",
     "crates/models/relayvsr",
     "crates/models/sdxl",
     "crates/models/steppe-h3-video",

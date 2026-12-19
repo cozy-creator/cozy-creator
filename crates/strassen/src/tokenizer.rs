@@ -21,7 +21,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::tokenizer_regex::{
+    TokenizerRegex, is_unicode_letter, is_unicode_number, is_unicode_punct,
+};
 use crate::{Error, Result};
+
+/// Canonical GPT-2 `ByteLevel(use_regex=true)` pre-tokenizer regex.
+const GPT2_BYTE_LEVEL_REGEX: &str =
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
 /// Default HuggingFace WordPiece per-word character limit.
 const DEFAULT_MAX_INPUT_CHARS_PER_WORD: usize = 200;
@@ -36,18 +43,107 @@ pub enum TokenizerKind {
     Whitespace,
 }
 
-/// Pre-tokenization behavior inferred from `tokenizer.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PreTokenizerMode {
+/// HuggingFace `SplitDelimiterBehavior`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitBehavior {
+    Removed,
+    Isolated,
+    MergedWithPrevious,
+    MergedWithNext,
+    Contiguous,
+}
+
+/// HuggingFace `Split` pattern (`{"String": ...}` or `{"Regex": ...}`).
+#[derive(Debug, Clone)]
+enum SplitPattern {
+    String(String),
+    Regex(TokenizerRegex),
+}
+
+/// HuggingFace `Metaspace` `prepend_scheme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrependScheme {
+    Always,
+    First,
+    Never,
+}
+
+/// Composable HuggingFace `normalizer` pipeline step.
+#[derive(Debug, Clone)]
+enum NormalizerStep {
+    Lowercase,
+    BertNormalizer {
+        lowercase: bool,
+    },
+    Precompiled(PrecompiledNormalizer),
+    ReplaceString {
+        pattern: String,
+        content: String,
+    },
+    ReplaceRegex {
+        regex: TokenizerRegex,
+        content: String,
+    },
+    Prepend(String),
+    Strip {
+        strip_left: bool,
+        strip_right: bool,
+    },
+    Nfc,
+    Sequence(Vec<NormalizerStep>),
+}
+
+/// Composable HuggingFace `pre_tokenizer` pipeline step.
+#[derive(Debug, Clone)]
+enum PreTokenizerStep {
+    Identity,
+    Split {
+        pattern: SplitPattern,
+        behavior: SplitBehavior,
+        invert: bool,
+    },
     ByteLevel {
         add_prefix_space: bool,
+        use_regex: bool,
+        gpt2_regex: Option<TokenizerRegex>,
     },
     Metaspace {
         replacement: char,
-        add_prefix_space: bool,
-        whitespace_split: bool,
+        prepend_scheme: PrependScheme,
+        split: bool,
+    },
+    Digits {
+        individual_digits: bool,
     },
     Whitespace,
+    WhitespaceSplit,
+    BertPreTokenizer,
+    Punctuation {
+        behavior: SplitBehavior,
+    },
+    Sequence(Vec<PreTokenizerStep>),
+}
+
+/// Decoding convention inferred from `tokenizer.json` `decoder` / `pre_tokenizer` / `normalizer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderMode {
+    ByteLevel,
+    Metaspace {
+        replacement: char,
+        strip_leading_space: bool,
+    },
+    Plain,
+}
+
+/// Parsed entry from `tokenizer.json` `added_tokens`.
+#[derive(Debug, Clone)]
+struct AddedToken {
+    content: String,
+    id: u32,
+    special: bool,
+    single_word: bool,
+    lstrip: bool,
+    rstrip: bool,
 }
 
 /// Discovered special token bindings from `tokenizer.json`.
@@ -154,9 +250,9 @@ struct UnigramModel {
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     kind: TokenizerKind,
-    pre_tokenizer: PreTokenizerMode,
-    lowercase: bool,
-    precompiled: Option<PrecompiledNormalizer>,
+    normalizer: Option<NormalizerStep>,
+    pre_tokenizer: PreTokenizerStep,
+    decoder_mode: DecoderMode,
     vocab: HashMap<String, u32>,
     id_to_token: HashMap<u32, String>,
     /// Interned BPE symbol table so `apply_bpe` runs in `O(N log N)` with zero String cloning.
@@ -165,7 +261,12 @@ pub struct Tokenizer {
     /// Interned merge rules: `(left_sym_id, right_sym_id) -> (rank, merged_sym_id)`.
     bpe_merges: HashMap<(u32, u32), (usize, u32)>,
     unigram: Option<UnigramModel>,
-    added_tokens: Vec<(String, u32, bool)>,
+    /// Added tokens matched against raw text BEFORE normalization (`special || !normalized`).
+    added_raw: Vec<AddedToken>,
+    /// Added tokens matched against normalized text AFTER normalization (`!special && normalized`).
+    added_normalized: Vec<AddedToken>,
+    /// All added token IDs (bypass byte-level/metaspace decoding to preserve verbatim content).
+    added_token_ids: HashSet<u32>,
     special_token_ids: HashSet<u32>,
     special: SpecialTokens,
     continuing_subword_prefix: String,
@@ -312,7 +413,9 @@ impl Tokenizer {
             _ => TokenizerKind::Whitespace,
         };
 
-        let mut added_tokens: Vec<(String, u32, bool)> = Vec::new();
+        let mut added_raw: Vec<AddedToken> = Vec::new();
+        let mut added_normalized: Vec<AddedToken> = Vec::new();
+        let mut added_token_ids = HashSet::new();
         let mut special_token_ids = HashSet::new();
         if let Some(arr) = root.get("added_tokens").and_then(Value::as_array) {
             for item in arr {
@@ -328,24 +431,65 @@ impl Tokenizer {
                 let Ok(id) = u32::try_from(id_u64) else {
                     continue;
                 };
-                let is_special = obj
+                let special = obj
                     .get("special")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let single_word = obj
+                    .get("single_word")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let lstrip = obj
+                    .get("lstrip")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let rstrip = obj
+                    .get("rstrip")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let normalized = obj
+                    .get("normalized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!special);
                 vocab.insert(content.to_owned(), id);
                 id_to_token.insert(id, content.to_owned());
-                if is_special {
+                added_token_ids.insert(id);
+                if special {
                     special_token_ids.insert(id);
                 }
-                added_tokens.push((content.to_owned(), id, is_special));
+                let entry = AddedToken {
+                    content: content.to_owned(),
+                    id,
+                    special,
+                    single_word,
+                    lstrip,
+                    rstrip,
+                };
+                if special || !normalized {
+                    added_raw.push(entry);
+                } else {
+                    added_normalized.push(entry);
+                }
             }
         }
-        // Sort longest-first so multi-character added tokens match greedily before shorter prefixes.
-        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        // Sort longest-first so multi-character added tokens match greedily before shorter prefixes;
+        // special tokens break ties before non-special tokens, then lowest id.
+        let sort_added = |list: &mut Vec<AddedToken>| {
+            list.sort_by(|a, b| {
+                b.content
+                    .len()
+                    .cmp(&a.content.len())
+                    .then_with(|| b.special.cmp(&a.special))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        };
+        sort_added(&mut added_raw);
+        sort_added(&mut added_normalized);
 
-        let lowercase = has_lowercase_normalizer(root.get("normalizer"));
-        let precompiled = parse_precompiled_normalizer(root.get("normalizer"))?;
-        let pre_tokenizer = parse_pre_tokenizer(root.get("pre_tokenizer"), kind);
+        let normalizer = parse_normalizer(root.get("normalizer"))?;
+        let pre_tokenizer = parse_pre_tokenizer(root.get("pre_tokenizer"), normalizer.as_ref(), kind)?;
+        let decoder_mode =
+            infer_decoder_mode(root.get("decoder"), &pre_tokenizer, normalizer.as_ref(), kind);
 
         let continuing_subword_prefix = model
             .get("continuing_subword_prefix")
@@ -426,16 +570,18 @@ impl Tokenizer {
 
         Ok(Self {
             kind,
+            normalizer,
             pre_tokenizer,
-            lowercase,
-            precompiled,
+            decoder_mode,
             vocab,
             id_to_token,
             bpe_sym_to_id,
             bpe_id_to_sym,
             bpe_merges,
             unigram,
-            added_tokens,
+            added_raw,
+            added_normalized,
+            added_token_ids,
             special_token_ids,
             special,
             continuing_subword_prefix,
@@ -473,16 +619,18 @@ impl Tokenizer {
         let (byte_encoder, byte_decoder) = build_gpt2_byte_tables();
         Self {
             kind: TokenizerKind::Whitespace,
-            pre_tokenizer: PreTokenizerMode::Whitespace,
-            lowercase: false,
-            precompiled: None,
+            normalizer: None,
+            pre_tokenizer: PreTokenizerStep::WhitespaceSplit,
+            decoder_mode: DecoderMode::Plain,
             vocab,
             id_to_token,
             bpe_sym_to_id: HashMap::new(),
             bpe_id_to_sym: Vec::new(),
             bpe_merges: HashMap::new(),
             unigram: None,
-            added_tokens: Vec::new(),
+            added_raw: Vec::new(),
+            added_normalized: Vec::new(),
+            added_token_ids: HashSet::new(),
             special_token_ids,
             special,
             continuing_subword_prefix: String::new(),
@@ -524,26 +672,65 @@ impl Tokenizer {
         self.encode_with_options(text, EncodeOptions::raw()).input_ids
     }
 
-    /// Encode text with explicit BOS/EOS, truncation, and padding options.
-    pub fn encode_with_options(&self, text: &str, opts: EncodeOptions) -> EncodedSequence {
+    /// Encode text into raw token IDs, optionally bypassing `added_tokens` / special-token
+    /// matching (`parse_special = false` treats special token strings as ordinary text).
+    pub fn encode_with_special_parsing(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut body = Vec::new();
-        for segment in split_added_tokens(text, &self.added_tokens) {
+        if parse_special {
+            self.encode_body(text, &mut body);
+        } else {
+            let normalized = self.normalize_text(text);
+            self.encode_text_segment(&normalized, &mut body);
+        }
+        body
+    }
+
+    /// Return the exact pre-tokenized pieces fed into the BPE / Unigram / WordPiece model for
+    /// a non-special text span (after normalization and the full `pre_tokenizer` pipeline).
+    pub fn pre_tokenize(&self, text: &str) -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let normalized = self.normalize_text(text);
+        self.pre_tokenizer.apply(
+            normalized,
+            &self.byte_encoder,
+            self.end_of_word_suffix.is_some(),
+        )
+    }
+
+    fn normalize_text(&self, raw: &str) -> String {
+        match &self.normalizer {
+            Some(norm) => norm.normalize(raw),
+            None => raw.to_owned(),
+        }
+    }
+
+    fn encode_body(&self, text: &str, body: &mut Vec<u32>) {
+        for segment in split_added_tokens(text, &self.added_raw) {
             match segment {
                 Segment::Added(id) => body.push(id),
                 Segment::Text(raw) => {
-                    let pre = match &self.precompiled {
-                        Some(norm) => norm.normalize(raw),
-                        None => raw.to_owned(),
-                    };
-                    let normalized = if self.lowercase {
-                        pre.to_lowercase()
+                    let normalized = self.normalize_text(raw);
+                    if self.added_normalized.is_empty() {
+                        self.encode_text_segment(&normalized, body);
                     } else {
-                        pre
-                    };
-                    self.encode_text_segment(&normalized, &mut body);
+                        for norm_seg in split_added_tokens(&normalized, &self.added_normalized) {
+                            match norm_seg {
+                                Segment::Added(id) => body.push(id),
+                                Segment::Text(sub) => self.encode_text_segment(sub, body),
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Encode text with explicit BOS/EOS, truncation, and padding options.
+    pub fn encode_with_options(&self, text: &str, opts: EncodeOptions) -> EncodedSequence {
+        let mut body = Vec::new();
+        self.encode_body(text, &mut body);
 
         let bos_id = if opts.add_bos {
             self.special.bos.as_ref().map(|(_, id)| *id)
@@ -629,21 +816,25 @@ impl Tokenizer {
 
     /// Decode token IDs back into a UTF-8 string.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String {
-        let mut raw_pieces = Vec::new();
+        let mut raw_pieces: Vec<(u32, &str)> = Vec::new();
         for &id in ids {
             if skip_special_tokens && self.special_token_ids.contains(&id) {
                 continue;
             }
             if let Some(tok) = self.id_to_token.get(&id) {
-                raw_pieces.push(tok.as_str());
+                raw_pieces.push((id, tok.as_str()));
             }
         }
 
         match self.kind {
-            TokenizerKind::ByteLevelBpe => match &self.pre_tokenizer {
-                PreTokenizerMode::ByteLevel { .. } => {
+            TokenizerKind::ByteLevelBpe => match self.decoder_mode {
+                DecoderMode::ByteLevel => {
                     let mut bytes = Vec::new();
-                    for piece in raw_pieces {
+                    for (id, piece) in raw_pieces {
+                        if self.added_token_ids.contains(&id) {
+                            bytes.extend_from_slice(piece.as_bytes());
+                            continue;
+                        }
                         if let Some(b) = parse_hex_byte_token(piece) {
                             bytes.push(b);
                             continue;
@@ -674,32 +865,41 @@ impl Tokenizer {
                         text.into_owned()
                     }
                 }
-                PreTokenizerMode::Metaspace { replacement, .. } => {
+                DecoderMode::Metaspace {
+                    replacement,
+                    strip_leading_space,
+                } => {
                     let mut bytes = Vec::new();
-                    for piece in raw_pieces {
-                        if let Some(b) = parse_hex_byte_token(piece) {
+                    for (id, piece) in raw_pieces {
+                        if self.added_token_ids.contains(&id) {
+                            bytes.extend_from_slice(piece.as_bytes());
+                        } else if let Some(b) = parse_hex_byte_token(piece) {
                             bytes.push(b);
                         } else {
-                            let replaced = piece.replace(*replacement, " ");
+                            let replaced = piece.replace(replacement, " ");
                             bytes.extend_from_slice(replaced.as_bytes());
                         }
                     }
-                    String::from_utf8_lossy(&bytes)
-                        .trim_start_matches(' ')
-                        .to_owned()
+                    let text = String::from_utf8_lossy(&bytes);
+                    if strip_leading_space {
+                        text.strip_prefix(' ').unwrap_or(&text).to_owned()
+                    } else {
+                        text.into_owned()
+                    }
                 }
-                PreTokenizerMode::Whitespace => {
-                    let joined = raw_pieces.concat();
+                DecoderMode::Plain => {
+                    let strs: Vec<&str> = raw_pieces.into_iter().map(|(_, s)| s).collect();
+                    let joined = strs.concat();
                     if let Some(ref suffix) = self.end_of_word_suffix {
                         joined.replace(suffix, " ").trim_end().to_owned()
                     } else {
-                        raw_pieces.join(" ")
+                        strs.join(" ")
                     }
                 }
             },
             TokenizerKind::WordPiece => {
                 let mut out = String::new();
-                for piece in raw_pieces {
+                for (_, piece) in raw_pieces {
                     if !self.continuing_subword_prefix.is_empty()
                         && let Some(rest) = piece.strip_prefix(&self.continuing_subword_prefix)
                     {
@@ -714,24 +914,36 @@ impl Tokenizer {
                 out
             }
             TokenizerKind::Unigram => {
-                let replacement = match &self.pre_tokenizer {
-                    PreTokenizerMode::Metaspace { replacement, .. } => *replacement,
-                    _ => '▁',
+                let (replacement, strip_leading_space) = match self.decoder_mode {
+                    DecoderMode::Metaspace {
+                        replacement,
+                        strip_leading_space,
+                    } => (replacement, strip_leading_space),
+                    _ => ('▁', true),
                 };
                 let mut bytes = Vec::new();
-                for piece in raw_pieces {
-                    if let Some(b) = parse_hex_byte_token(piece) {
+                for (id, piece) in raw_pieces {
+                    if self.added_token_ids.contains(&id) {
+                        bytes.extend_from_slice(piece.as_bytes());
+                    } else if let Some(b) = parse_hex_byte_token(piece) {
                         bytes.push(b);
                     } else {
                         let replaced = piece.replace(replacement, " ");
                         bytes.extend_from_slice(replaced.as_bytes());
                     }
                 }
-                String::from_utf8_lossy(&bytes)
-                    .trim_start_matches(' ')
-                    .to_owned()
+                let text = String::from_utf8_lossy(&bytes);
+                if strip_leading_space {
+                    text.strip_prefix(' ').unwrap_or(&text).to_owned()
+                } else {
+                    text.into_owned()
+                }
             }
-            TokenizerKind::Whitespace => raw_pieces.join(" "),
+            TokenizerKind::Whitespace => raw_pieces
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join(" "),
         }
     }
 
@@ -748,92 +960,19 @@ impl Tokenizer {
     }
 
     fn encode_bpe_segment(&self, text: &str, out: &mut Vec<u32>) {
-        match &self.pre_tokenizer {
-            PreTokenizerMode::ByteLevel { add_prefix_space } => {
-                if let Some(ref suffix) = self.end_of_word_suffix {
-                    // OpenAI CLIP / HuggingFace `CLIPTokenizer` pre-tokenizes with the exact CLIP
-                    // pattern (`<|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+`),
-                    // byte-encodes each pre-token, and appends `</w>` to each individual pre-token
-                    // so punctuation, single digits, contractions, and words are never glued together.
-                    for word in pretokenize_clip(text) {
-                        let encoded: String = word
-                            .as_bytes()
-                            .iter()
-                            .map(|&b| self.byte_encoder[b as usize])
-                            .collect();
-                        let mut symbols: Vec<String> =
-                            encoded.chars().map(|c| c.to_string()).collect();
-                        if let Some(last) = symbols.last_mut() {
-                            last.push_str(suffix);
-                        }
-                        self.apply_bpe_and_push(&symbols, out);
-                    }
-                    return;
-                }
-
-                let owned;
-                let slice = if *add_prefix_space && !text.starts_with(' ') {
-                    owned = format!(" {text}");
-                    owned.as_str()
-                } else {
-                    text
-                };
-                for chunk in pretokenize_gpt2(slice) {
-                    let encoded: String = chunk
-                        .as_bytes()
-                        .iter()
-                        .map(|&b| self.byte_encoder[b as usize])
-                        .collect();
-                    let symbols: Vec<String> = encoded.chars().map(|c| c.to_string()).collect();
-                    self.apply_bpe_and_push(&symbols, out);
-                }
+        let pieces = self.pre_tokenizer.apply(
+            text.to_owned(),
+            &self.byte_encoder,
+            self.end_of_word_suffix.is_some(),
+        );
+        for piece in pieces {
+            let mut symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
+            if let Some(ref suffix) = self.end_of_word_suffix
+                && let Some(last) = symbols.last_mut()
+            {
+                last.push_str(suffix);
             }
-            PreTokenizerMode::Metaspace {
-                replacement,
-                add_prefix_space,
-                whitespace_split,
-            } => {
-                if *whitespace_split {
-                    for word in text.split_whitespace() {
-                        let mut piece = String::with_capacity(word.len() + 4);
-                        if *add_prefix_space {
-                            piece.push(*replacement);
-                        }
-                        piece.push_str(word);
-                        let symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
-                        self.apply_bpe_and_push(&symbols, out);
-                    }
-                } else {
-                    let mut normalized = String::with_capacity(text.len() + 4);
-                    if *add_prefix_space && !text.starts_with(' ') {
-                        normalized.push(*replacement);
-                    }
-                    for ch in text.chars() {
-                        if ch == ' ' {
-                            normalized.push(*replacement);
-                        } else {
-                            normalized.push(ch);
-                        }
-                    }
-                    // Split on Metaspace replacement boundaries (matching HF `Metaspace(split=True)`)
-                    // so BPE runs per word rather than across the entire prompt as a single sequence.
-                    for piece in split_metaspace_pieces(&normalized, *replacement) {
-                        let symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
-                        self.apply_bpe_and_push(&symbols, out);
-                    }
-                }
-            }
-            PreTokenizerMode::Whitespace => {
-                for word in text.split_whitespace() {
-                    let mut symbols: Vec<String> = word.chars().map(|c| c.to_string()).collect();
-                    if let Some(ref suffix) = self.end_of_word_suffix
-                        && let Some(last) = symbols.last_mut()
-                    {
-                        last.push_str(suffix);
-                    }
-                    self.apply_bpe_and_push(&symbols, out);
-                }
-            }
+            self.apply_bpe_and_push(&symbols, out);
         }
     }
 
@@ -998,55 +1137,13 @@ impl Tokenizer {
             self.encode_whitespace_segment(text, out);
             return;
         };
-        match &self.pre_tokenizer {
-            PreTokenizerMode::Metaspace {
-                replacement,
-                add_prefix_space,
-                whitespace_split,
-            } => {
-                if *whitespace_split {
-                    for word in text.split_whitespace() {
-                        let mut piece = String::with_capacity(word.len() + 4);
-                        if *add_prefix_space {
-                            piece.push(*replacement);
-                        }
-                        piece.push_str(word);
-                        self.apply_unigram_viterbi(model, &piece, out);
-                    }
-                } else {
-                    let mut normalized = String::with_capacity(text.len() + 4);
-                    if *add_prefix_space && !text.starts_with(' ') {
-                        normalized.push(*replacement);
-                    }
-                    for ch in text.chars() {
-                        if ch == ' ' {
-                            normalized.push(*replacement);
-                        } else {
-                            normalized.push(ch);
-                        }
-                    }
-                    for piece in split_metaspace_pieces(&normalized, *replacement) {
-                        self.apply_unigram_viterbi(model, piece, out);
-                    }
-                }
-            }
-            PreTokenizerMode::Whitespace => {
-                for word in text.split_whitespace() {
-                    self.apply_unigram_viterbi(model, word, out);
-                }
-            }
-            PreTokenizerMode::ByteLevel { add_prefix_space } => {
-                let owned;
-                let slice = if *add_prefix_space && !text.starts_with(' ') {
-                    owned = format!(" {text}");
-                    owned.as_str()
-                } else {
-                    text
-                };
-                for chunk in pretokenize_gpt2(slice) {
-                    self.apply_unigram_viterbi(model, chunk, out);
-                }
-            }
+        let pieces = self.pre_tokenizer.apply(
+            text.to_owned(),
+            &self.byte_encoder,
+            self.end_of_word_suffix.is_some(),
+        );
+        for piece in pieces {
+            self.apply_unigram_viterbi(model, &piece, out);
         }
     }
 
@@ -1207,7 +1304,11 @@ enum Segment<'a> {
     Text(&'a str),
 }
 
-fn split_added_tokens<'a>(text: &'a str, added: &[(String, u32, bool)]) -> Vec<Segment<'a>> {
+fn is_added_word_char(ch: char) -> bool {
+    ch == '_' || is_unicode_letter(ch) || is_unicode_number(ch)
+}
+
+fn split_added_tokens<'a>(text: &'a str, added: &[AddedToken]) -> Vec<Segment<'a>> {
     if added.is_empty() || text.is_empty() {
         return if text.is_empty() {
             Vec::new()
@@ -1220,20 +1321,61 @@ fn split_added_tokens<'a>(text: &'a str, added: &[(String, u32, bool)]) -> Vec<S
     let mut text_start = 0usize;
     while cursor < text.len() {
         let rest = &text[cursor..];
-        let mut found = None;
-        for (tok, id, _) in added {
-            if !tok.is_empty() && rest.starts_with(tok.as_str()) {
-                found = Some((tok.len(), *id));
-                break;
+        let mut found: Option<&AddedToken> = None;
+        for tok in added {
+            if tok.content.is_empty() || !rest.starts_with(tok.content.as_str()) {
+                continue;
             }
+            if tok.single_word {
+                let left_is_word = text[..cursor]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_added_word_char);
+                let after = cursor + tok.content.len();
+                let right_is_word = text[after..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_added_word_char);
+                if left_is_word || right_is_word {
+                    continue;
+                }
+            }
+            found = Some(tok);
+            break;
         }
-        if let Some((len, id)) = found {
-            if cursor > text_start {
-                out.push(Segment::Text(&text[text_start..cursor]));
+        if let Some(tok) = found {
+            let mut match_start = cursor;
+            if tok.lstrip {
+                while match_start > text_start {
+                    let Some(prev) = text[text_start..match_start].chars().next_back() else {
+                        break;
+                    };
+                    if prev.is_whitespace() {
+                        match_start -= prev.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
             }
-            out.push(Segment::Added(id));
-            cursor += len;
-            text_start = cursor;
+            let mut match_end = cursor + tok.content.len();
+            if tok.rstrip {
+                while match_end < text.len() {
+                    let Some(next) = text[match_end..].chars().next() else {
+                        break;
+                    };
+                    if next.is_whitespace() {
+                        match_end += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if match_start > text_start {
+                out.push(Segment::Text(&text[text_start..match_start]));
+            }
+            out.push(Segment::Added(tok.id));
+            cursor = match_end;
+            text_start = match_end;
         } else {
             let ch_len = rest.chars().next().map_or(1, char::len_utf8);
             cursor += ch_len;
@@ -1272,142 +1414,566 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
     (enc, dec)
 }
 
-/// Zero-regex GPT-2 / Qwen pre-tokenizer chunking:
-/// - English contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`)
-/// - Optional leading single space + run of letters
-/// - Optional leading single space + run of digits
-/// - Optional leading single space + run of punctuation/symbols
-/// - Whitespace runs (preserving trailing space to attach to the next word when possible)
-fn pretokenize_gpt2(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let len = text.len();
-
-    while i < len {
-        let rest = &text[i..];
-
-        // 1. Common contractions ('s, 't, 're, 've, 'm, 'll, 'd).
-        if let Some(clen) = match_contraction(rest) {
-            out.push(&text[i..i + clen]);
-            i += clen;
-            continue;
+impl NormalizerStep {
+    fn normalize(&self, input: &str) -> String {
+        match self {
+            Self::Lowercase => input.to_lowercase(),
+            Self::BertNormalizer { lowercase } => {
+                if *lowercase {
+                    input.to_lowercase()
+                } else {
+                    input.to_owned()
+                }
+            }
+            Self::Precompiled(norm) => norm.normalize(input),
+            Self::ReplaceString { pattern, content } => {
+                if pattern.is_empty() {
+                    input.to_owned()
+                } else {
+                    input.replace(pattern.as_str(), content.as_str())
+                }
+            }
+            Self::ReplaceRegex { regex, content } => {
+                let spans = regex.find_all_spans(input);
+                if spans.is_empty() {
+                    return input.to_owned();
+                }
+                let mut out = String::with_capacity(input.len());
+                let mut cursor = 0usize;
+                for (start, end) in spans {
+                    out.push_str(&input[cursor..start]);
+                    out.push_str(content);
+                    cursor = end;
+                }
+                out.push_str(&input[cursor..]);
+                out
+            }
+            Self::Prepend(prefix) => {
+                if input.is_empty() {
+                    String::new()
+                } else {
+                    let mut out = String::with_capacity(prefix.len() + input.len());
+                    out.push_str(prefix);
+                    out.push_str(input);
+                    out
+                }
+            }
+            Self::Strip {
+                strip_left,
+                strip_right,
+            } => {
+                let s = if *strip_left { input.trim_start() } else { input };
+                let s = if *strip_right { s.trim_end() } else { s };
+                s.to_owned()
+            }
+            Self::Nfc => nfc_normalize_common(input),
+            Self::Sequence(steps) => {
+                let mut cur = input.to_owned();
+                for step in steps {
+                    cur = step.normalize(&cur);
+                }
+                cur
+            }
         }
+    }
 
-        let mut chars = rest.char_indices();
-        let Some((_, first)) = chars.next() else {
-            break;
-        };
+    fn contains_metaspace_replace(&self) -> Option<(char, bool)> {
+        match self {
+            Self::ReplaceString { pattern, content } if pattern == " " => {
+                content.chars().next().map(|ch| (ch, false))
+            }
+            Self::Prepend(prefix) if prefix == "▁" => Some(('▁', true)),
+            Self::Sequence(steps) => {
+                let mut replacement = None;
+                let mut prepended = false;
+                for step in steps {
+                    if let Some((ch, prep)) = step.contains_metaspace_replace() {
+                        replacement = Some(ch);
+                        prepended |= prep;
+                    }
+                }
+                replacement.map(|ch| (ch, prepended))
+            }
+            _ => None,
+        }
+    }
+}
 
-        // 2. Optional single leading space attached to letters / numbers / punctuation.
-        if first == ' '
-            && let Some((next_off, second)) = chars.next()
-            && !second.is_whitespace()
+/// Fast-path NFC composition for ASCII (zero-cost) and common Latin canonical combining sequences
+/// (e.g. `e\u{0301}` -> `é`, `a\u{0308}` -> `ä`, `n\u{0303}` -> `ñ`, `c\u{0327}` -> `ç`).
+fn nfc_normalize_common(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(base) = chars.next() {
+        if let Some(&comb) = chars.peek()
+            && let Some(composed) = compose_latin_pair(base, comb)
         {
-            let mut end = next_off + second.len_utf8();
-            if second.is_alphabetic() {
-                for (off, ch) in chars {
-                    if ch.is_alphabetic() {
-                        end = off + ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-            } else if second.is_numeric() {
-                for (off, ch) in chars {
-                    if ch.is_numeric() {
-                        end = off + ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                for (off, ch) in chars {
-                    if !ch.is_whitespace() && !ch.is_alphanumeric() {
-                        end = off + ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            out.push(&text[i..i + end]);
-            i += end;
+            chars.next();
+            out.push(composed);
             continue;
         }
+        out.push(base);
+    }
+    out
+}
 
-        // 3. Letters / digits / punctuation without leading space.
-        if first.is_alphabetic() {
-            let mut end = first.len_utf8();
-            for (off, ch) in chars {
-                if ch.is_alphabetic() {
-                    end = off + ch.len_utf8();
-                } else {
-                    break;
+fn compose_latin_pair(base: char, comb: char) -> Option<char> {
+    match (base, comb) {
+        ('A', '\u{0300}') => Some('À'),
+        ('A', '\u{0301}') => Some('Á'),
+        ('A', '\u{0302}') => Some('Â'),
+        ('A', '\u{0303}') => Some('Ã'),
+        ('A', '\u{0308}') => Some('Ä'),
+        ('A', '\u{030A}') => Some('Å'),
+        ('C', '\u{0327}') => Some('Ç'),
+        ('E', '\u{0300}') => Some('È'),
+        ('E', '\u{0301}') => Some('É'),
+        ('E', '\u{0302}') => Some('Ê'),
+        ('E', '\u{0308}') => Some('Ë'),
+        ('I', '\u{0300}') => Some('Ì'),
+        ('I', '\u{0301}') => Some('Í'),
+        ('I', '\u{0302}') => Some('Î'),
+        ('I', '\u{0308}') => Some('Ï'),
+        ('N', '\u{0303}') => Some('Ñ'),
+        ('O', '\u{0300}') => Some('Ò'),
+        ('O', '\u{0301}') => Some('Ó'),
+        ('O', '\u{0302}') => Some('Ô'),
+        ('O', '\u{0303}') => Some('Õ'),
+        ('O', '\u{0308}') => Some('Ö'),
+        ('U', '\u{0300}') => Some('Ù'),
+        ('U', '\u{0301}') => Some('Ú'),
+        ('U', '\u{0302}') => Some('Û'),
+        ('U', '\u{0308}') => Some('Ü'),
+        ('Y', '\u{0301}') => Some('Ý'),
+        ('a', '\u{0300}') => Some('à'),
+        ('a', '\u{0301}') => Some('á'),
+        ('a', '\u{0302}') => Some('â'),
+        ('a', '\u{0303}') => Some('ã'),
+        ('a', '\u{0308}') => Some('ä'),
+        ('a', '\u{030A}') => Some('å'),
+        ('c', '\u{0327}') => Some('ç'),
+        ('e', '\u{0300}') => Some('è'),
+        ('e', '\u{0301}') => Some('é'),
+        ('e', '\u{0302}') => Some('ê'),
+        ('e', '\u{0308}') => Some('ë'),
+        ('i', '\u{0300}') => Some('ì'),
+        ('i', '\u{0301}') => Some('í'),
+        ('i', '\u{0302}') => Some('î'),
+        ('i', '\u{0308}') => Some('ï'),
+        ('n', '\u{0303}') => Some('ñ'),
+        ('o', '\u{0300}') => Some('ò'),
+        ('o', '\u{0301}') => Some('ó'),
+        ('o', '\u{0302}') => Some('ô'),
+        ('o', '\u{0303}') => Some('õ'),
+        ('o', '\u{0308}') => Some('ö'),
+        ('u', '\u{0300}') => Some('ù'),
+        ('u', '\u{0301}') => Some('ú'),
+        ('u', '\u{0302}') => Some('û'),
+        ('u', '\u{0308}') => Some('ü'),
+        ('y', '\u{0301}') => Some('ý'),
+        ('y', '\u{0308}') => Some('ÿ'),
+        _ => None,
+    }
+}
+
+impl PreTokenizerStep {
+    fn apply(
+        &self,
+        input: String,
+        byte_encoder: &[char; 256],
+        has_eow_suffix: bool,
+    ) -> Vec<String> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let mut pieces = vec![input];
+        let mut saw_split = false;
+        self.apply_in_place(&mut pieces, byte_encoder, has_eow_suffix, &mut saw_split);
+        pieces
+    }
+
+    fn apply_in_place(
+        &self,
+        pieces: &mut Vec<String>,
+        byte_encoder: &[char; 256],
+        has_eow_suffix: bool,
+        saw_split: &mut bool,
+    ) {
+        if pieces.is_empty() {
+            return;
+        }
+        match self {
+            Self::Identity => {}
+            Self::Split {
+                pattern,
+                behavior,
+                invert,
+            } => {
+                *saw_split = true;
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    split_piece_with_behavior(&piece, pattern, *behavior, *invert, &mut next);
                 }
+                *pieces = next;
             }
-            out.push(&text[i..i + end]);
-            i += end;
-        } else if first.is_numeric() {
-            let mut end = first.len_utf8();
-            for (off, ch) in chars {
-                if ch.is_numeric() {
-                    end = off + ch.len_utf8();
-                } else {
-                    break;
+            Self::ByteLevel {
+                add_prefix_space,
+                use_regex,
+                gpt2_regex,
+            } => {
+                if *add_prefix_space
+                    && let Some(first) = pieces.first_mut()
+                    && !first.starts_with(' ')
+                {
+                    first.insert(0, ' ');
                 }
-            }
-            out.push(&text[i..i + end]);
-            i += end;
-        } else if !first.is_whitespace() {
-            let mut end = first.len_utf8();
-            for (off, ch) in chars {
-                if !ch.is_whitespace() && !ch.is_alphanumeric() {
-                    end = off + ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            out.push(&text[i..i + end]);
-            i += end;
-        } else {
-            // 4. Whitespace run (keep final single space separate if followed by non-whitespace).
-            let mut end = first.len_utf8();
-            let mut last_space_start = None;
-            for (off, ch) in chars {
-                if ch.is_whitespace() {
-                    if ch == ' ' {
-                        last_space_start = Some(off);
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    if *use_regex {
+                        if has_eow_suffix && !*saw_split {
+                            for chunk in pretokenize_clip(&piece) {
+                                next.push(byte_encode_str(chunk, byte_encoder));
+                            }
+                        } else if let Some(re) = gpt2_regex {
+                            for (start, end) in re.find_all_spans(&piece) {
+                                next.push(byte_encode_str(&piece[start..end], byte_encoder));
+                            }
+                        } else {
+                            next.push(byte_encode_str(&piece, byte_encoder));
+                        }
                     } else {
-                        last_space_start = None;
+                        next.push(byte_encode_str(&piece, byte_encoder));
                     }
-                    end = off + ch.len_utf8();
-                } else {
-                    if let Some(sp) = last_space_start
-                        && sp > 0
-                        && bytes[i + sp] == b' '
-                    {
-                        end = sp;
+                }
+                *pieces = next;
+            }
+            Self::Metaspace {
+                replacement,
+                prepend_scheme,
+                split,
+            } => {
+                let mut next = Vec::with_capacity(pieces.len());
+                for (idx, piece) in pieces.drain(..).enumerate() {
+                    if piece.is_empty() {
+                        continue;
                     }
-                    break;
+                    let mut normalized = String::with_capacity(piece.len() + 4);
+                    for ch in piece.chars() {
+                        if ch == ' ' {
+                            normalized.push(*replacement);
+                        } else {
+                            normalized.push(ch);
+                        }
+                    }
+                    let should_prepend = match prepend_scheme {
+                        PrependScheme::Always => true,
+                        PrependScheme::First => idx == 0,
+                        PrependScheme::Never => false,
+                    };
+                    if should_prepend && !normalized.starts_with(*replacement) {
+                        normalized.insert(0, *replacement);
+                    }
+                    if *split {
+                        for sub in split_metaspace_pieces(&normalized, *replacement) {
+                            next.push(sub.to_owned());
+                        }
+                    } else {
+                        next.push(normalized);
+                    }
+                }
+                *pieces = next;
+            }
+            Self::Digits { individual_digits } => {
+                *saw_split = true;
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    split_digits_piece(&piece, *individual_digits, &mut next);
+                }
+                *pieces = next;
+            }
+            Self::WhitespaceSplit => {
+                *saw_split = true;
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    for word in piece.split_whitespace() {
+                        next.push(word.to_owned());
+                    }
+                }
+                *pieces = next;
+            }
+            Self::Whitespace => {
+                *saw_split = true;
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    split_whitespace_regex(&piece, &mut next);
+                }
+                *pieces = next;
+            }
+            Self::BertPreTokenizer => {
+                *saw_split = true;
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    for tok in split_whitespace_and_punct(&piece) {
+                        next.push(tok.to_owned());
+                    }
+                }
+                *pieces = next;
+            }
+            Self::Punctuation { behavior } => {
+                *saw_split = true;
+                let mut next = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    split_punctuation_piece(&piece, *behavior, &mut next);
+                }
+                *pieces = next;
+            }
+            Self::Sequence(steps) => {
+                for step in steps {
+                    step.apply_in_place(pieces, byte_encoder, has_eow_suffix, saw_split);
                 }
             }
-            out.push(&text[i..i + end]);
-            i += end;
+        }
+    }
+
+    fn contains_byte_level(&self) -> bool {
+        match self {
+            Self::ByteLevel { .. } => true,
+            Self::Sequence(steps) => steps.iter().any(Self::contains_byte_level),
+            _ => false,
+        }
+    }
+
+    fn find_metaspace(&self) -> Option<(char, bool)> {
+        match self {
+            Self::Metaspace {
+                replacement,
+                prepend_scheme,
+                ..
+            } => Some((*replacement, *prepend_scheme != PrependScheme::Never)),
+            Self::Sequence(steps) => steps.iter().find_map(Self::find_metaspace),
+            _ => None,
+        }
+    }
+}
+
+fn byte_encode_str(chunk: &str, byte_encoder: &[char; 256]) -> String {
+    chunk
+        .as_bytes()
+        .iter()
+        .map(|&b| byte_encoder[b as usize])
+        .collect()
+}
+
+fn find_string_matches(text: &str, pat: &str) -> Vec<((usize, usize), bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if pat.is_empty() {
+        return vec![((0, text.len()), false)];
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        if let Some(rel) = text[cursor..].find(pat) {
+            let start = cursor + rel;
+            let end = start + pat.len();
+            if start > cursor {
+                out.push(((cursor, start), false));
+            }
+            out.push(((start, end), true));
+            cursor = end;
+        } else {
+            out.push(((cursor, text.len()), false));
+            break;
         }
     }
     out
 }
 
-fn match_contraction(s: &str) -> Option<usize> {
-    const CONTRACTIONS: &[&str] = &[
-        "'re", "'ve", "'ll", "'RE", "'VE", "'LL", "'s", "'t", "'m", "'d", "'S", "'T", "'M", "'D",
-    ];
-    for &c in CONTRACTIONS {
-        if s.starts_with(c) {
-            return Some(c.len());
+fn apply_split_behavior(
+    text: &str,
+    mut parts: Vec<((usize, usize), bool)>,
+    behavior: SplitBehavior,
+    invert: bool,
+    out: &mut Vec<String>,
+) {
+    if invert {
+        for (_, is_match) in &mut parts {
+            *is_match = !*is_match;
         }
     }
-    None
+    match behavior {
+        SplitBehavior::Removed => {
+            for ((start, end), is_match) in parts {
+                if !is_match && end > start {
+                    out.push(text[start..end].to_owned());
+                }
+            }
+        }
+        SplitBehavior::Isolated => {
+            for ((start, end), _) in parts {
+                if end > start {
+                    out.push(text[start..end].to_owned());
+                }
+            }
+        }
+        SplitBehavior::MergedWithPrevious => {
+            let mut merged: Vec<((usize, usize), bool)> = Vec::with_capacity(parts.len());
+            for (range, is_match) in parts {
+                if is_match
+                    && let Some(last) = merged.last_mut()
+                    && !last.1
+                {
+                    last.0.1 = range.1;
+                    last.1 = true;
+                } else {
+                    merged.push((range, is_match));
+                }
+            }
+            for ((start, end), _) in merged {
+                if end > start {
+                    out.push(text[start..end].to_owned());
+                }
+            }
+        }
+        SplitBehavior::MergedWithNext => {
+            let mut merged: Vec<((usize, usize), bool)> = Vec::with_capacity(parts.len());
+            for (range, is_match) in parts {
+                if !is_match
+                    && let Some(last) = merged.last_mut()
+                    && last.1
+                {
+                    last.0.1 = range.1;
+                    last.1 = false;
+                } else {
+                    merged.push((range, is_match));
+                }
+            }
+            for ((start, end), _) in merged {
+                if end > start {
+                    out.push(text[start..end].to_owned());
+                }
+            }
+        }
+        SplitBehavior::Contiguous => {
+            let mut merged: Vec<((usize, usize), bool)> = Vec::with_capacity(parts.len());
+            for (range, is_match) in parts {
+                if let Some(last) = merged.last_mut()
+                    && last.1 == is_match
+                {
+                    last.0.1 = range.1;
+                } else {
+                    merged.push((range, is_match));
+                }
+            }
+            for ((start, end), _) in merged {
+                if end > start {
+                    out.push(text[start..end].to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn split_piece_with_behavior(
+    piece: &str,
+    pattern: &SplitPattern,
+    behavior: SplitBehavior,
+    invert: bool,
+    out: &mut Vec<String>,
+) {
+    if piece.is_empty() {
+        return;
+    }
+    let parts = match pattern {
+        SplitPattern::String(lit) => find_string_matches(piece, lit),
+        SplitPattern::Regex(re) => re.find_matches(piece),
+    };
+    apply_split_behavior(piece, parts, behavior, invert, out);
+}
+
+fn split_digits_piece(piece: &str, individual_digits: bool, out: &mut Vec<String>) {
+    if piece.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    let mut cur_is_digit: Option<bool> = None;
+    for (idx, ch) in piece.char_indices() {
+        let is_d = is_unicode_number(ch);
+        if is_d && individual_digits {
+            if idx > start {
+                out.push(piece[start..idx].to_owned());
+            }
+            let end = idx + ch.len_utf8();
+            out.push(piece[idx..end].to_owned());
+            start = end;
+            cur_is_digit = None;
+            continue;
+        }
+        match cur_is_digit {
+            None => cur_is_digit = Some(is_d),
+            Some(prev) if prev != is_d => {
+                if idx > start {
+                    out.push(piece[start..idx].to_owned());
+                }
+                start = idx;
+                cur_is_digit = Some(is_d);
+            }
+            Some(_) => {}
+        }
+    }
+    if start < piece.len() {
+        out.push(piece[start..].to_owned());
+    }
+}
+
+fn split_whitespace_regex(piece: &str, out: &mut Vec<String>) {
+    let mut start: Option<(usize, bool)> = None;
+    for (idx, ch) in piece.char_indices() {
+        if ch.is_whitespace() {
+            if let Some((s, _)) = start.take() {
+                out.push(piece[s..idx].to_owned());
+            }
+            continue;
+        }
+        let is_w = is_added_word_char(ch);
+        match start {
+            None => start = Some((idx, is_w)),
+            Some((s, prev_w)) if prev_w != is_w => {
+                out.push(piece[s..idx].to_owned());
+                start = Some((idx, is_w));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((s, _)) = start {
+        out.push(piece[s..].to_owned());
+    }
+}
+
+fn split_punctuation_piece(piece: &str, behavior: SplitBehavior, out: &mut Vec<String>) {
+    if piece.is_empty() {
+        return;
+    }
+    let mut parts = Vec::new();
+    let mut text_start = 0usize;
+    for (idx, ch) in piece.char_indices() {
+        if is_unicode_punct(ch) {
+            if idx > text_start {
+                parts.push(((text_start, idx), false));
+            }
+            let end = idx + ch.len_utf8();
+            parts.push(((idx, end), true));
+            text_start = end;
+        }
+    }
+    if text_start < piece.len() {
+        parts.push(((text_start, piece.len()), false));
+    }
+    apply_split_behavior(piece, parts, behavior, false, out);
 }
 
 /// Case-insensitive English contraction matcher for OpenAI CLIP (`re.IGNORECASE`):
@@ -1554,106 +2120,349 @@ fn parse_hex_byte_token(tok: &str) -> Option<u8> {
     u8::from_str_radix(hex, 16).ok()
 }
 
-fn has_lowercase_normalizer(val: Option<&Value>) -> bool {
-    let Some(v) = val else {
-        return false;
+fn parse_normalizer(val: Option<&Value>) -> Result<Option<NormalizerStep>> {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return Ok(None);
     };
-    let Some(obj) = v.as_object() else {
-        return false;
+    let Some(ty) = obj.get("type").and_then(Value::as_str) else {
+        return Ok(None);
     };
-    match obj.get("type").and_then(Value::as_str) {
-        Some("Lowercase") => true,
-        Some("BertNormalizer") => obj
-            .get("lowercase")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        Some("Sequence") => obj
-            .get("normalizers")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(|child| has_lowercase_normalizer(Some(child)))),
-        _ => false,
+    match ty {
+        "Lowercase" => Ok(Some(NormalizerStep::Lowercase)),
+        "BertNormalizer" => Ok(Some(NormalizerStep::BertNormalizer {
+            lowercase: obj
+                .get("lowercase")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })),
+        "Precompiled" => {
+            if let Some(b64) = obj.get("precompiled_charsmap").and_then(Value::as_str)
+                && !b64.is_empty()
+            {
+                Ok(Some(NormalizerStep::Precompiled(
+                    PrecompiledNormalizer::from_base64(b64)?,
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+        "Replace" => {
+            let content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if let Some(pat) = obj.get("pattern").and_then(Value::as_object) {
+                if let Some(lit) = pat.get("String").and_then(Value::as_str) {
+                    return Ok(Some(NormalizerStep::ReplaceString {
+                        pattern: lit.to_owned(),
+                        content,
+                    }));
+                }
+                if let Some(re_str) = pat.get("Regex").and_then(Value::as_str) {
+                    return Ok(Some(NormalizerStep::ReplaceRegex {
+                        regex: TokenizerRegex::compile(re_str)?,
+                        content,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+        "Prepend" => {
+            let prepend = obj
+                .get("prepend")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if prepend.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(NormalizerStep::Prepend(prepend)))
+            }
+        }
+        "Strip" => Ok(Some(NormalizerStep::Strip {
+            strip_left: obj
+                .get("strip_left")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            strip_right: obj
+                .get("strip_right")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })),
+        "NFC" | "NFKC" => Ok(Some(NormalizerStep::Nfc)),
+        "Sequence" => {
+            let mut steps = Vec::new();
+            if let Some(arr) = obj.get("normalizers").and_then(Value::as_array) {
+                for child in arr {
+                    if let Some(step) = parse_normalizer(Some(child))? {
+                        steps.push(step);
+                    }
+                }
+            }
+            match steps.len() {
+                0 => Ok(None),
+                1 => Ok(steps.pop()),
+                _ => Ok(Some(NormalizerStep::Sequence(steps))),
+            }
+        }
+        _ => Ok(None),
     }
 }
 
-fn parse_pre_tokenizer(val: Option<&Value>, kind: TokenizerKind) -> PreTokenizerMode {
-    if let Some(found) = inspect_pre_tokenizer(val) {
-        return found;
+fn parse_split_behavior(val: Option<&str>) -> Result<SplitBehavior> {
+    match val.unwrap_or("Isolated") {
+        "Removed" => Ok(SplitBehavior::Removed),
+        "Isolated" => Ok(SplitBehavior::Isolated),
+        "MergedWithPrevious" => Ok(SplitBehavior::MergedWithPrevious),
+        "MergedWithNext" => Ok(SplitBehavior::MergedWithNext),
+        "Contiguous" => Ok(SplitBehavior::Contiguous),
+        other => Err(Error::Config(format!(
+            "unsupported Split pre-tokenizer behavior {other:?}"
+        ))),
+    }
+}
+
+fn parse_split_pattern(val: Option<&Value>) -> Result<SplitPattern> {
+    let obj = val.and_then(Value::as_object).ok_or_else(|| {
+        Error::Config("Split pre-tokenizer missing `pattern` object".into())
+    })?;
+    if let Some(lit) = obj.get("String").and_then(Value::as_str) {
+        return Ok(SplitPattern::String(lit.to_owned()));
+    }
+    if let Some(re_str) = obj.get("Regex").and_then(Value::as_str) {
+        return Ok(SplitPattern::Regex(TokenizerRegex::compile(re_str)?));
+    }
+    Err(Error::Config(
+        "Split pre-tokenizer `pattern` must contain `String` or `Regex`".into(),
+    ))
+}
+
+fn parse_pre_tokenizer(
+    val: Option<&Value>,
+    normalizer: Option<&NormalizerStep>,
+    kind: TokenizerKind,
+) -> Result<PreTokenizerStep> {
+    if let Some(step) = parse_pre_tokenizer_step(val)? {
+        return Ok(step);
     }
     match kind {
-        TokenizerKind::ByteLevelBpe => PreTokenizerMode::ByteLevel {
-            add_prefix_space: false,
-        },
-        TokenizerKind::Unigram => PreTokenizerMode::Metaspace {
+        TokenizerKind::ByteLevelBpe => {
+            if normalizer.and_then(NormalizerStep::contains_metaspace_replace).is_some() {
+                Ok(PreTokenizerStep::Identity)
+            } else {
+                Ok(PreTokenizerStep::ByteLevel {
+                    add_prefix_space: false,
+                    use_regex: true,
+                    gpt2_regex: Some(TokenizerRegex::compile(GPT2_BYTE_LEVEL_REGEX)?),
+                })
+            }
+        }
+        TokenizerKind::Unigram => Ok(PreTokenizerStep::Metaspace {
             replacement: '▁',
-            add_prefix_space: true,
-            whitespace_split: false,
-        },
-        TokenizerKind::WordPiece | TokenizerKind::Whitespace => PreTokenizerMode::Whitespace,
+            prepend_scheme: PrependScheme::Always,
+            split: true,
+        }),
+        TokenizerKind::WordPiece => Ok(PreTokenizerStep::BertPreTokenizer),
+        TokenizerKind::Whitespace => Ok(PreTokenizerStep::WhitespaceSplit),
     }
 }
 
-fn inspect_pre_tokenizer(val: Option<&Value>) -> Option<PreTokenizerMode> {
-    let obj = val?.as_object()?;
-    match obj.get("type").and_then(Value::as_str)? {
-        "ByteLevel" => Some(PreTokenizerMode::ByteLevel {
-            add_prefix_space: obj
+fn parse_pre_tokenizer_step(val: Option<&Value>) -> Result<Option<PreTokenizerStep>> {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(ty) = obj.get("type").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    match ty {
+        "Split" => {
+            let pattern = parse_split_pattern(obj.get("pattern"))?;
+            let behavior = parse_split_behavior(obj.get("behavior").and_then(Value::as_str))?;
+            let invert = obj.get("invert").and_then(Value::as_bool).unwrap_or(false);
+            Ok(Some(PreTokenizerStep::Split {
+                pattern,
+                behavior,
+                invert,
+            }))
+        }
+        "ByteLevel" => {
+            let add_prefix_space = obj
                 .get("add_prefix_space")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }),
+                .unwrap_or(false);
+            let use_regex = obj
+                .get("use_regex")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let gpt2_regex = if use_regex {
+                Some(TokenizerRegex::compile(GPT2_BYTE_LEVEL_REGEX)?)
+            } else {
+                None
+            };
+            Ok(Some(PreTokenizerStep::ByteLevel {
+                add_prefix_space,
+                use_regex,
+                gpt2_regex,
+            }))
+        }
         "Metaspace" => {
             let replacement = obj
                 .get("replacement")
                 .and_then(Value::as_str)
                 .and_then(|s| s.chars().next())
                 .unwrap_or('▁');
-            let add_prefix_space = obj
-                .get("add_prefix_space")
-                .and_then(Value::as_bool)
-                .or_else(|| {
-                    obj.get("prepend_scheme")
-                        .and_then(Value::as_str)
-                        .map(|s| s != "never")
-                })
-                .unwrap_or(true);
-            Some(PreTokenizerMode::Metaspace {
+            let prepend_scheme = match obj.get("prepend_scheme").and_then(Value::as_str) {
+                Some("always") => PrependScheme::Always,
+                Some("first") => PrependScheme::First,
+                Some("never") => PrependScheme::Never,
+                _ => match obj.get("add_prefix_space").and_then(Value::as_bool) {
+                    Some(true) | None => PrependScheme::Always,
+                    Some(false) => PrependScheme::Never,
+                },
+            };
+            let split = obj.get("split").and_then(Value::as_bool).unwrap_or(true);
+            Ok(Some(PreTokenizerStep::Metaspace {
                 replacement,
-                add_prefix_space,
-                whitespace_split: false,
-            })
+                prepend_scheme,
+                split,
+            }))
         }
-        "Whitespace" | "WhitespaceSplit" | "BertPreTokenizer" => Some(PreTokenizerMode::Whitespace),
+        "Digits" => Ok(Some(PreTokenizerStep::Digits {
+            individual_digits: obj
+                .get("individual_digits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })),
+        "Whitespace" => Ok(Some(PreTokenizerStep::Whitespace)),
+        "WhitespaceSplit" => Ok(Some(PreTokenizerStep::WhitespaceSplit)),
+        "BertPreTokenizer" => Ok(Some(PreTokenizerStep::BertPreTokenizer)),
+        "Punctuation" => {
+            let behavior = parse_split_behavior(obj.get("behavior").and_then(Value::as_str))?;
+            Ok(Some(PreTokenizerStep::Punctuation { behavior }))
+        }
         "Sequence" => {
-            let arr = obj.get("pretokenizers").and_then(Value::as_array)?;
-            let mut saw_whitespace_split = false;
-            // Prefer ByteLevel / Metaspace if present anywhere in the pre-tokenizer sequence,
-            // preserving preceding `WhitespaceSplit` (standard HF T5 Unigram layout).
+            let Some(arr) = obj.get("pretokenizers").and_then(Value::as_array) else {
+                return Ok(None);
+            };
+            let mut steps = Vec::with_capacity(arr.len());
             for child in arr {
-                match inspect_pre_tokenizer(Some(child)) {
-                    Some(PreTokenizerMode::Whitespace) => {
-                        saw_whitespace_split = true;
-                    }
-                    Some(PreTokenizerMode::Metaspace {
-                        replacement,
-                        add_prefix_space,
-                        whitespace_split,
-                    }) => {
-                        return Some(PreTokenizerMode::Metaspace {
-                            replacement,
-                            add_prefix_space,
-                            whitespace_split: whitespace_split || saw_whitespace_split,
-                        });
-                    }
-                    Some(mode @ PreTokenizerMode::ByteLevel { .. }) => {
-                        return Some(mode);
-                    }
-                    None => {}
+                if let Some(step) = parse_pre_tokenizer_step(Some(child))? {
+                    steps.push(step);
                 }
             }
-            if saw_whitespace_split {
-                return Some(PreTokenizerMode::Whitespace);
+            match steps.len() {
+                0 => Ok(None),
+                1 => Ok(steps.pop()),
+                _ => Ok(Some(PreTokenizerStep::Sequence(steps))),
             }
-            None
+        }
+        _ => Ok(None),
+    }
+}
+
+fn infer_decoder_mode(
+    decoder_val: Option<&Value>,
+    pre_tokenizer: &PreTokenizerStep,
+    normalizer: Option<&NormalizerStep>,
+    kind: TokenizerKind,
+) -> DecoderMode {
+    if let Some(mode) = inspect_decoder(decoder_val) {
+        return mode;
+    }
+    if pre_tokenizer.contains_byte_level() {
+        return DecoderMode::ByteLevel;
+    }
+    if let Some((replacement, strip_leading_space)) = pre_tokenizer.find_metaspace() {
+        return DecoderMode::Metaspace {
+            replacement,
+            strip_leading_space,
+        };
+    }
+    if let Some((replacement, strip_leading_space)) =
+        normalizer.and_then(NormalizerStep::contains_metaspace_replace)
+    {
+        return DecoderMode::Metaspace {
+            replacement,
+            strip_leading_space,
+        };
+    }
+    if kind == TokenizerKind::Unigram {
+        return DecoderMode::Metaspace {
+            replacement: '▁',
+            strip_leading_space: true,
+        };
+    }
+    DecoderMode::Plain
+}
+
+fn inspect_decoder(val: Option<&Value>) -> Option<DecoderMode> {
+    let obj = val?.as_object()?;
+    match obj.get("type").and_then(Value::as_str)? {
+        "ByteLevel" => Some(DecoderMode::ByteLevel),
+        "Metaspace" => {
+            let replacement = obj
+                .get("replacement")
+                .and_then(Value::as_str)
+                .and_then(|s| s.chars().next())
+                .unwrap_or('▁');
+            let strip_leading_space = match obj.get("prepend_scheme").and_then(Value::as_str) {
+                Some("never") => false,
+                Some(_) => true,
+                None => obj
+                    .get("add_prefix_space")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            Some(DecoderMode::Metaspace {
+                replacement,
+                strip_leading_space,
+            })
+        }
+        "Replace" => {
+            let pat = obj
+                .get("pattern")
+                .and_then(|p| p.get("String"))
+                .and_then(Value::as_str)?;
+            let content = obj.get("content").and_then(Value::as_str)?;
+            if content == " " {
+                pat.chars().next().map(|replacement| DecoderMode::Metaspace {
+                    replacement,
+                    strip_leading_space: false,
+                })
+            } else {
+                None
+            }
+        }
+        "Sequence" => {
+            let arr = obj.get("decoders").and_then(Value::as_array)?;
+            let mut mode = None;
+            let mut strip_first = false;
+            for child in arr {
+                if let Some(cobj) = child.as_object()
+                    && cobj.get("type").and_then(Value::as_str) == Some("Strip")
+                    && cobj
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s == " ")
+                    && cobj.get("start").and_then(Value::as_u64).unwrap_or(0) > 0
+                {
+                    strip_first = true;
+                }
+                if let Some(m) = inspect_decoder(Some(child)) {
+                    mode = Some(m);
+                }
+            }
+            match mode {
+                Some(DecoderMode::Metaspace {
+                    replacement,
+                    strip_leading_space,
+                }) => Some(DecoderMode::Metaspace {
+                    replacement,
+                    strip_leading_space: strip_leading_space || strip_first,
+                }),
+                other => other,
+            }
         }
         _ => None,
     }
@@ -1757,33 +2566,6 @@ impl PrecompiledNormalizer {
             pos += ch.len_utf8();
         }
         out
-    }
-}
-
-fn parse_precompiled_normalizer(val: Option<&Value>) -> Result<Option<PrecompiledNormalizer>> {
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return Ok(None);
-    };
-    match obj.get("type").and_then(Value::as_str) {
-        Some("Precompiled") => {
-            if let Some(b64) = obj.get("precompiled_charsmap").and_then(Value::as_str)
-                && !b64.is_empty()
-            {
-                return Ok(Some(PrecompiledNormalizer::from_base64(b64)?));
-            }
-            Ok(None)
-        }
-        Some("Sequence") => {
-            if let Some(arr) = obj.get("normalizers").and_then(Value::as_array) {
-                for child in arr {
-                    if let Some(norm) = parse_precompiled_normalizer(Some(child))? {
-                        return Ok(Some(norm));
-                    }
-                }
-            }
-            Ok(None)
-        }
-        _ => Ok(None),
     }
 }
 
@@ -2511,5 +3293,521 @@ mod tests {
             let mixed_enc = t5.encode_with_options(mixed_long, EncodeOptions::t5_512());
             assert_eq!(mixed_enc.input_ids.last().copied(), Some(1));
         }
+    }
+
+    const QWEN2_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    const QWEN2_ALT_PAT: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    const QWEN35_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    const MISTRAL3_TEKKEN_PAT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+    fn decode_byte_pieces(tok: &Tokenizer, pieces: &[String]) -> Vec<String> {
+        pieces
+            .iter()
+            .map(|p| {
+                let mut bytes = Vec::with_capacity(p.len());
+                for ch in p.chars() {
+                    if let Some(&b) = tok.byte_decoder.get(&ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                String::from_utf8(bytes).expect("valid UTF-8 pre-token")
+            })
+            .collect()
+    }
+
+    fn build_qwen_style_tokenizer(pattern: &str, with_nfc: bool) -> Tokenizer {
+        let (byte_enc, _) = build_gpt2_byte_tables();
+        let mut vocab = serde_json::Map::new();
+        // Add all 256 single-byte GPT-2 unicode tokens at ids 0..256.
+        for b in 0u16..256 {
+            vocab.insert(byte_enc[b as usize].to_string(), json!(b));
+        }
+        // Add representative merged tokens for cr-421 parity checks.
+        let extras = [
+            (256, "don"),
+            (257, "'t"),
+            (258, "1920"),
+            (259, "\"Hello"),
+            (260, "Hello"),
+            (261, ".get"),
+            (262, "get"),
+            (263, "obj"),
+            (264, "16"),
+            (265, "'ll"),
+            (266, "'ve"),
+            (267, "Ġworld"),
+            (268, "user"),
+            (269, "assistant"),
+            (271, "ĠĠ"),
+            (273, "ĠHello"),
+            (274, "café"),
+        ];
+        for (id, tok) in extras {
+            vocab.insert(tok.to_owned(), json!(id));
+        }
+        // Minimal merges enabling multi-char tokens ONLY when chars live in the SAME pre-token!
+        let merges = json!([
+            ["d", "o"],
+            ["do", "n"],
+            ["'", "t"],
+            ["'", "l"],
+            ["'l", "l"],
+            ["'", "v"],
+            ["'v", "e"],
+            ["1", "9"],
+            ["19", "2"],
+            ["192", "0"],
+            ["1", "6"],
+            ["H", "e"],
+            ["He", "l"],
+            ["Hel", "l"],
+            ["Hell", "o"],
+            ["\"", "Hello"],
+            ["Ġ", "Hello"],
+            ["g", "e"],
+            ["ge", "t"],
+            [".", "get"],
+            ["o", "b"],
+            ["ob", "j"],
+            ["Ġ", "w"],
+            ["Ġw", "o"],
+            ["Ġwo", "r"],
+            ["Ġwor", "l"],
+            ["Ġworl", "d"],
+            ["u", "s"],
+            ["us", "e"],
+            ["use", "r"],
+            ["Ġ", "Ġ"]
+        ]);
+        // Also populate intermediate merge strings in vocab so BPE never drops them.
+        let mut next_id = 300u32;
+        for pair in merges.as_array().unwrap() {
+            let merged = format!(
+                "{}{}",
+                pair[0].as_str().unwrap(),
+                pair[1].as_str().unwrap()
+            );
+            if !vocab.contains_key(&merged) {
+                vocab.insert(merged, json!(next_id));
+                next_id += 1;
+            }
+        }
+        let doc = json!({
+            "version": "1.0",
+            "normalizer": if with_nfc { json!({ "type": "NFC" }) } else { Value::Null },
+            "added_tokens": [
+                { "id": 151643, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 151644, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 151645, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 151652, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 151653, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 151655, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 151660, "content": "<__media__>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false }
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": pattern },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "decoder": { "type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true },
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": merges
+            }
+        });
+        Tokenizer::from_json_value(&doc).unwrap()
+    }
+
+    #[test]
+    fn qwen_split_pretokenizer_matches_hf_contractions_digits_punct_whitespace_cjk_emoji() {
+        for pat in [QWEN2_PAT, QWEN2_ALT_PAT] {
+            let tok = build_qwen_style_tokenizer(pat, true);
+
+            // cr-421 exact regression cases: `1920s`, `16:9`, `"Hello`, `obj.get`.
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("1920s")),
+                vec!["1", "9", "2", "0", "s"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("16:9")),
+                vec!["1", "6", ":", "9"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("\"Hello")),
+                vec!["\"Hello"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("obj.get")),
+                vec!["obj", ".get"]
+            );
+
+            // Contractions (case-insensitive) + leftmost alternation (`'something` -> `'s` + `omething`).
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("don't I'll we've THEY'RE IT'S I'D I'M")),
+                vec!["don", "'t", " I", "'ll", " we", "'ve", " THEY", "'RE", " IT", "'S", " I", "'D", " I", "'M"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("'something 'abc")),
+                vec!["'s", "omething", " '", "abc"]
+            );
+
+            // Multi-line whitespace & negative lookahead `\s+(?!\S)`.
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("   hello")),
+                vec!["  ", " hello"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("hello   \n  world   ")),
+                vec!["hello", "   \n", " ", " world", "   "]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("   123")),
+                vec!["  ", " ", "1", "2", "3"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("  123")),
+                vec![" ", " ", "1", "2", "3"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize(" 123")),
+                vec![" ", "1", "2", "3"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("hello!\n\n")),
+                vec!["hello", "!\n\n"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("hello!  \n")),
+                vec!["hello", "!", "  \n"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("\t!!")),
+                vec!["\t", "!!"]
+            );
+
+            // CJK, emoji, and NFC normalization (`cafe\u{0301}` -> `café`).
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("日本語テスト 🌸✨ 2026")),
+                vec!["日本語テスト", " 🌸✨", " ", "2", "0", "2", "6"]
+            );
+            assert_eq!(
+                decode_byte_pieces(&tok, &tok.pre_tokenize("cafe\u{0301}")),
+                vec!["café"]
+            );
+
+            // End-to-end token IDs & chat template special tokens stay atomic.
+            let chat = "<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|>\"Hello obj.get 1920s<|im_end|>\n";
+            let ids = tok.encode(chat);
+            assert_eq!(ids[0], 151644); // <|im_start|>
+            assert_eq!(ids[1], 268); // user
+            assert_eq!(ids[2], u32::from(b'\n')); // \n -> single byte
+            assert_eq!(&ids[3..7], &[151652, 151655, 151655, 151653]);
+            // `"Hello` merges into single token 259 (NOT `"` + `Hello`!), and `.get` merges into 261!
+            assert!(ids.contains(&259), "expected `\"Hello` token 259 in {ids:?}");
+            assert!(ids.contains(&261), "expected `.get` token 261 in {ids:?}");
+            // `1920` MUST NOT merge into 258 because `\p{N}` splits each digit!
+            assert!(!ids.contains(&258), "`1920` must NOT merge under Qwen \\p{{N}}: {ids:?}");
+            assert_eq!(tok.decode(&ids, true), "user\n\"Hello obj.get 1920s\n");
+            assert_eq!(tok.decode(&ids, false), chat);
+
+            // `<__media__>` non-special added token with `normalized: false`.
+            let media_ids = tok.encode("Picture 1: <__media__>don't");
+            assert!(media_ids.contains(&151660));
+            assert!(media_ids.contains(&256)); // don
+            assert!(media_ids.contains(&257)); // 't
+        }
+
+        // Red/green check (cr-421): without the `Split` step (GPT-2 ByteLevel `use_regex=true`),
+        // `1920s`, `"Hello`, and `obj.get` produce DIFFERENT token IDs from Qwen!
+        let qwen_tok = build_qwen_style_tokenizer(QWEN2_PAT, false);
+        let gpt2_only_json = json!({
+            "version": "1.0",
+            "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+            "model": {
+                "type": "BPE",
+                "vocab": qwen_tok.vocab,
+                "merges": [
+                    ["1", "9"], ["19", "2"], ["192", "0"],
+                    ["H", "e"], ["He", "l"], ["Hel", "l"], ["Hell", "o"], ["\"", "Hello"],
+                    ["g", "e"], ["ge", "t"], [".", "get"],
+                    ["o", "b"], ["ob", "j"]
+                ]
+            }
+        });
+        let gpt2_tok = Tokenizer::from_json_value(&gpt2_only_json).unwrap();
+        assert_ne!(qwen_tok.encode("1920s"), gpt2_tok.encode("1920s"));
+        assert_ne!(qwen_tok.encode("\"Hello"), gpt2_tok.encode("\"Hello"));
+        assert_ne!(qwen_tok.encode("obj.get"), gpt2_tok.encode("obj.get"));
+    }
+
+    #[test]
+    fn qwen35_qwen4_combining_marks_stay_attached_to_letters() {
+        let q35 = build_qwen_style_tokenizer(QWEN35_PAT, false);
+        let q2 = build_qwen_style_tokenizer(QWEN2_PAT, false);
+        // Combining diacritic `\u{0308}\u{0323}` (`\p{M}`) remains inside `[\p{L}\p{M}]+` for Qwen3.5/4,
+        // whereas Qwen2's `\p{L}+` splits before `\p{M}`.
+        let input = "a\u{0308}\u{0323}b";
+        assert_eq!(
+            decode_byte_pieces(&q35, &q35.pre_tokenize(input)),
+            vec!["a\u{0308}\u{0323}b"]
+        );
+        assert_eq!(
+            decode_byte_pieces(&q2, &q2.pre_tokenize(input)),
+            vec!["a", "\u{0308}\u{0323}", "b"]
+        );
+    }
+
+    #[test]
+    fn mistral3_tekken_split_pretokenizer_matches_hf_camelcase_digits_slash_and_specials() {
+        let (byte_enc, _) = build_gpt2_byte_tables();
+        let mut vocab = serde_json::Map::new();
+        for b in 0u16..256 {
+            vocab.insert(byte_enc[b as usize].to_string(), json!(b));
+        }
+        let doc = json!({
+            "version": "1.0",
+            "added_tokens": [
+                { "id": 1, "content": "<s>", "special": true },
+                { "id": 2, "content": "</s>", "special": true },
+                { "id": 3, "content": "[INST]", "special": true },
+                { "id": 4, "content": "[/INST]", "special": true },
+                { "id": 17, "content": "[SYSTEM_PROMPT]", "special": true },
+                { "id": 18, "content": "[/SYSTEM_PROMPT]", "special": true }
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": MISTRAL3_TEKKEN_PAT },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "decoder": { "type": "ByteLevel" },
+            "model": { "type": "BPE", "vocab": vocab, "merges": [] }
+        });
+        let tok = Tokenizer::from_json_value(&doc).unwrap();
+
+        // CamelCase splitting, ALL-CAPS, single digits, `/` tail, CJK `Lo`.
+        assert_eq!(
+            decode_byte_pieces(&tok, &tok.pre_tokenize("HelloWorld fooBar NASA 2026")),
+            vec!["Hello", "World", " foo", "Bar", " NASA", " ", "2", "0", "2", "6"]
+        );
+        assert_eq!(
+            decode_byte_pieces(&tok, &tok.pre_tokenize("getHTTPResponse")),
+            vec!["get", "HTTPResponse"]
+        );
+        assert_eq!(
+            decode_byte_pieces(&tok, &tok.pre_tokenize("foo///bar\n日本語テスト")),
+            vec!["foo", "///", "bar", "\n", "日本語テスト"]
+        );
+        assert_eq!(
+            decode_byte_pieces(&tok, &tok.pre_tokenize("don't 16:9 \"Hello obj.get")),
+            vec!["don", "'t", " ", "1", "6", ":", "9", " \"", "Hello", " obj", ".get"]
+        );
+
+        // FLUX.2 [dev] Mistral3 prompt template special tokens stay atomic.
+        let prompt = "[SYSTEM_PROMPT]Describe[/SYSTEM_PROMPT][INST]a cat[/INST]";
+        let ids = tok.encode(prompt);
+        assert_eq!(ids[0], 17);
+        assert!(ids.contains(&18));
+        assert!(ids.contains(&3));
+        assert_eq!(*ids.last().unwrap(), 4);
+        assert_eq!(tok.decode(&ids, false), prompt);
+        assert_eq!(tok.decode(&ids, true), "Describea cat");
+    }
+
+    #[test]
+    fn gemma4_normalizer_split_digits_byte_fallback_and_roundtrip() {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("<pad>".into(), json!(0));
+        vocab.insert("<eos>".into(), json!(1));
+        vocab.insert("<bos>".into(), json!(2));
+        vocab.insert("<unk>".into(), json!(3));
+        for b in 0u8..=255 {
+            vocab.insert(format!("<0x{b:02X}>"), json!(4 + u32::from(b)));
+        }
+        let words = [
+            (300, "▁"),
+            (301, "a"),
+            (302, "c"),
+            (303, "t"),
+            (304, "▁cat"),
+            (305, "2"),
+            (306, "0"),
+            (307, "6"),
+            (308, "20"),
+            (309, "▁a"),
+            (310, "▁c"),
+            (311, "▁ca"),
+            (312, "\n"),
+        ];
+        for (id, w) in words {
+            vocab.insert(w.into(), json!(id));
+        }
+
+        let doc = json!({
+            "version": "1.0",
+            "added_tokens": [
+                { "id": 0, "content": "<pad>", "special": true },
+                { "id": 1, "content": "<eos>", "special": true },
+                { "id": 2, "content": "<bos>", "special": true },
+                { "id": 3, "content": "<unk>", "special": true },
+                { "id": 500, "content": "<|channel>", "special": false, "normalized": false },
+                { "id": 501, "content": "<channel|>", "special": false, "normalized": false }
+            ],
+            "normalizer": {
+                "type": "Replace",
+                "pattern": { "String": " " },
+                "content": "▁"
+            },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": r"\r\n|\r|\n" },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "Split",
+                        "pattern": { "String": "▁" },
+                        "behavior": "MergedWithNext",
+                        "invert": false
+                    },
+                    {
+                        "type": "Digits",
+                        "individual_digits": true
+                    }
+                ]
+            },
+            "decoder": {
+                "type": "Replace",
+                "pattern": { "String": "▁" },
+                "content": " "
+            },
+            "model": {
+                "type": "BPE",
+                "byte_fallback": true,
+                "unk_token": "<unk>",
+                "vocab": vocab,
+                "merges": [["▁", "a"], ["▁", "c"], ["▁c", "a"], ["▁ca", "t"], ["2", "0"]]
+            }
+        });
+        let tok = Tokenizer::from_json_value(&doc).unwrap();
+        assert_eq!(
+            tok.pre_tokenize(" a cat 2026\n"),
+            vec!["▁a", "▁cat", "▁", "2", "0", "2", "6", "\n"]
+        );
+        let ids = tok.encode("<|channel> a cat 2026🌸<channel|>");
+        // `20` MUST NOT merge because `Digits { individual_digits: true }` isolated each digit!
+        assert!(!ids.contains(&308));
+        assert_eq!(ids[0], 500);
+        assert_eq!(*ids.last().unwrap(), 501);
+        // Round-trip preserves leading space (no `Strip` in Gemma decoder!) and UTF-8 emoji bytes.
+        assert_eq!(tok.decode(&ids, true), "<|channel> a cat 2026🌸<channel|>");
+    }
+
+    #[test]
+    fn split_pretokenizer_all_five_behaviors_and_invert_match_hf_tokenizers() {
+        let run = |behavior: &str, invert: bool, pattern: Value, text: &str| -> Vec<String> {
+            let doc = json!({
+                "version": "1.0",
+                "pre_tokenizer": {
+                    "type": "Split",
+                    "pattern": pattern,
+                    "behavior": behavior,
+                    "invert": invert
+                },
+                "model": { "type": "BPE", "vocab": { "a": 0 }, "merges": [] }
+            });
+            Tokenizer::from_json_value(&doc).unwrap().pre_tokenize(text)
+        };
+
+        // Canonical HF `tokenizers` test vector: `"the-final--countdown"` with `String("-")`.
+        let s = "the-final--countdown";
+        let dash = json!({ "String": "-" });
+        assert_eq!(run("Removed", false, dash.clone(), s), vec!["the", "final", "countdown"]);
+        assert_eq!(run("Isolated", false, dash.clone(), s), vec!["the", "-", "final", "-", "-", "countdown"]);
+        assert_eq!(run("MergedWithPrevious", false, dash.clone(), s), vec!["the-", "final-", "-", "countdown"]);
+        assert_eq!(run("MergedWithNext", false, dash.clone(), s), vec!["the", "-final", "-", "-countdown"]);
+        assert_eq!(run("Contiguous", false, dash.clone(), s), vec!["the", "-", "final", "--", "countdown"]);
+
+        // With `invert: true`: matches and gaps swap roles!
+        assert_eq!(run("Removed", true, dash.clone(), s), vec!["-", "-", "-"]);
+        assert_eq!(run("Isolated", true, dash.clone(), s), vec!["the", "-", "final", "-", "-", "countdown"]);
+        assert_eq!(run("MergedWithPrevious", true, dash.clone(), s), vec!["the", "-final", "-", "-countdown"]);
+        assert_eq!(run("MergedWithNext", true, dash.clone(), s), vec!["the-", "final-", "-", "countdown"]);
+        assert_eq!(run("Contiguous", true, dash, s), vec!["the", "-", "final", "--", "countdown"]);
+
+        // Regex + `invert: true` + `Removed` keeps ONLY the regex matches (HF word/token extractor idiom).
+        let word_re = json!({ "Regex": r"\p{L}+|\p{N}" });
+        assert_eq!(
+            run("Removed", true, word_re, "foo, 42! bar"),
+            vec!["foo", "4", "2", "bar"]
+        );
+    }
+
+    #[test]
+    fn added_tokens_lstrip_rstrip_single_word_and_normalized_flags() {
+        let doc = json!({
+            "version": "1.0",
+            "normalizer": { "type": "Lowercase" },
+            "added_tokens": [
+                { "id": 100, "content": "<TAG>", "single_word": false, "lstrip": true, "rstrip": true, "normalized": false, "special": true },
+                { "id": 101, "content": "cat", "single_word": true, "lstrip": false, "rstrip": false, "normalized": true, "special": false },
+                { "id": 102, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 103, "content": "<|im_", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+            ],
+            "pre_tokenizer": { "type": "WhitespaceSplit" },
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "a": 1, "b": 2, "c": 3, "t": 4, "s": 5, "h": 6, "i": 7,
+                    "hi": 10, "cats": 11, "<": 20, "|": 21, "im": 22, "_": 23, "start": 24, ">": 25
+                },
+                "merges": [["h", "i"], ["c", "a"], ["ca", "t"], ["cat", "s"]]
+            }
+        });
+        let tok = Tokenizer::from_json_value(&doc).unwrap();
+
+        // `lstrip` + `rstrip` swallow surrounding whitespace around `<TAG>` (matched raw before Lowercase!).
+        assert_eq!(tok.encode("HI   <TAG>   HI"), vec![10, 100, 10]);
+
+        // `single_word: true` + `normalized: true`: `"CAT"` (lowercased to `"cat"`) matches 101,
+        // while `"CATS"` does NOT match 101 because `'s'` is a word char!
+        assert_eq!(tok.encode("CAT"), vec![101]);
+        assert_eq!(tok.encode("CATS"), vec![11]);
+
+        // Longest-match priority: `<|im_start|>` (102) beats prefix `<|im_` (103).
+        assert_eq!(tok.encode("<|im_start|>"), vec![102]);
+
+        // `encode_with_special_parsing(..., false)` bypasses added tokens.
+        assert_ne!(tok.encode_with_special_parsing("<TAG>", false), vec![100]);
     }
 }
