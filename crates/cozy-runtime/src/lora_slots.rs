@@ -846,13 +846,28 @@ fn load_standalone_multi_component_lora(
     }
 
     let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    let mut module_alphas: BTreeMap<String, f32> = BTreeMap::new();
     let mut config_alpha: Option<f32> = None;
 
     for comp in checkpoint.header().components() {
         let comp_name = comp.name.as_str();
+        let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
+            .unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Some(mods) = cfg_json.get("modules").and_then(Value::as_object) {
+            for (mod_name, mod_cfg) in mods {
+                if let Some(a) = mod_cfg.get("alpha").and_then(Value::as_f64) {
+                    let qualified_mod = if matches!(comp_name, "text_encoder" | "text_encoder_2")
+                        && !mod_name.starts_with(&format!("{comp_name}."))
+                    {
+                        format!("{comp_name}.{mod_name}")
+                    } else {
+                        mod_name.clone()
+                    };
+                    module_alphas.entry(qualified_mod).or_insert(a as f32);
+                }
+            }
+        }
         if config_alpha.is_none() {
-            let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
-                .unwrap_or_else(|_| Value::Object(Default::default()));
             config_alpha = cfg_json
                 .get("lora_alpha")
                 .and_then(Value::as_f64)
@@ -937,7 +952,11 @@ fn load_standalone_multi_component_lora(
         }
         let (rank, in_features) = (down_shape[0], down_shape[1]);
         let out_features = up_shape[0];
-        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        let alpha = p
+            .alpha
+            .or_else(|| module_alphas.get(&target).copied())
+            .or(config_alpha)
+            .unwrap_or(rank as f32);
         let layer_fmt = if p.dora_mag.is_some() {
             adapter_format = LoraFormat::Dora;
             LoraFormat::Dora
@@ -1425,6 +1444,16 @@ mod tests {
         let q_deltas = edit_set.deltas_for("layers.0.proj.q");
         assert_eq!(q_deltas.len(), 1);
         assert!((q_deltas[0].effective_scale - 6.0).abs() < 1e-6); // strength 1.0 * alpha 12.0 / rank 2
+
+        // Production `PluginHost` path (`load_model_lora_set`) MUST also preserve per-module `alpha=12.0`.
+        let model_edit_set = load_model_lora_set("MOSS-Image", &edit_slots).unwrap();
+        let model_q_deltas = model_edit_set.deltas_for("layers.0.proj.q");
+        assert_eq!(model_q_deltas.len(), 1);
+        assert!(
+            (model_q_deltas[0].effective_scale - 6.0).abs() < 1e-6,
+            "load_model_lora_set must honor modules.<target>.alpha=12.0, got scale {}",
+            model_q_deltas[0].effective_scale
+        );
 
         // 3. Control activation (`depth` at 0.75): skips edit_lora, loads populated `"transformer"`
         //    from `thedeoxen` dual-component checkpoint ONCE at strength 0.75.

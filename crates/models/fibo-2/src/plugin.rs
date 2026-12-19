@@ -442,10 +442,13 @@ pub struct Rmbg3RemoveBackgroundInputs {
 /// Noise PRNG selection for Fibo 2.0 initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Fibo2NoiseSource {
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
+    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star`, reproducing Cozy 0.28 /
+    /// `54bf79feb5` saved seeds bit-for-bit).
     #[default]
+    Xorshift64Star,
+    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
     SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`).
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
     TorchCpu,
 }
 
@@ -705,14 +708,6 @@ fn convert_catalog_edit_frame(
     Ok(Some(ef))
 }
 
-fn default_random_seed() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_nanos() as u64);
-    nanos ^ (nanos >> 29) ^ 0x9e37_79b9_7f4a_7c15
-}
-
 struct CommonFibo2Fields {
     prompt: PromptInput,
     aspect_ratio: Option<AspectRatio>,
@@ -860,7 +855,7 @@ fn normalize_fibo2(
         ));
     }
 
-    let seed = seed.unwrap_or_else(default_random_seed);
+    let seed = seed.unwrap_or(42);
 
     Ok(NormalizedFibo2Request {
         entrypoint: entrypoint.to_owned(),
@@ -1237,6 +1232,9 @@ impl ModelSession for Fibo2Session {
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
+        if Arc::ptr_eq(&self.loras, &loras) || (self.loras.is_empty() && loras.is_empty()) {
+            return Ok(());
+        }
         self.loras = Arc::clone(&loras);
         self.lora_epoch = self.lora_epoch.wrapping_add(1);
         self.pipeline
@@ -1279,7 +1277,7 @@ impl Default for Fibo2Plugin {
 impl Fibo2Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Fibo2NoiseSource::SplitMix64,
+            noise_source: Fibo2NoiseSource::Xorshift64Star,
         }
     }
 
@@ -1290,6 +1288,7 @@ impl Fibo2Plugin {
 
     fn sample_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
         match self.noise_source {
+            Fibo2NoiseSource::Xorshift64Star => Noise::xorshift64star(seed).randn_f32(count),
             Fibo2NoiseSource::SplitMix64 => Noise::splitmix64(seed).randn_f32(count),
             Fibo2NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
         }
@@ -1353,7 +1352,7 @@ impl Fibo2Plugin {
             ctx.set_local_session(loaded);
         }
 
-        let (cap_feat_dim, patch_c, dit_dominant_lane, lora_epoch, instance_id) = {
+        let (cap_feat_dim, patch_c, dit_dominant_lane, instance_id) = {
             let weights = ctx.weights().clone();
             let sess = ctx
                 .session_mut()
@@ -1367,7 +1366,6 @@ impl Fibo2Plugin {
                 cfg.cap_feat_dim,
                 cfg.patch_channels(),
                 sess.pipeline.transformer().dominant_lane,
-                sess.lora_epoch,
                 sess.instance_id,
             )
         };
@@ -1393,16 +1391,19 @@ impl Fibo2Plugin {
         }
         let attn_policy_hash = hash_attention_policy(&attn_policy);
         let ctx_loras = Arc::clone(ctx.loras());
-        {
+        let lora_epoch = {
             let sess = ctx
                 .session_mut()
                 .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
                 .expect("Fibo2Session attached");
             sess.pipeline.set_attn_policy(attn_policy);
-            if !ctx_loras.is_empty() {
-                sess.pipeline.set_loras(Some(ctx_loras));
+            if !Arc::ptr_eq(&sess.loras, &ctx_loras)
+                && !(sess.loras.is_empty() && ctx_loras.is_empty())
+            {
+                sess.set_loras(ctx_loras)?;
             }
-        }
+            sess.lora_epoch
+        };
         engine.set_planned_denoise_steps(Some(req.steps.max(1)));
 
         // 1. Decode input edit images & optional binary mask.
@@ -1695,10 +1696,11 @@ impl Fibo2Plugin {
                         .then_some(&mut tap_lat_fn as &mut dyn FnMut(&[f32], usize, usize)),
                 };
                 if use_hires {
-                    let sess = ctx
-                        .session_mut()
+                    let (_, sess_opt, sink) = ctx.run_parts_mut();
+                    let sess = sess_opt
                         .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
                         .expect("Fibo2Session attached");
+                    let mut last_stage = String::new();
                     sess.pipeline.generate_hires_rgba8_with_hooks(
                         &gen_params,
                         req.turbo,
@@ -1706,13 +1708,22 @@ impl Fibo2Plugin {
                         &cond,
                         init_noise,
                         &mut hooks,
-                        |_stage, _step, _total| {},
+                        |stage, step, total| {
+                            if stage != last_stage {
+                                sink.on_stage(stage);
+                                last_stage.clear();
+                                last_stage.push_str(stage);
+                            }
+                            if total > 0 && step > 0 {
+                                sink.on_progress(step, total, None);
+                            }
+                        },
                         || cancel_arc.load(Ordering::Relaxed),
                     )?
                 } else {
                     ctx.set_stage("denoising");
-                    let sess = ctx
-                        .session_mut()
+                    let (_, sess_opt, sink) = ctx.run_parts_mut();
+                    let sess = sess_opt
                         .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
                         .expect("Fibo2Session attached");
                     sess.pipeline.generate_rgba8_with_hooks(
@@ -1720,7 +1731,11 @@ impl Fibo2Plugin {
                         &cond,
                         init_noise,
                         &mut hooks,
-                        |_step, _total| {},
+                        |step, total| {
+                            if total > 0 {
+                                sink.on_progress(step, total, None);
+                            }
+                        },
                         || cancel_arc.load(Ordering::Relaxed),
                     )?
                 }
@@ -2123,5 +2138,13 @@ mod plugin_tests {
             .collect();
         let mean_sq = slice0.iter().map(|v| v * v).sum::<f32>() / (layer_dim as f32);
         assert!((mean_sq - 1.0).abs() < 0.02, "expected unit RMS, got {mean_sq}");
+
+        // 5. Default seed is deterministic `42` and default noise matches 54bf79feb5 bit-for-bit.
+        assert_eq!(prep.features["seed"], json!(42));
+        assert_eq!(
+            plugin.sample_noise_f32(42, 32),
+            strassen::noise::legacy_xorshift64star_gaussian_f32(42, 32),
+            "Fibo 2.0 default noise must match 54bf79feb5 bit-for-bit"
+        );
     }
 }

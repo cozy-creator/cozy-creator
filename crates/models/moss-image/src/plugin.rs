@@ -74,7 +74,8 @@ use crate::{
     MOSS_CONTROL_NEGATIVE, MOSS_CONTROL_VISION_MAX_PIXELS, MOSS_DEFAULT_GUIDANCE,
     MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_MEGAPIXELS,
     MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MOSS_MAX_STEPS, MOSS_MAX_TEXT_TOKENS,
-    MOSS_PATCH_PX, MossImageConfig, compile_layout_prompt, resolve_moss_edit_dimensions,
+    MOSS_PATCH_PX, MOSS_REFERENCE_EDGE, MossImageConfig, compile_layout_prompt,
+    resolve_moss_edit_dimensions,
 };
 
 /// Canonical MOSS-Image upscale prompt (`packages/moss-image/moss_image/__init__.py:334`).
@@ -331,11 +332,12 @@ impl MossControlKind {
 /// Noise PRNG selection for MOSS-Image initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MossNoiseSource {
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`).
+    /// Legacy SplitMix64 + Box-Muller (`Noise::splitmix64`, reproducing Cozy 0.28 / `54bf79feb5`
+    /// `DeterministicNormalRng` saved seeds bit-for-bit).
     #[default]
-    TorchCpu,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
     SplitMix64,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
+    TorchCpu,
 }
 
 /// Build the canonical Qwen3.5-9B `FinalNorm` [`TextEncodeRequest`] for MOSS-Image with optional
@@ -764,7 +766,8 @@ fn normalize_moss_request(
             references.len() + controls.len()
         )));
     }
-    let has_edit_target = !upscale && references.first().is_some_and(|r| r.is_edit);
+    let is_control = !controls.is_empty();
+    let has_edit_target = !upscale && !is_control && references.first().is_some_and(|r| r.is_edit);
     let regions = parse_regions(regions_raw)?;
 
     let default_denoise = if upscale {
@@ -796,7 +799,6 @@ fn normalize_moss_request(
         ));
     }
 
-    let is_control = !controls.is_empty();
     let is_edit = !references.is_empty() && !is_control;
 
     let default_steps = if is_control {
@@ -904,6 +906,41 @@ fn normalize_moss_request(
     })
 }
 
+fn probe_staged_image_dims(media: &StagedMedia) -> Option<(u32, u32)> {
+    let res = media.resolved()?;
+    res.width
+        .zip(res.height)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| {
+            res.path()
+                .and_then(strassen_media::image::probe_file)
+                .filter(|h| h.width > 0 && h.height > 0)
+                .map(|h| (h.width, h.height))
+        })
+}
+
+fn estimate_moss_reference_tokens(eff_w: u32, eff_h: u32, req: &NormalizedMossRequest) -> u32 {
+    let canvas_tokens = (eff_w / MOSS_PATCH_PX)
+        .max(1)
+        .saturating_mul((eff_h / MOSS_PATCH_PX).max(1));
+    let mut total = canvas_tokens.saturating_mul(req.controls.len() as u32);
+    if !req.is_control() {
+        for r in &req.references {
+            let (rw, rh) = probe_staged_image_dims(&r.media).unwrap_or((eff_w, eff_h));
+            let scale =
+                (f64::from(MOSS_REFERENCE_EDGE) / f64::from(rw.max(rh).max(1))).min(1.0);
+            let ow = ((f64::from(rw) * scale / 16.0).round() as u32 * 16).max(16);
+            let oh = ((f64::from(rh) * scale / 16.0).round() as u32 * 16).max(16);
+            total = total.saturating_add((ow / MOSS_PATCH_PX).saturating_mul(oh / MOSS_PATCH_PX));
+        }
+    }
+    if req.upscale && req.controls.is_empty() && req.references.is_empty() && req.init_image.is_some()
+    {
+        total = total.saturating_add(canvas_tokens);
+    }
+    total
+}
+
 fn build_prepared_invocation(
     req: NormalizedMossRequest,
     meta: &PrepareMeta,
@@ -940,6 +977,7 @@ fn build_prepared_invocation(
 
     let geometry = DenoiseGeometry::image(req.width, req.height)
         .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
+        .with_reference_tokens(estimate_moss_reference_tokens(req.width, req.height, &req))
         .with_batch(if req.guidance_scale > 1.0 { 2 } else { 1 });
 
     // Pre-encode text only when no control VLM images need decoding first and no layout regions
@@ -1436,10 +1474,11 @@ impl Default for MossImagePlugin {
 }
 
 impl MossImagePlugin {
-    /// Construct the canonical MOSS-Image plugin.
+    /// Construct the canonical MOSS-Image plugin (`MossNoiseSource::SplitMix64` default for
+    /// Cozy 0.28 / `54bf79feb5` saved-seed continuity).
     pub fn new() -> Self {
         Self {
-            noise_source: MossNoiseSource::TorchCpu,
+            noise_source: MossNoiseSource::SplitMix64,
             schedule: MossSnappedSchedule::default(),
         }
     }
@@ -1538,18 +1577,26 @@ impl MossImagePlugin {
             None
         };
 
-        let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-        for (idx, r) in req.references.iter().enumerate() {
-            let (w, h, rgb, digest) = decode_staged_image_rgb(&r.media)?;
-            decoded_refs.push((w, h, rgb));
-            bound_refs.push(BoundReferenceRecord {
-                digest,
-                role: if req.has_edit_target && idx == 0 {
-                    "edit".to_owned()
-                } else {
-                    "reference".to_owned()
-                },
-            });
+        // Control adapters read control maps only — never decode/encode mentioned subject
+        // references when a control map is active (matching `54bf79feb5:moss_image_app.rs:884-892`).
+        let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> = if is_control {
+            Vec::new()
+        } else {
+            Vec::with_capacity(req.references.len())
+        };
+        if !is_control {
+            for (idx, r) in req.references.iter().enumerate() {
+                let (w, h, rgb, digest) = decode_staged_image_rgb(&r.media)?;
+                decoded_refs.push((w, h, rgb));
+                bound_refs.push(BoundReferenceRecord {
+                    digest,
+                    role: if req.has_edit_target && idx == 0 {
+                        "edit".to_owned()
+                    } else {
+                        "reference".to_owned()
+                    },
+                });
+            }
         }
 
         let mut decoded_controls: Vec<(MossControlKind, f32, u32, u32, Vec<u8>)> =
@@ -2209,7 +2256,7 @@ impl MossImagePlugin {
 
         // 8. Decode every denoised latent through `MossVae`, encode PNG/WebP, and emit!
         Self::trim_dit_for_vae_if_tight(&dit_engine);
-        let tile_cfg = VaeTileConfig::for_vram(dit_engine.vram_budget_bytes());
+        let tile_cfg = VaeTileConfig::full();
         let media_fmt = match req.output_format {
             ImageFormat::Png => ImageOutputFormat::Png,
             ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
@@ -2531,6 +2578,19 @@ impl ModelPlugin for MossImagePlugin {
         if let Some(ref mut init) = req.init_image {
             init.resolve("init_image", MediaKind::Image, staged)?;
         }
+        let first_ref_dims = (!req.is_control())
+            .then(|| req.references.first().and_then(|r| probe_staged_image_dims(&r.media)))
+            .flatten();
+        let first_ctrl_dims = req.controls.first().and_then(|c| probe_staged_image_dims(&c.media));
+        let init_dims = req.init_image.as_ref().and_then(probe_staged_image_dims);
+        if let Ok((w, h)) = req.resolve_effective_dimensions(first_ref_dims, first_ctrl_dims, init_dims) {
+            prepared.geometry = Some(
+                DenoiseGeometry::image(w, h)
+                    .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
+                    .with_reference_tokens(estimate_moss_reference_tokens(w, h, req))
+                    .with_batch(if req.guidance_scale > 1.0 { 2 } else { 1 }),
+            );
+        }
         prepared.lora_activations = req.companion_lora_activations();
         Ok(())
     }
@@ -2571,5 +2631,47 @@ impl ModelPlugin for MossImagePlugin {
             init.resolve("init_image", MediaKind::Image, ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
+    }
+}
+
+#[cfg(test)]
+mod plugin_regression_tests {
+    use cozy_plugin_spec::ResolvedStagedMedia;
+
+    use super::*;
+
+    #[test]
+    fn moss_control_mode_skips_subject_refs_plans_probed_tokens_and_matches_54bf79feb5_rng() {
+        let plugin = MossImagePlugin::new();
+        assert_eq!(
+            plugin.sample_latent_noise_bf16(42, 32),
+            f32_to_bf16_bytes(&strassen::noise::legacy_deterministic_normal_f32(42, 32)),
+        );
+
+        let meta = PrepareMeta::default();
+        let mut staged = StagedInputs::new();
+        for (id, w, h) in [("ref0", 1920, 1080), ("ctrl0", 1024, 1024)] {
+            let mut m = ResolvedStagedMedia::from_path(id, MediaKind::Image, std::path::PathBuf::from(format!("/tmp/{id}.png")));
+            (m.width, m.height) = (Some(w), Some(h));
+            staged.insert(m);
+        }
+
+        let prompt = json!({
+            "text": "restyle <hero>",
+            "references": [{"key": "hero", "type": "image", "file": "ref0", "role": "edit"}]
+        });
+        let mut ctrl_prep = plugin
+            .prepare("generate", json!({"prompt": prompt, "width": 1024, "height": 1024, "control": [{"kind": "depth", "image": {"file": "ctrl0"}}]}), &meta)
+            .unwrap();
+        assert!(ctrl_prep.features.get("edit_preserve").is_none());
+        ModelPlugin::resolve_staged_prepared(&plugin, &mut ctrl_prep, &staged).unwrap();
+        assert_eq!(ctrl_prep.geometry.as_ref().unwrap().reference_tokens, (1024 / 16) * (1024 / 16));
+
+        let mut edit_prep = plugin
+            .prepare("generate", json!({"prompt": prompt, "width": 1024, "height": 1024}), &meta)
+            .unwrap();
+        assert_eq!(edit_prep.features["edit_preserve"], json!(true));
+        ModelPlugin::resolve_staged_prepared(&plugin, &mut edit_prep, &staged).unwrap();
+        assert_eq!(edit_prep.geometry.as_ref().unwrap().reference_tokens, (512 / 16) * (288 / 16));
     }
 }

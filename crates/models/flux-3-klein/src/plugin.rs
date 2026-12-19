@@ -199,11 +199,12 @@ pub struct Flux3UpscaleInputs {
 /// Noise PRNG selection for FLUX.3 Klein initial latents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Flux3NoiseSource {
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, upstream parity).
+    /// Legacy SplitMix64 + Box-Muller (`Noise::splitmix64`, reproducing Cozy 0.28 / `54bf79feb5`
+    /// `DeterministicNormalRng` saved seeds bit-for-bit).
     #[default]
-    TorchCpu,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`, legacy parity mode).
     SplitMix64,
+    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, upstream parity mode).
+    TorchCpu,
 }
 
 #[derive(Debug, Clone)]
@@ -604,6 +605,25 @@ fn estimate_reference_tokens(width: u32, height: u32, ref_count: u32) -> u32 {
     per_ref.saturating_mul(u64::from(ref_count)).min(u64::from(u32::MAX)) as u32
 }
 
+fn flux3_conditioning_ref_count(req: &NormalizedFlux3Request) -> u32 {
+    let extra_upscale =
+        usize::from(req.upscale && req.references.is_empty() && req.init_image.is_some());
+    (req.references.len() + extra_upscale) as u32
+}
+
+fn probe_staged_image_dims(media: &StagedMedia) -> Option<(u32, u32)> {
+    let res = media.resolved()?;
+    res.width
+        .zip(res.height)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| {
+            res.path()
+                .and_then(strassen_media::image::probe_file)
+                .filter(|h| h.width > 0 && h.height > 0)
+                .map(|h| (h.width, h.height))
+        })
+}
+
 fn build_prepared_invocation(
     req: NormalizedFlux3Request,
     meta: &PrepareMeta,
@@ -642,7 +662,7 @@ fn build_prepared_invocation(
         .with_reference_tokens(estimate_reference_tokens(
             req.width,
             req.height,
-            req.references.len() as u32,
+            flux3_conditioning_ref_count(&req),
         ));
     let effective_prompt = req.effective_prompt();
     let text_pre_encode = Some(flux3_klein_text_encode_request(&effective_prompt, None));
@@ -1053,14 +1073,14 @@ impl Default for Flux3KleinPlugin {
 impl Flux3KleinPlugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Flux3NoiseSource::TorchCpu,
+            noise_source: Flux3NoiseSource::SplitMix64,
             alpha: FLUX3_ALPHA,
             use_graphs: true,
         }
     }
 
-    /// Select initial latent noise PRNG (`TorchCpu` default for PyTorch parity, `SplitMix64` for
-    /// legacy parity).
+    /// Select initial latent noise PRNG (`SplitMix64` default for Cozy 0.28 / `54bf79feb5`
+    /// saved-seed continuity, `TorchCpu` for upstream PyTorch parity).
     pub fn with_noise_source(mut self, source: Flux3NoiseSource) -> Self {
         self.noise_source = source;
         self
@@ -1869,6 +1889,34 @@ impl ModelPlugin for Flux3KleinPlugin {
         if let Some(ref mut init) = req.init_image {
             init.resolve("init_image", MediaKind::Image, staged)?;
         }
+        let first_media_dims = req
+            .init_image
+            .as_ref()
+            .and_then(probe_staged_image_dims)
+            .or_else(|| {
+                req.references
+                    .first()
+                    .and_then(|r| probe_staged_image_dims(&r.media))
+            });
+        if let Ok((eff_w, eff_h)) = resolve_flux3_klein_canvas_dimensions(
+            req.width,
+            req.height,
+            req.explicit_dimensions,
+            req.has_placed_references(),
+            req.upscale || req.has_edit_target || req.init_image.is_some(),
+            req.megapixels,
+            first_media_dims,
+        ) {
+            prepared.geometry = Some(
+                DenoiseGeometry::image(eff_w, eff_h)
+                    .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
+                    .with_reference_tokens(estimate_reference_tokens(
+                        eff_w,
+                        eff_h,
+                        flux3_conditioning_ref_count(req),
+                    )),
+            );
+        }
         Ok(())
     }
 
@@ -2075,5 +2123,57 @@ mod warm_va_safety_tests {
             fp_1, fp_fresh,
             "freshly allocated RopeTable must change GraphKey fingerprint to prevent Xid 31 replay"
         );
+    }
+
+    #[test]
+    fn flux3_upscale_plans_conditioning_tokens_prunes_stale_slots_and_keeps_54bf79feb5_rng() {
+        use cozy_plugin_spec::ResolvedStagedMedia;
+
+        let plugin = Flux3KleinPlugin::new();
+        let want: Vec<f32> = strassen::noise::legacy_deterministic_normal_f32(
+            42 ^ 0x464c_5558_3300_0001,
+            32,
+        )
+        .into_iter()
+        .map(|v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16))
+        .collect();
+        assert_eq!(plugin.sample_initial_noise_f32(42, 32), want);
+
+        let mut prep = plugin
+            .prepare("upscale", json!({"image": {"file": "up0"}, "megapixels": 2}), &PrepareMeta::default())
+            .expect("upscale prepare");
+        let g0 = prep.geometry.as_ref().unwrap();
+        assert_eq!(g0.reference_tokens, (g0.width / FLUX3_PATCH_PX) * (g0.height / FLUX3_PATCH_PX));
+
+        let mut staged = StagedInputs::new();
+        let mut media = ResolvedStagedMedia::from_path("up0", MediaKind::Image, std::path::PathBuf::from("/tmp/fake.png"));
+        (media.width, media.height) = (Some(1024), Some(512));
+        staged.insert(media);
+        ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &staged).unwrap();
+        let g1 = prep.geometry.as_ref().unwrap();
+        assert!(g1.width > g1.height);
+        assert_eq!(g1.reference_tokens, (g1.width / FLUX3_PATCH_PX) * (g1.height / FLUX3_PATCH_PX));
+
+        let cfg = Flux3KleinConfig {
+            dim: 32, num_heads: 4, head_dim: 8, mlp_ratio: 2.0, in_channels: 16,
+            cond_in_channels: 16, out_channels: 16, joint_attention_dim: 24, timestep_channels: 16,
+            num_mode_blocks: 1, num_single_blocks: 1, eps: 1e-6, rope_theta: 10_000.0,
+            axes_dims_rope: [2, 2, 2, 2], flow_map: false,
+        };
+        let (ctx, mut slots, mut rc) = (StepCtx::new(4 * 1024 * 1024), SlotPool::new(), None);
+        let r_e = Flux3KleinSession::get_or_build_rope(&mut rc, &ctx, &cfg, 2, 2, 4, &[(2, 2)]).unwrap();
+        let r_u = Flux3KleinSession::get_or_build_rope(&mut rc, &ctx, &cfg, 2, 2, 6, &[(2, 2)]).unwrap();
+        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 4, 4, 1, 4, Some(6), r_e, Some(r_u), 0, 11, 1).unwrap();
+        for s in ["ref_latents", "ref_hidden", "pred_uncond", "joint_hidden_uncond"] {
+            assert!(slots.get(s).is_some());
+        }
+        let r_t = Flux3KleinSession::get_or_build_rope(&mut rc, &ctx, &cfg, 2, 2, 4, &[]).unwrap();
+        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 4, 0, 0, 4, None, r_t.clone(), None, 0, 11, 1).unwrap();
+        for s in ["ref_latents", "ref_hidden", "pred_uncond", "text_embeds_uncond", "txt_hidden_uncond", "joint_hidden_uncond"] {
+            assert!(slots.get(s).is_none(), "stale slot `{s}` must be pruned");
+        }
+        let epoch_before = slots.epoch();
+        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 4, 0, 0, 4, None, r_t, None, 0, 11, 1).unwrap();
+        assert_eq!(slots.epoch(), epoch_before);
     }
 }
