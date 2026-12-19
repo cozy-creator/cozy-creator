@@ -189,7 +189,7 @@ impl Card {
     pub fn from_builtin(builtin: &crate::builtins::BuiltinPackage) -> Self {
         let interface_doc = builtin.interface_value();
         let interface = Interface::parse(&interface_doc)
-            .expect("built-in package manifest must parse as cozy.package.interface/1");
+            .expect("built-in package manifest must parse as cozy.package/1");
         let release = builtin.release.to_owned();
         let document = serde_json::json!({
             "release": {
@@ -237,8 +237,8 @@ pub fn compare_release_versions(left: &str, right: &str) -> Option<std::cmp::Ord
 
 /// Returns `true` iff `candidate` is strictly newer than `embedded` under version-ordered built-in
 /// resolution:
-/// 1. Schema guard (`P1-2`, `xs-247`/`xs-251`/`xs-253`): a legacy `cozy.package.interface/1`
-///    candidate (e.g. from a `v0.49.x` Hub or pre-`xs-247` local cache) NEVER overrides an
+/// 1. Schema guard (`P1-2`, `xs-247`/`xs-251`/`xs-253`): any non-`cozy.package/1`
+///    candidate (e.g. from an outdated local cache) NEVER overrides an
 ///    embedded `cozy.package/1` builtin, because legacy cards lack `PromptSpec` label rules,
 ///    `promote_edit_to_front`, `prompting` profiles, and `retired_fields`.
 /// 2. Release version (`pep440_rs::Version`, optional leading `'v'` stripped): strictly newer wins;
@@ -544,14 +544,16 @@ mod tests {
 
     fn sample_interface_doc() -> Value {
         json!({
-            "format": "cozy.package.interface/1",
-            "application": "demo:app",
-            "entrypoints": [{
+            "format": "cozy.package/1",
+            "package": "acme/demo",
+            "release": "1.0.0",
+            "functions": [{
                 "name": "apply",
                 "tool": { "label": "Demo" },
+                "module": "demo",
+                "export": "apply",
                 "request": { "fields": [] },
-                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] },
-                "invocable": { "module": "demo", "export": "apply" }
+                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
             }]
         })
     }
@@ -791,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_interface_card_never_clobbers_embedded_package_v1_builtin() {
+    fn non_package_v1_card_never_clobbers_embedded_package_v1_builtin() {
         let builtin = crate::builtins::find("_/flux-2").expect("flux-2 builtin");
         let embedded = Card::from_builtin(builtin);
         let embedded_prompt_spec = embedded
@@ -814,16 +816,35 @@ mod tests {
             "embedded flux-2 must declare prompting profiles"
         );
 
-        // Even a much higher version legacy v0.49.2 card (`cozy.package.interface/1`) must NOT
-        // override the embedded `cozy.package/1` builtin.
-        let legacy_higher = test_card("9.9.9", Some(99), Some("2099-01-01T00:00:00Z"), None);
-        assert_eq!(
+        // Even a much higher version non-`cozy.package/1` card must NOT override the embedded
+        // `cozy.package/1` builtin (`cr-405` Wave 3: legacy format constant removed).
+        let legacy_doc = json!({
+            "format": "cozy.package.interface/1",
+            "application": "demo:app",
+            "entrypoints": [{
+                "name": "apply",
+                "tool": { "label": "Demo" },
+                "request": { "fields": [] },
+                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] },
+                "invocable": { "module": "demo", "export": "apply" }
+            }]
+        });
+        let legacy_higher = Card {
+            release: "9.9.9".to_owned(),
+            interface: Interface::parse(&legacy_doc).expect("legacy doc parses for schema-guard check"),
+            document: json!({
+                "release": { "release": "9.9.9", "revision": 99, "updated_at": "2099-01-01T00:00:00Z" },
+                "package_interface": legacy_doc,
+                "summary": "Legacy"
+            }),
+        };
+        assert_ne!(
             crate::interface::format(legacy_higher.interface_document()),
-            crate::package_manifest::LEGACY_INTERFACE_FORMAT
+            crate::package_manifest::FORMAT
         );
         assert!(
             !card_is_newer_than_builtin(&legacy_higher, builtin),
-            "legacy cozy.package.interface/1 card must not override cozy.package/1 builtin"
+            "non-cozy.package/1 card must not override cozy.package/1 builtin"
         );
         let (chosen, source) = pick_newest_builtin_card(embedded, Some(legacy_higher));
         assert_eq!(source, BuiltinCardSource::Embedded);

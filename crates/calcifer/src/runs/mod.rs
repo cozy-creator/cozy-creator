@@ -557,9 +557,7 @@ async fn maybe_enhance_headless_submit(
     }
 
     let (pkg, _) = crate::rewrite_policy::split_tool_id(&submit.target);
-    let is_known_generative = ::api::builtins::find(&pkg).is_some()
-        || ::api::calcifer::tool::native_rewriter_of(&pkg, "", &submit.spec.entrypoint, &[])
-            .is_some();
+    let is_known_generative = ::api::builtins::find(&pkg).is_some();
     if !is_known_generative && matches!(choice, crate::rewrite_policy::EnhancementChoice::Auto) {
         return Ok(());
     }

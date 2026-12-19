@@ -7,7 +7,7 @@
 //!    `retake`) -> skipped unless user explicitly passed a non-auto override, in which case we
 //!    refuse cleanly rather than silently running an enhancer on a utility tool.
 //! 3. `Auto` (default when unset / `"auto"` / `"default"`):
-//!    - Official native enhancer when the resolved tool declares one (`native_rewriter_of`).
+//!    - Official native enhancer when the resolved tool declares one (via `ModelSpec` / `cozy.package/1`).
 //!    - Generic Qwen-4 (`qwen4/ask`) with the tool's prompt profile when no native enhancer is
 //!      declared (e.g., MiniMax H3 **video**, SDXL, FLUX.2, Anima).
 //! 4. `Native` -> requires a declared native enhancer; returns `rewriter_unsupported` otherwise.
@@ -191,7 +191,7 @@ pub(crate) fn tool_capability(
                     weights: slot.weights,
                 })
                 .collect();
-            tool::native_rewriter_of(&pkg, "", &callable.name, &models)
+            tool::native_rewriter_for_callable(&pkg, "", &iface, callable, &models)
         });
     let eligible = if let Some(has_prompt) = has_prompt_field_override {
         tool::callable_enhancement_eligible(&pkg, &func, has_prompt)

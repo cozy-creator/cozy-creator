@@ -167,12 +167,15 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
         dialect: "natural",
         edit_first: true,
         native_rewriter: Some(NativeRewriterSpec {
+            label: "FLUX.3 Klein Upsampler",
+            description: "FLUX.3 Klein native Qwen3.5-9B prompt upsampler",
             model_ref: "black-forest-labs/flux-3-klein-upsampler@0.2.0",
             temperature: 0.45,
             max_tokens: 768,
             top_p: Some(0.9),
             top_k: Some(40),
             thinking: Some(false),
+            ..NativeRewriterSpec::DEFAULT
         }),
         supports_negative: true,
     },

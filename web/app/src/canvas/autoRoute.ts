@@ -107,27 +107,11 @@ export function autoToolForKind(kind?: string | null): Tool {
         step: 0.25,
         unit: "MP",
       },
-      {
-        field: "face_identity",
-        type: "choice",
-        label: "Face identity",
-        auto: true,
-        advanced: true,
-        options: ["off", "refine", "lock"],
-      },
     )
   } else if (makes === "video") {
     fields.push(
       { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true },
       { field: "duration", type: "number", label: "Duration", auto: true, min: 1, max: 20, step: 1, unit: "s" },
-      {
-        field: "face_identity",
-        type: "choice",
-        label: "Face identity",
-        auto: true,
-        advanced: true,
-        options: ["off", "refine", "lock"],
-      },
     )
   } else {
     fields.push({

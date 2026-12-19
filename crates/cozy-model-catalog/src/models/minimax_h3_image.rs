@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/minimax-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeRewriterSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
@@ -168,6 +168,8 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
                 }),
+                edit_mode_on_image_refs: true,
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },
@@ -322,7 +324,26 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec { model_ref: "minimaxai/minimax-h3-image-pe@0.1.0", temperature: 1.0, max_tokens: 4096, top_p: Some(0.949999988079071), top_k: None, thinking: Some(true) }),
+        native_rewriter: Some(NativeRewriterSpec {
+            label: "MiniMax-H3-Image PE",
+            description: "MiniMax-H3-Image native prompt expander",
+            model_ref: "minimaxai/minimax-h3-image-pe@0.1.0",
+            target: "qwen3.5/ask",
+            t2i_slots: &["expander"],
+            i2i_slots: &["expander"],
+            system_t2i: NativeSystemPrompt::Default,
+            system_i2i: NativeSystemPrompt::Default,
+            user_t2i: NativeUserFormat::Default,
+            user_i2i: NativeUserFormat::Default,
+            temperature: 1.0,
+            max_tokens: 4096,
+            top_p: Some(0.95),
+            presence_penalty: Some(0.0),
+            edit_presence_penalty: Some(0.0),
+            thinking: Some(true),
+            unwrap: NativeOutputUnwrapSpec::JsonField(&["expanded_caption", "caption", "prompt"]),
+            ..NativeRewriterSpec::DEFAULT
+        }),
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,

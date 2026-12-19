@@ -319,7 +319,7 @@ pub struct Target {
     /// What the package does, in a line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
-    /// The package's interface document (`cozy.package.interface/1`).
+    /// The package's interface document (`cozy.package/1`).
     pub interface: serde_json::Value,
     /// What a person runs of it, in the order offered: no internal function or recipe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/qwen-image-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeRewriterSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeMentionStyle, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInput};
 
@@ -549,6 +549,8 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                     megapixels: Some(4.0),
                     aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
                 }),
+                edit_mode_on_image_refs: true,
+                ..PromptDialectSpec::DEFAULTS
             },
         ],
     },
@@ -657,7 +659,42 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec { model_ref: "qwen/qwen-image-2.1-pe-t2i@0.1.0", temperature: 1.0, max_tokens: 16256, top_p: Some(0.949999988079071), top_k: Some(20), thinking: Some(true) }),
+        native_rewriter: Some(NativeRewriterSpec {
+            label: "Qwen-Image 2.1 Enhancer",
+            description: "Qwen-Image 2.1 native T2I / I2I prompt enhancer",
+            model_ref: "qwen/qwen-image-2.1-pe-t2i@0.1.0",
+            target: "qwen3.5/ask",
+            t2i_slots: &["expander_t2i"],
+            i2i_slots: &["expander_i2i"],
+            mention_style: NativeMentionStyle::AngleImageTag,
+            // Empty `system` instructs `cozy-llama` to load each enhancer checkpoint's own
+            // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4).
+            system_t2i: NativeSystemPrompt::Static(""),
+            system_i2i: NativeSystemPrompt::Static(""),
+            // Cozy's single user-turn addition for RGBA transparency requests (Owner decision, 2026-11-19).
+            user_t2i: NativeUserFormat::Template {
+                template: "{draft}\n\nIf this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: \"This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.\", and describe no backdrop, white background or checkerboard.",
+                default_aspect_ratio: None,
+            },
+            user_i2i: NativeUserFormat::Template {
+                template: "{draft}\n\nIf this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: \"This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.\", and describe no backdrop, white background or checkerboard.",
+                default_aspect_ratio: None,
+            },
+            temperature: 1.0,
+            max_tokens: 16_256,
+            edit_max_tokens: Some(24_000),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            presence_penalty: Some(1.5),
+            edit_presence_penalty: Some(0.0),
+            thinking: Some(true),
+            unwrap: NativeOutputUnwrapSpec::LastJsonObject {
+                prompt_keys: &["rewritten_prompt", "rewrited_prompt", "prompt"],
+                aspect_key: Some("wh_ratio"),
+                ratio_follow_key: Some("ratio_follow"),
+            },
+            ..NativeRewriterSpec::DEFAULT
+        }),
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,

@@ -8,7 +8,6 @@ import { PAGE_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
-import { FACE_IDENTITY_UI_ENABLED } from "./faceIdentity"
 import {
   DEFAULT_REWRITER_LABEL,
   type EnhancementChoice,
@@ -40,7 +39,7 @@ const FACE_MODEL_SLOTS = new Set(["face_detector", "face_embedder", "face_swappe
 const PRIMARY_SLOT_PARAMS = new Set(["model", "checkpoint", "base", "base_model", "unet", "dit", "transformer", "full", "turbo_lora"])
 const isFaceModelSlot = (slot: PickerSlot) => FACE_MODEL_SLOTS.has(slot.param)
 export function visibleSlotsOf(tool: Tool | undefined): PickerSlot[] {
-  return slotsOf(tool).filter((slot) => FACE_IDENTITY_UI_ENABLED || !isFaceModelSlot(slot))
+  return slotsOf(tool).filter((slot) => !isFaceModelSlot(slot))
 }
 const isPrimarySlot = (slot: PickerSlot, models: Entry) => {
   if (PRIMARY_SLOT_PARAMS.has(slot.param)) return true

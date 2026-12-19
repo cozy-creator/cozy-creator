@@ -251,13 +251,13 @@ pub struct InstallPackageRequest {
     /// Path to a local `.wasm` file on this computer (read via `open_nofollow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Optional path to a local `cozy.package.interface/1` JSON file (defaults to sibling `interface.json` / `package_interface.json`).
+    /// Optional path to a local `cozy.package/1` JSON file (defaults to sibling `interface.json` / `package_interface.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface_path: Option<String>,
     /// Optional base64-encoded `.wasm` bytes (max 32 MiB decoded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm_base64: Option<String>,
-    /// Inline `cozy.package.interface/1` JSON document.
+    /// Inline `cozy.package/1` JSON document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_interface: Option<Value>,
     /// Optional expected lowercase 64-hex SHA-256 of the `.wasm` bytes.
@@ -788,7 +788,8 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         .filter(|(key, _)| seen.insert((*key).clone()))
         .map(|(key, slot)| model_slot(key, slot)).collect();
     let package_title = title(&package, summary);
-    let native_rewriter = native_rewriter_of(&package, &package_title, &callable.name, &models);
+    let native_rewriter =
+        native_rewriter_for_callable(&package, &package_title, interface, callable, &models);
     Some(Tool {
         id: format!("{package}/{}", callable.name),
         name: box_name(&package, callable),
@@ -810,123 +811,80 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
     })
 }
 
-/// Declarative single source of truth mapping a tool's package + declared model slots to its
-/// optional native prompt rewriter / expander (the Enhance step; never run at render).
-pub fn native_rewriter_of(
+/// Declaratively derive a tool's optional native prompt rewriter metadata from its
+/// `cozy.package/1` [`Interface`] / [`cozy_plugin_spec::ModelSpec`] (zero hardcoded model-name
+/// switches; generic custom/WASM tools with an expander slot remain supported automatically).
+pub fn native_rewriter_for_callable(
     package: &str,
     package_title: &str,
-    callable_name: &str,
+    interface: &Interface,
+    callable: &Callable,
     models: &[ToolModel],
 ) -> Option<ToolRewriter> {
-    let pkg = canonical_package_name(package).to_ascii_lowercase();
     let has_slot = |want: &str| {
         models
             .iter()
             .any(|m| crate::model_ref::slot_leaf(&m.slot).eq_ignore_ascii_case(want))
     };
-    let present_slots = |candidates: &[&str]| -> Vec<String> {
-        candidates
-            .iter()
-            .filter(|want| has_slot(want))
-            .map(|s| (*s).to_owned())
-            .collect()
-    };
 
-    match pkg.as_str() {
-        "minimax-h3-image" if has_slot("expander") => Some(ToolRewriter {
-            id: "native".to_owned(),
-            label: "MiniMax-H3-Image PE".to_owned(),
-            description: Some("MiniMax-H3-Image native prompt expander".to_owned()),
-            slots: present_slots(&["expander"]),
-        }),
-        "fibo-2" if has_slot("upsampler") || has_slot("edit_upsampler") => Some(ToolRewriter {
-            id: "native".to_owned(),
-            label: "Fibo-2 VLM".to_owned(),
-            description: Some("Bria Fibo-2 native JSON prompt expander".to_owned()),
-            slots: present_slots(&["upsampler", "edit_upsampler"]),
-        }),
-        "qwen-image-2" if has_slot("expander_t2i") || has_slot("expander_i2i") => Some(ToolRewriter {
-            id: "native".to_owned(),
-            label: "Qwen-Image 2.1 Enhancer".to_owned(),
-            description: Some("Qwen-Image 2.1 native T2I / I2I prompt enhancer".to_owned()),
-            slots: present_slots(&["expander_t2i", "expander_i2i"]),
-        }),
-        "flux.3-klein" | "flux-3-klein" if has_slot("expander") => Some(ToolRewriter {
-            id: "native".to_owned(),
-            label: "FLUX.3 Klein Upsampler".to_owned(),
-            description: Some("FLUX.3 Klein native Qwen3.5-9B prompt upsampler".to_owned()),
-            slots: present_slots(&["expander"]),
-        }),
-        "p-h3-image" if has_slot("expander") => Some(ToolRewriter {
-            id: "native".to_owned(),
-            label: "P-H3-Image Upsampler".to_owned(),
-            description: Some("P-H3-Image native Qwen3.5-9B prompt upsampler".to_owned()),
-            slots: present_slots(&["expander"]),
-        }),
-        "ideogram-4-6" if has_slot("magic_prompt_lora") => Some(ToolRewriter {
-            id: "native".to_owned(),
-            label: "Ideogram 4.6 Magic Prompt".to_owned(),
-            description: Some("Ideogram 4.6 native Qwen3-VL + Magic Prompt LoRA".to_owned()),
-            slots: present_slots(&["magic_prompt_lora", "text_encoder"]),
-        }),
-        "ltx-2.5" | "ltx-2-5"
-            if has_slot("text_encoder") && !callable_name.eq_ignore_ascii_case("retake") =>
-        {
-            Some(ToolRewriter {
-                id: "native".to_owned(),
-                label: "LTX-2.5 Gemma-4 Upsampler".to_owned(),
-                description: Some("LTX-2.5 native Gemma-4-12B video prompt upsampler".to_owned()),
-                slots: present_slots(&["text_encoder"]),
-            })
+    if let Some(cfg) = crate::prompt_compiler::resolve_native_rewriter_config(
+        package,
+        Some(interface),
+        &callable.name,
+    ) {
+        if !cfg.matches_slots(has_slot) {
+            return None;
         }
-        "kandinsky-6"
-            if has_slot("text_encoder") && !callable_name.eq_ignore_ascii_case("upscale") =>
-        {
-            Some(ToolRewriter {
-                id: "native".to_owned(),
-                label: "Kandinsky 6.0 Expander".to_owned(),
-                description: Some("Kandinsky 6.0 native Qwen2.5-VL-7B prompt expander".to_owned()),
-                slots: present_slots(&["text_encoder"]),
-            })
-        }
-        "hunyuan-image-3"
-            if (has_slot("model") || has_slot("full"))
-                && !callable_name.eq_ignore_ascii_case("quantize")
-                && !callable_name.eq_ignore_ascii_case("think") =>
-        {
-            Some(ToolRewriter {
-                id: "native".to_owned(),
-                label: "HunyuanImage 3.0 Think".to_owned(),
-                description: Some("HunyuanImage 3.0 native think & recaption".to_owned()),
-                slots: present_slots(&["model", "full"]),
-            })
-        }
-        _ => {
-            // Generic declarative fallback for custom/WASM tools that declare a dedicated expander/upsampler slot.
-            let generic_slots = present_slots(&[
-                "expander",
-                "expander_t2i",
-                "expander_i2i",
-                "upsampler",
-                "edit_upsampler",
-            ]);
-            if generic_slots.is_empty() {
-                None
-            } else {
-                let prefix = if package_title.trim().is_empty() {
-                    capitalized(&words(&pkg))
-                } else {
-                    package_title.trim().to_owned()
-                };
-                Some(ToolRewriter {
-                    id: "native".to_owned(),
-                    label: format!("{prefix} Native Enhancer"),
-                    description: Some("Model's native prompt expander".to_owned()),
-                    slots: generic_slots,
-                })
-            }
-        }
+        let slots: Vec<String> = cfg
+            .candidate_slots()
+            .into_iter()
+            .filter(|slot| has_slot(slot))
+            .map(str::to_owned)
+            .collect();
+        return Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: cfg.label,
+            description: (!cfg.description.is_empty()).then_some(cfg.description),
+            slots,
+        });
     }
+
+    // Only built-ins without a declared `native_rewriter` (or custom/WASM packages) reach here:
+    // if a built-in spec explicitly exists and declares no native rewriter (or excludes this
+    // entrypoint), do not fabricate one from generic slot heuristics.
+    if crate::builtins::find(package).is_some() {
+        return None;
+    }
+
+    // Generic declarative fallback for custom/WASM tools that declare a dedicated expander/upsampler slot.
+    const GENERIC_EXPANDER_SLOTS: &[&str] = &[
+        "expander",
+        "expander_t2i",
+        "expander_i2i",
+        "upsampler",
+        "edit_upsampler",
+    ];
+    let generic_slots: Vec<String> = GENERIC_EXPANDER_SLOTS
+        .iter()
+        .copied()
+        .filter(|slot| has_slot(slot))
+        .map(str::to_owned)
+        .collect();
+    if generic_slots.is_empty() {
+        return None;
+    }
+    let pkg = canonical_package_name(package).to_ascii_lowercase();
+    let prefix = if package_title.trim().is_empty() {
+        capitalized(&words(&pkg))
+    } else {
+        package_title.trim().to_owned()
+    };
+    Some(ToolRewriter {
+        id: "native".to_owned(),
+        label: format!("{prefix} Native Enhancer"),
+        description: Some("Model's native prompt expander".to_owned()),
+        slots: generic_slots,
+    })
 }
 
 /// Declarative single source of truth for whether a tool callable is eligible for automatic
@@ -1300,19 +1258,17 @@ mod tests {
     #[test]
     fn tools_of_hides_retired_preserve_toggles_from_older_hub_manifests() {
         let doc = json!({
-            "format": "cozy.package.interface/1",
-            "entrypoints": [{
+            "format": "cozy.package/1",
+            "package": "_/qwen-image-2",
+            "release": "0.17.0",
+            "functions": [{
                 "name": "image",
                 "tool": {"label": "Image", "named": "image"},
-                "invocable": {
-                    "module": "qwen_image_2",
-                    "export": "image",
-                    "defaults": {"request/keep_unchanged": true},
-                    "parameters": ["instructions", "keep_unchanged"]
-                },
+                "module": "qwen_image_2",
+                "export": "image",
                 "request": {
                     "fields": [
-                        {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "optional"},
+                        {"name": "instructions", "type": {"prompt": {"kinds": ["image"]}}, "wire": "optional"},
                         {"name": "keep_unchanged", "type": "bool", "wire": "optional", "default": true}
                     ]
                 },

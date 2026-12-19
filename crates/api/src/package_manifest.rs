@@ -20,9 +20,6 @@ use crate::custom_kernels::CustomKernelBundle;
 /// Canonical manifest schema/format identifier for `cozy.package/1`.
 pub const FORMAT: &str = "cozy.package/1";
 
-/// Legacy interface format still accepted when reading previously cached release cards.
-pub const LEGACY_INTERFACE_FORMAT: &str = "cozy.package.interface/1";
-
 /// Canonical versioned WIT host world implemented by `cozy-wasm-host` (`cozy:plugin@0.2.0`).
 pub const WIT_HOST_WORLD: &str = "cozy:plugin@0.2.0";
 
@@ -371,6 +368,333 @@ pub struct RecommendedDefaults {
     pub aspect_ratios: Vec<String>,
 }
 
+/// Owned `cozy.package/1` counterpart of [`cozy_plugin_spec::JsonRequiredFieldSpec`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRequiredField {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_array_object: Option<(String, String)>,
+}
+
+impl From<&cozy_plugin_spec::JsonRequiredFieldSpec> for JsonRequiredField {
+    fn from(spec: &cozy_plugin_spec::JsonRequiredFieldSpec) -> Self {
+        Self {
+            field: spec.field.to_owned(),
+            remove_alias: spec.remove_alias.map(str::to_owned),
+            fallback_keys: spec.fallback_keys.iter().map(|s| (*s).to_owned()).collect(),
+            fallback_array_object: spec
+                .fallback_array_object
+                .map(|(a, b)| (a.to_owned(), b.to_owned())),
+        }
+    }
+}
+
+/// Owned `cozy.package/1` counterpart of [`cozy_plugin_spec::JsonPromptSchemaSpec`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonPromptSchema {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub children: BTreeMap<String, JsonPromptSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_trigger_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_field: Option<JsonRequiredField>,
+}
+
+impl From<&cozy_plugin_spec::JsonPromptSchemaSpec> for JsonPromptSchema {
+    fn from(spec: &cozy_plugin_spec::JsonPromptSchemaSpec) -> Self {
+        Self {
+            key_order: spec.key_order.iter().map(|s| (*s).to_owned()).collect(),
+            drop_keys: spec.drop_keys.iter().map(|s| (*s).to_owned()).collect(),
+            children: spec
+                .children
+                .iter()
+                .map(|&(k, child)| (k.to_owned(), Self::from(child)))
+                .collect(),
+            wrap_key: spec.wrap_key.map(str::to_owned),
+            wrap_trigger_key: spec.wrap_trigger_key.map(str::to_owned),
+            required_field: spec.required_field.as_ref().map(JsonRequiredField::from),
+        }
+    }
+}
+
+/// Owned `cozy.package/1` user-turn formatting rule for a native prompt rewriter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeUserFormatConfig {
+    #[default]
+    Default,
+    PlainDraft,
+    Template {
+        template: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_aspect_ratio: Option<String>,
+    },
+    OptionalAspectPrefix {
+        prefix: String,
+        sep: String,
+    },
+    MediaHeaderPrefix {
+        item_template: String,
+    },
+    ReferenceAspectRatiosPrefix {
+        header: String,
+        item_template: String,
+        separator: String,
+        body_template: String,
+    },
+}
+
+impl From<cozy_plugin_spec::NativeUserFormat> for NativeUserFormatConfig {
+    fn from(spec: cozy_plugin_spec::NativeUserFormat) -> Self {
+        match spec {
+            cozy_plugin_spec::NativeUserFormat::Default => Self::Default,
+            cozy_plugin_spec::NativeUserFormat::PlainDraft => Self::PlainDraft,
+            cozy_plugin_spec::NativeUserFormat::Template {
+                template,
+                default_aspect_ratio,
+            } => Self::Template {
+                template: template.to_owned(),
+                default_aspect_ratio: default_aspect_ratio.map(str::to_owned),
+            },
+            cozy_plugin_spec::NativeUserFormat::OptionalAspectPrefix { prefix, sep } => {
+                Self::OptionalAspectPrefix {
+                    prefix: prefix.to_owned(),
+                    sep: sep.to_owned(),
+                }
+            }
+            cozy_plugin_spec::NativeUserFormat::MediaHeaderPrefix { item_template } => {
+                Self::MediaHeaderPrefix {
+                    item_template: item_template.to_owned(),
+                }
+            }
+            cozy_plugin_spec::NativeUserFormat::ReferenceAspectRatiosPrefix {
+                header,
+                item_template,
+                separator,
+                body_template,
+            } => Self::ReferenceAspectRatiosPrefix {
+                header: header.to_owned(),
+                item_template: item_template.to_owned(),
+                separator: separator.to_owned(),
+                body_template: body_template.to_owned(),
+            },
+        }
+    }
+}
+
+/// Owned `cozy.package/1` response unwrapper strategy for a native prompt rewriter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeOutputUnwrapConfig {
+    #[default]
+    None,
+    JsonField {
+        keys: Vec<String>,
+    },
+    StripTagPairs {
+        open: String,
+        close: String,
+    },
+    LastJsonObject {
+        prompt_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aspect_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratio_follow_key: Option<String>,
+    },
+}
+
+impl From<cozy_plugin_spec::NativeOutputUnwrapSpec> for NativeOutputUnwrapConfig {
+    fn from(spec: cozy_plugin_spec::NativeOutputUnwrapSpec) -> Self {
+        match spec {
+            cozy_plugin_spec::NativeOutputUnwrapSpec::None => Self::None,
+            cozy_plugin_spec::NativeOutputUnwrapSpec::JsonField(keys) => Self::JsonField {
+                keys: keys.iter().map(|s| (*s).to_owned()).collect(),
+            },
+            cozy_plugin_spec::NativeOutputUnwrapSpec::StripTagPairs { open, close } => {
+                Self::StripTagPairs {
+                    open: open.to_owned(),
+                    close: close.to_owned(),
+                }
+            }
+            cozy_plugin_spec::NativeOutputUnwrapSpec::LastJsonObject {
+                prompt_keys,
+                aspect_key,
+                ratio_follow_key,
+            } => Self::LastJsonObject {
+                prompt_keys: prompt_keys.iter().map(|s| (*s).to_owned()).collect(),
+                aspect_key: aspect_key.map(str::to_owned),
+                ratio_follow_key: ratio_follow_key.map(str::to_owned),
+            },
+        }
+    }
+}
+
+fn default_native_target() -> String {
+    "qwen3.5/ask".to_owned()
+}
+
+/// Owned `cozy.package/1` counterpart of [`cozy_plugin_spec::NativeRewriterSpec`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeRewriterConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_ref: String,
+    #[serde(default = "default_native_target")]
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub t2i_slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub i2i_slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_entrypoints: Vec<String>,
+    #[serde(default)]
+    pub mention_style: cozy_plugin_spec::NativeMentionStyle,
+    /// `None` inherits the compiled default system prompt; `Some("")` uses the checkpoint's embedded prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_t2i: Option<String>,
+    /// `None` inherits the compiled default system prompt; `Some("")` uses the checkpoint's embedded prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_i2i: Option<String>,
+    #[serde(default)]
+    pub user_t2i: NativeUserFormatConfig,
+    #[serde(default)]
+    pub user_i2i: NativeUserFormatConfig,
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_temperature: Option<f32>,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
+    #[serde(default)]
+    pub supports_negative: bool,
+    #[serde(default)]
+    pub unwrap: NativeOutputUnwrapConfig,
+}
+
+impl NativeRewriterConfig {
+    /// Whether this native rewriter applies to `entrypoint` (not listed in `excluded_entrypoints`).
+    pub fn applies_to_entrypoint(&self, entrypoint: &str) -> bool {
+        !self
+            .excluded_entrypoints
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(entrypoint))
+    }
+
+    /// Ordered candidate slot leaf names for checkpoint resolution in text-only vs image-conditioned mode.
+    pub fn slots_for(&self, has_images: bool) -> &[String] {
+        if has_images && !self.i2i_slots.is_empty() {
+            &self.i2i_slots
+        } else {
+            &self.t2i_slots
+        }
+    }
+
+    /// Deduplicated candidate slots (`lora_slot` first, then `t2i_slots`, then `i2i_slots`).
+    pub fn candidate_slots(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for slot in self
+            .lora_slot
+            .as_deref()
+            .into_iter()
+            .chain(self.t2i_slots.iter().map(String::as_str))
+            .chain(self.i2i_slots.iter().map(String::as_str))
+        {
+            if !out.contains(&slot) {
+                out.push(slot);
+            }
+        }
+        out
+    }
+
+    /// Whether a callable exposing slots satisfying `has_slot` qualifies for this native rewriter.
+    pub fn matches_slots<F: Fn(&str) -> bool>(&self, has_slot: F) -> bool {
+        if let Some(lora) = self.lora_slot.as_deref() {
+            has_slot(lora)
+        } else {
+            self.t2i_slots
+                .iter()
+                .chain(self.i2i_slots.iter())
+                .any(|slot| has_slot(slot))
+        }
+    }
+}
+
+impl From<&cozy_plugin_spec::NativeRewriterSpec> for NativeRewriterConfig {
+    fn from(spec: &cozy_plugin_spec::NativeRewriterSpec) -> Self {
+        Self {
+            label: spec.label.to_owned(),
+            description: spec.description.to_owned(),
+            model_ref: spec.model_ref.to_owned(),
+            target: if spec.target.is_empty() {
+                default_native_target()
+            } else {
+                spec.target.to_owned()
+            },
+            t2i_slots: spec.t2i_slots.iter().map(|s| (*s).to_owned()).collect(),
+            i2i_slots: spec.i2i_slots.iter().map(|s| (*s).to_owned()).collect(),
+            lora_slot: spec.lora_slot.map(str::to_owned),
+            excluded_entrypoints: spec
+                .excluded_entrypoints
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            mention_style: spec.mention_style,
+            system_t2i: match spec.system_t2i {
+                cozy_plugin_spec::NativeSystemPrompt::Default => None,
+                cozy_plugin_spec::NativeSystemPrompt::Static(s) => Some(s.to_owned()),
+            },
+            system_i2i: match spec.system_i2i {
+                cozy_plugin_spec::NativeSystemPrompt::Default => None,
+                cozy_plugin_spec::NativeSystemPrompt::Static(s) => Some(s.to_owned()),
+            },
+            user_t2i: NativeUserFormatConfig::from(spec.user_t2i),
+            user_i2i: NativeUserFormatConfig::from(spec.user_i2i),
+            temperature: spec.temperature,
+            edit_temperature: spec.edit_temperature,
+            max_tokens: spec.max_tokens,
+            edit_max_tokens: spec.edit_max_tokens,
+            top_p: spec.top_p,
+            top_k: spec.top_k,
+            presence_penalty: spec.presence_penalty,
+            edit_presence_penalty: spec.edit_presence_penalty,
+            thinking: spec.thinking,
+            stop: spec.stop.iter().map(|s| (*s).to_owned()).collect(),
+            supports_negative: spec.supports_negative,
+            unwrap: NativeOutputUnwrapConfig::from(spec.unwrap),
+        }
+    }
+}
+
 /// One dialect prompting profile inside a package manifest (`xs-251`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptDialectProfile {
@@ -434,6 +758,33 @@ pub struct PromptDialectProfile {
     /// Optional in-runtime prompt upsampler system prompts keyed by mode (`t2i`, `i2i`, `t2v`, `i2v`, ...).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub upsampler: BTreeMap<String, String>,
+    /// Whether references expand to visual traits/tags with no `<...>` labels (single-block output).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visual_traits_only: bool,
+    /// Whether attaching any image reference switches from T2I to the edit profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_mode_on_image_refs: bool,
+    /// Whether auto-aspect-ratio suggestion is embedded as a top-level JSON `"aspect_ratio"` field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suggest_aspect_ratio_in_json: bool,
+    /// Optional checkpoint-variant guidance appended when a photorealistic checkpoint is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photoreal_variant_note: Option<String>,
+    /// Optional checkpoint-variant guidance appended when a stylized checkpoint is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stylized_variant_note: Option<String>,
+    /// Extra dialect-specific mandatory hard rules appended to the compiled system prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hard_rules: Vec<String>,
+    /// Declarative canonical JSON output post-processing schema for generation mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_schema: Option<JsonPromptSchema>,
+    /// Declarative canonical JSON output post-processing schema for edit mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_json_schema: Option<JsonPromptSchema>,
+    /// Optional declarative native prompt rewriter specification (`cr-405` Wave 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_rewriter: Option<NativeRewriterConfig>,
 }
 
 fn default_dialect() -> String {
@@ -1072,219 +1423,21 @@ mod tests {
         assert_eq!(spec.render_rule(&ord_rule, 2, "x", ""), "the third image (2)");
     }
 
+    // Legacy `project_legacy_interface` / `LEGACY_INTERFACE_FORMAT` projection test removed in
+    // `cr-405` Wave 3 (Owner decision 2026-12-18: hard-cut `cozy.package.interface/1` projection).
     #[test]
-    fn project_legacy_interface_produces_valid_v1_entrypoints_for_old_pods() {
-        for pkg in ["_/flux-2", "_/qwen-image-2", "_/fibo-2", "_/hunyuan-image-3"] {
+    fn builtin_manifests_emit_canonical_package_v1_with_declarative_prompting() {
+        for pkg in ["_/flux-2", "_/qwen-image-2", "_/fibo-2", "_/hunyuan-image-3", "_/ideogram-4-6"] {
             let builtin = crate::builtins::find(pkg).expect(pkg);
             let native = builtin.interface_value();
             assert_eq!(native["format"], FORMAT);
-
-            let projected = project_legacy_interface(&native, Some(builtin.application));
-            assert_eq!(projected["format"], LEGACY_INTERFACE_FORMAT);
-            assert!(
-                projected["entrypoints"].is_array(),
-                "{pkg}: legacy projection must emit entrypoints[]"
-            );
-            assert!(
-                projected["application"].as_str().is_some_and(|s| !s.is_empty()),
-                "{pkg}: legacy projection must emit application"
-            );
-            for ep in projected["entrypoints"].as_array().unwrap() {
-                if let Some(models) = ep.get("models").and_then(Value::as_array) {
-                    for slot in models {
-                        let path = slot["path"].as_str().unwrap_or_default();
-                        assert!(
-                            path.contains(".models."),
-                            "{pkg}: legacy slot must carry <fn>.models.<slot> path, got {slot}"
-                        );
-                    }
-                }
-                if let Some(fields) = ep.pointer("/request/fields").and_then(Value::as_array) {
-                    for field in fields {
-                        if let Some(prompt) = field.pointer("/type/prompt") {
-                            assert!(
-                                prompt.is_array(),
-                                "{pkg}: legacy prompt field type must be array of kinds, got {prompt}"
-                            );
-                        }
-                    }
-                }
-            }
-            // Modern parser must also accept the projected legacy interface cleanly.
-            let iface = crate::interface::Interface::parse(&projected)
-                .expect("projected legacy interface must parse");
+            assert!(native["functions"].is_array());
+            assert!(native.get("entrypoints").is_none());
+            let parsed = PackageManifest::from_value(&native).expect("manifest parses");
+            assert!(parsed.validate_static().is_ok());
+            let iface = crate::interface::Interface::parse(&native)
+                .expect("cozy.package/1 manifest parses into Interface");
             assert!(!iface.callables.is_empty(), "{pkg}: callables must be non-empty");
         }
-
-        // Card-bytes helper rewrites cozy.package/1 cards and leaves legacy cards alone.
-        let flux = crate::builtins::find("_/flux-2").unwrap();
-        let card_bytes = serde_json::to_vec(&json!({
-            "interface": flux.interface_value(),
-            "digest": ""
-        }))
-        .unwrap();
-        let rewritten = project_legacy_card_bytes(&card_bytes, Some(flux.application))
-            .expect("cozy.package/1 card must be projected");
-        let rewritten_doc: Value = serde_json::from_slice(&rewritten).unwrap();
-        assert_eq!(rewritten_doc["interface"]["format"], LEGACY_INTERFACE_FORMAT);
-        assert!(
-            project_legacy_card_bytes(&rewritten, Some(flux.application)).is_none(),
-            "already-legacy card must not be rewritten again"
-        );
-    }
-}
-
-/// Project a `cozy.package/1` manifest into a `cozy.package.interface/1` document compatible with
-/// pre-`xs-247` Engine pods (which require `"format": "cozy.package.interface/1"`, `"entrypoints"`,
-/// `"path": "<fn>.models.<slot>"`, and array-typed `"prompt": ["image", ...]`).
-pub fn project_legacy_interface(manifest: &Value, fallback_application: Option<&str>) -> Value {
-    let fmt = manifest.get("format").and_then(Value::as_str).unwrap_or_default();
-    if fmt.starts_with("cozy.package.interface/")
-        && manifest.get("entrypoints").is_some_and(Value::is_array)
-    {
-        return manifest.clone();
-    }
-    let Some(mut obj) = manifest.as_object().cloned() else {
-        return manifest.clone();
-    };
-    obj.insert("format".into(), Value::String(LEGACY_INTERFACE_FORMAT.into()));
-    let has_app = obj
-        .get("application")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_app
-        && let Some(app) = fallback_application.map(str::trim).filter(|s| !s.is_empty())
-    {
-        obj.insert("application".into(), Value::String(app.to_owned()));
-    }
-    let raw_entries = obj
-        .get("functions")
-        .or_else(|| obj.get("entrypoints"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let entrypoints: Vec<Value> = raw_entries
-        .into_iter()
-        .map(project_legacy_entrypoint)
-        .collect();
-    obj.insert("entrypoints".into(), Value::Array(entrypoints));
-    Value::Object(obj)
-}
-
-/// Project a staged install card JSON blob (`{"interface": ..., "digest": ...}`) to legacy
-/// `cozy.package.interface/1` when its embedded `interface` uses `cozy.package/1`.
-/// Returns `None` if no projection is needed.
-pub fn project_legacy_card_bytes(
-    card_bytes: &[u8],
-    fallback_application: Option<&str>,
-) -> Option<Vec<u8>> {
-    let mut doc: Value = serde_json::from_slice(card_bytes).ok()?;
-    let iface = doc.get("interface")?;
-    if iface.get("format").and_then(Value::as_str) != Some(FORMAT) {
-        return None;
-    }
-    let projected = project_legacy_interface(iface, fallback_application);
-    doc.as_object_mut()?.insert("interface".into(), projected);
-    serde_json::to_vec(&doc).ok()
-}
-
-fn project_legacy_entrypoint(mut entry: Value) -> Value {
-    let Some(obj) = entry.as_object_mut() else {
-        return entry;
-    };
-    let fn_name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if let Some(models) = obj.get_mut("models").and_then(Value::as_array_mut) {
-        for slot in models {
-            project_legacy_model_slot(slot, &fn_name);
-        }
-    }
-    if let Some(calls) = obj.get_mut("calls").and_then(Value::as_array_mut) {
-        for call in calls {
-            let call_fn = call
-                .get("function")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if let Some(models) = call.get_mut("models").and_then(Value::as_array_mut) {
-                for slot in models {
-                    project_legacy_model_slot(slot, &call_fn);
-                }
-            }
-        }
-    }
-    if let Some(request) = obj.get_mut("request") {
-        project_legacy_struct(request);
-    }
-    if let Some(result) = obj.get_mut("result") {
-        project_legacy_struct(result);
-    }
-    entry
-}
-
-fn project_legacy_model_slot(slot: &mut Value, fn_name: &str) {
-    let Some(obj) = slot.as_object_mut() else {
-        return;
-    };
-    let has_path = obj
-        .get("path")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.contains(".models."));
-    if !has_path
-        && let Some(short) = obj
-            .get("slot")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && !fn_name.is_empty()
-    {
-        obj.insert("path".into(), Value::String(format!("{fn_name}.models.{short}")));
-    }
-}
-
-fn project_legacy_struct(node: &mut Value) {
-    let Some(obj) = node.as_object_mut() else {
-        return;
-    };
-    if let Some(fields) = obj.get_mut("fields").and_then(Value::as_array_mut) {
-        for field in fields {
-            if let Some(ty) = field.get_mut("type") {
-                project_legacy_type(ty);
-            }
-        }
-    }
-}
-
-fn project_legacy_type(ty: &mut Value) {
-    let Some(obj) = ty.as_object_mut() else {
-        return;
-    };
-    if let Some(prompt) = obj.get_mut("prompt")
-        && let Some(prompt_obj) = prompt.as_object()
-    {
-        let kinds = prompt_obj
-            .get("kinds")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        *prompt = Value::Array(kinds);
-        return;
-    }
-    if let Some(branches) = obj.get_mut("union").and_then(Value::as_array_mut) {
-        for branch in branches {
-            project_legacy_type(branch);
-        }
-    }
-    if let Some(item) = obj.get_mut("list") {
-        project_legacy_type(item);
-    }
-    if let Some(map_val) = obj.get_mut("map").and_then(|m| m.get_mut("value")) {
-        project_legacy_type(map_val);
-    }
-    if obj.contains_key("fields") {
-        project_legacy_struct(ty);
     }
 }

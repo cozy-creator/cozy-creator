@@ -24,10 +24,7 @@ use crate::{
     package_manifest::{PromptDialectProfile, dialect_from_tags},
 };
 
-/// Legacy schema identifier declared by `v0.49.x` `GET /v1/guides` and offline projections.
-pub const SCHEMA: &str = "cozy.lineage.guides/1";
-
-/// Canonical `cozy.package/1` schema identifier served by `v0.50.0+` TensorHub `GET /v1/guides`.
+/// Canonical `cozy.package/1` schema identifier served by TensorHub `GET /v1/guides` and offline projections.
 pub const PACKAGE_GUIDES_SCHEMA: &str = "cozy.package.guides/1";
 
 static REGISTRY: OnceLock<LineageGuideRegistry> = OnceLock::new();
@@ -230,10 +227,8 @@ fn guides_from_prompting_value(package: &str, summary: &str, raw: &Value) -> Vec
 }
 
 impl LineageGuideRegistry {
-    /// Parse a Hub `GET /v1/guides` JSON payload from either:
-    /// - `v0.50.0+` TensorHub (`schema: "cozy.package.guides/1"`), projecting every package's
-    ///   `prompting` profiles into [`LineageGuide`] rows; or
-    /// - `v0.49.x` TensorHub (`schema: "cozy.lineage.guides/1"`).
+    /// Parse a Hub `GET /v1/guides` JSON payload (`schema: "cozy.package.guides/1"`), projecting
+    /// every package's `prompting` profiles into [`LineageGuide`] rows.
     pub fn from_hub_json(value: Value) -> Result<Self, String> {
         let schema = value
             .get("schema")
@@ -255,9 +250,6 @@ impl LineageGuideRegistry {
                 version: 1,
                 guides,
             });
-        }
-        if schema == SCHEMA || schema.is_empty() {
-            return serde_json::from_value(value).map_err(|e| e.to_string());
         }
         Err(format!("unsupported /v1/guides schema {schema:?}"))
     }
@@ -320,7 +312,7 @@ pub fn registry() -> &'static LineageGuideRegistry {
             guides.extend(guides_from_interface(builtin.package, builtin.summary, &iface));
         }
         LineageGuideRegistry {
-            schema: SCHEMA.to_owned(),
+            schema: PACKAGE_GUIDES_SCHEMA.to_owned(),
             version: 1,
             guides,
         }
@@ -633,7 +625,7 @@ mod tests {
     #[test]
     fn manifest_derived_registry_contains_all_unique_lineages() {
         let reg = registry();
-        assert_eq!(reg.schema, SCHEMA);
+        assert_eq!(reg.schema, PACKAGE_GUIDES_SCHEMA);
         assert_eq!(reg.version, 1);
         assert_eq!(reg.guides.len(), EXPECTED_LINEAGES.len());
 
@@ -714,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn from_hub_json_parses_package_guides_v1_and_legacy_lineage_guides_v1() {
+    fn from_hub_json_parses_package_guides_v1_and_rejects_legacy_lineage_guides() {
         // Exact tensorhub#1726 GET /v1/guides response shape (`cozy.package.guides/1`).
         let flux_builtin = builtins::find("_/flux-2").expect("flux-2 builtin");
         let flux_manifest = flux_builtin.interface_value();
@@ -740,29 +732,14 @@ mod tests {
         assert_eq!(parsed.guides[0].family, "flux-2");
         assert!(!parsed.guides[0].prompting.rules.is_empty());
 
-        // Legacy v0.49.2 GET /v1/guides response shape (`cozy.lineage.guides/1`, even without version).
-        let v49_payload = serde_json::json!({
-            "schema": SCHEMA,
-            "guides": [
-                {
-                    "lineage": "flux-2",
-                    "family": "flux-2",
-                    "summary": "Legacy FLUX.2 guide",
-                    "prompting": {
-                        "dialect": "natural",
-                        "rules": "Write natural photography prose.",
-                        "supports_negative_prompt": false
-                    },
-                    "recommended": {}
-                }
-            ]
+        // Legacy `cozy.lineage.guides/1` was hard-cut in `cr-405` Wave 3 (Owner decision 2026-12-18).
+        let retired_payload = serde_json::json!({
+            "schema": "cozy.lineage.guides/1",
+            "guides": []
         });
-        let legacy = LineageGuideRegistry::from_hub_json(v49_payload)
-            .expect("legacy cozy.lineage.guides/1 must parse");
-        assert_eq!(legacy.schema, SCHEMA);
-        assert_eq!(legacy.version, 1);
-        assert_eq!(legacy.guides.len(), 1);
-        assert_eq!(legacy.guides[0].lineage, "flux-2");
+        let err = LineageGuideRegistry::from_hub_json(retired_payload)
+            .expect_err("retired cozy.lineage.guides/1 must be rejected");
+        assert!(err.contains("unsupported /v1/guides schema"));
 
         // Query mapping from lineage IDs to package slugs.
         assert_eq!(package_query_for_lineage("sdxl:pony-v6"), "_/sdxl");

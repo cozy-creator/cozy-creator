@@ -259,45 +259,20 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         on_starting: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<RewriteResponse, HostError> {
         let model = req.model.trim();
-        let guide = api::guides::find(model);
-        let mut system_parts = vec![format!(
-            "Rewrite the user prompt for target model `{model}`. Return only the rewritten prompt text."
-        )];
-        let mut json_schema: Option<String> = None;
-        let mut negative_prompt: Option<String> = None;
-        if let Some(g) = guide {
-            if !g.prompting.rules.trim().is_empty() {
-                system_parts.push(format!("Model prompting rules:\n{}", g.prompting.rules));
-            }
-            if !g.prompting.dialect.trim().is_empty() {
-                system_parts.push(format!("Target dialect: {}", g.prompting.dialect));
-            }
-            if !g.prompting.avoid.is_empty() {
-                system_parts.push(format!("Avoid: {}", g.prompting.avoid.join("; ")));
-            }
-            if let Some(ref hint) = g.prompting.json_schema_hint {
-                json_schema = Some(hint.clone());
-            }
-            negative_prompt = g.prompting.default_negative_prompt.clone();
-        }
-        if let Some(ref dialect) = req.dialect {
-            if !dialect.trim().is_empty() {
-                system_parts.push(format!("Requested dialect: {}", dialect.trim()));
-            }
-        }
-        if let Some(ref style) = req.style {
-            if !style.trim().is_empty() {
-                system_parts.push(format!("Requested style: {}", style.trim()));
-            }
-        }
+        let plan = api::prompt_compiler::compile_workflow_rewrite(
+            model,
+            &req.prompt,
+            req.dialect.as_deref(),
+            req.style.as_deref(),
+        );
         let llm_req = LlmRequest {
             model: None,
-            system: Some(system_parts.join("\n\n")),
-            prompt: req.prompt.trim().to_owned(),
+            system: Some(plan.system.clone()),
+            prompt: plan.user.clone(),
             images: Vec::new(),
-            max_tokens: Some(1024),
-            temperature: Some(0.4),
-            json_schema,
+            max_tokens: Some(plan.max_tokens),
+            temperature: Some(plan.temperature),
+            json_schema: plan.json_schema_hint.clone(),
         };
         let llm_resp = self.llm_ask(
             workflow_id,
@@ -308,8 +283,10 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
             timed_out,
             on_starting,
         )?;
+        let (prompt, negative_prompt) =
+            api::prompt_compiler::finalize_workflow_rewrite(&plan, &llm_resp.text);
         Ok(RewriteResponse {
-            prompt: llm_resp.text.trim().to_owned(),
+            prompt,
             negative_prompt,
             model: model.to_owned(),
         })

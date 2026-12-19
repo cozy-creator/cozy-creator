@@ -6,7 +6,6 @@ import { useSignal } from "../ui/signal"
 import { AUTO_TOOL_LABEL, AUTO_TOOL_TOOLTIP, isAutoTool } from "./autoRoute"
 import { AutoRouteBadge } from "./AutoRouteBadge"
 import { useCanvasStore, useElement } from "./context"
-import { FaceIdentityControl } from "./FaceIdentityControl"
 import { MegapixelsBarControl } from "./MegapixelsControl"
 import { ModelPicker, visibleSlotsOf } from "./ModelPicker"
 import { ModelConfig, activeModelRows, activeRewriterFor } from "./ModelConfig"
@@ -179,7 +178,6 @@ export function ToolLine({ name, view, width }: { name: string; view: NodeRecord
       <div className="image-version-row">
         <ToolName name={name} />
         <MegapixelsBarControl name={name} view={view} />
-        <FaceIdentityControl name={name} view={view} />
         {!auto && <ModelsButton name={name} open={picking} onToggle={() => setPicking((now) => !now)} />}
       </div>
       <AnimatePresence>

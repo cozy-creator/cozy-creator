@@ -199,6 +199,7 @@ pub struct OfficialPeConfig {
 
 fn callable_native_rewriter(
     package: &str,
+    interface: &api::interface::Interface,
     callable: &api::interface::Callable,
 ) -> Option<api::calcifer::tool::ToolRewriter> {
     let models: Vec<api::calcifer::tool::ToolModel> = callable
@@ -213,7 +214,7 @@ fn callable_native_rewriter(
             weights: slot.weights,
         })
         .collect();
-    api::calcifer::tool::native_rewriter_of(package, "", &callable.name, &models)
+    api::calcifer::tool::native_rewriter_for_callable(package, "", interface, callable, &models)
 }
 
 fn lookup_builtin_native_rewriter(model_name: &str) -> Option<api::calcifer::tool::ToolRewriter> {
@@ -252,7 +253,7 @@ fn lookup_builtin_native_rewriter(model_name: &str) -> Option<api::calcifer::too
             .callables
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(&func))?;
-        return callable_native_rewriter(builtin.package, callable);
+        return callable_native_rewriter(builtin.package, &iface, callable);
     }
 
     if let Some(native) = tools.into_iter().find_map(|t| t.native_rewriter) {
@@ -262,7 +263,7 @@ fn lookup_builtin_native_rewriter(model_name: &str) -> Option<api::calcifer::too
     iface
         .callables
         .iter()
-        .find_map(|c| callable_native_rewriter(builtin.package, c))
+        .find_map(|c| callable_native_rewriter(builtin.package, &iface, c))
 }
 
 /// Return the verified official dedicated prompt-expander metadata for `model_name` from
