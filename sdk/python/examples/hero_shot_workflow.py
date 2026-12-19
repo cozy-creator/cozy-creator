@@ -5,7 +5,7 @@ Demonstrates:
 2. Prompt rewriting (`POST /v1/projects/{id}/rewrite`)
 3. Generating drafts with `stays=True` (zero-round-trip remote ArtifactRef chaining)
 4. Structured-JSON VLM judging (`qwen4/ask` with `schema={...}`) in a retry loop
-5. Face refinement (`face-identity/refine_faces`) + final upscaling (`seedvr/upscale`)
+5. Face refinement (`face-identity/refine_faces`) + final upscaling (`upscale-models/upscale_image`)
 6. Releasing intermediate remote artifacts cleanly
 """
 
@@ -39,16 +39,16 @@ def generate_hero_shot(
     # Hint downstream stages so weights warm while generation runs.
     cozy.prefetch(
         [
-            "qwen-image-2/image",
-            "qwen4/ask",
-            "face-identity/refine_faces",
-            "seedvr/upscale",
+            cozy.models.QWEN_IMAGE_2_IMAGE,
+            cozy.models.QWEN4_ASK,
+            cozy.models.FACE_IDENTITY_REFINE_FACES,
+            cozy.models.UPSCALE_MODELS_UPSCALE_IMAGE,
         ]
     )
 
     rewritten = cozy.rewrite(
         concept,
-        tool="qwen-image-2/image",
+        tool=cozy.models.QWEN_IMAGE_2_IMAGE,
         mode="expand",
         aspect_ratio="16:9",
         project=project,
@@ -59,24 +59,30 @@ def generate_hero_shot(
     try:
         accepted: cozy.ArtifactRef | None = None
         for attempt in range(1, max_attempts + 1):
+            draft_request: cozy.models.QwenImage2ImageRequest = {
+                "instructions": prompt,
+                "aspect_ratio": "16:9",
+                "seed": 1000 + attempt,
+            }
             draft = cozy.run(
-                "qwen-image-2/image",
-                prompt=prompt,
-                aspect_ratio="16:9",
-                seed=1000 + attempt,
+                cozy.models.QWEN_IMAGE_2_IMAGE,
+                draft_request,
                 stays=True,
                 project=project,
             )
             draft_ref = draft.artifact
             remote_artifacts.append(draft_ref)
 
-            verdict_run = cozy.run(
-                "qwen4/ask",
-                image=draft_ref,
-                prompt=(
+            verdict_request: cozy.models.Qwen4AskRequest = {
+                "images": [draft_ref],
+                "prompt": (
                     "Grade this hero shot against the creative brief: "
                     f"{concept!r}. Check framing, lighting, and anatomical fidelity."
                 ),
+            }
+            verdict_run = cozy.run(
+                cozy.models.QWEN4_ASK,
+                verdict_request,
                 schema=JUDGE_SCHEMA,
                 project=project,
             )
@@ -96,11 +102,11 @@ def generate_hero_shot(
         if accepted is None:
             raise RuntimeError(f"Hero shot did not pass quality gate after {max_attempts} attempts.")
 
-        refine_inputs: dict[str, cozy.InputValue] = {"image": accepted}
+        refine_inputs: cozy.models.FaceIdentityRefineFacesRequest = {"image": accepted}
         if reference_face is not None:
-            refine_inputs["reference_face"] = reference_face
+            refine_inputs["references"] = [reference_face]
         refined = cozy.run(
-            "face-identity/refine_faces",
+            cozy.models.FACE_IDENTITY_REFINE_FACES,
             refine_inputs,
             stays=True,
             project=project,
@@ -108,10 +114,13 @@ def generate_hero_shot(
         refined_ref = refined.artifact
         remote_artifacts.append(refined_ref)
 
+        upscale_request: cozy.models.UpscaleModelsUpscaleImageRequest = {
+            "image": refined_ref,
+            "resolution": "2160p",
+        }
         final = cozy.run(
-            "seedvr/upscale",
-            image=refined_ref,
-            scale=2,
+            cozy.models.UPSCALE_MODELS_UPSCALE_IMAGE,
+            upscale_request,
             project=project,
         )
         final.download(dest=output_path)

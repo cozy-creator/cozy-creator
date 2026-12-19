@@ -6,18 +6,19 @@
  * 2. Prompt rewriting (`POST /v1/projects/{id}/rewrite`)
  * 3. Generating drafts with `stays: true` (zero-round-trip remote ArtifactRef chaining)
  * 4. Structured-JSON VLM judging (`qwen4/ask` with `schema`) in a retry loop
- * 5. Face refinement (`face-identity/refine_faces`) + final upscaling (`seedvr/upscale`)
+ * 5. Face refinement (`face-identity/refine_faces`) + final upscaling (`upscale-models/upscale_image`)
  * 6. Releasing intermediate remote artifacts cleanly
  */
 
 import {
   ArtifactRef,
+  MODEL_TARGETS,
   fromFile,
   prefetch,
   release,
   rewrite,
-  run,
-  type InputValue,
+  runModel,
+  type FaceIdentityRefineFacesRequest,
   type JsonObject,
 } from "../src/index.ts";
 
@@ -48,14 +49,14 @@ export async function generateHeroShot(options: {
   const maxAttempts = options.maxAttempts ?? 3;
 
   await prefetch([
-    "qwen-image-2/image",
-    "qwen4/ask",
-    "face-identity/refine_faces",
-    "seedvr/upscale",
+    MODEL_TARGETS.qwen_image_2.image,
+    MODEL_TARGETS.qwen4.ask,
+    MODEL_TARGETS.face_identity.refine_faces,
+    MODEL_TARGETS.upscale_models.upscale_image,
   ]);
 
   const rewritten = await rewrite(options.concept, {
-    tool: "qwen-image-2/image",
+    tool: MODEL_TARGETS.qwen_image_2.image,
     mode: "expand",
     aspectRatio: "16:9",
     project: options.project,
@@ -68,9 +69,9 @@ export async function generateHeroShot(options: {
     let accepted: ArtifactRef | undefined;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const draft = await run("qwen-image-2/image", {
+      const draft = await runModel(MODEL_TARGETS.qwen_image_2.image, {
         input: {
-          prompt,
+          instructions: prompt,
           aspect_ratio: "16:9",
           seed: 1000 + attempt,
         },
@@ -80,14 +81,17 @@ export async function generateHeroShot(options: {
       const draftRef = draft.artifact;
       remoteArtifacts.push(draftRef);
 
-      const verdictRun = await run<JudgeVerdict>("qwen4/ask", {
-        input: {
-          image: draftRef,
-          prompt: `Grade this hero shot against the creative brief: ${JSON.stringify(options.concept)}. Check framing, lighting, and anatomical fidelity.`,
+      const verdictRun = await runModel<typeof MODEL_TARGETS.qwen4.ask, JudgeVerdict>(
+        MODEL_TARGETS.qwen4.ask,
+        {
+          input: {
+            images: [draftRef],
+            prompt: `Grade this hero shot against the creative brief: ${JSON.stringify(options.concept)}. Check framing, lighting, and anatomical fidelity.`,
+          },
+          schema: JUDGE_SCHEMA,
+          project: options.project,
         },
-        schema: JUDGE_SCHEMA,
-        project: options.project,
-      });
+      );
 
       const verdict = verdictRun.json;
       if (verdict.passed) {
@@ -109,11 +113,11 @@ export async function generateHeroShot(options: {
       throw new Error(`Hero shot did not pass quality gate after ${maxAttempts} attempts.`);
     }
 
-    const refineInput: Record<string, InputValue> = { image: accepted };
+    const refineInput: FaceIdentityRefineFacesRequest = { image: accepted };
     if (options.referenceFacePath) {
-      refineInput.reference_face = fromFile(options.referenceFacePath);
+      refineInput.references = [fromFile(options.referenceFacePath)];
     }
-    const refined = await run("face-identity/refine_faces", {
+    const refined = await runModel(MODEL_TARGETS.face_identity.refine_faces, {
       input: refineInput,
       stays: true,
       project: options.project,
@@ -121,8 +125,8 @@ export async function generateHeroShot(options: {
     const refinedRef = refined.artifact;
     remoteArtifacts.push(refinedRef);
 
-    const final = await run("seedvr/upscale", {
-      input: { image: refinedRef, scale: 2 },
+    const final = await runModel(MODEL_TARGETS.upscale_models.upscale_image, {
+      input: { image: refinedRef, resolution: "2160p" },
       project: options.project,
     });
     await final.download({ dest: outputPath });

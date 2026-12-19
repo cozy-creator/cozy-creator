@@ -11,6 +11,8 @@
 
 pub mod models;
 pub mod shared;
+#[path = "targets.gen.rs"]
+pub mod targets;
 
 pub use cozy_plugin_spec::{ModelSpec, RuntimeKind};
 
@@ -51,7 +53,10 @@ pub const ALL_SPECS: &[&ModelSpec] = CATALOG;
 /// Look up a built-in [`ModelSpec`] by canonical package id (`_/flux-2`), short name (`flux-2`),
 /// versioned ref (`_/flux-2@0.13.2`), or alias (`flux-3-klein`, `upscale-dat2`).
 pub fn find_spec(id_or_alias: &str) -> Option<&'static ModelSpec> {
-    CATALOG.iter().copied().find(|spec| spec.matches_id(id_or_alias))
+    CATALOG
+        .iter()
+        .copied()
+        .find(|spec| spec.matches_id(id_or_alias))
 }
 
 /// Look up a built-in [`ModelSpec`] by its executor application entrypoint (`flux_2:app`, `h3:app`).
@@ -193,5 +198,25 @@ mod tests {
             .check_retired_field(Some("generate"), "keep_unchanged")
             .unwrap_err();
         assert!(matches!(err, SchemaError::RetiredField { .. }));
+    }
+
+    #[test]
+    fn generated_targets_module_matches_all_specs() {
+        let total_entrypoints: usize = ALL_SPECS.iter().map(|s| s.entrypoints.len()).sum();
+        assert_eq!(targets::ALL_TARGETS.len(), total_entrypoints);
+        assert_eq!(targets::ALL_TARGET_SPECS.len(), total_entrypoints);
+
+        assert_eq!(targets::flux_3_klein::IMAGE, "flux.3-klein/image");
+        assert_eq!(targets::qwen_image_2::IMAGE, "qwen-image-2/image");
+        assert_eq!(targets::qwen4::ASK, "qwen4/ask");
+        assert_eq!(
+            targets::upscale_models::UPSCALE_IMAGE,
+            "upscale-models/upscale_image"
+        );
+        assert!(targets::is_known_target(
+            targets::upscale_models::UPSCALE_IMAGE
+        ));
+        assert!(!targets::is_known_target("seedvr/upscale"));
+        assert!(targets::find_target("flux.3-klein/image").is_some());
     }
 }

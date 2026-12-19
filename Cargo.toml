@@ -8,6 +8,7 @@ members = [
     "crates/calcifer",
     "crates/cli",
     "crates/cozy",
+    "crates/cozy-codegen",
     "crates/cozy-eval",
     "crates/cozy-journeys",
     "crates/cozy-inputs-derive",

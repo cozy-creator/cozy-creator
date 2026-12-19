@@ -24,6 +24,13 @@ import {
   errorFromResponse,
   type CozyErrorOptions,
 } from "./errors.ts";
+import {
+  createModels,
+  runModelWith,
+  type CozyModels,
+  type ModelTarget,
+  type TypedRunOptions,
+} from "./models.gen.ts";
 import { parseSseStream, type SseFrame } from "./sse.ts";
 import {
   missingRanges,
@@ -92,6 +99,17 @@ export function run<TJson = JsonValue>(
   options?: RunOptions,
 ): Promise<RunResult<TJson>> {
   return defaultClient().run<TJson>(target, options);
+}
+
+export function runModel<T extends ModelTarget, TJson = JsonValue>(
+  target: T,
+  options: TypedRunOptions<T>,
+): Promise<RunResult<TJson>> {
+  return runModelWith<T, TJson>(defaultClient(), target, options);
+}
+
+export function models(client: CozyClient = defaultClient()): CozyModels {
+  return createModels(client);
 }
 
 export function rewrite(prompt: string, options?: RewriteOptions): Promise<RewriteResult> {
@@ -185,3 +203,5 @@ export type {
   UploadRangesOptions,
   UploadedFile,
 };
+
+export * from "./models.gen.ts";
