@@ -1,0 +1,56 @@
+//! Unified pure-Rust Strassen prefill & atomic rollback decode state machine for all Cozy
+//! diffusion text encoders and native LLMs (`cr-401`, `cr-417`, `cr-418`, `cr-421`).
+//!
+//! Strictly `#![forbid(unsafe_code)]`:
+//! - [`config`]: Unified [`QwenLmConfig`] & [`QwenArch`] covering `Qwen25Vl`, `Qwen3`, `Qwen3Vl`,
+//!   `Qwen35`, `Qwen35Moe`, `Qwen4Exp`, `Mistral3` (FLUX.2 `[dev]`), and `Gemma4` (LTX-2.5).
+//! - [`rope`]: 1D RoPE, partial/proportional RoPE, and 3D M-RoPE (`Contiguous` & `Interleaved`).
+//! - [`gdn`]: Gated DeltaNet chunked prefill, depthwise causal Conv1d, and exact single-token
+//!   rank-1 recurrence shared with replay rollback.
+//! - [`vision`]: [`VisionTower`] trait and [`QwenVisionTower`] patch-embed / ViT / spatial merger
+//!   / DeepStack pipeline.
+//! - [`model`]: Read-only shared [`QwenLmModel`] weights & Strassen forward building blocks.
+//! - [`prefill`]: Stateless [`PrefillOnlyCtx`] text-encoder hidden-state extraction structurally
+//!   isolated from chat state (`cr-418`).
+//! - [`state_machine`]: Exact `cr-417` [`DecodeStateMachine`] & [`ChatSessionState`] covering
+//!   atomic rollback across KV, GDN + conv replay, QSA indexer + pooled keys, PLE conv + n-gram
+//!   window, MTP KV + indexer + `pending_h`, constrained grammar masks, and canonical sampling.
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+
+pub mod config;
+pub mod gdn;
+pub mod model;
+pub mod prefill;
+pub mod rope;
+pub mod state_machine;
+pub mod vision;
+
+#[cfg(test)]
+mod tests;
+
+pub use config::{
+    LayerAttentionKind, LayerFfnKind, MropeLayout, MtpConfig, PleConfig, QwenArch, QwenLmConfig,
+    VisionTowerConfig,
+};
+pub use gdn::{GatedDeltaNetLayer, GdnSpec, PendingGdnToken, causal_conv1d_silu_step, gdn_chunk_forward, gdn_step_single_token};
+pub use model::{
+    DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeExpertWeights, MoeMlpLayer,
+    PleLayerProjection, QsaAttentionLayer, QwenDecoderLayer, QwenLmModel,
+};
+pub use prefill::{
+    HiddenStatePacking, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
+};
+pub use rope::{build_layer_rope_table, build_mrope_positions};
+pub use state_machine::{
+    ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
+    DraftPlan, GdnRecurrentSnapshot, GrammarMatcher, GrammarState, KvCacheState, MtpBlockState,
+    PenaltyHistogram, PleConvHistory, PleTokenWindow, PrefixSnapshot, QsaIndexerState,
+    SamplingParams, StateMachineError, StateResult, StrictJsonGrammar, TokenMask, VerifyOutcome,
+    VerifyTokenOutputs, ple_ngram_hash, sample_canonical,
+};
+pub use vision::{
+    QwenPatchMerger, QwenVisionBlock, QwenVisionTower, VisionEncodeOutput, VisionPatchBatch,
+    VisionPrefillInjection, VisionTower,
+};

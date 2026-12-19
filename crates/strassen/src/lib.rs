@@ -22,6 +22,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod tokenizer_regex;
 mod v1;
 
 pub mod scheduler;
