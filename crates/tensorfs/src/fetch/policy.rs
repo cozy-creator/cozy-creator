@@ -35,6 +35,42 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The origins this process's operator declared local: set once, before any fetch.
 static LOCAL: OnceLock<Vec<String>> = OnceLock::new();
 
+/// Test-only loopback origin list so multiple unit tests inside the shared `--lib` test binary
+/// can each bind an ephemeral `http://127.0.0.1:<port>` server without colliding on the
+/// production once-only `LOCAL` declaration. Compiled out in non-test builds.
+#[cfg(test)]
+static TEST_LOCAL: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) struct TestLocalGuard(String);
+
+#[cfg(test)]
+impl Drop for TestLocalGuard {
+    fn drop(&mut self) {
+        if let Some(list) = TEST_LOCAL.get() {
+            let mut guard = list.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|o| o == &self.0) {
+                guard.swap_remove(pos);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn declare_local_for_test(origin: &str) -> TestLocalGuard {
+    let key = origin_of(origin).expect("test local origin must be http(s)");
+    let parsed = super::net::Url::parse(&key).expect("valid test origin url");
+    assert_eq!(
+        parsed.host_str(),
+        Some("127.0.0.1"),
+        "declare_local_for_test only permits 127.0.0.1 loopback test servers"
+    );
+    let list = TEST_LOCAL.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = list.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.push(key.clone());
+    TestLocalGuard(key)
+}
+
 /// Declares the origins a loopback or private address and plaintext http are admitted for, the
 /// operator's configuration and never request data. The first declaration stands; one that would
 /// change it is refused. Undeclared, the process reads `TENSORFS_LOCAL_ORIGINS` (comma-separated).
@@ -63,17 +99,51 @@ pub fn local_origins() -> &'static [String] {
 
 /// Whether `url`'s origin is one the operator declared local.
 pub fn is_local(url: &str) -> bool {
-    origin_of(url).is_some_and(|origin| local_origins().contains(&origin))
+    let Some(origin) = origin_of(url) else {
+        return false;
+    };
+    if local_origins().contains(&origin) {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(list) = TEST_LOCAL.get() {
+        if list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&origin)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether any declared local origin is on `host`: what the resolver, which sees no port, admits
 /// after [`SourcePolicy::check`] judged the whole URL.
 fn local_host(host: &str) -> bool {
     let host = host.trim_matches(['[', ']']);
-    local_origins().iter().any(|origin| {
+    let matches_origin = |origin: &str| {
         let parsed = super::net::Url::parse(origin).ok();
-        parsed.as_ref().and_then(|u| u.host_str()).is_some_and(|at| at.trim_matches(['[', ']']).eq_ignore_ascii_case(host))
-    })
+        parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .is_some_and(|at| at.trim_matches(['[', ']']).eq_ignore_ascii_case(host))
+    };
+    if local_origins().iter().any(|origin| matches_origin(origin)) {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(list) = TEST_LOCAL.get() {
+        if list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|origin| matches_origin(origin))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `scheme://host[:port]` of an http(s) URL, the default port omitted.
