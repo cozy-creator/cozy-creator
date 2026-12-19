@@ -251,6 +251,8 @@ elseif(STRASSEN_OS STREQUAL "windows")
         endif()
     endforeach()
     list(REMOVE_DUPLICATES _exported_syms)
+    # `cudart_static.lib` unconditionally injects `NvOptimusEnablementCuda` into Windows DLL exports.
+    list(REMOVE_ITEM _exported_syms "NvOptimusEnablementCuda")
     if(NOT _exported_syms STREQUAL "kernel_table")
         message(FATAL_ERROR
             "verify_sidecar: expected sole DLL export 'kernel_table' in ${SIDECAR_PATH}, got: [${_exported_syms}]")
