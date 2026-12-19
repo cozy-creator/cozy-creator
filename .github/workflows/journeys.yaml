@@ -384,6 +384,8 @@ jobs:
           echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
           echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: Install web/journeys and Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         run: |
           pnpm --dir web/journeys install
           pnpm --dir web/journeys exec playwright install chromium --with-deps
@@ -391,6 +393,7 @@ jobs:
         env:
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
           COZY_SHA: ${{ steps.bin.outputs.cozy_sha }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         run: |
           set -euo pipefail
           ISO_HOME=$(mktemp -d)
@@ -573,6 +576,7 @@ jobs:
               SIDECAR_ARG="$CANDIDATE_SIDECAR"
             fi
           fi
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
           pnpm --dir web/journeys install
           pnpm --dir web/journeys exec playwright install chromium --with-deps
           echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
@@ -877,6 +881,7 @@ jobs:
           unset COZY_HOME || true
           export COZY_JOURNEY_MACHINE="$POD"
           export COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/gpu-artifacts"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
           UI_URL=$(jq -r '.url' "$RUNNER_TEMP/gpu-open.json")
           export COZY_UI_URL="${UI_URL%/}"
           resolved_sha=$(git rev-parse HEAD)

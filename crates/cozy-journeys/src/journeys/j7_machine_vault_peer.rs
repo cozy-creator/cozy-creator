@@ -141,7 +141,8 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &["get", "zk_note", "zk_media"],
         &src_proj.path,
     )?;
-    let src_yaml_sha256 = hex::encode(Sha256::digest(src_yaml_rec.stdout.as_bytes()));
+    let src_yaml_canonical = canonicalize_vault_yaml(&src_yaml_rec.stdout);
+    let src_yaml_sha256 = hex::encode(Sha256::digest(src_yaml_canonical.as_bytes()));
     let src_nodes = runner_a.run_json(
         "peer_a: get source nodes full",
         &["get", "--all", "--full", "--json"],
@@ -215,7 +216,8 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         &["get", "zk_note", "zk_media"],
         &clone_proj.path,
     )?;
-    let cloned_yaml_sha256 = hex::encode(Sha256::digest(cloned_yaml_rec.stdout.as_bytes()));
+    let cloned_yaml_canonical = canonicalize_vault_yaml(&cloned_yaml_rec.stdout);
+    let cloned_yaml_sha256 = hex::encode(Sha256::digest(cloned_yaml_canonical.as_bytes()));
     let cloned_nodes = runner_a.run_json(
         "peer_a: get cloned nodes full",
         &["get", "--all", "--full", "--json"],
@@ -237,8 +239,7 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     }
     if src_yaml_sha256 != cloned_yaml_sha256 {
         return Err(JourneyError::Assertion(format!(
-            "vault clone YAML SHA-256 mismatch: src={src_yaml_sha256} != cloned={cloned_yaml_sha256}\nsrc_yaml:\n{}\ncloned_yaml:\n{}",
-            src_yaml_rec.stdout, cloned_yaml_rec.stdout
+            "vault clone canonical YAML SHA-256 mismatch: src={src_yaml_sha256} != cloned={cloned_yaml_sha256}\nsrc_canonical:\n{src_yaml_canonical}\ncloned_canonical:\n{cloned_yaml_canonical}"
         )));
     }
 
@@ -431,14 +432,58 @@ fn build_unique_test_png() -> Result<(Vec<u8>, Vec<u8>), JourneyError> {
     Ok((png, slice))
 }
 
-/// Canonical SHA-256 of immutable take metadata fields (`number`, `sha256`, `file`, `width`, `height`).
+/// Canonicalize `cozy get` YAML across distinct local vault checkouts:
+/// - Replace machine-local absolute `file:` paths with their content-addressed basename
+///   (the full binary file SHA-256 is verified separately from disk).
+/// - Drop local board `rev:` revision hashes and lazy local-probe `width`/`height` fields
+///   (actual decoded image dimensions are verified directly via `verify_image` on both checkouts).
+fn canonicalize_vault_yaml(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len());
+    for line in yaml.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("rev:")
+            || trimmed.starts_with("width:")
+            || trimmed.starts_with("height:")
+        {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("file:") {
+            let indent_len = line.len() - trimmed.len();
+            let raw_path = rest.trim().trim_matches('"').trim_matches('\'');
+            let basename = Path::new(raw_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(raw_path);
+            out.push_str(&line[..indent_len]);
+            out.push_str("file: ");
+            out.push_str(basename);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Canonical SHA-256 of immutable take metadata fields (`number`, `id`, `origin`, `state`, `media`,
+/// `sha256`, and content-addressed `file` basename). Actual decoded pixel dimensions are verified
+/// independently via `strassen_media::verify_image`.
 fn canonical_take_meta_sha256(take: &Value) -> Result<String, JourneyError> {
+    let file_basename = take
+        .get("file")
+        .and_then(Value::as_str)
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
     let canonical = json!({
         "number": take.get("number"),
+        "id": take.get("id"),
+        "origin": take.get("origin"),
+        "state": take.get("state"),
+        "media": take.get("media"),
         "sha256": take.get("sha256"),
-        "file": take.get("file"),
-        "width": take.get("width"),
-        "height": take.get("height"),
+        "file_basename": file_basename,
     });
     let bytes = serde_json::to_vec(&canonical)?;
     Ok(hex::encode(Sha256::digest(&bytes)))
