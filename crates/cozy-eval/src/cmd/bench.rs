@@ -559,10 +559,12 @@ impl BenchRcArgs {
             let mut comfy_guard =
                 ConsecutiveFailureGuard::new(self.max_consecutive_failures, "rc:comfyui");
             for model in &comfy_models {
+                let mut ran_model_cell = false;
                 for case in &cases {
                     if !model.supports_case(&case.id) {
                         continue;
                     }
+                    ran_model_cell = true;
                     let cell_label = format!("{}/{}", model.id, case.id);
                     match comfy.run_case(&cache, &self.machine, &gpu_sku, model, case, &fingerprint) {
                         Ok(rec) => {
@@ -579,24 +581,34 @@ impl BenchRcArgs {
                                     .as_deref()
                                     .unwrap_or(rec.status.as_str());
                                 eprintln!("warning: rc:comfyui {cell_label} failed: {reason}");
-                                comfy_guard.record_failure(&cell_label, reason)?;
+                                if let Err(abort) = comfy_guard.record_failure(&cell_label, reason) {
+                                    comfy.cleanup_hf_cache(&self.machine);
+                                    comfy.resume_cozy_prewarm(&self.machine);
+                                    return Err(abort);
+                                }
                             }
                         }
                         Err(err) => {
                             if is_fatal_preflight_error(&err) {
+                                comfy.cleanup_hf_cache(&self.machine);
                                 comfy.resume_cozy_prewarm(&self.machine);
                                 return Err(err);
                             }
                             let reason = err.to_string();
                             eprintln!("warning: rc:comfyui {cell_label} errored: {reason}");
                             if let Err(abort) = comfy_guard.record_failure(&cell_label, &reason) {
+                                comfy.cleanup_hf_cache(&self.machine);
                                 comfy.resume_cozy_prewarm(&self.machine);
                                 return Err(abort);
                             }
                         }
                     }
                 }
+                if ran_model_cell {
+                    comfy.cleanup_hf_cache(&self.machine);
+                }
             }
+            comfy.cleanup_hf_cache(&self.machine);
             comfy.resume_cozy_prewarm(&self.machine);
         }
 
@@ -977,10 +989,12 @@ impl BenchRunArgs {
                     format!("comfyui:{gpu_sku}"),
                 );
                 for model in &comfy_models {
+                    let mut ran_model_cell = false;
                     for case in &cases {
                         if !model.supports_case(&case.id) {
                             continue;
                         }
+                        ran_model_cell = true;
                         let cell_label = format!("{}/{}", model.id, case.id);
                         match comfy.run_case(&cache, &pod_name, gpu_sku, model, case, &fingerprint) {
                             Ok(rec) => {
@@ -999,11 +1013,16 @@ impl BenchRunArgs {
                                     eprintln!(
                                         "warning: comfyui {gpu_sku} {cell_label} failed: {reason}"
                                     );
-                                    comfy_guard.record_failure(&cell_label, reason)?;
+                                    if let Err(abort) = comfy_guard.record_failure(&cell_label, reason) {
+                                        comfy.cleanup_hf_cache(&pod_name);
+                                        comfy.resume_cozy_prewarm(&pod_name);
+                                        return Err(abort);
+                                    }
                                 }
                             }
                             Err(err) => {
                                 if is_fatal_preflight_error(&err) {
+                                    comfy.cleanup_hf_cache(&pod_name);
                                     comfy.resume_cozy_prewarm(&pod_name);
                                     return Err(err);
                                 }
@@ -1012,13 +1031,18 @@ impl BenchRunArgs {
                                     "warning: comfyui {gpu_sku} {cell_label} failed: {reason}"
                                 );
                                 if let Err(abort) = comfy_guard.record_failure(&cell_label, &reason) {
+                                    comfy.cleanup_hf_cache(&pod_name);
                                     comfy.resume_cozy_prewarm(&pod_name);
                                     return Err(abort);
                                 }
                             }
                         }
                     }
+                    if ran_model_cell {
+                        comfy.cleanup_hf_cache(&pod_name);
+                    }
                 }
+                comfy.cleanup_hf_cache(&pod_name);
                 comfy.resume_cozy_prewarm(&pod_name);
 
                 let gpu_cozy = CozyRunner::new(CozyRunnerConfig {

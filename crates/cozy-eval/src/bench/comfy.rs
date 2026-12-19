@@ -327,6 +327,39 @@ impl ComfyRunner {
         let _ = cmd.output();
     }
 
+    /// Purge downloaded ComfyUI HuggingFace model weights (`<comfy_dir>/hf/hub`, `<comfy_dir>/hf/xet`)
+    /// and dangling symlinks under `<comfy_dir>/ComfyUI/models` on `pod_name`.
+    ///
+    /// Called after each model's case group completes (and before Cozy starts on the same pod) so
+    /// multi-model ComfyUI matrices never accumulate 150+ GiB of HF cache and trigger
+    /// `machine_disk_full` on 200–300 GiB GPU pods (`ev-025`).
+    pub fn cleanup_hf_cache(&self, pod_name: &str) {
+        if self.dry_run {
+            return;
+        }
+        let script = build_cleanup_hf_cache_script(&self.comfy_dir);
+        match run_pod_shell_raw(&self.cozy_bin, pod_name, &script) {
+            Ok((true, _, _)) => {
+                println!(
+                    "[comfy] purged ComfyUI HF weight cache under `{}/hf` on `{pod_name}`",
+                    self.comfy_dir
+                );
+            }
+            Ok((false, stdout, stderr)) => {
+                let msg = combine_diagnostics(&stdout, &stderr);
+                eprintln!(
+                    "warning: [comfy] failed to purge HF cache under `{}/hf` on `{pod_name}`: {msg}",
+                    self.comfy_dir
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: [comfy] failed invoking HF cache cleanup on `{pod_name}`: {err}"
+                );
+            }
+        }
+    }
+
     /// Idle-GPU preflight check: evicts idle Cozy residency / pauses speculative prewarm, then runs
     /// `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader`
     /// on `pod_name` and aborts immediately if `> 1024 MiB` remains in use.
@@ -1140,6 +1173,21 @@ fn median_f64(values: &[f64]) -> Option<f64> {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// Build the POSIX shell script that purges downloaded HuggingFace weight caches under
+/// `<comfy_dir>/hf/{hub,xet}` and removes dangling symlinks under `<comfy_dir>/ComfyUI/models`,
+/// while keeping the isolated `.venv`, upstream ComfyUI source, and custom nodes intact.
+fn build_cleanup_hf_cache_script(comfy_dir: &str) -> String {
+    let dir_esc = shell_escape_single(comfy_dir);
+    format!(
+        "set -eu\n\
+         DIR='{dir_esc}'\n\
+         rm -rf \"$DIR/hf/hub\" \"$DIR/hf/xet\"\n\
+         if [ -d \"$DIR/ComfyUI/models\" ]; then\n\
+           find \"$DIR/ComfyUI/models\" -type l ! -exec test -e {{}} \\; -delete 2>/dev/null || true\n\
+         fi\n"
+    )
 }
 
 /// Build the POSIX shell script that ensures ComfyUI, custom nodes, and [`COMFY_PINNED_DEPS`]
@@ -2439,5 +2487,15 @@ mod tests {
                 "expected ComfyUI support for `{required}`"
             );
         }
+    }
+
+    #[test]
+    fn cleanup_hf_cache_script_is_posix_and_preserves_venv() {
+        let script = build_cleanup_hf_cache_script("/var/tmp/cozy-bench-comfy");
+        assert!(script.starts_with("set -eu\n"));
+        assert!(!script.contains("pipefail"));
+        assert!(script.contains("rm -rf \"$DIR/hf/hub\" \"$DIR/hf/xet\""));
+        assert!(script.contains("find \"$DIR/ComfyUI/models\" -type l"));
+        assert!(!script.contains(".venv"));
     }
 }
