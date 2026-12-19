@@ -17,10 +17,12 @@ default = []
 cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
+cozy-plugin-spec.workspace = true
 rayon = "1.12.0"
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
+strassen-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }

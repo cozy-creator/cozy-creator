@@ -1832,6 +1832,60 @@ pub fn parse_ph3_upsampler_answer(raw_output: &str, is_edit: bool) -> Option<Str
     Some(prompt.to_owned())
 }
 
+fn decode_tensorfs_bytes_to_f32(
+    dtype: &TensorFsDtype,
+    raw: &[u8],
+    key: &str,
+) -> Result<Vec<f32>> {
+    match dtype {
+        TensorFsDtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "TextConnector {key} F32 byte length {} not divisible by 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect())
+        }
+        TensorFsDtype::BF16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "TextConnector {key} BF16 byte length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
+                .collect())
+        }
+        TensorFsDtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "TextConnector {key} F16 byte length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c)))
+                .collect())
+        }
+        other => Err(MinimaxH3Error::Config(format!(
+            "TextConnector {key} unsupported dtype {other:?} (expected F32/BF16/F16)"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2118,59 +2172,5 @@ mod tests {
         assert_eq!(model.variant_name(), "p-h3-image");
         assert_eq!(model.component_name(), "transformer");
         assert_eq!(model.expected_tensors().len(), 638);
-    }
-}
-
-fn decode_tensorfs_bytes_to_f32(
-    dtype: &TensorFsDtype,
-    raw: &[u8],
-    key: &str,
-) -> Result<Vec<f32>> {
-    match dtype {
-        TensorFsDtype::F32 => {
-            if !raw.len().is_multiple_of(4) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "TextConnector {key} F32 byte length {} not divisible by 4",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect())
-        }
-        TensorFsDtype::BF16 => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "TextConnector {key} BF16 byte length {} not divisible by 2",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
-                .collect())
-        }
-        TensorFsDtype::F16 => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "TextConnector {key} F16 byte length {} not divisible by 2",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c)))
-                .collect())
-        }
-        other => Err(MinimaxH3Error::Config(format!(
-            "TextConnector {key} unsupported dtype {other:?} (expected F32/BF16/F16)"
-        ))),
     }
 }
