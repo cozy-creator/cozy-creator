@@ -4,8 +4,8 @@
 // and `ggml/src/ggml-cuda/rope.cu` (`cr-401` M2A).
 
 #include "kernel_table.hpp"
-#include "topk-moe.cu"
-#include "rope.cu"
+#include "ggml-cuda/topk-moe.cu"
+#include "ggml-cuda/rope.cu"
 #include "ggml/internal.cuh"
 
 namespace strassen_ggml {
