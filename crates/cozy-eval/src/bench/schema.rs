@@ -550,7 +550,7 @@ fn load_prompt_suite_inner(path: &Path, allow_absolute_paths: bool) -> Result<Ve
                 if !allow_absolute_paths {
                     api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
                         EvalError::Manifest(format!(
-                            "case `{case_id}` has unsafe {field} path `{raw_path}`: {e}"
+                            "case `{case_id}` has unsafe path for {field} `{raw_path}`: {e}"
                         ))
                     })?;
                 }
