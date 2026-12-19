@@ -2146,7 +2146,10 @@ impl DecodeGraphBuffers {
 
     fn clear_history(&mut self, ctx: &StepCtx) -> Result<()> {
         let mut zeros = Vec::new();
-        for t in self.d_gdn_states.iter_mut().chain(&mut self.d_gdn_conv_states)
+        for t in self
+            .d_gdn_states
+            .iter_mut()
+            .chain(&mut self.d_gdn_conv_states)
             .chain(&mut self.d_ple_conv_history)
         {
             zeros.resize(t.numel(), 0.0);
@@ -4045,33 +4048,65 @@ pub fn record_cuda_whole_token_decode_graph(
 }
 
 fn needs_incremental_prefill(cfg: &QwenLmConfig, base_pos: usize) -> bool {
-    base_pos != 0 || cfg.layer_attention.iter().any(|attn| matches!(attn,
-        LayerAttentionKind::QsaSparseAttention { .. }
-        | LayerAttentionKind::FullAttention { sliding_window: Some(_), .. }))
+    base_pos != 0
+        || cfg.layer_attention.iter().any(|attn| {
+            matches!(
+                attn,
+                LayerAttentionKind::QsaSparseAttention { .. }
+                    | LayerAttentionKind::FullAttention {
+                        sliding_window: Some(_),
+                        ..
+                    }
+            )
+        })
 }
 
 fn validate_decode_layers(cfg: &QwenLmConfig, bank: &GgmlWeightBank, streamed: bool) -> Result<()> {
-    if cfg.attention_temperature_beta.is_some() || cfg.layer_attention.iter()
-        .any(|a| matches!(a, LayerAttentionKind::FullAttention { proportional_rope: true, .. })) {
-        return Err(Error::Unsupported("CUDA decode lacks temperature scaling or proportional RoPE".into()));
+    if cfg.attention_temperature_beta.is_some()
+        || cfg.layer_attention.iter().any(|a| {
+            matches!(
+                a,
+                LayerAttentionKind::FullAttention {
+                    proportional_rope: true,
+                    ..
+                }
+            )
+        })
+    {
+        return Err(Error::Unsupported(
+            "CUDA decode lacks temperature scaling or proportional RoPE".into(),
+        ));
     }
     for (i, attn) in cfg.layer_attention.iter().enumerate() {
         if let LayerAttentionKind::GatedDeltaNet {
-            num_k_heads, num_v_heads, key_head_dim: dk, value_head_dim: dv, conv_kernel_size,
-        } = *attn {
+            num_k_heads,
+            num_v_heads,
+            key_head_dim: dk,
+            value_head_dim: dv,
+            conv_kernel_size,
+        } = *attn
+        {
             let channels = 2 * num_k_heads * dk + num_v_heads * dv;
-            if dk != dv || !matches!(dv, 16 | 32 | 64 | 128) || conv_kernel_size != 4
+            if dk != dv
+                || !matches!(dv, 16 | 32 | 64 | 128)
+                || conv_kernel_size != 4
                 || !channels.is_multiple_of(128)
             {
                 return Err(Error::Unsupported(format!(
-                    "GDN layer {i}: unsupported CUDA dk={dk}, dv={dv}, conv={conv_kernel_size}, channels={channels}")));
+                    "GDN layer {i}: unsupported CUDA dk={dk}, dv={dv}, conv={conv_kernel_size}, channels={channels}"
+                )));
             }
         }
     }
     if !streamed {
         let d = cfg.hidden_size;
         for (i, ffn) in cfg.layer_ffn.iter().enumerate() {
-            if let LayerFfnKind::MoeSwiGlu { num_experts, expert_intermediate_size: h, .. } = *ffn {
+            if let LayerFfnKind::MoeSwiGlu {
+                num_experts,
+                expert_intermediate_size: h,
+                ..
+            } = *ffn
+            {
                 for (name, rows, cols) in [("gate", h, d), ("up", h, d), ("down", d, h)] {
                     let key = format!("model.layers.{i}.mlp.experts.{name}_proj.weight");
                     if bank.get_ggml_moe_stack(&key, num_experts, rows, cols)?.is_none() {
@@ -8386,10 +8421,15 @@ impl QwenDecodeSession {
         }
         let capture = || -> Result<_> {
             let ctx = StepCtx::with_engine(self.engine.clone(), 0)?;
-            let bytes = self.prefix_views(self.session.decode.pos_c)?.into_iter()
-                .map(|t| ctx.to_host_bytes(&t)).collect::<Result<Vec<_>>>()?;
+            let bytes = self
+                .prefix_views(self.session.decode.pos_c)?
+                .into_iter()
+                .map(|t| ctx.to_host_bytes(&t))
+                .collect::<Result<Vec<_>>>()?;
             Ok(std::sync::Arc::new(crate::state_machine::DevicePrefix {
-                model: self.model_id, plan: self.kv_cache.plan().clone(), bytes,
+                model: self.model_id,
+                plan: self.kv_cache.plan().clone(),
+                bytes,
             }))
         };
         let image = capture().map_err(|e| StateMachineError::InvalidDimensions(e.to_string()))?;
@@ -8416,8 +8456,13 @@ impl QwenDecodeSession {
             }
         }
         let b = &self.buffers_by_m[&1];
-        views.extend(b.d_gdn_states.iter().chain(&b.d_gdn_conv_states)
-            .chain(&b.d_ple_conv_history).cloned());
+        views.extend(
+            b.d_gdn_states
+                .iter()
+                .chain(&b.d_gdn_conv_states)
+                .chain(&b.d_ple_conv_history)
+                .cloned(),
+        );
         for (i, (keys, pools)) in b.d_qsa_key_caches.iter().zip(&b.d_qsa_pooled_keys).enumerate() {
             let width = b.qsa_pool_sizes[i];
             if len > 0 {
@@ -8432,28 +8477,31 @@ impl QwenDecodeSession {
 
     /// Restore both `cr-417` [`DecodeStateMachine`] AND fixed-VA [`DeviceKvCache`] from `snapshot`
     /// without reallocating or moving any KV virtual addresses.
-    pub fn restore_prefix_snapshot(
-        &mut self,
-        ctx: &StepCtx,
-        snapshot: &PrefixSnapshot,
-    ) -> Result<()> {
+    pub fn restore_prefix_snapshot(&mut self, ctx: &StepCtx, snapshot: &PrefixSnapshot) -> Result<()> {
         if snapshot.session_model.is_some_and(|id| id != self.model_id) {
             return Err(Error::Config("prefix model mismatch".into()));
         }
         let mut candidate = self.session.decode.clone();
-        candidate.restore_committed(snapshot)
+        candidate
+            .restore_committed(snapshot)
             .map_err(|e| Error::Runtime(format!("restore_prefix_snapshot failed: {e}")))?;
         if let Some(image) = &snapshot.device {
             let plan = self.kv_cache.plan();
-            if image.model != self.model_id || image.plan.kv_dtype != plan.kv_dtype
-                || image.plan.slots != plan.slots || image.plan.layers != plan.layers
+            if image.model != self.model_id
+                || image.plan.kv_dtype != plan.kv_dtype
+                || image.plan.slots != plan.slots
+                || image.plan.layers != plan.layers
                 || image.plan.n_seqs != plan.n_seqs
             {
                 return Err(Error::Config("device prefix model or layout mismatch".into()));
             }
             let views = self.prefix_views(snapshot.pos_c)?;
-            if views.len() != image.bytes.len() || views.iter().zip(&image.bytes)
-                .any(|(t, bytes)| t.byte_len() != bytes.len()) {
+            if views.len() != image.bytes.len()
+                || views
+                    .iter()
+                    .zip(&image.bytes)
+                    .any(|(t, bytes)| t.byte_len() != bytes.len())
+            {
                 return Err(Error::Config("device prefix byte count mismatch".into()));
             }
             // A transfer failure after the first write leaves the old device state unusable.

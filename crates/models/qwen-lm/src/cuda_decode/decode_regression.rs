@@ -90,7 +90,7 @@ fn bulk_prefill_must_not_drop_past_kv_or_sparse_attention() {
             &[3, 4],
             model.layers.len(),
             pos,
-            true,
+            Default::default(),
             None,
             None,
             None,
@@ -118,7 +118,7 @@ fn physical_mask_wraps_across_row_zero() {
     let (mask, bound) = &b.ring_masks[&4];
     assert_eq!(ctx.to_host_bytes(bound).unwrap(), 128i32.to_le_bytes());
     let bits = ctx.to_host_bytes(mask).unwrap();
-    for (i, row) in bits.chunks_exact(256).enumerate() {
+    for (i, row) in bits.as_chunks::<256>().0.iter().enumerate() {
         let live = row
             .as_chunks::<2>()
             .0
@@ -170,4 +170,76 @@ fn malformed_gdn_and_missing_routed_weights_fail_before_launch() {
     let dense = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
     assert!(!needs_incremental_prefill(&dense, 0));
     assert!(needs_incremental_prefill(&dense, 1));
+}
+
+#[test]
+fn restore_reinstates_device_gdn_conv_ple_and_completed_indexer_pool() {
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(engine.clone(), 1 << 22).unwrap();
+    let model = QwenLmModel::load(
+        QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp),
+        &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 4),
+    )
+    .unwrap();
+    let mut session = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "prefix",
+        9,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        128,
+        None,
+        false,
+    )
+    .unwrap();
+    for token in 1..=4 {
+        session
+            .session
+            .decode
+            .step_undrafted_device_token(token, None)
+            .unwrap();
+    }
+    session.kv_cache.update_seq_len(&ctx, 4).unwrap();
+    let b = &session.buffers_by_m[&1];
+    let mut views = vec![
+        b.d_gdn_states[0].clone(),
+        b.d_gdn_conv_states[0].clone(),
+        b.d_ple_conv_history.clone().unwrap(),
+        b.d_qsa_key_caches[0].narrow(0, 0, 4).unwrap(),
+        b.d_qsa_pooled_keys[0].narrow(0, 0, 1).unwrap(),
+    ];
+    let fill = |dst: &mut Tensor, value| {
+        let src = ctx
+            .from_host_f32(&vec![value; dst.numel()], dst.shape())
+            .unwrap();
+        copy_into(&ctx, &src, dst).unwrap();
+    };
+    for (i, dst) in views.iter_mut().enumerate() {
+        fill(dst, i as f32 + 1.);
+    }
+    let snapshot = session
+        .capture_prefix_snapshot(crate::tests::sample_chat_prefix_key(vec![1, 2, 3, 4]))
+        .unwrap();
+    for dst in &mut views {
+        fill(dst, -5.);
+    }
+    session.model_id = 10;
+    assert!(session.restore_prefix_snapshot(&ctx, &snapshot).is_err());
+    assert!(
+        ctx.to_host_f32(&views[0])
+            .unwrap()
+            .iter()
+            .all(|&v| v == -5.)
+    );
+    session.model_id = 9;
+    session.restore_prefix_snapshot(&ctx, &snapshot).unwrap();
+    for (i, view) in views.iter().enumerate() {
+        assert!(
+            ctx.to_host_f32(view)
+                .unwrap()
+                .iter()
+                .all(|&v| v == i as f32 + 1.)
+        );
+    }
 }

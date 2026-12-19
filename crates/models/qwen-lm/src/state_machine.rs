@@ -1614,11 +1614,16 @@ impl DecodeStateMachine {
         if snapshot.grammar.is_some() && matches!(self.step_mode, DecodeStepMode::DeviceCommitMtp { .. }) {
             return Err(StateMachineError::GrammarRequiresHostSync { mode: self.step_mode });
         }
-        if snapshot.pos_c > self.capacity || snapshot.committed_tokens.len() != snapshot.pos_c
-            || snapshot.kv.kv_seq_len != snapshot.pos_c || snapshot.kv.num_layers != self.kv.num_layers
-            || snapshot.kv.kv_dim != self.kv.kv_dim || snapshot.gdn_layers.len() != self.gdn_layers.len()
+        if snapshot.pos_c > self.capacity
+            || snapshot.committed_tokens.len() != snapshot.pos_c
+            || snapshot.kv.kv_seq_len != snapshot.pos_c
+            || snapshot.kv.num_layers != self.kv.num_layers
+            || snapshot.kv.kv_dim != self.kv.kv_dim
+            || snapshot.gdn_layers.len() != self.gdn_layers.len()
         {
-            return Err(StateMachineError::InvalidDimensions("incompatible prefix geometry".into()));
+            return Err(StateMachineError::InvalidDimensions(
+                "incompatible prefix geometry".into(),
+            ));
         }
         self.grammar = snapshot.grammar.as_ref().map(|g| (*g.0).clone());
         self.device_owned = snapshot.device.is_some();
