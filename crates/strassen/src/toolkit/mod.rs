@@ -9,9 +9,6 @@
 //!   F32-preserving [`diffusion::img2img_init`].
 //! - [`plan`]: 3-stage model-independent memory planning (`cr-415`): [`plan::DryRunTape`] with
 //!   declared [`plan::DynamicBound`]s -> [`plan::DevicePrepPlan`] -> runtime [`plan::StepVerifier`].
-//! - [`quant_cache`]: 8-slot inline activation quantization cache (`cr-416`) keyed by full
-//!   storage/view/shape/stride/transform/prologue/mutation-epoch identity with alias-aware
-//!   invalidation.
 //! - [`graph_cache`]: Complete structural [`graph_cache::GraphKey`] and bounded-LRU RAII
 //!   [`graph_cache::GraphCache`] (`cr-416`) whose owner handles immediately release slots on drop.
 
@@ -21,4 +18,3 @@ pub mod diffusion;
 pub mod graph_cache;
 pub mod noise;
 pub mod plan;
-pub mod quant_cache;

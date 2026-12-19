@@ -552,7 +552,7 @@ impl Attention {
         } else {
             policy.protected_prefix
         };
-        let eff_tokens = s_q.min(s_k);
+        let eff_tokens = effective_policy_tokens(spec, s_q, s_k);
         let resolved_backend = policy.effective_backend_with_dense(
             ctx.engine().arch(),
             spec.layer_idx,
@@ -1597,11 +1597,12 @@ impl Attention {
         } else {
             policy.protected_prefix
         };
-        // Use `min(s_q, s_k)` for automatic sequence-length thresholding so tiny text/cross-attn
+        // Use `min(eff_q, eff_k)` for automatic sequence-length thresholding so tiny text/cross-attn
         // sequences (e.g. Fibo-2 sparse text injection `s_q=4096, s_k=128`) stay exact 16-bit
-        // cuDNN while self-attention (`s_q == s_k`) and static-prefix attention (`s_q <= s_k`)
-        // engage 8-bit `Int8Mma` cleanly.
-        let eff_tokens = s_q.min(s_k);
+        // cuDNN while self-attention (`s_q == s_k`), static-prefix attention (`s_q <= s_k`), and
+        // query-chunked striped self-attention (`s_q = q_chunk`, `s_k = global_seq`,
+        // `global_seq_len = Some(global_seq)`) engage the global-length policy cleanly.
+        let eff_tokens = effective_policy_tokens(spec, s_q, s_k);
         let resolved_backend = policy.effective_backend_with_dense(
             ctx.engine().arch(),
             spec.layer_idx,
@@ -3120,6 +3121,18 @@ pub(crate) fn expand_gqa_kv_tensor(
     repeated.view([b, seq, num_heads, head_dim])
 }
 
+/// Resolve the effective sequence length used for `AttentionPolicy` crossover thresholding:
+/// respects explicit `global_seq_len` / `global_kv_seq_len` (so query-chunked striped
+/// self-attention with `s_q = q_chunk` and `s_k = global_seq` uses `global_seq` instead of
+/// collapsing to `q_chunk`), while preserving `min(eff_q, eff_k)` so short cross-attention
+/// (`s_k = 128`) remains on exact 16-bit attention.
+#[inline]
+pub(crate) fn effective_policy_tokens(spec: &AttnSpec<'_>, s_q: usize, s_k: usize) -> usize {
+    let eff_q = spec.global_seq_len.unwrap_or(s_q);
+    let eff_k = spec.global_kv_seq_len.unwrap_or(s_k);
+    eff_q.min(eff_k)
+}
+
 /// Whether `Attention::forward_cuda_into` should auto-route single-head `d > 256` attention
 /// (SDXL / FLUX / Krea-2 VAE mid-block `heads == 1, d == 512`) to cuBLASLt Tensor Core
 /// `tiled_single_head_sdpa_bf16_scaled` instead of the scalar `flash_sdpa_hd512_bf16` fallback.
@@ -3680,5 +3693,29 @@ mod gqa_tests {
         assert!(!should_use_tiled_single_head_sdpa(2, 2, 512, false, true));
         assert!(!should_use_tiled_single_head_sdpa(1, 1, 512, true, true));
         assert!(!should_use_tiled_single_head_sdpa(1, 1, 512, false, false));
+    }
+
+    #[test]
+    fn effective_policy_tokens_uses_global_seq_len_for_query_chunked_self_attention() {
+        // Plain self-attention uses s_q == s_k.
+        assert_eq!(effective_policy_tokens(&AttnSpec::new(), 8192, 8192), 8192);
+        // Short cross-attention stays anchored to tiny s_k (128).
+        assert_eq!(effective_policy_tokens(&AttnSpec::new(), 4096, 128), 128);
+        assert_eq!(
+            effective_policy_tokens(
+                &AttnSpec::new()
+                    .with_global_seq(10_000)
+                    .with_global_kv_seq(128),
+                10_000,
+                128,
+            ),
+            128
+        );
+        // Striped query-chunked self-attention (`s_q = 1024`, `s_k = 109_190`,
+        // `global_seq_len = Some(109_190)`) must resolve to global sequence length, NOT 1024!
+        assert_eq!(
+            effective_policy_tokens(&AttnSpec::new().with_global_seq(109_190), 1024, 109_190),
+            109_190
+        );
     }
 }

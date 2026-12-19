@@ -57,7 +57,7 @@ mod tests {
     };
     use serde_json::json;
     use strassen::diffusion::TimestepSchedule;
-    use strassen::graph_cache::{ExecutionRegime, GraphCache, GraphKey};
+    use strassen::graph_cache::GraphKey;
     use strassen::noise::Noise;
     use strassen::{DType, StepYieldGate, YieldWaitOutcome};
 
@@ -119,9 +119,7 @@ mod tests {
         retired_fields: &[],
     };
 
-    struct DummyStandalonePlugin {
-        graph_cache: GraphCache<()>,
-    }
+    struct DummyStandalonePlugin;
 
     impl ModelPlugin for DummyStandalonePlugin {
         type Inputs = DummyInputs;
@@ -146,11 +144,10 @@ mod tests {
             let init = noise.randn_f32(3 * 4 * 4);
             let schedule = TimestepSchedule::linear(steps as usize);
             let mut denoiser = DenoiseLoop::new(DenoiseConfig::default())
-                .with_previewer(LatentRgbPreviewer::identity_rgb())
-                .with_graph_cache(&self.graph_cache);
+                .with_previewer(LatentRgbPreviewer::identity_rgb());
 
             // Pre-allocate the fixed-VA latent slot before entering the loop so every step
-            // (including Step 0!) reuses the exact same fixed-VA slot and hits GraphCache.
+            // (including Step 0!) reuses the exact same fixed-VA slot.
             let (_initial_slot, initial_reused) = denoiser.slots_mut().allocate_or_reuse(
                 ctx.step_ctx(),
                 "latent",
@@ -163,12 +160,7 @@ mod tests {
                 ctx,
                 &schedule,
                 None,
-                Some(|step: &DenoiseStep| {
-                    GraphKey::builder(0, 0)
-                        .regime(&ExecutionRegime::new("steady"))
-                        .scratch_gen(step.slot_pool_epoch)
-                        .build()
-                }),
+                None::<fn(&DenoiseStep) -> GraphKey>,
                 |_c| Ok(64 * 1024 * 1024),
                 |_c| Ok(()),
                 |c, slots, step| {
@@ -192,8 +184,8 @@ mod tests {
             )?;
             assert_eq!(stats.steps_completed, steps as usize);
             assert_eq!(stats.previews_emitted, steps as usize);
-            assert_eq!(stats.graph_captures, 1);
-            assert_eq!(stats.graph_replays, (steps as usize).saturating_sub(1));
+            assert_eq!(stats.graph_captures, 0);
+            assert_eq!(stats.graph_replays, 0);
 
             Ok(ModelOutput::Image(ImageArtifact {
                 id: "dummy-0".to_owned(),
@@ -210,9 +202,7 @@ mod tests {
 
     #[test]
     fn standalone_model_plugin_runs_with_zero_cozy_runtime_dependency_and_preempts_via_yield_gate() {
-        let plugin = DummyStandalonePlugin {
-            graph_cache: GraphCache::new(4),
-        };
+        let plugin = DummyStandalonePlugin;
         let gate = StepYieldGate::new_arc();
         let gate_req = Arc::clone(&gate);
 

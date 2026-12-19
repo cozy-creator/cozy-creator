@@ -667,6 +667,7 @@ impl ModelSession for MinimaxH3ImageSession {
 
     fn release_scratch(&mut self) {
         self.pipeline.set_dist(None);
+        self.vae_bridge.clear_graph_state();
         self.pipeline.engine().release_ephemeral_buffers();
     }
 
@@ -703,11 +704,11 @@ impl ModelSession for MinimaxH3ImageFollowerSession {
 }
 
 struct H3ImageProgressCallbacks<'a> {
+    sink: &'a mut dyn strassen_model::RunProgressSink,
     cancel: Arc<AtomicBool>,
     yield_gate: Option<Arc<StepYieldGate>>,
     step_offset: usize,
     total_steps: usize,
-    on_step: &'a mut (dyn FnMut(usize, usize, f64) + Send),
 }
 
 impl RunCallbacks for H3ImageProgressCallbacks<'_> {
@@ -720,7 +721,8 @@ impl RunCallbacks for H3ImageProgressCallbacks<'_> {
     }
 
     fn on_progress(&mut self, step: usize, _total_steps: usize, sigma: f64) {
-        (self.on_step)(self.step_offset + step.max(1), self.total_steps, sigma);
+        self.sink
+            .on_progress(self.step_offset + step.max(1), self.total_steps, Some(sigma));
     }
 }
 
@@ -1074,9 +1076,8 @@ impl MinimaxH3ImagePlugin {
                 let follower_tag = format!("minimax-h3-image:{}", follower_ck.id().sha256);
 
                 let mut rank0_rows: Option<Vec<f32>> = None;
-                let mut rank0_events: Vec<(usize, usize, f64)> = Vec::with_capacity(H3_IMAGE_STEPS);
-                let sess = ctx
-                    .session_mut()
+                let (sess_opt, sink, _) = ctx.split_session_sink_and_taps_mut();
+                let sess = sess_opt
                     .and_then(|s| s.as_any_mut().downcast_mut::<MinimaxH3ImageSession>())
                     .expect("MinimaxH3ImageSession verified above");
 
@@ -1086,15 +1087,12 @@ impl MinimaxH3ImagePlugin {
                     &mut |_dev0, pg0| {
                         sess.pipeline.engine().make_current()?;
                         sess.pipeline.set_dist(Some(pg0));
-                        let mut push_evt = |s: usize, t: usize, sig: f64| {
-                            rank0_events.push((s, t, sig));
-                        };
                         let mut cbs = H3ImageProgressCallbacks {
+                            sink,
                             cancel: Arc::clone(&cancel_token),
                             yield_gate: yield_gate.clone(),
                             step_offset,
                             total_steps: total_steps_all,
-                            on_step: &mut push_evt,
                         };
                         let (rows, _ms) = sess.pipeline.denoise_6step(
                             &layout,
@@ -1203,9 +1201,6 @@ impl MinimaxH3ImagePlugin {
                     }),
                 );
                 sess.pipeline.set_dist(None);
-                for (s, t, sig) in rank0_events {
-                    ctx.progress_with_sigma(s, t, sig);
-                }
                 if let Err(err) = gang_res {
                     driver.release_follower_scratch();
                     return Err(err);
@@ -1217,22 +1212,18 @@ impl MinimaxH3ImagePlugin {
                     ModelError::Execution("minimax-h3-image rank 0 produced no output".into())
                 })?
             } else {
-                let mut rank0_events: Vec<(usize, usize, f64)> = Vec::with_capacity(H3_IMAGE_STEPS);
                 let rows = {
-                    let sess = ctx
-                        .session_mut()
+                    let (sess_opt, sink, _) = ctx.split_session_sink_and_taps_mut();
+                    let sess = sess_opt
                         .and_then(|s| s.as_any_mut().downcast_mut::<MinimaxH3ImageSession>())
                         .expect("MinimaxH3ImageSession verified above");
                     sess.pipeline.set_dist(None);
-                    let mut push_evt = |s: usize, t: usize, sig: f64| {
-                        rank0_events.push((s, t, sig));
-                    };
                     let mut cbs = H3ImageProgressCallbacks {
+                        sink,
                         cancel: Arc::clone(&cancel_token),
                         yield_gate: yield_gate.clone(),
                         step_offset,
                         total_steps: total_steps_all,
-                        on_step: &mut push_evt,
                     };
                     let (rows, _ms) = sess.pipeline.denoise_6step(
                         &layout,
@@ -1245,9 +1236,6 @@ impl MinimaxH3ImagePlugin {
                     )?;
                     rows
                 };
-                for (s, t, sig) in rank0_events {
-                    ctx.progress_with_sigma(s, t, sig);
-                }
                 if ctx.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
@@ -2101,5 +2089,97 @@ mod tests {
             ModelPlugin::parallel_degrees(&MinimaxH3ImagePlugin::new()),
             &[1, 2, 4, 8]
         );
+    }
+
+    #[test]
+    fn h3_image_progress_callbacks_stream_live_during_denoise_not_buffered() {
+        use crate::image_h3::{
+            MinimaxH3ImageConfig, MinimaxH3ImagePipeline, MinimaxH3ImageWeights,
+            build_h3_image_packed_layout,
+        };
+        use crate::{MinimaxH3Config, MinimaxH3Modulation, MinimaxH3Variant};
+        use strassen_model::RunProgressSink;
+
+        struct CancelAtStepSink {
+            events: Vec<(usize, usize)>,
+            cancel: Arc<AtomicBool>,
+            cancel_on_step: usize,
+        }
+
+        impl RunProgressSink for CancelAtStepSink {
+            fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
+                self.events.push((step, total));
+                if step >= self.cancel_on_step {
+                    self.cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+
+        let mut cfg = MinimaxH3ImageConfig::canonical();
+        cfg.dit = MinimaxH3Config {
+            variant: MinimaxH3Variant::Fl2va,
+            modulation: MinimaxH3Modulation::Full,
+            hidden_size: 32,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            num_layers: 1,
+            num_refiner_layers: 1,
+            ffn_dim: 64,
+            in_channels: 4,
+            audio_in_channels: 4,
+            patch_size: [1, 2, 2],
+            text_dim: 16,
+            freq_dim: 16,
+            time_embed_hidden_dim: 16,
+            time_embed_dim: 16,
+            rope_freq_dim: 2,
+            rope_theta: 10_000.0,
+            norm_eps: 1e-6,
+            qk_norm_eps: 1e-6,
+            final_norm_eps: 1e-6,
+        };
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 707);
+        let weights = MinimaxH3ImageWeights::load(&cfg, &loader).unwrap();
+        let mut pipe = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
+
+        let text_tags = [1u8; 4];
+        let layout = build_h3_image_packed_layout(&text_tags, &[], 4, 4).unwrap();
+        let text_bf16 = vec![0u8; 4 * (cfg.dit.text_dim as usize) * 2];
+        let tgt_f32 = vec![0.1_f32; layout.target_rows * (cfg.dit.video_patch_dim() as usize)];
+
+        // Cancelling from inside `RunProgressSink::on_progress` on step 2 (global step 8 in a
+        // 2-image batch with `step_offset = 6`) can ONLY halt steps 3..6 if progress is streamed
+        // live during `denoise_6step` rather than buffered until after denoise returns!
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = CancelAtStepSink {
+            events: Vec::new(),
+            cancel: Arc::clone(&cancel),
+            cancel_on_step: 8,
+        };
+        let mut cbs = H3ImageProgressCallbacks {
+            sink: &mut sink,
+            cancel: Arc::clone(&cancel),
+            yield_gate: None,
+            step_offset: 6,
+            total_steps: 12,
+        };
+        let (_rows, step_ms) = pipe
+            .denoise_6step(
+                &layout,
+                &text_bf16,
+                &[],
+                &tgt_f32,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cbs,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.events,
+            vec![(7, 12), (8, 12)],
+            "H3-Image must stream step progress live during denoise_6step (not buffered)"
+        );
+        assert_eq!(step_ms.len(), 2, "live cancel from step-2 callback must stop steps 3..6");
     }
 }

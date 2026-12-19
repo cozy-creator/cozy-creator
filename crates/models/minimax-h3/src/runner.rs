@@ -943,8 +943,9 @@ struct UlyssesAttnBuffers {
 }
 
 impl MinimaxH3Block {
-    /// Crate-internal entry point for [`crate::plugin::MinimaxH3Plugin`] to execute one DiT block
+    /// Crate-internal test entry point for [`crate::plugin`] to execute one DiT block
     /// (full-sequence or low-VRAM striped) against `packed_hidden` and `rope`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_plugin_step(
         &self,
@@ -1059,17 +1060,20 @@ impl MinimaxH3Block {
     }
 
     /// Algorithmic low-VRAM DiT block execution (`cr-408` Finding #15):
-    /// - Stripes attention across head groups of `stripe.head_group_size` heads so only
-    ///   `k_grp`/`v_grp` (`[1, S, h_g, hd]`) are ever resident on device at once;
-    /// - Runs query-chunked native SDPA (`[1, q_chunk, h_g, hd]` vs `[1, S, h_g, hd]`) so `q_full`
-    ///   is never materialized;
-    /// - Stages assembled attention output in host RAM (`stripe.host_stage_attn_out == true`,
-    ///   0 device bytes) or a device buffer, then executes chunked `to_out` + fused residual +
-    ///   `norm2` + SwiGLU FFN in-place on `packed_hidden` after all `k_grp`/`v_grp` buffers are freed.
+    /// - Projects Q/K/V + QK-norm + partial RoPE ONCE per block across `q_chunk` chunks when
+    ///   host-staging is enabled (eliminating 7×–14× redundant full-56-head GEMM re-projection!);
+    /// - Uses the exact same `is_dense_layer = idx <= 1` and Sol block-sparse selection as the
+    ///   full-sequence path: on sparse blocks (`idx >= 2`, non-outlier, sparse step), runs Sol
+    ///   block-sparse attention on full-sequence head-groups (`[1, S, h_g, hd]` with halved
+    ///   `h_g = (head_group / 2).max(1)` so `4 * sparse_h_g <= 2 * head_group` preserves the
+    ///   6 GiB device activation ceiling!), and on dense blocks/steps runs query-chunked SDPA;
+    /// - Overwrites per-group host Q buffers in-place with attention output while freeing K/V
+    ///   groups immediately after each head group, then streams chunked `to_out` + fused residual
+    ///   + `norm2` + SwiGLU FFN in-place on `packed_hidden`.
     ///
     /// Keeps peak simultaneous live device activations strictly `<= 2.5 GiB` on 15s 768p/1080p
-    /// geometries while preserving exact numerical parity with the full-sequence path across every
-    /// quantization lane and runtime LoRA stack.
+    /// geometries while preserving exact numerical parity (including Sol block-sparse blocks!)
+    /// with the full-sequence path across every quantization lane and runtime LoRA stack.
     #[allow(clippy::too_many_arguments)]
     fn forward_striped(
         &self,
@@ -1106,8 +1110,43 @@ impl MinimaxH3Block {
         let q_chunk = stripe.query_chunk_tokens.clamp(1, s_r);
         let ffn_chunk = stripe.ffn_chunk_tokens.clamp(1, s_r).min(8192);
         let head_group = stripe.head_group_size.clamp(1, heads);
+        let is_dense_layer = idx <= 1;
         let is_exact_layer =
             crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, ctx.attn_policy());
+        let resolved_backend = ctx.attn_policy().effective_backend_with_dense(
+            ctx.engine().arch(),
+            idx,
+            step_idx,
+            total_steps,
+            global_seq_len.min(s_r),
+            protected_prefix,
+            is_exact_layer,
+            is_dense_layer,
+        )?;
+        let use_sparse_full_group = resolved_backend.is_sparse();
+        let attn_head_group = if use_sparse_full_group {
+            (head_group / 2).max(1)
+        } else {
+            head_group
+        };
+        let mut group_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut h_off = 0usize;
+        while h_off < heads {
+            let h_g = (heads - h_off).min(attn_head_group);
+            group_ranges.push((h_off, h_g));
+            h_off += h_g;
+        }
+        let make_attn_spec = || {
+            AttnSpec::new()
+                .with_layer(idx)
+                .with_step(step_idx)
+                .with_total_steps(total_steps)
+                .with_global_seq(global_seq_len)
+                .with_protected_prefix(protected_prefix)
+                .with_exact_layer(is_exact_layer)
+                .with_dense_layer(is_dense_layer)
+                .with_ulysses(UlyssesMode::Disabled)
+        };
         let block_progress = H3BlockProgress {
             step_idx,
             total_steps,
@@ -1115,161 +1154,360 @@ impl MinimaxH3Block {
             total_blocks,
         };
         let mut last_heartbeat = Instant::now();
+        let row_bytes_full = self.inner_dim * 2;
 
         enum StripedAttnAccum {
-            Host(Vec<u8>),
+            HostGroups(Vec<Vec<u8>>),
             Device(Tensor),
         }
 
         ctx.scope_mut(|s| {
-            let mut attn_accum = if stripe.host_stage_attn_out {
-                StripedAttnAccum::Host(vec![0u8; s_r * self.inner_dim * 2])
-            } else {
-                StripedAttnAccum::Device(s.alloc([s_r, self.inner_dim], DType::Bf16)?)
-            };
+            let attn_accum = if stripe.host_stage_attn_out {
+                // Phase 1a (host-staged): Single-pass chunked Q/K/V projection + QK-norm + RoPE
+                // across ALL `heads` ONCE per block, scattered into per-head-group host buffers
+                // (`[s_r, h_g, hd]` BF16) — eliminating redundant 7×/14× full-head GEMMs while
+                // keeping peak device activations at `packed_hidden + ~2 * q_chunk * inner_dim`.
+                let mut q_or_o_host: Vec<Vec<u8>> = group_ranges
+                    .iter()
+                    .map(|&(_, h_g)| vec![0u8; s_r * h_g * hd * 2])
+                    .collect();
+                let mut k_host: Vec<Vec<u8>> = group_ranges
+                    .iter()
+                    .map(|&(_, h_g)| vec![0u8; s_r * h_g * hd * 2])
+                    .collect();
+                let mut v_host: Vec<Vec<u8>> = group_ranges
+                    .iter()
+                    .map(|&(_, h_g)| vec![0u8; s_r * h_g * hd * 2])
+                    .collect();
 
-            // Phase 1: Head-group striped K/V + query-chunked native SDPA.
-            let mut h_start = 0usize;
-            while h_start < heads {
-                s.check_cancelled()?;
-                let h_g = (heads - h_start).min(head_group);
-                let group_attn = Attention::new(h_g, hd);
-                s.scope(|s_grp| {
-                    let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
-                    let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                let scatter_chunk = |chunk_bytes: &[u8],
+                                     range_start: usize,
+                                     len: usize,
+                                     dst_groups: &mut [Vec<u8>]| {
+                    for (g, &(h_start, h_g)) in group_ranges.iter().enumerate() {
+                        let col_off = h_start * hd * 2;
+                        let grp_row_bytes = h_g * hd * 2;
+                        let dst = &mut dst_groups[g];
+                        for t in 0..len {
+                            let src_off = t * row_bytes_full + col_off;
+                            let dst_off = (range_start + t) * grp_row_bytes;
+                            dst[dst_off..dst_off + grp_row_bytes]
+                                .copy_from_slice(&chunk_bytes[src_off..src_off + grp_row_bytes]);
+                        }
+                    }
+                };
 
-                    // Sub-phase 1a: Stream K/V projections chunk-by-chunk, extract heads
-                    // `h_start..h_start+h_g`, apply per-head `norm_k` + split-half RoPE.
-                    // K and V projections run in separate inner scopes so `k_all` rewinds
-                    // immediately before `v_all` allocates.
-                    s_grp.chunked(s_r, q_chunk, |cs, range| {
-                        let len = range.end - range.start;
-                        let n1 = norm_adaln_chunk(
-                            cs,
-                            packed_hidden,
-                            &self.attn.norm1,
-                            adaln_mod,
-                            segments,
-                            range.clone(),
-                            0,
-                            1,
-                        )?;
-                        let prep_kv = Linear::prepare_int8_input(
-                            cs,
-                            &n1,
-                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                        )?;
-                        cs.scope(|sk| {
-                            let k_all = self.attn.to_k.forward_prepared(sk, &prep_kv)?;
-                            let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
-                            let mut k_g_c = contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
-                            rope.slice(range.clone())?.apply_in_place(
-                                sk,
-                                &mut k_g_c,
-                                Some(&self.attn.norm_k),
-                            )?;
-                            let mut k_dst = k_grp.narrow(1, range.start, len)?;
-                            copy_into(sk, &k_g_c, &mut k_dst)
-                        })?;
-                        cs.scope(|sv| {
-                            let v_all = self.attn.to_v.forward_prepared(sv, &prep_kv)?;
-                            let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
-                            let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
-                            let mut v_dst = v_grp.narrow(1, range.start, len)?;
-                            copy_into(sv, &v_g_c, &mut v_dst)
-                        })
+                s.chunked(s_r, q_chunk, |cs, range| {
+                    cs.check_cancelled()?;
+                    let len = range.end - range.start;
+                    let n1 = norm_adaln_chunk(
+                        cs,
+                        packed_hidden,
+                        &self.attn.norm1,
+                        adaln_mod,
+                        segments,
+                        range.clone(),
+                        0,
+                        1,
+                    )?;
+                    let prep_qkv = Linear::prepare_int8_input(
+                        cs,
+                        &n1,
+                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                    )?;
+                    let rope_slice = rope.slice(range.clone())?;
+                    cs.scope(|sq| {
+                        let mut q4 = self
+                            .attn
+                            .to_q
+                            .forward_prepared(sq, &prep_qkv)?
+                            .view([1, len, heads, hd])?;
+                        rope_slice.apply_in_place(sq, &mut q4, Some(&self.attn.norm_q))?;
+                        let q_bytes = sq.to_host_bytes(&q4)?;
+                        scatter_chunk(&q_bytes, range.start, len, &mut q_or_o_host);
+                        Ok(())
                     })?;
+                    cs.scope(|sk| {
+                        let mut k4 = self
+                            .attn
+                            .to_k
+                            .forward_prepared(sk, &prep_qkv)?
+                            .view([1, len, heads, hd])?;
+                        rope_slice.apply_in_place(sk, &mut k4, Some(&self.attn.norm_k))?;
+                        let k_bytes = sk.to_host_bytes(&k4)?;
+                        scatter_chunk(&k_bytes, range.start, len, &mut k_host);
+                        Ok(())
+                    })?;
+                    cs.scope(|sv| {
+                        let v_all = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                        let v_bytes = sv.to_host_bytes(&v_all)?;
+                        scatter_chunk(&v_bytes, range.start, len, &mut v_host);
+                        Ok(())
+                    })?;
+                    if !capturing
+                        && last_heartbeat.elapsed() >= H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL
+                        && let Some(cb) = on_block_progress.as_deref_mut()
+                    {
+                        cb(block_progress);
+                        last_heartbeat = Instant::now();
+                    }
+                    Ok(())
+                })?;
 
-                    // Sub-phase 1b: Query-chunked SDPA against `k_grp`/`v_grp`.
-                    // Compute `q_g_c` inside `scoped_out` so `n1`, `prep_q`, and `q_all` rewind
-                    // before SDPA allocates `o_g_c` and any attention workspace.
-                    s_grp.chunked(s_r, q_chunk, |cs, range| {
-                        let len = range.end - range.start;
-                        let mut q_g_c = cs.scoped_out([1, len, h_g, hd], DType::Bf16, |sq, out| {
-                            let n1 = norm_adaln_chunk(
-                                sq,
-                                packed_hidden,
-                                &self.attn.norm1,
-                                adaln_mod,
-                                segments,
-                                range.clone(),
-                                0,
-                                1,
+                // Phase 1b (host-staged): Head-group attention. `k_host[g]`/`v_host[g]` are freed
+                // immediately upon upload and `q_or_o_host[g]` is overwritten in-place by `o_grp`.
+                for (g, &(_h_start, h_g)) in group_ranges.iter().enumerate() {
+                    s.check_cancelled()?;
+                    let group_attn = Attention::new(h_g, hd);
+                    let k_bytes = std::mem::take(&mut k_host[g]);
+                    let v_bytes = std::mem::take(&mut v_host[g]);
+                    s.scope(|s_grp| {
+                        let mut k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                        s_grp.upload_bf16_into(&mut k_grp, &k_bytes)?;
+                        drop(k_bytes);
+                        let mut v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                        s_grp.upload_bf16_into(&mut v_grp, &v_bytes)?;
+                        drop(v_bytes);
+
+                        if use_sparse_full_group {
+                            let mut q_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            s_grp.upload_bf16_into(&mut q_grp, &q_or_o_host[g])?;
+                            let mut o_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            group_attn.forward_into(
+                                s_grp,
+                                &q_grp,
+                                &k_grp,
+                                &v_grp,
+                                make_attn_spec(),
+                                &mut o_grp,
                             )?;
-                            let prep_q = Linear::prepare_int8_input(
-                                sq,
-                                &n1,
-                                &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                            )?;
-                            let q_all = self.attn.to_q.forward_prepared(sq, &prep_q)?;
-                            let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
-                            let q_c = contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
-                            copy_into(sq, &q_c, out)
-                        })?;
-                        rope.slice(range.clone())?.apply_in_place(
-                            cs,
-                            &mut q_g_c,
-                            Some(&self.attn.norm_q),
-                        )?;
-
-                        let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
-                        group_attn.forward_into(
-                            cs,
-                            &q_g_c,
-                            &k_grp,
-                            &v_grp,
-                            AttnSpec::new()
-                                .with_layer(idx)
-                                .with_step(step_idx)
-                                .with_total_steps(total_steps)
-                                .with_global_seq(global_seq_len)
-                                .with_protected_prefix(protected_prefix)
-                                .with_exact_layer(is_exact_layer)
-                                .with_dense_layer(true)
-                                .with_ulysses(UlyssesMode::Disabled),
-                            &mut o_g_c,
-                        )?;
-
-                        match &mut attn_accum {
-                            StripedAttnAccum::Host(host_buf) => {
+                            q_or_o_host[g] = s_grp.to_host_bytes(&o_grp)?;
+                            Ok(())
+                        } else {
+                            let grp_row_bytes = h_g * hd * 2;
+                            s_grp.chunked(s_r, q_chunk, |cs, range| {
+                                let len = range.end - range.start;
+                                let byte_start = range.start * grp_row_bytes;
+                                let byte_end = range.end * grp_row_bytes;
+                                let mut q_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                cs.upload_bf16_into(
+                                    &mut q_g_c,
+                                    &q_or_o_host[g][byte_start..byte_end],
+                                )?;
+                                let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                group_attn.forward_into(
+                                    cs,
+                                    &q_g_c,
+                                    &k_grp,
+                                    &v_grp,
+                                    make_attn_spec(),
+                                    &mut o_g_c,
+                                )?;
                                 let chunk_bytes = cs.to_host_bytes(&o_g_c)?;
-                                let row_bytes_full = heads * hd * 2;
-                                let row_bytes_grp = h_g * hd * 2;
-                                let head_col_byte_off = h_start * hd * 2;
-                                for t in 0..len {
-                                    let src_off = t * row_bytes_grp;
-                                    let dst_off =
-                                        (range.start + t) * row_bytes_full + head_col_byte_off;
-                                    host_buf[dst_off..dst_off + row_bytes_grp]
-                                        .copy_from_slice(&chunk_bytes[src_off..src_off + row_bytes_grp]);
-                                }
+                                q_or_o_host[g][byte_start..byte_end].copy_from_slice(&chunk_bytes);
                                 Ok(())
-                            }
-                            StripedAttnAccum::Device(dev_buf) => {
+                            })
+                        }
+                    })?;
+                    if !capturing
+                        && last_heartbeat.elapsed() >= H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL
+                        && let Some(cb) = on_block_progress.as_deref_mut()
+                    {
+                        cb(block_progress);
+                        last_heartbeat = Instant::now();
+                    }
+                }
+                drop(k_host);
+                drop(v_host);
+                StripedAttnAccum::HostGroups(q_or_o_host)
+            } else {
+                // Device-staged (graph-capturable) striped path: per head-group attention into
+                // device `dev_buf`, executing full-group Sol sparse on sparse blocks/steps and
+                // query-chunked dense SDPA otherwise.
+                let dev_buf = s.alloc([s_r, self.inner_dim], DType::Bf16)?;
+                for &(h_start, h_g) in &group_ranges {
+                    s.check_cancelled()?;
+                    let group_attn = Attention::new(h_g, hd);
+                    s.scope(|s_grp| {
+                        let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                        let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+
+                        if use_sparse_full_group {
+                            let q_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            s_grp.chunked(s_r, q_chunk, |cs, range| {
+                                let len = range.end - range.start;
+                                let n1 = norm_adaln_chunk(
+                                    cs,
+                                    packed_hidden,
+                                    &self.attn.norm1,
+                                    adaln_mod,
+                                    segments,
+                                    range.clone(),
+                                    0,
+                                    1,
+                                )?;
+                                let prep_qkv = Linear::prepare_int8_input(
+                                    cs,
+                                    &n1,
+                                    &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                                )?;
+                                let rope_slice = rope.slice(range.clone())?;
+                                cs.scope(|sq| {
+                                    let q_all = self.attn.to_q.forward_prepared(sq, &prep_qkv)?;
+                                    let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
+                                    let mut q_g_c =
+                                        contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
+                                    rope_slice.apply_in_place(
+                                        sq,
+                                        &mut q_g_c,
+                                        Some(&self.attn.norm_q),
+                                    )?;
+                                    let mut q_dst = q_grp.narrow(1, range.start, len)?;
+                                    copy_into(sq, &q_g_c, &mut q_dst)
+                                })?;
+                                cs.scope(|sk| {
+                                    let k_all = self.attn.to_k.forward_prepared(sk, &prep_qkv)?;
+                                    let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
+                                    let mut k_g_c =
+                                        contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
+                                    rope_slice.apply_in_place(
+                                        sk,
+                                        &mut k_g_c,
+                                        Some(&self.attn.norm_k),
+                                    )?;
+                                    let mut k_dst = k_grp.narrow(1, range.start, len)?;
+                                    copy_into(sk, &k_g_c, &mut k_dst)
+                                })?;
+                                cs.scope(|sv| {
+                                    let v_all = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                                    let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
+                                    let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
+                                    let mut v_dst = v_grp.narrow(1, range.start, len)?;
+                                    copy_into(sv, &v_g_c, &mut v_dst)
+                                })
+                            })?;
+
+                            let mut o_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            group_attn.forward_into(
+                                s_grp,
+                                &q_grp,
+                                &k_grp,
+                                &v_grp,
+                                make_attn_spec(),
+                                &mut o_grp,
+                            )?;
+                            let o_2d = o_grp.view([s_r, h_g * hd])?;
+                            let mut dst = dev_buf.narrow(1, h_start * hd, h_g * hd)?;
+                            copy_into(s_grp, &o_2d, &mut dst)
+                        } else {
+                            s_grp.chunked(s_r, q_chunk, |cs, range| {
+                                let len = range.end - range.start;
+                                let n1 = norm_adaln_chunk(
+                                    cs,
+                                    packed_hidden,
+                                    &self.attn.norm1,
+                                    adaln_mod,
+                                    segments,
+                                    range.clone(),
+                                    0,
+                                    1,
+                                )?;
+                                let prep_kv = Linear::prepare_int8_input(
+                                    cs,
+                                    &n1,
+                                    &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                                )?;
+                                cs.scope(|sk| {
+                                    let k_all = self.attn.to_k.forward_prepared(sk, &prep_kv)?;
+                                    let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
+                                    let mut k_g_c =
+                                        contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
+                                    rope.slice(range.clone())?.apply_in_place(
+                                        sk,
+                                        &mut k_g_c,
+                                        Some(&self.attn.norm_k),
+                                    )?;
+                                    let mut k_dst = k_grp.narrow(1, range.start, len)?;
+                                    copy_into(sk, &k_g_c, &mut k_dst)
+                                })?;
+                                cs.scope(|sv| {
+                                    let v_all = self.attn.to_v.forward_prepared(sv, &prep_kv)?;
+                                    let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
+                                    let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
+                                    let mut v_dst = v_grp.narrow(1, range.start, len)?;
+                                    copy_into(sv, &v_g_c, &mut v_dst)
+                                })
+                            })?;
+
+                            s_grp.chunked(s_r, q_chunk, |cs, range| {
+                                let len = range.end - range.start;
+                                let mut q_g_c =
+                                    cs.scoped_out([1, len, h_g, hd], DType::Bf16, |sq, out| {
+                                        let n1 = norm_adaln_chunk(
+                                            sq,
+                                            packed_hidden,
+                                            &self.attn.norm1,
+                                            adaln_mod,
+                                            segments,
+                                            range.clone(),
+                                            0,
+                                            1,
+                                        )?;
+                                        let prep_q = Linear::prepare_int8_input(
+                                            sq,
+                                            &n1,
+                                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                                        )?;
+                                        let q_all =
+                                            self.attn.to_q.forward_prepared(sq, &prep_q)?;
+                                        let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
+                                        let q_c =
+                                            contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
+                                        copy_into(sq, &q_c, out)
+                                    })?;
+                                rope.slice(range.clone())?.apply_in_place(
+                                    cs,
+                                    &mut q_g_c,
+                                    Some(&self.attn.norm_q),
+                                )?;
+
+                                let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                group_attn.forward_into(
+                                    cs,
+                                    &q_g_c,
+                                    &k_grp,
+                                    &v_grp,
+                                    make_attn_spec(),
+                                    &mut o_g_c,
+                                )?;
                                 let o_2d = o_g_c.view([len, h_g * hd])?;
                                 let mut dst = dev_buf
                                     .narrow(0, range.start, len)?
                                     .narrow(1, h_start * hd, h_g * hd)?;
                                 copy_into(cs, &o_2d, &mut dst)
-                            }
+                            })
                         }
-                    })
-                })?;
-                h_start += h_g;
-                if !capturing
-                    && last_heartbeat.elapsed() >= H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL
-                    && let Some(cb) = on_block_progress.as_deref_mut()
-                {
-                    cb(block_progress);
-                    last_heartbeat = Instant::now();
+                    })?;
+                    if !capturing
+                        && last_heartbeat.elapsed() >= H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL
+                        && let Some(cb) = on_block_progress.as_deref_mut()
+                    {
+                        cb(block_progress);
+                        last_heartbeat = Instant::now();
+                    }
                 }
-            }
+                StripedAttnAccum::Device(dev_buf)
+            };
 
             // Phase 2: All `k_grp`/`v_grp` buffers are now freed. Stream assembled `attn_out`
             // chunks directly into the already-mapped scratch slab (`cs.alloc` + `upload_bf16_into`,
             // zero extra persistent `DeviceBuf` allocation!) for `to_out` + fused residual +
             // `norm2` + SwiGLU FFN + residual.
-            let row_bytes_full = self.inner_dim * 2;
+            let mut gather_buf = if matches!(attn_accum, StripedAttnAccum::HostGroups(_)) {
+                vec![0u8; ffn_chunk * row_bytes_full]
+            } else {
+                Vec::new()
+            };
             s.scope(|s_ffn| {
                 let reuse_w4a8 = s_r > ffn_chunk;
                 let ff_in_w4a8 = if reuse_w4a8 {
@@ -1285,11 +1523,21 @@ impl MinimaxH3Block {
                 s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
                     let len = range.end - range.start;
                     let a_sub = match &attn_accum {
-                        StripedAttnAccum::Host(host_buf) => {
-                            let start_b = range.start * row_bytes_full;
-                            let end_b = range.end * row_bytes_full;
+                        StripedAttnAccum::HostGroups(o_groups) => {
+                            let chunk_bytes = len * row_bytes_full;
+                            for (g, &(h_start, h_g)) in group_ranges.iter().enumerate() {
+                                let col_off = h_start * hd * 2;
+                                let grp_row_bytes = h_g * hd * 2;
+                                let src = &o_groups[g];
+                                for t in 0..len {
+                                    let src_off = (range.start + t) * grp_row_bytes;
+                                    let dst_off = t * row_bytes_full + col_off;
+                                    gather_buf[dst_off..dst_off + grp_row_bytes]
+                                        .copy_from_slice(&src[src_off..src_off + grp_row_bytes]);
+                                }
+                            }
                             let mut buf = cs.alloc([len, self.inner_dim], DType::Bf16)?;
-                            cs.upload_bf16_into(&mut buf, &host_buf[start_b..end_b])?;
+                            cs.upload_bf16_into(&mut buf, &gather_buf[..chunk_bytes])?;
                             buf
                         }
                         StripedAttnAccum::Device(dev_buf) => dev_buf.narrow(0, range.start, len)?,
@@ -5726,5 +5974,165 @@ mod tests {
         .unwrap();
         assert_eq!(cb_full.step_events, vec![(1, 2), (2, 2)]);
         assert!(cb_full.block_events.is_empty());
+    }
+
+    #[test]
+    fn striped_sparse_attention_matches_full_sequence_across_3_blocks_and_differs_from_dense() {
+        use strassen::adapter::AttentionBackend;
+        use strassen::model::NoopCallbacks;
+
+        let mut cfg = mini_h3_config();
+        // 3 blocks: blocks 0 and 1 are always dense (`is_dense_layer = idx <= 1`), while block 2
+        // MUST execute Sol block-sparse attention on sparse steps in BOTH full and striped paths!
+        cfg.num_attention_heads = 6;
+        cfg.attention_head_dim = 16;
+        cfg.hidden_size = 64;
+        cfg.ffn_dim = 128;
+        cfg.num_layers = 3;
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 409);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+
+        // Build >= 100 tokens with `< 29%` protected prefix (`text + audio` = 22 / 118 = 18.6%)
+        // so `AttentionPolicy::is_prefix_heavy` is FALSE and Sol block-sparse attention with
+        // `sol_block_size = 8` creates >= 14 Sol blocks, genuinely approximating non-near-diagonal
+        // blocks (`|qb - j| > 1`) on block 2!
+        let geom = H3SequenceGeometry::build(256, 192, 5, 4, Vec::new()).unwrap();
+        assert!(
+            geom.total_tokens >= 96,
+            "expected >= 96 tokens for multi-block Sol sparse test, got {}",
+            geom.total_tokens
+        );
+        let schedule = H3DualSchedule::build(2, false).unwrap();
+        let v_elems = geom.target_video_tokens * cfg.video_patch_dim() as usize;
+        let a_elems = geom.audio_tokens * cfg.audio_in_channels as usize;
+        let p_elems = geom.text_tokens * cfg.text_dim as usize;
+
+        let v_in = deterministic_bf16_vec(501, v_elems, 0.8);
+        let a_in = deterministic_bf16_vec(502, a_elems, 0.8);
+        let p_in = deterministic_bf16_vec(503, p_elems, 0.5);
+
+        // Configure Sol block-sparse policy with `min_seq_len = 64` (strictly greater than
+        // striped `query_chunk_tokens = 13` so any regression back to `s_q.min(s_k)` or
+        // hardcoded `.with_dense_layer(true)` immediately fails parity!).
+        let mut sparse_policy = AttentionPolicy::auto();
+        sparse_policy.backend = AttentionBackend::BlockSparseInt8Mma;
+        sparse_policy.explicit_backend = true;
+        sparse_policy.min_seq_len = 64;
+        sparse_policy.dense_first_steps = 1;
+        sparse_policy.dense_last_steps = 0;
+        sparse_policy.sol_block_size = 8;
+        sparse_policy.tau = 1.5;
+        assert!(
+            sparse_policy.is_sparse_call(2, 1, 2, geom.total_tokens, geom.protected_prefix, false),
+            "block 2 step 1 must qualify for Sol block-sparse attention (total={}, prefix={})",
+            geom.total_tokens,
+            geom.protected_prefix
+        );
+
+        let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+        let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false);
+        let mut cb = NoopCallbacks::new();
+
+        // 1. Full-sequence dense baseline (for proving sparse genuinely diverges from dense!).
+        let (v_dense, a_dense, _, _, _) = pipe
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        let v_dense_f32 = dl_ctx.to_host_f32(&v_dense).unwrap();
+        let a_dense_f32 = dl_ctx.to_host_f32(&a_dense).unwrap();
+
+        // 2. Full-sequence Sol block-sparse reference (blocks 0,1 dense; block 2 sparse on step 1).
+        let (v_sparse_full, a_sparse_full, _, _, _) = pipe
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                sparse_policy.clone(),
+                &mut cb,
+            )
+            .unwrap();
+        let v_sparse_full_f32 = dl_ctx.to_host_f32(&v_sparse_full).unwrap();
+        let a_sparse_full_f32 = dl_ctx.to_host_f32(&a_sparse_full).unwrap();
+
+        let dense_vs_sparse_v = v_dense_f32
+            .iter()
+            .zip(v_sparse_full_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            dense_vs_sparse_v > 1e-4,
+            "expected block 2 Sol sparse output to differ measurably from dense baseline (got {dense_vs_sparse_v})"
+        );
+
+        // 3. Striped low-VRAM Sol block-sparse (BOTH host-staged and device-staged, with
+        //    `query_chunk_tokens = 13 < min_seq_len = 64` and non-divisor `head_group_size = 4`!).
+        let stripe_configs = [
+            H3ActivationStripeConfig {
+                query_chunk_tokens: 13,
+                head_group_size: 4,
+                ffn_chunk_tokens: 11,
+                host_stage_attn_out: true,
+            },
+            H3ActivationStripeConfig {
+                query_chunk_tokens: 13,
+                head_group_size: 4,
+                ffn_chunk_tokens: 11,
+                host_stage_attn_out: false,
+            },
+        ];
+
+        for sc in stripe_configs {
+            pipe.set_activation_striping(Some(sc));
+            let (v_s, a_s, _, _, _) = pipe
+                .denoise(
+                    &geom,
+                    &schedule,
+                    &v_in,
+                    &a_in,
+                    &p_in,
+                    None,
+                    QuantPolicy::force_bf16(),
+                    sparse_policy.clone(),
+                    &mut cb,
+                )
+                .unwrap();
+            let v_s_f32 = dl_ctx.to_host_f32(&v_s).unwrap();
+            let a_s_f32 = dl_ctx.to_host_f32(&a_s).unwrap();
+
+            let max_v_diff = v_sparse_full_f32
+                .iter()
+                .zip(v_s_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_a_diff = a_sparse_full_f32
+                .iter()
+                .zip(a_s_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_v_diff <= 1e-4,
+                "striped Sol sparse video parity exceeded 1e-4 for {sc:?}: max_v_diff={max_v_diff} (dense_vs_sparse={dense_vs_sparse_v})"
+            );
+            assert!(
+                max_a_diff <= 1e-4,
+                "striped Sol sparse audio parity exceeded 1e-4 for {sc:?}: max_a_diff={max_a_diff} (dense_vs_sparse={dense_vs_sparse_v})"
+            );
+            let _ = &a_dense_f32;
+        }
     }
 }
