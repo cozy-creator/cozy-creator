@@ -307,7 +307,7 @@ impl PrefillOnlyCtx {
                 .iter()
                 .any(|t| matches!(t, ResolvedTarget::FinalNorm))
         {
-            let normed = model.final_norm.forward(ctx, &h)?;
+            let normed = crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?;
             captured.push(("result_norm".into(), normed));
         }
         if captured.is_empty() {

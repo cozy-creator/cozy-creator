@@ -9,8 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::model::linear_forward_match_weight_dtype;
 use strassen::ctx::StepCtx;
-use strassen::nn::{Linear, to_dtype};
+use strassen::nn::{Linear, copy_into, to_dtype};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
@@ -157,10 +158,10 @@ impl GatedDeltaNetLayer {
 
         let (qkv_host, z_host, a_host, b_host, conv_w, a_log_w, dt_bias_w, norm_w) =
             ctx.scope(|s| {
-                let qkv_t = self.qkv_proj.forward(s, &x_2d)?;
-                let z_t = self.z_proj.forward(s, &x_2d)?;
-                let a_t = self.a_proj.forward(s, &x_2d)?;
-                let b_t = self.b_proj.forward(s, &x_2d)?;
+                let qkv_t = linear_forward_match_weight_dtype(s, &self.qkv_proj, &x_2d)?;
+                let z_t = linear_forward_match_weight_dtype(s, &self.z_proj, &x_2d)?;
+                let a_t = linear_forward_match_weight_dtype(s, &self.a_proj, &x_2d)?;
+                let b_t = linear_forward_match_weight_dtype(s, &self.b_proj, &x_2d)?;
                 Ok((
                     s.to_host_f32(&qkv_t)?,
                     s.to_host_f32(&z_t)?,
@@ -284,7 +285,8 @@ impl GatedDeltaNetLayer {
             } else {
                 to_dtype(s, &gated_f32, out_dtype)?
             };
-            self.out_proj.forward_into(s, &gated, out)
+            let proj_out = linear_forward_match_weight_dtype(s, &self.out_proj, &gated)?;
+            copy_into(s, &proj_out, out)
         })?;
         proj.view([1, seq_len, hidden])
     }

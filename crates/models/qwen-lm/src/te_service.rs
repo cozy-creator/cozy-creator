@@ -461,7 +461,7 @@ fn encode_cuda_ggml_prefill(
     let layer_states = prefill_hidden_states_cuda(ctx, model, bank, token_ids, needed_layers)?;
     let mut captured: Vec<(String, Tensor)> = Vec::new();
     if spec.extract_embedding {
-        let emb = model.embed_tokens_forward(ctx, token_ids)?;
+        let emb = crate::cuda_decode::embed_tokens_cuda_or_plain(ctx, model, bank, token_ids)?;
         captured.push(("embedding".into(), emb));
     }
     for &idx in &spec.extract_layers {
@@ -488,7 +488,7 @@ fn encode_cuda_ggml_prefill(
     if spec.include_final_norm
         && let Some(last) = layer_states.last()
     {
-        let normed = model.final_norm.forward(ctx, last)?;
+        let normed = crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, last)?;
         captured.push(("result_norm".into(), normed));
     }
     if captured.is_empty()

@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 
@@ -53,7 +53,8 @@ use crate::gdn::{GatedDeltaNetLayer, PendingGdnToken, causal_conv1d_silu_step, g
 use crate::kv_cache::{DeviceKvCache, KvCachePlan, KvDType};
 use crate::model::{
     DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeMlpLayer, QsaAttentionLayer,
-    QwenLmModel,
+    QwenLmModel, add_bias_2d_in_place, linear_forward_match_weight_dtype,
+    rms_norm_match_weight_dtype,
 };
 use crate::state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
@@ -178,14 +179,64 @@ impl GgmlWeightBank {
         self.weights.is_empty()
     }
 
-    /// Total device bytes across all loaded weights (including mandatory GGML zeroed tails).
+    /// Total unique device bytes across all loaded weights (including mandatory GGML zeroed tails;
+    /// aliased weights such as tied `lm_head.weight` -> `model.embed_tokens.weight` are counted once).
     pub fn total_device_bytes(&self) -> usize {
-        self.weights.values().map(LoadedWeight::device_bytes).sum()
+        let mut seen_persistent = BTreeSet::new();
+        let mut total = 0usize;
+        let mut add_tensor = |t: &Tensor| {
+            if let StorageRef::Persistent(handle) = t.storage()
+                && !seen_persistent.insert(handle.id())
+            {
+                return;
+            }
+            total += t.byte_len();
+        };
+        for w in self.weights.values() {
+            add_tensor(&w.tensor);
+            if let Some(ref s) = w.scale {
+                add_tensor(s);
+            }
+            if let Some(ref s2) = w.scale_2 {
+                add_tensor(s2);
+            }
+        }
+        total
     }
 
     /// Look up a loaded weight tensor by canonical key.
     pub fn get(&self, key: &str) -> Option<&LoadedWeight> {
         self.weights.get(key)
+    }
+
+    /// Alias an already-loaded persistent weight (`src_key`) under `dst_key` with zero extra VRAM
+    /// allocation (`Tensor::clone()` shares the underlying persistent handle).
+    ///
+    /// Returns `true` if `src_key` existed and `dst_key` was registered.
+    pub fn alias_weight(&mut self, src_key: &str, dst_key: impl Into<String>) -> bool {
+        let Some(src) = self.weights.get(src_key).cloned() else {
+            return false;
+        };
+        let dst_key = dst_key.into();
+        self.weights.insert(
+            dst_key.clone(),
+            LoadedWeight {
+                key: dst_key,
+                ..src
+            },
+        );
+        true
+    }
+
+    /// For tied-embedding checkpoints where `output.weight` / `lm_head.weight` is omitted, alias
+    /// `lm_head.weight` -> `model.embed_tokens.weight` (zero extra VRAM) so both quantized GGML
+    /// (`mmq`/`mmvq`) and plain (`F32`/`BF16`/`FP16`) projection paths resolve `lm_head.weight`
+    /// even when a sibling `config.json` sets `has_lm_head = true`.
+    pub fn tie_lm_head_to_embed_tokens_if_missing(&mut self) -> bool {
+        if self.weights.contains_key("lm_head.weight") {
+            return false;
+        }
+        self.alias_weight("model.embed_tokens.weight", "lm_head.weight")
     }
 
     /// Export all plain (`F32`/`BF16`/`F16`/`FP8`) persistent tensors in this bank as a map suitable
@@ -1059,7 +1110,8 @@ impl DecodeGraphBuffers {
         let max_k = d
             .max(cfg.num_attention_heads * max_head_dim)
             .max(max_inter)
-            .max(max_gdn_val);
+            .max(max_gdn_val)
+            .max(cfg.ple.as_ref().map_or(0, |p| p.embd_dim));
 
         let d_token_ids = ctx.alloc_persistent([batch_m], DType::I32)?;
         // 4 axes per token: first `batch_m` entries hold 1D positions (read by RoPE, KV scatter, and QSA!).
@@ -1415,9 +1467,15 @@ impl DecodeGraphBuffers {
 // 4. CUDA Quantized Prefill (M > 8) & Whole-Token Graph Decode Kernels
 // ============================================================================
 
-/// Helper resolving GGML RoPE mode from [`MropeLayout`].
+/// Helper resolving GGML RoPE mode from [`MropeLayout`] and section widths.
+///
+/// Falls back to [`GgmlRopeMode::Neox`] when all M-RoPE sections are zero so vendored
+/// `strassen_ggml_rope` never receives an invalid zero-section M-RoPE descriptor.
 #[inline]
-fn rope_mode_for_config(layout: MropeLayout) -> GgmlRopeMode {
+fn rope_mode_for_config(layout: MropeLayout, sections: [usize; 3]) -> GgmlRopeMode {
+    if sections == [0, 0, 0] {
+        return GgmlRopeMode::Neox;
+    }
     match layout {
         MropeLayout::None => GgmlRopeMode::Neox,
         MropeLayout::Contiguous => GgmlRopeMode::MRope,
@@ -1425,9 +1483,47 @@ fn rope_mode_for_config(layout: MropeLayout) -> GgmlRopeMode {
     }
 }
 
+/// Gather prompt token embeddings `[1, seq_len, hidden_size]` from either a GGML-quantized
+/// `model.embed_tokens.weight` in `bank` or a plain `model.embed_tokens` tensor.
+///
+/// On CUDA, normalizes the output activation stream to [`DType::Bf16`] so downstream quantized
+/// `ggml_mmq` (which rejects `Fp16`) and cuDNN `Attention` (which rejects `F32`) execute cleanly
+/// regardless of whether a GGUF stores `token_embd.weight` in `Q4_K`/`Q6_K`/`Q8_0`/`F16`/`F32`.
+pub(crate) fn embed_tokens_cuda_or_plain(
+    ctx: &StepCtx,
+    model: &QwenLmModel,
+    bank: &GgmlWeightBank,
+    token_ids: &[u32],
+) -> Result<Tensor> {
+    let seq_len = token_ids.len();
+    let d = model.config.hidden_size;
+    if ctx.engine().is_cuda()
+        && has_ggml_ops(ctx)
+        && let Some((emb_u8, emb_type, _)) =
+            bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
+    {
+        let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
+        let ids_dev = ctx.from_host_i32(&ids_i32, [seq_len])?;
+        // Gather into F32 (universal `get_rows_cuda` support + exact FP32 embedding scaling), then cast to BF16.
+        let mut out_f32 = ctx.alloc([seq_len, d], DType::F32)?;
+        ggml_get_rows(ctx, emb_u8, emb_type, &ids_dev, &mut out_f32, d)?;
+        if model.config.scale_embeddings {
+            scale_in_place(ctx, &mut out_f32, (d as f32).sqrt())?;
+        }
+        let out_bf16 = to_dtype(ctx, &out_f32, DType::Bf16)?;
+        return out_bf16.view([1, seq_len, d]);
+    }
+    let emb = model.embed_tokens_forward(ctx, token_ids)?;
+    if ctx.engine().is_cuda() && emb.dtype() != DType::Bf16 {
+        to_dtype(ctx, &emb, DType::Bf16)
+    } else {
+        Ok(emb)
+    }
+}
+
 /// Dispatch one linear projection during prefill (`M > 8`): uses `ggml_mmq` (quantizing `x` to
 /// MMQ Q8_1 with caller-owned `varena` scratch inside `StepCtx`) when the weight exists in
-/// `bank` on CUDA, otherwise executes Strassen's dense [`Linear::forward`].
+/// `bank` on CUDA, otherwise executes Strassen's dense [`Linear::forward`] matching weight dtype.
 fn prefill_linear_proj(
     ctx: &StepCtx,
     bank: Option<&GgmlWeightBank>,
@@ -1441,27 +1537,37 @@ fn prefill_linear_proj(
         && let Some((w_u8, w_type, _)) =
             b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
-        let out_f32 = ggml_mmq(
+        // `ggml_quantize_mmq_q8_1` accepts F32 or BF16 activations (not Fp16).
+        let x_mmq = if x_2d.dtype() == DType::Fp16 {
+            to_dtype(ctx, x_2d, DType::Bf16)?
+        } else {
+            x_2d.clone()
+        };
+        let mut out_f32 = ggml_mmq(
             ctx,
             w_u8,
             w_type,
-            x_2d,
+            &x_mmq,
             fallback.out_features,
             fallback.in_features,
             None,
         )?;
+        if let Some(ref bias) = fallback.bias {
+            add_bias_2d_in_place(ctx, &mut out_f32, bias.as_tensor())?;
+        }
         return if x_2d.dtype() == DType::F32 {
             Ok(out_f32)
         } else {
             to_dtype(ctx, &out_f32, x_2d.dtype())
         };
     }
-    fallback.forward(ctx, x_2d)
+    linear_forward_match_weight_dtype(ctx, fallback, x_2d)
 }
 
 /// Dispatch one linear projection inside the whole-token decode CUDA graph (`M = 1..=8`):
 /// uses `ggml_mmvq_into` when the quantized weight exists in `bank` on CUDA, otherwise executes
-/// Strassen's dense [`Linear::forward_into`].
+/// Strassen's dense [`Linear::forward`] matching weight dtype (for real GGUFs storing unquantized
+/// matrices such as `ssm_alpha`/`ssm_beta`/`lm_head` in `F32`/`F16`/`BF16`).
 #[allow(clippy::too_many_arguments)]
 fn decode_linear_proj_into(
     ctx: &StepCtx,
@@ -1480,7 +1586,8 @@ fn decode_linear_proj_into(
         && let Some((w_u8, w_type, _)) =
             b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
-        return ggml_mmvq_into(
+        let has_fusion = fusion.is_some();
+        ggml_mmvq_into(
             ctx,
             w_u8,
             w_type,
@@ -1490,9 +1597,15 @@ fn decode_linear_proj_into(
             fallback.in_features,
             m,
             fusion,
-        );
+        )?;
+        if !has_fusion
+            && let Some(ref bias) = fallback.bias
+        {
+            add_bias_2d_in_place(ctx, dst_f32, bias.as_tensor())?;
+        }
+        return Ok(());
     }
-    let out = fallback.forward(ctx, x_f32)?;
+    let out = linear_forward_match_weight_dtype(ctx, fallback, x_f32)?;
     let out_f32 = if out.dtype() == DType::F32 {
         out
     } else {
@@ -1516,7 +1629,7 @@ pub fn prefill_hidden_states_cuda(
     max_layers: usize,
 ) -> Result<Vec<Tensor>> {
     prefill_cuda_impl(
-        ctx, model, bank, token_ids, max_layers, 0, None, None, None, None, None, None, None,
+        ctx, model, bank, token_ids, max_layers, 0, true, None, None, None, None, None, None, None,
     )
 }
 
@@ -1546,6 +1659,7 @@ fn prefill_into_device_kv_cuda(
             token_ids,
             model.layers.len(),
             start_pos,
+            false,
             Some(kv_cache),
             Some(gdn_states),
             Some(gdn_conv_states),
@@ -1561,7 +1675,7 @@ fn prefill_into_device_kv_cuda(
         let d = model.config.hidden_size;
         let last_row = contiguous(s, &last_h.narrow(1, seq_len - 1, 1)?)?.view([1, d])?;
         let last_h_f32 = s.to_host_f32(&to_dtype(s, &last_row, DType::F32)?)?;
-        let normed = model.final_norm.forward(s, &last_row)?;
+        let normed = rms_norm_match_weight_dtype(s, &model.final_norm, &last_row)?;
         let logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj(s, Some(bank), "lm_head.weight", lm_head, &normed)?
         } else if s.engine().is_cuda()
@@ -1569,7 +1683,12 @@ fn prefill_into_device_kv_cuda(
             && let Some((emb_u8, emb_type, _)) =
                 bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
         {
-            ggml_mmq(s, emb_u8, emb_type, &normed, model.config.vocab_size, d, None)?
+            let norm_mmq = if normed.dtype() == DType::Fp16 {
+                to_dtype(s, &normed, DType::Bf16)?
+            } else {
+                normed
+            };
+            ggml_mmq(s, emb_u8, emb_type, &norm_mmq, model.config.vocab_size, d, None)?
         } else {
             let n_f32 = to_dtype(s, &normed, DType::F32)?;
             let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
@@ -1588,6 +1707,7 @@ fn prefill_cuda_impl(
     token_ids: &[u32],
     max_layers: usize,
     start_pos: usize,
+    keep_all_layers: bool,
     mut kv_cache: Option<&mut DeviceKvCache>,
     mut gdn_states: Option<&mut [Tensor]>,
     mut gdn_conv_states: Option<&mut [Tensor]>,
@@ -1601,22 +1721,7 @@ fn prefill_cuda_impl(
     let n_layers = max_layers.min(model.layers.len());
 
     // 1. Embedding gather (`ggml_get_rows` for quantized embed table, else `embed_tokens_forward`).
-    let mut h = if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
-        && let Some((emb_u8, emb_type, _)) =
-            bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
-    {
-        let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
-        let ids_dev = ctx.from_host_i32(&ids_i32, [seq_len])?;
-        let mut out = ctx.alloc([seq_len, d], DType::Bf16)?;
-        ggml_get_rows(ctx, emb_u8, emb_type, &ids_dev, &mut out, d)?;
-        if model.config.scale_embeddings {
-            scale_in_place(ctx, &mut out, (d as f32).sqrt())?;
-        }
-        out.view([1, seq_len, d])?
-    } else {
-        model.embed_tokens_forward(ctx, token_ids)?
-    };
+    let mut h = embed_tokens_cuda_or_plain(ctx, model, bank, token_ids)?;
 
     let mut pos_data = Vec::with_capacity(seq_len * 4);
     for _axis in 0..4 {
@@ -1655,7 +1760,18 @@ fn prefill_cuda_impl(
         .take(n_layers)
         .rposition(|l| l.ple_proj.is_some());
 
-    let mut layer_outputs = Vec::with_capacity(n_layers);
+    // Identify Gemma4-style shared-KV source layers whose `(k_rot, v)` must survive across layers.
+    let mut is_shared_kv_source = vec![false; n_layers];
+    for layer in model.layers.iter().take(n_layers) {
+        if let DecoderAttention::Full(full) = &layer.attention
+            && let Some(src) = full.shared_kv_source_layer
+            && src < n_layers
+        {
+            is_shared_kv_source[src] = true;
+        }
+    }
+
+    let mut layer_outputs = Vec::with_capacity(if keep_all_layers { n_layers } else { 1 });
     let mut shared_kv: Vec<Option<(Tensor, Tensor)>> = vec![None; model.layers.len()];
     let mut gdn_idx = 0usize;
     let mut qsa_idx = 0usize;
@@ -1663,183 +1779,243 @@ fn prefill_cuda_impl(
     for layer_idx in 0..n_layers {
         let layer = &model.layers[layer_idx];
         let prefix = format!("model.layers.{layer_idx}");
-        let x_norm = layer.input_layernorm.forward(ctx, &h)?;
-        let x_2d = x_norm.view([seq_len, d])?;
+        let record_shared = is_shared_kv_source[layer_idx];
 
-        let attn_out = match &layer.attention {
-            DecoderAttention::Full(full) => prefill_full_attn_cuda(
-                ctx,
-                model,
-                bank,
-                layer_idx,
-                full,
-                &x_2d,
-                &pos_dev,
-                kv_cache.as_deref_mut(),
-                &mut shared_kv,
-            )?,
-            DecoderAttention::Qsa(qsa) => {
-                if let (Some(kcs), Some(pks)) =
-                    (qsa_key_caches.as_deref_mut(), qsa_pooled_keys.as_deref_mut())
-                    && qsa_idx < kcs.len()
-                    && qsa_idx < pks.len()
-                {
-                    let sa = format!("{prefix}.self_attn");
-                    let ik_raw = prefill_linear_proj(
-                        ctx,
-                        Some(bank),
-                        &format!("{sa}.indexer_k_proj.weight"),
-                        &qsa.indexer_k_proj,
-                        &x_2d,
-                    )?;
-                    let ik_f32 = to_dtype(ctx, &ik_raw, DType::F32)?;
-                    let kv_cap = kcs[qsa_idx].dim(0)?;
-                    ggml_qsa_sparse_mask(
-                        ctx,
-                        None,
-                        &ik_f32,
-                        &pos_dev,
-                        &mut kcs[qsa_idx],
-                        &mut pks[qsa_idx],
-                        None,
-                        seq_len,
-                        qsa.indexer_dim,
-                        qsa.pool_size.max(1),
-                        qsa.top_k_blocks.max(1),
-                        kv_cap,
-                    )?;
-                }
-                qsa_idx += 1;
-                prefill_full_attn_cuda(
-                    ctx,
+        let run_layer = |s: &StepCtx,
+                         h_buf: &mut Tensor,
+                         kv_c: &mut Option<&mut DeviceKvCache>,
+                         gdn_s: &mut Option<&mut [Tensor]>,
+                         gdn_c: &mut Option<&mut [Tensor]>,
+                         qsa_k: &mut Option<&mut [Tensor]>,
+                         qsa_p: &mut Option<&mut [Tensor]>,
+                         ple_h: &mut Option<&mut Tensor>,
+                         sh_kv: &mut [Option<(Tensor, Tensor)>],
+                         g_idx: &mut usize,
+                         q_idx: &mut usize|
+         -> Result<()> {
+            let x_norm = rms_norm_match_weight_dtype(s, &layer.input_layernorm, h_buf)?;
+            let x_2d = x_norm.view([seq_len, d])?;
+
+            let attn_out = match &layer.attention {
+                DecoderAttention::Full(full) => prefill_full_attn_cuda(
+                    s,
                     model,
                     bank,
                     layer_idx,
-                    &qsa.full,
+                    full,
                     &x_2d,
                     &pos_dev,
-                    kv_cache.as_deref_mut(),
-                    &mut shared_kv,
-                )?
-            }
-            DecoderAttention::GatedDeltaNet(gdn) => {
-                let s_opt = gdn_states.as_deref_mut().and_then(|v| v.get_mut(gdn_idx));
-                let c_opt = gdn_conv_states.as_deref_mut().and_then(|v| v.get_mut(gdn_idx));
-                let out = prefill_gdn_cuda(ctx, bank, &prefix, gdn, &x_norm, s_opt, c_opt)?;
-                gdn_idx += 1;
-                out
-            }
-        };
+                    kv_c.as_deref_mut(),
+                    sh_kv,
+                    record_shared,
+                )?,
+                DecoderAttention::Qsa(qsa) => {
+                    if let (Some(kcs), Some(pks)) = (qsa_k.as_deref_mut(), qsa_p.as_deref_mut())
+                        && *q_idx < kcs.len()
+                        && *q_idx < pks.len()
+                    {
+                        let sa = format!("{prefix}.self_attn");
+                        let ik_raw = prefill_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{sa}.indexer_k_proj.weight"),
+                            &qsa.indexer_k_proj,
+                            &x_2d,
+                        )?;
+                        let ik_f32 = to_dtype(s, &ik_raw, DType::F32)?;
+                        let kv_cap = kcs[*q_idx].dim(0)?;
+                        ggml_qsa_sparse_mask(
+                            s,
+                            None,
+                            &ik_f32,
+                            &pos_dev,
+                            &mut kcs[*q_idx],
+                            &mut pks[*q_idx],
+                            None,
+                            seq_len,
+                            qsa.indexer_dim,
+                            qsa.pool_size.max(1),
+                            qsa.top_k_blocks.max(1),
+                            kv_cap,
+                        )?;
+                    }
+                    *q_idx += 1;
+                    prefill_full_attn_cuda(
+                        s,
+                        model,
+                        bank,
+                        layer_idx,
+                        &qsa.full,
+                        &x_2d,
+                        &pos_dev,
+                        kv_c.as_deref_mut(),
+                        sh_kv,
+                        record_shared,
+                    )?
+                }
+                DecoderAttention::GatedDeltaNet(gdn) => {
+                    let s_opt = gdn_s.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
+                    let c_opt = gdn_c.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
+                    let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt)?;
+                    *g_idx += 1;
+                    out
+                }
+            };
 
-        let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
-            pn.forward(ctx, &attn_out)?
-        } else {
-            attn_out
-        };
-        add_in_place(ctx, &mut h, &attn_resid)?;
-
-        // GPU-native Qwen4Exp PLE injection during prefill (zero host round-trip!).
-        if let (Some(ple_cfg), Some(ple_table), Some(ple_proj), Some(hash_dev)) = (
-            &model.config.ple,
-            &model.ple_table,
-            &layer.ple_proj,
-            &ple_hash_dev,
-        ) {
-            let d_ple = ple_cfg.embd_dim;
-            let is_last_ple = last_ple_layer == Some(layer_idx);
-            let mut conved = ctx.alloc([seq_len, d_ple], DType::F32)?;
-            if is_last_ple && let Some(hist_ref) = ple_conv_history.as_deref_mut() {
-                let mut next_hist = ctx.alloc_like(hist_ref)?;
-                ple_gather_conv_f32(
-                    ctx,
-                    ple_table.as_tensor(),
-                    hash_dev,
-                    ple_proj.conv_weight.as_tensor(),
-                    Some(hist_ref),
-                    &mut conved,
-                    Some(&mut next_hist),
-                    ple_cfg.conv_kernel_size,
-                    ple_cfg.ngram_size.max(1),
-                )?;
-                copy_into(ctx, &next_hist, hist_ref)?;
+            let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
+                rms_norm_match_weight_dtype(s, pn, &attn_out)?
             } else {
-                ple_gather_conv_f32(
-                    ctx,
-                    ple_table.as_tensor(),
-                    hash_dev,
-                    ple_proj.conv_weight.as_tensor(),
-                    ple_conv_history.as_deref(),
-                    &mut conved,
-                    None,
-                    ple_cfg.conv_kernel_size,
-                    ple_cfg.ngram_size.max(1),
+                attn_out
+            };
+            add_in_place(s, h_buf, &attn_resid)?;
+
+            // GPU-native Qwen4Exp PLE injection during prefill (zero host round-trip!).
+            if let (Some(ple_cfg), Some(ple_table), Some(ple_proj), Some(hash_dev)) = (
+                &model.config.ple,
+                &model.ple_table,
+                &layer.ple_proj,
+                &ple_hash_dev,
+            ) {
+                let d_ple = ple_cfg.embd_dim;
+                let is_last_ple = last_ple_layer == Some(layer_idx);
+                let mut conved = s.alloc([seq_len, d_ple], DType::F32)?;
+                if is_last_ple && let Some(hist_ref) = ple_h.as_deref_mut() {
+                    let mut next_hist = s.alloc_like(hist_ref)?;
+                    ple_gather_conv_f32(
+                        s,
+                        ple_table.as_tensor(),
+                        hash_dev,
+                        ple_proj.conv_weight.as_tensor(),
+                        Some(hist_ref),
+                        &mut conved,
+                        Some(&mut next_hist),
+                        ple_cfg.conv_kernel_size,
+                        ple_cfg.ngram_size.max(1),
+                    )?;
+                    copy_into(s, &next_hist, hist_ref)?;
+                } else {
+                    ple_gather_conv_f32(
+                        s,
+                        ple_table.as_tensor(),
+                        hash_dev,
+                        ple_proj.conv_weight.as_tensor(),
+                        ple_h.as_deref(),
+                        &mut conved,
+                        None,
+                        ple_cfg.conv_kernel_size,
+                        ple_cfg.ngram_size.max(1),
+                    )?;
+                }
+                let h_2d = h_buf.view([seq_len, d])?;
+                let gate_raw = prefill_linear_proj(
+                    s,
+                    Some(bank),
+                    &format!("{prefix}.ple.gate_proj.weight"),
+                    &ple_proj.gate_proj,
+                    &h_2d,
                 )?;
+                let gate_f32 = to_dtype(s, &gate_raw, DType::F32)?;
+                let gated_f32 = sigmoid_mul(s, &conved, &gate_f32)?;
+                let gated_in = to_dtype(s, &gated_f32, h_buf.dtype())?;
+                let ple_out = prefill_linear_proj(
+                    s,
+                    Some(bank),
+                    &format!("{prefix}.ple.out_proj.weight"),
+                    &ple_proj.out_proj,
+                    &gated_in,
+                )?
+                .view([1, seq_len, d])?;
+                let ple_cast = to_dtype(s, &ple_out, h_buf.dtype())?;
+                add_in_place(s, h_buf, &ple_cast)?;
             }
-            let h_2d = h.view([seq_len, d])?;
-            let gate_raw = prefill_linear_proj(
+
+            let x_ffn = rms_norm_match_weight_dtype(s, &layer.post_attention_layernorm, h_buf)?;
+            let ffn_out = match &layer.ffn {
+                DecoderFfn::Dense(dense) => {
+                    let x_f2d = x_ffn.view([seq_len, d])?;
+                    let gate = prefill_linear_proj(
+                        s,
+                        Some(bank),
+                        &format!("{prefix}.mlp.gate_proj.weight"),
+                        &dense.gate_proj,
+                        &x_f2d,
+                    )?;
+                    let up = prefill_linear_proj(
+                        s,
+                        Some(bank),
+                        &format!("{prefix}.mlp.up_proj.weight"),
+                        &dense.up_proj,
+                        &x_f2d,
+                    )?;
+                    let act = if dense.use_geglu {
+                        let g = gelu_tanh(s, &gate)?;
+                        mul(s, &g, &up)?
+                    } else {
+                        swiglu_split(s, &gate, &up)?
+                    };
+                    prefill_linear_proj(
+                        s,
+                        Some(bank),
+                        &format!("{prefix}.mlp.down_proj.weight"),
+                        &dense.down_proj,
+                        &act,
+                    )?
+                    .view([1, seq_len, d])?
+                }
+                DecoderFfn::Moe(moe) => {
+                    forward_moe_dense_or_ggml(s, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?
+                }
+            };
+            let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
+                rms_norm_match_weight_dtype(s, pn, &ffn_out)?
+            } else {
+                ffn_out
+            };
+            add_in_place(s, h_buf, &ffn_resid)?;
+            Ok(())
+        };
+
+        if record_shared {
+            run_layer(
                 ctx,
-                Some(bank),
-                &format!("{prefix}.ple.gate_proj.weight"),
-                &ple_proj.gate_proj,
-                &h_2d,
+                &mut h,
+                &mut kv_cache,
+                &mut gdn_states,
+                &mut gdn_conv_states,
+                &mut qsa_key_caches,
+                &mut qsa_pooled_keys,
+                &mut ple_conv_history,
+                &mut shared_kv,
+                &mut gdn_idx,
+                &mut qsa_idx,
             )?;
-            let gate_f32 = to_dtype(ctx, &gate_raw, DType::F32)?;
-            let gated_f32 = sigmoid_mul(ctx, &conved, &gate_f32)?;
-            let gated_in = to_dtype(ctx, &gated_f32, h.dtype())?;
-            let ple_out = prefill_linear_proj(
-                ctx,
-                Some(bank),
-                &format!("{prefix}.ple.out_proj.weight"),
-                &ple_proj.out_proj,
-                &gated_in,
-            )?
-            .view([1, seq_len, d])?;
-            let ple_cast = to_dtype(ctx, &ple_out, h.dtype())?;
-            add_in_place(ctx, &mut h, &ple_cast)?;
+        } else {
+            // Reclaim all transient per-layer scratch (`q_raw`, `attn`, `gate`/`up`/`act`, MMQ Q8_1)
+            // immediately after each layer while keeping `h` live in the outer `StepCtx`!
+            ctx.scope(|s| {
+                run_layer(
+                    s,
+                    &mut h,
+                    &mut kv_cache,
+                    &mut gdn_states,
+                    &mut gdn_conv_states,
+                    &mut qsa_key_caches,
+                    &mut qsa_pooled_keys,
+                    &mut ple_conv_history,
+                    &mut shared_kv,
+                    &mut gdn_idx,
+                    &mut qsa_idx,
+                )
+            })?;
         }
 
-        let x_ffn = layer.post_attention_layernorm.forward(ctx, &h)?;
-        let ffn_out = match &layer.ffn {
-            DecoderFfn::Dense(dense) => {
-                let x_f2d = x_ffn.view([seq_len, d])?;
-                let gate = prefill_linear_proj(
-                    ctx,
-                    Some(bank),
-                    &format!("{prefix}.mlp.gate_proj.weight"),
-                    &dense.gate_proj,
-                    &x_f2d,
-                )?;
-                let up = prefill_linear_proj(
-                    ctx,
-                    Some(bank),
-                    &format!("{prefix}.mlp.up_proj.weight"),
-                    &dense.up_proj,
-                    &x_f2d,
-                )?;
-                let act = if dense.use_geglu {
-                    let g = gelu_tanh(ctx, &gate)?;
-                    mul(ctx, &g, &up)?
-                } else {
-                    swiglu_split(ctx, &gate, &up)?
-                };
-                prefill_linear_proj(
-                    ctx,
-                    Some(bank),
-                    &format!("{prefix}.mlp.down_proj.weight"),
-                    &dense.down_proj,
-                    &act,
-                )?
-                .view([1, seq_len, d])?
-            }
-            DecoderFfn::Moe(moe) => forward_moe_dense_or_ggml(ctx, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?,
-        };
-        let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
-            pn.forward(ctx, &ffn_out)?
-        } else {
-            ffn_out
-        };
-        add_in_place(ctx, &mut h, &ffn_resid)?;
-        layer_outputs.push(contiguous(ctx, &h)?);
+        if keep_all_layers {
+            layer_outputs.push(contiguous(ctx, &h)?);
+        }
+    }
+
+    if !keep_all_layers && n_layers > 0 {
+        layer_outputs.push(h);
     }
 
     Ok(layer_outputs)
@@ -1856,6 +2032,7 @@ fn prefill_full_attn_cuda(
     pos_dev: &Tensor,
     mut kv_cache: Option<&mut DeviceKvCache>,
     shared_kv: &mut [Option<(Tensor, Tensor)>],
+    record_shared_kv: bool,
 ) -> Result<Tensor> {
     let seq_len = x_2d.dim(0)?;
     let d = model.config.hidden_size;
@@ -1873,10 +2050,10 @@ fn prefill_full_attn_cuda(
         (q_raw.view([1, seq_len, full.num_heads, full.head_dim])?, None)
     };
     if let Some(ref qn) = full.q_norm {
-        q = qn.forward(ctx, &q)?;
+        q = rms_norm_match_weight_dtype(ctx, qn, &q)?;
     }
 
-    let rope_mode = rope_mode_for_config(model.config.mrope_layout);
+    let rope_mode = rope_mode_for_config(model.config.mrope_layout, model.config.mrope_section);
     let mut rope_q_params = GgmlRopeParams::contiguous(
         rope_mode,
         full.head_dim,
@@ -1923,7 +2100,7 @@ fn prefill_full_attn_cuda(
         let v = prefill_linear_proj(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d)?
             .view([1, seq_len, full.num_kv_heads, full.head_dim])?;
         if let Some(ref kn) = full.k_norm {
-            k = kn.forward(ctx, &k)?;
+            k = rms_norm_match_weight_dtype(ctx, kn, &k)?;
         }
         let mut k_out = contiguous(ctx, &k)?;
         if ctx.engine().is_cuda() && has_ggml_ops(ctx) {
@@ -1965,7 +2142,7 @@ fn prefill_full_attn_cuda(
                 slot_spec.sliding_window.is_some(),
             )?;
         }
-        if layer_idx < shared_kv.len() {
+        if record_shared_kv && layer_idx < shared_kv.len() {
             shared_kv[layer_idx] = Some((k_out.clone(), v.clone()));
         }
         (k_out, v)
@@ -1975,7 +2152,15 @@ fn prefill_full_attn_cuda(
         .with_layer(layer_idx)
         .with_causal(true)
         .with_ulysses(UlyssesMode::Disabled);
-    let attn = full.attn.forward(ctx, &q_rot, &k_rot, &v, spec)?;
+    let attn = if ctx.engine().is_cuda() && q_rot.dtype() == DType::F32 {
+        let q_bf16 = to_dtype(ctx, &q_rot, DType::Bf16)?;
+        let k_bf16 = to_dtype(ctx, &k_rot, DType::Bf16)?;
+        let v_bf16 = to_dtype(ctx, &v, DType::Bf16)?;
+        let out_bf16 = full.attn.forward(ctx, &q_bf16, &k_bf16, &v_bf16, spec)?;
+        to_dtype(ctx, &out_bf16, x_2d.dtype())?
+    } else {
+        full.attn.forward(ctx, &q_rot, &k_rot, &v, spec)?
+    };
     let mut flat = attn.view([1, seq_len, full.num_heads * full.head_dim])?;
     if let Some(ref g) = attn_gate {
         flat = sigmoid_mul(ctx, &flat, g)?;
@@ -2019,8 +2204,20 @@ fn prefill_gdn_cuda(
         let x_2d = x_norm.view([seq_len, d])?;
         let qkv = prefill_linear_proj(ctx, Some(bank), &format!("{la}.in_proj_qkv.weight"), &gdn.qkv_proj, &x_2d)?;
         let z = prefill_linear_proj(ctx, Some(bank), &format!("{la}.in_proj_z.weight"), &gdn.z_proj, &x_2d)?;
-        let a = gdn.a_proj.forward(ctx, &x_2d)?;
-        let b = gdn.b_proj.forward(ctx, &x_2d)?;
+        let a = prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{la}.in_proj_a.weight"),
+            &gdn.a_proj,
+            &x_2d,
+        )?;
+        let b = prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{la}.in_proj_b.weight"),
+            &gdn.b_proj,
+            &x_2d,
+        )?;
 
         let qkv_f32 = to_dtype(ctx, &qkv, DType::F32)?;
         let conv_w_f32 = to_dtype(ctx, gdn.conv1d_weight.as_tensor(), DType::F32)?;
@@ -2137,16 +2334,88 @@ fn forward_moe_dense_or_ggml(
     let gathered = moe_gather_rows(ctx, &x_2d, &routing.sorted_token_indices)?;
     let expert_outputs = ctx.alloc([total_assignments, hidden], x.dtype())?;
 
+    let n_experts = moe.experts.len();
+    let inter = moe.experts[0].gate_proj.out_features;
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
+    let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
+    let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
+    let stacked_ggml = if use_cuda_ggml
+        && let Some(b) = bank
+        && let (
+            Some((g_u8, g_type, g_pl)),
+            Some((u_u8, u_type, u_pl)),
+            Some((dn_u8, dn_type, dn_pl)),
+        ) = (
+            b.get_ggml_moe_stack(&gate_stack, n_experts, inter, hidden)?,
+            b.get_ggml_moe_stack(&up_stack, n_experts, inter, hidden)?,
+            b.get_ggml_moe_stack(&down_stack, n_experts, hidden, inter)?,
+        )
+        && let (Some(g_moe), Some(u_moe), Some(dn_moe)) =
+            (g_pl.moe_experts, u_pl.moe_experts, dn_pl.moe_experts)
+    {
+        Some((
+            (g_u8, g_type, g_moe.expert_stride_bytes as usize),
+            (u_u8, u_type, u_moe.expert_stride_bytes as usize),
+            (dn_u8, dn_type, dn_moe.expert_stride_bytes as usize),
+        ))
+    } else {
+        None
+    };
+
     for e in routing.active_experts() {
         let count = routing.counts[e];
         let offset = routing.offsets[e];
         let slice_in = contiguous(ctx, &gathered.narrow(0, offset, count)?)?;
-        let exp = &moe.experts[e];
-        let ep = format!("{layer_prefix}.mlp.experts.{e}");
-        let gate = prefill_linear_proj(ctx, bank, &format!("{ep}.gate_proj.weight"), &exp.gate_proj, &slice_in)?;
-        let up = prefill_linear_proj(ctx, bank, &format!("{ep}.up_proj.weight"), &exp.up_proj, &slice_in)?;
-        let act = swiglu_split(ctx, &gate, &up)?;
-        let exp_out = prefill_linear_proj(ctx, bank, &format!("{ep}.down_proj.weight"), &exp.down_proj, &act)?;
+        let exp_out = if let Some((
+            (g_u8, g_type, g_stride),
+            (u_u8, u_type, u_stride),
+            (dn_u8, dn_type, dn_stride),
+        )) = stacked_ggml
+        {
+            let x_mmq = if slice_in.dtype() == DType::Fp16 {
+                to_dtype(ctx, &slice_in, DType::Bf16)?
+            } else {
+                slice_in
+            };
+            let g_w = g_u8.narrow(0, e * g_stride, g_stride + GGML_MATRIX_ROW_PADDING)?;
+            let u_w = u_u8.narrow(0, e * u_stride, u_stride + GGML_MATRIX_ROW_PADDING)?;
+            let dn_w = dn_u8.narrow(0, e * dn_stride, dn_stride + GGML_MATRIX_ROW_PADDING)?;
+            let gate = ggml_mmq(ctx, &g_w, g_type, &x_mmq, inter, hidden, None)?;
+            let up = ggml_mmq(ctx, &u_w, u_type, &x_mmq, inter, hidden, None)?;
+            let act = swiglu_split(ctx, &gate, &up)?;
+            let out_f32 = ggml_mmq(ctx, &dn_w, dn_type, &act, hidden, inter, None)?;
+            if x.dtype() == DType::F32 {
+                out_f32
+            } else {
+                to_dtype(ctx, &out_f32, x.dtype())?
+            }
+        } else {
+            let exp = &moe.experts[e];
+            let ep = format!("{layer_prefix}.mlp.experts.{e}");
+            let gate = prefill_linear_proj(
+                ctx,
+                bank,
+                &format!("{ep}.gate_proj.weight"),
+                &exp.gate_proj,
+                &slice_in,
+            )?;
+            let up = prefill_linear_proj(
+                ctx,
+                bank,
+                &format!("{ep}.up_proj.weight"),
+                &exp.up_proj,
+                &slice_in,
+            )?;
+            let act = swiglu_split(ctx, &gate, &up)?;
+            prefill_linear_proj(
+                ctx,
+                bank,
+                &format!("{ep}.down_proj.weight"),
+                &exp.down_proj,
+                &act,
+            )?
+        };
         let mut dst_slice = expert_outputs.narrow(0, offset, count)?;
         copy_into(ctx, &exp_out, &mut dst_slice)?;
     }
@@ -2156,23 +2425,52 @@ fn forward_moe_dense_or_ggml(
         let sp = format!("{layer_prefix}.mlp.shared_expert");
         let gate = prefill_linear_proj(ctx, bank, &format!("{sp}.gate_proj.weight"), &shared.gate_proj, &x_2d)?;
         let up = prefill_linear_proj(ctx, bank, &format!("{sp}.up_proj.weight"), &shared.up_proj, &x_2d)?;
-        let act = swiglu_split(ctx, &gate, &up)?;
+        let act = if shared.use_geglu {
+            let g = gelu_tanh(ctx, &gate)?;
+            mul(ctx, &g, &up)?
+        } else {
+            swiglu_split(ctx, &gate, &up)?
+        };
         let shared_out = prefill_linear_proj(ctx, bank, &format!("{sp}.down_proj.weight"), &shared.down_proj, &act)?;
-        add_in_place(ctx, &mut combined, &shared_out)?;
+        if let Some(ref sgate) = moe.shared_expert_gate {
+            let sg_raw = prefill_linear_proj(
+                ctx,
+                bank,
+                &format!("{layer_prefix}.mlp.shared_expert_gate.weight"),
+                sgate,
+                &x_2d,
+            )?;
+            let sg_f32 = to_dtype(ctx, &sg_raw, DType::F32)?;
+            let sg_w = unary(ctx, &sg_f32, UnaryOp::Sigmoid)?;
+            let sh_f32 = to_dtype(ctx, &shared_out, DType::F32)?;
+            let mut gated_f32 = ctx.alloc([seq_len, hidden], DType::F32)?;
+            moe_weighted_sum_f32(ctx, &sh_f32.view([seq_len, 1, hidden])?, &sg_w, &mut gated_f32, false)?;
+            let gated_cast = if combined.dtype() == DType::F32 {
+                gated_f32
+            } else {
+                to_dtype(ctx, &gated_f32, combined.dtype())?
+            };
+            add_in_place(ctx, &mut combined, &gated_cast)?;
+        } else {
+            add_in_place(ctx, &mut combined, &shared_out)?;
+        }
     }
     combined.view([1, seq_len, hidden])
 }
 
-/// Graph-safe RMSNorm helper matching `norm.weight`'s dtype on CUDA (avoiding BF16-weight /
-/// F32-input mismatch on CUDA `rmsnorm_fp32`).
+/// Graph-safe RMSNorm helper matching `norm.weight`'s dtype on CUDA (avoiding BF16/F16-weight vs
+/// F32-input or F32-weight vs BF16-input mismatches on CUDA RMSNorm).
 fn rms_norm_f32_into(ctx: &StepCtx, norm: &RMSNorm, x_f32: &Tensor, out_f32: &mut Tensor) -> Result<()> {
     let w_dt = norm.weight.as_ref().map_or(DType::F32, |w| w.dtype);
-    if w_dt == DType::F32 {
+    if w_dt == DType::F32 && x_f32.dtype() == DType::F32 {
         return norm.forward_into(ctx, x_f32, out_f32);
     }
-    let x_cast = to_dtype(ctx, x_f32, w_dt)?;
-    let y_cast = norm.forward(ctx, &x_cast)?;
-    let y_f32 = to_dtype(ctx, &y_cast, DType::F32)?;
+    let y = rms_norm_match_weight_dtype(ctx, norm, x_f32)?;
+    let y_f32 = if y.dtype() == DType::F32 {
+        y
+    } else {
+        to_dtype(ctx, &y, DType::F32)?
+    };
     copy_into(ctx, &y_f32, out_f32)
 }
 
@@ -2254,7 +2552,7 @@ pub fn record_cuda_whole_token_decode_graph(
         Ok(())
     })?;
 
-    let rope_mode = rope_mode_for_config(model.config.mrope_layout);
+    let rope_mode = rope_mode_for_config(model.config.mrope_layout, model.config.mrope_section);
     let mut gdn_idx = 0usize;
     let mut qsa_idx = 0usize;
 
@@ -2516,6 +2814,8 @@ pub fn record_cuda_whole_token_decode_graph(
                     let mut act = s.alloc([m, inter], DType::F32)?;
                     if use_cuda_ggml
                         && m == 1
+                        && dense.gate_proj.bias.is_none()
+                        && dense.up_proj.bias.is_none()
                         && let Some((gate_u8, gate_type, _)) =
                             bank.get_ggml_matrix(&gate_key, inter, d)?
                         && let Some((_, up_type, _)) = bank.get_ggml_matrix(&up_key, inter, d)?
@@ -3144,9 +3444,26 @@ fn decode_moe_graph_layer(
     };
 
     // Router logits `d_norm @ router_weight^T` -> `ggml_topk_moe` -> `ggml_moe_mmvq_into` (`mul_mat_id`).
-    let w_router = to_dtype(ctx, moe.router_weight.as_tensor(), DType::F32)?;
-    let logits_t = strassen::nn::bmm_nt_f32(ctx, &bufs.d_norm, &w_router)?;
-    copy_into(ctx, &logits_t, moe_logits)?;
+    let router_key = format!("{layer_prefix}.mlp.gate.weight");
+    if use_cuda_ggml
+        && let Some((rw_u8, rw_type, _)) = bank.get_ggml_matrix(&router_key, n_experts, d)?
+    {
+        ggml_mmvq_into(
+            ctx,
+            rw_u8,
+            rw_type,
+            &bufs.d_act_q8_1,
+            moe_logits,
+            n_experts,
+            d,
+            m,
+            None,
+        )?;
+    } else {
+        let w_router = to_dtype(ctx, moe.router_weight.as_tensor(), DType::F32)?;
+        let logits_t = strassen::nn::bmm_nt_f32(ctx, &bufs.d_norm, &w_router)?;
+        copy_into(ctx, &logits_t, moe_logits)?;
+    }
     if use_cuda_ggml {
         let tcfg = GgmlTopkMoeConfig::softmax_topk(m, n_experts, top_k);
         ggml_topk_moe(ctx, moe_logits, None, moe_weights, moe_ids, &tcfg)?;
@@ -3269,6 +3586,8 @@ fn decode_moe_graph_layer(
         let mut s_act = ctx.alloc([m, s_inter], DType::F32)?;
         if use_cuda_ggml
             && m == 1
+            && shared.gate_proj.bias.is_none()
+            && shared.up_proj.bias.is_none()
             && let Some((sg_u8, sg_type, _)) =
                 bank.get_ggml_matrix(&format!("{sp}.gate_proj.weight"), s_inter, d)?
             && let Some((_, su_type, _)) =
@@ -3579,7 +3898,7 @@ fn forward_incremental_batch_inner(
     let mut ple_recorded = false;
 
     for (layer_idx, layer) in model.layers.iter().enumerate() {
-        let x_norm = layer.input_layernorm.forward(ctx, &h)?;
+        let x_norm = rms_norm_match_weight_dtype(ctx, &layer.input_layernorm, &h)?;
         let x_2d = x_norm.view([m, d])?;
 
         let attn_out = match &layer.attention {
@@ -3618,8 +3937,16 @@ fn forward_incremental_batch_inner(
                 let qsa_idx = next_qsa_idx;
                 next_qsa_idx += 1;
 
-                let iq = ctx.to_host_f32(&qsa.indexer_q_proj.forward(ctx, &x_2d)?)?;
-                let ik = ctx.to_host_f32(&qsa.indexer_k_proj.forward(ctx, &x_2d)?)?;
+                let iq = ctx.to_host_f32(&linear_forward_match_weight_dtype(
+                    ctx,
+                    &qsa.indexer_q_proj,
+                    &x_2d,
+                )?)?;
+                let ik = ctx.to_host_f32(&linear_forward_match_weight_dtype(
+                    ctx,
+                    &qsa.indexer_k_proj,
+                    &x_2d,
+                )?)?;
                 let idim = qsa.indexer_dim;
 
                 // Scratch clone of committed QSA indexer so rejected drafts never touch committed state.
@@ -3691,7 +4018,7 @@ fn forward_incremental_batch_inner(
         };
 
         let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
-            pn.forward(ctx, &attn_out)?
+            rms_norm_match_weight_dtype(ctx, pn, &attn_out)?
         } else {
             attn_out
         };
@@ -3723,13 +4050,13 @@ fn forward_incremental_batch_inner(
         }
 
         // Post-attention / pre-FFN RMSNorm + Dense or MoE FFN.
-        let x_ffn = layer.post_attention_layernorm.forward(ctx, &h)?;
+        let x_ffn = rms_norm_match_weight_dtype(ctx, &layer.post_attention_layernorm, &h)?;
         let ffn_out = match &layer.ffn {
             DecoderFfn::Dense(dense) => incremental_dense_mlp(ctx, dense, &x_ffn, m, d)?,
             DecoderFfn::Moe(moe) => incremental_moe_mlp(ctx, moe, &x_ffn, m, d)?,
         };
         let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
-            pn.forward(ctx, &ffn_out)?
+            rms_norm_match_weight_dtype(ctx, pn, &ffn_out)?
         } else {
             ffn_out
         };
@@ -3737,12 +4064,12 @@ fn forward_incremental_batch_inner(
     }
 
     // Final RMSNorm + lm_head (or tied embed_tokens) -> per-position logits.
-    let h_final = model.final_norm.forward(ctx, &h)?;
+    let h_final = rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?;
     let h_final_2d = h_final.view([m, d])?;
     let h_final_host = ctx.to_host_f32(&h_final_2d)?;
 
     let logits_flat = if let Some(ref lm_head) = model.lm_head {
-        let l = lm_head.forward(ctx, &h_final_2d)?;
+        let l = linear_forward_match_weight_dtype(ctx, lm_head, &h_final_2d)?;
         ctx.to_host_f32(&l)?
     } else {
         // Tied embedding head fallback when `has_lm_head == false`.
@@ -3822,7 +4149,7 @@ fn incremental_full_attn_step(
     let gqa_group = nh / nkv;
 
     // 1. Project Q (+ optional output gate).
-    let q_lin = full.q_proj.forward(ctx, x_2d)?;
+    let q_lin = linear_forward_match_weight_dtype(ctx, &full.q_proj, x_2d)?;
     let (mut q_4d, attn_gate) = if full.output_gated {
         let qg = q_lin.view([m, nh, hd * 2])?;
         let q_only = contiguous(ctx, &qg.narrow(2, 0, hd)?)?.view([1, m, nh, hd])?;
@@ -3832,7 +4159,7 @@ fn incremental_full_attn_step(
         (q_lin.view([1, m, nh, hd])?, None)
     };
     if let Some(ref qn) = full.q_norm {
-        q_4d = qn.forward(ctx, &q_4d)?;
+        q_4d = rms_norm_match_weight_dtype(ctx, qn, &q_4d)?;
     }
     let mut q_vals = ctx.to_host_f32(&q_4d)?;
 
@@ -3871,9 +4198,9 @@ fn incremental_full_attn_step(
             .v_proj
             .as_ref()
             .ok_or_else(|| Error::Config("owned full attention layer missing v_proj".into()))?;
-        let mut k_4d = kp.forward(ctx, x_2d)?.view([1, m, nkv, hd])?;
+        let mut k_4d = linear_forward_match_weight_dtype(ctx, kp, x_2d)?.view([1, m, nkv, hd])?;
         if let Some(ref kn) = full.k_norm {
-            k_4d = kn.forward(ctx, &k_4d)?;
+            k_4d = rms_norm_match_weight_dtype(ctx, kn, &k_4d)?;
         }
         let mut k_vals = ctx.to_host_f32(&k_4d)?;
         apply_rope_host_at_positions(
@@ -3886,7 +4213,7 @@ fn incremental_full_attn_step(
             full.proportional_rope,
             base_pos,
         );
-        let v_vals = ctx.to_host_f32(&vp.forward(ctx, x_2d)?)?;
+        let v_vals = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, vp, x_2d)?)?;
         let kv_dim = nkv * hd;
         let mut ks = Vec::with_capacity(m);
         let mut vs = Vec::with_capacity(m);
@@ -3978,7 +4305,7 @@ fn incremental_full_attn_step(
         attn_flat = sigmoid_mul(ctx, &attn_flat, &gate_f32)?;
     }
     let attn_2d = attn_flat.view([m, nh * hd])?;
-    let o_out = full.o_proj.forward(ctx, &attn_2d)?;
+    let o_out = linear_forward_match_weight_dtype(ctx, &full.o_proj, &attn_2d)?;
     to_dtype(ctx, &o_out, DType::F32)?.view([1, m, d])
 }
 
@@ -4004,10 +4331,10 @@ fn incremental_gdn_step(
     let k_conv = gdn.spec.conv_kernel_size;
     let eps = gdn.spec.rms_norm_eps;
 
-    let qkv_host = ctx.to_host_f32(&gdn.qkv_proj.forward(ctx, x_2d)?)?;
-    let z_host = ctx.to_host_f32(&gdn.z_proj.forward(ctx, x_2d)?)?;
-    let a_host = ctx.to_host_f32(&gdn.a_proj.forward(ctx, x_2d)?)?;
-    let b_host = ctx.to_host_f32(&gdn.b_proj.forward(ctx, x_2d)?)?;
+    let qkv_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.qkv_proj, x_2d)?)?;
+    let z_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.z_proj, x_2d)?)?;
+    let a_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.a_proj, x_2d)?)?;
+    let b_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.b_proj, x_2d)?)?;
     let conv_w = ctx.to_host_f32(gdn.conv1d_weight.as_tensor())?;
     let a_log_w = ctx.to_host_f32(gdn.a_log.as_tensor())?;
     let dt_bias_w = ctx.to_host_f32(gdn.dt_bias.as_tensor())?;
@@ -4093,7 +4420,7 @@ fn incremental_gdn_step(
     }
 
     let gated = ctx.from_host_f32(&raw_out, [m, val_dim])?;
-    let proj = gdn.out_proj.forward(ctx, &gated)?;
+    let proj = linear_forward_match_weight_dtype(ctx, &gdn.out_proj, &gated)?;
     to_dtype(ctx, &proj, DType::F32)?.view([1, m, d])
 }
 
@@ -4160,10 +4487,14 @@ fn incremental_ple_step(
     }
 
     let h_2d = h.view([m, d])?;
-    let gate = to_dtype(ctx, &ple_proj.gate_proj.forward(ctx, &h_2d)?, DType::F32)?;
+    let gate = to_dtype(
+        ctx,
+        &linear_forward_match_weight_dtype(ctx, &ple_proj.gate_proj, &h_2d)?,
+        DType::F32,
+    )?;
     let ple_t = ctx.from_host_f32(&conved, [m, d_ple])?;
     let gated = sigmoid_mul(ctx, &ple_t, &gate)?;
-    let out_2d = ple_proj.out_proj.forward(ctx, &gated)?;
+    let out_2d = linear_forward_match_weight_dtype(ctx, &ple_proj.out_proj, &gated)?;
     to_dtype(ctx, &out_2d, DType::F32)?.view([1, m, d])
 }
 
@@ -4175,15 +4506,15 @@ fn incremental_dense_mlp(
     hidden: usize,
 ) -> Result<Tensor> {
     let x_2d = x.view([m, hidden])?;
-    let gate = mlp.gate_proj.forward(ctx, &x_2d)?;
-    let up = mlp.up_proj.forward(ctx, &x_2d)?;
+    let gate = linear_forward_match_weight_dtype(ctx, &mlp.gate_proj, &x_2d)?;
+    let up = linear_forward_match_weight_dtype(ctx, &mlp.up_proj, &x_2d)?;
     let act = if mlp.use_geglu {
         let g = gelu_tanh(ctx, &gate)?;
         mul(ctx, &g, &up)?
     } else {
         swiglu_split(ctx, &gate, &up)?
     };
-    let out_2d = mlp.down_proj.forward(ctx, &act)?;
+    let out_2d = linear_forward_match_weight_dtype(ctx, &mlp.down_proj, &act)?;
     to_dtype(ctx, &out_2d, DType::F32)?.view([1, m, hidden])
 }
 
@@ -4205,10 +4536,14 @@ fn incremental_moe_mlp(
         let offset = routing.offsets[e];
         let slice_in = contiguous(ctx, &gathered.narrow(0, offset, count)?)?;
         let exp = &moe.experts[e];
-        let gate = exp.gate_proj.forward(ctx, &slice_in)?;
-        let up = exp.up_proj.forward(ctx, &slice_in)?;
+        let gate = linear_forward_match_weight_dtype(ctx, &exp.gate_proj, &slice_in)?;
+        let up = linear_forward_match_weight_dtype(ctx, &exp.up_proj, &slice_in)?;
         let act = swiglu_split(ctx, &gate, &up)?;
-        let exp_out = to_dtype(ctx, &exp.down_proj.forward(ctx, &act)?, DType::F32)?;
+        let exp_out = to_dtype(
+            ctx,
+            &linear_forward_match_weight_dtype(ctx, &exp.down_proj, &act)?,
+            DType::F32,
+        )?;
         let mut dst_slice = expert_outputs.narrow(0, offset, count)?;
         copy_into(ctx, &exp_out, &mut dst_slice)?;
     }
@@ -4217,7 +4552,7 @@ fn incremental_moe_mlp(
     if let Some(ref shared) = moe.shared_expert {
         let shared_out = incremental_dense_mlp(ctx, shared, x, m, hidden)?.view([m, hidden])?;
         if let Some(ref gate_lin) = moe.shared_expert_gate {
-            let gate_f32 = ctx.to_host_f32(&gate_lin.forward(ctx, &x_2d)?)?;
+            let gate_f32 = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, gate_lin, &x_2d)?)?;
             let mut sh_vals = ctx.to_host_f32(&shared_out)?;
             for t in 0..m {
                 let s = sigmoid_f32(gate_f32[t]);
@@ -4297,7 +4632,7 @@ pub fn predict_mtp_draft_tokens(
             }
             let mixed_t = s.from_host_f32(&mixed, [1, d])?;
             let logits = if let Some(ref lm_head) = model.lm_head {
-                s.to_host_f32(&lm_head.forward(s, &mixed_t)?)?
+                s.to_host_f32(&linear_forward_match_weight_dtype(s, lm_head, &mixed_t)?)?
             } else {
                 let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
                 s.to_host_f32(&strassen::nn::bmm_nt_f32(s, &mixed_t, &emb_f32)?)?

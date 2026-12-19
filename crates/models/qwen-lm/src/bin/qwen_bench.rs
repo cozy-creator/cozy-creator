@@ -4,8 +4,8 @@
 //! CPU and `--features cuda` builds.
 //!
 //! Usage:
-//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp-draft <n>] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--cpu]`
-//! - `qwen-bench te-parity --model <dir|file|synthetic:arch> --prompt "..." [--reference-bin <f32_path>] [--dump-bin <f32_path>] [--layer-indices -2,-1] [--vram-gib <cap>] [--cpu]`
+//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp-draft <n>] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--sidecar <path>] [--cpu]`
+//! - `qwen-bench te-parity --model <dir|file|synthetic:arch> --prompt "..." [--reference-bin <f32_path>] [--dump-bin <f32_path>] [--layer-indices -2,-1] [--vram-gib <cap>] [--sidecar <path>] [--cpu]`
 
 #![forbid(unsafe_code)]
 
@@ -59,6 +59,7 @@ struct DecodeArgs {
     mtp_draft: usize,
     vram_gib: Option<f64>,
     kv_dtype: KvDType,
+    sidecar: Option<PathBuf>,
     force_cpu: bool,
 }
 
@@ -70,6 +71,7 @@ struct TeParityArgs {
     dump_bin: Option<PathBuf>,
     layer_indices: Vec<isize>,
     vram_gib: Option<f64>,
+    sidecar: Option<PathBuf>,
     force_cpu: bool,
 }
 
@@ -156,6 +158,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             let mut mtp_draft = 0usize;
             let mut vram_gib: Option<f64> = None;
             let mut kv_dtype = KvDType::F16;
+            let mut sidecar: Option<PathBuf> = None;
             let mut force_cpu = false;
 
             let mut i = 1usize;
@@ -206,6 +209,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                             let v = next_val(args, &mut i, "--kv-dtype")?;
                             kv_dtype = parse_kv_dtype(v)?;
                         }
+                        "--sidecar" => {
+                            sidecar = Some(PathBuf::from(next_val(args, &mut i, "--sidecar")?));
+                        }
                         "--cpu" => force_cpu = true,
                         other => return Err(format!("unknown decode argument: {other:?}")),
                     }
@@ -226,6 +232,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 mtp_draft,
                 vram_gib,
                 kv_dtype,
+                sidecar,
                 force_cpu,
             }))
         }
@@ -236,6 +243,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             let mut dump_bin: Option<PathBuf> = None;
             let mut layer_indices = vec![-2isize, -1isize];
             let mut vram_gib: Option<f64> = None;
+            let mut sidecar: Option<PathBuf> = None;
             let mut force_cpu = false;
 
             let mut i = 1usize;
@@ -263,6 +271,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                         }
                         vram_gib = Some(parsed);
                     }
+                    "--sidecar" => {
+                        sidecar = Some(PathBuf::from(next_val(args, &mut i, "--sidecar")?));
+                    }
                     "--cpu" => force_cpu = true,
                     other => return Err(format!("unknown te-parity argument: {other:?}")),
                 }
@@ -277,6 +288,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 dump_bin,
                 layer_indices,
                 vram_gib,
+                sidecar,
                 force_cpu,
             }))
         }
@@ -364,14 +376,40 @@ fn qwen_config_from_gguf_kv(
         kv.get(&format!("{arch_str}.{suffix}")).and_then(GgufValue::as_f64)
     };
 
+    let get_u_or_first_pos = |suffix: &str| -> Option<usize> {
+        let key = format!("{arch_str}.{suffix}");
+        kv.get(&key).and_then(|v| {
+            v.as_usize().or_else(|| {
+                v.as_i32_slice()
+                    .and_then(|arr| arr.iter().copied().find(|&x| x > 0).map(|x| x as usize))
+            })
+        })
+    };
+
     let num_hidden_layers = get_u("block_count")
         .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.block_count")))?;
     let hidden_size = get_u("embedding_length")
         .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.embedding_length")))?;
-    let num_attention_heads = get_u("attention.head_count")
+    let num_attention_heads = get_u_or_first_pos("attention.head_count")
         .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.attention.head_count")))?;
-    let num_key_value_heads = get_u("attention.head_count_kv").unwrap_or(num_attention_heads);
-    let head_dim = get_u("attention.key_length").unwrap_or(hidden_size / num_attention_heads);
+    let head_dim = get_u("attention.key_length")
+        .or_else(|| {
+            tensors
+                .iter()
+                .find(|t| t.name.ends_with(".attn_q_norm.weight"))
+                .and_then(|t| t.dims_ggml.first().copied())
+        })
+        .unwrap_or(hidden_size / num_attention_heads);
+    let num_key_value_heads = get_u_or_first_pos("attention.head_count_kv")
+        .or_else(|| {
+            tensors
+                .iter()
+                .find(|t| t.name.ends_with(".attn_k.weight"))
+                .and_then(|t| t.dims_ggml.get(1).copied())
+                .filter(|&k_out| head_dim > 0 && k_out.is_multiple_of(head_dim))
+                .map(|k_out| k_out / head_dim)
+        })
+        .unwrap_or(num_attention_heads);
     let intermediate_size = get_u("feed_forward_length").unwrap_or(hidden_size * 4);
     let max_position_embeddings = get_u("context_length").unwrap_or(32768);
     let rope_theta = get_f("rope.freq_base").unwrap_or(1_000_000.0);
@@ -558,6 +596,10 @@ fn qwen_config_from_gguf_kv(
     cfg.zero_centered_rmsnorm = false;
     cfg.post_block_norms = matches!(arch, QwenArch::Gemma4)
         && tensors.iter().any(|t| t.name.ends_with(".post_ffw_norm.weight"));
+    cfg.gdn_chunk_size = 64;
+    // Clear any `tiny_for_arch` default M-RoPE sections unless explicitly declared by this GGUF.
+    cfg.mrope_layout = MropeLayout::None;
+    cfg.mrope_section = [0, 0, 0];
     if let Some(sections) = kv
         .get(&format!("{arch_str}.rope.dimension_sections"))
         .and_then(GgufValue::as_i32_slice)
@@ -734,7 +776,10 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
             };
             // `llama.cpp` GGUFs store `blk.{i}.ssm_a = -exp(A_log)` (strictly negative F32),
             // whereas `qwen-lm`'s `gdn_decay_gate` computes `-exp(A_log)`. Invert back to `A_log`!
-            if meta.name.ends_with(".ssm_a") && dt == DType::F32 && raw.len().is_multiple_of(4) {
+            if canonical_key.ends_with(".linear_attn.A_log")
+                && dt == DType::F32
+                && raw.len().is_multiple_of(4)
+            {
                 let vals: Vec<f32> = raw
                     .as_chunks::<4>()
                     .0
@@ -756,6 +801,10 @@ fn load_from_gguf(ctx: &StepCtx, gguf_path: &Path) -> Result<LoadedGguf> {
             bank.register_plain_tensor(canonical_key, shape, dev)?;
         }
     }
+
+    // For tied-embedding GGUFs (omitting `output.weight`), alias `lm_head.weight` ->
+    // `model.embed_tokens.weight` with zero extra VRAM before constructing `WeightLoader`.
+    bank.tie_lm_head_to_embed_tokens_if_missing();
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
@@ -857,7 +906,7 @@ fn load_from_cozytensors_checkpoint(
     };
 
     // Prefer streaming folder DirectReader when backed by a folder, else Checkpoint::bytes_into!
-    let bank = if model_path.is_dir() {
+    let mut bank = if model_path.is_dir() {
         let dir = model_path.to_path_buf();
         GgmlWeightBank::load_from_cozytensors_header(
             ctx,
@@ -913,6 +962,8 @@ fn load_from_cozytensors_checkpoint(
         }
         bank
     };
+
+    bank.tie_lm_head_to_embed_tokens_if_missing();
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
     let model = QwenLmModel::load(cfg, &loader)?;
@@ -1124,12 +1175,19 @@ fn load_model_bundle(
 // 5. Engine Init, Decode Benchmark & TE Parity Runners
 // ============================================================================
 
-fn build_engine(vram_gib: Option<f64>, force_cpu: bool) -> Result<(Arc<Engine>, String)> {
+fn build_engine(
+    vram_gib: Option<f64>,
+    force_cpu: bool,
+    sidecar: Option<&Path>,
+) -> Result<(Arc<Engine>, String)> {
     let budget_bytes = vram_gib.map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
     #[cfg(feature = "cuda")]
     if !force_cpu {
         let mut cfg = EngineConfig::new();
         cfg.vram_budget_bytes = budget_bytes;
+        if let Some(path) = sidecar {
+            cfg = cfg.with_sidecar_path(path);
+        }
         let engine = Engine::cuda(cfg)?;
         let dev_name = format!(
             "cuda:{} ({:?}, {} SMs)",
@@ -1139,7 +1197,7 @@ fn build_engine(vram_gib: Option<f64>, force_cpu: bool) -> Result<(Arc<Engine>, 
         );
         return Ok((engine, dev_name));
     }
-    let _ = force_cpu;
+    let _ = (force_cpu, sidecar);
     let engine = match budget_bytes {
         Some(b) => Engine::cpu_with_vram_budget(SmArch::Sm120, b),
         None => Engine::cpu(SmArch::Sm120),
@@ -1178,7 +1236,8 @@ fn decode_token_ids(
 }
 
 fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
-    let (engine, device_label) = build_engine(args.vram_gib, args.force_cpu)?;
+    let (engine, device_label) =
+        build_engine(args.vram_gib, args.force_cpu, args.sidecar.as_deref())?;
     let scratch_bytes = 64 * 1024 * 1024;
     let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
     let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
@@ -1383,7 +1442,8 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
 }
 
 fn run_te_parity(args: &TeParityArgs) -> Result<TeParityReport> {
-    let (engine, device_label) = build_engine(args.vram_gib, args.force_cpu)?;
+    let (engine, device_label) =
+        build_engine(args.vram_gib, args.force_cpu, args.sidecar.as_deref())?;
     let scratch_bytes = 64 * 1024 * 1024;
     let ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
     let bundle = load_model_bundle(&engine, &ctx, &args.model)?;
@@ -1515,6 +1575,8 @@ mod tests {
             "6.0",
             "--kv-dtype",
             "q8_0",
+            "--sidecar",
+            "/opt/cozy/libstrassen_kernels.so",
             "--cpu",
         ]))
         .expect("parse decode args");
@@ -1531,6 +1593,7 @@ mod tests {
                 mtp_draft: 4,
                 vram_gib: Some(6.0),
                 kv_dtype: KvDType::Q8_0,
+                sidecar: Some(PathBuf::from("/opt/cozy/libstrassen_kernels.so")),
                 force_cpu: true,
             })
         );
@@ -1552,6 +1615,8 @@ mod tests {
             "-3,-2,-1",
             "--vram-gib",
             "8",
+            "--sidecar",
+            "/opt/cozy/libstrassen_kernels.so",
         ]))
         .expect("parse te-parity args");
 
@@ -1564,6 +1629,7 @@ mod tests {
                 dump_bin: Some(PathBuf::from("/tmp/out.f32")),
                 layer_indices: vec![-3, -2, -1],
                 vram_gib: Some(8.0),
+                sidecar: Some(PathBuf::from("/opt/cozy/libstrassen_kernels.so")),
                 force_cpu: false,
             })
         );
@@ -1602,6 +1668,7 @@ mod tests {
             mtp_draft: 0,
             vram_gib: Some(6.0),
             kv_dtype: KvDType::F16,
+            sidecar: None,
             force_cpu: true,
         })
         .expect("synthetic decode smoke");
@@ -1639,6 +1706,7 @@ mod tests {
             dump_bin: None,
             layer_indices: vec![-2, -1],
             vram_gib: Some(6.0),
+            sidecar: None,
             force_cpu: true,
         })
         .expect("synthetic te-parity smoke");
@@ -1658,5 +1726,193 @@ mod tests {
         }
         assert!(te_rep.token_count >= 1);
         assert_eq!(te_rep.shape.len(), 3);
+    }
+
+    #[test]
+    fn gguf_kv_config_infers_head_dim_array_kv_and_clears_default_mrope() {
+        let mut kv = BTreeMap::new();
+        kv.insert("general.architecture".into(), GgufValue::Str("qwen35".into()));
+        kv.insert("qwen35.block_count".into(), GgufValue::U32(2));
+        kv.insert("qwen35.embedding_length".into(), GgufValue::U32(64));
+        kv.insert("qwen35.attention.head_count".into(), GgufValue::U32(4));
+        // Per-layer KV head array where layer 0 is GDN (0) and layer 1 is FullAttention (2).
+        kv.insert(
+            "qwen35.attention.head_count_kv".into(),
+            GgufValue::I32Array(vec![0, 2]),
+        );
+        kv.insert("qwen35.feed_forward_length".into(), GgufValue::U32(128));
+        kv.insert("qwen35.ssm.conv_kernel".into(), GgufValue::U32(4));
+        kv.insert("qwen35.ssm.state_size".into(), GgufValue::U32(16));
+        kv.insert("qwen35.ssm.group_count".into(), GgufValue::U32(2));
+        kv.insert("qwen35.ssm.time_step_rank".into(), GgufValue::U32(4));
+        kv.insert("qwen35.ssm.inner_size".into(), GgufValue::U32(64));
+
+        // Deliberately omit `attention.key_length`, `rope.dimension_sections`, and `output.weight`.
+        // Provide `attn_q_norm.weight` with head_dim = 32 (!= hidden_size / num_heads = 16).
+        let tensors = vec![
+            GgufTensorMeta {
+                name: "token_embd.weight".into(),
+                dims_ggml: vec![64, 256],
+                ggml_type: 1,
+                offset: 0,
+            },
+            GgufTensorMeta {
+                name: "blk.0.ssm_conv1d.weight".into(),
+                dims_ggml: vec![4, 128],
+                ggml_type: 0,
+                offset: 0,
+            },
+            GgufTensorMeta {
+                name: "blk.1.attn_q_norm.weight".into(),
+                dims_ggml: vec![32],
+                ggml_type: 0,
+                offset: 0,
+            },
+            GgufTensorMeta {
+                name: "blk.1.attn_q.weight".into(),
+                dims_ggml: vec![64, 128],
+                ggml_type: 1,
+                offset: 0,
+            },
+            GgufTensorMeta {
+                name: "blk.1.attn_k.weight".into(),
+                dims_ggml: vec![64, 64],
+                ggml_type: 1,
+                offset: 0,
+            },
+        ];
+
+        let cfg = qwen_config_from_gguf_kv(&kv, &tensors).expect("derive qwen35 config");
+        assert_eq!(cfg.arch, QwenArch::Qwen35);
+        assert_eq!(cfg.head_dim, 32, "must infer head_dim from attn_q_norm.weight");
+        assert_eq!(cfg.num_key_value_heads, 2, "must infer KV heads from I32Array");
+        assert!(!cfg.has_lm_head, "missing output.weight => tied embeddings");
+        assert_eq!(cfg.mrope_layout, MropeLayout::None);
+        assert_eq!(cfg.mrope_section, [0, 0, 0]);
+        assert_eq!(cfg.gdn_chunk_size, 64);
+    }
+
+    #[test]
+    fn load_from_gguf_f32_norms_and_tied_embeddings_smoke() {
+        fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+            push_gguf_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_gguf_str(buf, v);
+        }
+        fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+            push_gguf_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let (vocab, d, inter, n_heads, n_kv, hd) = (32usize, 16usize, 32usize, 2usize, 2usize, 8usize);
+        let tensor_specs: Vec<(&str, Vec<u64>, u32, usize)> = vec![
+            // F32 norms + F32 matrices (valid GGUF v3 layout without output.weight -> tied embeddings!)
+            ("token_embd.weight", vec![d as u64, vocab as u64], 0, vocab * d),
+            ("output_norm.weight", vec![d as u64], 0, d),
+            ("blk.0.attn_norm.weight", vec![d as u64], 0, d),
+            ("blk.0.ffn_norm.weight", vec![d as u64], 0, d),
+            ("blk.0.attn_q.weight", vec![d as u64, (n_heads * hd) as u64], 0, n_heads * hd * d),
+            ("blk.0.attn_k.weight", vec![d as u64, (n_kv * hd) as u64], 0, n_kv * hd * d),
+            ("blk.0.attn_v.weight", vec![d as u64, (n_kv * hd) as u64], 0, n_kv * hd * d),
+            ("blk.0.attn_output.weight", vec![(n_heads * hd) as u64, d as u64], 0, d * n_heads * hd),
+            ("blk.0.attn_q_norm.weight", vec![hd as u64], 0, hd),
+            ("blk.0.attn_k_norm.weight", vec![hd as u64], 0, hd),
+            ("blk.0.ffn_gate.weight", vec![d as u64, inter as u64], 0, inter * d),
+            ("blk.0.ffn_up.weight", vec![d as u64, inter as u64], 0, inter * d),
+            ("blk.0.ffn_down.weight", vec![inter as u64, d as u64], 0, d * inter),
+        ];
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&7u64.to_le_bytes()); // 7 KV entries
+        push_kv_str(&mut buf, "general.architecture", "qwen3");
+        push_kv_u32(&mut buf, "qwen3.block_count", 1);
+        push_kv_u32(&mut buf, "qwen3.embedding_length", d as u32);
+        push_kv_u32(&mut buf, "qwen3.attention.head_count", n_heads as u32);
+        push_kv_u32(&mut buf, "qwen3.attention.head_count_kv", n_kv as u32);
+        push_kv_u32(&mut buf, "qwen3.attention.key_length", hd as u32);
+        push_kv_u32(&mut buf, "qwen3.feed_forward_length", inter as u32);
+
+        let mut data = Vec::new();
+        for (idx, (name, dims, gtype, n_elems)) in tensor_specs.iter().enumerate() {
+            while !data.len().is_multiple_of(32) {
+                data.push(0);
+            }
+            let offset = data.len() as u64;
+            push_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in dims {
+                buf.extend_from_slice(&dim.to_le_bytes());
+            }
+            buf.extend_from_slice(&gtype.to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+            for j in 0..*n_elems {
+                let v = if name.contains("norm") {
+                    1.0_f32
+                } else {
+                    (((idx * 31 + j) as f32) * 0.11).sin() * 0.05
+                };
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&data);
+
+        let path = std::env::temp_dir().join(format!(
+            "qwen_bench_tied_test_{}.gguf",
+            std::process::id()
+        ));
+        fs::write(&path, &buf).expect("write temp gguf");
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let loaded = load_from_gguf(&ctx, &path).expect("load_from_gguf");
+        let _ = fs::remove_file(&path);
+
+        assert!(!loaded.model.config.has_lm_head);
+        assert!(
+            loaded.bank.get("lm_head.weight").is_some(),
+            "tied GGUF must alias lm_head.weight -> model.embed_tokens.weight in bank"
+        );
+        let mut sess = QwenDecodeSession::new(
+            &ctx,
+            &loaded.model,
+            "gguf-tied-smoke",
+            7,
+            DecodeStepMode::SingleStepOverlap,
+            KvDType::F16,
+            128,
+            None,
+            false,
+        )
+        .unwrap();
+        let logits = sess
+            .prefill_prompt(&ctx, &loaded.model, Some(&loaded.bank), &[1, 2, 3])
+            .unwrap();
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let (summary, next_logits) = sess
+            .step_from_logits(
+                &mut ctx,
+                &loaded.model,
+                Some(&loaded.bank),
+                &logits,
+                SamplingParams::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(summary.committed_tokens.len(), 1);
+        assert_eq!(next_logits.len(), vocab);
+        assert!(next_logits.iter().all(|v| v.is_finite()));
     }
 }

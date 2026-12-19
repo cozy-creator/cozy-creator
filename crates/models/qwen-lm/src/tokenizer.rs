@@ -204,6 +204,8 @@ fn should_keep_array_key(key: &str) -> bool {
             | "tokenizer.ggml.token_type"
             | "tokenizer.ggml.scores"
     ) || key.ends_with(".rope.dimension_sections")
+        || key.ends_with(".attention.head_count_kv")
+        || key.ends_with(".attention.head_count")
 }
 
 fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Result<GgufValue> {

@@ -1207,6 +1207,9 @@ impl Ideogram46Plugin {
         }
 
         // 5. Build V4_6_TURBO_12 logit-normal schedule & TimestepSchedule.
+        //    `v4_6_turbo_12_timesteps` yields ascending rectified-flow `t` (`~0` noise -> `~1` clean);
+        //    `TimestepSchedule` requires non-increasing noise sigmas `sigma = 1 - t` (`~1` -> `~0`),
+        //    while `adaln_all` receives the exact ascending `timesteps_f32` expected by the DiT.
         let timesteps_f32 = v4_6_turbo_12_timesteps(
             effective_w,
             effective_h,
@@ -1215,8 +1218,7 @@ impl Ideogram46Plugin {
             req.std,
             req.alpha,
         );
-        let sigmas_f64: Vec<f64> = timesteps_f32.iter().map(|&t| f64::from(t)).collect();
-        let schedule = TimestepSchedule::from_sigmas(sigmas_f64)?;
+        let schedule = ideogram46_timestep_schedule(&timesteps_f32)?;
         let active_steps = schedule.steps();
         engine.set_planned_denoise_steps(Some(active_steps));
 
@@ -1504,7 +1506,7 @@ impl Ideogram46Plugin {
                     },
                     |c, slots, step| {
                         let capture_v0 = step.step_index == 0 && c.tap_enabled();
-                        let delta = (step.sigma_next - step.sigma_now) as f32;
+                        let delta = ideogram46_step_delta(step.sigma_now, step.sigma_next);
                         let mut latents_f32 = slots
                             .get(SLOT_LATENTS_F32)
                             .cloned()
@@ -2091,6 +2093,19 @@ fn read_flux2_vae_bn_stats(vae_checkpoint: &Checkpoint) -> Result<Ideogram46Flux
     })
 }
 
+fn ideogram46_timestep_schedule(timesteps_f32: &[f32]) -> strassen::Result<TimestepSchedule> {
+    let sigmas_f64: Vec<f64> = timesteps_f32
+        .iter()
+        .map(|&t| (1.0 - f64::from(t)).clamp(0.0, 1.0))
+        .collect();
+    TimestepSchedule::from_sigmas(sigmas_f64)
+}
+
+#[inline]
+fn ideogram46_step_delta(sigma_now: f64, sigma_next: f64) -> f32 {
+    (sigma_now - sigma_next) as f32
+}
+
 fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -2159,5 +2174,52 @@ mod tests {
                 .prepare("generate", json!({"prompt": "hi", "bogus": 1}), &meta)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn v4_6_turbo_12_timestep_schedule_non_increasing_and_euler_delta_parity() {
+        for &(w, h, steps) in &[
+            (1024u32, 1024u32, 12usize),
+            (1312, 704, 12),
+            (512, 512, 4),
+            (1024, 1024, 1),
+            (1024, 1024, 24),
+        ] {
+            let ts = v4_6_turbo_12_timesteps(
+                w,
+                h,
+                steps,
+                IDEOGRAM46_DEFAULT_MU,
+                IDEOGRAM46_DEFAULT_STD,
+                IDEOGRAM46_DEFAULT_ALPHA,
+            );
+            assert_eq!(ts.len(), steps + 1);
+            // Verify `v4_6_turbo_12_timesteps` is strictly ascending (`t = 0 -> 1`).
+            for pair in ts.windows(2) {
+                assert!(pair[1] > pair[0], "expected ascending t, got {pair:?}");
+            }
+
+            let schedule = ideogram46_timestep_schedule(&ts)
+                .expect("descending sigma = 1 - t must build valid TimestepSchedule");
+            assert_eq!(schedule.steps(), steps);
+
+            let sigmas = schedule.sigmas();
+            for pair in sigmas.windows(2) {
+                assert!(
+                    pair[0] >= pair[1] && pair[0] <= 1.0 && pair[1] >= 0.0,
+                    "sigmas must be non-increasing in [0, 1], got {pair:?}"
+                );
+            }
+            for i in 0..steps {
+                let (sigma_now, sigma_next) = schedule.step_pair(i).expect("valid step pair");
+                let delta = ideogram46_step_delta(sigma_now, sigma_next);
+                let expected = ts[i + 1] - ts[i];
+                assert!(delta > 0.0, "step {i}: delta must be positive, got {delta}");
+                assert!(
+                    (delta - expected).abs() < 1e-6,
+                    "step {i} ({w}x{h}, steps={steps}): delta={delta} != t[i+1]-t[i]={expected}"
+                );
+            }
+        }
     }
 }

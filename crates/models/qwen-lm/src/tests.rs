@@ -2872,3 +2872,309 @@ fn m2d_standalone_gguf_embedded_bpe_tokenizer_and_tensor_mapping() {
         "model.layers.3.post_feedforward_layernorm.weight"
     );
 }
+
+#[test]
+fn rms_norm_match_weight_dtype_f32_weights_bf16_activations_and_zero_center() {
+    use crate::model::rms_norm_match_weight_dtype;
+    use strassen::nn::{RMSNorm, copy_into, to_dtype};
+    use strassen::weights::WeightLoader;
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024).unwrap();
+    let d = 16usize;
+
+    // 1. Real-GGUF layout: F32 1D norm weight + BF16 activations (both standard and zero-centered).
+    let w_vals: Vec<f32> = (0..d).map(|i| 0.75 + 0.05 * (i as f32)).collect();
+    let mut w_f32 = ctx.alloc_persistent([d], DType::F32).unwrap();
+    copy_into(&ctx, &ctx.from_host_f32(&w_vals, [d]).unwrap(), &mut w_f32).unwrap();
+
+    let mut map = BTreeMap::new();
+    map.insert("norm.weight".to_owned(), w_f32);
+    let loader = WeightLoader::from_persistent_tensors(map);
+    let w_wt = loader.tensor("norm.weight", [d]).unwrap();
+    assert_eq!(w_wt.dtype, DType::F32);
+
+    let x_vals: Vec<f32> = (0..2 * 3 * d)
+        .map(|i| ((i as f32) * 0.13 - 1.7).sin() * 2.5)
+        .collect();
+    let x_f32 = ctx.from_host_f32(&x_vals, [2, 3, d]).unwrap();
+    let x_bf16 = to_dtype(&ctx, &x_f32, DType::Bf16).unwrap();
+
+    for zero_center in [false, true] {
+        let norm = RMSNorm {
+            weight: Some(w_wt.clone()),
+            dim: d,
+            eps: 1e-6,
+            zero_center,
+        };
+        let out_bf16 = rms_norm_match_weight_dtype(&ctx, &norm, &x_bf16).unwrap();
+        assert_eq!(
+            out_bf16.dtype(),
+            DType::Bf16,
+            "rms_norm_match_weight_dtype must preserve caller activation dtype"
+        );
+        assert_eq!(out_bf16.shape(), &[2, 3, d]);
+
+        // Exact FP32 reference on the same BF16-quantized input values.
+        let x_bf16_as_f32 = to_dtype(&ctx, &x_bf16, DType::F32).unwrap();
+        let ref_f32 = norm.forward(&ctx, &x_bf16_as_f32).unwrap();
+        let ref_bf16_vals = ctx
+            .to_host_f32(&to_dtype(&ctx, &ref_f32, DType::Bf16).unwrap())
+            .unwrap();
+        let actual_vals = ctx.to_host_f32(&out_bf16).unwrap();
+        for (idx, (&a, &r)) in actual_vals.iter().zip(ref_bf16_vals.iter()).enumerate() {
+            assert!(
+                (a - r).abs() <= 1e-5,
+                "zero_center={zero_center} idx={idx}: got {a}, expected {r}"
+            );
+        }
+    }
+
+    // 2. Inverse mismatch: BF16 norm weight + F32 activations (e.g. decode / incremental FP32 path).
+    let w_bf16_src = to_dtype(&ctx, &ctx.from_host_f32(&w_vals, [d]).unwrap(), DType::Bf16).unwrap();
+    let mut w_bf16 = ctx.alloc_persistent([d], DType::Bf16).unwrap();
+    copy_into(&ctx, &w_bf16_src, &mut w_bf16).unwrap();
+    let mut map_bf = BTreeMap::new();
+    map_bf.insert("norm.weight".to_owned(), w_bf16);
+    let loader_bf = WeightLoader::from_persistent_tensors(map_bf);
+    let norm_bf = RMSNorm {
+        weight: Some(loader_bf.tensor("norm.weight", [d]).unwrap()),
+        dim: d,
+        eps: 1e-6,
+        zero_center: false,
+    };
+    let out_f32 = rms_norm_match_weight_dtype(&ctx, &norm_bf, &x_f32).unwrap();
+    assert_eq!(out_f32.dtype(), DType::F32);
+    let out_vals = ctx.to_host_f32(&out_f32).unwrap();
+    assert!(out_vals.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn linear_forward_match_weight_dtype_mixed_precision_and_bias() {
+    use crate::model::linear_forward_match_weight_dtype;
+    use strassen::nn::{copy_into, to_dtype};
+    use strassen::weights::WeightLoader;
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024).unwrap();
+    let (m, k, n) = (3usize, 16usize, 8usize);
+
+    let w_vals: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.17).cos() * 0.25).collect();
+    let b_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.1 - 0.3).collect();
+    let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.23).sin() * 1.5).collect();
+
+    // Case A: F16 weight + F32 bias + BF16 activations (real GGUF QKV / SSM projection pattern).
+    let w_f16_tmp = to_dtype(&ctx, &ctx.from_host_f32(&w_vals, [n, k]).unwrap(), DType::Fp16).unwrap();
+    let mut w_f16 = ctx.alloc_persistent([n, k], DType::Fp16).unwrap();
+    copy_into(&ctx, &w_f16_tmp, &mut w_f16).unwrap();
+    let mut b_f32 = ctx.alloc_persistent([n], DType::F32).unwrap();
+    copy_into(&ctx, &ctx.from_host_f32(&b_vals, [n]).unwrap(), &mut b_f32).unwrap();
+
+    let mut map = BTreeMap::new();
+    map.insert("proj.weight".to_owned(), w_f16);
+    map.insert("proj.bias".to_owned(), b_f32);
+    let loader = WeightLoader::from_persistent_tensors(map);
+    let lin = loader.linear_bias_no_quant("proj", k, n).unwrap();
+    assert_eq!(lin.weight.dtype, DType::Fp16);
+    assert_eq!(lin.bias.as_ref().unwrap().dtype, DType::F32);
+
+    let x_f32 = ctx.from_host_f32(&x_vals, [m, k]).unwrap();
+    let x_bf16 = to_dtype(&ctx, &x_f32, DType::Bf16).unwrap();
+    let y_bf16 = linear_forward_match_weight_dtype(&ctx, &lin, &x_bf16).unwrap();
+    assert_eq!(y_bf16.dtype(), DType::Bf16);
+    assert_eq!(y_bf16.shape(), &[m, n]);
+
+    // Compare against explicit f32 matmul + bias.
+    let y_got = ctx.to_host_f32(&y_bf16).unwrap();
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = b_vals[col];
+            for j in 0..k {
+                acc += x_vals[row * k + j] * w_vals[col * k + j];
+            }
+            assert!(
+                (y_got[row * n + col] - acc).abs() < 5e-2,
+                "row={row} col={col}: got {}, expected {acc}",
+                y_got[row * n + col]
+            );
+        }
+    }
+
+    // Case B: F32 weight + BF16 input (real GGUF `ssm_alpha`/`ssm_beta` stored in F32).
+    let mut w_f32 = ctx.alloc_persistent([n, k], DType::F32).unwrap();
+    copy_into(&ctx, &ctx.from_host_f32(&w_vals, [n, k]).unwrap(), &mut w_f32).unwrap();
+    let mut map_f32 = BTreeMap::new();
+    map_f32.insert("a.weight".to_owned(), w_f32);
+    let lin_f32 = WeightLoader::from_persistent_tensors(map_f32)
+        .linear_no_quant("a", k, n)
+        .unwrap();
+    let y_a = linear_forward_match_weight_dtype(&ctx, &lin_f32, &x_bf16).unwrap();
+    assert_eq!(y_a.dtype(), DType::Bf16);
+    assert_eq!(y_a.shape(), &[m, n]);
+    assert!(ctx.to_host_f32(&y_a).unwrap().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn ggml_weight_bank_tied_embeddings_and_f32_norm_prefill_e2e() {
+    use crate::prefill_hidden_states_cuda;
+    use strassen::nn::{GgmlType, copy_into, to_dtype};
+    use strassen::tensor::Tensor;
+    use strassen::weights::WeightLoader;
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+    // 1. Quantized tied embeddings: `lm_head.weight` aliases `model.embed_tokens.weight` with ZERO extra VRAM.
+    let mut q_bank = GgmlWeightBank::new();
+    let row_bytes = GgmlType::Q8_0.row_bytes(32).unwrap();
+    let raw_q8 = vec![0u8; 8 * row_bytes];
+    q_bank
+        .register_ggml_raw(&ctx, "model.embed_tokens.weight", vec![8, 32], GgmlType::Q8_0, &raw_q8)
+        .unwrap();
+    let bytes_before = q_bank.total_device_bytes();
+    assert!(q_bank.tie_lm_head_to_embed_tokens_if_missing());
+    assert!(
+        !q_bank.tie_lm_head_to_embed_tokens_if_missing(),
+        "second tie call must be a no-op once lm_head.weight exists"
+    );
+    assert_eq!(
+        q_bank.total_device_bytes(),
+        bytes_before,
+        "tied lm_head.weight must share persistent device handle with zero extra VRAM"
+    );
+    let (lm_t, lm_type, _) = q_bank
+        .get_ggml_matrix("lm_head.weight", 8, 32)
+        .unwrap()
+        .expect("lm_head.weight must resolve in GgmlWeightBank");
+    assert_eq!(lm_type, GgmlType::Q8_0);
+    assert_eq!(
+        lm_t.byte_len(),
+        q_bank.get("model.embed_tokens.weight").unwrap().tensor.byte_len()
+    );
+
+    // 2. End-to-end Qwen3 model with real-GGUF mixed dtypes:
+    //    - ALL 1D norm weights (`attn_norm`, `ffn_norm`, `q_norm`, `k_norm`, `final_norm`) in `F32`
+    //    - ALL 2D projection & embedding weights in `Bf16`
+    //    - `lm_head.weight` omitted from bank -> tied to `model.embed_tokens.weight` while `has_lm_head = true`
+    let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
+    cfg.has_lm_head = true;
+    cfg.zero_centered_rmsnorm = false;
+
+    let synth_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 123);
+    let synth_model = QwenLmModel::load(cfg.clone(), &synth_loader).unwrap();
+    let mut bank = GgmlWeightBank::new();
+
+    let mut reg = |key: &str, t: &Tensor, dt: DType| {
+        let cast = to_dtype(&ctx, t, dt).unwrap();
+        let shape = cast.shape().to_vec();
+        let mut dev = ctx.alloc_persistent(shape.as_slice(), dt).unwrap();
+        copy_into(&ctx, &cast, &mut dev).unwrap();
+        bank.register_plain_tensor(key.to_owned(), shape, dev).unwrap();
+    };
+
+    reg("model.embed_tokens.weight", synth_model.embed_tokens.as_tensor(), DType::Bf16);
+    reg(
+        "model.norm.weight",
+        synth_model.final_norm.weight.as_ref().unwrap().as_tensor(),
+        DType::F32,
+    );
+    for (i, layer) in synth_model.layers.iter().enumerate() {
+        let p = format!("model.layers.{i}");
+        reg(
+            &format!("{p}.input_layernorm.weight"),
+            layer.input_layernorm.weight.as_ref().unwrap().as_tensor(),
+            DType::F32,
+        );
+        reg(
+            &format!("{p}.post_attention_layernorm.weight"),
+            layer
+                .post_attention_layernorm
+                .weight
+                .as_ref()
+                .unwrap()
+                .as_tensor(),
+            DType::F32,
+        );
+        if let crate::model::DecoderAttention::Full(ref full) = layer.attention {
+            reg(&format!("{p}.self_attn.q_proj.weight"), full.q_proj.weight.as_tensor(), DType::Bf16);
+            reg(
+                &format!("{p}.self_attn.k_proj.weight"),
+                full.k_proj.as_ref().unwrap().weight.as_tensor(),
+                DType::Bf16,
+            );
+            reg(
+                &format!("{p}.self_attn.v_proj.weight"),
+                full.v_proj.as_ref().unwrap().weight.as_tensor(),
+                DType::Bf16,
+            );
+            reg(&format!("{p}.self_attn.o_proj.weight"), full.o_proj.weight.as_tensor(), DType::Bf16);
+            if let Some(ref qn) = full.q_norm {
+                reg(
+                    &format!("{p}.self_attn.q_norm.weight"),
+                    qn.weight.as_ref().unwrap().as_tensor(),
+                    DType::F32,
+                );
+            }
+            if let Some(ref kn) = full.k_norm {
+                reg(
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    kn.weight.as_ref().unwrap().as_tensor(),
+                    DType::F32,
+                );
+            }
+        }
+        if let crate::model::DecoderFfn::Dense(ref dense) = layer.ffn {
+            reg(&format!("{p}.mlp.gate_proj.weight"), dense.gate_proj.weight.as_tensor(), DType::Bf16);
+            reg(&format!("{p}.mlp.up_proj.weight"), dense.up_proj.weight.as_tensor(), DType::Bf16);
+            reg(&format!("{p}.mlp.down_proj.weight"), dense.down_proj.weight.as_tensor(), DType::Bf16);
+        }
+    }
+    // Deliberately omit `lm_head.weight` and rely on tying to `model.embed_tokens.weight`.
+    let bytes_before_tie = bank.total_device_bytes();
+    assert!(bank.tie_lm_head_to_embed_tokens_if_missing());
+    assert_eq!(bank.total_device_bytes(), bytes_before_tie);
+
+    let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
+    let model = QwenLmModel::load(cfg.clone(), &loader).unwrap();
+    assert_eq!(model.final_norm.weight.as_ref().unwrap().dtype, DType::F32);
+    assert_eq!(model.embed_tokens.dtype, DType::Bf16);
+    assert_eq!(model.lm_head.as_ref().unwrap().weight.dtype, DType::Bf16);
+
+    let prompt = [1u32, 4, 7, 11];
+    // Test PrefillOnlyCtx (BF16 activations + F32 norm weights including final_norm).
+    let mut prefill_spec = PrefillExtractSpec::last_pre_norm();
+    prefill_spec.include_final_norm = true;
+    let prefill_out = PrefillOnlyCtx::new()
+        .encode_hidden_states(&ctx, &model, &prompt, None, &prefill_spec)
+        .unwrap();
+    let pf_vals = ctx.to_host_f32(&prefill_out.hidden_states).unwrap();
+    assert!(pf_vals.iter().all(|v| v.is_finite()));
+
+    // Test prefill_hidden_states_cuda (with per-layer scratch scoping + F32 norms + BF16 weights).
+    let hs = prefill_hidden_states_cuda(&ctx, &model, &bank, &prompt, model.layers.len()).unwrap();
+    assert_eq!(hs.len(), model.layers.len());
+    assert!(ctx.to_host_f32(hs.last().unwrap()).unwrap().iter().all(|v| v.is_finite()));
+
+    // Test QwenDecodeSession prefill + decode step using tied `lm_head.weight`.
+    let mut sess = QwenDecodeSession::new(
+        &ctx,
+        &model,
+        "tied-f32-norm-test",
+        99,
+        DecodeStepMode::SingleStepOverlap,
+        KvDType::F16,
+        128,
+        None,
+        false,
+    )
+    .unwrap();
+    let logits0 = sess.prefill_prompt(&ctx, &model, Some(&bank), &prompt).unwrap();
+    assert_eq!(logits0.len(), cfg.vocab_size);
+    assert!(logits0.iter().all(|v| v.is_finite()));
+    let (summary, logits1) = sess
+        .step_from_logits(&mut ctx, &model, Some(&bank), &logits0, SamplingParams::default(), None, None)
+        .unwrap();
+    assert_eq!(summary.committed_tokens.len(), 1);
+    assert_eq!(logits1.len(), cfg.vocab_size);
+    assert!(logits1.iter().all(|v| v.is_finite()));
+}
