@@ -33,6 +33,12 @@ pub trait ReclaimHook: Send + Sync + 'static {
     /// Reclaim rung at which this hook runs.
     fn priority(&self) -> HookPriority;
 
+    /// Optional owner identifier (`OwnerHandle::id()`) allowing callers to exclude their own
+    /// hooks via [`crate::ReclaimProtect::hook_owner_id`] during self-triggered allocations.
+    fn owner_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Advisory estimate of currently reclaimable VRAM bytes (`0` if unknown or busy).
     fn reclaimable_bytes(&self) -> usize {
         0
@@ -52,6 +58,7 @@ where
 {
     name: String,
     priority: HookPriority,
+    owner_id: Option<u64>,
     reclaim_fn: F,
 }
 
@@ -64,8 +71,15 @@ where
         Self {
             name: name.into(),
             priority,
+            owner_id: None,
             reclaim_fn,
         }
+    }
+
+    /// Tag this hook with an owner id so self-triggered allocations can exclude it cleanly.
+    pub fn with_owner_id(mut self, owner_id: u64) -> Self {
+        self.owner_id = Some(owner_id);
+        self
     }
 }
 
@@ -79,6 +93,10 @@ where
 
     fn priority(&self) -> HookPriority {
         self.priority
+    }
+
+    fn owner_id(&self) -> Option<u64> {
+        self.owner_id
     }
 
     fn reclaim(&self, target_bytes: usize) -> usize {

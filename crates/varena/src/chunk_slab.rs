@@ -13,6 +13,7 @@
 //! `cuMemUnmap`, `cuMemRelease`) stays strictly inside `varena::cuda` and `varena::lib`.
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -134,6 +135,10 @@ pub struct PhysicalVmmSlab<H: Copy + Eq + Send + Sync + 'static> {
     handle: H,
     bytes: usize,
     fill_state: AtomicU8,
+    /// Optional shared async-DMA readiness fence attached when populated asynchronously.
+    /// Peer regions deduplicating against this slab MUST order their consumer stream behind
+    /// this fence (or wait until it completes) before reading the physical slab.
+    fill_fence: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     fill_wait: (Mutex<()>, Condvar),
     released: AtomicBool,
     fallback_release: FallbackReleaser<H>,
@@ -206,10 +211,37 @@ impl<H: Copy + Eq + Send + Sync + 'static> PhysicalVmmSlab<H> {
     /// waking any peer region waiting in [`Self::wait_while_filling`].
     #[inline]
     pub fn mark_ready(&self) {
+        self.mark_ready_with_fence(None);
+    }
+
+    /// Mark this immutable physical slab as populated with an optional async producer fence
+    /// (`fence`), publishing the fence strictly BEFORE transitioning `fill_state` to `Ready`
+    /// so every deduplicating peer observes the fence atomically.
+    pub fn mark_ready_with_fence(&self, fence: Option<Arc<dyn Any + Send + Sync>>) {
         let _guard = self.fill_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        *self.fill_fence.lock().unwrap_or_else(|e| e.into_inner()) = fence;
         self.fill_state
             .store(SlabFillState::Ready as u8, Ordering::Release);
         self.fill_wait.1.notify_all();
+    }
+
+    /// Return the currently attached async producer fence (if any).
+    pub fn fill_fence(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.fill_fence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear the stored async producer fence once its GPU events have been verified complete.
+    pub fn clear_fill_fence_if_same(&self, expected: &Arc<dyn Any + Send + Sync>) {
+        let mut slot = self.fill_fence.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, expected))
+        {
+            *slot = None;
+        }
     }
 
     /// Release exclusive write ownership on an aborted/dropped/quarantined fill
@@ -218,12 +250,18 @@ impl<H: Copy + Eq + Send + Sync + 'static> PhysicalVmmSlab<H> {
     #[inline]
     pub fn abort_fill(&self) {
         let _guard = self.fill_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.fill_state.compare_exchange(
-            SlabFillState::Filling as u8,
-            SlabFillState::Empty as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if self
+            .fill_state
+            .compare_exchange(
+                SlabFillState::Filling as u8,
+                SlabFillState::Empty as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *self.fill_fence.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         self.fill_wait.1.notify_all();
     }
 
@@ -412,6 +450,7 @@ impl<H: Copy + Eq + Send + Sync + 'static> ChunkSlabPool<H> {
             handle,
             bytes,
             fill_state: AtomicU8::new(SlabFillState::Empty as u8),
+            fill_fence: Mutex::new(None),
             fill_wait: (Mutex::new(()), Condvar::new()),
             released: AtomicBool::new(false),
             fallback_release,

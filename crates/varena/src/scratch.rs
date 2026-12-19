@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{VmmBackend, align_up};
 use crate::error::{Error, Result};
-use crate::manager::GpuMemoryManager;
+use crate::manager::{GpuMemoryManager, ReclaimProtect};
 
 /// Default fixed virtual-address reservation window per lane (`64 GiB`, 0 B physical until mapped).
 pub const DEFAULT_SCRATCH_WINDOW_BYTES: usize = 64 * 1024 * 1024 * 1024;
@@ -46,10 +46,17 @@ pub(crate) struct ScratchArenaCore {
     in_use: AtomicUsize,
     generation: AtomicU64,
     mapped_bytes_atomic: AtomicUsize,
+    /// Serializes concurrent `ensure_mapped` growth on this arena (never locked by `reclaim()` or
+    /// `trim_tail`, so it cannot deadlock with reclaim).
+    grow_lock: Mutex<()>,
     inner: Mutex<ArenaInner>,
 }
 
 impl ScratchArenaCore {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_idle_and_unfrozen(&self) -> bool {
         !self.frozen.load(Ordering::Acquire) && self.in_use.load(Ordering::Acquire) == 0
     }
@@ -58,20 +65,65 @@ impl ScratchArenaCore {
         self.mapped_bytes_atomic.load(Ordering::Acquire)
     }
 
-    /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB).
-    /// Returns physical bytes released.
+    /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB) ONLY if currently idle
+    /// (`in_use == 0`) AND `generation` still matches `expected_generation`, checked atomically
+    /// under `self.inner` lock. Returns `Ok(0)` if busy or generation advanced.
+    pub(crate) fn trim_tail_if_idle(
+        &self,
+        keep_bytes: usize,
+        expected_generation: u64,
+    ) -> Result<usize> {
+        self.trim_tail_inner(keep_bytes, false, Some(expected_generation))
+    }
+
+    /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB). Refuses with `Error::Busy`
+    /// if an active [`ScratchUseGuard`] is held (e.g. an in-flight step or `ensure_mapped`).
     pub(crate) fn trim_tail(&self, keep_bytes: usize) -> Result<usize> {
+        self.trim_tail_inner(keep_bytes, true, None)
+    }
+
+    fn trim_tail_inner(
+        &self,
+        keep_bytes: usize,
+        error_if_in_use: bool,
+        expected_generation: Option<u64>,
+    ) -> Result<usize> {
         if self.frozen.load(Ordering::Acquire) || self.manager.is_capturing() {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
         let target = align_up(keep_bytes, self.granularity)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.frozen.load(Ordering::Acquire) || self.manager.is_capturing() {
+            return Err(Error::CaptureMap { requested_bytes: 0 });
+        }
+        if let Some(exp_gen) = expected_generation
+            && self.generation.load(Ordering::Acquire) != exp_gen
+        {
+            return Ok(0);
+        }
+        if self.in_use.load(Ordering::Acquire) > 0 {
+            return if error_if_in_use {
+                Err(Error::Busy)
+            } else {
+                Ok(0)
+            };
+        }
         let mut freed = 0usize;
         while inner.mapped_bytes > target {
             let Some(slab) = inner.slabs.pop() else {
                 break;
             };
-            self.backend.unmap(slab.va, slab.bytes)?;
+            if let Err(err) = self.backend.unmap(slab.va, slab.bytes) {
+                // Keep the still-mapped slab recorded so accounting never diverges on failed unmap.
+                inner.slabs.push(slab);
+                if freed > 0 {
+                    self.mapped_bytes_atomic
+                        .store(inner.mapped_bytes, Ordering::Release);
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    self.manager.account_scratch_sub(freed);
+                }
+                return Err(err);
+            }
             self.backend.release_physical(slab.handle)?;
             inner.mapped_bytes = inner.mapped_bytes.saturating_sub(slab.bytes);
             freed = freed.saturating_add(slab.bytes);
@@ -159,6 +211,7 @@ impl ScratchArena {
             in_use: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             mapped_bytes_atomic: AtomicUsize::new(0),
+            grow_lock: Mutex::new(()),
             inner: Mutex::new(ArenaInner {
                 slabs: Vec::new(),
                 mapped_bytes: 0,
@@ -167,6 +220,18 @@ impl ScratchArena {
         });
         manager.register_scratch_arena(&core);
         Ok(Self { core })
+    }
+
+    /// Unique identifier of this scratch arena.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.core.id
+    }
+
+    /// Returns `true` if one or more [`ScratchUseGuard`]s are currently held on this arena.
+    #[inline]
+    pub fn is_in_use(&self) -> bool {
+        self.core.in_use.load(Ordering::Acquire) > 0
     }
 
     /// Fixed base virtual address (`CUdeviceptr`) — guaranteed invariant for the arena's lifetime.
@@ -246,9 +311,18 @@ impl ScratchArena {
     /// Ensure at least `min_bytes` of physical VRAM are mapped contiguously from [`Self::base_va`]
     /// in 2 MiB increments.
     ///
+    /// Guarantees:
+    /// - Holds an internal [`ScratchUseGuard`] AND passes [`ReclaimProtect::scratch_arena`] so
+    ///   reclaim can NEVER evict this arena's own live scratch pages while growing.
+    /// - Reserves the entire physical growth delta atomically before allocating/mapping slabs.
+    /// - Re-evaluates remaining needed pages against live `mapped_bytes` on every loop iteration
+    ///   and asserts `mapped_bytes >= target` before returning `Ok(true)`.
+    /// - On any mid-growth failure, rolls back ONLY the slabs added during this call (preserving
+    ///   all pre-existing live scratch data and exact VRAM accounting).
+    ///
     /// Returns `Ok(true)` if mapped, `Ok(false)` if `min_bytes > reserved_bytes`, or
     /// `Err(Error::CaptureMap)` if frozen or CUDA capture is active when growth is needed.
-    pub fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
+    pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
         if min_bytes == 0 {
             return Ok(true);
         }
@@ -256,69 +330,149 @@ impl ScratchArena {
         if target > self.core.reserved_bytes {
             return Ok(false);
         }
-        let current_mapped = self.core.mapped_bytes();
-        if current_mapped >= target {
+        if self.core.mapped_bytes() >= target {
             return Ok(true);
         }
-        let needed = target - current_mapped;
-        if self.core.frozen.load(Ordering::Acquire) || self.core.manager.is_capturing() {
-            return Err(Error::CaptureMap {
-                requested_bytes: needed,
-            });
-        }
+        self.core.manager.check_not_poisoned()?;
 
-        // Grow strictly in 2 MiB physical slab increments so tail-trimming later frees exact 2 MiB slabs.
+        // Unconditionally protect this arena from Rung 1 reclaim (both via active-use lease AND
+        // explicit `ReclaimProtect::scratch_arena(id)`).
+        let _use_guard = self.acquire_use();
+        let _grow_guard = self.core.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let protect = ReclaimProtect::scratch_arena(self.core.id);
         let gran = self.core.granularity;
-        let slabs_needed = needed / gran;
-        let mut newly_mapped = 0usize;
 
-        for _ in 0..slabs_needed {
-            let handle = self
-                .core
-                .manager
-                .allocate_physical_slab_with_reclaim(gran)?;
+        let rollback_added = |initial_slab_count: usize, initial_high_water: usize| {
             let mut inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let va = self.core.base_va + inner.mapped_bytes as u64;
-            if let Err(err) = self.core.backend.map(va, gran, handle) {
-                drop(inner);
-                let _ = self.core.backend.release_physical(handle);
-                return Err(err);
+            let mut rolled_back = 0usize;
+            while inner.slabs.len() > initial_slab_count {
+                let Some(slab) = inner.slabs.pop() else {
+                    break;
+                };
+                if let Err(err) = self.core.backend.unmap(slab.va, slab.bytes) {
+                    // Failed unmap: retain slab in `inner.slabs` and poison device so accounting
+                    // stays exact and physical backing is never released while mapped.
+                    inner.slabs.push(slab);
+                    self.core.manager.mark_poisoned(&err);
+                    break;
+                }
+                let _ = self.core.backend.release_physical(slab.handle);
+                inner.mapped_bytes = inner.mapped_bytes.saturating_sub(slab.bytes);
+                rolled_back = rolled_back.saturating_add(slab.bytes);
             }
-            inner.slabs.push(MappedSlab {
-                va,
-                handle,
-                bytes: gran,
-            });
-            inner.mapped_bytes += gran;
-            if inner.mapped_bytes > inner.high_water_bytes {
-                inner.high_water_bytes = inner.mapped_bytes;
+            if inner.slabs.len() == initial_slab_count {
+                inner.high_water_bytes = initial_high_water;
             }
             self.core
                 .mapped_bytes_atomic
                 .store(inner.mapped_bytes, Ordering::Release);
-            newly_mapped += gran;
+            drop(inner);
+            if rolled_back > 0 {
+                self.core.manager.account_scratch_sub(rolled_back);
+            }
+        };
+
+        while self.core.mapped_bytes() < target {
+            let (initial_slab_count, initial_mapped, initial_high_water) = {
+                let inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (inner.slabs.len(), inner.mapped_bytes, inner.high_water_bytes)
+            };
+            if initial_mapped >= target {
+                break;
+            }
+            let needed = target - initial_mapped;
+            if self.core.frozen.load(Ordering::Acquire) || self.core.manager.is_capturing() {
+                return Err(Error::CaptureMap {
+                    requested_bytes: needed,
+                });
+            }
+
+            // Reserve the ENTIRE physical growth delta upfront so multi-slab growth can never
+            // exceed `--vram-cap` or leave partial accounting on failure.
+            let mut reservation = self
+                .core
+                .manager
+                .reserve_vram_with_reclaim(needed, protect)?;
+            let slabs_needed = needed / gran;
+            let mut newly_mapped = 0usize;
+
+            for _ in 0..slabs_needed {
+                let handle = match reservation.allocate_physical_slab(gran, protect) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        rollback_added(initial_slab_count, initial_high_water);
+                        return Err(err);
+                    }
+                };
+                let mut inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if self.core.frozen.load(Ordering::Acquire) || self.core.manager.is_capturing() {
+                    drop(inner);
+                    let _ = self.core.backend.release_physical(handle);
+                    rollback_added(initial_slab_count, initial_high_water);
+                    return Err(Error::CaptureMap {
+                        requested_bytes: target.saturating_sub(self.core.mapped_bytes()),
+                    });
+                }
+                if inner.mapped_bytes >= target {
+                    drop(inner);
+                    let _ = self.core.backend.release_physical(handle);
+                    break;
+                }
+                let va = self.core.base_va + inner.mapped_bytes as u64;
+                if let Err(err) = self.core.backend.map(va, gran, handle) {
+                    drop(inner);
+                    let _ = self.core.backend.release_physical(handle);
+                    rollback_added(initial_slab_count, initial_high_water);
+                    return Err(err);
+                }
+                inner.slabs.push(MappedSlab {
+                    va,
+                    handle,
+                    bytes: gran,
+                });
+                inner.mapped_bytes += gran;
+                if inner.mapped_bytes > inner.high_water_bytes {
+                    inner.high_water_bytes = inner.mapped_bytes;
+                }
+                self.core
+                    .mapped_bytes_atomic
+                    .store(inner.mapped_bytes, Ordering::Release);
+                // Commit accounting atomically per mapped slab (moves `pending_reserved -> scratch`).
+                reservation.commit_to_scratch(gran);
+                newly_mapped += gran;
+            }
+
+            if newly_mapped > 0 {
+                self.core.generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
 
-        if newly_mapped > 0 {
-            self.core.generation.fetch_add(1, Ordering::AcqRel);
-            self.core.manager.account_scratch_add(newly_mapped);
+        let final_mapped = self.core.mapped_bytes();
+        debug_assert!(
+            final_mapped >= target,
+            "ScratchArena::ensure_mapped postcondition violated: {final_mapped} < {target}"
+        );
+        if final_mapped < target {
+            return Err(Error::OutOfMemory {
+                requested_bytes: target.saturating_sub(final_mapped),
+            });
         }
         Ok(true)
     }
 
     /// Tail-trim trailing 2 MiB physical slabs down to `keep_bytes` (aligned up to 2 MiB)
     /// while preserving `base_va` and `high_water_mapped_bytes`.
-    pub fn trim_tail(&mut self, keep_bytes: usize) -> Result<usize> {
+    pub fn trim_tail(&self, keep_bytes: usize) -> Result<usize> {
         self.core.trim_tail(keep_bytes)
     }
 
     /// Unmap 100% of physical 2 MiB slabs while preserving `base_va` and `high_water_mapped_bytes`.
-    pub fn unmap_physical(&mut self) -> Result<usize> {
+    pub fn unmap_physical(&self) -> Result<usize> {
         self.core.trim_tail(0)
     }
 
     /// Remap 2 MiB physical slabs back up to `high_water_mapped_bytes` at the identical `base_va`.
-    pub fn remap_high_water(&mut self) -> Result<bool> {
+    pub fn remap_high_water(&self) -> Result<bool> {
         let hw = self.high_water_mapped_bytes();
         if hw == 0 {
             return Ok(true);

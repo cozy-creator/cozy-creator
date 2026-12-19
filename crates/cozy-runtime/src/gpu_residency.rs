@@ -129,9 +129,45 @@ impl DeviceResidencyState {
     }
 
     fn snapshot(&self, gpu_id: i32) -> GpuResidencySnapshot {
-        let effective_capacity_bytes = self.effective_capacity_bytes();
-        let usable_capacity_bytes =
+        let mut effective_capacity_bytes = self.effective_capacity_bytes();
+        let mut usable_capacity_bytes =
             effective_capacity_bytes.saturating_sub(self.driver_overhead_bytes);
+
+        // Single VRAM authority (`var-043` / #11): reconcile capacity directly against the live
+        // `varena::GpuMemoryManager` (or physical NVML total via UUID if not yet opened) so
+        // `GpuDeviceResidency` never diverges from `varena` or silently treats an unseeded GPU
+        // as "unknown / unbounded".
+        #[cfg(feature = "cuda")]
+        if let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) {
+            let v_usable = mgr.usable_capacity_bytes() as u64;
+            usable_capacity_bytes = if usable_capacity_bytes > 0 {
+                usable_capacity_bytes.min(v_usable)
+            } else {
+                v_usable
+            };
+            if effective_capacity_bytes == 0 {
+                let st = mgr.stats();
+                effective_capacity_bytes = match st.vram_cap_bytes {
+                    Some(cap) => (st.nvml_free_at_open_bytes.min(cap)) as u64,
+                    None => st.nvml_free_at_open_bytes as u64,
+                };
+            }
+        } else if effective_capacity_bytes == 0
+            && let Some(nvml_total) = varena::query_nvml_total_bytes(gpu_id)
+        {
+            let cap = self.software_cap_bytes.filter(|&c| c > 0);
+            effective_capacity_bytes = match cap {
+                Some(c) => nvml_total.min(c),
+                None => nvml_total,
+            };
+            usable_capacity_bytes = varena::measured_usable_vram_bytes(
+                usize::try_from(nvml_total).unwrap_or(usize::MAX),
+                0,
+                usize::try_from(self.driver_overhead_bytes).unwrap_or(usize::MAX),
+                cap.and_then(|c| usize::try_from(c).ok()),
+            ) as u64;
+        }
+
         let mut model_weight_vram_bytes = 0u64;
         let mut host_ram_models_bytes = 0u64;
         let mut gpu_model_count = 0usize;
@@ -217,10 +253,18 @@ impl GpuDeviceResidency {
     }
 
     pub fn effective_capacity_bytes(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .effective_capacity_bytes()
+        self.snapshot().effective_capacity_bytes
+    }
+
+    /// Deterministically select one of `varena`'s 4 execution regimes (`FullResident`,
+    /// `DoubleBuffered`, `SingleBlock`, `TiledFallback`) against this GPU's authoritative usable
+    /// VRAM budget.
+    pub fn select_regime(&self, mut input: varena::RegimeInput) -> varena::RegimeDecision {
+        if input.usable_vram_bytes == 0 {
+            input.usable_vram_bytes =
+                usize::try_from(self.snapshot().usable_capacity_bytes).unwrap_or(usize::MAX);
+        }
+        varena::select_regime(input)
     }
 
     pub fn init_physical_total_vram_bytes(&self, total_vram_bytes: u64) {
@@ -403,7 +447,9 @@ impl GpuDeviceResidency {
             .saturating_add(pinned_models)
             .saturating_add(pinned_llm);
         let available = effective_usable.saturating_sub(non_evictable);
-        if effective_usable > 0 && bytes > available {
+        // Fail closed whenever capacity is unknown (`effective_usable == 0`) or insufficient
+        // (`bytes > available`) — never silently bypass admission on unknown capacity (#11).
+        if bytes > 0 && (effective_usable == 0 || bytes > available) {
             return Err(InsufficientVram {
                 gpu_id: self.gpu_id,
                 needed_bytes: bytes,
@@ -805,4 +851,45 @@ pub(crate) fn register_shared_vae_reclaim_hook(
             freed
         },
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn try_reserve_floor_fails_closed_when_capacity_is_unknown() {
+        // Negative/invalid ordinal has no NVML device and `total_vram_bytes == 0` -> unknown capacity.
+        let dev = Arc::new(GpuDeviceResidency::new(-1, 0));
+        let err = match dev.try_reserve_floor(256 * MIB, &BTreeSet::new()) {
+            Ok(_) => panic!("unknown/zero capacity MUST fail closed, never silently bypass"),
+            Err(e) => e,
+        };
+        assert_eq!(err.usable_capacity_bytes, 0);
+        assert_eq!(err.needed_bytes, 256 * MIB);
+        assert_eq!(err.shortfall_bytes, 256 * MIB);
+    }
+
+    #[test]
+    fn device_select_regime_delegates_to_varena_with_authoritative_usable_vram() {
+        let dev = Arc::new(GpuDeviceResidency::new(0, 6 * GIB));
+        let input = varena::RegimeInput {
+            usable_vram_bytes: 0,
+            total_weight_bytes: (12 * GIB) as usize,
+            pinned_weight_bytes: (1 * GIB) as usize,
+            max_block_bytes: (400 * MIB) as usize,
+            peak_activation_bytes: (1536 * MIB) as usize,
+            tiled_activation_bytes: (256 * MIB) as usize,
+        };
+        let decision = dev.select_regime(input);
+        assert_eq!(decision.regime, varena::ExecutionRegime::DoubleBuffered);
+        assert!(decision.fits);
+        assert_eq!(
+            decision.usable_vram_bytes as u64,
+            dev.snapshot().usable_capacity_bytes
+        );
+    }
 }

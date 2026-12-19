@@ -43,7 +43,9 @@ pub mod metal;
 #[cfg(feature = "cuda")]
 pub mod backend;
 #[cfg(feature = "cuda")]
-pub use backend::{SLAB_GRANULARITY, VmmBackend, query_nvml_free_bytes, query_nvml_total_bytes};
+pub use backend::{
+    SLAB_GRANULARITY, VmmBackend, format_cuda_uuid, query_nvml_free_bytes, query_nvml_total_bytes,
+};
 
 /// Fixed-VA 2 MiB VMM scratch arena per lane.
 #[cfg(feature = "cuda")]
@@ -75,9 +77,9 @@ pub use weights::{
 pub mod manager;
 #[cfg(feature = "cuda")]
 pub use manager::{
-    AdaptiveOp, CaptureGuard, GpuMemoryManager, OwnerHandle, ReclaimReport, ReclaimRung,
-    ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats, nvml_process_used_bytes,
-    run_adaptive,
+    AdaptiveOp, CaptureGuard, GpuMemoryManager, OwnerHandle, ReclaimProtect, ReclaimProtectGuard,
+    ReclaimReport, ReclaimRung, ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats,
+    nvml_process_used_bytes, run_adaptive,
 };
 
 #[cfg(all(test, feature = "cuda"))]

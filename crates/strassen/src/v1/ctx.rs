@@ -678,6 +678,8 @@ impl StepCtx {
         let _ = self.engine.bind_current_thread_context();
         let step = self.scratch.begin_step();
         let _ = self.ensure_scratch_slab_materialized();
+        self.engine
+            .acquire_scratch_use_lease(self.scratch.arena_id());
         {
             let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             t.step_index = step;

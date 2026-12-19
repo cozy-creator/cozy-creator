@@ -2,6 +2,7 @@
 //! [`Pin`], [`Fill`], async [`FillSession`], and Belady [`LoopPlan`] with background lookahead.
 #![allow(unsafe_code)]
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -10,7 +11,7 @@ use std::thread::ThreadId;
 use crate::backend::{VmmBackend, align_up, next_id};
 use crate::chunk_slab::{ChunkSha256, PhysicalVmmSlab, SlabFillClaim};
 use crate::error::{Error, Result};
-use crate::manager::GpuMemoryManager;
+use crate::manager::{GpuMemoryManager, ReclaimProtect};
 
 /// 3-state residency machine for every [`WeightRegion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,21 +134,216 @@ pub struct FillTicket {
     pub published: bool,
 }
 
-pub(crate) struct PendingFillRetire {
-    pub(crate) events: Vec<u64>,
-    pub(crate) resources: Vec<Box<dyn FillResource>>,
+struct SlabFenceInner {
+    events: Vec<u64>,
+    resources: Vec<Box<dyn FillResource>>,
+    faulted: Option<Error>,
+}
+
+/// Shared, reference-counted asynchronous DMA completion fence owned by a deduplicated
+/// [`PhysicalVmmSlab`] and shared by every [`WeightRegion`] aliasing that slab (`var-045`).
+///
+/// Guarantees:
+/// - Any peer region deduplicating against an in-flight async slab MUST order its consumer stream
+///   behind this fence (`order_stream_behind`) before exposing a usable `Pin`.
+/// - Producer events and host staging `FillResource`s stay alive until ALL producer events are
+///   verified complete, even if the originating region drops before a peer finishes consuming.
+/// - On any `query_event` / `sync_event` / `stream_wait_event` error, the fence transitions to a
+///   sticky faulted state, NEVER reports complete, and NEVER retires host staging resources early.
+pub(crate) struct SlabAsyncFence {
+    backend: Arc<dyn VmmBackend>,
+    inner: Mutex<SlabFenceInner>,
+}
+
+impl SlabAsyncFence {
+    fn new(
+        backend: Arc<dyn VmmBackend>,
+        events: Vec<u64>,
+        resources: Vec<Box<dyn FillResource>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            inner: Mutex::new(SlabFenceInner {
+                events,
+                resources,
+                faulted: None,
+            }),
+        })
+    }
+
+    /// Order `consumer_stream` behind every still-pending producer event on the GPU.
+    fn order_stream_behind(&self, consumer_stream: u64) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = inner.faulted {
+            return Err(err.clone());
+        }
+        for &ev in &inner.events {
+            if let Err(err) = self.backend.stream_wait_event(consumer_stream, ev) {
+                inner.faulted = Some(err.clone());
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blocking poll (Rung 1 safe): returns `Ok(true)` once every producer event is verified
+    /// complete (retiring host resources strictly off-lock), `Ok(false)` if still in-flight, or
+    /// `Err(err)` on any CUDA query error (quarantining resources!).
+    fn poll_complete(&self) -> Result<bool> {
+        let to_retire: Option<Vec<Box<dyn FillResource>>> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref err) = inner.faulted {
+                return Err(err.clone());
+            }
+            if inner.events.is_empty() {
+                if inner.resources.is_empty() {
+                    return Ok(true);
+                }
+                Some(std::mem::take(&mut inner.resources))
+            } else {
+                let mut still = Vec::new();
+                let mut drained = std::mem::take(&mut inner.events);
+                let mut first_err: Option<Error> = None;
+                for ev in drained.drain(..) {
+                    if first_err.is_some() {
+                        still.push(ev);
+                        continue;
+                    }
+                    match self.backend.query_event(ev) {
+                        Ok(true) => {
+                            let _ = self.backend.destroy_event(ev);
+                        }
+                        Ok(false) => {
+                            still.push(ev);
+                        }
+                        Err(err) => {
+                            still.push(ev);
+                            first_err = Some(err);
+                        }
+                    }
+                }
+                inner.events = still;
+                if let Some(err) = first_err {
+                    inner.faulted = Some(err.clone());
+                    return Err(err);
+                }
+                if inner.events.is_empty() {
+                    Some(std::mem::take(&mut inner.resources))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(mut resources) = to_retire {
+            for res in &mut resources {
+                let _ = res.retire();
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Blocking off-lock synchronization (Rung 2 / Rung 3): calls `sync_event` strictly outside
+    /// any mutex and only destroys events / retires host resources after every sync returns `Ok`.
+    fn sync_off_lock(&self) -> Result<()> {
+        let pending: Vec<u64> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref err) = inner.faulted {
+                return Err(err.clone());
+            }
+            inner.events.clone()
+        };
+        let mut synced = Vec::with_capacity(pending.len());
+        for ev in pending {
+            if let Err(err) = self.backend.sync_event(ev) {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.faulted = Some(err.clone());
+                return Err(err);
+            }
+            synced.push(ev);
+        }
+        let to_retire: Option<Vec<Box<dyn FillResource>>> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref err) = inner.faulted {
+                return Err(err.clone());
+            }
+            let mut keep = Vec::new();
+            for ev in inner.events.drain(..) {
+                if synced.contains(&ev) {
+                    let _ = self.backend.destroy_event(ev);
+                } else {
+                    keep.push(ev);
+                }
+            }
+            inner.events = keep;
+            if inner.events.is_empty() {
+                Some(std::mem::take(&mut inner.resources))
+            } else {
+                None
+            }
+        };
+        if let Some(mut resources) = to_retire {
+            for res in &mut resources {
+                let _ = res.retire();
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether all producer events have already completed without issuing driver calls.
+    fn is_complete_fast(&self) -> Result<bool> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = inner.faulted {
+            return Err(err.clone());
+        }
+        Ok(inner.events.is_empty())
+    }
+}
+
+impl Drop for SlabAsyncFence {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if inner.faulted.is_some() {
+            // Quarantine: do NOT retire host buffers prematurely while DMA status is unknown!
+            // Leak the boxed resources rather than freeing memory under a potentially live DMA.
+            let leaked = std::mem::take(&mut inner.resources);
+            std::mem::forget(leaked);
+            for ev in inner.events.drain(..) {
+                let _ = self.backend.destroy_event(ev);
+            }
+            return;
+        }
+        let mut all_synced = true;
+        for ev in inner.events.drain(..) {
+            if self.backend.sync_event(ev).is_err() {
+                all_synced = false;
+            }
+            let _ = self.backend.destroy_event(ev);
+        }
+        if all_synced {
+            for res in &mut inner.resources {
+                let _ = res.retire();
+            }
+        } else {
+            let leaked = std::mem::take(&mut inner.resources);
+            std::mem::forget(leaked);
+        }
+    }
 }
 
 pub(crate) struct RegionInner {
     pub(crate) state: RegionState,
     pub(crate) pin_count: usize,
     pub(crate) filling: bool,
+    pub(crate) quarantined: bool,
     pub(crate) slabs: Vec<PhysicalSlab>,
     /// Last-consumer GPU event handles recorded by `Pin::into_fenced_region`.
     pub(crate) consumer_events: Vec<u64>,
-    /// Producer DMA events + retained resources from async fills.
-    pub(crate) producer_events: Vec<u64>,
-    pub(crate) pending_retire: Vec<PendingFillRetire>,
+    /// Shared producer DMA fences (owned jointly with any deduplicated `PhysicalVmmSlab`s).
+    pub(crate) producer_fences: Vec<Arc<SlabAsyncFence>>,
+    /// Host staging resources quarantined when recording a producer event itself failed.
+    pub(crate) quarantined_resources: Vec<Box<dyn FillResource>>,
     /// Monotonic LRU access sequence (updated on every `use_on` / `use_ahead` hit).
     pub(crate) last_used_seq: u64,
     /// True if filled ahead of demand and not yet consumed.
@@ -208,10 +404,11 @@ impl WeightRegion {
                 state: RegionState::Unmapped,
                 pin_count: 0,
                 filling: false,
+                quarantined: false,
                 slabs: Vec::new(),
                 consumer_events: Vec::new(),
-                producer_events: Vec::new(),
-                pending_retire: Vec::new(),
+                producer_fences: Vec::new(),
+                quarantined_resources: Vec::new(),
                 last_used_seq: 0,
                 prefetched_unused: false,
             }),
@@ -310,9 +507,15 @@ impl WeightRegion {
     /// # Safety
     /// `consumer_stream` must be a live CUDA stream on this device's primary context (or `0`).
     pub unsafe fn use_on(self: &Arc<Self>, consumer_stream: u64) -> Result<Pin> {
+        self.manager.check_not_poisoned()?;
         // Fast path: check if already mapped/pinned or wait on in-flight fill.
         loop {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined {
+                return Err(Error::Poisoned(
+                    "weight region quarantined after CUDA fence error".into(),
+                ));
+            }
             if inner.filling {
                 // If another thread (e.g. background prefetch) is filling, wait cleanly.
                 inner = self
@@ -322,9 +525,23 @@ impl WeightRegion {
                 continue;
             }
             if matches!(inner.state, RegionState::Mapped | RegionState::Pinned) {
-                // Order consumer_stream behind any still-pending async fill events.
-                for &ev in &inner.producer_events {
-                    let _ = self.backend.stream_wait_event(consumer_stream, ev);
+                let fences = inner.producer_fences.clone();
+                drop(inner);
+                // Order consumer_stream behind any still-pending async producer fences off-lock.
+                for fence in &fences {
+                    if let Err(err) = fence.order_stream_behind(consumer_stream) {
+                        self.mark_region_quarantined(&err);
+                        return Err(err);
+                    }
+                }
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.quarantined {
+                    return Err(Error::Poisoned(
+                        "weight region quarantined after CUDA fence error".into(),
+                    ));
+                }
+                if !matches!(inner.state, RegionState::Mapped | RegionState::Pinned) {
+                    continue;
                 }
                 inner.pin_count += 1;
                 inner.state = RegionState::Pinned;
@@ -378,28 +595,44 @@ impl WeightRegion {
     /// # Safety
     /// `consumer_stream` must be a live CUDA stream on this device's primary context (or `0`).
     pub unsafe fn use_ahead(self: &Arc<Self>, consumer_stream: u64) -> Result<Option<Pin>> {
+        self.manager.check_not_poisoned()?;
         if self.manager.is_capturing() {
             return Ok(None);
         }
-        {
+        let fast_fences: Option<Vec<Arc<SlabAsyncFence>>> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined {
+                return Err(Error::Poisoned(
+                    "weight region quarantined after CUDA fence error".into(),
+                ));
+            }
             if inner.filling {
                 return Ok(None);
             }
             if matches!(inner.state, RegionState::Mapped | RegionState::Pinned) {
-                for &ev in &inner.producer_events {
-                    let _ = self.backend.stream_wait_event(consumer_stream, ev);
-                }
                 inner.pin_count += 1;
                 inner.state = RegionState::Pinned;
                 inner.prefetched_unused = false;
                 inner.last_used_seq = self.manager.next_lru_seq();
                 self.manager.record_weight_hit();
-                return Ok(Some(Pin {
-                    region: Some(Arc::clone(self)),
-                }));
+                Some(inner.producer_fences.clone())
+            } else {
+                inner.filling = true;
+                None
             }
-            inner.filling = true;
+        };
+        if let Some(fences) = fast_fences {
+            let pin = Pin {
+                region: Some(Arc::clone(self)),
+            };
+            for fence in &fences {
+                if let Err(err) = fence.order_stream_behind(consumer_stream) {
+                    self.mark_region_quarantined(&err);
+                    drop(pin);
+                    return Err(err);
+                }
+            }
+            return Ok(Some(pin));
         }
         match self.map_and_fill(Some(consumer_stream), true, 0) {
             Ok(Some(pin)) => Ok(Some(pin)),
@@ -483,10 +716,38 @@ impl WeightRegion {
         }
     }
 
-    /// Pin this region ONLY if it is already mapped (`Mapped` or `Pinned`), without triggering
-    /// any fill or VRAM allocation. Returns `Ok(None)` if `Unmapped` or currently filling.
+    /// Pin this region ONLY if it is already mapped (`Mapped` or `Pinned`) with all async
+    /// producer transfers completed, without triggering any fill or VRAM allocation.
+    /// Returns `Ok(None)` if `Unmapped`, currently filling, or still waiting on async DMA.
     pub fn try_pin(self: &Arc<Self>) -> Result<Option<Pin>> {
+        let fences = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined {
+                return Err(Error::Poisoned(
+                    "weight region quarantined after CUDA fence error".into(),
+                ));
+            }
+            if inner.filling || !matches!(inner.state, RegionState::Mapped | RegionState::Pinned) {
+                return Ok(None);
+            }
+            inner.producer_fences.clone()
+        };
+        for fence in &fences {
+            match fence.poll_complete() {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(err) => {
+                    self.mark_region_quarantined(&err);
+                    return Err(err);
+                }
+            }
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.quarantined {
+            return Err(Error::Poisoned(
+                "weight region quarantined after CUDA fence error".into(),
+            ));
+        }
         if !inner.filling && matches!(inner.state, RegionState::Mapped | RegionState::Pinned) {
             inner.pin_count += 1;
             inner.state = RegionState::Pinned;
@@ -507,6 +768,16 @@ impl WeightRegion {
 
     /// Map 2 MiB physical slabs (using `ChunkSlabPool` SHA-256 dedup when `content_sha` is set)
     /// and invoke `source.fill(...)` if any slab still needs population.
+    ///
+    /// Guarantees (`var-045` & `var-046`):
+    /// - Every fresh physical slab reserves and commits its accounting token 1-to-1 inside `create`
+    ///   so concurrent dedup losers undo their OWN charge with zero underflow.
+    /// - Non-deduplicated multi-slab regions reserve the ENTIRE `self.rounded_bytes` atomically
+    ///   before allocating any physical page.
+    /// - Deduplicated slabs with an in-flight [`SlabAsyncFence`] ALWAYS propagate that fence onto
+    ///   this region and order `consumer_stream` behind the producer event before returning a `Pin`.
+    /// - Mixed hit/miss multi-slab fills NEVER overwrite an already-shared `AlreadyReady` slab
+    ///   (replacing any pre-existing shared slab with a private owned slab before invoking `source.fill`).
     fn map_and_fill(
         self: &Arc<Self>,
         consumer_stream: Option<u64>,
@@ -517,12 +788,13 @@ impl WeightRegion {
         let num_slabs = self.rounded_bytes / gran;
         let mut slabs: Vec<PhysicalSlab> = Vec::with_capacity(num_slabs);
         let mut claimed_shared: Vec<Arc<PhysicalVmmSlab<u64>>> = Vec::new();
+        let mut claimed_indices: Vec<bool> = vec![false; num_slabs];
+        let mut inherited_fences: Vec<(usize, Arc<SlabAsyncFence>)> = Vec::new();
         let mut all_ready_from_dedup = self.content_sha.is_some();
-        let mut newly_allocated_bytes = 0usize;
 
-        for idx in 0..num_slabs {
-            let va = self.base_va + (idx * gran) as u64;
-            if let Some(base_sha) = self.content_sha {
+        if let Some(base_sha) = self.content_sha {
+            for idx in 0..num_slabs {
+                let va = self.base_va + (idx * gran) as u64;
                 let slab_sha = derive_slab_sha(base_sha, idx, num_slabs);
                 let backend_for_release = Arc::clone(&self.backend);
                 let manager_for_release = Arc::clone(&self.manager);
@@ -530,17 +802,28 @@ impl WeightRegion {
                     slab_sha,
                     gran,
                     || {
-                        if free_only {
+                        let mut reservation = if free_only {
                             let need = gran.saturating_add(margin_bytes);
                             if self.manager.free_bytes() < need {
                                 return Err(Error::OutOfMemory {
                                     requested_bytes: gran,
                                 });
                             }
-                            self.manager.allocate_physical_slab_no_reclaim(gran)
+                            self.manager.try_reserve_vram_no_reclaim(gran)?
                         } else {
-                            self.manager.allocate_physical_slab_with_reclaim(gran)
-                        }
+                            self.manager
+                                .reserve_vram_with_reclaim(gran, ReclaimProtect::NONE)?
+                        };
+                        let handle = if free_only {
+                            reservation.allocate_physical_slab_no_reclaim(gran)?
+                        } else {
+                            reservation.allocate_physical_slab(gran, ReclaimProtect::NONE)?
+                        };
+                        // Commit accounting 1-to-1 with `handle` creation so both the winner's
+                        // final drop AND any concurrent dedup loser's immediate `fallback_release`
+                        // pair cleanly with zero underflow (`var-046`).
+                        reservation.commit_to_weight(gran);
+                        Ok(handle)
                     },
                     move |handle, bytes| {
                         let _ = backend_for_release.release_physical(handle);
@@ -554,14 +837,18 @@ impl WeightRegion {
                         return Err(err);
                     }
                 };
-                if !acq.deduplicated {
-                    newly_allocated_bytes += gran;
-                    self.manager.account_weight_add(gran);
-                }
                 match acq.slab.try_begin_fill() {
-                    SlabFillClaim::AlreadyReady => {}
+                    SlabFillClaim::AlreadyReady => {
+                        if let Err(err) =
+                            self.inspect_shared_slab_fence(idx, &acq.slab, &mut inherited_fences)
+                        {
+                            self.rollback_partial_map(&slabs, &claimed_shared);
+                            return Err(err);
+                        }
+                    }
                     SlabFillClaim::Claimed => {
                         all_ready_from_dedup = false;
+                        claimed_indices[idx] = true;
                         claimed_shared.push(Arc::clone(&acq.slab));
                     }
                     SlabFillClaim::Busy => {
@@ -571,6 +858,12 @@ impl WeightRegion {
                             self.rollback_partial_map(&slabs, &claimed_shared);
                             return Err(Error::Busy);
                         }
+                        if let Err(err) =
+                            self.inspect_shared_slab_fence(idx, &acq.slab, &mut inherited_fences)
+                        {
+                            self.rollback_partial_map(&slabs, &claimed_shared);
+                            return Err(err);
+                        }
                     }
                 }
                 if let Err(err) = self.backend.map(va, gran, acq.slab.handle()) {
@@ -578,15 +871,25 @@ impl WeightRegion {
                     return Err(err);
                 }
                 slabs.push(PhysicalSlab::Shared(acq.slab));
+            }
+        } else {
+            // Non-deduplicated region: reserve the ENTIRE physical span upfront (`var-046`).
+            let mut reservation = if free_only {
+                if self.manager.free_bytes() < self.rounded_bytes.saturating_add(margin_bytes) {
+                    return Err(Error::OutOfMemory {
+                        requested_bytes: self.rounded_bytes,
+                    });
+                }
+                self.manager
+                    .try_reserve_vram_no_reclaim(self.rounded_bytes)?
             } else {
+                self.manager
+                    .reserve_vram_with_reclaim(self.rounded_bytes, ReclaimProtect::NONE)?
+            };
+            for idx in 0..num_slabs {
+                let va = self.base_va + (idx * gran) as u64;
                 let handle = if free_only {
-                    if self.manager.free_bytes() < gran.saturating_add(margin_bytes) {
-                        self.rollback_partial_map(&slabs, &claimed_shared);
-                        return Err(Error::OutOfMemory {
-                            requested_bytes: gran,
-                        });
-                    }
-                    match self.manager.allocate_physical_slab_no_reclaim(gran) {
+                    match reservation.allocate_physical_slab_no_reclaim(gran) {
                         Ok(h) => h,
                         Err(err) => {
                             self.rollback_partial_map(&slabs, &claimed_shared);
@@ -594,7 +897,7 @@ impl WeightRegion {
                         }
                     }
                 } else {
-                    match self.manager.allocate_physical_slab_with_reclaim(gran) {
+                    match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
                         Ok(h) => h,
                         Err(err) => {
                             self.rollback_partial_map(&slabs, &claimed_shared);
@@ -607,20 +910,31 @@ impl WeightRegion {
                     self.rollback_partial_map(&slabs, &claimed_shared);
                     return Err(err);
                 }
-                newly_allocated_bytes += gran;
-                self.manager.account_weight_add(gran);
+                reservation.commit_to_weight(gran);
                 slabs.push(PhysicalSlab::Owned {
                     handle,
                     bytes: gran,
                 });
             }
         }
-        let _ = newly_allocated_bytes;
 
         // If EVERY 2 MiB slab hit ChunkSlabPool as already Ready -> ZERO PCIe H2D copy!
+        // Still MUST order `consumer_stream` behind every inherited async producer fence (`var-045`).
         if all_ready_from_dedup {
+            let fences: Vec<Arc<SlabAsyncFence>> =
+                inherited_fences.into_iter().map(|(_, f)| f).collect();
+            if let Some(c_stream) = consumer_stream {
+                for fence in &fences {
+                    if let Err(err) = fence.order_stream_behind(c_stream) {
+                        self.manager.mark_poisoned(&err);
+                        self.rollback_partial_map(&slabs, &claimed_shared);
+                        return Err(err);
+                    }
+                }
+            }
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.slabs = slabs;
+            inner.producer_fences.extend(fences);
             inner.filling = false;
             inner.last_used_seq = self.manager.next_lru_seq();
             if consumer_stream.is_some() {
@@ -636,6 +950,80 @@ impl WeightRegion {
                 self.fill_done.notify_all();
                 return Ok(None);
             }
+        }
+
+        // Mixed hit/miss multi-slab region: `source.fill(...)` writes the entire contiguous
+        // `[base_va .. base_va + len)`, so NEVER overwrite an already-shared `AlreadyReady` slab
+        // that another live region may be reading (`var-045`)! Replace any non-claimed shared
+        // slabs with private owned slabs before handing `Fill` to `source.fill`.
+        for idx in 0..slabs.len() {
+            let is_already_shared =
+                matches!(slabs[idx], PhysicalSlab::Shared(_)) && !claimed_indices[idx];
+            if !is_already_shared {
+                continue;
+            }
+            let va = self.base_va + (idx * gran) as u64;
+            let mut reservation = if free_only {
+                if self.manager.free_bytes() < gran.saturating_add(margin_bytes) {
+                    self.rollback_partial_map(&slabs, &claimed_shared);
+                    return Err(Error::OutOfMemory {
+                        requested_bytes: gran,
+                    });
+                }
+                match self.manager.try_reserve_vram_no_reclaim(gran) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.rollback_partial_map(&slabs, &claimed_shared);
+                        return Err(err);
+                    }
+                }
+            } else {
+                match self
+                    .manager
+                    .reserve_vram_with_reclaim(gran, ReclaimProtect::NONE)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.rollback_partial_map(&slabs, &claimed_shared);
+                        return Err(err);
+                    }
+                }
+            };
+            let handle = if free_only {
+                match reservation.allocate_physical_slab_no_reclaim(gran) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.rollback_partial_map(&slabs, &claimed_shared);
+                        return Err(err);
+                    }
+                }
+            } else {
+                match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.rollback_partial_map(&slabs, &claimed_shared);
+                        return Err(err);
+                    }
+                }
+            };
+            if let Err(err) = self.backend.unmap(va, gran) {
+                let _ = self.backend.release_physical(handle);
+                self.manager.mark_poisoned(&err);
+                self.rollback_partial_map(&slabs, &claimed_shared);
+                return Err(err);
+            }
+            if let Err(err) = self.backend.map(va, gran, handle) {
+                let _ = self.backend.release_physical(handle);
+                // Re-map failure leaves VA unmapped; remove the replaced slot cleanly on rollback.
+                slabs.remove(idx);
+                self.rollback_partial_map(&slabs, &claimed_shared);
+                return Err(err);
+            }
+            reservation.commit_to_weight(gran);
+            slabs[idx] = PhysicalSlab::Owned {
+                handle,
+                bytes: gran,
+            };
         }
 
         // Install slabs before running Source::fill off-lock.
@@ -656,6 +1044,44 @@ impl WeightRegion {
         res
     }
 
+    fn inspect_shared_slab_fence(
+        &self,
+        idx: usize,
+        slab: &Arc<PhysicalVmmSlab<u64>>,
+        inherited_fences: &mut Vec<(usize, Arc<SlabAsyncFence>)>,
+    ) -> Result<()> {
+        let Some(any_fence) = slab.fill_fence() else {
+            return Ok(());
+        };
+        let Ok(fence) = Arc::downcast::<SlabAsyncFence>(Arc::clone(&any_fence)) else {
+            return Ok(());
+        };
+        match fence.poll_complete() {
+            Ok(true) => {
+                // Producer DMA is verified complete; clear fence from the shared slab so future
+                // deduplicating regions take the zero-overhead fast path!
+                slab.clear_fill_fence_if_same(&any_fence);
+                Ok(())
+            }
+            Ok(false) => {
+                inherited_fences.push((idx, fence));
+                Ok(())
+            }
+            Err(err) => {
+                self.manager.mark_poisoned(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn mark_region_quarantined(&self, err: &Error) {
+        self.manager.mark_poisoned(err);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.quarantined = true;
+        inner.filling = false;
+        self.fill_done.notify_all();
+    }
+
     fn rollback_partial_map(
         &self,
         mapped: &[PhysicalSlab],
@@ -666,7 +1092,10 @@ impl WeightRegion {
         }
         for (idx, slab) in mapped.iter().enumerate() {
             let va = self.base_va + (idx * self.granularity) as u64;
-            let _ = self.backend.unmap(va, slab.bytes());
+            if let Err(err) = self.backend.unmap(va, slab.bytes()) {
+                self.manager.mark_poisoned(&err);
+                continue;
+            }
             if let PhysicalSlab::Owned { handle, bytes } = slab {
                 let _ = self.backend.release_physical(*handle);
                 self.manager.account_weight_sub(*bytes);
@@ -678,6 +1107,11 @@ impl WeightRegion {
         let old_slabs: Vec<PhysicalSlab> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.filling = false;
+            if inner.quarantined {
+                // Quarantined region keeps its slabs mapped so unknown in-flight DMA never faults.
+                self.fill_done.notify_all();
+                return;
+            }
             if inner.state == RegionState::Unmapped {
                 std::mem::take(&mut inner.slabs)
             } else {
@@ -687,7 +1121,10 @@ impl WeightRegion {
         };
         for (idx, slab) in old_slabs.into_iter().enumerate() {
             let va = self.base_va + (idx * self.granularity) as u64;
-            let _ = self.backend.unmap(va, slab.bytes());
+            if let Err(err) = self.backend.unmap(va, slab.bytes()) {
+                self.manager.mark_poisoned(&err);
+                continue;
+            }
             if let PhysicalSlab::Owned { handle, bytes } = slab {
                 let _ = self.backend.release_physical(handle);
                 self.manager.account_weight_sub(bytes);
@@ -696,120 +1133,123 @@ impl WeightRegion {
         self.fill_done.notify_all();
     }
 
-    /// Poll and retire any completed async producer fill resources (non-blocking, Rung 1 safe).
-    pub(crate) fn poll_pending_retire(&self) {
-        let completed_resources: Vec<PendingFillRetire> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut keep_prod = Vec::new();
-            for ev in inner.producer_events.drain(..) {
-                match self.backend.query_event(ev) {
-                    Ok(true) | Err(_) => {
-                        let _ = self.backend.destroy_event(ev);
-                    }
-                    Ok(false) => keep_prod.push(ev),
-                }
+    /// Poll and retire any completed async producer fill fences (non-blocking, Rung 1 safe).
+    ///
+    /// On any `query_event` error, quarantines this region (preserving host resources!) and
+    /// propagates the original CUDA error (`var-045`).
+    pub(crate) fn poll_pending_retire(&self) -> Result<()> {
+        let fences: Vec<Arc<SlabAsyncFence>> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined {
+                return Ok(());
             }
-            inner.producer_events = keep_prod;
-
-            let mut keep_retire = Vec::new();
-            let mut ready = Vec::new();
-            for mut item in inner.pending_retire.drain(..) {
-                let mut still = Vec::new();
-                for ev in item.events.drain(..) {
-                    match self.backend.query_event(ev) {
-                        Ok(true) | Err(_) => {
-                            let _ = self.backend.destroy_event(ev);
-                        }
-                        Ok(false) => still.push(ev),
-                    }
-                }
-                if still.is_empty() {
-                    ready.push(item);
-                } else {
-                    item.events = still;
-                    keep_retire.push(item);
-                }
-            }
-            inner.pending_retire = keep_retire;
-            ready
+            inner.producer_fences.clone()
         };
-        // Retire host resources strictly off-lock!
-        for mut item in completed_resources {
-            for res in &mut item.resources {
-                let _ = res.retire();
+        let mut completed: Vec<Arc<SlabAsyncFence>> = Vec::new();
+        for fence in fences {
+            match fence.poll_complete() {
+                Ok(true) => completed.push(fence),
+                Ok(false) => {}
+                Err(err) => {
+                    self.mark_region_quarantined(&err);
+                    return Err(err);
+                }
             }
         }
-    }
-
-    /// Collect all pending consumer + producer event handles for off-lock Rung 2 sync.
-    pub(crate) fn collect_pending_events(&self) -> Vec<u64> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        out.extend_from_slice(&inner.consumer_events);
-        out.extend_from_slice(&inner.producer_events);
-        for item in &inner.pending_retire {
-            out.extend_from_slice(&item.events);
+        if !completed.is_empty() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .producer_fences
+                .retain(|f| !completed.iter().any(|c| Arc::ptr_eq(f, c)));
         }
-        out
+        Ok(())
     }
 
-    /// Clear events that were synced off-lock and retire ready async fill resources.
-    pub(crate) fn clear_synced_events(&self, synced: &[u64]) {
-        let ready = {
+    /// Returns `true` if this region still has pending consumer events or incomplete producer fences.
+    pub(crate) fn has_pending_fences(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.quarantined || !inner.consumer_events.is_empty() {
+            return true;
+        }
+        inner
+            .producer_fences
+            .iter()
+            .any(|f| !matches!(f.is_complete_fast(), Ok(true)))
+    }
+
+    /// Synchronize all pending consumer events and shared producer fences strictly OFF-LOCK
+    /// (Rung 2 / Rung 3 / `reclaim_regions`).
+    ///
+    /// Never treats a failed `sync_event` as completion: quarantines the region, poisons the
+    /// manager, and propagates the original error (`var-045`).
+    pub(crate) fn sync_pending_fences_off_lock(&self) -> Result<()> {
+        let (consumer_evs, prod_fences) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined {
+                return Ok(());
+            }
+            (inner.consumer_events.clone(), inner.producer_fences.clone())
+        };
+
+        let mut synced_cons = Vec::with_capacity(consumer_evs.len());
+        let mut first_err: Option<Error> = None;
+
+        for ev in consumer_evs {
+            match self.backend.sync_event(ev) {
+                Ok(()) => synced_cons.push(ev),
+                Err(err) => {
+                    self.mark_region_quarantined(&err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let mut completed_fences: Vec<Arc<SlabAsyncFence>> = Vec::new();
+        for fence in prod_fences {
+            match fence.sync_off_lock() {
+                Ok(()) => completed_fences.push(fence),
+                Err(err) => {
+                    self.mark_region_quarantined(&err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if !synced_cons.is_empty() || !completed_fences.is_empty() {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut keep_cons = Vec::new();
             for ev in inner.consumer_events.drain(..) {
-                if synced.contains(&ev) || matches!(self.backend.query_event(ev), Ok(true)) {
+                if synced_cons.contains(&ev) {
                     let _ = self.backend.destroy_event(ev);
                 } else {
                     keep_cons.push(ev);
                 }
             }
             inner.consumer_events = keep_cons;
-
-            let mut keep_prod = Vec::new();
-            for ev in inner.producer_events.drain(..) {
-                if synced.contains(&ev) || matches!(self.backend.query_event(ev), Ok(true)) {
-                    let _ = self.backend.destroy_event(ev);
-                } else {
-                    keep_prod.push(ev);
-                }
-            }
-            inner.producer_events = keep_prod;
-
-            let mut keep_retire = Vec::new();
-            let mut ready = Vec::new();
-            for mut item in inner.pending_retire.drain(..) {
-                let mut still = Vec::new();
-                for ev in item.events.drain(..) {
-                    if synced.contains(&ev) || matches!(self.backend.query_event(ev), Ok(true)) {
-                        let _ = self.backend.destroy_event(ev);
-                    } else {
-                        still.push(ev);
-                    }
-                }
-                if still.is_empty() {
-                    ready.push(item);
-                } else {
-                    item.events = still;
-                    keep_retire.push(item);
-                }
-            }
-            inner.pending_retire = keep_retire;
-            ready
-        };
-        for mut item in ready {
-            for res in &mut item.resources {
-                let _ = res.retire();
-            }
+            inner
+                .producer_fences
+                .retain(|f| !completed_fences.iter().any(|c| Arc::ptr_eq(f, c)));
         }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Acquire a temporary pin for off-lock `Source::capture_before_evict` ONLY if currently
-    /// unpinned `Mapped`.
+    /// unpinned `Mapped` and not quarantined.
     pub(crate) fn try_pin_for_evict_capture(self: &Arc<Self>) -> Option<Pin> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.state == RegionState::Mapped && inner.pin_count == 0 && !inner.filling {
+        if inner.state == RegionState::Mapped
+            && inner.pin_count == 0
+            && !inner.filling
+            && !inner.quarantined
+        {
             inner.pin_count = 1;
             inner.state = RegionState::Pinned;
             Some(Pin {
@@ -820,19 +1260,25 @@ impl WeightRegion {
         }
     }
 
-    /// Unmap physical 2 MiB slabs if currently unpinned `Mapped` with zero pending events.
-    /// Returns physical VRAM bytes freed.
+    /// Unmap physical 2 MiB slabs if currently unpinned `Mapped` with zero pending events and
+    /// not quarantined. Returns physical VRAM bytes freed.
     pub(crate) fn unmap_if_unpinned_and_clear(&self) -> usize {
         let slabs: Vec<PhysicalSlab> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prod_pending = inner
+                .producer_fences
+                .iter()
+                .any(|f| !matches!(f.is_complete_fast(), Ok(true)));
             if inner.state != RegionState::Mapped
                 || inner.pin_count > 0
                 || inner.filling
+                || inner.quarantined
                 || !inner.consumer_events.is_empty()
-                || !inner.producer_events.is_empty()
+                || prod_pending
             {
                 return 0;
             }
+            inner.producer_fences.clear();
             inner.state = RegionState::Unmapped;
             inner.prefetched_unused = false;
             std::mem::take(&mut inner.slabs)
@@ -841,7 +1287,12 @@ impl WeightRegion {
         for (idx, slab) in slabs.into_iter().enumerate() {
             let va = self.base_va + (idx * self.granularity) as u64;
             let bytes = slab.bytes();
-            let _ = self.backend.unmap(va, bytes);
+            if let Err(err) = self.backend.unmap(va, bytes) {
+                self.manager.mark_poisoned(&err);
+                // Keep still-mapped slab alive in `inner.slabs` (or avoid releasing handle while mapped).
+                std::mem::forget(slab);
+                continue;
+            }
             match slab {
                 PhysicalSlab::Owned { handle, bytes } => {
                     let _ = self.backend.release_physical(handle);
@@ -864,27 +1315,43 @@ impl WeightRegion {
 impl Drop for WeightRegion {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        // Synchronize and destroy any remaining events before unmapping.
-        for ev in inner
-            .consumer_events
-            .drain(..)
-            .chain(inner.producer_events.drain(..))
-        {
-            let _ = self.backend.sync_event(ev);
-            let _ = self.backend.destroy_event(ev);
-        }
-        for mut item in inner.pending_retire.drain(..) {
-            for ev in item.events.drain(..) {
-                let _ = self.backend.sync_event(ev);
+        if inner.quarantined {
+            // Quarantined region: leak host staging resources & physical slabs rather than
+            // freeing memory under an unknown/faulted GPU transfer.
+            let leaked_res = std::mem::take(&mut inner.quarantined_resources);
+            std::mem::forget(leaked_res);
+            let leaked_slabs = std::mem::take(&mut inner.slabs);
+            std::mem::forget(leaked_slabs);
+            for ev in inner.consumer_events.drain(..) {
                 let _ = self.backend.destroy_event(ev);
             }
-            for res in &mut item.resources {
-                let _ = res.retire();
+            inner.producer_fences.clear();
+            return;
+        }
+        // Synchronize and destroy any remaining consumer events before unmapping.
+        let mut sync_failed = false;
+        for ev in inner.consumer_events.drain(..) {
+            if self.backend.sync_event(ev).is_err() {
+                sync_failed = true;
             }
+            let _ = self.backend.destroy_event(ev);
+        }
+        for fence in inner.producer_fences.drain(..) {
+            if fence.sync_off_lock().is_err() {
+                sync_failed = true;
+            }
+        }
+        if sync_failed {
+            let leaked_slabs = std::mem::take(&mut inner.slabs);
+            std::mem::forget(leaked_slabs);
+            return;
         }
         for (idx, slab) in inner.slabs.drain(..).enumerate() {
             let va = self.base_va + (idx * self.granularity) as u64;
-            let _ = self.backend.unmap(va, slab.bytes());
+            if self.backend.unmap(va, slab.bytes()).is_err() {
+                std::mem::forget(slab);
+                continue;
+            }
             if let PhysicalSlab::Owned { handle, bytes } = slab {
                 let _ = self.backend.release_physical(handle);
                 self.manager.account_weight_sub(bytes);
@@ -938,20 +1405,42 @@ impl Pin {
                 "copy_to_host_on_stream exceeds region length",
             ));
         }
+        let fences = {
+            let inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.producer_fences.clone()
+        };
+        for fence in &fences {
+            fence.order_stream_behind(stream)?;
+        }
         r.backend.copy_dtoh_sync(dst, r.base_va, stream)
     }
 
-    /// Release this pin while recording GPU completion events on `streams` so Rung 1/Rung 2
-    /// never unmap the region before kernels on `streams` finish (zero `cuCtxSynchronize` stall).
+    /// Checked variant of [`Self::into_fenced_region`]: records GPU completion events on `streams`
+    /// and propagates any CUDA `record_event` error while quarantining the region (never making an
+    /// unfenced region evictable!) and poisoning the manager (`var-045`).
     ///
     /// # Safety
     /// Every GPU kernel referencing this pin must have been submitted to one of `streams`.
-    pub unsafe fn into_fenced_region(mut self, streams: &[u64]) -> Arc<WeightRegion> {
+    pub unsafe fn try_into_fenced_region(mut self, streams: &[u64]) -> Result<Arc<WeightRegion>> {
         let region = self.region.take().expect("pin region");
         let mut events = Vec::with_capacity(streams.len());
         for &s in streams {
-            if let Ok(ev) = region.backend.record_event(s) {
-                events.push(ev);
+            match region.backend.record_event(s) {
+                Ok(ev) => events.push(ev),
+                Err(err) => {
+                    for prev in events {
+                        let _ = region.backend.destroy_event(prev);
+                    }
+                    region.manager.mark_poisoned(&err);
+                    let mut inner = region.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.quarantined = true;
+                    inner.pin_count = inner.pin_count.saturating_sub(1);
+                    if inner.pin_count == 0 && inner.state == RegionState::Pinned {
+                        inner.state = RegionState::Mapped;
+                    }
+                    drop(inner);
+                    return Err(err);
+                }
             }
         }
         let mut inner = region.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -961,7 +1450,23 @@ impl Pin {
             inner.state = RegionState::Mapped;
         }
         drop(inner);
-        region
+        Ok(region)
+    }
+
+    /// Release this pin while recording GPU completion events on `streams` so Rung 1/Rung 2
+    /// never unmap the region before kernels on `streams` finish (zero `cuCtxSynchronize` stall).
+    ///
+    /// If recording any stream event fails, the region is quarantined (never evicted) and the
+    /// manager is marked poisoned.
+    ///
+    /// # Safety
+    /// Every GPU kernel referencing this pin must have been submitted to one of `streams`.
+    pub unsafe fn into_fenced_region(self, streams: &[u64]) -> Arc<WeightRegion> {
+        let region = Arc::clone(self.region());
+        match unsafe { self.try_into_fenced_region(streams) } {
+            Ok(r) => r,
+            Err(_) => region,
+        }
     }
 }
 
@@ -1075,46 +1580,94 @@ impl FillSession {
         })
     }
 
-    /// Publish this async fill to `consumer_stream` via hardware `cuStreamWaitEvent` (zero host stall).
-    ///
-    /// # Safety
-    /// All bytes have been enqueued on the streams in `FillOwners` with no further host writes.
-    pub unsafe fn publish_to(&mut self, consumer_stream: u64) -> Result<Pin> {
+    fn publish_inner(&mut self, consumer_stream: Option<u64>) -> Result<Option<Pin>> {
         self.finished = true;
         let owners = self
             .owners
             .take()
             .ok_or(Error::Invalid("FillSession owners missing"))?;
         let mut prod_events = Vec::with_capacity(owners.streams.len());
-        let mut retire_events = Vec::with_capacity(owners.streams.len());
+        let mut fence_err: Option<Error> = None;
+
         for &s in &owners.streams {
-            if let Ok(ev) = self.region.backend.record_event(s) {
-                let _ = self.region.backend.stream_wait_event(consumer_stream, ev);
-                prod_events.push(ev);
-            }
-            if let Ok(ev) = self.region.backend.record_event(s) {
-                retire_events.push(ev);
+            match self.region.backend.record_event(s) {
+                Ok(ev) => {
+                    if let Some(c_stream) = consumer_stream
+                        && let Err(err) = self.region.backend.stream_wait_event(c_stream, ev)
+                    {
+                        let _ = self.region.backend.destroy_event(ev);
+                        fence_err = Some(err);
+                        break;
+                    }
+                    prod_events.push(ev);
+                }
+                Err(err) => {
+                    fence_err = Some(err);
+                    break;
+                }
             }
         }
+
+        if let Some(err) = fence_err {
+            // NEVER mark shared slabs ready or retire host buffers when producer fence recording
+            // or consumer wait fails (`var-045`)! Quarantine region & poison manager.
+            for ev in prod_events {
+                let _ = self.region.backend.destroy_event(ev);
+            }
+            for s in &self.claimed_shared {
+                s.abort_fill();
+            }
+            self.region.manager.mark_poisoned(&err);
+            {
+                let mut inner = self.region.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.quarantined = true;
+                inner.quarantined_resources.extend(owners.resources);
+                inner.filling = false;
+                self.region.fill_done.notify_all();
+            }
+            return Err(err);
+        }
+
+        // Attach the shared producer fence to every claimed `PhysicalVmmSlab` strictly BEFORE
+        // transitioning them to `Ready` so any peer region deduplicating against these slabs
+        // MUST order its consumer stream behind the exact producer events (`var-045`)!
+        let shared_fence = SlabAsyncFence::new(
+            Arc::clone(&self.region.backend),
+            prod_events,
+            owners.resources,
+        );
+        let any_fence: Arc<dyn Any + Send + Sync> = shared_fence.clone();
         for s in &self.claimed_shared {
-            s.mark_ready();
+            s.mark_ready_with_fence(Some(Arc::clone(&any_fence)));
         }
+
         {
             let mut inner = self.region.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.producer_events.extend(prod_events);
-            inner.pending_retire.push(PendingFillRetire {
-                events: retire_events,
-                resources: owners.resources,
-            });
+            inner.producer_fences.push(shared_fence);
             inner.filling = false;
-            inner.pin_count += 1;
-            inner.state = RegionState::Pinned;
             inner.last_used_seq = self.region.manager.next_lru_seq();
-            self.region.fill_done.notify_all();
+            if consumer_stream.is_some() {
+                inner.pin_count += 1;
+                inner.state = RegionState::Pinned;
+                self.region.fill_done.notify_all();
+                return Ok(Some(Pin {
+                    region: Some(Arc::clone(&self.region)),
+                }));
+            } else {
+                inner.state = RegionState::Mapped;
+                self.region.fill_done.notify_all();
+                return Ok(None);
+            }
         }
-        Ok(Pin {
-            region: Some(Arc::clone(&self.region)),
-        })
+    }
+
+    /// Publish this async fill to `consumer_stream` via hardware `cuStreamWaitEvent` (zero host stall).
+    ///
+    /// # Safety
+    /// All bytes have been enqueued on the streams in `FillOwners` with no further host writes.
+    pub unsafe fn publish_to(&mut self, consumer_stream: u64) -> Result<Pin> {
+        self.publish_inner(Some(consumer_stream))?
+            .ok_or(Error::Invalid("publish_to missing Pin"))
     }
 
     /// Publish this async fill for the background lookahead worker (`pin_count == 0`, `Mapped`).
@@ -1122,51 +1675,49 @@ impl FillSession {
     /// # Safety
     /// All bytes have been enqueued on the streams in `FillOwners`.
     pub unsafe fn publish(&mut self) -> Result<FillTicket> {
-        self.finished = true;
-        let owners = self
-            .owners
-            .take()
-            .ok_or(Error::Invalid("FillSession owners missing"))?;
-        let mut prod_events = Vec::with_capacity(owners.streams.len());
-        let mut retire_events = Vec::with_capacity(owners.streams.len());
-        for &s in &owners.streams {
-            if let Ok(ev) = self.region.backend.record_event(s) {
-                prod_events.push(ev);
-            }
-            if let Ok(ev) = self.region.backend.record_event(s) {
-                retire_events.push(ev);
-            }
-        }
-        for s in &self.claimed_shared {
-            s.mark_ready();
-        }
-        {
-            let mut inner = self.region.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.producer_events.extend(prod_events);
-            inner.pending_retire.push(PendingFillRetire {
-                events: retire_events,
-                resources: owners.resources,
-            });
-            inner.filling = false;
-            inner.state = RegionState::Mapped;
-            inner.last_used_seq = self.region.manager.next_lru_seq();
-            self.region.fill_done.notify_all();
-        }
+        let _ = self.publish_inner(None)?;
         Ok(FillTicket { published: true })
     }
 
     /// Abort a failed async fill, syncing any partial writes before unmapping and retiring owners.
     ///
+    /// If recording or syncing any abort fence fails, quarantines the region and retains host
+    /// staging resources rather than unmapping/freeing under an unknown DMA transfer (`var-045`).
+    ///
     /// # Safety
     /// No further writes will be enqueued on the streams in `FillOwners`.
     pub unsafe fn abort(&mut self, _err: Error) -> Result<FillTicket> {
         self.finished = true;
+        let mut fence_err: Option<Error> = None;
         if let Some(mut owners) = self.owners.take() {
             for &s in &owners.streams {
-                if let Ok(ev) = self.region.backend.record_event(s) {
-                    let _ = self.region.backend.sync_event(ev);
-                    let _ = self.region.backend.destroy_event(ev);
+                match self.region.backend.record_event(s) {
+                    Ok(ev) => {
+                        if let Err(e) = self.region.backend.sync_event(ev)
+                            && fence_err.is_none()
+                        {
+                            fence_err = Some(e);
+                        }
+                        let _ = self.region.backend.destroy_event(ev);
+                    }
+                    Err(e) => {
+                        if fence_err.is_none() {
+                            fence_err = Some(e);
+                        }
+                    }
                 }
+            }
+            if let Some(ref e) = fence_err {
+                for s in &self.claimed_shared {
+                    s.abort_fill();
+                }
+                self.region.manager.mark_poisoned(e);
+                let mut inner = self.region.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.quarantined = true;
+                inner.quarantined_resources.extend(owners.resources);
+                inner.filling = false;
+                self.region.fill_done.notify_all();
+                return Err(e.clone());
             }
             for res in &mut owners.resources {
                 let _ = res.retire();

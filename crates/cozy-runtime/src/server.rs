@@ -6465,31 +6465,61 @@ impl ExecutorSession {
                 .constructions
                 .get(&invoke.construction)
                 .map(|c| {
+                    let ranks = target_devs.len();
+                    let weight_bytes = c.estimated_gpu_weight_bytes();
                     let single_gpu_peak = c.effective_verified_peak_vram_for_geometry(
                         prepared_app.geometry.as_ref(),
                     );
-                    let weight_bytes = c.estimated_gpu_weight_bytes();
-                    let full = sharded_gang_per_gpu_vram_bytes(
-                        single_gpu_peak,
-                        weight_bytes,
-                        target_devs.len(),
-                    );
-                    let floors: Vec<(i32, u64)> = target_devs
-                        .iter()
-                        .enumerate()
-                        .map(|(rank_idx, &dev)| {
-                            (
-                                dev,
-                                gang_non_evictable_floor_bytes(
-                                    single_gpu_peak,
-                                    weight_bytes,
-                                    target_devs.len(),
-                                    rank_idx == 0,
-                                ),
+                    let mut max_coexist = 0u64;
+                    let mut floors = Vec::with_capacity(ranks);
+                    for (rank_idx, &dev) in target_devs.iter().enumerate() {
+                        let usable_bytes = self
+                            .vram_authority
+                            .device(dev)
+                            .map(|ctx| ctx.snapshot().usable_capacity_bytes)
+                            .unwrap_or(0);
+                        let (decision, non_evictable_floor) = if let Some(plan) = c.dit_plan.as_ref() {
+                            let unsharded_act = match (
+                                prepared_app.geometry.as_ref(),
+                                c.model.as_dit(),
+                            ) {
+                                (Some(geom), Some(arch)) => arch
+                                    .estimate_activation_bytes(geom)
+                                    .max(plan.default_activation_bytes),
+                                _ => plan.default_activation_bytes,
+                            };
+                            let max_block_bytes = plan
+                                .weights
+                                .blocks
+                                .iter()
+                                .map(|b| b.aligned_bytes)
+                                .max()
+                                .unwrap_or(0);
+                            gang_rank_regime_admission(
+                                usable_bytes,
+                                plan.weights.total_stored_bytes.max(weight_bytes),
+                                plan.weights.pinned.aligned_bytes,
+                                max_block_bytes,
+                                unsharded_act,
+                                ranks,
+                                rank_idx == 0,
                             )
-                        })
-                        .collect();
-                    (full, floors)
+                        } else {
+                            let non_weight = single_gpu_peak.saturating_sub(weight_bytes.min(single_gpu_peak));
+                            gang_rank_regime_admission(
+                                usable_bytes,
+                                weight_bytes,
+                                weight_bytes,
+                                0,
+                                non_weight,
+                                ranks,
+                                rank_idx == 0,
+                            )
+                        };
+                        max_coexist = max_coexist.max(decision.required_bytes as u64);
+                        floors.push((dev, non_evictable_floor));
+                    }
+                    (max_coexist, floors)
                 })
                 .unwrap_or_else(|| (0, Vec::new()));
             let short_devs: Vec<i32> = target_devs
@@ -6543,13 +6573,7 @@ impl ExecutorSession {
                     );
                 }
             }
-            if floor_reqs.iter().any(|&(_, floor)| floor > 0)
-                && target_devs.iter().all(|&d| {
-                    self.vram_authority
-                        .device(d)
-                        .is_some_and(|c| c.effective_capacity_bytes() > 0)
-                })
-            {
+            if floor_reqs.iter().any(|&(_, floor)| floor > 0) {
                 match self.vram_authority.reserve_gang_floor_per_gpu(
                     &floor_reqs,
                     &invoke.request_id,
@@ -7144,28 +7168,56 @@ fn ulysses_comm_workspace_bytes(sharded_activations_bytes: u64, ranks: usize) ->
     }
 }
 
-/// Estimate per-GPU VRAM needed for a fully resident Ulysses sequence-parallel gang (`cr-378`
-/// RT-13 + `UL-6`): weights are replicated per rank, sequence activations shard across `ranks`
-/// GPUs, and each rank requires non-sharded Ulysses communication workspace.
-fn sharded_gang_per_gpu_vram_bytes(
-    single_gpu_peak_bytes: u64,
-    weight_bytes: u64,
-    ranks: usize,
-) -> u64 {
-    let ranks_u64 = (ranks.max(1)) as u64;
-    let replicated_weights = weight_bytes.min(single_gpu_peak_bytes);
-    let activation_bytes = single_gpu_peak_bytes.saturating_sub(replicated_weights);
-    let sharded_activations = activation_bytes.div_ceil(ranks_u64);
-    let comm_workspace = ulysses_comm_workspace_bytes(sharded_activations, ranks);
-    replicated_weights
-        .saturating_add(sharded_activations)
-        .saturating_add(comm_workspace)
-}
-
 /// Upper bound on rank-0 tiled VAE decode non-evictable floor (`2 GiB`). During Ulysses denoising,
 /// DiT activations shard by `1/P`, and DiT activations + VMM weights are released before tiled VAE
 /// decode runs on rank 0, so rank 0 does NOT need 100% of unsharded single-GPU DiT activations.
 const MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Evaluate Ulysses gang admission for one rank strictly via [`varena::select_regime`] using
+/// explicit model weight/block/activation facts (no subtraction-based weight-floor fallback!).
+///
+/// Returns `(regime_decision, non_evictable_floor_bytes)` where `non_evictable_floor_bytes` is
+/// the minimum atomic floor (`pinned_weight + max_block + minimum_rank_activation_and_comm`)
+/// that must fit on this rank even under VMM block streaming.
+fn gang_rank_regime_admission(
+    usable_vram_bytes: u64,
+    total_weight_bytes: u64,
+    pinned_weight_bytes: u64,
+    max_block_bytes: u64,
+    unsharded_activation_bytes: u64,
+    ranks: usize,
+    is_primary_rank: bool,
+) -> (varena::RegimeDecision, u64) {
+    let ranks_u64 = (ranks.max(1)) as u64;
+    let sharded_activations = unsharded_activation_bytes.div_ceil(ranks_u64);
+    let comm_workspace = ulysses_comm_workspace_bytes(sharded_activations, ranks);
+    let follower_act_floor = sharded_activations.saturating_add(comm_workspace);
+    let rank_act_floor = if is_primary_rank {
+        let tiled_decode_floor =
+            (unsharded_activation_bytes / 2).min(MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES);
+        let primary_decode_floor = tiled_decode_floor.saturating_add(if ranks > 1 {
+            ULYSSES_COMM_WORKSPACE_BASE_BYTES
+        } else {
+            0
+        });
+        follower_act_floor.max(primary_decode_floor)
+    } else {
+        follower_act_floor
+    };
+    let input = varena::RegimeInput {
+        usable_vram_bytes: usize::try_from(usable_vram_bytes).unwrap_or(usize::MAX),
+        total_weight_bytes: usize::try_from(total_weight_bytes).unwrap_or(usize::MAX),
+        pinned_weight_bytes: usize::try_from(pinned_weight_bytes).unwrap_or(usize::MAX),
+        max_block_bytes: usize::try_from(max_block_bytes).unwrap_or(usize::MAX),
+        peak_activation_bytes: usize::try_from(rank_act_floor).unwrap_or(usize::MAX),
+        tiled_activation_bytes: usize::try_from(rank_act_floor).unwrap_or(usize::MAX),
+    };
+    let decision = varena::select_regime(input);
+    let atomic_floor = pinned_weight_bytes
+        .saturating_add(max_block_bytes)
+        .saturating_add(rank_act_floor);
+    (decision, atomic_floor)
+}
 
 /// Non-evictable minimum VRAM floor required on a participating Ulysses gang rank (`Codex §1`,
 /// `UL-6`) even when replicated DiT weights stream through VMM:
@@ -7174,6 +7226,7 @@ const MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// - Rank 0 (`is_primary_rank == true`): max of follower floor (denoise phase) and bounded tiled
 ///   VAE decode headroom + NCCL communicator base workspace (decode phase after DiT activations
 ///   and VMM weights release).
+#[cfg(test)]
 fn gang_non_evictable_floor_bytes(
     single_gpu_peak_bytes: u64,
     weight_bytes: u64,
@@ -17811,6 +17864,54 @@ mod tests {
         let impossible = gang_non_evictable_floor_bytes(58 * GIB, 20 * GIB, 2, true);
         assert_eq!(impossible, 19 * GIB + 512 * MIB + (19 * GIB) / 4); // 24.25 GiB
         assert!(impossible > 15 * GIB);
+    }
+
+    #[test]
+    fn gang_rank_regime_admission_uses_varena_select_regime_without_subtraction_fallback() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        // 24 GiB usable GPU running a 12 GiB model with 1 GiB pinned, 400 MiB max block, 2 GiB
+        // unsharded activations on P=2 -> FullResident fits!
+        let (dec_full, floor_full) = gang_rank_regime_admission(
+            24 * GIB,
+            12 * GIB,
+            1 * GIB,
+            400 * MIB,
+            2 * GIB,
+            2,
+            true,
+        );
+        assert_eq!(dec_full.regime, varena::ExecutionRegime::FullResident);
+        assert!(dec_full.fits);
+        assert!(floor_full < 4 * GIB);
+
+        // 6 GiB usable GPU running the same 12 GiB model on P=2 -> DoubleBuffered fits!
+        let (dec_stream, floor_stream) = gang_rank_regime_admission(
+            5 * GIB,
+            12 * GIB,
+            1 * GIB,
+            400 * MIB,
+            2 * GIB,
+            2,
+            false,
+        );
+        assert_eq!(dec_stream.regime, varena::ExecutionRegime::DoubleBuffered);
+        assert!(dec_stream.fits);
+        assert!(floor_stream <= 5 * GIB);
+
+        // Unknown / 0 usable VRAM -> TiledFallback with fits == false!
+        let (dec_zero, _) = gang_rank_regime_admission(
+            0,
+            12 * GIB,
+            1 * GIB,
+            400 * MIB,
+            2 * GIB,
+            2,
+            true,
+        );
+        assert_eq!(dec_zero.regime, varena::ExecutionRegime::TiledFallback);
+        assert!(!dec_zero.fits);
     }
 
     #[test]

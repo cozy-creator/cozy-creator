@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -25,6 +26,223 @@ use crate::regime::{
 };
 use crate::scratch::{ScratchArena, ScratchArenaCore};
 use crate::weights::{ActiveLoopPlan, AheadWorker, LoopPlan, RegionState, Source, WeightRegion};
+
+/// Caller-scoped exclusions passed into `reclaim()` so an allocation or growth operation can
+/// NEVER reclaim its own live scratch arena or re-enter its own owner's destructive reclaim hooks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimProtect {
+    /// Exclude this `ScratchArena::id()` from Rung 1 idle tail-trimming.
+    pub scratch_arena_id: Option<u64>,
+    /// Exclude `ReclaimHook`s tagged with this `OwnerHandle::id()`.
+    pub hook_owner_id: Option<u64>,
+}
+
+impl ReclaimProtect {
+    /// No explicit exclusions.
+    pub const NONE: Self = Self {
+        scratch_arena_id: None,
+        hook_owner_id: None,
+    };
+
+    /// Exclude one specific `ScratchArena` by id from Rung 1 reclaim.
+    #[inline]
+    pub const fn scratch_arena(id: u64) -> Self {
+        Self {
+            scratch_arena_id: Some(id),
+            hook_owner_id: None,
+        }
+    }
+
+    /// Exclude `ReclaimHook`s belonging to `owner_id`.
+    #[inline]
+    pub const fn with_hook_owner(mut self, owner_id: u64) -> Self {
+        self.hook_owner_id = Some(owner_id);
+        self
+    }
+}
+
+thread_local! {
+    /// Re-entrancy depth inside `ReclaimHook::reclaim` on the current OS thread.
+    static IN_RECLAIM_HOOK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Thread-local stack of active [`ReclaimProtect`] scopes (e.g. an active engine excluding
+    /// its own `WarmCache` hook during self-triggered allocations).
+    static ACTIVE_RECLAIM_PROTECTS: RefCell<Vec<ReclaimProtect>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(crate) fn is_in_reclaim_hook() -> bool {
+    IN_RECLAIM_HOOK_DEPTH.with(|d| d.get() > 0)
+}
+
+#[inline]
+fn is_scratch_arena_protected(arena_id: u64, explicit: ReclaimProtect) -> bool {
+    if explicit.scratch_arena_id == Some(arena_id) {
+        return true;
+    }
+    ACTIVE_RECLAIM_PROTECTS.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .any(|p| p.scratch_arena_id == Some(arena_id))
+    })
+}
+
+#[inline]
+fn is_hook_owner_protected(owner_id: Option<u64>, explicit: ReclaimProtect) -> bool {
+    let Some(oid) = owner_id else {
+        return false;
+    };
+    if explicit.hook_owner_id == Some(oid) {
+        return true;
+    }
+    ACTIVE_RECLAIM_PROTECTS.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .any(|p| p.hook_owner_id == Some(oid))
+    })
+}
+
+struct ReclaimHookScopeGuard;
+
+impl ReclaimHookScopeGuard {
+    fn enter() -> Self {
+        IN_RECLAIM_HOOK_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for ReclaimHookScopeGuard {
+    fn drop(&mut self) {
+        IN_RECLAIM_HOOK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// RAII thread-local guard excluding a caller's `ScratchArena` and/or `ReclaimHook` owner from
+/// any `reclaim()` triggered on this thread until dropped.
+#[must_use = "dropping ReclaimProtectGuard immediately removes the reclaim protection"]
+pub struct ReclaimProtectGuard {
+    _private: (),
+}
+
+impl ReclaimProtectGuard {
+    pub(crate) fn push(protect: ReclaimProtect) -> Self {
+        ACTIVE_RECLAIM_PROTECTS.with(|stack| stack.borrow_mut().push(protect));
+        Self { _private: () }
+    }
+}
+
+impl Drop for ReclaimProtectGuard {
+    fn drop(&mut self) {
+        ACTIVE_RECLAIM_PROTECTS.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// RAII physical VRAM reservation transaction (`Reserve(total_bytes) -> Allocate -> Map -> Commit`,
+/// `Drop/Failure -> Rollback`) preventing multi-slab or concurrent allocations from exceeding
+/// `--vram-cap` and guaranteeing 1-to-1 accounting tokens with zero underflow.
+pub(crate) struct VramReservation<'a> {
+    manager: &'a GpuMemoryManager,
+    remaining_bytes: usize,
+}
+
+impl<'a> VramReservation<'a> {
+    /// Allocate ONE physical slab of `bytes` under this reservation, running protected reclaim
+    /// once if the GPU driver reports physical OOM despite local cap headroom.
+    pub(crate) fn allocate_physical_slab(
+        &mut self,
+        bytes: usize,
+        protect: ReclaimProtect,
+    ) -> Result<u64> {
+        self.manager.check_not_poisoned()?;
+        if self.manager.is_capturing() {
+            return Err(Error::CaptureMap {
+                requested_bytes: bytes,
+            });
+        }
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena allocation inside ReclaimHook is forbidden",
+            ));
+        }
+        match self.manager.backend.create_physical(bytes) {
+            Ok(h) => Ok(h),
+            Err(err) if err.is_oom() => {
+                let _ = self.manager.reclaim_with_protect(bytes, protect)?;
+                self.manager.backend.create_physical(bytes)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Allocate ONE physical slab of `bytes` under this reservation without invoking `reclaim()`.
+    pub(crate) fn allocate_physical_slab_no_reclaim(&mut self, bytes: usize) -> Result<u64> {
+        self.manager.check_not_poisoned()?;
+        if self.manager.is_capturing() {
+            return Err(Error::CaptureMap {
+                requested_bytes: bytes,
+            });
+        }
+        self.manager.backend.create_physical(bytes)
+    }
+
+    /// Atomically transfer `bytes` from pending reservation into committed `weight_resident_bytes`.
+    pub(crate) fn commit_to_weight(&mut self, bytes: usize) {
+        debug_assert!(
+            self.remaining_bytes >= bytes,
+            "VramReservation::commit_to_weight({bytes}) exceeded remaining {}",
+            self.remaining_bytes
+        );
+        let transfer = bytes.min(self.remaining_bytes);
+        self.remaining_bytes -= transfer;
+        // Increment committed BEFORE decrementing pending so `committed + pending` never dips.
+        self.manager.account_weight_add(bytes);
+        if transfer > 0 {
+            self.manager.account_pending_sub(transfer);
+        }
+    }
+
+    /// Atomically transfer `bytes` from pending reservation into committed `scratch_mapped_bytes`.
+    pub(crate) fn commit_to_scratch(&mut self, bytes: usize) {
+        debug_assert!(
+            self.remaining_bytes >= bytes,
+            "VramReservation::commit_to_scratch({bytes}) exceeded remaining {}",
+            self.remaining_bytes
+        );
+        let transfer = bytes.min(self.remaining_bytes);
+        self.remaining_bytes -= transfer;
+        self.manager.account_scratch_add(bytes);
+        if transfer > 0 {
+            self.manager.account_pending_sub(transfer);
+        }
+    }
+
+    /// Atomically transfer `bytes` from pending reservation into committed `persistent_mapped_bytes`.
+    pub(crate) fn commit_to_persistent(&mut self, bytes: usize) {
+        debug_assert!(
+            self.remaining_bytes >= bytes,
+            "VramReservation::commit_to_persistent({bytes}) exceeded remaining {}",
+            self.remaining_bytes
+        );
+        let transfer = bytes.min(self.remaining_bytes);
+        self.remaining_bytes -= transfer;
+        self.manager.account_persistent_add(bytes);
+        if transfer > 0 {
+            self.manager.account_pending_sub(transfer);
+        }
+    }
+}
+
+impl Drop for VramReservation<'_> {
+    fn drop(&mut self) {
+        if self.remaining_bytes > 0 {
+            self.manager.account_pending_sub(self.remaining_bytes);
+            self.remaining_bytes = 0;
+        }
+    }
+}
 
 /// Which rung of [`GpuMemoryManager::reclaim`] satisfied (or terminated) a reclaim pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -152,6 +370,9 @@ pub struct GpuMemoryManager {
     backend: Arc<dyn VmmBackend>,
     physical_reserve_bytes: usize,
     state: Mutex<ManagerState>,
+    /// Short-lived lock linearizing atomic VRAM cap checks + `pending_reserved_bytes` updates
+    /// (NEVER held across driver calls, event syncs, or reclaim hooks).
+    reserve_lock: Mutex<()>,
     hooks: Arc<HookRegistry>,
     /// Keep the built-in `cuDeviceGraphMemTrim` ZeroCost hook alive for the manager's lifetime.
     _builtin_hooks: Mutex<Vec<HookGuard>>,
@@ -164,12 +385,15 @@ pub struct GpuMemoryManager {
     room_epoch: AtomicU64,
     weight_resident_bytes: AtomicUsize,
     scratch_mapped_bytes: AtomicUsize,
+    persistent_mapped_bytes: AtomicUsize,
+    pending_reserved_bytes: AtomicUsize,
     fills: AtomicU64,
     filled_bytes: AtomicU64,
     hits: AtomicU64,
     evictions: AtomicU64,
     reclaimed_bytes: AtomicU64,
     poisoned: AtomicBool,
+    poison_reason: Mutex<Option<String>>,
     adaptive_cache: Mutex<AdaptiveCache>,
 }
 
@@ -232,6 +456,7 @@ impl GpuMemoryManager {
                 vram_cap_bytes: None,
                 shared_gpu: false,
             }),
+            reserve_lock: Mutex::new(()),
             hooks,
             _builtin_hooks: Mutex::new(vec![graph_trim_guard]),
             chunk_slabs: Arc::new(ChunkSlabPool::new()),
@@ -243,12 +468,15 @@ impl GpuMemoryManager {
             room_epoch: AtomicU64::new(1),
             weight_resident_bytes: AtomicUsize::new(0),
             scratch_mapped_bytes: AtomicUsize::new(0),
+            persistent_mapped_bytes: AtomicUsize::new(0),
+            pending_reserved_bytes: AtomicUsize::new(0),
             fills: AtomicU64::new(0),
             filled_bytes: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             reclaimed_bytes: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
+            poison_reason: Mutex::new(None),
             adaptive_cache: Mutex::new(AdaptiveCache::default()),
         })
     }
@@ -303,6 +531,63 @@ impl GpuMemoryManager {
         self.capture_depth.load(Ordering::Acquire) > 0
     }
 
+    /// Returns `true` if a sticky CUDA fence/device fault or accounting lifecycle fault occurred.
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Record a sticky device/fence fault so future allocations fail closed without recycling
+    /// uncertain slabs.
+    pub(crate) fn mark_poisoned(&self, err: &Error) {
+        let mut reason = self.poison_reason.lock().unwrap_or_else(|e| e.into_inner());
+        if reason.is_none() {
+            *reason = Some(err.to_string());
+        }
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    /// Fail closed with [`Error::Poisoned`] if this device has recorded a sticky fault.
+    pub(crate) fn check_not_poisoned(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            let reason = self
+                .poison_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "sticky GPU memory manager fault".to_owned());
+            return Err(Error::Poisoned(reason));
+        }
+        Ok(())
+    }
+
+    /// Push a thread-local [`ReclaimProtect`] scope (e.g. excluding an active engine's own
+    /// `WarmCache` hook during self-triggered allocations).
+    pub fn protect_reclaim(&self, protect: ReclaimProtect) -> ReclaimProtectGuard {
+        ReclaimProtectGuard::push(protect)
+    }
+
+    fn checked_atomic_sub(&self, counter: &AtomicUsize, bytes: usize, label: &'static str) {
+        if bytes == 0 {
+            return;
+        }
+        let res = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_sub(bytes)
+        });
+        if res.is_err() {
+            // Underflow is a lifecycle accounting error: clamp to 0 and poison device!
+            let cur = counter.swap(0, Ordering::AcqRel);
+            let err = Error::Poisoned(format!(
+                "varena {label} accounting underflow: attempted -{bytes} B from {cur} B"
+            ));
+            self.mark_poisoned(&err);
+            debug_assert!(
+                false,
+                "varena {label} accounting underflow: attempted -{bytes} B from {cur} B"
+            );
+        }
+    }
+
     #[inline]
     pub(crate) fn account_weight_add(&self, bytes: usize) {
         self.weight_resident_bytes
@@ -311,8 +596,7 @@ impl GpuMemoryManager {
 
     #[inline]
     pub(crate) fn account_weight_sub(&self, bytes: usize) {
-        self.weight_resident_bytes
-            .fetch_sub(bytes, Ordering::AcqRel);
+        self.checked_atomic_sub(&self.weight_resident_bytes, bytes, "weight_resident_bytes");
     }
 
     #[inline]
@@ -322,7 +606,36 @@ impl GpuMemoryManager {
 
     #[inline]
     pub(crate) fn account_scratch_sub(&self, bytes: usize) {
-        self.scratch_mapped_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.checked_atomic_sub(&self.scratch_mapped_bytes, bytes, "scratch_mapped_bytes");
+    }
+
+    #[inline]
+    pub(crate) fn account_persistent_add(&self, bytes: usize) {
+        self.persistent_mapped_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn account_persistent_sub(&self, bytes: usize) {
+        self.checked_atomic_sub(
+            &self.persistent_mapped_bytes,
+            bytes,
+            "persistent_mapped_bytes",
+        );
+    }
+
+    #[inline]
+    pub(crate) fn account_pending_sub(&self, bytes: usize) {
+        self.checked_atomic_sub(
+            &self.pending_reserved_bytes,
+            bytes,
+            "pending_reserved_bytes",
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_reserved_bytes(&self) -> usize {
+        self.pending_reserved_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -372,18 +685,14 @@ impl GpuMemoryManager {
         )
     }
 
-    /// Total physical bytes currently mapped by this manager (weights + scratch + persistent).
+    /// Total physical bytes currently mapped or reserved in-flight by this manager
+    /// (`weights + scratch + persistent + pending_reservations`).
     pub fn tracked_resident_bytes(&self) -> usize {
-        let persistent = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .persistent
-            .mapped_bytes();
         self.weight_resident_bytes
             .load(Ordering::Acquire)
             .saturating_add(self.scratch_mapped_bytes.load(Ordering::Acquire))
-            .saturating_add(persistent)
+            .saturating_add(self.persistent_mapped_bytes.load(Ordering::Acquire))
+            .saturating_add(self.pending_reserved_bytes.load(Ordering::Acquire))
     }
 
     /// Cap-aware free VRAM bytes available for new allocations (respecting `--vram-cap`,
@@ -500,6 +809,7 @@ impl GpuMemoryManager {
         if bytes == 0 {
             return Ok(0);
         }
+        self.check_not_poisoned()?;
         // Fast path: reuse a free slot in an existing 2 MiB small slab (zero driver calls).
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -508,7 +818,15 @@ impl GpuMemoryManager {
             }
             // Try Rung-1 zero-sync event poll on small slabs if not capturing.
             if !self.is_capturing() {
-                let _ = st.persistent.poll_and_unmap_free(&self.backend);
+                let (pool_freed, fence_err) = st.persistent.poll_and_unmap_free(&self.backend);
+                if pool_freed > 0 {
+                    self.account_persistent_sub(pool_freed);
+                }
+                if let Some(err) = fence_err {
+                    drop(st);
+                    self.mark_poisoned(&err);
+                    return Err(err);
+                }
                 if let Some(ptr) = st.persistent.try_alloc_small_fast(bytes) {
                     return Ok(ptr);
                 }
@@ -524,16 +842,29 @@ impl GpuMemoryManager {
                 requested_bytes: phys_bytes,
             });
         }
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena allocation inside ReclaimHook is forbidden",
+            ));
+        }
 
+        // Reserve the ENTIRE multi-slab physical delta atomically upfront against `--vram-cap`
+        // + committed + pending bytes so multi-page or concurrent allocations can NEVER exceed
+        // the software VRAM cap (`var-046`).
+        let mut reservation = self.reserve_vram_with_reclaim(phys_bytes, ReclaimProtect::NONE)?;
         let gran = self.backend.granularity();
+
         if phys_bytes == gran && bytes <= 1024 * 1024 {
-            let handle = self.allocate_physical_slab_with_reclaim(gran)?;
+            let handle = reservation.allocate_physical_slab(gran, ReclaimProtect::NONE)?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match st
                 .persistent
                 .install_small_slab_and_alloc(&self.backend, bytes, handle)
             {
-                Ok(ptr) => Ok(ptr),
+                Ok(ptr) => {
+                    reservation.commit_to_persistent(gran);
+                    Ok(ptr)
+                }
                 Err(err) => {
                     drop(st);
                     let _ = self.backend.release_physical(handle);
@@ -544,7 +875,7 @@ impl GpuMemoryManager {
             let count = phys_bytes / gran;
             let mut handles = Vec::with_capacity(count);
             for _ in 0..count {
-                match self.allocate_physical_slab_with_reclaim(gran) {
+                match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
                     Ok(h) => handles.push(h),
                     Err(err) => {
                         for h in handles {
@@ -559,7 +890,10 @@ impl GpuMemoryManager {
                 .persistent
                 .install_large_alloc(&self.backend, bytes, handles.clone())
             {
-                Ok(ptr) => Ok(ptr),
+                Ok(ptr) => {
+                    reservation.commit_to_persistent(phys_bytes);
+                    Ok(ptr)
+                }
                 Err(err) => {
                     drop(st);
                     for h in handles {
@@ -578,9 +912,20 @@ impl GpuMemoryManager {
     }
 
     /// Stream-fenced free for a persistent allocation (`drop_on_stream`).
+    ///
+    /// If recording the completion fence fails, the allocation is quarantined (never recycled or
+    /// unmapped), this manager is marked poisoned, and the original CUDA error is propagated.
     pub fn free_persistent(&self, ptr: u64, stream: u64) -> Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.persistent.drop_on_stream(&self.backend, ptr, stream)
+        let res = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persistent.drop_on_stream(&self.backend, ptr, stream)
+        };
+        if let Err(ref err) = res
+            && !matches!(err, Error::Invalid(_))
+        {
+            self.mark_poisoned(err);
+        }
+        res
     }
 
     /// Snapshot of [`PersistentPool`] statistics.
@@ -593,47 +938,72 @@ impl GpuMemoryManager {
     }
 
     // -----------------------------------------------------------------------
-    // Physical slab allocation + ONE 4-rung `reclaim()` ladder
+    // Atomic VRAM reservation transaction + ONE 4-rung `reclaim()` ladder
     // -----------------------------------------------------------------------
 
-    /// Allocate ONE physical slab of `bytes` (`granularity`) without triggering reclaim.
-    pub(crate) fn allocate_physical_slab_no_reclaim(&self, bytes: usize) -> Result<u64> {
+    /// Atomically reserve `bytes` of physical VRAM capacity against committed + pending bytes
+    /// without invoking `reclaim()`.
+    pub(crate) fn try_reserve_vram_no_reclaim(&self, bytes: usize) -> Result<VramReservation<'_>> {
+        self.check_not_poisoned()?;
         if self.is_capturing() {
             return Err(Error::CaptureMap {
                 requested_bytes: bytes,
             });
         }
-        // Enforce local `--vram-cap` ceiling before hitting the driver.
-        if let Some(cap) = self.vram_cap_bytes() {
+        if bytes == 0 {
+            return Ok(VramReservation {
+                manager: self,
+                remaining_bytes: 0,
+            });
+        }
+        let cap = self.vram_cap_bytes();
+        let _guard = self.reserve_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap_bytes) = cap {
             let usable = measured_usable_vram_bytes(
                 self.backend.nvml_free_at_open(),
                 self.backend.measured_ctx_overhead(),
                 self.physical_reserve_bytes,
-                Some(cap),
+                Some(cap_bytes),
             );
-            if self.tracked_resident_bytes().saturating_add(bytes) > usable {
+            let used = self.tracked_resident_bytes();
+            if used.saturating_add(bytes) > usable {
                 return Err(Error::Exhausted {
                     requested_bytes: bytes,
-                    available_bytes: usable.saturating_sub(self.tracked_resident_bytes()),
+                    available_bytes: usable.saturating_sub(used),
                 });
             }
         }
-        self.backend.create_physical(bytes)
+        self.pending_reserved_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
+        Ok(VramReservation {
+            manager: self,
+            remaining_bytes: bytes,
+        })
     }
 
-    /// Allocate ONE physical slab of `bytes` (`granularity`), running the 4-rung `reclaim()`
-    /// ladder if local cap or driver VRAM is tight.
-    pub(crate) fn allocate_physical_slab_with_reclaim(&self, bytes: usize) -> Result<u64> {
+    /// Atomically reserve `bytes` of physical VRAM capacity, running the protected 4-rung
+    /// `reclaim()` ladder once if local `--vram-cap` headroom is exhausted.
+    pub(crate) fn reserve_vram_with_reclaim(
+        &self,
+        bytes: usize,
+        protect: ReclaimProtect,
+    ) -> Result<VramReservation<'_>> {
+        self.check_not_poisoned()?;
         if self.is_capturing() {
             return Err(Error::CaptureMap {
                 requested_bytes: bytes,
             });
         }
-        match self.allocate_physical_slab_no_reclaim(bytes) {
-            Ok(h) => Ok(h),
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena allocation inside ReclaimHook is forbidden",
+            ));
+        }
+        match self.try_reserve_vram_no_reclaim(bytes) {
+            Ok(res) => Ok(res),
             Err(err) if err.is_oom() => {
-                let _ = self.reclaim(bytes)?;
-                self.allocate_physical_slab_no_reclaim(bytes)
+                let _ = self.reclaim_with_protect(bytes, protect)?;
+                self.try_reserve_vram_no_reclaim(bytes)
             }
             Err(err) => Err(err),
         }
@@ -646,6 +1016,7 @@ impl GpuMemoryManager {
         requested_bytes: usize,
         mut f: impl FnMut() -> Result<T>,
     ) -> Result<T> {
+        self.check_not_poisoned()?;
         match f() {
             Ok(val) => Ok(val),
             Err(err) if err.is_oom() => {
@@ -663,10 +1034,16 @@ impl GpuMemoryManager {
     /// poll `PersistentPool` events + unmap free 2 MiB slabs + tail-trim idle `ScratchArena`s +
     /// invoke `HookPriority::ZeroCost` hooks off-lock.
     pub fn trim_fast(&self) -> Result<usize> {
+        self.check_not_poisoned()?;
         if self.is_capturing() {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
-        let freed = self.run_rung1(usize::MAX);
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena trim_fast inside ReclaimHook is forbidden",
+            ));
+        }
+        let freed = self.run_rung1(usize::MAX, ReclaimProtect::NONE)?;
         if freed > 0 {
             self.reclaimed_bytes
                 .fetch_add(freed as u64, Ordering::Relaxed);
@@ -678,15 +1055,32 @@ impl GpuMemoryManager {
     ///
     /// **Lock & Capture Invariants:**
     /// - Fails closed immediately with `Err(Error::CaptureMap)` whenever `capture_depth > 0`.
+    /// - Fails closed immediately if invoked recursively from inside a [`ReclaimHook`].
     /// - NEVER holds `self.state` Mutex across `cuEventSynchronize`, `Source::capture_before_evict`
     ///   D2H copies, or `ReclaimHook::reclaim`.
     /// - Stops as soon as `reclaimed_bytes >= target_bytes` so higher-cost rungs are skipped when
     ///   cheaper rungs suffice.
     pub fn reclaim(&self, target_bytes: usize) -> Result<ReclaimReport> {
+        self.reclaim_with_protect(target_bytes, ReclaimProtect::NONE)
+    }
+
+    /// Run the 4-rung `reclaim()` ladder while explicitly excluding `protect` (e.g. the
+    /// requesting `ScratchArena` or active engine's `ReclaimHook` owner).
+    pub fn reclaim_with_protect(
+        &self,
+        target_bytes: usize,
+        protect: ReclaimProtect,
+    ) -> Result<ReclaimReport> {
+        self.check_not_poisoned()?;
         if self.is_capturing() {
             return Err(Error::CaptureMap {
                 requested_bytes: target_bytes,
             });
+        }
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena reclaim inside ReclaimHook is forbidden",
+            ));
         }
         let mut report = ReclaimReport {
             requested_bytes: target_bytes,
@@ -700,11 +1094,11 @@ impl GpuMemoryManager {
         // Rung 1 (<1 ms, zero-sync):
         //   - poll PersistentPool events + unmap empty 2 MiB slabs
         //   - poll WeightRegion async fill retirement
-        //   - tail-trim idle ScratchArenas
+        //   - tail-trim idle, unprotected ScratchArenas (rechecking idleness & generation!)
         //   - HookPriority::ZeroCost hooks strictly OFF-LOCK
         // ------------------------------------------------------------------
         report.rung_reached = 1;
-        report.rung1_bytes = self.run_rung1(target_bytes);
+        report.rung1_bytes = self.run_rung1(target_bytes, protect)?;
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung1_bytes);
         if report.reclaimed_bytes >= target_bytes {
             self.reclaimed_bytes
@@ -716,12 +1110,12 @@ impl GpuMemoryManager {
         // Rung 2 (event sync + warm caches):
         //   - collect pending PersistentPool + WeightRegion events under lock
         //   - call backend.sync_event() strictly OFF-LOCK
-        //   - re-lock and unmap completed 2 MiB slabs
+        //   - re-lock and unmap verified-completed 2 MiB slabs (quarantining any failed fences!)
         //   - HookPriority::WarmCache hooks strictly OFF-LOCK
         // ------------------------------------------------------------------
         report.rung_reached = 2;
         let rem2 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        report.rung2_bytes = self.run_rung2(rem2);
+        report.rung2_bytes = self.run_rung2(rem2, protect)?;
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung2_bytes);
         if report.reclaimed_bytes >= target_bytes {
             self.reclaimed_bytes
@@ -737,7 +1131,7 @@ impl GpuMemoryManager {
         // ------------------------------------------------------------------
         report.rung_reached = 3;
         let rem3 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        let (r3_bytes, evicted) = self.run_rung3(rem3);
+        let (r3_bytes, evicted) = self.run_rung3(rem3)?;
         report.rung3_bytes = r3_bytes;
         report.evicted_regions = evicted;
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(r3_bytes);
@@ -752,7 +1146,7 @@ impl GpuMemoryManager {
         // ------------------------------------------------------------------
         report.rung_reached = 4;
         let rem4 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        report.rung4_bytes = self.run_hooks_off_lock(HookPriority::LastResort, rem4);
+        report.rung4_bytes = self.run_hooks_off_lock(HookPriority::LastResort, rem4, protect);
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung4_bytes);
 
         if report.reclaimed_bytes > 0 {
@@ -762,16 +1156,22 @@ impl GpuMemoryManager {
         Ok(report)
     }
 
-    fn run_rung1(&self, target_bytes: usize) -> usize {
-        let (mut freed, idle_arenas, live_regions) = {
+    fn run_rung1(&self, target_bytes: usize, protect: ReclaimProtect) -> Result<usize> {
+        let (mut freed, mut first_err, idle_arenas, live_regions) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pool_freed = st.persistent.poll_and_unmap_free(&self.backend);
+            let (pool_freed, pool_err) = st.persistent.poll_and_unmap_free(&self.backend);
+            if pool_freed > 0 {
+                self.account_persistent_sub(pool_freed);
+            }
 
             let mut arenas = Vec::new();
             st.scratch_arenas.retain(|_, w| match w.upgrade() {
                 Some(a) => {
-                    if a.is_idle_and_unfrozen() && a.mapped_bytes() > 0 {
-                        arenas.push(a);
+                    if !is_scratch_arena_protected(a.id, protect)
+                        && a.is_idle_and_unfrozen()
+                        && a.mapped_bytes() > 0
+                    {
+                        arenas.push((a.generation(), a));
                     }
                     true
                 }
@@ -786,32 +1186,47 @@ impl GpuMemoryManager {
                 }
                 None => false,
             });
-            (pool_freed, arenas, regions)
+            (pool_freed, pool_err, arenas, regions)
         };
+        if let Some(ref err) = first_err {
+            self.mark_poisoned(err);
+        }
 
         // Poll async fill retirements strictly off-lock.
         for r in &live_regions {
-            r.poll_pending_retire();
+            if let Err(err) = r.poll_pending_retire()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
-        // Tail-trim idle ScratchArenas strictly off-lock (each arena has its own inner lock).
-        for arena in idle_arenas {
+        // Tail-trim idle, unprotected ScratchArenas strictly off-lock (each arena rechecks
+        // idleness AND generation atomically under its own inner lock before unmapping!).
+        for (expected_gen, arena) in idle_arenas {
             if freed >= target_bytes {
                 break;
             }
-            if let Ok(n) = arena.trim_tail(0) {
+            if is_scratch_arena_protected(arena.id, protect) {
+                continue;
+            }
+            if let Ok(n) = arena.trim_tail_if_idle(0, expected_gen) {
                 freed = freed.saturating_add(n);
             }
         }
 
         if freed < target_bytes {
             let rem = target_bytes.saturating_sub(freed);
-            freed = freed.saturating_add(self.run_hooks_off_lock(HookPriority::ZeroCost, rem));
+            freed =
+                freed.saturating_add(self.run_hooks_off_lock(HookPriority::ZeroCost, rem, protect));
         }
-        freed
+        Ok(freed)
     }
 
-    fn run_rung2(&self, target_bytes: usize) -> usize {
+    fn run_rung2(&self, target_bytes: usize, protect: ReclaimProtect) -> Result<usize> {
         // Step A (under lock): snapshot pending PersistentPool events and live WeightRegions.
         let (pool_events, live_regions) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -821,40 +1236,70 @@ impl GpuMemoryManager {
             (pe, regs)
         };
 
-        // Step B (STRICTLY OFF-LOCK): sync every pending PersistentPool & WeightRegion CUevent.
-        let mut synced_pool = Vec::with_capacity(pool_events.len());
-        for (_, ev) in pool_events {
-            let _ = self.backend.sync_event(ev);
-            synced_pool.push(ev);
+        // Step B (STRICTLY OFF-LOCK): sync every pending PersistentPool & WeightRegion CUevent,
+        // NEVER treating sync errors as successful completion (`var-045`).
+        let mut synced_pool: Vec<(u64, u64)> = Vec::with_capacity(pool_events.len());
+        let mut failed_pool: Vec<(u64, u64)> = Vec::new();
+        let mut first_err: Option<Error> = None;
+
+        for (pending_id, ev) in pool_events {
+            match self.backend.sync_event(ev) {
+                Ok(()) => synced_pool.push((pending_id, ev)),
+                Err(err) => {
+                    failed_pool.push((pending_id, ev));
+                    self.mark_poisoned(&err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
         for reg in &live_regions {
-            let reg_events = reg.collect_pending_events();
-            if !reg_events.is_empty() {
-                for &ev in &reg_events {
-                    let _ = self.backend.sync_event(ev);
-                }
-                reg.clear_synced_events(&reg_events);
+            if let Err(err) = reg.sync_pending_fences_off_lock()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
 
-        // Step C (re-lock): finalize and unmap completed 2 MiB slabs / large ranges.
-        let mut freed = if !synced_pool.is_empty() {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.persistent
-                .finish_synced_and_unmap(&self.backend, &synced_pool)
+        // Step C (re-lock): finalize verified-completed slabs and quarantine any failed fences.
+        let mut freed = if !synced_pool.is_empty() || !failed_pool.is_empty() {
+            let (pool_freed, finish_err) = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.persistent
+                    .finish_synced_and_unmap(&self.backend, &synced_pool, &failed_pool)
+            };
+            if pool_freed > 0 {
+                self.account_persistent_sub(pool_freed);
+            }
+            if let Some(err) = finish_err {
+                self.mark_poisoned(&err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            pool_freed
         } else {
             0
         };
 
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
         // Step D (STRICTLY OFF-LOCK): invoke HookPriority::WarmCache hooks.
         if freed < target_bytes {
             let rem = target_bytes.saturating_sub(freed);
-            freed = freed.saturating_add(self.run_hooks_off_lock(HookPriority::WarmCache, rem));
+            freed = freed.saturating_add(self.run_hooks_off_lock(
+                HookPriority::WarmCache,
+                rem,
+                protect,
+            ));
         }
-        freed
+        Ok(freed)
     }
 
-    fn run_rung3(&self, target_bytes: usize) -> (usize, usize) {
+    fn run_rung3(&self, target_bytes: usize) -> Result<(usize, usize)> {
         let mut freed = 0usize;
         let mut evicted = 0usize;
         let mut skipped: BTreeSet<u64> = BTreeSet::new();
@@ -869,14 +1314,8 @@ impl GpuMemoryManager {
             };
             skipped.insert(region.id());
 
-            // Off-lock sync of any pending consumer/producer events on this victim.
-            let pending = region.collect_pending_events();
-            if !pending.is_empty() {
-                for &ev in &pending {
-                    let _ = self.backend.sync_event(ev);
-                }
-                region.clear_synced_events(&pending);
-            }
+            // Off-lock sync of any pending consumer/producer fences on this victim.
+            region.sync_pending_fences_off_lock()?;
 
             // Off-lock D2H capture into PinnedHostCache if evict_capture_needed is set!
             if region.evict_capture_needed() {
@@ -903,7 +1342,7 @@ impl GpuMemoryManager {
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
-        (freed, evicted)
+        Ok((freed, evicted))
     }
 
     fn pick_next_weight_victim(&self, skipped: &BTreeSet<u64>) -> Option<Arc<WeightRegion>> {
@@ -941,7 +1380,10 @@ impl GpuMemoryManager {
             let (eligible, lru) = {
                 let inner = reg.inner.lock().unwrap_or_else(|e| e.into_inner());
                 (
-                    inner.state == RegionState::Mapped && inner.pin_count == 0 && !inner.filling,
+                    inner.state == RegionState::Mapped
+                        && inner.pin_count == 0
+                        && !inner.filling
+                        && !inner.quarantined,
                     inner.last_used_seq,
                 )
             };
@@ -983,15 +1425,24 @@ impl GpuMemoryManager {
         }
     }
 
-    fn run_hooks_off_lock(&self, priority: HookPriority, target_bytes: usize) -> usize {
+    fn run_hooks_off_lock(
+        &self,
+        priority: HookPriority,
+        target_bytes: usize,
+        protect: ReclaimProtect,
+    ) -> usize {
         if target_bytes == 0 {
             return 0;
         }
         let hooks = self.hooks.snapshot(priority);
         let mut freed = 0usize;
+        let _hook_scope = ReclaimHookScopeGuard::enter();
         for hook in hooks {
             if freed >= target_bytes {
                 break;
+            }
+            if is_hook_owner_protected(hook.owner_id(), protect) {
+                continue;
             }
             let rem = target_bytes.saturating_sub(freed);
             let n = hook.reclaim(rem);
@@ -1003,6 +1454,7 @@ impl GpuMemoryManager {
     /// Targeted owner-scoped eviction of ONLY the regions listed in `region_ids`, leaving every
     /// sibling model's resident regions untouched!
     pub fn reclaim_regions(&self, region_ids: &[u64], sync_fences: bool) -> Result<usize> {
+        self.check_not_poisoned()?;
         if self.is_capturing() {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
@@ -1022,15 +1474,13 @@ impl GpuMemoryManager {
 
         let mut freed = 0usize;
         for region in targets {
-            let pending = region.collect_pending_events();
-            if !pending.is_empty() {
-                if !sync_fences {
+            if sync_fences {
+                region.sync_pending_fences_off_lock()?;
+            } else {
+                region.poll_pending_retire()?;
+                if region.has_pending_fences() {
                     continue;
                 }
-                for &ev in &pending {
-                    let _ = self.backend.sync_event(ev);
-                }
-                region.clear_synced_events(&pending);
             }
             if region.evict_capture_needed() {
                 let Some(temp_pin) = region.try_pin_for_evict_capture() else {
@@ -1348,6 +1798,12 @@ impl OwnerHandle {
             owner: self,
             stream,
         }
+    }
+
+    /// Push a thread-local [`ReclaimProtectGuard`] excluding this owner's `ReclaimHook`s from
+    /// any `reclaim()` triggered on the current thread while held.
+    pub fn protect_reclaim(&self) -> ReclaimProtectGuard {
+        ReclaimProtectGuard::push(ReclaimProtect::NONE.with_hook_owner(self.owner_id))
     }
 
     /// Demote ONLY this owner's idle `WeightRegion` physical pages, leaving sibling owners untouched.

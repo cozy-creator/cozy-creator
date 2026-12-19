@@ -92,6 +92,14 @@ struct PendingFree {
     events: Vec<u64>,
 }
 
+/// Allocation whose GPU stream fence failed `record_event`/`query_event`/`sync_event`.
+/// Retained permanently without recycling or unmapping so an in-flight GPU kernel can never
+/// observe a use-after-free or overwritten slot.
+struct QuarantinedAlloc {
+    _kind: PendingKind,
+    bytes: usize,
+}
+
 /// Statistics snapshot for [`PersistentPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PersistentPoolStats {
@@ -101,6 +109,10 @@ pub struct PersistentPoolStats {
     pub live_bytes: usize,
     /// Bytes waiting on pending stream fence events before unmapping.
     pub pending_fence_bytes: usize,
+    /// Bytes permanently quarantined due to CUDA fence errors (never recycled or unmapped).
+    pub quarantined_bytes: usize,
+    /// Number of allocations quarantined due to CUDA fence errors.
+    pub quarantined_count: usize,
     /// Number of active 2 MiB small slabs.
     pub small_slab_count: usize,
     /// Number of active dedicated large allocations.
@@ -122,6 +134,7 @@ pub(crate) struct PersistentPool {
     live_small: HashMap<u64, LiveSmallAlloc>,
     live_large: HashMap<u64, LiveLargeAlloc>,
     pending: Vec<PendingFree>,
+    quarantined: Vec<QuarantinedAlloc>,
     mapped_bytes: usize,
     live_bytes: usize,
 }
@@ -137,6 +150,7 @@ impl PersistentPool {
             live_small: HashMap::new(),
             live_large: HashMap::new(),
             pending: Vec::new(),
+            quarantined: Vec::new(),
             mapped_bytes: 0,
             live_bytes: 0,
         }
@@ -153,10 +167,17 @@ impl PersistentPool {
                 PendingKind::Large { physical_bytes, .. } => *physical_bytes,
             })
             .fold(0usize, usize::saturating_add);
+        let quarantined_bytes = self
+            .quarantined
+            .iter()
+            .map(|q| q.bytes)
+            .fold(0usize, usize::saturating_add);
         PersistentPoolStats {
             mapped_bytes: self.mapped_bytes,
             live_bytes: self.live_bytes,
             pending_fence_bytes,
+            quarantined_bytes,
+            quarantined_count: self.quarantined.len(),
             small_slab_count: self.slabs.len(),
             large_alloc_count: self.live_large.len(),
         }
@@ -312,8 +333,25 @@ impl PersistentPool {
         ))
     }
 
+    fn quarantine(&mut self, kind: PendingKind) {
+        let bytes = match &kind {
+            PendingKind::Small { slab_id, .. } => {
+                self.slabs.get(slab_id).map_or(0, |s| s.slot_size)
+            }
+            PendingKind::Large { physical_bytes, .. } => *physical_bytes,
+        };
+        // Note: For `Small`, `slab.outstanding_slots` intentionally stays > 0 and `slot_idx` is
+        // never pushed back into `free_slots` so neither the slot nor its backing 2 MiB slab can
+        // ever be recycled or unmapped. For `Large`, VA & physical handles stay mapped and counted
+        // in `self.mapped_bytes`.
+        self.quarantined.push(QuarantinedAlloc { _kind: kind, bytes });
+    }
+
     /// Stream-fenced free: records a `CUevent` on `stream` (and any extra recorded streams)
     /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 2).
+    ///
+    /// If `record_event` fails on any stream, the allocation is **quarantined** (NEVER recycled
+    /// or unmapped) and the original CUDA error is propagated!
     pub(crate) fn drop_on_stream(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
@@ -325,34 +363,42 @@ impl PersistentPool {
         }
         if let Some(alloc) = self.live_small.remove(&ptr) {
             self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            let events = Self::record_fences(backend, stream, &alloc.extra_streams);
-            let id = self.next_pending_id;
-            self.next_pending_id += 1;
-            self.pending.push(PendingFree {
-                id,
-                kind: PendingKind::Small {
-                    slab_id: alloc.slab_id,
-                    slot_idx: alloc.slot_idx,
-                },
-                events,
-            });
-            return Ok(());
+            let kind = PendingKind::Small {
+                slab_id: alloc.slab_id,
+                slot_idx: alloc.slot_idx,
+            };
+            match Self::record_fences(backend, stream, &alloc.extra_streams) {
+                Ok(events) => {
+                    let id = self.next_pending_id;
+                    self.next_pending_id += 1;
+                    self.pending.push(PendingFree { id, kind, events });
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.quarantine(kind);
+                    return Err(err);
+                }
+            }
         }
         if let Some(alloc) = self.live_large.remove(&ptr) {
             self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            let events = Self::record_fences(backend, stream, &alloc.extra_streams);
-            let id = self.next_pending_id;
-            self.next_pending_id += 1;
-            self.pending.push(PendingFree {
-                id,
-                kind: PendingKind::Large {
-                    va: alloc.va,
-                    physical_bytes: alloc.physical_bytes,
-                    handles: alloc.handles,
-                },
-                events,
-            });
-            return Ok(());
+            let kind = PendingKind::Large {
+                va: alloc.va,
+                physical_bytes: alloc.physical_bytes,
+                handles: alloc.handles,
+            };
+            match Self::record_fences(backend, stream, &alloc.extra_streams) {
+                Ok(events) => {
+                    let id = self.next_pending_id;
+                    self.next_pending_id += 1;
+                    self.pending.push(PendingFree { id, kind, events });
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.quarantine(kind);
+                    return Err(err);
+                }
+            }
         }
         Err(Error::Invalid("free on unknown persistent pointer"))
     }
@@ -361,32 +407,51 @@ impl PersistentPool {
         backend: &Arc<dyn VmmBackend>,
         primary_stream: u64,
         extra_streams: &[u64],
-    ) -> Vec<u64> {
+    ) -> Result<Vec<u64>> {
         let mut events = Vec::with_capacity(1 + extra_streams.len());
-        if let Ok(ev) = backend.record_event(primary_stream) {
-            events.push(ev);
+        match backend.record_event(primary_stream) {
+            Ok(ev) => events.push(ev),
+            Err(err) => return Err(err),
         }
         for &s in extra_streams {
-            if s != primary_stream
-                && let Ok(ev) = backend.record_event(s)
-            {
-                events.push(ev);
+            if s != primary_stream {
+                match backend.record_event(s) {
+                    Ok(ev) => events.push(ev),
+                    Err(err) => {
+                        for prev in events {
+                            let _ = backend.destroy_event(prev);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
-        events
+        Ok(events)
     }
 
     /// **Rung 1 (zero-sync)**: poll every pending event non-blockingly; recycle completed slots
     /// and immediately unmap + release any completely empty 2 MiB slabs or completed large
-    /// ranges. Returns physical bytes released.
-    pub(crate) fn poll_and_unmap_free(&mut self, backend: &Arc<dyn VmmBackend>) -> usize {
+    /// ranges. Returns `(physical_bytes_released, first_fence_error)`.
+    ///
+    /// On any `query_event` error, the affected allocation is **quarantined** (never recycled or
+    /// unmapped) and the original error is returned!
+    pub(crate) fn poll_and_unmap_free(
+        &mut self,
+        backend: &Arc<dyn VmmBackend>,
+    ) -> (usize, Option<Error>) {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
         let mut freed = 0usize;
+        let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
             let mut still_pending = Vec::new();
+            let mut fence_failed = false;
             for ev in entry.events.drain(..) {
+                if fence_failed {
+                    let _ = backend.destroy_event(ev);
+                    continue;
+                }
                 match backend.query_event(ev) {
                     Ok(true) => {
                         let _ = backend.destroy_event(ev);
@@ -394,12 +459,21 @@ impl PersistentPool {
                     Ok(false) => {
                         still_pending.push(ev);
                     }
-                    Err(_) => {
+                    Err(err) => {
                         let _ = backend.destroy_event(ev);
+                        for pending_ev in still_pending.drain(..) {
+                            let _ = backend.destroy_event(pending_ev);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        fence_failed = true;
                     }
                 }
             }
-            if still_pending.is_empty() {
+            if fence_failed {
+                self.quarantine(entry.kind);
+            } else if still_pending.is_empty() {
                 freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
             } else {
                 entry.events = still_pending;
@@ -408,7 +482,7 @@ impl PersistentPool {
         }
         self.pending = remaining;
         freed = freed.saturating_add(self.unmap_empty_small_slabs(backend));
-        freed
+        (freed, first_err)
     }
 
     /// **Rung 2 (step A, under lock)**: collect all pending `(pending_id, event_handle)` pairs so
@@ -423,27 +497,61 @@ impl PersistentPool {
         out
     }
 
-    /// **Rung 2 (step C, re-locked after off-lock sync)**: mark synced events complete, destroy
-    /// them, and unmap every completed 2 MiB slab / large allocation. Returns physical bytes freed.
+    /// **Rung 2 (step C, re-locked after off-lock sync)**: mark synced `(pending_id, event)` pairs
+    /// complete, destroy them, quarantine any entry whose fence failed `sync_event` or
+    /// `query_event`, and unmap every verified-completed 2 MiB slab / large allocation.
     pub(crate) fn finish_synced_and_unmap(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
-        synced_events: &[u64],
-    ) -> usize {
+        synced_events: &[(u64, u64)],
+        failed_events: &[(u64, u64)],
+    ) -> (usize, Option<Error>) {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
         let mut freed = 0usize;
+        let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
+            let entry_id = entry.id;
             let mut still_pending = Vec::new();
+            let mut fence_failed = false;
             for ev in entry.events.drain(..) {
-                if synced_events.contains(&ev) || matches!(backend.query_event(ev), Ok(true)) {
+                if fence_failed {
+                    let _ = backend.destroy_event(ev);
+                    continue;
+                }
+                if failed_events.contains(&(entry_id, ev)) {
+                    let _ = backend.destroy_event(ev);
+                    for pending_ev in still_pending.drain(..) {
+                        let _ = backend.destroy_event(pending_ev);
+                    }
+                    fence_failed = true;
+                } else if synced_events.contains(&(entry_id, ev)) {
                     let _ = backend.destroy_event(ev);
                 } else {
-                    still_pending.push(ev);
+                    match backend.query_event(ev) {
+                        Ok(true) => {
+                            let _ = backend.destroy_event(ev);
+                        }
+                        Ok(false) => {
+                            still_pending.push(ev);
+                        }
+                        Err(err) => {
+                            let _ = backend.destroy_event(ev);
+                            for pending_ev in still_pending.drain(..) {
+                                let _ = backend.destroy_event(pending_ev);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            fence_failed = true;
+                        }
+                    }
                 }
             }
-            if still_pending.is_empty() {
+            if fence_failed {
+                self.quarantine(entry.kind);
+            } else if still_pending.is_empty() {
                 freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
             } else {
                 entry.events = still_pending;
@@ -452,7 +560,7 @@ impl PersistentPool {
         }
         self.pending = remaining;
         freed = freed.saturating_add(self.unmap_empty_small_slabs(backend));
-        freed
+        (freed, first_err)
     }
 
     fn finalize_pending_kind(&mut self, backend: &Arc<dyn VmmBackend>, kind: PendingKind) -> usize {

@@ -142,6 +142,7 @@ struct Access {
 
 type Init = unsafe extern "system" fn(c_uint) -> Status;
 type DeviceGet = unsafe extern "system" fn(*mut c_int, c_int) -> Status;
+type DeviceGetUuid = unsafe extern "system" fn(*mut [u8; 16], c_int) -> Status;
 type Retain = unsafe extern "system" fn(*mut Context, c_int) -> Status;
 type ReleaseCtx = unsafe extern "system" fn(c_int) -> Status;
 type Push = unsafe extern "system" fn(Context) -> Status;
@@ -196,6 +197,96 @@ fn check_status(operation: &'static str, code: Status) -> Result<()> {
     }
 }
 
+/// Format a raw 16-byte `CUuuid` into NVIDIA's canonical NVML UUID string
+/// (`"GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"`).
+pub fn format_cuda_uuid(b: [u8; 16]) -> String {
+    format!(
+        "GPU-{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15],
+    )
+}
+
+/// Pure selector resolving a logical CUDA ordinal against an optional `CUDA_VISIBLE_DEVICES`
+/// environment value when `cuDeviceGetUuid` is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NvmlDeviceSelector {
+    Uuid(String),
+    Index(u32),
+    Invalid,
+}
+
+/// Resolve logical CUDA `ordinal` under `CUDA_VISIBLE_DEVICES` (comma-separated physical indices
+/// or `"GPU-..."` UUIDs). Returns `Invalid` for negative ordinals or out-of-range mappings.
+pub(crate) fn resolve_visible_device_selector(
+    ordinal: i32,
+    cuda_visible_devices: Option<&str>,
+) -> NvmlDeviceSelector {
+    if ordinal < 0 {
+        return NvmlDeviceSelector::Invalid;
+    }
+    let idx = ordinal as usize;
+    let Some(raw) = cuda_visible_devices else {
+        return NvmlDeviceSelector::Index(ordinal as u32);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return NvmlDeviceSelector::Index(ordinal as u32);
+    }
+    if trimmed.eq_ignore_ascii_case("NoDevFiles") || trimmed == "-1" {
+        return NvmlDeviceSelector::Invalid;
+    }
+    let Some(token) = trimmed.split(',').map(str::trim).nth(idx) else {
+        return NvmlDeviceSelector::Invalid;
+    };
+    if token.is_empty() {
+        return NvmlDeviceSelector::Invalid;
+    }
+    if token.starts_with("GPU-") || token.starts_with("MIG-") {
+        return NvmlDeviceSelector::Uuid(token.to_owned());
+    }
+    match token.parse::<u32>() {
+        Ok(phys_idx) => NvmlDeviceSelector::Index(phys_idx),
+        Err(_) => NvmlDeviceSelector::Invalid,
+    }
+}
+
+/// Query the physical hardware UUID for logical CUDA `ordinal` via `cuDeviceGet` +
+/// `cuDeviceGetUuid` (WITHOUT creating or retaining any CUDA primary context!).
+fn query_cuda_device_uuid(ordinal: i32) -> Option<String> {
+    if ordinal < 0 {
+        return None;
+    }
+    static UUID_CACHE: OnceLock<std::sync::Mutex<std::collections::BTreeMap<i32, Option<String>>>> =
+        OnceLock::new();
+    let cache = UUID_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&ordinal)
+        .cloned()
+    {
+        return cached;
+    }
+    let uuid = load_cuda_symbols().ok().and_then(|syms| {
+        let get_uuid = syms.device_get_uuid?;
+        let mut cu_dev: c_int = 0;
+        if unsafe { (syms.get_device)(&mut cu_dev, ordinal) } != CUDA_SUCCESS {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        if unsafe { get_uuid(&mut bytes, cu_dev) } != CUDA_SUCCESS {
+            return None;
+        }
+        Some(format_cuda_uuid(bytes))
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ordinal, uuid.clone());
+    uuid
+}
+
 /// Process-wide NVML handle (initialized lazily once without creating any CUDA context).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn nvml_handle() -> Option<&'static nvml_wrapper::Nvml> {
@@ -204,26 +295,90 @@ fn nvml_handle() -> Option<&'static nvml_wrapper::Nvml> {
         .as_ref()
 }
 
-/// Query NVML free VRAM bytes for `ordinal` without creating or touching a CUDA context.
-pub fn query_nvml_free_bytes(ordinal: i32) -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        if ordinal < 0 {
-            return None;
-        }
-        let nvml = nvml_handle()?;
-        let dev = nvml.device_by_index(ordinal as u32).ok()?;
-        let mem = dev.memory_info().ok()?;
-        Some(mem.free)
+/// Resolve the NVML physical device corresponding to logical CUDA `ordinal` by hardware UUID
+/// (`cuDeviceGetUuid` -> `nvmlDeviceGetHandleByUUID`), falling back to `CUDA_VISIBLE_DEVICES`
+/// remapping only if `cuDeviceGetUuid` is unavailable. NEVER blindly assumes NVML index == CUDA
+/// ordinal when `CUDA_VISIBLE_DEVICES` is set!
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn nvml_device_for_ordinal<'a>(
+    nvml: &'a nvml_wrapper::Nvml,
+    ordinal: i32,
+) -> Option<nvml_wrapper::Device<'a>> {
+    if ordinal < 0 {
+        return None;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    if let Some(uuid) = query_cuda_device_uuid(ordinal)
+        && let Ok(dev) = nvml.device_by_uuid(uuid.as_str())
     {
-        let _ = ordinal;
-        None
+        return Some(dev);
+    }
+    let env_val = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    match resolve_visible_device_selector(ordinal, env_val.as_deref()) {
+        NvmlDeviceSelector::Uuid(uuid) => nvml.device_by_uuid(uuid.as_str()).ok(),
+        NvmlDeviceSelector::Index(phys_idx) => nvml.device_by_index(phys_idx).ok(),
+        NvmlDeviceSelector::Invalid => None,
     }
 }
 
-/// Query NVML total physical VRAM bytes for `ordinal` without touching a CUDA context.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn nvml_device_by_uuid_or_ordinal<'a>(
+    nvml: &'a nvml_wrapper::Nvml,
+    uuid: Option<&str>,
+    ordinal: i32,
+) -> Option<nvml_wrapper::Device<'a>> {
+    if let Some(u) = uuid
+        && let Ok(dev) = nvml.device_by_uuid(u)
+    {
+        return Some(dev);
+    }
+    nvml_device_for_ordinal(nvml, ordinal)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn query_nvml_free_bytes_for(uuid: Option<&str>, ordinal: i32) -> Option<u64> {
+    let nvml = nvml_handle()?;
+    let dev = nvml_device_by_uuid_or_ordinal(nvml, uuid, ordinal)?;
+    let mem = dev.memory_info().ok()?;
+    Some(mem.free)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn query_nvml_free_bytes_for(_uuid: Option<&str>, _ordinal: i32) -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn query_nvml_process_used_bytes_for(uuid: Option<&str>, ordinal: i32, pid: u32) -> Option<u64> {
+    if ordinal < 0 || pid == 0 {
+        return None;
+    }
+    let nvml = nvml_handle()?;
+    let dev = nvml_device_by_uuid_or_ordinal(nvml, uuid, ordinal)?;
+    let procs = dev.running_compute_processes().ok()?;
+    for p in procs {
+        if p.pid == pid {
+            return match p.used_gpu_memory {
+                nvml_wrapper::enums::device::UsedGpuMemory::Used(b) => Some(b),
+                nvml_wrapper::enums::device::UsedGpuMemory::Unavailable => None,
+            };
+        }
+    }
+    Some(0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn query_nvml_process_used_bytes_for(_uuid: Option<&str>, _ordinal: i32, _pid: u32) -> Option<u64> {
+    None
+}
+
+/// Query NVML free VRAM bytes for logical CUDA `ordinal` by physical GPU UUID without creating
+/// or touching a CUDA primary context.
+pub fn query_nvml_free_bytes(ordinal: i32) -> Option<u64> {
+    query_nvml_free_bytes_for(None, ordinal)
+}
+
+/// Query NVML total physical VRAM bytes for logical CUDA `ordinal` by physical GPU UUID without
+/// touching a CUDA primary context.
 pub fn query_nvml_total_bytes(ordinal: i32) -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
@@ -231,7 +386,7 @@ pub fn query_nvml_total_bytes(ordinal: i32) -> Option<u64> {
             return None;
         }
         let nvml = nvml_handle()?;
-        let dev = nvml.device_by_index(ordinal as u32).ok()?;
+        let dev = nvml_device_for_ordinal(nvml, ordinal)?;
         let mem = dev.memory_info().ok()?;
         Some(mem.total)
     }
@@ -242,36 +397,15 @@ pub fn query_nvml_total_bytes(ordinal: i32) -> Option<u64> {
     }
 }
 
-/// Query NVML per-process VRAM usage on `ordinal` for `pid`.
+/// Query NVML per-process VRAM usage on logical CUDA `ordinal` (resolved by hardware UUID) for `pid`.
 pub fn query_nvml_process_used_bytes(ordinal: i32, pid: u32) -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        if ordinal < 0 || pid == 0 {
-            return None;
-        }
-        let nvml = nvml_handle()?;
-        let dev = nvml.device_by_index(ordinal as u32).ok()?;
-        let procs = dev.running_compute_processes().ok()?;
-        for p in procs {
-            if p.pid == pid {
-                return match p.used_gpu_memory {
-                    nvml_wrapper::enums::device::UsedGpuMemory::Used(b) => Some(b),
-                    nvml_wrapper::enums::device::UsedGpuMemory::Unavailable => None,
-                };
-            }
-        }
-        Some(0)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (ordinal, pid);
-        None
-    }
+    query_nvml_process_used_bytes_for(None, ordinal, pid)
 }
 
 struct CudaSymbols {
     init: Init,
     get_device: DeviceGet,
+    device_get_uuid: Option<DeviceGetUuid>,
     retain: Retain,
     release_ctx: ReleaseCtx,
     push: Push,
@@ -318,6 +452,13 @@ fn load_cuda_symbols() -> Result<&'static CudaSymbols> {
         }
         let init = sym!("cuInit", Init);
         check_status("cuInit", unsafe { init(0) })?;
+        let device_get_uuid = unsafe {
+            library
+                .get::<DeviceGetUuid>(b"cuDeviceGetUuid_v2\0")
+                .or_else(|_| library.get::<DeviceGetUuid>(b"cuDeviceGetUuid\0"))
+                .ok()
+                .map(|s| *s)
+        };
         let device_graph_mem_trim = unsafe {
             library
                 .get::<DeviceGraphMemTrim>(b"cuDeviceGraphMemTrim\0")
@@ -327,6 +468,7 @@ fn load_cuda_symbols() -> Result<&'static CudaSymbols> {
         let syms = CudaSymbols {
             init,
             get_device: sym!("cuDeviceGet", DeviceGet),
+            device_get_uuid,
             retain: sym!("cuDevicePrimaryCtxRetain", Retain),
             release_ctx: sym!("cuDevicePrimaryCtxRelease_v2", ReleaseCtx),
             push: sym!("cuCtxPushCurrent_v2", Push),
@@ -365,6 +507,7 @@ fn load_cuda_symbols() -> Result<&'static CudaSymbols> {
 pub struct CudaBackend {
     ordinal: i32,
     cu_device: c_int,
+    uuid: Option<String>,
     context: usize,
     granularity: usize,
     nvml_free_at_open: usize,
@@ -395,21 +538,32 @@ impl CudaBackend {
         let syms = load_cuda_symbols()?;
         let _ = syms.init;
 
-        // Measure NVML free VRAM BEFORE retaining the primary context.
-        let nvml_before = query_nvml_free_bytes(ordinal);
-
+        // Resolve CUDA device handle and physical GPU UUID BEFORE retaining the primary context
+        // (zero context VRAM) so NVML queries bind to the exact physical GPU even under
+        // `CUDA_VISIBLE_DEVICES` remapping.
         let mut cu_device: c_int = 0;
         check_status("cuDeviceGet", unsafe {
             (syms.get_device)(&mut cu_device, ordinal)
         })?;
+        let uuid = syms.device_get_uuid.and_then(|get_uuid| {
+            let mut bytes = [0u8; 16];
+            if unsafe { get_uuid(&mut bytes, cu_device) } == CUDA_SUCCESS {
+                Some(format_cuda_uuid(bytes))
+            } else {
+                None
+            }
+        });
+
+        // Measure NVML free VRAM BEFORE retaining the primary context.
+        let nvml_before = query_nvml_free_bytes_for(uuid.as_deref(), ordinal);
 
         let mut ctx: Context = std::ptr::null_mut();
         check_status("cuDevicePrimaryCtxRetain", unsafe {
             (syms.retain)(&mut ctx, cu_device)
         })?;
 
-        // Measure NVML free VRAM AFTER retaining the primary context.
-        let nvml_after = query_nvml_free_bytes(ordinal);
+        // Measure NVML free VRAM AFTER retaining the primary context on the same physical UUID.
+        let nvml_after = query_nvml_free_bytes_for(uuid.as_deref(), ordinal);
 
         let props = Self::alloc_props(cu_device);
         let mut min_gran: usize = 0;
@@ -428,6 +582,7 @@ impl CudaBackend {
         let backend = Self {
             ordinal,
             cu_device,
+            uuid,
             context: ctx as usize,
             granularity,
             nvml_free_at_open: 0,
@@ -667,11 +822,11 @@ impl VmmBackend for CudaBackend {
     }
 
     fn nvml_free_bytes(&self) -> Option<u64> {
-        query_nvml_free_bytes(self.ordinal)
+        query_nvml_free_bytes_for(self.uuid.as_deref(), self.ordinal)
     }
 
     fn nvml_process_used_bytes(&self, pid: u32) -> Option<u64> {
-        query_nvml_process_used_bytes(self.ordinal, pid)
+        query_nvml_process_used_bytes_for(self.uuid.as_deref(), self.ordinal, pid)
     }
 
     fn device_graph_mem_trim(&self) -> Result<()> {
@@ -691,7 +846,7 @@ impl VmmBackend for CudaBackend {
 pub(crate) mod mock {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::AtomicBool;
 
     struct MockState {
@@ -706,6 +861,14 @@ pub(crate) mod mock {
         graph_mem_trim_calls: usize,
         sync_event_calls: usize,
         dtoh_calls: usize,
+        unmap_counts: HashMap<u64, usize>,
+        stream_wait_events: Vec<(u64, u64)>,
+        fail_next_record_event: Option<Error>,
+        fail_next_query_event: Option<Error>,
+        fail_next_sync_event: Option<Error>,
+        fail_next_map_on_call: Option<usize>,
+        map_calls: usize,
+        on_create_physical: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     pub(crate) struct MockBackend {
@@ -738,6 +901,14 @@ pub(crate) mod mock {
                     graph_mem_trim_calls: 0,
                     sync_event_calls: 0,
                     dtoh_calls: 0,
+                    unmap_counts: HashMap::new(),
+                    stream_wait_events: Vec::new(),
+                    fail_next_record_event: None,
+                    fail_next_query_event: None,
+                    fail_next_sync_event: None,
+                    fail_next_map_on_call: None,
+                    map_calls: 0,
+                    on_create_physical: None,
                 }),
                 on_sync_event: Mutex::new(None),
             }
@@ -759,6 +930,7 @@ pub(crate) mod mock {
             self.state.lock().unwrap().physical_handles.len()
         }
 
+        #[allow(dead_code)]
         pub(crate) fn sync_event_calls(&self) -> usize {
             self.state.lock().unwrap().sync_event_calls
         }
@@ -767,8 +939,50 @@ pub(crate) mod mock {
             self.state.lock().unwrap().graph_mem_trim_calls
         }
 
+        #[allow(dead_code)]
         pub(crate) fn dtoh_calls(&self) -> usize {
             self.state.lock().unwrap().dtoh_calls
+        }
+
+        pub(crate) fn unmap_count(&self, va: u64) -> usize {
+            *self.state.lock().unwrap().unmap_counts.get(&va).unwrap_or(&0)
+        }
+
+        pub(crate) fn is_mapped(&self, va: u64) -> bool {
+            self.state.lock().unwrap().mapped_ranges.contains_key(&va)
+        }
+
+        pub(crate) fn stream_wait_events(&self) -> Vec<(u64, u64)> {
+            self.state.lock().unwrap().stream_wait_events.clone()
+        }
+
+        pub(crate) fn set_event_complete(&self, event: u64, complete: bool) {
+            let mut st = self.state.lock().unwrap();
+            if st.events.contains_key(&event) {
+                st.events.insert(event, complete);
+            }
+        }
+
+        pub(crate) fn set_fail_next_record_event(&self, err: Option<Error>) {
+            self.state.lock().unwrap().fail_next_record_event = err;
+        }
+
+        pub(crate) fn set_fail_next_query_event(&self, err: Option<Error>) {
+            self.state.lock().unwrap().fail_next_query_event = err;
+        }
+
+        pub(crate) fn set_fail_next_sync_event(&self, err: Option<Error>) {
+            self.state.lock().unwrap().fail_next_sync_event = err;
+        }
+
+        pub(crate) fn set_fail_map_on_call(&self, call_idx_1based: Option<usize>) {
+            let mut st = self.state.lock().unwrap();
+            st.map_calls = 0;
+            st.fail_next_map_on_call = call_idx_1based;
+        }
+
+        pub(crate) fn set_on_create_physical(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+            self.state.lock().unwrap().on_create_physical = cb;
         }
     }
 
@@ -806,6 +1020,10 @@ pub(crate) mod mock {
         }
 
         fn create_physical(&self, bytes: usize) -> Result<u64> {
+            let hook = self.state.lock().unwrap().on_create_physical.clone();
+            if let Some(cb) = hook {
+                cb();
+            }
             let mut st = self.state.lock().unwrap();
             let usable = self.total_capacity.saturating_sub(self.ctx_overhead);
             if st.allocated_bytes.saturating_add(bytes) > usable {
@@ -822,6 +1040,14 @@ pub(crate) mod mock {
 
         fn map(&self, va: u64, bytes: usize, handle: u64) -> Result<()> {
             let mut st = self.state.lock().unwrap();
+            st.map_calls += 1;
+            if st.fail_next_map_on_call == Some(st.map_calls) {
+                st.fail_next_map_on_call = None;
+                return Err(Error::Cuda {
+                    operation: "mock_cuMemMap",
+                    code: 999,
+                });
+            }
             if !st.physical_handles.contains_key(&handle) {
                 return Err(Error::Invalid("mock map of unknown handle"));
             }
@@ -832,6 +1058,7 @@ pub(crate) mod mock {
         fn unmap(&self, va: u64, _bytes: usize) -> Result<()> {
             let mut st = self.state.lock().unwrap();
             st.mapped_ranges.remove(&va);
+            *st.unmap_counts.entry(va).or_insert(0) += 1;
             Ok(())
         }
 
@@ -845,6 +1072,9 @@ pub(crate) mod mock {
 
         fn record_event(&self, _stream: u64) -> Result<u64> {
             let mut st = self.state.lock().unwrap();
+            if let Some(err) = st.fail_next_record_event.take() {
+                return Err(err);
+            }
             let ev = st.next_event;
             st.next_event += 1;
             let complete = !self.events_start_pending.load(Ordering::Acquire);
@@ -853,7 +1083,10 @@ pub(crate) mod mock {
         }
 
         fn query_event(&self, event: u64) -> Result<bool> {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if let Some(err) = st.fail_next_query_event.take() {
+                return Err(err);
+            }
             Ok(*st.events.get(&event).unwrap_or(&true))
         }
 
@@ -863,6 +1096,9 @@ pub(crate) mod mock {
             }
             let mut st = self.state.lock().unwrap();
             st.sync_event_calls += 1;
+            if let Some(err) = st.fail_next_sync_event.take() {
+                return Err(err);
+            }
             st.events.insert(event, true);
             Ok(())
         }
@@ -873,7 +1109,12 @@ pub(crate) mod mock {
             Ok(())
         }
 
-        fn stream_wait_event(&self, _stream: u64, _event: u64) -> Result<()> {
+        fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .stream_wait_events
+                .push((stream, event));
             Ok(())
         }
 

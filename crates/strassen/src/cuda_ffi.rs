@@ -1601,24 +1601,36 @@ impl VmmScratchSlab {
     /// the exact base VA.
     ///
     /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`].
-    pub fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
+    pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
         self.inner
             .ensure_mapped(min_bytes)
             .map_err(varena_bridge::map_varena_err)
+    }
+
+    /// Acquire an active-use lease preventing Rung 1 `reclaim()` or `unmap_physical()` from
+    /// releasing physical VRAM backing while GPU kernels on this slab are in flight (`var-044`).
+    pub fn acquire_use(&self) -> varena::ScratchUseGuard {
+        self.inner.acquire_use()
+    }
+
+    /// Returns `true` if one or more active-use leases are currently held on this slab.
+    #[inline]
+    pub fn is_in_use(&self) -> bool {
+        self.inner.is_in_use()
     }
 
     /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
     /// [`Self::high_water_mapped_bytes`]. Returns the physical bytes freed.
     ///
     /// Callers must synchronize all GPU streams that may touch this slab before calling.
-    pub fn unmap_physical(&mut self) -> Result<usize> {
+    pub fn unmap_physical(&self) -> Result<usize> {
         self.inner
             .unmap_physical()
             .map_err(varena_bridge::map_varena_err)
     }
 
     /// Remap physical pages back up to [`Self::high_water_mapped_bytes`] at the identical VA.
-    pub fn remap_high_water(&mut self) -> Result<bool> {
+    pub fn remap_high_water(&self) -> Result<bool> {
         self.inner
             .remap_high_water()
             .map_err(varena_bridge::map_varena_err)
@@ -1768,6 +1780,24 @@ impl CudaScratchSlab {
     #[inline]
     pub fn is_vmm(&self) -> bool {
         matches!(self, Self::Vmm(_))
+    }
+
+    /// Acquire an active-use lease on the underlying VMM scratch arena (`None` for raw fallback).
+    #[inline]
+    pub fn acquire_use(&self) -> Option<varena::ScratchUseGuard> {
+        match self {
+            Self::Vmm(v) => Some(v.acquire_use()),
+            Self::Raw(_) => None,
+        }
+    }
+
+    /// Returns `true` if the underlying VMM scratch arena currently holds an active-use lease.
+    #[inline]
+    pub fn is_in_use(&self) -> bool {
+        match self {
+            Self::Vmm(v) => v.is_in_use(),
+            Self::Raw(_) => false,
+        }
     }
 
     pub fn upload_at_sync(
@@ -14402,10 +14432,18 @@ pub mod varena_bridge {
 
     /// Release `pin` with a stream fence on `consumer_stream` so `varena` only waits on that
     /// stream if it later reclaims this region (zero context-join stall).
+    ///
+    /// If recording the CUDA fence fails, `varena` quarantines the region and poisons the device.
     pub fn release_pin_fenced(pin: varena::Pin, consumer_stream: StreamHandle) {
         let streams = [consumer_stream.as_u64()];
         // SAFETY: All GPU kernels referencing `pin` were submitted to `consumer_stream`.
-        let _region = unsafe { pin.into_fenced_region(&streams) };
+        if let Err(err) = unsafe { pin.try_into_fenced_region(&streams) } {
+            tracing::error!(
+                error = %err,
+                stream = consumer_stream.as_u64(),
+                "varena release_pin_fenced failed to record consumer CUDA event; region quarantined"
+            );
+        }
     }
 
     /// Commit a `varena::Fill` whose synchronous copies have already completed on the GPU.
