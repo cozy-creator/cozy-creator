@@ -463,7 +463,11 @@ impl KvCachePlan {
                     ..
                 } => {
                     let physical_capacity = match sliding_window {
-                        Some(w) if *w < kv_capacity => align_up((*w).max(1), KV_CAPACITY_ALIGN),
+                        // A later draft must not overwrite rows visible to an earlier query.
+                        Some(w) if *w < kv_capacity => align_up(
+                            ((*w).max(1) + max_batch_m - 1).min(kv_capacity),
+                            KV_CAPACITY_ALIGN,
+                        ),
                         _ => kv_capacity,
                     };
                     let row_bytes = kv_dtype.row_bytes(*head_dim)?;
@@ -1047,6 +1051,15 @@ impl DeviceKvCache {
             )));
         }
         let seq_len = kv_state.kv_seq_len;
+        if seq_len > self.plan.kv_capacity || [ &kv_state.k_cache, &kv_state.v_cache ]
+            .into_iter().any(|layers| layers.len() != self.slots.len()
+                || layers.iter().zip(&self.slots).any(|(rows, slot)| {
+                    rows.len() < seq_len || slot.spec.visible_range(seq_len)
+                        .any(|i| rows[i].len() != slot.spec.num_kv_heads * slot.spec.head_dim)
+                }))
+        {
+            return Err(Error::Config("incomplete or incompatible host KV snapshot".into()));
+        }
         for slot_idx in 0..self.slots.len() {
             let owner_layer = self.slots[slot_idx].spec.owner_layer;
             let visible = self.slots[slot_idx].spec.visible_range(seq_len);

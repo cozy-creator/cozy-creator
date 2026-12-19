@@ -949,6 +949,23 @@ pub struct VerifyOutcome {
     pub rejected_draft_count: usize,
 }
 
+// Grammar matchers are opaque. Only clones of the same frozen matcher can be
+// considered identical. A shared cursor length alone does not imply equivalence.
+#[derive(Debug, Clone)]
+struct FrozenGrammar(std::rc::Rc<GrammarState>);
+impl PartialEq for FrozenGrammar {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DevicePrefix {
+    pub model: u64,
+    pub plan: crate::kv_cache::KvCachePlan,
+    pub bytes: Vec<Vec<u8>>,
+}
+
 /// Immutable atomic snapshot captured ONLY after `flush_recurrent()` at a committed position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrefixSnapshot {
@@ -963,6 +980,9 @@ pub struct PrefixSnapshot {
     pub penalty_histogram: PenaltyHistogram,
     pub committed_tokens: Vec<u32>,
     pub grammar_committed_len: Option<usize>,
+    grammar: Option<FrozenGrammar>,
+    pub(crate) session_model: Option<u64>,
+    pub(crate) device: Option<std::sync::Arc<DevicePrefix>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1030,6 +1050,7 @@ pub struct DecodeStateMachine {
     pub grammar: Option<GrammarState>,
     pub penalty_histogram: PenaltyHistogram,
     pub output_stream: Vec<u32>,
+    pub(crate) device_owned: bool,
     phase: TransactionPhase,
 }
 
@@ -1088,6 +1109,7 @@ impl DecodeStateMachine {
             grammar,
             penalty_histogram: PenaltyHistogram::new(),
             output_stream: Vec::new(),
+            device_owned: false,
             phase: TransactionPhase::Committed,
         })
     }
@@ -1187,6 +1209,7 @@ impl DecodeStateMachine {
         if let Some(ref mut g) = self.grammar {
             g.commit_tokens(&[token])?;
         }
+        self.device_owned = true;
         self.kv.kv_seq_len += 1;
         for gdn in &mut self.gdn_layers {
             gdn.pos_r += 1;
@@ -1525,6 +1548,16 @@ impl DecodeStateMachine {
     /// 2. **STRICTLY FLUSHES** all recurrent/conv/PLE/QSA state FIRST so `pos_r == pos_c` and
     ///    `n_keep == 0` inside the published snapshot.
     pub fn capture_prefix_snapshot(&mut self, key: ChatPrefixKey) -> StateResult<PrefixSnapshot> {
+        self.capture_with_device(key, None)
+    }
+
+    pub(crate) fn capture_with_device(
+        &mut self, key: ChatPrefixKey, device: Option<std::sync::Arc<DevicePrefix>>,
+    ) -> StateResult<PrefixSnapshot> {
+        if self.device_owned != device.is_some() {
+            return Err(StateMachineError::InvalidDimensions(
+                "device prefix requires QwenDecodeSession snapshot".into()));
+        }
         match &self.phase {
             TransactionPhase::Committed => {}
             TransactionPhase::Drafting(_) => {
@@ -1562,11 +1595,33 @@ impl DecodeStateMachine {
             penalty_histogram: self.penalty_histogram.clone(),
             committed_tokens: self.output_stream.clone(),
             grammar_committed_len: self.grammar.as_ref().map(GrammarState::committed_len),
+            session_model: None,
+            grammar: self.grammar.clone().map(|g| FrozenGrammar(std::rc::Rc::new(g))),
+            device,
         })
     }
 
     /// Atomically restore ALL decode state from a previously captured [`PrefixSnapshot`].
     pub fn restore_prefix_snapshot(&mut self, snapshot: &PrefixSnapshot) -> StateResult<()> {
+        if snapshot.device.is_some() {
+            return Err(StateMachineError::InvalidDimensions(
+                "device prefix requires QwenDecodeSession restore".into()));
+        }
+        self.restore_committed(snapshot)
+    }
+
+    pub(crate) fn restore_committed(&mut self, snapshot: &PrefixSnapshot) -> StateResult<()> {
+        if snapshot.grammar.is_some() && matches!(self.step_mode, DecodeStepMode::DeviceCommitMtp { .. }) {
+            return Err(StateMachineError::GrammarRequiresHostSync { mode: self.step_mode });
+        }
+        if snapshot.pos_c > self.capacity || snapshot.committed_tokens.len() != snapshot.pos_c
+            || snapshot.kv.kv_seq_len != snapshot.pos_c || snapshot.kv.num_layers != self.kv.num_layers
+            || snapshot.kv.kv_dim != self.kv.kv_dim || snapshot.gdn_layers.len() != self.gdn_layers.len()
+        {
+            return Err(StateMachineError::InvalidDimensions("incompatible prefix geometry".into()));
+        }
+        self.grammar = snapshot.grammar.as_ref().map(|g| (*g.0).clone());
+        self.device_owned = snapshot.device.is_some();
         self.pos_c = snapshot.pos_c;
         self.kv = snapshot.kv.clone();
         self.gdn_layers = snapshot.gdn_layers.clone();

@@ -471,7 +471,7 @@ fn tiny_state_config(step_mode: DecodeStepMode) -> DecodeStateConfig {
     }
 }
 
-fn sample_chat_prefix_key(tokens: Vec<u32>) -> ChatPrefixKey {
+pub(crate) fn sample_chat_prefix_key(tokens: Vec<u32>) -> ChatPrefixKey {
     ChatPrefixKey {
         model_id: "qwen4exp-test".into(),
         adapter_id: Some("lora-v1".into()),
@@ -4463,7 +4463,10 @@ fn cr417_device_only_commits_preserve_real_kv() {
         &ctx, &model, "test", 101, DecodeStepMode::SingleStepOverlap,
         KvDType::F16, 128, None, false,
     ).unwrap();
-    let mut original = session();
+    let mut original = QwenDecodeSession::new(
+        &ctx, &model, "mtp", 101, DecodeStepMode::HostSyncMtp { draft_len: 3 },
+        KvDType::F16, 128, None, false,
+    ).unwrap();
     let slots = original.kv_cache.plan().slots.clone();
     for sl in &slots {
         let row = vec![sl.owner_layer as f32 + 1.; sl.num_kv_heads * sl.head_dim];
@@ -4478,4 +4481,5 @@ fn cr417_device_only_commits_preserve_real_kv() {
         let row = vec![sl.owner_layer as f32 + 1.; sl.num_kv_heads * sl.head_dim];
         assert_eq!(restored.kv_cache.read_kv_f32(&ctx, sl.owner_layer, 0).unwrap(), (row.clone(), row));
     }
+    assert!(restored.prefill_prompt(&ctx, &model, None, &[8]).is_err());
 }
