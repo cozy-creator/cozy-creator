@@ -1,0 +1,6 @@
+{
+    global:
+        kernel_table;
+    local:
+        *;
+};

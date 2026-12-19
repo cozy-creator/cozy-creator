@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.27)
 
 # Per-SM C-ABI CUDA sidecar build (`libstrassen_kernels_sm<SM>.so` / `strassen_kernels_sm<SM>.dll`).
-# Zero Python/PyTorch/Triton dependencies; 4 precision/standard-isolated OBJECT libraries:
-#   - sk_exact:    IEEE-754 exact custom kernels (C++20, NEVER compiled with --use_fast_math)
-#   - sk_cudnn:    NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
-#   - sk_adapted:  Cozy-owned CUTLASS adapted kernels + comfy-kitchen shim (C++20)
-#   - sk_upstream: Third-party upstream comfy-kitchen units only (C++17; ops/adaln.cu NEVER --use_fast_math)
+# Zero Python/PyTorch/Triton dependencies; 5 precision/standard-isolated OBJECT libraries:
+#   - sk_exact:     IEEE-754 exact custom kernels (C++20, NEVER compiled with --use_fast_math)
+#   - sk_cudnn:     NVIDIA cudnn-frontend + lazy dlopen/LoadLibrary trampoline (host C++20, zero DT_NEEDED libcudnn/libnvrtc)
+#   - sk_adapted:   Cozy-owned CUTLASS adapted kernels + comfy-kitchen shim (C++20)
+#   - sk_upstream:  Third-party upstream comfy-kitchen units only (C++17; ops/adaln.cu NEVER --use_fast_math)
+#   - sk_ggml_cuda: Vendored unmodified MIT ggml-cuda subset + hidden shim/bridge (C++17, -use_fast_math -extended-lambda)
 
 set(STRASSEN_SM "89" CACHE STRING "Target NVIDIA SM architecture (80|86|89|90|100|103|120|121)")
 string(REGEX REPLACE "^sm_?" "" STRASSEN_SM "${STRASSEN_SM}")
@@ -37,6 +38,7 @@ endif()
 set(COMFY_KITCHEN_DIR "$ENV{COMFY_KITCHEN_DIR}" CACHE PATH "Path to pinned Comfy-Org/comfy-kitchen checkout")
 set(CUDNN_FRONTEND_DIR "$ENV{CUDNN_FRONTEND_DIR}" CACHE PATH "Path to pinned NVIDIA/cudnn-frontend checkout")
 set(CUDNN_INCLUDE_DIR "$ENV{CUDNN_INCLUDE_DIR}" CACHE PATH "Optional path to cuDNN 9 headers (cudnn.h)")
+set(STRASSEN_LLAMA_CPP_DIR "$ENV{STRASSEN_LLAMA_CPP_DIR}" CACHE PATH "Path to pinned ggml-org/llama.cpp checkout (locked to crates/llm/llama.pin)")
 option(STRASSEN_CHECK_SPILLS "Pass --ptxas-options=-v for register/spill diagnostics" ON)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -123,6 +125,53 @@ endmacro()
 sk_require_dep(CUTLASS_DIR cutlass "include/cutlass/cutlass.h" "third_party/cutlass")
 sk_require_dep(COMFY_KITCHEN_DIR comfy_kitchen "comfy_kitchen/backends/cuda/ops/na3d.cu" "third_party/comfy-kitchen")
 sk_require_dep(CUDNN_FRONTEND_DIR cudnn_frontend "include/cudnn_frontend.h" "third_party/cudnn-frontend")
+sk_require_dep(STRASSEN_LLAMA_CPP_DIR llama_cpp "ggml/src/ggml-cuda/mmvq.cu" "third_party/llama.cpp")
+
+# Enforce hard lockstep between `UPSTREAM-PINS.toml [pins.llama_cpp]` and `crates/llm/llama.pin` (`cr-401` M2A).
+set(_llama_pin_file "${REPO_ROOT}/crates/llm/llama.pin")
+if(NOT EXISTS "${_llama_pin_file}")
+    message(FATAL_ERROR "Missing ${_llama_pin_file} required to verify llama_cpp pin lockstep")
+endif()
+file(STRINGS "${_llama_pin_file}" _llama_pin_lines)
+set(_llama_pin_commit "")
+foreach(_line ${_llama_pin_lines})
+    if(_line MATCHES "^[ \t]*commit=([0-9a-fA-F]+)[ \t]*$")
+        string(TOLOWER "${CMAKE_MATCH_1}" _llama_pin_commit)
+        break()
+    endif()
+endforeach()
+if(NOT _llama_pin_commit STREQUAL "${_expected_sha_llama_cpp}")
+    message(FATAL_ERROR
+        "UPSTREAM-PINS.toml [pins.llama_cpp].commit ('${_expected_sha_llama_cpp}') does not match "
+        "crates/llm/llama.pin commit ('${_llama_pin_commit}'); both pins MUST stay identical")
+endif()
+
+set(GGML_DIR "${STRASSEN_LLAMA_CPP_DIR}/ggml")
+set(GGML_CUDA_DIR "${GGML_DIR}/src/ggml-cuda")
+foreach(_req
+    "${GGML_DIR}/include/ggml.h"
+    "${GGML_DIR}/include/ggml-backend.h"
+    "${GGML_DIR}/include/ggml-cuda.h"
+    "${GGML_DIR}/src/ggml-impl.h"
+    "${GGML_DIR}/src/ggml-common.h"
+    "${GGML_CUDA_DIR}/common.cuh"
+    "${GGML_CUDA_DIR}/mmvq.cu"
+    "${GGML_CUDA_DIR}/quantize.cu"
+    "${GGML_CUDA_DIR}/mmq.cuh"
+    "${GGML_CUDA_DIR}/mmid.cu"
+    "${GGML_CUDA_DIR}/fattn-vec.cuh"
+    "${GGML_CUDA_DIR}/fattn-common.cuh"
+    "${GGML_CUDA_DIR}/gated_delta_net.cu"
+    "${GGML_CUDA_DIR}/gated-delta-net-mma.cu"
+    "${GGML_CUDA_DIR}/ssm-conv.cu"
+    "${GGML_CUDA_DIR}/topk-moe.cu"
+    "${GGML_CUDA_DIR}/argsort.cu"
+    "${GGML_CUDA_DIR}/getrows.cu"
+    "${GGML_CUDA_DIR}/rope.cu")
+    if(NOT EXISTS "${_req}")
+        message(FATAL_ERROR "STRASSEN_LLAMA_CPP_DIR='${STRASSEN_LLAMA_CPP_DIR}' missing required upstream file: ${_req}")
+    endif()
+endforeach()
 if(NOT CUDNN_INCLUDE_DIR)
     foreach(_cand "${REPO_ROOT}/third_party/cudnn-include" "/usr/local/cuda/include" "/usr/include/x86_64-linux-gnu" "/usr/include")
         if(EXISTS "${_cand}/cudnn.h")
@@ -326,15 +375,81 @@ sk_apply_common(sk_adapted 20 TRUE)
 add_library(sk_upstream OBJECT ${_ck_units})
 sk_apply_common(sk_upstream 17 FALSE)
 
-# 5. Final per-SM SHARED sidecar library + POST_BUILD verification
+# 5. sk_ggml_cuda: Vendored unmodified MIT `ggml-cuda` subset + hidden Cozy shim/bridge (`cr-401` M2A).
+# Compiled with ggml's exact flags (`-use_fast_math -extended-lambda`, C++17, `/Zc:preprocessor` on MSVC),
+# cleanly isolated from Cozy's IEEE/C++20/spill gates (`sk_exact`, `sk_adapted`).
+# Each unmodified upstream `.cu` with `static` launchers (`mmvq.cu`, `gated_delta_net.cu`, `ssm-conv.cu`,
+# `topk-moe.cu`, `rope.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
+# standalone upstream `.cu` files are compiled directly from `${GGML_CUDA_DIR}` preserving upstream's directory layout.
+set(GGML_CUDA_SOURCES
+    "${GGML_CUDA_DIR}/quantize.cu"
+    "${GGML_CUDA_DIR}/mmid.cu"
+    "${GGML_CUDA_DIR}/gated-delta-net-mma.cu"
+    "${GGML_CUDA_DIR}/argsort.cu"
+    "${GGML_CUDA_DIR}/getrows.cu"
+    "${CSRC_DIR}/shims/ggml_cuda_stubs.cpp"
+    "${CSRC_DIR}/shims/ggml_cuda_bridge.cu"
+    "${CSRC_DIR}/shims/ggml/mmvq_inst.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q4_0.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q4_1.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q5_0.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q5_1.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q8_0.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q4_k.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q5_k.cu"
+    "${CSRC_DIR}/shims/ggml/mmq_q6_k.cu"
+    "${CSRC_DIR}/shims/ggml/fattn_vec_d64.cu"
+    "${CSRC_DIR}/shims/ggml/fattn_vec_d128.cu"
+    "${CSRC_DIR}/shims/ggml/fattn_vec_d256.cu"
+    "${CSRC_DIR}/shims/ggml/gdn_ssm_inst.cu"
+    "${CSRC_DIR}/shims/ggml/moe_rope_inst.cu"
+)
+add_library(sk_ggml_cuda OBJECT ${GGML_CUDA_SOURCES})
+sk_apply_common(sk_ggml_cuda 17 FALSE)
+target_include_directories(sk_ggml_cuda PRIVATE
+    "${GGML_DIR}/include"
+    "${GGML_DIR}/src"
+    "${GGML_CUDA_DIR}"
+    "${CSRC_DIR}/shims"
+    "${CSRC_DIR}/shims/ggml")
+# `GGML_CUDA_NO_VMM` prevents `common.cuh` from referencing `cuGetErrorString` (`libcuda` is forbidden).
+# Never define `GGML_SHARED`, `GGML_BACKEND_SHARED`, `GGML_USE_NCCL`, `GGML_CUDA_USE_GRAPHS`, or `GGML_CUDA_USE_CUB`.
+target_compile_definitions(sk_ggml_cuda PRIVATE GGML_CUDA_NO_VMM)
+target_compile_options(sk_ggml_cuda PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-extended-lambda>")
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    target_compile_options(sk_ggml_cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-compress-mode=size>")
+endif()
+if(MSVC)
+    target_compile_definitions(sk_ggml_cuda PRIVATE NOMINMAX)
+    target_compile_options(sk_ggml_cuda PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
+endif()
+# Windows CI omits `libcublas` redistrib headers; fall back to our minimal compile-time stub ONLY
+# when the toolkit lacks `cublas_v2.h` (`sk_ggml_cuda` never invokes cuBLAS and `verify_sidecar.cmake`
+# forbids any cuBLAS symbol or DLL dependency).
+find_file(_sk_toolkit_cublas_h NAMES cublas_v2.h HINTS ${CUDAToolkit_INCLUDE_DIRS} NO_DEFAULT_PATH)
+if(NOT _sk_toolkit_cublas_h)
+    target_include_directories(sk_ggml_cuda PRIVATE "${CSRC_DIR}/shims/cublas_stub")
+endif()
+
+# 6. Final per-SM SHARED sidecar library + POST_BUILD verification
 set(SIDECAR_TARGET "strassen_kernels_sm${STRASSEN_SM}")
 add_library("${SIDECAR_TARGET}" SHARED "${GEN_DIR}/kernel_table.cu"
     $<TARGET_OBJECTS:sk_exact> $<TARGET_OBJECTS:sk_cudnn>
-    $<TARGET_OBJECTS:sk_adapted> $<TARGET_OBJECTS:sk_upstream>)
+    $<TARGET_OBJECTS:sk_adapted> $<TARGET_OBJECTS:sk_upstream>
+    $<TARGET_OBJECTS:sk_ggml_cuda>)
 sk_apply_common("${SIDECAR_TARGET}" 20 FALSE)
 target_compile_definitions("${SIDECAR_TARGET}" PRIVATE ${TABLE_DEFINES} STRASSEN_BUILT_SM=${STRASSEN_SM})
 if(UNIX AND NOT APPLE)
-    target_link_options("${SIDECAR_TARGET}" PRIVATE -Wl,-Bsymbolic -Wl,-z,defs)
+    target_link_options("${SIDECAR_TARGET}" PRIVATE
+        -Wl,-Bsymbolic
+        -Wl,-z,defs
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/sidecar.map")
     target_link_libraries("${SIDECAR_TARGET}" PRIVATE ${CMAKE_DL_LIBS})
 endif()
 

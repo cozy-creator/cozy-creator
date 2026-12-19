@@ -1,0 +1,988 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Typed C-ABI bridge + 7 hidden C++ `ggml-cuda` runtime symbols + whole-token CUDA-graph
+// `strassen_ggml_set_kv_max` updater kernel for the vendored unmodified MIT `ggml-cuda`
+// subset (`sk_ggml_cuda`, `cr-401` M2A).
+//
+// Every `extern "C"` entrypoint:
+//   1. Performs complete host validation of types, shapes, strides, arch, and workspace
+//      capacities BEFORE launching any upstream kernel (returning clean nonzero CUDA error
+//      codes instead of ever reaching `__trap()`, `NO_DEVICE_CODE`, or `GGML_ABORT`).
+//   2. Wraps execution in a C++ exception firewall catching `GgmlAbortError`,
+//      `GgmlCudaError`, and `std::exception` so zero exceptions can cross into Rust.
+//   3. Never allocates GPU memory via `cudaMalloc` or `ggml_cuda_pool` — all scratch
+//      buffers are supplied by Strassen's `varena`.
+
+#include "kernel_table.hpp"
+#include "common.cuh"
+#include "mmq.cuh"
+#include "mmid.cuh"
+#include "quantize.cuh"
+#include "getrows.cuh"
+#include "argsort.cuh"
+#include "ggml/exceptions.hpp"
+#include "ggml/internal.cuh"
+
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+
+// ============================================================================
+// 7 hidden C++ `ggml-cuda` runtime symbols (linked privately inside sidecar)
+// ============================================================================
+
+[[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
+    std::fprintf(stderr, "[strassen-ggml] CUDA error in %s at %s:%d (%s): %s\n",
+                 func ? func : "<unknown>", file ? file : "<unknown>", line,
+                 stmt ? stmt : "", msg ? msg : "");
+    throw strassen_ggml::GgmlCudaError(
+        static_cast<int>(cudaErrorUnknown),
+        std::string(func ? func : "<unknown>") + ": " + (msg ? msg : "CUDA error"));
+}
+
+const ggml_cuda_device_info & ggml_cuda_info() {
+    static ggml_cuda_device_info info{};
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+            info.device_count = 0;
+            info.physical_device_count = 0;
+            return;
+        }
+        if (count > GGML_CUDA_MAX_DEVICES) {
+            count = GGML_CUDA_MAX_DEVICES;
+        }
+        info.device_count = count;
+        info.physical_device_count = count;
+        for (int i = 0; i < count; ++i) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) {
+                continue;
+            }
+            auto & d = info.devices[i];
+            d.cc = 100 * prop.major + 10 * prop.minor;
+            d.nsm = prop.multiProcessorCount;
+            d.smpb = prop.sharedMemPerBlock;
+            d.smpbo = prop.sharedMemPerBlockOptin > 0 ? prop.sharedMemPerBlockOptin : prop.sharedMemPerBlock;
+            d.integrated = prop.integrated != 0;
+            d.type = d.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
+            d.vmm = false;
+            d.vmm_granularity = 0;
+            d.total_vram = prop.totalGlobalMem;
+            d.warp_size = prop.warpSize > 0 ? prop.warpSize : 32;
+            int coop = 0;
+            if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, i) == cudaSuccess) {
+                d.supports_cooperative_launch = (coop != 0);
+            } else {
+                d.supports_cooperative_launch = false;
+            }
+            d.prefer_fp32_acc = false;
+            d.physical_device = i;
+            d.physical_share_count = 1;
+            d.virtual_index = 0;
+        }
+    });
+    return info;
+}
+
+int ggml_cuda_get_device() {
+    int id = 0;
+    const cudaError_t err = cudaGetDevice(&id);
+    if (err != cudaSuccess) {
+        ggml_cuda_error("cudaGetDevice", __func__, __FILE__, __LINE__, cudaGetErrorString(err));
+    }
+    return id;
+}
+
+void ggml_cuda_set_device(int device) {
+    int cur = -1;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur == device) {
+        return;
+    }
+    const cudaError_t err = cudaSetDevice(device);
+    if (err != cudaSuccess) {
+        ggml_cuda_error("cudaSetDevice", __func__, __FILE__, __LINE__, cudaGetErrorString(err));
+    }
+}
+
+bool ggml_cuda_pool_debug_enabled() {
+    return false;
+}
+
+#if defined(GGML_CUDA_USE_PDL)
+bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
+    (void) kernel;
+    // Disabled intentionally so vendored ggml-cuda kernels never overlap via Hopper/Blackwell
+    // PDL with Cozy's non-PDL custom kernels on the shared compute stream.
+    return false;
+}
+#endif
+
+namespace {
+
+struct StrassenDisabledGgmlPool final : ggml_cuda_pool {
+    void * alloc(size_t size, size_t * actual_size) override {
+        (void) size;
+        if (actual_size) {
+            *actual_size = 0;
+        }
+        throw strassen_ggml::GgmlCudaError(
+            static_cast<int>(cudaErrorNotSupported),
+            "ggml_cuda_pool::alloc is disabled inside Strassen; all scratch must come from varena");
+    }
+    void free(void * ptr, size_t size) override {
+        (void) ptr;
+        (void) size;
+    }
+    size_t get_used() const override {
+        return 0;
+    }
+};
+
+} // namespace
+
+std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(
+        ggml_backend_cuda_context & ctx, int device, int stream_no) {
+    (void) ctx;
+    (void) device;
+    (void) stream_no;
+    return std::unique_ptr<ggml_cuda_pool>(new StrassenDisabledGgmlPool());
+}
+
+// ============================================================================
+// Whole-token CUDA-graph device KV_max[] + causal mask updater kernel
+// ============================================================================
+
+namespace {
+
+static __global__ void strassen_ggml_set_kv_max_kernel(
+        const int32_t * __restrict__ d_seq_len,
+        int32_t * __restrict__ kv_max_out,
+        half * __restrict__ mask_f16_out,
+        const int32_t n_seqs,
+        const int32_t ntiles_x,
+        const int32_t n_q,
+        const int32_t kv_capacity) {
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    // 1. Update KV_max[s * ntiles_x + tx] = align_up(clamp(d_seq_len[s], 0, kv_capacity), 128).
+    const int64_t total_kv_max = static_cast<int64_t>(n_seqs) * ntiles_x;
+    if (tid < total_kv_max) {
+        const int32_t s = static_cast<int32_t>(tid / ntiles_x);
+        int32_t seq_len = d_seq_len[s];
+        if (seq_len < 0) {
+            seq_len = 0;
+        } else if (seq_len > kv_capacity) {
+            seq_len = kv_capacity;
+        }
+        int32_t aligned = (seq_len == 0) ? 0 : (((seq_len + 127) / 128) * 128);
+        if (aligned > kv_capacity) {
+            aligned = kv_capacity;
+        }
+        kv_max_out[tid] = aligned;
+    }
+
+    // 2. Optional device-side causal / valid-length half mask [n_seqs, n_q, kv_capacity].
+    if (mask_f16_out != nullptr) {
+        const int64_t total_mask = static_cast<int64_t>(n_seqs) * n_q * kv_capacity;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const half zero_h = __float2half(0.0f);
+        const half neg_inf_h = __ushort_as_half(static_cast<unsigned short>(0xFC00u));
+        for (int64_t idx = tid; idx < total_mask; idx += stride) {
+            const int32_t k = static_cast<int32_t>(idx % kv_capacity);
+            const int64_t sq = idx / kv_capacity;
+            const int32_t q_col = static_cast<int32_t>(sq % n_q);
+            const int32_t s = static_cast<int32_t>(sq / n_q);
+            int32_t seq_len = d_seq_len[s];
+            if (seq_len < 0) {
+                seq_len = 0;
+            } else if (seq_len > kv_capacity) {
+                seq_len = kv_capacity;
+            }
+            // Query q_col (0 <= q_col < n_q) sits at position (seq_len - n_q + q_col).
+            // For single-token decode (n_q == 1), valid keys are 0 <= k < seq_len.
+            const int32_t max_valid_k = seq_len - n_q + q_col;
+            mask_f16_out[idx] = (k <= max_valid_k) ? zero_h : neg_inf_h;
+        }
+    }
+}
+
+// ============================================================================
+// Ported upstream host dispatch validation helpers (fail cleanly, never trap!)
+// ============================================================================
+
+static inline bool is_supported_quant_weight_type(int32_t t) {
+    switch (static_cast<ggml_type>(t)) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool is_supported_fattn_kv_type(int32_t t) {
+    switch (static_cast<ggml_type>(t)) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_F8_E4M3:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool is_supported_mmq_j(int j, bool fallback) {
+    if (fallback) {
+        return j == 8 || j == 16 || j == 32 || j == 64 || j == 128;
+    }
+    return j == 8 || j == 16 || j == 24 || j == 32 || j == 40 || j == 48 ||
+           j == 64 || j == 80 || j == 96 || j == 112 || j == 128;
+}
+
+static inline int select_mmq_j_best(
+        ggml_type type, int64_t ncols_opt, bool fallback, int cc, size_t smpbo, int * nthreads_out) {
+    int j_best = 0;
+    int ntiles_best = INT_MAX;
+    for (int j = 8; j <= 128 && ntiles_best > 1; j += 8) {
+        if (!is_supported_mmq_j(j, fallback)) {
+            continue;
+        }
+        const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, j, fallback, cc, GGML_PREC_Q8);
+        if (cfg.type == GGML_TYPE_COUNT) {
+            continue;
+        }
+        if (mmq_get_nbytes_shared(cfg, cc) > smpbo) {
+            continue;
+        }
+        const int ntiles_x = static_cast<int>((ncols_opt + cfg.J - 1) / cfg.J);
+        if (ntiles_x < ntiles_best) {
+            j_best = j;
+            if (nthreads_out) {
+                *nthreads_out = cfg.nthreads;
+            }
+            ntiles_best = ntiles_x;
+        }
+    }
+    return j_best;
+}
+
+static inline size_t align_up_256(size_t n) {
+    return (n + 255u) & ~static_cast<size_t>(255u);
+}
+
+static inline bool is_supported_get_rows_src0(int32_t src0_type, int32_t dst_type) {
+    if (dst_type == GGML_TYPE_I32) {
+        return src0_type == GGML_TYPE_I32;
+    }
+    switch (static_cast<ggml_type>(src0_type)) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_I32:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool is_supported_topk_moe_experts(int32_t n) {
+    switch (n) {
+        case 1: case 2: case 4: case 8: case 16: case 32: case 64:
+        case 128: case 256: case 288: case 384: case 512: case 576:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline int next_pow2_int(int x) {
+    int n = 1;
+    while (n < x && n < (1 << 30)) {
+        n <<= 1;
+    }
+    return n;
+}
+
+static int validate_fattn_vec_desc(
+        const StrassenGgmlFattnVecDesc & d,
+        int & out_ncols,
+        bool & out_softcap,
+        int & out_parallel_blocks,
+        size_t & out_workspace_bytes) {
+    if (d.head_dim != 64 && d.head_dim != 128 && d.head_dim != 256) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if (!is_supported_fattn_kv_type(d.type_k) || d.type_k != d.type_v) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if (d.n_q <= 0 || d.n_head_q <= 0 || d.n_head_kv <= 0 || (d.n_head_q % d.n_head_kv) != 0 || d.n_seqs <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (d.kv_capacity <= 0 || (d.kv_capacity % 128) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const bool use_softcap = (d.logit_softcap != 0.0f);
+    if (use_softcap && d.head_dim == 64) {
+        // Guard against NO_DEVICE_CODE: D=64 softcap is not instantiated.
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if ((d.q_nb1 % static_cast<int64_t>(sizeof(float2))) != 0 ||
+        (d.q_nb2 % static_cast<int64_t>(sizeof(float2))) != 0 ||
+        (d.q_nb3 % static_cast<int64_t>(sizeof(float2))) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (d.mask != nullptr) {
+        if (d.mask_ne1 < d.n_q || d.mask_ne2 <= 0 || d.mask_ne3 <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if ((d.mask_nb1 % static_cast<int64_t>(sizeof(half))) != 0 ||
+            (d.mask_nb2 % static_cast<int64_t>(sizeof(half))) != 0 ||
+            (d.mask_nb3 % static_cast<int64_t>(sizeof(half))) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+    }
+
+    const int id = ggml_cuda_get_device();
+    const auto & dev = ggml_cuda_info().devices[id];
+    if (dev.cc < GGML_CUDA_CC_AMPERE) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+
+    const int ncols = (d.n_q == 1) ? 1 : 2;
+    int max_blocks_per_sm = 1;
+    int occ_rc = 0;
+    const ggml_type kv_t = static_cast<ggml_type>(d.type_k);
+    if (d.head_dim == 64) {
+        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d64(kv_t, ncols, use_softcap, &max_blocks_per_sm);
+    } else if (d.head_dim == 128) {
+        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d128(kv_t, ncols, use_softcap, &max_blocks_per_sm);
+    } else {
+        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d256(kv_t, ncols, use_softcap, &max_blocks_per_sm);
+    }
+    if (occ_rc != 0) {
+        return occ_rc;
+    }
+    if (max_blocks_per_sm < 1) {
+        max_blocks_per_sm = 1;
+    }
+
+    const int ntiles_x = (d.n_q + ncols - 1) / ncols;
+    const int ntiles_dst = ntiles_x * d.n_head_q * d.n_seqs;
+    const int ntiles_kv = d.kv_capacity / 128; // exact because kv_capacity % 128 == 0
+    const int max_combine_blocks = static_cast<int>(dev.smpb / sizeof(float2));
+    const int max_allowed_pb = std::max(1, std::min(ntiles_kv, max_combine_blocks));
+
+    int parallel_blocks = 1;
+    if (d.parallel_blocks > 0) {
+        if (d.parallel_blocks > max_allowed_pb) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        parallel_blocks = d.parallel_blocks;
+    } else {
+        parallel_blocks = std::min(max_blocks_per_sm, max_allowed_pb);
+        const int blocks_per_wave = std::max(1, dev.nsm * max_blocks_per_sm);
+        int nwaves_best = 0;
+        int eff_best = 0;
+        for (int pb = parallel_blocks; pb <= max_allowed_pb; ++pb) {
+            const int nblocks_total = ntiles_dst * pb;
+            const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+            const int eff = (100 * nblocks_total) / (nwaves * blocks_per_wave);
+            if (eff_best >= 95 && nwaves > nwaves_best) {
+                break;
+            }
+            if (eff > eff_best) {
+                nwaves_best = nwaves;
+                eff_best = eff;
+                parallel_blocks = pb;
+            }
+        }
+    }
+
+    size_t ws_bytes = 0;
+    if (parallel_blocks > 1) {
+        const size_t nrows_kqv = static_cast<size_t>(d.n_q) * static_cast<size_t>(d.n_head_q) * static_cast<size_t>(d.n_seqs);
+        const size_t nelem_kqv = nrows_kqv * static_cast<size_t>(d.head_dim);
+        const size_t tmp_bytes = align_up_256(static_cast<size_t>(parallel_blocks) * nelem_kqv * sizeof(float));
+        const size_t meta_bytes = align_up_256(static_cast<size_t>(parallel_blocks) * nrows_kqv * sizeof(float2));
+        ws_bytes = tmp_bytes + meta_bytes;
+    }
+
+    out_ncols = ncols;
+    out_softcap = use_softcap;
+    out_parallel_blocks = parallel_blocks;
+    out_workspace_bytes = ws_bytes;
+    return static_cast<int>(cudaSuccess);
+}
+
+template <typename Fn>
+static int guard_ffi(Fn && fn) {
+    try {
+        return fn();
+    } catch (const strassen_ggml::GgmlCudaError & e) {
+        return e.cuda_err != 0 ? e.cuda_err : static_cast<int>(cudaErrorUnknown);
+    } catch (const strassen_ggml::GgmlAbortError &) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "[strassen-ggml] unexpected exception: %s\n", e.what());
+        return static_cast<int>(cudaErrorUnknown);
+    } catch (...) {
+        return static_cast<int>(cudaErrorUnknown);
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// 16 typed `extern "C"` C-ABI entrypoints (declared in generated `kernel_table.hpp`)
+// ============================================================================
+
+STRASSEN_EXPORT int strassen_ggml_quantize_q8_1(
+        const void * x, int32_t x_type, void * vy,
+        int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne0_padded, int64_t ne1, int64_t ne2, int64_t ne3,
+        cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!x || !vy) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const ggml_type t = static_cast<ggml_type>(x_type);
+        if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (ne00 <= 0 || ne0_padded < ne00 || (ne0_padded % MATRIX_ROW_PADDING) != 0 ||
+            ne1 <= 0 || ne2 <= 0 || ne3 <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (ne1 > 1 && s01 < ne00) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        quantize_row_q8_1_cuda(x, t, vy, ne00, s01, s02, s03, ne0_padded, ne1, ne2, ne3, stream);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_quantize_mmq_q8_1(
+        const void * x, int32_t x_type, const int32_t * ids, void * vy,
+        int32_t weight_type, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne0_padded, int64_t ne1, int64_t ne2, int64_t ne3,
+        int32_t scatter_dedup, int32_t n_expert_used, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!x || !vy) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const ggml_type xt = static_cast<ggml_type>(x_type);
+        if (xt != GGML_TYPE_F32 && xt != GGML_TYPE_BF16) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (!is_supported_quant_weight_type(weight_type)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (ne00 <= 0 || ne0_padded < ne00 || (ne0_padded % MATRIX_ROW_PADDING) != 0 ||
+            ne1 <= 0 || ne2 <= 0 || ne3 <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const ggml_type wt = static_cast<ggml_type>(weight_type);
+        if (scatter_dedup != 0) {
+            if (!ids || n_expert_used <= 0 || ne3 != 1) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            // In scatter-dedup mode: `ne2` = n_tokens, `ne1` = nrows_dst = n_tokens * n_expert_used,
+            // `s02` = stride_token (in elements of x).
+            quantize_scatter_mmq_q8_1_cuda(
+                x, xt, ids, vy, wt, ne00, s02, ne0_padded, ne2, ne1, n_expert_used, stream);
+        } else {
+            quantize_mmq_q8_1_cuda(
+                x, xt, ids, vy, wt, ne00, s01, s02, s03, ne0_padded, ne1, ne2, ne3, stream);
+        }
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_mmvq(const StrassenGgmlMmvqDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->vx || !desc->vy_q8_1 || !desc->dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (!is_supported_quant_weight_type(desc->weight_type)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_type wt = static_cast<ggml_type>(desc->weight_type);
+        const int64_t blck = ggml_blck_size(wt);
+        if (desc->ncols_x <= 0 || (desc->ncols_x % blck) != 0 || desc->nrows_x <= 0 || desc->ncols_dst <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->ncols_dst > 8) { // MMVQ_MAX_BATCH_SIZE
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->nchannels_x <= 0 || desc->nchannels_y <= 0 || desc->nchannels_dst <= 0 ||
+            desc->nsamples_x <= 0 || desc->nsamples_dst <= 0 ||
+            (desc->nsamples_dst % desc->nsamples_x) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const bool has_fusion = (desc->gate != nullptr || desc->x_bias != nullptr || desc->gate_bias != nullptr);
+        if (desc->gate != nullptr && (desc->glu_op < 0 || desc->glu_op >= static_cast<int32_t>(GGML_GLU_OP_COUNT))) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const int id = ggml_cuda_get_device();
+        const int cc = ggml_cuda_info().devices[id].cc;
+        if (cc < GGML_CUDA_CC_AMPERE) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->ids != nullptr) {
+            if (desc->nsamples_x != 1 || desc->nsamples_dst != 1 || desc->ids_stride < desc->nchannels_dst) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            if (has_fusion && desc->ncols_dst > strassen_ggml::mmvq_mmid_max_batch(wt, cc)) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+        } else {
+            if ((desc->nchannels_dst % desc->nchannels_x) != 0) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            if (has_fusion && desc->ncols_dst != 1) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+        }
+        return strassen_ggml::launch_mmvq(*desc, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_mmq_workspace_bytes(
+        int32_t weight_type, int32_t ncols_x, int32_t nrows_x, int32_t ncols_opt,
+        int32_t ntj_override, int32_t nchannels_y, int32_t nsamples_y, int32_t has_fusion,
+        size_t * out_fixup_bytes, int32_t * out_j_best, size_t * out_src1_pad_bytes) {
+    return guard_ffi([&]() -> int {
+        if (!out_fixup_bytes || !out_j_best || !out_src1_pad_bytes) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (!is_supported_quant_weight_type(weight_type)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_type wt = static_cast<ggml_type>(weight_type);
+        const int64_t blck = ggml_blck_size(wt);
+        if (ncols_x <= 0 || (ncols_x % blck) != 0 || nrows_x <= 0 || ncols_opt <= 0 ||
+            nchannels_y <= 0 || nsamples_y <= 0 || ntj_override < 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const bool fallback = ggml_cuda_mmq_needs_fallback(nrows_x);
+        if (has_fusion != 0 && (fallback || !ggml_cuda_mmq_fusion_supported(wt))) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const int id = ggml_cuda_get_device();
+        const auto & dev = ggml_cuda_info().devices[id];
+        if (dev.cc < GGML_CUDA_CC_AMPERE) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        int nthreads_best = 0;
+        const int j_best = select_mmq_j_best(wt, ncols_opt, fallback, dev.cc, dev.smpbo, &nthreads_best);
+        if (j_best <= 0) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(wt, j_best, fallback, dev.cc, GGML_PREC_Q8);
+        const size_t load_chunk = static_cast<size_t>(nthreads_best) * sizeof(int);
+        const size_t src1_pad = ((static_cast<size_t>(j_best) * sizeof(block_q8_1_mmq) + load_chunk - 1) / load_chunk) * load_chunk;
+
+        size_t fixup_bytes = 0;
+        if (has_fusion == 0 && cfg.stream_k) {
+            const int ntj = (ntj_override > 0) ? ntj_override : ((ncols_opt + j_best - 1) / j_best);
+            const int nti = (nrows_x + cfg.I - 1) / cfg.I;
+            const int ntzw = nchannels_y * nsamples_y;
+            const int ntiles_dst = ntj * nti * ntzw;
+            const int tiles_nwaves = (ntiles_dst + dev.nsm - 1) / dev.nsm;
+            const int tiles_eff = (100 * ntiles_dst) / (dev.nsm * tiles_nwaves);
+            const int k_chunks = (ncols_x + cfg.K_vram - 1) / cfg.K_vram;
+            const int nwork = ntiles_dst * k_chunks;
+            const int nblocks_sk = (tiles_eff >= 90) ? ntiles_dst : std::min(dev.nsm, nwork);
+            if (nblocks_sk > 0 && (ntiles_dst % nblocks_sk) != 0) {
+                fixup_bytes = static_cast<size_t>(nblocks_sk) * static_cast<size_t>(cfg.J) *
+                              static_cast<size_t>(cfg.I) * sizeof(float);
+            }
+        }
+        *out_fixup_bytes = fixup_bytes;
+        *out_j_best = j_best;
+        *out_src1_pad_bytes = src1_pad;
+        return static_cast<int>(cudaSuccess);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_mmq(const StrassenGgmlMmqDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->vx || !desc->vy_mmq_q8_1 || !desc->dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if ((desc->ids_dst == nullptr) != (desc->tile_spec == nullptr)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (!is_supported_quant_weight_type(desc->weight_type)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_type wt = static_cast<ggml_type>(desc->weight_type);
+        const int64_t blck = ggml_blck_size(wt);
+        if (desc->ncols_x <= 0 || (desc->ncols_x % blck) != 0 || desc->nrows_x <= 0 ||
+            desc->ncols_dst <= 0 || desc->ncols_y <= 0 || desc->nrows_dst < desc->nrows_x ||
+            desc->nchannels_x <= 0 || desc->nchannels_y <= 0 ||
+            desc->nsamples_x <= 0 || desc->nsamples_y <= 0 ||
+            (desc->nsamples_y % desc->nsamples_x) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (!desc->ids_dst && (desc->nchannels_y % desc->nchannels_x) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const bool fallback = ggml_cuda_mmq_needs_fallback(desc->nrows_x);
+        const bool has_fusion = (desc->gate != nullptr);
+        if (has_fusion) {
+            if (fallback || !ggml_cuda_mmq_fusion_supported(wt)) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+            if (desc->glu_op < 0 || desc->glu_op >= static_cast<int32_t>(GGML_GLU_OP_COUNT)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+        }
+        const int id = ggml_cuda_get_device();
+        const auto & dev = ggml_cuda_info().devices[id];
+        if (dev.cc < GGML_CUDA_CC_AMPERE) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        int j_best = desc->j_best;
+        if (j_best == 0) {
+            j_best = select_mmq_j_best(wt, desc->ncols_dst, fallback, dev.cc, dev.smpbo, nullptr);
+        }
+        if (!is_supported_mmq_j(j_best, fallback)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(wt, j_best, fallback, dev.cc, GGML_PREC_Q8);
+        if (cfg.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(cfg, dev.cc) > dev.smpbo) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const int ntj = (desc->ntj > 0) ? desc->ntj : ((desc->ncols_dst + j_best - 1) / j_best);
+        if (ntj <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->ids_dst != nullptr && desc->ntj <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+
+        switch (wt) {
+            case GGML_TYPE_Q4_0: return strassen_ggml::launch_mmq_q4_0(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q4_1: return strassen_ggml::launch_mmq_q4_1(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q5_0: return strassen_ggml::launch_mmq_q5_0(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q5_1: return strassen_ggml::launch_mmq_q5_1(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q8_0: return strassen_ggml::launch_mmq_q8_0(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q4_K: return strassen_ggml::launch_mmq_q4_k(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q5_K: return strassen_ggml::launch_mmq_q5_k(*desc, j_best, fallback, ntj, stream);
+            case GGML_TYPE_Q6_K: return strassen_ggml::launch_mmq_q6_k(*desc, j_best, fallback, ntj, stream);
+            default:             return static_cast<int>(cudaErrorNotSupported);
+        }
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_mmid_plan(
+        const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, void * tile_spec,
+        int32_t n_experts, int32_t n_tokens, int32_t n_expert_used, int32_t nchannels_y,
+        int32_t tile_width, int32_t si1, int32_t sis1, int32_t write_inverse,
+        float * dst, int32_t nrows, int64_t stride_channel_dst, int64_t stride_col_dst,
+        cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!ids || !ids_src1 || !ids_dst || !tile_spec) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (n_experts <= 0 || n_tokens <= 0 || n_expert_used <= 0 || n_expert_used > n_experts ||
+            nchannels_y <= 0 || tile_width <= 0 || (tile_width % 8) != 0 || tile_width > 128 ||
+            si1 < n_expert_used || sis1 < 1) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (dst != nullptr && (nrows <= 0 || stride_channel_dst < nrows)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        ggml_cuda_launch_mm_ids_helper(
+            ids, ids_src1, ids_dst, static_cast<ggml_cuda_mm_id_tile_spec *>(tile_spec),
+            n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1,
+            write_inverse != 0, dst, nrows, stride_channel_dst, stride_col_dst, stream);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_set_kv_max(
+        const int32_t * d_seq_len, int32_t * kv_max_out, void * mask_f16_out,
+        int32_t n_seqs, int32_t ntiles_x, int32_t n_q, int32_t kv_capacity,
+        cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!d_seq_len || !kv_max_out) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (n_seqs <= 0 || ntiles_x <= 0 || n_q <= 0 || kv_capacity <= 0 || (kv_capacity % 128) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const int64_t total_kv_max = static_cast<int64_t>(n_seqs) * ntiles_x;
+        const int64_t total_mask = mask_f16_out ? (static_cast<int64_t>(n_seqs) * n_q * kv_capacity) : 0;
+        const int64_t work = std::max(total_kv_max, total_mask);
+        constexpr int kThreads = 256;
+        int64_t blocks = (work + kThreads - 1) / kThreads;
+        if (blocks < 1) {
+            blocks = 1;
+        } else if (blocks > 65535) {
+            blocks = 65535;
+        }
+        strassen_ggml_set_kv_max_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+            d_seq_len, kv_max_out, static_cast<half *>(mask_f16_out), n_seqs, ntiles_x, n_q, kv_capacity);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_fattn_vec_workspace_bytes(
+        const StrassenGgmlFattnVecDesc * desc, size_t * out_bytes, int32_t * out_parallel_blocks) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !out_bytes || !out_parallel_blocks) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        int ncols = 1;
+        bool softcap = false;
+        int pb = 1;
+        size_t ws_bytes = 0;
+        const int rc = validate_fattn_vec_desc(*desc, ncols, softcap, pb, ws_bytes);
+        if (rc != 0) {
+            return rc;
+        }
+        *out_bytes = ws_bytes;
+        *out_parallel_blocks = pb;
+        return static_cast<int>(cudaSuccess);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_fattn_vec(const StrassenGgmlFattnVecDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->q || !desc->k || !desc->v || !desc->dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        int ncols = 1;
+        bool softcap = false;
+        int pb = 1;
+        size_t ws_bytes = 0;
+        const int rc = validate_fattn_vec_desc(*desc, ncols, softcap, pb, ws_bytes);
+        if (rc != 0) {
+            return rc;
+        }
+        if (pb > 1 && (!desc->workspace || desc->workspace_bytes < ws_bytes)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->head_dim == 64) {
+            return strassen_ggml::launch_fattn_vec_d64(*desc, pb, stream);
+        }
+        if (desc->head_dim == 128) {
+            return strassen_ggml::launch_fattn_vec_d128(*desc, pb, stream);
+        }
+        if (desc->head_dim == 256) {
+            return strassen_ggml::launch_fattn_vec_d256(*desc, pb, stream);
+        }
+        return static_cast<int>(cudaErrorNotSupported);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_gdn(const StrassenGgmlGdnDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->q || !desc->k || !desc->v || !desc->g || !desc->beta ||
+            !desc->state_in || !desc->dst || !desc->state_out) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->s_v != 16 && desc->s_v != 32 && desc->s_v != 64 && desc->s_v != 128) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->h_v <= 0 || desc->h_qk <= 0 || (desc->h_v % desc->h_qk) != 0 ||
+            desc->n_tokens <= 0 || desc->n_seqs <= 0 || desc->rq3 <= 0 || (desc->n_seqs % desc->rq3) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return strassen_ggml::launch_gdn(*desc, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_ssm_conv(const StrassenGgmlSsmConvDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->src0 || !desc->src1 || !desc->dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        switch (desc->nc) {
+            case 2: case 3: case 4: case 5: case 7: case 9: case 15:
+                break;
+            default:
+                return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->nr <= 0 || (desc->nr % 128) != 0 || desc->n_t <= 0 || desc->n_s <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->src0_nb0 != static_cast<int32_t>(sizeof(float))) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->bias != nullptr && desc->apply_silu == 0) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        return strassen_ggml::launch_ssm_conv(*desc, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_ssm_conv_state(const StrassenGgmlSsmConvStateDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->state || !desc->x || !desc->conv_w || !desc->store || !desc->silu_dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->d_conv != 4) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->nr <= 0 || (desc->nr % 128) != 0 || desc->n_t <= 0 || desc->n_t > 32 ||
+            desc->n_s <= 0 || desc->n_dst < 1 || desc->n_dst > static_cast<int64_t>(desc->d_conv - 1 + desc->n_t)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return strassen_ggml::launch_ssm_conv_state(*desc, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_topk_moe(const StrassenGgmlTopkMoeDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->logits || !desc->weights_out || !desc->ids_out) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->n_rows <= 0 || desc->n_expert_used <= 0 || desc->n_expert_used > desc->n_experts) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (!is_supported_topk_moe_experts(desc->n_experts)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->with_norm != 0 && desc->delayed_softmax != 0) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (desc->n_groups > 0) {
+            if ((desc->n_experts % desc->n_groups) != 0 ||
+                desc->n_group_used <= 0 || desc->n_group_used > desc->n_groups) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+        }
+        return strassen_ggml::launch_topk_moe(*desc, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_argsort_f32(
+        const float * x, int32_t * dst, int32_t ncols, int32_t nrows,
+        int32_t descending, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!x || !dst || ncols <= 0 || nrows <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const int id = ggml_cuda_get_device();
+        const size_t smpb = ggml_cuda_info().devices[id].smpb;
+        const int ncols_pad = next_pow2_int(ncols);
+        if (static_cast<size_t>(ncols_pad) * sizeof(int32_t) > smpb) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_sort_order order = (descending != 0) ? GGML_SORT_ORDER_DESC : GGML_SORT_ORDER_ASC;
+        argsort_f32_i32_cuda_bitonic(x, dst, ncols, nrows, order, stream);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_get_rows(
+        const void * src0, int32_t src0_type, const int32_t * ids, void * dst, int32_t dst_type,
+        int64_t ne00, size_t nb01, size_t nb02, size_t nb03,
+        int64_t ne10, int64_t ne11, int64_t ne12, size_t nb10, size_t nb11, size_t nb12,
+        size_t nb1, size_t nb2, size_t nb3, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!src0 || !ids || !dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const ggml_type dt = static_cast<ggml_type>(dst_type);
+        if (dt != GGML_TYPE_F32 && dt != GGML_TYPE_F16 && dt != GGML_TYPE_BF16 && dt != GGML_TYPE_I32) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        if (!is_supported_get_rows_src0(src0_type, dst_type)) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        const ggml_type st = static_cast<ggml_type>(src0_type);
+        const int64_t blck = ggml_blck_size(st);
+        if (blck <= 0 || ne00 <= 0 || (ne00 % blck) != 0 || ne10 <= 0 || ne11 <= 0 || ne12 <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        get_rows_cuda(src0, st, ids, dst, dt,
+                      ne00, nb01, nb02, nb03,
+                      ne10, ne11, ne12, nb10, nb11, nb12,
+                      nb1, nb2, nb3, stream);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_rope(const StrassenGgmlRopeDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->src || !desc->pos || !desc->dst) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (desc->ne00 <= 0 || (desc->ne00 % 2) != 0 ||
+            desc->n_dims <= 0 || desc->n_dims > desc->ne00 || (desc->n_dims % 2) != 0 ||
+            desc->ne01 <= 0 || desc->ne02 <= 0 || desc->ne03 <= 0 ||
+            desc->n_ctx_orig <= 0 || desc->freq_base <= 0.0f) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        const bool is_vision = (desc->mode == GGML_ROPE_TYPE_VISION);
+        const bool is_mrope = ((desc->mode & GGML_ROPE_TYPE_MROPE) != 0) && !is_vision;
+        if (is_mrope && desc->section0 <= 0 && desc->section1 <= 0 && desc->section2 <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (is_vision) {
+            if (desc->n_dims != desc->ne00 / 2 || desc->row_indices != nullptr) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+            if (desc->src_type != desc->dst_type ||
+                (desc->src_type != GGML_TYPE_F32 && desc->src_type != GGML_TYPE_F16 && desc->src_type != GGML_TYPE_BF16)) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+        } else {
+            const bool valid_pair =
+                (desc->src_type == GGML_TYPE_F32  && desc->dst_type == GGML_TYPE_F32)  ||
+                (desc->src_type == GGML_TYPE_F32  && desc->dst_type == GGML_TYPE_F16)  ||
+                (desc->src_type == GGML_TYPE_F16  && desc->dst_type == GGML_TYPE_F16)  ||
+                (desc->src_type == GGML_TYPE_BF16 && desc->dst_type == GGML_TYPE_BF16) ||
+                (desc->src_type == GGML_TYPE_BF16 && desc->dst_type == GGML_TYPE_F16);
+            if (!valid_pair) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+            if (desc->row_indices != nullptr && desc->inplace != 0) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+        }
+        return strassen_ggml::launch_rope(*desc, stream);
+    });
+}

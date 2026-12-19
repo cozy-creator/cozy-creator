@@ -48,6 +48,7 @@ pub struct KernelSidecarBundle {
     conv_vae: Option<StrassenConvVaeBundle>,
     vae_3d: Option<StrassenVae3dBundle>,
     audio_f32: Option<StrassenAudioF32Bundle>,
+    ggml: Option<StrassenGgmlBundle>,
     attn_sol: StrassenAttnSolBundle,
     quant: StrassenQuantOpsBundle,
 }
@@ -290,6 +291,7 @@ impl KernelSidecarBundle {
             conv_vae: StrassenConvVaeBundle::try_from_table(&table),
             vae_3d: StrassenVae3dBundle::try_from_table(&table),
             audio_f32: StrassenAudioF32Bundle::try_from_table(&table),
+            ggml: StrassenGgmlBundle::try_from_table(&table),
             attn_sol: StrassenAttnSolBundle::from_table(&table),
             quant: StrassenQuantOpsBundle::from_table(&table),
         })
@@ -483,6 +485,11 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn has_audio_f32(&self) -> bool {
         self.audio_f32.is_some()
+    }
+
+    #[inline]
+    pub fn has_ggml(&self) -> bool {
+        self.ggml.is_some()
     }
 
     #[inline]
@@ -698,6 +705,20 @@ impl KernelSidecarBundle {
     pub fn quant(&self) -> &StrassenQuantOpsBundle {
         &self.quant
     }
+
+    #[inline]
+    pub fn ggml(&self) -> Option<&StrassenGgmlBundle> {
+        self.ggml.as_ref()
+    }
+
+    pub fn require_ggml(&self) -> Result<&StrassenGgmlBundle> {
+        self.ggml.as_ref().ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing required ggml-cuda LLM symbols; rebuild sidecar"
+                    .into(),
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -709,7 +730,7 @@ mod tests {
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 216);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 232);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),
@@ -918,6 +939,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(StrassenConvVaeBundle::try_from_table(&empty).is_none());
         assert!(StrassenVae3dBundle::try_from_table(&empty).is_none());
         assert!(StrassenAudioF32Bundle::try_from_table(&empty).is_none());
+        assert!(StrassenGgmlBundle::try_from_table(&empty).is_none());
 
         let attn_sol = StrassenAttnSolBundle::from_table(&empty);
         let quant = StrassenQuantOpsBundle::from_table(&empty);
@@ -930,15 +952,70 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             conv_vae: None,
             vae_3d: None,
             audio_f32: None,
+            ggml: None,
             attn_sol,
             quant,
         };
         assert!(!bundle.has_elementwise());
+        assert!(!bundle.has_ggml());
         assert!(!bundle.has_attn_fwd());
         assert!(!bundle.has_int8_convrot());
         assert!(!bundle.has_fp8_gemm());
         assert!(!bundle.has_svdq());
         assert!(!bundle.has_nvfp4());
         assert_eq!(bundle.has_optional_cozy_extensions(), (false, false, false));
+    }
+
+    #[test]
+    fn llama_cpp_upstream_pin_matches_crates_llm_llama_pin() {
+        let mut in_llama = false;
+        let mut upstream_commit = None::<String>;
+        let mut upstream_tag = None::<String>;
+        for raw_line in crate::UPSTREAM_PINS_TOML.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') {
+                in_llama = line == "[pins.llama_cpp]";
+                continue;
+            }
+            if !in_llama {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("commit")
+                && let Some((_, rhs)) = rest.split_once('=')
+            {
+                upstream_commit = Some(rhs.trim().trim_matches('"').to_ascii_lowercase());
+            } else if let Some(rest) = line.strip_prefix("tag")
+                && let Some((_, rhs)) = rest.split_once('=')
+            {
+                upstream_tag = Some(rhs.trim().trim_matches('"').to_owned());
+            }
+        }
+        let upstream_commit = upstream_commit.expect("[pins.llama_cpp].commit missing");
+        let upstream_tag = upstream_tag.expect("[pins.llama_cpp].tag missing");
+        assert_eq!(upstream_commit.len(), 40);
+
+        let pin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../llm/llama.pin");
+        let pin_text = std::fs::read_to_string(&pin_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", pin_path.display()));
+        let mut pin_commit = None::<String>;
+        let mut pin_tag = None::<String>;
+        for raw_line in pin_text.lines() {
+            let line = raw_line.trim();
+            if let Some(val) = line.strip_prefix("commit=") {
+                pin_commit = Some(val.trim().to_ascii_lowercase());
+            } else if let Some(val) = line.strip_prefix("tag=") {
+                pin_tag = Some(val.trim().to_owned());
+            }
+        }
+        assert_eq!(
+            upstream_commit,
+            pin_commit.expect("commit= missing from crates/llm/llama.pin"),
+            "UPSTREAM-PINS.toml [pins.llama_cpp].commit must stay locked to crates/llm/llama.pin"
+        );
+        assert_eq!(
+            upstream_tag,
+            pin_tag.expect("tag= missing from crates/llm/llama.pin"),
+            "UPSTREAM-PINS.toml [pins.llama_cpp].tag must stay locked to crates/llm/llama.pin"
+        );
     }
 }

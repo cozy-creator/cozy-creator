@@ -16,6 +16,7 @@
 
 pub mod attention;
 pub mod conv;
+pub mod ggml;
 pub mod linear;
 pub mod moe;
 pub mod norm;
@@ -29,6 +30,16 @@ pub use attention::{AttnSpec, Attention, KvCacheOp, UlyssesMode};
 pub use conv::{
     CausalConvCache, Conv1d, Conv1dConfig, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose1dConfig,
     PadMode1d, SpatialTileConfig,
+};
+pub use ggml::{
+    GGML_BLOCK_Q8_1_BYTES, GGML_MATRIX_ROW_PADDING, GGML_MMID_TILE_SPEC_BYTES,
+    GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1, GgmlFattnVecConfig, GgmlGdnConfig, GgmlGluOp,
+    GgmlMmqPlan, GgmlMmvqFusion, GgmlRopeMode, GgmlRopeParams, GgmlSsmConvConfig,
+    GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, ggml_argsort_f32, ggml_fattn_vec_graph,
+    ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows, ggml_mmid_plan, ggml_mmq,
+    ggml_mmq_workspace_bytes, ggml_mmvq, ggml_mmvq_into, ggml_moe_mmvq, ggml_moe_mmvq_into,
+    ggml_quantize_mmq_q8_1, ggml_quantize_q8_1, ggml_quantize_q8_1_into, ggml_rope_mrope,
+    ggml_set_kv_max, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
 };
 pub use linear::{
     Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input, PreparedW4a8Weight,
