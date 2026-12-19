@@ -128,7 +128,7 @@ __device__ __forceinline__ void store_bf16_128x128_linear(
 // Execute one 64-key BF16 Tensor-Core tile (`Q_bf[128,128] x K_bf[64,128]^T -> P x V_bf[64,128]`)
 // accumulating into `(m_lo, m_hi, l_lo, l_hi, o_acc[16][4])`.
 __device__ __forceinline__ void tc_bf16_tile_step(
-    const uint32_t q_bf_reg[8][4],
+    const uint32_t (&q_bf_reg)[8][4],
     const uint8_t* __restrict__ s_k_raw,
     const uint8_t* __restrict__ s_v_raw,
     const float* __restrict__ s_bias,
@@ -140,7 +140,7 @@ __device__ __forceinline__ void tc_bf16_tile_step(
     float& m_hi,
     float& l_lo,
     float& l_hi,
-    float o_acc[16][4]) {
+    float (&o_acc)[16][4]) {
     float s_ap[8][4];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -198,9 +198,17 @@ __device__ __forceinline__ void tc_bf16_tile_step(
     const float alpha_hi =
         (m_hi == -INFINITY || m_new_hi == -INFINITY) ? 0.0f : exp2f(m_hi - m_new_hi);
 
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        o_acc[nt][0] *= alpha_lo;
+        o_acc[nt][1] *= alpha_lo;
+        o_acc[nt][2] *= alpha_hi;
+        o_acc[nt][3] *= alpha_hi;
+    }
+
+    // Fuse exact IEEE exp2f + BF16 P packing + PV MMA per k=16 slice (4 regs instead of p_bf_reg[4][4]).
     float p_sum_lo = 0.0f;
     float p_sum_hi = 0.0f;
-    uint32_t p_bf_reg[4][4];
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
         const int nt0 = ks * 2;
@@ -231,10 +239,26 @@ __device__ __forceinline__ void tc_bf16_tile_step(
                               : 0.0f;
         p_sum_lo += (p00 + p01) + (p02 + p03);
         p_sum_hi += (p10 + p11) + (p12 + p13);
-        p_bf_reg[ks][0] = pack_bf16x2(p00, p01);
-        p_bf_reg[ks][1] = pack_bf16x2(p10, p11);
-        p_bf_reg[ks][2] = pack_bf16x2(p02, p03);
-        p_bf_reg[ks][3] = pack_bf16x2(p12, p13);
+        const uint32_t p_a0 = pack_bf16x2(p00, p01);
+        const uint32_t p_a1 = pack_bf16x2(p10, p11);
+        const uint32_t p_a2 = pack_bf16x2(p02, p03);
+        const uint32_t p_a3 = pack_bf16x2(p12, p13);
+
+        const int vr = ks * 16 + (lane & 15);
+#pragma unroll
+        for (int dt2 = 0; dt2 < 8; ++dt2) {
+            const int vc_bytes = dt2 * 32 + ((lane >> 4) << 4);
+            const uint32_t v_addr = smem_u32addr(s_v_raw + swizzle_256b(vr, vc_bytes));
+            uint32_t vb0, vb1, vb2, vb3;
+            ldmatrix_x4_trans(vb0, vb1, vb2, vb3, v_addr);
+            mma_m16n8k16_bf16_f32(
+                o_acc[dt2 * 2][0], o_acc[dt2 * 2][1], o_acc[dt2 * 2][2], o_acc[dt2 * 2][3],
+                p_a0, p_a1, p_a2, p_a3, vb0, vb1);
+            mma_m16n8k16_bf16_f32(
+                o_acc[dt2 * 2 + 1][0], o_acc[dt2 * 2 + 1][1],
+                o_acc[dt2 * 2 + 1][2], o_acc[dt2 * 2 + 1][3],
+                p_a0, p_a1, p_a2, p_a3, vb2, vb3);
+        }
     }
     p_sum_lo += __shfl_xor_sync(0xffffffffu, p_sum_lo, 1);
     p_sum_lo += __shfl_xor_sync(0xffffffffu, p_sum_lo, 2);
@@ -245,35 +269,6 @@ __device__ __forceinline__ void tc_bf16_tile_step(
     l_hi = l_hi * alpha_hi + p_sum_hi;
     m_lo = m_new_lo;
     m_hi = m_new_hi;
-
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-        o_acc[nt][0] *= alpha_lo;
-        o_acc[nt][1] *= alpha_lo;
-        o_acc[nt][2] *= alpha_hi;
-        o_acc[nt][3] *= alpha_hi;
-    }
-
-#pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-        const int vr = ks * 16 + (lane & 15);
-#pragma unroll
-        for (int dt2 = 0; dt2 < 8; ++dt2) {
-            const int vc_bytes = dt2 * 32 + ((lane >> 4) << 4);
-            const uint32_t v_addr = smem_u32addr(s_v_raw + swizzle_256b(vr, vc_bytes));
-            uint32_t vb0, vb1, vb2, vb3;
-            ldmatrix_x4_trans(vb0, vb1, vb2, vb3, v_addr);
-            mma_m16n8k16_bf16_f32(
-                o_acc[dt2 * 2][0], o_acc[dt2 * 2][1], o_acc[dt2 * 2][2], o_acc[dt2 * 2][3],
-                p_bf_reg[ks][0], p_bf_reg[ks][1], p_bf_reg[ks][2], p_bf_reg[ks][3],
-                vb0, vb1);
-            mma_m16n8k16_bf16_f32(
-                o_acc[dt2 * 2 + 1][0], o_acc[dt2 * 2 + 1][1],
-                o_acc[dt2 * 2 + 1][2], o_acc[dt2 * 2 + 1][3],
-                p_bf_reg[ks][0], p_bf_reg[ks][1], p_bf_reg[ks][2], p_bf_reg[ks][3],
-                vb2, vb3);
-        }
-    }
 }
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -282,7 +277,7 @@ __device__ __forceinline__ void tc_bf16_tile_step(
 // 1. Tensor-Core `128x128` Approximate LSE Merge (Bitmask Mode — Hopper BlockSparseInt8Fp8Wgmma)
 // ============================================================================
 
-__global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_kernel(
+__global__ void __launch_bounds__(kThreads, 1) block_sparse_merge_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_c,
     const __nv_bfloat16* __restrict__ v_m,
@@ -323,16 +318,16 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_kernel(
     const int64_t bh = static_cast<int64_t>(b) * heads + head;
     const int q_cta_row = cta * kCtaQ;
 
-    const __nv_bfloat16* q_head =
-        q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kHeadDim;
-    __nv_bfloat16* o_head =
-        out + static_cast<int64_t>(b) * seq_q * o_seq_stride + static_cast<int64_t>(head) * kHeadDim;
     const __nv_bfloat16* kc_head = k_c + bh * static_cast<int64_t>(num_k_blk) * kHeadDim;
     const __nv_bfloat16* vm_head = v_m + bh * static_cast<int64_t>(num_k_blk) * kHeadDim;
     const uint32_t* mask_row = exact_bitmask + (bh * num_q_cta + cta) * num_k_words;
 
     // 1. Load Q[128, 128] BF16 -> warp-resident q_bf_reg[8][4].
-    load_bf16_128x128_swizzled(s_raw, q_head, q_cta_row, seq_q, q_seq_stride, tid);
+    {
+        const __nv_bfloat16* q_head =
+            q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kHeadDim;
+        load_bf16_128x128_swizzled(s_raw, q_head, q_cta_row, seq_q, q_seq_stride, tid);
+    }
     __syncthreads();
 
     uint32_t q_bf_reg[8][4];
@@ -467,6 +462,8 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_kernel(
     const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
 
     if (had_any_approx) {
+        __nv_bfloat16* o_head =
+            out + static_cast<int64_t>(b) * seq_q * o_seq_stride + static_cast<int64_t>(head) * kHeadDim;
         __nv_bfloat16* s_out = reinterpret_cast<__nv_bfloat16*>(s_raw);
         load_bf16_128x128_linear(s_out, o_head, q_cta_row, q_start_row, seq_q, o_seq_stride, tid);
         __syncthreads();
@@ -520,6 +517,8 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_kernel(
         }
         __syncthreads();
 
+        const __nv_bfloat16* q_head =
+            q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kHeadDim;
         float dot_lo = 0.0f;
         if (live_lo && (prev_k_mean != nullptr || k_sum_i64 != nullptr)) {
             const __nv_bfloat16* qr = q_head + static_cast<int64_t>(row_lo) * q_seq_stride;
@@ -569,7 +568,7 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_kernel(
 // 2. Tensor-Core `128x128` Approximate LSE Merge (Pooled Mask — Blackwell BlockSparseFp8Tcgen05 & C-ABI)
 // ============================================================================
 
-__global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_pooled_kernel(
+__global__ void __launch_bounds__(kThreads, 1) block_sparse_merge_pooled_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_c,
     const __nv_bfloat16* __restrict__ v_m,
@@ -615,17 +614,14 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_pooled_kernel(
     const int q_tile1 = min(q_tiles - 1, (q_cta_row + kSolBlockQ) / q_tile_rows);
     const bool split_q_tiles = (q_tile1 != q_tile0);
 
-    const int8_t* pooled_row0 = pooled_mask + (bh * q_tiles + q_tile0) * k_tiles;
-    const int8_t* pooled_row1 = pooled_mask + (bh * q_tiles + q_tile1) * k_tiles;
-
-    const __nv_bfloat16* q_head =
-        q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kHeadDim;
-    __nv_bfloat16* o_head =
-        out + static_cast<int64_t>(b) * seq_q * o_seq_stride + static_cast<int64_t>(head) * kHeadDim;
     const __nv_bfloat16* kc_head = k_c + bh * static_cast<int64_t>(num_k_blk) * kHeadDim;
     const __nv_bfloat16* vm_head = v_m + bh * static_cast<int64_t>(num_k_blk) * kHeadDim;
 
-    load_bf16_128x128_swizzled(s_raw, q_head, q_cta_row, seq_q, q_seq_stride, tid);
+    {
+        const __nv_bfloat16* q_head =
+            q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kHeadDim;
+        load_bf16_128x128_swizzled(s_raw, q_head, q_cta_row, seq_q, q_seq_stride, tid);
+    }
     __syncthreads();
 
     uint32_t q_bf_reg[8][4];
@@ -658,6 +654,8 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_pooled_kernel(
     // causes thread 0 to exit while peers re-enter `__syncthreads()` on nonempty final tails!
     while (true) {
         if (tid == 0) {
+            const int8_t* pooled_row0 = pooled_mask + (bh * q_tiles + q_tile0) * k_tiles;
+            const int8_t* pooled_row1 = pooled_mask + (bh * q_tiles + q_tile1) * k_tiles;
             int cnt = 0;
             while (cnt < kCtaK && j_cursor < num_k_blk) {
                 const int j = j_cursor++;
@@ -751,6 +749,8 @@ __global__ void __launch_bounds__(kThreads, 2) block_sparse_merge_pooled_kernel(
     const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
 
     if (had_any_approx) {
+        __nv_bfloat16* o_head =
+            out + static_cast<int64_t>(b) * seq_q * o_seq_stride + static_cast<int64_t>(head) * kHeadDim;
         __nv_bfloat16* s_out = reinterpret_cast<__nv_bfloat16*>(s_raw);
         load_bf16_128x128_linear(s_out, o_head, q_cta_row, q_start_row, seq_q, o_seq_stride, tid);
         __syncthreads();

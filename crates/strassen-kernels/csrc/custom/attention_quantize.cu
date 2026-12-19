@@ -80,43 +80,74 @@ __global__ void __launch_bounds__(kThreads) quantize_q_int8_kernel(
     int num_q_blk,
     int seq_q_pad,
     int64_t q_seq_stride) {
+    // Stage 128 rows x 4 BF16/lane (32 KiB SMEM, 0 bank conflicts, 1 HBM read) instead of
+    // holding `uint2 q_buf[16]` (32 regs) in private registers, cutting live regs from ~66 to ~26
+    // and eliminating the 8B micro-spill across SM80..SM121.
+    __shared__ __align__(16) uint2 s_qbuf[kCtaQ][kWarpSize];
+    __shared__ float s_qsum[kEmitQc ? kWarps : 1][kEmitQc ? kHeadDim : 1];
+
     const int cta = blockIdx.x + q_cta_start;
     const int head = blockIdx.y;
     const int b = blockIdx.z;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int64_t bh = static_cast<int64_t>(b) * heads + head;
+    const int r0 = cta * kCtaQ + warp * 16;
 
     const __nv_bfloat16* q_head =
         q + static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kHeadDim;
-    int8_t* q_dst = q_i8 + bh * static_cast<int64_t>(seq_q_pad) * kHeadDim;
-    const int r0 = cta * kCtaQ + warp * 16;
+    const bool aligned_8 =
+        ((reinterpret_cast<uintptr_t>(q_head) & 7u) == 0u) && ((q_seq_stride & 3) == 0);
 
-    // Cache 16 rows x 4 BF16 in registers (32 uint32 regs) for a single HBM read of Q.
-    uint2 q_buf[16];
     float amax = 0.0f;
-    float q_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
+    float q_sum0 = 0.0f;
+    float q_sum1 = 0.0f;
+    float q_sum2 = 0.0f;
+    float q_sum3 = 0.0f;
+#pragma unroll 4
     for (int dr = 0; dr < 16; ++dr) {
         const int row = r0 + dr;
+        uint2 raw = make_uint2(0u, 0u);
         if (row < seq_q) {
-            const uint2 raw = load_bf16x4_u2(q_head + static_cast<int64_t>(row) * q_seq_stride + lane * 4);
-            q_buf[dr] = raw;
-            float v[4];
-            unpack_bf16x4_u2(raw, v);
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                amax = fmaxf(amax, fabsf(v[c]));
-                if (kEmitQc) {
-                    q_sum[c] += v[c];
-                }
+            const __nv_bfloat16* p = q_head + static_cast<int64_t>(row) * q_seq_stride + lane * 4;
+            if (aligned_8) {
+                raw = *reinterpret_cast<const uint2*>(p);
+            } else {
+                const __nv_bfloat162 lo = make_bfloat162(p[0], p[1]);
+                const __nv_bfloat162 hi = make_bfloat162(p[2], p[3]);
+                raw.x = *reinterpret_cast<const uint32_t*>(&lo);
+                raw.y = *reinterpret_cast<const uint32_t*>(&hi);
             }
-        } else {
-            q_buf[dr] = make_uint2(0u, 0u);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            amax = fmaxf(amax, fabsf(f0.x));
+            amax = fmaxf(amax, fabsf(f0.y));
+            amax = fmaxf(amax, fabsf(f1.x));
+            amax = fmaxf(amax, fabsf(f1.y));
+            if constexpr (kEmitQc) {
+                q_sum0 += f0.x;
+                q_sum1 += f0.y;
+                q_sum2 += f1.x;
+                q_sum3 += f1.y;
+            }
         }
+        s_qbuf[warp * 16 + dr][lane] = raw;
     }
 
+    if constexpr (kEmitQc) {
+        s_qsum[warp][lane * 4 + 0] = q_sum0;
+        s_qsum[warp][lane * 4 + 1] = q_sum1;
+        s_qsum[warp][lane * 4 + 2] = q_sum2;
+        s_qsum[warp][lane * 4 + 3] = q_sum3;
+    } else {
+        (void)s_qsum;
+        (void)q_sum0;
+        (void)q_sum1;
+        (void)q_sum2;
+        (void)q_sum3;
+    }
+
+    const int64_t bh = static_cast<int64_t>(b) * heads + head;
     amax = warp_reduce_max(amax);
     const float scale = fmaxf(amax / 127.0f, kMinScale);
     const float inv_scale = 1.0f / scale;
@@ -124,30 +155,26 @@ __global__ void __launch_bounds__(kThreads) quantize_q_int8_kernel(
         q_scale[bh * static_cast<int64_t>(num_q_cta * kWarps) + cta * kWarps + warp] = scale;
     }
 
-#pragma unroll
+    int8_t* q_dst = q_i8 + bh * static_cast<int64_t>(seq_q_pad) * kHeadDim + lane * 4;
+#pragma unroll 4
     for (int dr = 0; dr < 16; ++dr) {
         const int row = r0 + dr;
-        uint32_t* dst32 =
-            reinterpret_cast<uint32_t*>(q_dst + static_cast<int64_t>(row) * kHeadDim + lane * 4);
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(q_dst + static_cast<int64_t>(row) * kHeadDim);
         if (row < seq_q) {
-            float v[4];
-            unpack_bf16x4_u2(q_buf[dr], v);
+            const uint2 raw = s_qbuf[warp * 16 + dr][lane];
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
             *dst32 = pack_s8x4(
-                quant_s8(v[0], inv_scale),
-                quant_s8(v[1], inv_scale),
-                quant_s8(v[2], inv_scale),
-                quant_s8(v[3], inv_scale));
+                quant_s8(f0.x, inv_scale),
+                quant_s8(f0.y, inv_scale),
+                quant_s8(f1.x, inv_scale),
+                quant_s8(f1.y, inv_scale));
         } else {
             *dst32 = 0u;
         }
     }
 
-    if (kEmitQc) {
-        __shared__ float s_qsum[kWarps][kHeadDim];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            s_qsum[warp][lane * 4 + c] = q_sum[c];
-        }
+    if constexpr (kEmitQc) {
         __syncthreads();
 
         const int half_idx = tid >> 7;  // 0 -> qi0 = 2*cta, 1 -> qi1 = 2*cta + 1

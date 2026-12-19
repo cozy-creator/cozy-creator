@@ -104,7 +104,7 @@ __device__ __forceinline__ void tcgen05_wait_ld() {
     strassen::ptx::tcgen05_wait_ld_sync();
 }
 
-__device__ __forceinline__ void tcgen05_ld_32x32b_x16_f32(uint32_t tmem_addr, float dst[16]) {
+__device__ __forceinline__ void tcgen05_ld_32x32b_x16_f32(uint32_t tmem_addr, float (&dst)[16]) {
     uint32_t r[16];
     strassen::ptx::tcgen05_ld_32x32b_x16_b32(tmem_addr, r);
 #pragma unroll
@@ -119,7 +119,9 @@ __device__ __forceinline__ void load_128x128_u8_sw128_async(
     int64_t row_stride,
     int tid) {
     // 128 rows x 8 (16-byte) chunks = 1024 chunks -> 8 chunks/thread across 128 threads.
-#pragma unroll
+    // Keep rolled (`unroll 1`) so ptxas does not hoist 16 loop-invariant swizzle addresses
+    // across the 128-reg o_acc live range.
+#pragma unroll 1
     for (int i = 0; i < 8; ++i) {
         const int chunk = tid + i * kTcgen05Threads;
         const int r = chunk >> 3;
@@ -175,7 +177,6 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
     const int warp = tid >> 5;    // 0..3
     const int64_t bh = static_cast<int64_t>(b) * heads + head;
     const int q_cta_row = cta * kCtaQ;
-    const int g_row = q_cta_row + tid;
 
     // 1. Allocate 256 TMEM columns (128 S + 128 PV) and init CTA mbarrier.
     if (warp == 0) {
@@ -198,7 +199,6 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
 
     const uint32_t tmem_base = *s_tmem_addr;
     const uint32_t tmem_s_row = tmem_base + (static_cast<uint32_t>(warp * 32) << 16);
-    const uint32_t tmem_pv_row = tmem_s_row + 128u;
     uint32_t phase = 0u;
 
     const float dequant_scale_log2 = q_descale[bh] * k_descale[bh] * scale_log2;
@@ -235,8 +235,10 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
         __syncthreads();
 
         // 2a. tcgen05 FP8 QK^T -> TMEM cols [0..127].
+        // Keep `ks` rolled (`unroll 1`) so ptxas does not hoist 8 x 64-bit UMMA descriptors (16 regs)
+        // across the mainloop for all warps (including warps 1..3 that never issue UMMA).
         if (warp == 0 && elect_one_lane_sync()) {
-#pragma unroll
+#pragma unroll 1
             for (int ks = 0; ks < 4; ++ks) {
                 const uint64_t desc_a = make_umma_desc_sw128(s_q, static_cast<uint32_t>(ks * 32));
                 const uint64_t desc_b = make_umma_desc_sw128(s_k, static_cast<uint32_t>(ks * 32));
@@ -249,11 +251,12 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
         phase ^= 1u;
         tcgen05_fence_after_sync();
 
-        // 2b. Stream row `tid` scores [0..127] from TMEM in 16-col chunks (2 passes) to keep
-        //     live register pressure well below the 255-reg hardware cap (zero spilling).
+        // 2b. Stream row `tid` scores [0..127] from TMEM in 16-col chunks (2 passes) with `cg`
+        //     rolled (`unroll 1`) so ptxas does not hoist 32 swizzled s_p addresses or overlap
+        //     multiple 16-reg TMEM load buffers across the 128-reg o_acc live range.
         const bool partial_tile = (k_start + kCtaKBlackwell) > seq_k;
         float row_max = -INFINITY;
-#pragma unroll
+#pragma unroll 1
         for (int cg = 0; cg < 8; ++cg) {
             float s_chunk[16];
             tcgen05_ld_32x32b_x16_f32(tmem_s_row + static_cast<uint32_t>(cg * 16), s_chunk);
@@ -274,7 +277,7 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
         float p_sum = 0.0f;
 
         // Pass 2: reload 16-col chunks from TMEM, compute exp2, quantize E4M3fn -> swizzled s_p.
-#pragma unroll
+#pragma unroll 1
         for (int cg = 0; cg < 8; ++cg) {
             float s_chunk[16];
             tcgen05_ld_32x32b_x16_f32(tmem_s_row + static_cast<uint32_t>(cg * 16), s_chunk);
@@ -324,7 +327,7 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
 
         // 2c. tcgen05 FP8 PV -> TMEM cols [128..255].
         if (warp == 0 && elect_one_lane_sync()) {
-#pragma unroll
+#pragma unroll 1
             for (int ks = 0; ks < 4; ++ks) {
                 const uint64_t desc_a = make_umma_desc_sw128(s_p, static_cast<uint32_t>(ks * 32));
                 const uint64_t desc_b = make_umma_desc_sw128(s_v_t, static_cast<uint32_t>(ks * 32));
@@ -341,7 +344,7 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
 #pragma unroll
         for (int cg = 0; cg < 8; ++cg) {
             float pv_chunk[16];
-            tcgen05_ld_32x32b_x16_f32(tmem_pv_row + static_cast<uint32_t>(cg * 16), pv_chunk);
+            tcgen05_ld_32x32b_x16_f32(tmem_s_row + 128u + static_cast<uint32_t>(cg * 16), pv_chunk);
             tcgen05_wait_ld();
             const int d_base = cg * 16;
 #pragma unroll
@@ -371,7 +374,7 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
     const bool o_aligned_16 =
         ((reinterpret_cast<uintptr_t>(o_head) & 15u) == 0u) && ((o_seq_stride & 7) == 0);
     // 128 rows x 16 (16-byte) chunks = 2048 chunks -> 16 chunks/thread across 128 threads.
-#pragma unroll
+#pragma unroll 1
     for (int i = 0; i < 16; ++i) {
         const int chunk = tid + i * kTcgen05Threads;
         const int r = chunk >> 4;
@@ -391,6 +394,7 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
         }
     }
 
+    const int g_row = q_cta_row + tid;
     if (g_row >= q_start_row && g_row < seq_q) {
         const float lse_nat = (l_row > 0.0f) ? ((m_row + log2f(l_row)) * kLn2) : -INFINITY;
         if constexpr (kSparse) {

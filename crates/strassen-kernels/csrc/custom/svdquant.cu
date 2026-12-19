@@ -363,33 +363,53 @@ struct GemmArgs {
     int M, N, K;
 };
 
-// One k-step's operands for a warp: its two m16 activation tiles, the block's eight n16 weight
-// tiles and both sides' scale bytes.
-struct Stage {
+// One k-step's activation & scale operands for a warp (13 regs). Weight tiles (`w[8]`) are
+// double-buffered 2 tiles (8 regs) at a time instead of holding 2 full stages of `w[8]` (64 regs),
+// saving 48 live registers beside the 128-reg FP32 accumulator (eliminating the 24B spill).
+struct ActStage {
     uint4 a[2];
-    uint4 w[8];
     uint32_t sa;
     uint4 sw;
 };
 
-__device__ __forceinline__ void load(Stage& s, const uint4* act, const uint32_t* asc,
-                                     const uint4* w, const uint4* ws, int k, bool ok) {
-    s.a[0] = load16(act + size_t(k) * 512, ok);
-    s.a[1] = load16(act + size_t(k) * 512 + 32, ok);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) s.w[j] = load16(w + size_t(k) * 256 + 32 * j, ok);
-    s.sa = ok ? __ldg(asc + size_t(k) * 256) : 0u;
-    s.sw = load16(ws + size_t(k) * 32, ok);
+__device__ __forceinline__ void load_act(ActStage& s, const uint4* act, const uint32_t* asc,
+                                         const uint4* ws, int k, bool ok) {
+    if (ok) {
+        const size_t act_off = size_t(k) * 512;
+        s.a[0] = __ldg(act + act_off);
+        s.a[1] = __ldg(act + act_off + 32);
+        s.sa = __ldg(asc + size_t(k) * 256);
+        s.sw = __ldg(ws + size_t(k) * 32);
+    } else {
+        s.a[0] = make_uint4(0u, 0u, 0u, 0u);
+        s.a[1] = make_uint4(0u, 0u, 0u, 0u);
+        s.sa = 0u;
+        s.sw = make_uint4(0u, 0u, 0u, 0u);
+    }
 }
 
-__device__ __forceinline__ void compute(float (&acc)[2][16][4], const Stage& s) {
+__device__ __forceinline__ void load_w2(uint4 (&dst)[2], const uint4* w, int k, int j0, bool ok) {
+    if (ok) {
+        const size_t base = size_t(k) * 256 + 32 * j0;
+        dst[0] = __ldg(w + base);
+        dst[1] = __ldg(w + base + 32);
+    } else {
+        dst[0] = make_uint4(0u, 0u, 0u, 0u);
+        dst[1] = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+template <int J0>
+__device__ __forceinline__ void compute2(float (&acc)[2][16][4], const ActStage& s,
+                                         const uint4 (&w2)[2]) {
+    const uint32_t sb = word(s.sw, J0 / 2);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const uint32_t sb = word(s.sw, j / 2);
+    for (int jj = 0; jj < 2; ++jj) {
+        const int j = J0 + jj;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            mma4(acc[i][2 * j], s.a[i], s.w[j].x, s.w[j].y, s.sa, sb, i, 2 * (j % 2));
-            mma4(acc[i][2 * j + 1], s.a[i], s.w[j].z, s.w[j].w, s.sa, sb, i, 2 * (j % 2) + 1);
+            mma4(acc[i][2 * j], s.a[i], w2[jj].x, w2[jj].y, s.sa, sb, i, 2 * jj);
+            mma4(acc[i][2 * j + 1], s.a[i], w2[jj].z, w2[jj].w, s.sa, sb, i, 2 * jj + 1);
         }
     }
 }
@@ -410,13 +430,34 @@ __global__ void __launch_bounds__(kWarps * 32, 1) svdquant_gemm_kernel(const Gem
         for (int q = 0; q < 16; ++q)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][q][e] = 0.f;
-    Stage s0, s1;
-    load(s0, act, asc, w, ws, 0, true);
+    ActStage s0, s1;
+    uint4 w0[2], w1[2];
+    load_act(s0, act, asc, ws, 0, true);
+    load_w2(w0, w, 0, 0, true);
+#pragma unroll 1
     for (int k = 0; k < steps; k += 2) {
-        load(s1, act, asc, w, ws, k + 1, k + 1 < steps);
-        compute(acc, s0);
-        load(s0, act, asc, w, ws, k + 2, k + 2 < steps);
-        compute(acc, s1);  // past the last step its operands are zeros: it adds nothing
+        const bool ok1 = (k + 1) < steps;
+        const bool ok2 = (k + 2) < steps;
+
+        load_w2(w1, w, k, 2, true);
+        compute2<0>(acc, s0, w0);
+        load_w2(w0, w, k, 4, true);
+        compute2<2>(acc, s0, w1);
+        load_w2(w1, w, k, 6, true);
+        compute2<4>(acc, s0, w0);
+        load_act(s1, act, asc, ws, k + 1, ok1);
+        load_w2(w0, w, k + 1, 0, ok1);
+        compute2<6>(acc, s0, w1);
+
+        load_w2(w1, w, k + 1, 2, ok1);
+        compute2<0>(acc, s1, w0);
+        load_w2(w0, w, k + 1, 4, ok1);
+        compute2<2>(acc, s1, w1);
+        load_w2(w1, w, k + 1, 6, ok1);
+        compute2<4>(acc, s1, w0);
+        load_act(s0, act, asc, ws, k + 2, ok2);
+        load_w2(w0, w, k + 2, 0, ok2);
+        compute2<6>(acc, s1, w1);  // past the last step its operands are zeros: it adds nothing
     }
 
     const int row = bm * kRows + warp * kSlice, col = bn * kCols;

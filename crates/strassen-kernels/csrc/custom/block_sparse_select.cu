@@ -17,6 +17,24 @@
 namespace strassen_attn {
 namespace {
 
+__device__ __forceinline__ void load_bf16x4_aligned(
+    const __nv_bfloat16* p, bool aligned_8, float out[4]) {
+    if (aligned_8) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(p);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        out[0] = f0.x;
+        out[1] = f0.y;
+        out[2] = f1.x;
+        out[3] = f1.y;
+    } else {
+        out[0] = __bfloat162float(p[0]);
+        out[1] = __bfloat162float(p[1]);
+        out[2] = __bfloat162float(p[2]);
+        out[3] = __bfloat162float(p[3]);
+    }
+}
+
 template <bool kCached>
 __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     const __nv_bfloat16* __restrict__ q_c,
@@ -36,6 +54,7 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     int sink_k_end_blk,
     float scale_log2,
     float tau) {
+    constexpr int kMaxCachedWords = kSolRouteMaxCachedBlocks / 32;  // 128 words = 512 B
     extern __shared__ float s_scores_raw[];
     float* s_scores0 = s_scores_raw;
     float* s_scores1 = s_scores_raw + num_k_blk;
@@ -64,6 +83,7 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     }
 
     const __nv_bfloat16* kc_head = k_c + bh * static_cast<int64_t>(num_k_blk) * kHeadDim;
+    const bool kc_aligned_8 = (reinterpret_cast<uintptr_t>(kc_head) & 7u) == 0u;
 
     __shared__ float s_warp_red0[kWarps];
     __shared__ float s_warp_red1[kWarps];
@@ -72,6 +92,11 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     __shared__ float s_warp_sq0[kWarps];
     __shared__ float s_warp_sq1[kWarps];
     __shared__ int32_t s_warp_cnt[kWarps];
+    // Warp-uniform bitmask cache in SMEM (replaces dynamically-indexed `uint32_t local_masks[16]`
+    // in `.local` memory; 512 B total for kCached, <= 32.7 KiB static+dynamic SMEM).
+    __shared__ uint32_t s_masks[kCached ? kMaxCachedWords : 1];
+    // Streaming (`!kCached`) stages Q_c[qi0..qi1] in 1 KiB SMEM after Pass 1 so q0/q1 die early.
+    __shared__ __align__(16) float s_qc[kCached ? 1 : 2][kCached ? 1 : kHeadDim];
 
     // ------------------------------------------------------------------------
     // Pass 1: 1x HBM read of K_c -> compute coarse scores (and cache in smem) + exact sum.
@@ -80,7 +105,7 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     float w_sum1 = 0.0f;
     for (int j = warp; j < num_k_blk; j += kWarps) {
         float kv[4];
-        load_bf16x4(kc_head + static_cast<int64_t>(j) * kHeadDim + lane * 4, kv);
+        load_bf16x4_aligned(kc_head + static_cast<int64_t>(j) * kHeadDim + lane * 4, kc_aligned_8, kv);
 
         float dot0 = 0.0f;
         float dot1 = 0.0f;
@@ -105,11 +130,20 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
             }
         }
     }
+    if constexpr (!kCached) {
+        (void)s_masks;
+        if (warp == 0) {
+            *reinterpret_cast<float4*>(&s_qc[0][lane * 4]) = make_float4(q0[0], q0[1], q0[2], q0[3]);
+            *reinterpret_cast<float4*>(&s_qc[1][lane * 4]) = make_float4(q1[0], q1[1], q1[2], q1[3]);
+        }
+    } else {
+        (void)s_qc;
+    }
     if (lane == 0) {
         s_warp_red0[warp] = w_sum0;
         s_warp_red1[warp] = w_sum1;
     }
-    __syncthreads();  // Barrier 1: s_scores0/1 and warp sums visible.
+    __syncthreads();  // Barrier 1: s_scores0/1 (or s_qc) and warp sums visible.
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
@@ -143,10 +177,12 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     } else {
         for (int j = warp; j < num_k_blk; j += kWarps) {
             float kv[4];
-            load_bf16x4(kc_head + static_cast<int64_t>(j) * kHeadDim + lane * 4, kv);
+            load_bf16x4_aligned(
+                kc_head + static_cast<int64_t>(j) * kHeadDim + lane * 4, kc_aligned_8, kv);
             if (qi0_active) {
+                const float4 q0v = *reinterpret_cast<const float4*>(&s_qc[0][lane * 4]);
                 const float d0 =
-                    warp_reduce_sum(q0[0] * kv[0] + q0[1] * kv[1] + q0[2] * kv[2] + q0[3] * kv[3]) *
+                    warp_reduce_sum(q0v.x * kv[0] + q0v.y * kv[1] + q0v.z * kv[2] + q0v.w * kv[3]) *
                     scale_log2;
                 if (lane == 0) {
                     const float diff0 = d0 - mu0;
@@ -154,8 +190,9 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
                 }
             }
             if (qi1_active) {
+                const float4 q1v = *reinterpret_cast<const float4*>(&s_qc[1][lane * 4]);
                 const float d1 =
-                    warp_reduce_sum(q1[0] * kv[0] + q1[1] * kv[1] + q1[2] * kv[2] + q1[3] * kv[3]) *
+                    warp_reduce_sum(q1v.x * kv[0] + q1v.y * kv[1] + q1v.z * kv[2] + q1v.w * kv[3]) *
                     scale_log2;
                 if (lane == 0) {
                     const float diff1 = d1 - mu1;
@@ -197,7 +234,6 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     // exact_indices are strictly sorted in ascending j order with only 1 sync barrier.
     // ------------------------------------------------------------------------
     uint32_t* mask_row = exact_bitmask + (bh * num_q_cta + cta) * num_k_words;
-    int32_t* idx_row = exact_indices + (bh * num_q_cta + cta) * num_k_blk;
 
     const bool q0_sink = qi0_active && (qi0 < sink_q_end_blk);
     const bool q1_sink = qi1_active && (qi1 < sink_q_end_blk);
@@ -205,8 +241,6 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     const int w_begin = warp * words_per_warp;
     const int w_end = min(num_k_words, w_begin + words_per_warp);
 
-    // When kCached is true, num_k_blk <= 4096 => num_k_words <= 128 => words_per_warp <= 16.
-    uint32_t local_masks[kCached ? 16 : 1];
     int warp_exact_cnt = 0;
 
     for (int w = w_begin; w < w_end; ++w) {
@@ -243,17 +277,20 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
                     continue;
                 }
                 float kv[4];
-                load_bf16x4(kc_head + static_cast<int64_t>(jj) * kHeadDim + lane * 4, kv);
+                load_bf16x4_aligned(
+                    kc_head + static_cast<int64_t>(jj) * kHeadDim + lane * 4, kc_aligned_8, kv);
                 bool sel = false;
                 if (qi0_active) {
+                    const float4 q0v = *reinterpret_cast<const float4*>(&s_qc[0][lane * 4]);
                     const float s0 =
-                        warp_reduce_sum(q0[0] * kv[0] + q0[1] * kv[1] + q0[2] * kv[2] + q0[3] * kv[3]) *
+                        warp_reduce_sum(q0v.x * kv[0] + q0v.y * kv[1] + q0v.z * kv[2] + q0v.w * kv[3]) *
                         scale_log2;
                     sel = (s0 > thresh0);
                 }
                 if (!sel && qi1_active) {
+                    const float4 q1v = *reinterpret_cast<const float4*>(&s_qc[1][lane * 4]);
                     const float s1 =
-                        warp_reduce_sum(q1[0] * kv[0] + q1[1] * kv[1] + q1[2] * kv[2] + q1[3] * kv[3]) *
+                        warp_reduce_sum(q1v.x * kv[0] + q1v.y * kv[1] + q1v.z * kv[2] + q1v.w * kv[3]) *
                         scale_log2;
                     sel = (s1 > thresh1);
                 }
@@ -267,8 +304,10 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
             warp_exact_cnt += __popc(computed_mask);
         } else {
             const uint32_t word_mask = __ballot_sync(0xffffffffu, is_exact);
-            local_masks[w - w_begin] = word_mask;
             if (lane == 0) {
+                if (w < kMaxCachedWords) {
+                    s_masks[w] = word_mask;
+                }
                 mask_row[w] = word_mask;
             }
             warp_exact_cnt += __popc(word_mask);
@@ -278,7 +317,7 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
     if (lane == 0) {
         s_warp_cnt[warp] = warp_exact_cnt;
     }
-    __syncthreads();  // Barrier 3: warp exact counts visible.
+    __syncthreads();  // Barrier 3: warp exact counts & s_masks visible.
 
     int write_pos = 0;
 #pragma unroll
@@ -296,11 +335,12 @@ __global__ void __launch_bounds__(kThreads) block_sparse_select_kernel(
         exact_counts[bh * num_q_cta + cta] = total_exact;
     }
 
+    int32_t* idx_row = exact_indices + (bh * num_q_cta + cta) * num_k_blk;
     const uint32_t lane_prefix_mask = (1u << lane) - 1u;
     for (int w = w_begin; w < w_end; ++w) {
         uint32_t word_mask;
         if constexpr (kCached) {
-            word_mask = local_masks[w - w_begin];
+            word_mask = (w < kMaxCachedWords) ? s_masks[w] : mask_row[w];
         } else {
             word_mask = mask_row[w];
         }

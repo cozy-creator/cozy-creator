@@ -82,6 +82,17 @@ __device__ __forceinline__ int run_start(int tile, int j) {
     return (tile * 4 + (lane >> 3)) * 256 + run_offset(lane & 7, j);
 }
 
+template <typename T>
+__device__ __forceinline__ float2 unpack2(uint32_t w);
+template <>
+__device__ __forceinline__ float2 unpack2<__nv_bfloat16>(uint32_t w) {
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w));
+}
+template <>
+__device__ __forceinline__ float2 unpack2<__half>(uint32_t w) {
+    return __half22float2(*reinterpret_cast<const __half2*>(&w));
+}
+
 // Tile `tile` of `row` as f32 in the register layout; a run past K reads zeros.
 template <typename T>
 __device__ __forceinline__ void load_tile(const T* row, int tile, int K, float (&v)[kLaneValues]) {
@@ -90,9 +101,18 @@ __device__ __forceinline__ void load_tile(const T* row, int tile, int K, float (
         uint4 raw = make_uint4(0, 0, 0, 0);
         const int at = run_start(tile, j);
         if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(row + at));
-        const T* e = reinterpret_cast<const T*>(&raw);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) v[8 * j + i] = as_float(e[i]);
+        float2 f = unpack2<T>(raw.x);
+        v[8 * j + 0] = f.x;
+        v[8 * j + 1] = f.y;
+        f = unpack2<T>(raw.y);
+        v[8 * j + 2] = f.x;
+        v[8 * j + 3] = f.y;
+        f = unpack2<T>(raw.z);
+        v[8 * j + 4] = f.x;
+        v[8 * j + 5] = f.y;
+        f = unpack2<T>(raw.w);
+        v[8 * j + 6] = f.x;
+        v[8 * j + 7] = f.y;
     }
 }
 
@@ -116,18 +136,13 @@ __device__ __forceinline__ void rotate_tile(const T* row, int tile, int K,
     rotate_values(v, amax);
 }
 
-__device__ __forceinline__ uint2 pack8(const float* v, float inverse) {
-    uint32_t w[2];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        int q[4];
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-            q[e] = __float2int_rn(fmaxf(-127.f, fminf(127.f, v[4 * h + e] * inverse)));
-        w[h] = __byte_perm(__byte_perm(q[0], q[1], 0x0040), __byte_perm(q[2], q[3], 0x0040),
-                           0x5410);
-    }
-    return make_uint2(w[0], w[1]);
+__device__ __forceinline__ uint32_t pack4_i8(
+    float v0, float v1, float v2, float v3, float inverse) {
+    const int q0 = __float2int_rn(fmaxf(-127.f, fminf(127.f, v0 * inverse)));
+    const int q1 = __float2int_rn(fmaxf(-127.f, fminf(127.f, v1 * inverse)));
+    const int q2 = __float2int_rn(fmaxf(-127.f, fminf(127.f, v2 * inverse)));
+    const int q3 = __float2int_rn(fmaxf(-127.f, fminf(127.f, v3 * inverse)));
+    return __byte_perm(__byte_perm(q0, q1, 0x0040), __byte_perm(q2, q3, 0x0040), 0x5410);
 }
 
 // The tile's int8 values into `row_out` (global or shared memory).
@@ -136,7 +151,13 @@ __device__ __forceinline__ void store_tile(int8_t* row_out, int tile, int K,
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int at = run_start(tile, j);
-        if (at < K) *reinterpret_cast<uint2*>(row_out + at) = pack8(v + 8 * j, inverse);
+        if (at < K) {
+            const uint32_t w0 =
+                pack4_i8(v[8 * j + 0], v[8 * j + 1], v[8 * j + 2], v[8 * j + 3], inverse);
+            const uint32_t w1 =
+                pack4_i8(v[8 * j + 4], v[8 * j + 5], v[8 * j + 6], v[8 * j + 7], inverse);
+            *reinterpret_cast<uint2*>(row_out + at) = make_uint2(w0, w1);
+        }
     }
 }
 
@@ -162,13 +183,11 @@ __device__ __forceinline__ void store_fp8(uint8_t* row_out, int tile, int K,
     for (int j = 0; j < 4; ++j) {
         const int at = run_start(tile, j);
         if (at >= K) continue;
-        const float* e = v + 8 * j;
-        uint32_t w[2];
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-            w[h] = fp8x2(e[4 * h], e[4 * h + 1], scale, r) |
-                   fp8x2(e[4 * h + 2], e[4 * h + 3], scale, r) << 16;
-        *reinterpret_cast<uint2*>(row_out + at) = make_uint2(w[0], w[1]);
+        const uint32_t w0 = fp8x2(v[8 * j + 0], v[8 * j + 1], scale, r) |
+                            (fp8x2(v[8 * j + 2], v[8 * j + 3], scale, r) << 16);
+        const uint32_t w1 = fp8x2(v[8 * j + 4], v[8 * j + 5], scale, r) |
+                            (fp8x2(v[8 * j + 6], v[8 * j + 7], scale, r) << 16);
+        *reinterpret_cast<uint2*>(row_out + at) = make_uint2(w0, w1);
     }
 }
 
@@ -195,44 +214,54 @@ __device__ __forceinline__ float row_sum(float v, float* slots, int tiles) {
     return warp_sum(lane < tiles ? slots[threadIdx.y * tiles + lane] : 0.f);
 }
 
-// `activation(norm(x) * (1 + scale) + shift)` on the registers, before the rotation.
+// Stream modulation `(1 + scale)` / `+ shift` and pointwise activation in 8-element chunks
+// (zero secondary 32-float stack array alive beside `v[32]`).
 template <typename T>
-__device__ __forceinline__ void apply_prologue(const Prologue& p, int row, int tile, int K,
-                                               float (&v)[kLaneValues], float* slots) {
-    const int tiles = blockDim.x >> 5;
-    bool valid[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) valid[j] = run_start(tile, j) < K;
-    if (p.norm != kNormNone) {
-        float mean = 0.f;
-        if (p.norm == kNormLayer) {
-            float sum = 0.f;
-#pragma unroll
-            for (int r = 0; r < kLaneValues; ++r) sum += v[r];
-            mean = row_sum(sum, slots, tiles) / float(K);
-        }
-        float squares = 0.f;
-#pragma unroll
-        for (int r = 0; r < kLaneValues; ++r) {
-            const float d = valid[r >> 3] ? v[r] - mean : 0.f;
-            squares += d * d;
-        }
-        const float rstd = rsqrtf(row_sum(squares, slots + 32, tiles) / float(K) + p.eps);
-#pragma unroll
-        for (int r = 0; r < kLaneValues; ++r) v[r] = valid[r >> 3] ? (v[r] - mean) * rstd : 0.f;
-    }
+__device__ __forceinline__ void apply_scale_shift_act(const Prologue& p, int row, int tile, int K,
+                                                      float (&v)[kLaneValues]) {
     if (p.scale != nullptr || p.shift != nullptr) {
         const int64_t entry = row / p.rows_per_entry;
-        float m[kLaneValues];
         if (p.scale != nullptr) {
-            load_tile(static_cast<const T*>(p.scale) + entry * p.scale_stride, tile, K, m);
+            const T* s_row = static_cast<const T*>(p.scale) + entry * p.scale_stride;
 #pragma unroll
-            for (int r = 0; r < kLaneValues; ++r) v[r] *= 1.f + m[r];
+            for (int j = 0; j < 4; ++j) {
+                uint4 raw = make_uint4(0, 0, 0, 0);
+                const int at = run_start(tile, j);
+                if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(s_row + at));
+                float2 f = unpack2<T>(raw.x);
+                v[8 * j + 0] *= 1.f + f.x;
+                v[8 * j + 1] *= 1.f + f.y;
+                f = unpack2<T>(raw.y);
+                v[8 * j + 2] *= 1.f + f.x;
+                v[8 * j + 3] *= 1.f + f.y;
+                f = unpack2<T>(raw.z);
+                v[8 * j + 4] *= 1.f + f.x;
+                v[8 * j + 5] *= 1.f + f.y;
+                f = unpack2<T>(raw.w);
+                v[8 * j + 6] *= 1.f + f.x;
+                v[8 * j + 7] *= 1.f + f.y;
+            }
         }
         if (p.shift != nullptr) {
-            load_tile(static_cast<const T*>(p.shift) + entry * p.shift_stride, tile, K, m);
+            const T* sh_row = static_cast<const T*>(p.shift) + entry * p.shift_stride;
 #pragma unroll
-            for (int r = 0; r < kLaneValues; ++r) v[r] += m[r];
+            for (int j = 0; j < 4; ++j) {
+                uint4 raw = make_uint4(0, 0, 0, 0);
+                const int at = run_start(tile, j);
+                if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(sh_row + at));
+                float2 f = unpack2<T>(raw.x);
+                v[8 * j + 0] += f.x;
+                v[8 * j + 1] += f.y;
+                f = unpack2<T>(raw.y);
+                v[8 * j + 2] += f.x;
+                v[8 * j + 3] += f.y;
+                f = unpack2<T>(raw.z);
+                v[8 * j + 4] += f.x;
+                v[8 * j + 5] += f.y;
+                f = unpack2<T>(raw.w);
+                v[8 * j + 6] += f.x;
+                v[8 * j + 7] += f.y;
+            }
         }
     }
     if (p.activation == kActGelu) {
@@ -247,15 +276,75 @@ __device__ __forceinline__ void apply_prologue(const Prologue& p, int row, int t
     }
 }
 
+// `activation(norm(x) * (1 + scale) + shift)` on the registers, before the rotation.
+template <typename T>
+__device__ __forceinline__ void apply_prologue(const Prologue& p, int row, int tile, int K,
+                                               float (&v)[kLaneValues], float* slots) {
+    const int tiles = blockDim.x >> 5;
+    if (p.norm != kNormNone) {
+        float mean = 0.f;
+        if (p.norm == kNormLayer) {
+            float sum = 0.f;
+#pragma unroll
+            for (int r = 0; r < kLaneValues; ++r) sum += v[r];
+            mean = row_sum(sum, slots, tiles) / float(K);
+        }
+        float squares = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (run_start(tile, j) < K) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float d = v[8 * j + i] - mean;
+                    squares += d * d;
+                }
+            }
+        }
+        const float rstd = rsqrtf(row_sum(squares, slots + 32, tiles) / float(K) + p.eps);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bool ok = run_start(tile, j) < K;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[8 * j + i] = ok ? (v[8 * j + i] - mean) * rstd : 0.f;
+            }
+        }
+    }
+    apply_scale_shift_act<T>(p, row, tile, K, v);
+}
+
+__device__ __forceinline__ float situ_elem(float x, float g) {
+    return (4.f * tanhf(g * 0.25f) / (1.f + expf(-g))) * (25.f * tanhf(x / 25.f));
+}
+
 // The gated SiTU of a row's [hidden | gate] halves: `v` holds the hidden tile, `gate_row` the gate.
 template <typename T>
 __device__ __forceinline__ void apply_situ(const T* gate_row, int tile, int K,
                                            float (&v)[kLaneValues]) {
-    float g[kLaneValues];
-    load_tile(gate_row, tile, K, g);
 #pragma unroll
-    for (int r = 0; r < kLaneValues; ++r)
-        v[r] = (4.f * tanhf(g[r] * 0.25f) / (1.f + expf(-g[r]))) * (25.f * tanhf(v[r] / 25.f));
+    for (int j = 0; j < 4; ++j) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        const int at = run_start(tile, j);
+        if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(gate_row + at));
+        float2 f = unpack2<T>(raw.x);
+        v[8 * j + 0] = situ_elem(v[8 * j + 0], f.x);
+        v[8 * j + 1] = situ_elem(v[8 * j + 1], f.y);
+        f = unpack2<T>(raw.y);
+        v[8 * j + 2] = situ_elem(v[8 * j + 2], f.x);
+        v[8 * j + 3] = situ_elem(v[8 * j + 3], f.y);
+        f = unpack2<T>(raw.z);
+        v[8 * j + 4] = situ_elem(v[8 * j + 4], f.x);
+        v[8 * j + 5] = situ_elem(v[8 * j + 5], f.y);
+        f = unpack2<T>(raw.w);
+        v[8 * j + 6] = situ_elem(v[8 * j + 6], f.x);
+        v[8 * j + 7] = situ_elem(v[8 * j + 7], f.y);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ float swiglu_elem(float g, float u) {
+    const float silu = as_float(from_float<T>(__fdiv_rn(g, 1.f + expf(-g))));
+    return as_float(from_float<T>(silu * u));
 }
 
 // `silu(gate) * up` on the gate tile in the registers, rounded as the eager SwiGLU rounds it:
@@ -263,12 +352,23 @@ __device__ __forceinline__ void apply_situ(const T* gate_row, int tile, int K,
 template <typename T>
 __device__ __forceinline__ void apply_swiglu(const T* up_row, int tile, int K,
                                              float (&v)[kLaneValues]) {
-    float u[kLaneValues];
-    load_tile(up_row, tile, K, u);
 #pragma unroll
-    for (int r = 0; r < kLaneValues; ++r) {
-        const float silu = as_float(from_float<T>(__fdiv_rn(v[r], 1.f + expf(-v[r]))));
-        v[r] = as_float(from_float<T>(silu * u[r]));
+    for (int j = 0; j < 4; ++j) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        const int at = run_start(tile, j);
+        if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(up_row + at));
+        float2 f = unpack2<T>(raw.x);
+        v[8 * j + 0] = swiglu_elem<T>(v[8 * j + 0], f.x);
+        v[8 * j + 1] = swiglu_elem<T>(v[8 * j + 1], f.y);
+        f = unpack2<T>(raw.y);
+        v[8 * j + 2] = swiglu_elem<T>(v[8 * j + 2], f.x);
+        v[8 * j + 3] = swiglu_elem<T>(v[8 * j + 3], f.y);
+        f = unpack2<T>(raw.z);
+        v[8 * j + 4] = swiglu_elem<T>(v[8 * j + 4], f.x);
+        v[8 * j + 5] = swiglu_elem<T>(v[8 * j + 5], f.y);
+        f = unpack2<T>(raw.w);
+        v[8 * j + 6] = swiglu_elem<T>(v[8 * j + 6], f.x);
+        v[8 * j + 7] = swiglu_elem<T>(v[8 * j + 7], f.y);
     }
 }
 
@@ -276,12 +376,48 @@ __device__ __forceinline__ void apply_swiglu(const T* up_row, int tile, int K,
 template <typename T>
 __device__ __forceinline__ void apply_swiglu_halves(const T* gate_row, int tile, int K,
                                                     float (&v)[kLaneValues]) {
-    float g[kLaneValues];
-    load_tile(gate_row, tile, K, g);
 #pragma unroll
-    for (int r = 0; r < kLaneValues; ++r) {
-        const float silu = as_float(from_float<T>(__fdiv_rn(g[r], 1.f + expf(-g[r]))));
-        v[r] = as_float(from_float<T>(silu * v[r]));
+    for (int j = 0; j < 4; ++j) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        const int at = run_start(tile, j);
+        if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(gate_row + at));
+        float2 f = unpack2<T>(raw.x);
+        v[8 * j + 0] = swiglu_elem<T>(f.x, v[8 * j + 0]);
+        v[8 * j + 1] = swiglu_elem<T>(f.y, v[8 * j + 1]);
+        f = unpack2<T>(raw.y);
+        v[8 * j + 2] = swiglu_elem<T>(f.x, v[8 * j + 2]);
+        v[8 * j + 3] = swiglu_elem<T>(f.y, v[8 * j + 3]);
+        f = unpack2<T>(raw.z);
+        v[8 * j + 4] = swiglu_elem<T>(f.x, v[8 * j + 4]);
+        v[8 * j + 5] = swiglu_elem<T>(f.y, v[8 * j + 5]);
+        f = unpack2<T>(raw.w);
+        v[8 * j + 6] = swiglu_elem<T>(f.x, v[8 * j + 6]);
+        v[8 * j + 7] = swiglu_elem<T>(f.y, v[8 * j + 7]);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void apply_multitile_prologue(
+    const Prologue& p, int row, int tile, int K, bool halves, bool gated, const T* in,
+    float mean, float rstd, float (&v)[kLaneValues]) {
+    if (halves) {
+        apply_swiglu_halves(in + K, tile, K, v);
+    } else if (gated) {
+        apply_situ(in + K, tile, K, v);
+    } else if (p.activation == kActSwiglu) {
+        apply_swiglu(static_cast<const T*>(p.up) + int64_t(row) * K, tile, K, v);
+    } else {
+        if (p.norm != kNormNone) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool ok = run_start(tile, j) < K;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    v[8 * j + i] = ok ? (v[8 * j + i] - mean) * rstd : 0.f;
+                }
+            }
+        }
+        apply_scale_shift_act<T>(p, row, tile, K, v);
     }
 }
 
@@ -289,10 +425,11 @@ __device__ __forceinline__ void apply_swiglu_halves(const T* gate_row, int tile,
 // of this kernel: they start their prologue as soon as every block here has begun, and wait
 // for this grid before reading. Before any other kernel the signal does nothing.
 
+// Single-pass kernel for K <= 16384 (<= 16 tiles, <= 512 threads -> 128 regs/thread budget, 0B spills).
 // blockDim (32 * tiles, rows): each warp holds one tile of its row in registers across the
 // barriers, where the row's warps exchange their sums (a prologue's norm) and maxima.
 template <typename T, bool kPrologue, bool kFp8>
-__global__ void __launch_bounds__(1024) quantize_activations_kernel(
+__global__ void __launch_bounds__(512, 1) quantize_activations_kernel(
     const T* __restrict__ x, void* __restrict__ q, float* __restrict__ scales, int M, int K,
     const Prologue prologue) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -338,6 +475,124 @@ __global__ void __launch_bounds__(1024) quantize_activations_kernel(
         store_fp8(static_cast<uint8_t*>(q) + int64_t(row) * K, tile, K, v, scale);
     else
         store_tile(static_cast<int8_t*>(q) + int64_t(row) * K, tile, K, v, 1.f / scale);
+}
+
+constexpr int kMultiTileThreads = 256;
+constexpr int kMultiTileWarps = kMultiTileThreads / 32;
+
+// Multi-tile 2-pass kernel for wide rows K > 16384 (up to kMaxK=32768 and beyond):
+// 8 warps stride across tiles with a 255-reg/thread budget (0B spills across all SMs).
+template <typename T, bool kPrologue, bool kFp8>
+__global__ void __launch_bounds__(kMultiTileThreads, 1) quantize_activations_multitile_kernel(
+    const T* __restrict__ x, void* __restrict__ q, float* __restrict__ scales, int M, int K,
+    const Prologue prologue) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    strassen::ptx::griddepcontrol_launch_dependents();
+#endif
+    (void)M;
+    __shared__ float partial[kPrologue ? 96 : 32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x;
+    const int tiles = (K + kTile - 1) / kTile;
+    const bool halves = kPrologue && prologue.activation == kActSwiglu && prologue.up == nullptr;
+    const bool gated = kPrologue && (prologue.activation == kActSitu || halves);
+    const T* in = x + int64_t(row) * (gated ? 2 * int64_t(K) : K);
+
+    float mean = 0.f;
+    float rstd = 1.f;
+    if constexpr (!kPrologue) {
+        (void)mean;
+        (void)rstd;
+    }
+    if constexpr (kPrologue) {
+        if (!halves && !gated && prologue.activation != kActSwiglu && prologue.norm != kNormNone) {
+            if (prologue.norm == kNormLayer) {
+                float sum = 0.f;
+                for (int t = warp; t < tiles; t += kMultiTileWarps) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int at = run_start(t, j);
+                        if (at < K) {
+                            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(in + at));
+                            float2 f = unpack2<T>(raw.x);
+                            sum += f.x + f.y;
+                            f = unpack2<T>(raw.y);
+                            sum += f.x + f.y;
+                            f = unpack2<T>(raw.z);
+                            sum += f.x + f.y;
+                            f = unpack2<T>(raw.w);
+                            sum += f.x + f.y;
+                        }
+                    }
+                }
+                mean = row_sum(sum, partial + 32, kMultiTileWarps) / float(K);
+            }
+            float squares = 0.f;
+            for (int t = warp; t < tiles; t += kMultiTileWarps) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int at = run_start(t, j);
+                    if (at < K) {
+                        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(in + at));
+                        float2 f = unpack2<T>(raw.x);
+                        float d0 = f.x - mean, d1 = f.y - mean;
+                        squares += d0 * d0 + d1 * d1;
+                        f = unpack2<T>(raw.y);
+                        d0 = f.x - mean;
+                        d1 = f.y - mean;
+                        squares += d0 * d0 + d1 * d1;
+                        f = unpack2<T>(raw.z);
+                        d0 = f.x - mean;
+                        d1 = f.y - mean;
+                        squares += d0 * d0 + d1 * d1;
+                        f = unpack2<T>(raw.w);
+                        d0 = f.x - mean;
+                        d1 = f.y - mean;
+                        squares += d0 * d0 + d1 * d1;
+                    }
+                }
+            }
+            rstd = rsqrtf(row_sum(squares, partial + 64, kMultiTileWarps) / float(K) + prologue.eps);
+        }
+    }
+
+    float amax = 0.f;
+    for (int t = warp; t < tiles; t += kMultiTileWarps) {
+        float v[kLaneValues];
+        load_tile(in, t, K, v);
+        if constexpr (kPrologue) {
+            apply_multitile_prologue<T>(prologue, row, t, K, halves, gated, in, mean, rstd, v);
+        }
+        if constexpr (kFp8) {
+#pragma unroll
+            for (int r = 0; r < kLaneValues; ++r) amax = fmaxf(amax, fabsf(v[r]));
+        } else {
+            rotate_values(v, amax);
+        }
+    }
+    amax = warp_max(amax);
+    if (lane == 0) partial[warp] = amax;
+    __syncthreads();
+    amax = warp_max(lane < kMultiTileWarps ? partial[lane] : 0.f);
+    const float scale = kFp8 ? fmaxf(amax * (1.f / 448.f), 1e-12f) : row_scale(amax);
+    if (threadIdx.x == 0) scales[row] = scale;
+
+    const float inv_scale = kFp8 ? 0.f : (1.f / scale);
+    for (int t = warp; t < tiles; t += kMultiTileWarps) {
+        float v[kLaneValues];
+        load_tile(in, t, K, v);
+        if constexpr (kPrologue) {
+            apply_multitile_prologue<T>(prologue, row, t, K, halves, gated, in, mean, rstd, v);
+        }
+        if constexpr (!kFp8) {
+            float unused = 0.f;
+            rotate_values(v, unused);
+        }
+        if constexpr (kFp8)
+            store_fp8(static_cast<uint8_t*>(q) + int64_t(row) * K, t, K, v, scale);
+        else
+            store_tile(static_cast<int8_t*>(q) + int64_t(row) * K, t, K, v, inv_scale);
+    }
 }
 
 __device__ __forceinline__ int dot16(const int4& a, const int4& b, int acc) {
@@ -414,15 +669,25 @@ template <typename T, bool kFp8>
 cudaError_t quantize_as(const void* x, void* q, float* scales, int M, int K,
                         const Prologue& prologue, cudaStream_t s) {
     const int tiles = (K + kTile - 1) / kTile;
-    const int rows = std::max(1, std::min(M, 8 / tiles));
-    const dim3 grid((M + rows - 1) / rows), block(32 * tiles, rows);
     const bool any = prologue.norm != kNormNone || prologue.scale != nullptr ||
                      prologue.shift != nullptr || prologue.activation != kActNone;
     const T* rows_in = static_cast<const T*>(x);
-    if (any)
-        quantize_activations_kernel<T, true, kFp8><<<grid, block, 0, s>>>(rows_in, q, scales, M, K, prologue);
-    else
-        quantize_activations_kernel<T, false, kFp8><<<grid, block, 0, s>>>(rows_in, q, scales, M, K, prologue);
+    if (tiles <= 16) {
+        const int rows = std::max(1, std::min(M, 8 / tiles));
+        const dim3 grid((M + rows - 1) / rows), block(32 * tiles, rows);
+        if (any)
+            quantize_activations_kernel<T, true, kFp8><<<grid, block, 0, s>>>(rows_in, q, scales, M, K, prologue);
+        else
+            quantize_activations_kernel<T, false, kFp8><<<grid, block, 0, s>>>(rows_in, q, scales, M, K, prologue);
+    } else {
+        const dim3 grid(M), block(kMultiTileThreads, 1);
+        if (any)
+            quantize_activations_multitile_kernel<T, true, kFp8><<<grid, block, 0, s>>>(
+                rows_in, q, scales, M, K, prologue);
+        else
+            quantize_activations_multitile_kernel<T, false, kFp8><<<grid, block, 0, s>>>(
+                rows_in, q, scales, M, K, prologue);
+    }
     return cudaGetLastError();
 }
 
