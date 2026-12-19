@@ -11351,11 +11351,16 @@ mod tests {
                 )
                 .is_err()
         );
-        let qi_fast = crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(
-            &json!({"profile": "fast"}),
-            &inputs,
-        )
-        .unwrap();
+        let qi_meta = crate::model_app::PrepareMeta {
+            application: "qwen_image_2:app",
+            variant_name: "qwen-image-2.1",
+            block_count: 60,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let qi_fast = plugin_host
+            .prepare_request("qwen-image-2", "generate", &json!({"profile": "fast"}), &qi_meta)
+            .unwrap();
         assert_eq!(qi_fast.profile, InferenceProfile::Fast);
         let moss_meta = crate::model_app::PrepareMeta {
             application: "moss_image:app",
@@ -11449,21 +11454,27 @@ mod tests {
             assert_eq!(dc_pol.backend, AttentionBackend::Auto);
         }
         // Fibo-2 and FLUX.2 also parse `profile` / `attention_backend` cleanly and refuse retired keys.
-        let fibo_def = crate::fibo2_app::Fibo2RequestExtras::from_payload(
-            &json!({}),
-            "generate",
-            &inputs,
-        )
-        .unwrap();
+        let fibo_meta = crate::model_app::PrepareMeta {
+            application: "fibo_2:app",
+            variant_name: "fibo-2-dev",
+            block_count: 38,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let fibo_def = plugin_host
+            .prepare_request("fibo-2", "generate", &json!({}), &fibo_meta)
+            .unwrap();
         assert_eq!(fibo_def.profile, InferenceProfile::Quality);
         assert_eq!(fibo_def.attention_backend, None);
         assert!(
-            crate::fibo2_app::Fibo2RequestExtras::from_payload(
-                &json!({"attention_backend": "flash-attn3-fp8"}),
-                "generate",
-                &inputs,
-            )
-            .is_err()
+            plugin_host
+                .prepare_request(
+                    "fibo-2",
+                    "generate",
+                    &json!({"attention_backend": "flash-attn3-fp8"}),
+                    &fibo_meta,
+                )
+                .is_err()
         );
         let flux2_meta = crate::model_app::PrepareMeta {
             application: "flux_2:app",

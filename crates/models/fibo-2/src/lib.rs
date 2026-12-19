@@ -7,12 +7,15 @@
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod caption;
 pub mod config;
 pub mod model;
 pub mod pipeline;
+pub mod plugin;
 
 #[cfg(test)]
 mod tests;
@@ -59,8 +62,16 @@ pub use model::{
 };
 pub use pipeline::{
     FIBO2_HIRES_PASS2_SEED_SALT, FIBO2_TEXT_TOKEN_BUCKET_STEP, Fibo2ContextLatent,
-    Fibo2DenoiseConditioning, Fibo2DenoiseOutput, Fibo2GenerateOutput, Fibo2GenerateParams,
-    Fibo2HiFlowConfig, Fibo2HiresPass2Plan, Fibo2Pipeline, Fibo2TextBundles,
+    Fibo2DenoiseConditioning, Fibo2DenoiseHooks, Fibo2DenoiseOutput, Fibo2GenerateOutput,
+    Fibo2GenerateParams, Fibo2HiFlowConfig, Fibo2HiresPass2Plan, Fibo2Pipeline, Fibo2TextBundles,
     bucket_fibo2_text_len, fibo2_gpu_cfg_euler_step_f32, fibo2_hires_base_size,
     fibo2_hires_pass2_plan,
+};
+pub use plugin::{
+    Fibo2GenerateInputs, Fibo2GenerateInputsFields, Fibo2GenerateTurboInputs,
+    Fibo2GenerateTurboInputsFields, Fibo2ImageInputs, Fibo2ImageInputsFields, Fibo2NoiseSource,
+    Fibo2Plugin, Fibo2Session, RMBG3_GUIDANCE, RMBG3_INSTRUCTION, RMBG3_STEPS, Rmbg3OutputMode,
+    Rmbg3RemoveBackgroundInputs, Rmbg3RemoveBackgroundInputsFields, apply_rmbg3_matte_to_rgba8,
+    assemble_fibo2_bundles_from_15_layers_f32, default_guidance, default_steps,
+    fibo2_text_encode_request, is_rmbg3_request, resolve_fibo2_edit_dimensions, rmbg3_prompt_json,
 };

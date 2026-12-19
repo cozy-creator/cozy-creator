@@ -153,6 +153,7 @@ pub const IDEOGRAM46_LOGSNR_MAX: f64 = 18.0;
 pub const IDEOGRAM46_KNOWN_RESOLUTION: (u32, u32) = (512, 512);
 
 /// Hardcoded 128-element latent shift in `(ph=2, pw=2, C=32)` order (`ideogram4/latent_norm.py`).
+#[allow(clippy::excessive_precision)]
 pub const IDEOGRAM46_LATENT_SHIFT: [f32; 128] = [
     0.01984364, 0.10149707, 0.29689495, 0.27188619, -0.21445648, -0.15979549, 0.05021099,
     -0.15083604, -0.15360136, -0.20131799, 0.01922352, 0.0622626, 0.10140969, -0.06739428,
@@ -176,6 +177,7 @@ pub const IDEOGRAM46_LATENT_SHIFT: [f32; 128] = [
 ];
 
 /// Hardcoded 128-element latent scale in `(ph=2, pw=2, C=32)` order (`ideogram4/latent_norm.py`).
+#[allow(clippy::excessive_precision)]
 pub const IDEOGRAM46_LATENT_SCALE: [f32; 128] = [
     1.63933691, 1.70204478, 1.73642566, 1.90004803, 1.6675316, 1.69059584, 1.56853198, 1.62314944,
     1.89106626, 1.58086668, 1.60822129, 1.60962993, 1.63322129, 1.56074359, 1.73419528, 1.7919265,
@@ -258,6 +260,7 @@ pub fn ndtri_f64(u: f64) -> f64 {
         return f64::INFINITY;
     }
 
+    #[allow(clippy::excessive_precision)]
     const A: [f64; 6] = [
         -3.969683028665376e+01,
         2.209460984245205e+02,

@@ -8,13 +8,13 @@ use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS,
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
@@ -22,24 +22,24 @@ pub struct GenerateInput {
     pub denoise: Option<f64>,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"depth\",\"inpaint\",\"lineart\",\"pose\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "mask_image", alias = "inpaint_mask")]
     pub mask: Option<StagedMedia>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048².")]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
@@ -47,14 +47,14 @@ pub struct GenerateTurboInput {
     pub denoise: Option<f64>,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"depth\",\"inpaint\",\"lineart\",\"pose\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "mask_image", alias = "inpaint_mask")]
     pub mask: Option<StagedMedia>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions.")]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -69,7 +69,7 @@ pub struct ImageInput {
     pub denoise: Option<f64>,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"depth\",\"inpaint\",\"lineart\",\"pose\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), alias = "mask_image", alias = "inpaint_mask")]
     pub mask: Option<StagedMedia>,
 }
 

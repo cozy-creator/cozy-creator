@@ -622,7 +622,7 @@ fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_graph_cache() {
         grid_w: 2,
     };
     let ref1 = Ideogram46ReferenceLatent {
-        tokens_bf16: make_bf16_bytes(&deterministic_vec(1 * cfg.ref_in_channels, 22, 0.2)),
+        tokens_bf16: make_bf16_bytes(&deterministic_vec(cfg.ref_in_channels, 22, 0.2)),
         grid_h: 1,
         grid_w: 1,
     };

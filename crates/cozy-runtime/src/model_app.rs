@@ -1190,20 +1190,17 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with the remaining 12 unmigrated `ModelApp`
+    /// Build the default runtime registry populated with the remaining 8 unmigrated `ModelApp`
     /// families while migrated Strassen v1 `ModelPlugin`s (`flux3-klein`, `flux2`, `moss-image`,
     /// `ltx25`, `kandinsky-6`, `steppe-h3-video`, `hunyuan-image-3`, `hy-nomas`, `hidream-o1`,
-    /// `anima`) are served FIRST by [`crate::plugin_host::PluginHost::default_builtin`].
+    /// `anima`, `qwen-image-2`, `ideogram-4-6`, `fibo-2`, `krea2`) are served FIRST by
+    /// [`crate::plugin_host::PluginHost::default_builtin`].
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
         reg.register(crate::upscale_dat2_app::UpscaleDat2App);
         reg.register(crate::face_identity_app::FaceIdentityApp);
         reg.register(crate::sdxl_app::SdxlApp);
-        reg.register(crate::fibo2_app::Fibo2App);
-        reg.register(crate::qwen_image_2_app::QwenImage2App);
-        reg.register(crate::ideogram_4_6_app::Ideogram46App);
-        reg.register(crate::krea2_app::Krea2App);
         reg.register(crate::p_h3_image_app::PH3ImageApp);
         reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
         reg.register(crate::minimax_h3_app::MinimaxH3App);
@@ -2037,10 +2034,6 @@ mod tests {
             "upscale-dat2",
             "face-identity",
             "sdxl",
-            "fibo-2",
-            "qwen-image-2",
-            "ideogram-4-6",
-            "krea2",
             "p-h3-image",
             "minimax-h3-image",
             "minimax-h3",
@@ -2060,6 +2053,10 @@ mod tests {
             "hy-nomas",
             "hidream-o1",
             "anima",
+            "qwen-image-2",
+            "ideogram-4-6",
+            "fibo-2",
+            "krea2",
         ] {
             assert!(
                 plugins.registry().contains(migrated) && !reg.contains(migrated),
@@ -2147,6 +2144,7 @@ mod tests {
     #[test]
     fn wave2a_apps_enforce_host_envelope_deny_unknown_fields_and_denoise_geometry() {
         let reg = AppRegistry::default_builtin();
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let staged = StagedInputs::empty();
 
         // 1. face-identity: non-VMM utility, no DenoiseGeometry, accepts host envelope, refuses unknown.
@@ -2183,9 +2181,7 @@ mod tests {
         );
 
         // 2. Diffusion Wave 2A families: verify host envelope accepted, unknown refused,
-        //    and DenoiseGeometry populated cleanly (routed via `PluginHost` for migrated
-        //    `anima` & `hidream-o1`, and `AppRegistry` for legacy families).
-        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
+        //    and DenoiseGeometry populated cleanly (migrated plugins via PluginHost, legacy via AppRegistry).
         let cases: &[(&str, &str, &str, &str, u32)] = &[
             ("sdxl", "sdxl:app", "sdxl-base-1.0", "generate", sdxl::SDXL_DEFAULT_TEXT_TOKENS),
             ("anima", "anima:app", "anima-base-28l-2048d", "generate", strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET),
@@ -2196,9 +2192,7 @@ mod tests {
                 "qwen_image_2:app",
                 "qwen-image-2.1",
                 "generate",
-                crate::qwen_image_2_app::estimate_qwen2_text_tokens(
-                    "a ceramic teapot on a wooden desk",
-                ),
+                qwen_image_2::estimate_qwen2_text_tokens("a ceramic teapot on a wooden desk"),
             ),
         ];
         for &(family, app_name, variant, ep, expected_txt_tokens) in cases {
@@ -2217,11 +2211,11 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-            let (geometry, err) = if plugin_host.registry().contains(family) {
-                let prep = plugin_host
+            let (geometry, err) = if plugins.registry().contains(family) {
+                let prep = plugins
                     .prepare_request(family, ep, &payload, &meta)
                     .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
-                let err = plugin_host
+                let err = plugins
                     .prepare_request(family, ep, &json!({"prompt": "hi", "rogue_field": 123}), &meta)
                     .err()
                     .unwrap_or_else(|| panic!("{family} must reject unknown field"));
@@ -2248,8 +2242,7 @@ mod tests {
             );
         }
 
-        // 3. rmbg-3 via `fibo-2` family sets RMBG-3 defaults and enforces deny_unknown_fields.
-        let fibo2 = reg.get("fibo-2").expect("fibo-2 registered");
+        // 3. rmbg-3 via `fibo-2` plugin sets RMBG-3 defaults and enforces deny_unknown_fields.
         let rmbg_meta = PrepareMeta {
             application: "rmbg_3:app",
             variant_name: "rmbg-3.0",
@@ -2257,28 +2250,24 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let rmbg_prep = fibo2
-            .parse_prepared(
+        let rmbg_prep = plugins
+            .prepare_request(
+                "fibo-2",
                 "remove_background",
                 &json!({"image": {"asset": "img-0"}, "output_mode": "rgba", "lora_mode": "bake"}),
-                &staged,
                 &rmbg_meta,
             )
             .expect("rmbg-3 remove_background must succeed");
         assert_eq!(rmbg_prep.features.get("output_mode"), Some(&json!("rgba")));
-        let rmbg_req = rmbg_prep
-            .request
-            .downcast_ref::<crate::fibo2_app::Fibo2AppRequest>()
-            .expect("Fibo2AppRequest");
-        assert!(rmbg_req.params.turbo);
-        assert_eq!(rmbg_req.params.steps, crate::fibo2_app::RMBG3_STEPS);
-        assert_eq!(rmbg_req.params.seed, 0);
+        assert_eq!(rmbg_prep.features.get("turbo"), Some(&json!(true)));
+        assert_eq!(rmbg_prep.features.get("steps"), Some(&json!(fibo_2::RMBG3_STEPS)));
+        assert_eq!(rmbg_prep.features.get("seed"), Some(&json!(0)));
         assert!(
-            fibo2
-                .parse_prepared(
+            plugins
+                .prepare_request(
+                    "fibo-2",
                     "remove_background",
                     &json!({"image": {"asset": "img-0"}, "rogue_rmbg_field": true}),
-                    &staged,
                     &rmbg_meta,
                 )
                 .is_err()
@@ -2310,13 +2299,11 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let qwen_err = reg
-            .get("qwen-image-2")
-            .unwrap()
-            .parse_prepared(
+        let qwen_err = plugins
+            .prepare_request(
+                "qwen-image-2",
                 "generate",
                 &json!({"prompt": "hi", "keep_unchanged": true}),
-                &staged,
                 &qwen_meta,
             )
             .err()
@@ -2330,6 +2317,7 @@ mod tests {
     #[test]
     fn wave2b_apps_enforce_host_envelope_deny_unknown_fields_denoise_geometry_and_pre_encode() {
         let reg = AppRegistry::default_builtin();
+        let plugins = crate::plugin_host::PluginHost::default_builtin();
         let staged = StagedInputs::empty();
 
         // 1. All 6 Wave 2B image families accept HOST_ENVELOPE_FIELDS + attention_kernel_pin,
@@ -2378,7 +2366,6 @@ mod tests {
             ),
         ];
 
-        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
         for &(family, app_name, variant, ep, expected_txt_tokens, expects_t2i_pre_encode) in cases {
             let meta = PrepareMeta {
                 application: app_name,
@@ -2395,24 +2382,16 @@ mod tests {
                 "face_identity": "off",
             });
             crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
-            let (geometry, has_pre_encode, err, ku_err) = if plugin_host.registry().contains(family)
-            {
-                let prep = plugin_host
+            let (geometry, has_pre_encode, err, ku_err) = if plugins.registry().contains(family) {
+                let prep = plugins
                     .prepare_request(family, ep, &payload, &meta)
-                    .unwrap_or_else(|e| {
-                        panic!("{family} rejected valid payload + host envelope: {e}")
-                    });
-                let err = plugin_host
+                    .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+                let err = plugins
                     .prepare_request(family, ep, &json!({"prompt": "hi", "rogue_field": 123}), &meta)
                     .err()
                     .unwrap_or_else(|| panic!("{family} must reject unknown field"));
-                let ku_err = plugin_host
-                    .prepare_request(
-                        family,
-                        ep,
-                        &json!({"prompt": "hi", "keep_unchanged": true}),
-                        &meta,
-                    )
+                let ku_err = plugins
+                    .prepare_request(family, ep, &json!({"prompt": "hi", "keep_unchanged": true}), &meta)
                     .err()
                     .unwrap_or_else(|| panic!("{family} must refuse retired keep_unchanged"));
                 (prep.geometry, prep.pre_encode_query.is_some(), err, ku_err)
@@ -2420,9 +2399,7 @@ mod tests {
                 let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
                 let prep = app
                     .parse_prepared(ep, &payload, &staged, &meta)
-                    .unwrap_or_else(|e| {
-                        panic!("{family} rejected valid payload + host envelope: {e}")
-                    });
+                    .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
                 let err = app
                     .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
                     .err()
@@ -2460,7 +2437,6 @@ mod tests {
 
         // 2. Ideogram 4.6: preserves `edit_frame` and refuses retired `snapback` /
         //    `diff_snapback` (Rule #2).
-        let ideo = reg.get("ideogram-4-6").expect("ideogram-4-6 registered");
         let ideo_meta = PrepareMeta {
             application: "ideogram_4_6:app",
             variant_name: "ideogram-4.6",
@@ -2468,31 +2444,36 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let ideo_prep = ideo
-            .parse_prepared(
+        let ideo_prep = plugins
+            .prepare_request(
+                "ideogram-4-6",
                 "generate",
                 &json!({
                     "prompt": "editorial portrait",
                     "edit_frame": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.5}
                 }),
-                &staged,
                 &ideo_meta,
             )
             .expect("ideogram-4-6 edit_frame");
-        let ideo_req = ideo_prep
-            .request
-            .downcast_ref::<crate::ideogram_4_6_app::Ideogram46AppRequest>()
-            .expect("Ideogram46AppRequest");
-        assert!(
-            ideo_req.extras.edit_frame.is_some(),
+        assert_eq!(
+            ideo_prep.features.get("edit_frame"),
+            Some(&json!(true)),
             "edit_frame must NOT be stripped from ideogram-4-6"
         );
+        assert!(
+            !ideo_prep
+                .adjustments
+                .iter()
+                .any(|a| a.get("field") == Some(&json!("edit_frame"))),
+            "edit_frame must NOT produce an ignored adjustment on ideogram-4-6: {:?}",
+            ideo_prep.adjustments
+        );
         for retired in ["snapback", "diff_snapback"] {
-            let err = ideo
-                .parse_prepared(
+            let err = plugins
+                .prepare_request(
+                    "ideogram-4-6",
                     "generate",
                     &json!({"prompt": "hi", retired: 0.25}),
-                    &staged,
                     &ideo_meta,
                 )
                 .err()
@@ -2505,7 +2486,6 @@ mod tests {
 
         // 3. Krea-2: skips pre_encode_query when references are supplied, and estimates reference
         //    tokens in DenoiseGeometry.
-        let krea2 = reg.get("krea2").expect("krea2 registered");
         let krea_meta = PrepareMeta {
             application: "krea_2:app",
             variant_name: "krea-2-dev",
@@ -2513,8 +2493,9 @@ mod tests {
             residency_mode: None,
             output_schema: None,
         };
-        let krea_ref_prep = krea2
-            .parse_prepared(
+        let krea_ref_prep = plugins
+            .prepare_request(
+                "krea2",
                 "generate",
                 &json!({
                     "prompt": "restyle this subject",
@@ -2522,10 +2503,9 @@ mod tests {
                     "height": 1024,
                     "references": [{"asset": "r1"}]
                 }),
-                &staged,
                 &krea_meta,
             )
-            .expect("krea2 reference parse_prepared");
+            .expect("krea2 reference prepare_request");
         assert!(
             krea_ref_prep.pre_encode_query.is_none(),
             "krea2 must skip pre-encode when references are present"

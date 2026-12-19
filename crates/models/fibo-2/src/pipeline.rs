@@ -2,14 +2,16 @@
 //! strict-FP32 latents, 2-pass CFG, text-image noise gate `t <= 0.9`, `Flux2Vae`, and `LoraSet`).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use strassen::adapter::{AttentionPolicy, LoraSet};
 use strassen::ctx::StepCtx;
+use strassen::diffusion::{CfgArgs, cfg_blend_f32_or_bf16, cfg_blend_slice_f32};
 use strassen::engine::Engine;
 use strassen::graph::{GraphStats, StepGraph};
 use strassen::nn::{self, RopeTable};
 use strassen::tensor::{DType, Tensor};
-use strassen::{Error, Result};
+use strassen::{Error, Result, StepYieldGate};
 use strassen_components::fixture::{DeterministicNormalRng, bf16_bytes_to_f32, f32_to_bf16_bytes};
 use strassen_components::hires::{
     hiflow_anchor_weight, hiflow_guide_velocity_host_f32, inverse_exp_shift_schedule,
@@ -361,7 +363,8 @@ impl Fibo2GenerateOutput {
 /// Strict-FP32 CFG + FlowMatch Euler update executed entirely on-device (GPU or CPU),
 /// eliminating per-step D2H/H2D round-trips while keeping `latents_f32` in exact FP32:
 /// - Non-CFG: `latents_f32 += dt * f32(pred_cond)`
-/// - CFG: `latents_f32 += dt * (f32(pred_uncond) + guidance_scale * (f32(pred_cond) - f32(pred_uncond)))`
+/// - CFG: `latents_f32 += dt * cfg_blend_f32_or_bf16(CfgArgs { cond, uncond, scale })`
+///   using compile-time-safe named [`CfgArgs`].
 pub fn fibo2_gpu_cfg_euler_step_f32(
     ctx: &StepCtx,
     latents_f32: &mut Tensor,
@@ -371,18 +374,34 @@ pub fn fibo2_gpu_cfg_euler_step_f32(
     dt: f32,
 ) -> Result<()> {
     ctx.scope(|s| {
-        let mut v_cond = nn::to_dtype(s, pred_cond, DType::F32)?;
+        let v_cond = nn::to_dtype(s, pred_cond, DType::F32)?;
         if let Some(pu) = pred_uncond {
-            let mut v_uncond = nn::to_dtype(s, pu, DType::F32)?;
-            nn::scale_in_place(s, &mut v_cond, guidance_scale * dt)?;
-            nn::scale_in_place(s, &mut v_uncond, (1.0 - guidance_scale) * dt)?;
-            nn::add_in_place(s, &mut v_cond, &v_uncond)?;
-            nn::add_in_place(s, latents_f32, &v_cond)
+            let v_uncond = nn::to_dtype(s, pu, DType::F32)?;
+            let blended = cfg_blend_f32_or_bf16(
+                s,
+                CfgArgs {
+                    cond: &v_cond,
+                    uncond: &v_uncond,
+                    scale: guidance_scale,
+                },
+            )?;
+            nn::euler_step_in_place(s, latents_f32, &blended, dt)
         } else {
-            nn::scale_in_place(s, &mut v_cond, dt)?;
-            nn::add_in_place(s, latents_f32, &v_cond)
+            nn::euler_step_in_place(s, latents_f32, &v_cond, dt)
         }
     })
+}
+
+/// Callback receiving final host FP32 latents and their `(tokens, channels)` dimensions.
+pub type Fibo2FinalLatentsTap<'a> = &'a mut dyn FnMut(&[f32], usize, usize);
+
+/// Optional cooperative preemption & parity-tap hooks for [`Fibo2Pipeline`] denoising runs.
+#[derive(Default)]
+pub struct Fibo2DenoiseHooks<'a> {
+    pub yield_gate: Option<&'a Arc<StepYieldGate>>,
+    pub cancel_flag: Option<&'a AtomicBool>,
+    pub on_step0_velocity: Option<&'a mut dyn FnMut(Vec<f32>, usize, usize)>,
+    pub on_final_latents: Option<Fibo2FinalLatentsTap<'a>>,
 }
 
 /// Geometry key determining whether cached persistent staging buffers and captured
@@ -450,12 +469,9 @@ fn mix_bytes_128(mut h1: u64, mut h2: u64, bytes: &[u8]) -> (u64, u64) {
     const K2: u64 = 0xbf58_476d_1ce4_e5b9;
     h1 = (h1 ^ (bytes.len() as u64)).wrapping_mul(K1);
     h2 = (h2 ^ (bytes.len() as u64).rotate_left(17)).wrapping_mul(K2);
-    let chunks = bytes.chunks_exact(8);
-    let rem = chunks.remainder();
-    for chunk in chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
         h1 = (h1 ^ w).wrapping_mul(K1).rotate_left(27);
         h2 = (h2 ^ w.wrapping_add(K2)).wrapping_mul(K2).rotate_left(31);
     }
@@ -1185,23 +1201,26 @@ impl Fibo2Pipeline {
         let img_tokens =
             ((params.height / FIBO2_PIXEL_STRIDE) * (params.width / FIBO2_PIXEL_STRIDE)) as usize;
         let sigmas = fibo2_sigmas_with_terminal(params.steps, img_tokens);
-        self.denoise_with_schedule(
+        self.denoise_with_schedule_and_hooks(
             params,
             cond,
             latents_f32,
             &sigmas,
             None,
             None,
+            &mut Fibo2DenoiseHooks::default(),
             on_step,
             is_cancelled,
         )
     }
 
     /// Core Fibo 2.0 denoising loop parameterized over an explicit `sigmas` schedule (length
-    /// `steps + 1`, ending at `0.0`), optional NTK-by-parts `rope_base_grid`, and optional
-    /// HiFlow-Lite `(anchor_f32, config)` for Pass-2 high-resolution refinement.
+    /// `steps + 1`, ending at `0.0`), optional NTK-by-parts `rope_base_grid`, optional
+    /// HiFlow-Lite `(anchor_f32, config)` for Pass-2 high-resolution refinement, and optional
+    /// [`Fibo2DenoiseHooks`] for cooperative `StepYieldGate` preemption and `v.step0` /
+    /// `latent.final` parity taps.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn denoise_with_schedule<F, C>(
+    pub(crate) fn denoise_with_schedule_and_hooks<F, C>(
         &mut self,
         params: &Fibo2GenerateParams,
         cond: &Fibo2DenoiseConditioning,
@@ -1209,6 +1228,7 @@ impl Fibo2Pipeline {
         sigmas: &[f64],
         rope_base_grid: Option<(usize, usize)>,
         hiflow: Option<(&[f32], Fibo2HiFlowConfig)>,
+        hooks: &mut Fibo2DenoiseHooks<'_>,
         mut on_step: F,
         mut is_cancelled: C,
     ) -> Result<Fibo2DenoiseOutput>
@@ -1377,6 +1397,7 @@ impl Fibo2Pipeline {
         let mut active_is_base = initial_use_base;
         let mut steps_executed = 0usize;
         let mut cancelled = false;
+        let _yield_loop_guard = hooks.yield_gate.map(|g| g.enter_loop());
         let _plan_guard = self.engine.denoise_plan_guard();
 
         for step_idx in 0..total_steps {
@@ -1516,13 +1537,26 @@ impl Fibo2Pipeline {
                 if let Some((anchor_chw, lambda, beta_hf)) = active_hiflow {
                     // HiFlow-Lite low-frequency velocity anchor & HF acceleration in host FP32 CHW
                     // (`[patch_c, rows, cols]`), writing back into fixed-VA `warm.latents_f32`.
-                    let mut v_hi = step_ctx.to_host_f32(&warm.pred_cond_bf16)?;
-                    if let Some(ref pu) = warm.pred_uncond_bf16 {
+                    let v_cond = step_ctx.to_host_f32(&warm.pred_cond_bf16)?;
+                    let v_hi = if let Some(ref pu) = warm.pred_uncond_bf16 {
                         let v_uncond = step_ctx.to_host_f32(pu)?;
-                        let gs = params.guidance_scale;
-                        for (vc, vu) in v_hi.iter_mut().zip(v_uncond.iter()) {
-                            *vc = *vu + gs * (*vc - *vu);
-                        }
+                        let mut blended = vec![0.0_f32; v_cond.len()];
+                        cfg_blend_slice_f32(
+                            CfgArgs {
+                                cond: &v_cond,
+                                uncond: &v_uncond,
+                                scale: params.guidance_scale,
+                            },
+                            &mut blended,
+                        )?;
+                        blended
+                    } else {
+                        v_cond
+                    };
+                    if step_idx == 0
+                        && let Some(tap_v0) = hooks.on_step0_velocity.as_deref_mut()
+                    {
+                        tap_v0(v_hi.clone(), img_tokens, patch_c);
                     }
                     let mut z_t = step_ctx.to_host_f32(&warm.latents_f32)?;
                     let v_hi_chw = tokens_to_chw_f32(&v_hi, img_tokens, patch_c);
@@ -1549,6 +1583,27 @@ impl Fibo2Pipeline {
                         nn::copy_into(s, &lat_tmp, &mut warm.latents_f32)
                     })?;
                 } else {
+                    if step_idx == 0
+                        && let Some(tap_v0) = hooks.on_step0_velocity.as_deref_mut()
+                    {
+                        let v_cond = step_ctx.to_host_f32(&warm.pred_cond_bf16)?;
+                        let v0 = if let Some(ref pu) = warm.pred_uncond_bf16 {
+                            let v_uncond = step_ctx.to_host_f32(pu)?;
+                            let mut blended = vec![0.0_f32; v_cond.len()];
+                            cfg_blend_slice_f32(
+                                CfgArgs {
+                                    cond: &v_cond,
+                                    uncond: &v_uncond,
+                                    scale: params.guidance_scale,
+                                },
+                                &mut blended,
+                            )?;
+                            blended
+                        } else {
+                            v_cond
+                        };
+                        tap_v0(v0, img_tokens, patch_c);
+                    }
                     // Strict-FP32 CFG blend + FlowMatch Euler update 100% on-device!
                     fibo2_gpu_cfg_euler_step_f32(
                         step_ctx,
@@ -1564,12 +1619,37 @@ impl Fibo2Pipeline {
             }
             steps_executed += 1;
             on_step(steps_executed, total_steps);
+
+            // Cooperative Tier-2 step-boundary preemption (`xs-262`).
+            if steps_executed < total_steps
+                && let Some(gate) = hooks.yield_gate
+            {
+                let loras_resume = self
+                    .loras
+                    .clone()
+                    .unwrap_or_else(LoraSet::empty_arc);
+                let allow_plan_activate = !graphs_active || step_idx >= 1;
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    hooks.cancel_flag,
+                    &mut self.transformer,
+                    |tf| {
+                        self.engine.sync_compute()?;
+                        tf.suspend_vmm_plans();
+                        Ok(self.engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |tf| tf.resume_vmm_plans(&loras_resume, allow_plan_activate),
+                )?;
+            }
         }
 
         let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
         let warm = self.warm_states.last().expect("active warm state");
         self.last_graph_stats = warm.graph.stats();
         let out_latents_f32 = step_ctx.to_host_f32(&warm.latents_f32)?;
+        if let Some(tap_lat) = hooks.on_final_latents.as_deref_mut() {
+            tap_lat(&out_latents_f32, img_tokens, patch_c);
+        }
 
         Ok(Fibo2DenoiseOutput {
             latents_f32: out_latents_f32,
@@ -1689,7 +1769,54 @@ impl Fibo2Pipeline {
         F: FnMut(usize, usize),
         C: FnMut() -> bool,
     {
-        let denoise = self.denoise(params, cond, initial_latents_f32, on_step, is_cancelled)?;
+        self.generate_rgba8_with_hooks(
+            params,
+            cond,
+            initial_latents_f32,
+            &mut Fibo2DenoiseHooks::default(),
+            on_step,
+            is_cancelled,
+        )
+    }
+
+    /// Same as [`Self::generate_rgba8`] with [`Fibo2DenoiseHooks`] for preemption and parity taps.
+    pub fn generate_rgba8_with_hooks<F, C>(
+        &mut self,
+        params: &Fibo2GenerateParams,
+        cond: &Fibo2DenoiseConditioning,
+        initial_latents_f32: Vec<f32>,
+        hooks: &mut Fibo2DenoiseHooks<'_>,
+        on_step: F,
+        is_cancelled: C,
+    ) -> Result<Fibo2GenerateOutput>
+    where
+        F: FnMut(usize, usize),
+        C: FnMut() -> bool,
+    {
+        if params.width == 0
+            || params.height == 0
+            || !params.width.is_multiple_of(FIBO2_PIXEL_STRIDE)
+            || !params.height.is_multiple_of(FIBO2_PIXEL_STRIDE)
+        {
+            return Err(Error::Config(format!(
+                "Fibo2Pipeline dimensions ({}x{}) must be positive multiples of {FIBO2_PIXEL_STRIDE}",
+                params.width, params.height
+            )));
+        }
+        let img_tokens =
+            ((params.height / FIBO2_PIXEL_STRIDE) * (params.width / FIBO2_PIXEL_STRIDE)) as usize;
+        let sigmas = fibo2_sigmas_with_terminal(params.steps, img_tokens);
+        let denoise = self.denoise_with_schedule_and_hooks(
+            params,
+            cond,
+            initial_latents_f32,
+            &sigmas,
+            None,
+            None,
+            hooks,
+            on_step,
+            is_cancelled,
+        )?;
         if denoise.cancelled {
             return Ok(Fibo2GenerateOutput::cancelled(
                 params,
@@ -1706,19 +1833,7 @@ impl Fibo2Pipeline {
         })
     }
 
-    /// Native training-free two-stage 2–4 MP high-resolution generation:
-    /// - **Pass 1** at native 1 MP (`base_dims`, defaulting to [`fibo2_hires_base_size`]):
-    ///   full `params.steps`, native RoPE.
-    /// - **Pixel-space transition:** `vae.decode_tokens_to_rgb8` -> Lanczos-3 RGB8 upscale to
-    ///   `(params.width, params.height)` -> `vae.encode_rgb8_to_tokens_tiled` -> FP32 `x_0_hi`.
-    /// - **Pass 2** at `(params.width, params.height)` initialized with
-    ///   `z_{t_start} = (1 - t_start) * x_0_hi + t_start * eps` (`params.seed ^ 0x4849_5245_5302`),
-    ///   NTK-by-parts 2D spatial RoPE, Esser log-SNR `mu` + `inverse_exp_shift_schedule`, and
-    ///   HiFlow-Lite low-frequency velocity anchoring / HF acceleration.
-    /// - **Final decode:** tiled `Flux2Vae::decode_tokens_to_rgb8` without container encoding.
-    ///
-    /// `on_progress(stage, step, total)` emits `"denoising (1 MP)"`, `"upscaling"` (`total == 0`),
-    /// and `"refining"`.
+    /// Native training-free two-stage 2–4 MP high-resolution generation.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_hires_rgba8<F, C>(
         &mut self,
@@ -1727,6 +1842,35 @@ impl Fibo2Pipeline {
         base_dims: Option<(u32, u32)>,
         cond: &Fibo2DenoiseConditioning,
         pass1_initial_latents_f32: Vec<f32>,
+        on_progress: F,
+        is_cancelled: C,
+    ) -> Result<Fibo2GenerateOutput>
+    where
+        F: FnMut(&str, usize, usize),
+        C: FnMut() -> bool,
+    {
+        self.generate_hires_rgba8_with_hooks(
+            params,
+            turbo,
+            base_dims,
+            cond,
+            pass1_initial_latents_f32,
+            &mut Fibo2DenoiseHooks::default(),
+            on_progress,
+            is_cancelled,
+        )
+    }
+
+    /// Same as [`Self::generate_hires_rgba8`] with [`Fibo2DenoiseHooks`] for preemption and parity taps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_hires_rgba8_with_hooks<F, C>(
+        &mut self,
+        params: &Fibo2GenerateParams,
+        turbo: bool,
+        base_dims: Option<(u32, u32)>,
+        cond: &Fibo2DenoiseConditioning,
+        pass1_initial_latents_f32: Vec<f32>,
+        hooks: &mut Fibo2DenoiseHooks<'_>,
         mut on_progress: F,
         mut is_cancelled: C,
     ) -> Result<Fibo2GenerateOutput>
@@ -1776,10 +1920,22 @@ impl Fibo2Pipeline {
         if !is_cancelled() {
             on_progress("denoising (1 MP)", 0, pass1_steps);
         }
-        let pass1 = self.denoise(
+        let pass1_img_tokens = base_rows * base_cols;
+        let pass1_sigmas = fibo2_sigmas_with_terminal(pass1_params.steps, pass1_img_tokens);
+        let mut pass1_hooks = Fibo2DenoiseHooks {
+            yield_gate: hooks.yield_gate,
+            cancel_flag: hooks.cancel_flag,
+            on_step0_velocity: hooks.on_step0_velocity.take(),
+            on_final_latents: None,
+        };
+        let pass1 = self.denoise_with_schedule_and_hooks(
             &pass1_params,
             cond,
             pass1_initial_latents_f32,
+            &pass1_sigmas,
+            None,
+            None,
+            &mut pass1_hooks,
             |step, total| on_progress("denoising (1 MP)", step, total),
             &mut is_cancelled,
         )?;
@@ -1861,13 +2017,20 @@ impl Fibo2Pipeline {
             text_images_max_noise_level: params.text_images_max_noise_level,
         };
         on_progress("refining", 0, plan.refine_steps);
-        let pass2 = self.denoise_with_schedule(
+        let mut pass2_hooks = Fibo2DenoiseHooks {
+            yield_gate: hooks.yield_gate,
+            cancel_flag: hooks.cancel_flag,
+            on_step0_velocity: None,
+            on_final_latents: hooks.on_final_latents.take(),
+        };
+        let pass2 = self.denoise_with_schedule_and_hooks(
             &pass2_params,
             cond,
             pass2_init_f32,
             &plan.sigmas,
             Some((base_rows, base_cols)),
             Some((&x_0_hi, plan.hiflow)),
+            &mut pass2_hooks,
             |step, total| on_progress("refining", step, total),
             &mut is_cancelled,
         )?;

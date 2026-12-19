@@ -13,11 +13,12 @@ fn default_true() -> bool {
 }
 
 /// Raw interleaved RGB8 image attached to a multimodal VLM [`TextEncodeRequest`] (e.g.
-/// MOSS-Image Qwen3.5 control pictures or Qwen-Image-2 VLM edits).
+/// MOSS-Image Qwen3.5, Fibo 2.0, Krea 2, or Qwen-Image 2.1 VLM edits).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextEncodeRgbImage {
     pub width: u32,
     pub height: u32,
+    /// Tightly-packed interleaved RGB24 bytes (`width * height * 3`).
     pub rgb: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -32,8 +33,37 @@ impl TextEncodeRgbImage {
             id,
         }
     }
+
+    /// Construct a validated tightly-packed RGB24 image (`width > 0`, `height > 0`,
+    /// `rgb.len() == width * height * 3`).
+    pub fn validated(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| {
+                ModelError::InvalidInput("TextEncodeRgbImage dimensions overflow".into())
+            })?;
+        if width == 0 || height == 0 || rgb.len() != expected {
+            return Err(ModelError::InvalidInput(format!(
+                "TextEncodeRgbImage {width}x{height} expected {expected} RGB bytes, got {}",
+                rgb.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgb,
+            id: None,
+        })
+    }
 }
 
+/// Ordered multimodal reference entry passed to vision-language text encoders (e.g. Qwen-Image 2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TextEncodeRefMedia {
+    Image(TextEncodeRgbImage),
+}
 /// Model-agnostic text-encoding request issued by a [`crate::ModelPlugin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextEncodeRequest {
@@ -45,6 +75,9 @@ pub struct TextEncodeRequest {
     pub layer_indices: Vec<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Optional hidden-state packing mode (e.g. `"gemma_interleaved"` for Ideogram 4.6 / LTX-2.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing: Option<String>,
     /// Optional right-padding multiple for hidden-state sequence length (e.g. `80`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_multiple: Option<usize>,
@@ -55,6 +88,13 @@ pub struct TextEncodeRequest {
     /// decoder layer output indexing (`false`).
     #[serde(default)]
     pub hf_hidden_state_index: bool,
+    /// When `true`, also append post-final-norm hidden states after `layer_indices`.
+    #[serde(default)]
+    pub include_final_norm: bool,
+    /// When `true`, capture the last transformer block's raw pre-final-RMSNorm output
+    /// (`l_out-{n_layer - 1}`, used by Qwen-Image 2.1).
+    #[serde(default)]
+    pub pre_final_norm: bool,
     /// Concatenate extracted layers along the hidden dimension (`true` by default).
     #[serde(default = "default_true")]
     pub concat_layers: bool,
@@ -64,31 +104,31 @@ pub struct TextEncodeRequest {
     /// Whether special control tokens embedded in `prompt` (e.g. `<|im_start|>`) are parsed.
     #[serde(default)]
     pub parse_special: bool,
+    /// Optional Qwen3-VL prompt presentation mode (`"t2va"`, `"fl2va"`, `"ref2va"`,
+    /// `"minimax_h3_image"`, `"qwen_image_2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen3vl_mode: Option<String>,
+    /// Number of leading prefix tokens to drop from the encoded sequence (`0` by default; `34` for Krea 2).
+    #[serde(default)]
+    pub drop_idx: usize,
+    /// Whether to return `<|image_pad|>` boolean mask positions alongside hidden states (Qwen-Image 2.1).
+    #[serde(default)]
+    pub return_image_pad_mask: bool,
+    /// Optional explicit output dtype (`None` = BF16 default, `Some("f32")` for Fibo 2.0 unit-RMSNorm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
+    /// Optional inline RGB images aligned 1:1 with `<__media__>` markers (Fibo 2.0, Krea 2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<TextEncodeRgbImage>,
+    /// Optional ordered multimodal references for Qwen3-VL modes (Qwen-Image 2.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<TextEncodeRefMedia>,
     /// Optional expected concatenated hidden dimension verified loudly after encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hidden_dim: Option<usize>,
-    /// Leading prefix tokens dropped after encoding (e.g., Qwen-Image `drop_idx = 34` / `64`,
-    /// Kandinsky 6 Qwen2.5-VL `drop_idx = 129`, Hy-Nomas `drop_idx = 108`).
-    #[serde(default)]
-    pub drop_idx: usize,
-    /// Whether the final RMSNorm (`result_norm`) is applied to the extracted hidden states.
-    #[serde(default)]
-    pub include_final_norm: bool,
-    /// Extract hidden states before the final RMSNorm instead of after it (`FinalNorm`).
-    #[serde(default)]
-    pub pre_final_norm: bool,
-    /// Optional Qwen3-VL multimodal encoder mode selector (e.g., `"t2i"` / `"edit"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qwen3vl_mode: Option<String>,
-    /// Optional RGB8 visual conditioning images for multimodal VLM text encoders (e.g. Qwen3.5).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<TextEncodeRgbImage>,
     /// Optional all-layers stacked extraction count (e.g. `48` -> 49 Gemma layers for LTX-2.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_layers_count: Option<usize>,
-    /// Optional hidden-state packing strategy (e.g. `"gemma_interleaved"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub packing: Option<String>,
     /// When `true` and `prompt` is empty (with no precomputed override), return a `[1, expected_dim]`
     /// all-zero hidden state without hitting the remote LLM service.
     #[serde(default)]
@@ -103,20 +143,23 @@ impl TextEncodeRequest {
             max_tokens,
             layer_indices: Vec::new(),
             system_prompt: None,
+            packing: None,
             pad_multiple: None,
             max_layer: None,
             hf_hidden_state_index: false,
+            include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: true,
             parse_special: false,
-            expected_hidden_dim: None,
-            drop_idx: 0,
-            include_final_norm: false,
-            pre_final_norm: false,
             qwen3vl_mode: None,
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            dtype: None,
             images: Vec::new(),
+            references: Vec::new(),
+            expected_hidden_dim: None,
             all_layers_count: None,
-            packing: None,
             empty_prompt_zeros: false,
         }
     }
@@ -128,6 +171,11 @@ impl TextEncodeRequest {
 
     pub fn with_layer_indices(mut self, layers: Vec<i32>) -> Self {
         self.layer_indices = layers;
+        self
+    }
+
+    pub fn with_packing(mut self, packing: impl Into<String>) -> Self {
+        self.packing = Some(packing.into());
         self
     }
 
@@ -146,6 +194,16 @@ impl TextEncodeRequest {
         self
     }
 
+    pub fn with_include_final_norm(mut self, include: bool) -> Self {
+        self.include_final_norm = include;
+        self
+    }
+
+    pub fn with_pre_final_norm(mut self, pre_final: bool) -> Self {
+        self.pre_final_norm = pre_final;
+        self
+    }
+
     pub fn with_concat_layers(mut self, concat: bool) -> Self {
         self.concat_layers = concat;
         self
@@ -157,8 +215,8 @@ impl TextEncodeRequest {
         self
     }
 
-    pub fn with_expected_hidden_dim(mut self, dim: usize) -> Self {
-        self.expected_hidden_dim = Some(dim);
+    pub fn with_qwen3vl_mode(mut self, mode: impl Into<String>) -> Self {
+        self.qwen3vl_mode = Some(mode.into());
         self
     }
 
@@ -167,28 +225,18 @@ impl TextEncodeRequest {
         self
     }
 
-    pub fn with_packing(mut self, packing: impl Into<String>) -> Self {
-        self.packing = Some(packing.into());
-        self
-    }
-
-    pub fn with_include_final_norm(mut self, include: bool) -> Self {
-        self.include_final_norm = include;
-        self
-    }
-
     pub fn with_drop_idx(mut self, drop_idx: usize) -> Self {
         self.drop_idx = drop_idx;
         self
     }
 
-    pub fn with_pre_final_norm(mut self, pre_final_norm: bool) -> Self {
-        self.pre_final_norm = pre_final_norm;
+    pub fn with_return_image_pad_mask(mut self, enable: bool) -> Self {
+        self.return_image_pad_mask = enable;
         self
     }
 
-    pub fn with_qwen3vl_mode(mut self, mode: impl Into<String>) -> Self {
-        self.qwen3vl_mode = Some(mode.into());
+    pub fn with_dtype(mut self, dtype: impl Into<String>) -> Self {
+        self.dtype = Some(dtype.into());
         self
     }
 
@@ -199,6 +247,16 @@ impl TextEncodeRequest {
 
     pub fn with_empty_prompt_zeros(mut self, empty_zeros: bool) -> Self {
         self.empty_prompt_zeros = empty_zeros;
+        self
+    }
+
+    pub fn with_references(mut self, references: Vec<TextEncodeRefMedia>) -> Self {
+        self.references = references;
+        self
+    }
+
+    pub fn with_expected_hidden_dim(mut self, dim: usize) -> Self {
+        self.expected_hidden_dim = Some(dim);
         self
     }
 }
@@ -217,6 +275,9 @@ pub struct TextEncodeOutput {
     pub shape: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_mask: Option<Vec<u8>>,
+    /// Optional Qwen-Image-2 `<|image_pad|>` boolean mask (`true` for vision placeholder slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pad_mask: Option<Vec<bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooled: Option<Vec<f32>>,
     pub token_count: usize,
@@ -240,6 +301,20 @@ impl TextEncodeOutput {
             hidden_states_bf16: Some(hidden_states_bf16),
             shape: vec![seq_len, hidden_dim],
             attention_mask,
+            image_pad_mask: None,
+            pooled: None,
+            token_count: seq_len,
+        }
+    }
+
+    /// Construct an FP32-native encoded hidden-state output (preserving full precision for Fibo 2.0).
+    pub fn from_f32(hidden_states: Vec<f32>, seq_len: usize, hidden_dim: usize) -> Self {
+        Self {
+            hidden_states,
+            hidden_states_bf16: None,
+            shape: vec![seq_len, hidden_dim],
+            attention_mask: None,
+            image_pad_mask: None,
             pooled: None,
             token_count: seq_len,
         }

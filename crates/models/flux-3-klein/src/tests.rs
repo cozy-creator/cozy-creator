@@ -658,6 +658,7 @@ impl strassen_model::TextEncoderService for TinyMockTextEncoder {
             hidden_states_bf16: None,
             shape: vec![seq, self.hidden_dim],
             attention_mask: None,
+            image_pad_mask: None,
             pooled: None,
             token_count: seq,
         })
@@ -840,6 +841,7 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
 
     let plugin = Flux3KleinPlugin::new();
     let meta = PrepareMeta {
+        application: String::new(),
         variant_name: "flux-3-klein-4b".into(),
         block_count: 43,
         residency_mode: None,

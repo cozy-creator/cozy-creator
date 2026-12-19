@@ -7,7 +7,7 @@ use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInp
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Qwen-Image-2.1, the 40-step base model.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
@@ -22,7 +22,7 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "Qwen-Image-2.1 with Alibaba PAI's Fun Acc: the same inputs, in 4 steps.")]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
@@ -37,7 +37,7 @@ pub struct GenerateTurboInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps.")]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -57,7 +57,7 @@ pub struct ImageInput {
 pub struct UpscaleInput {
     #[cozy(staged_media(image))]
     pub image: StagedMedia,
-    #[cozy(staged_media(image), max_items = 9, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":9,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 9, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":9,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,

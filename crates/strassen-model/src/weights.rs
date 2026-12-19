@@ -16,6 +16,27 @@ use crate::error::{ModelError, Result};
 /// current invocation (e.g. `"turbo_lora"`, `"__composed_view__"`, `"edit_lora"`, `"depth"`).
 pub const ACTIVE_LORA_SLOTS_RESOURCE_KEY: &str = "active_lora_slots";
 
+/// Shared [`WeightSlots`] resource key carrying ordered active non-base adapter checkpoints
+/// (`Vec<AdapterCheckpointSlot>`) bound by the host for models with specialized adapter stacks
+/// (e.g. Fun Acc PDD, control-mode `img_in.modules_to_save`, conditional LoRA slots).
+pub const ADAPTER_SLOTS_RESOURCE_KEY: &str = "adapter_slots";
+
+/// One active bound adapter/overlay checkpoint passed from the host into a [`crate::ModelPlugin`].
+#[derive(Clone)]
+pub struct AdapterCheckpointSlot {
+    pub slot_name: String,
+    pub checkpoint: Arc<Checkpoint>,
+}
+
+impl std::fmt::Debug for AdapterCheckpointSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdapterCheckpointSlot")
+            .field("slot_name", &self.slot_name)
+            .field("sha256", &self.checkpoint.id().sha256)
+            .finish()
+    }
+}
+
 /// One bound model weight slot (e.g., `"transformer"`, `"vae"`, `"text_encoder"`).
 #[derive(Clone)]
 pub struct BoundWeightSlot {

@@ -7,12 +7,15 @@
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod config;
 pub mod dit;
 pub mod magic_prompt;
 pub mod pipeline;
+pub mod plugin;
 pub mod snapback;
 
 #[cfg(test)]
@@ -63,6 +66,12 @@ pub use pipeline::{
     Ideogram46ReferenceLatent, flux2_tokens_to_ideogram46_ref_f32, ideogram46_gpu_euler_step_f32,
     ideogram46_patchify_ref_norm_f32, ideogram46_tokens_to_flux2_bf16,
     ideogram46_unpatchify_denorm_f32, resize_rgb8_bicubic,
+};
+pub use plugin::{
+    IDEOGRAM46_DEFAULT_MEGAPIXELS, Ideogram46GenerateInputs, Ideogram46GenerateInputsFields,
+    Ideogram46ImageInputs, Ideogram46ImageInputsFields, Ideogram46NoiseSource, Ideogram46Plugin,
+    Ideogram46Session, default_guidance, default_steps, ideogram46_activation_headroom_bytes,
+    ideogram46_text_encode_request, resolve_ideogram_4_6_size,
 };
 pub use snapback::{
     SNAPBACK_DEFAULT_BLUR, SNAPBACK_DEFAULT_CHANGE_THR, SNAPBACK_DEFAULT_FEATHER, SnapbackParams,

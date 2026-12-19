@@ -36,9 +36,6 @@ use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
 use crate::dispatch::{ResolvedModel, resolve_model};
 use crate::face_identity_app::{FaceIdentityBindings, extract_face_identity_bindings};
-use crate::fibo2_app::Fibo2RequestExtras;
-use crate::ideogram_4_6_app::Ideogram46RequestExtras;
-use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
     CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, SharedLlmClientCache,
     extract_checkpoint_digest,
@@ -69,7 +66,6 @@ use crate::orbit_app::OrbitRequest;
 use crate::p_h3_image_app::PH3ImageRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
-use crate::qwen_image_2_app::QwenImage2RequestExtras;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
@@ -9514,15 +9510,15 @@ pub(crate) fn parse_generation_params(
     } else if family == ModelFamily::QwenImage2 {
         let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        crate::qwen_image_2_app::resolve_qwen_image_2_size(rw, rh, target_mp)?
+        qwen_image_2::resolve_qwen_image_2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Krea2 {
         let target_mp = explicit_megapixels.unwrap_or(if turbo || variant.contains("turbo") {
-            crate::krea2_app::KREA2_TURBO_DEFAULT_MEGAPIXELS
+            krea_2::KREA2_TURBO_DEFAULT_MEGAPIXELS
         } else {
-            crate::krea2_app::KREA2_RAW_DEFAULT_MEGAPIXELS
+            krea_2::KREA2_RAW_DEFAULT_MEGAPIXELS
         });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        crate::krea2_app::resolve_krea2_size(rw, rh, target_mp)?
+        krea_2::resolve_krea2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::MossImage {
         let target_mp = explicit_megapixels.unwrap_or(if ep_upscale {
             default_image_mp
@@ -9533,10 +9529,9 @@ pub(crate) fn parse_generation_params(
         moss_image::resolve_moss_edit_dimensions(rw, rh, Some(target_mp))
             .map_err(|e| e.to_string())?
     } else if family == ModelFamily::Ideogram46 {
-        let target_mp = explicit_megapixels
-            .unwrap_or(crate::ideogram_4_6_app::IDEOGRAM46_DEFAULT_MEGAPIXELS);
+        let target_mp = explicit_megapixels.unwrap_or(ideogram_4_6::IDEOGRAM46_DEFAULT_MEGAPIXELS);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
-        crate::ideogram_4_6_app::resolve_ideogram_4_6_size(rw, rh, target_mp)?
+        ideogram_4_6::resolve_ideogram_4_6_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Sdxl {
         let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { default_image_mp });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
@@ -9625,12 +9620,12 @@ pub(crate) fn parse_generation_params(
         flux_2::flux2_author_recipe(f2_var, turbo).steps
     } else if turbo {
         match family {
-            ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(true),
+            ModelFamily::QwenImage2 => qwen_image_2::default_steps(true),
             ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, true),
-            ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, true),
+            ModelFamily::Krea2 => krea_2::default_steps(variant, true),
             ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
-            ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
-            ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
+            ModelFamily::Fibo2 => fibo_2::default_steps(variant, true),
+            ModelFamily::Ideogram46 => ideogram_4_6::default_steps(),
             ModelFamily::Anima => anima::default_steps(),
             ModelFamily::HiDreamO1 => hidream_o1::default_steps(true),
             ModelFamily::HunyuanImage3 => hunyuan_image_3::default_steps(true),
@@ -9640,12 +9635,12 @@ pub(crate) fn parse_generation_params(
     } else {
         match family {
             ModelFamily::Sdxl => sdxl::scheduler::SDXL_DPMPP_DEFAULT_STEPS,
-            ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(false),
+            ModelFamily::QwenImage2 => qwen_image_2::default_steps(false),
             ModelFamily::Flux3Klein => flux_3_klein::default_steps(variant, false),
-            ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
+            ModelFamily::Krea2 => krea_2::default_steps(variant, false),
             ModelFamily::MossImage => moss_image::MOSS_DEFAULT_STEPS,
-            ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
-            ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
+            ModelFamily::Fibo2 => fibo_2::default_steps(variant, false),
+            ModelFamily::Ideogram46 => ideogram_4_6::default_steps(),
             ModelFamily::Anima => anima::default_steps(),
             ModelFamily::HiDreamO1 => hidream_o1::default_steps(false),
             ModelFamily::HunyuanImage3 => hunyuan_image_3::default_steps(false),
@@ -9673,10 +9668,10 @@ pub(crate) fn parse_generation_params(
         ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
         ModelFamily::Flux2 => flux_2::default_flux2_guidance(variant, turbo),
         ModelFamily::Flux3Klein => flux_3_klein::default_guidance(variant, turbo),
-        ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
+        ModelFamily::Krea2 => krea_2::default_guidance(variant, turbo),
         ModelFamily::MossImage => moss_image::MOSS_DEFAULT_GUIDANCE,
-        ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
-        ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_guidance(),
+        ModelFamily::Fibo2 => fibo_2::default_guidance(variant, turbo),
+        ModelFamily::Ideogram46 => ideogram_4_6::default_guidance(),
         ModelFamily::Anima => anima::default_guidance(),
         ModelFamily::HiDreamO1 => hidream_o1::default_guidance(turbo),
         ModelFamily::HunyuanImage3 => hunyuan_image_3::default_guidance(),

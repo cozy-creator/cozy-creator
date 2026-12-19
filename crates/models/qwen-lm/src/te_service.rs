@@ -397,6 +397,7 @@ impl NativeTextEncoderService {
             hidden_states_bf16: None,
             shape,
             attention_mask: trimmed_mask,
+            image_pad_mask: None,
             pooled,
             token_count: out_seq_len,
         })

@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
+use strassen::diffusion::{CfgArgs, cfg_blend_f32_or_bf16};
 use strassen::graph::{GraphStats, StepGraph};
 use strassen::nn::{self, RopeTable};
 use strassen::scheduler::Krea2ShiftSchedule;
@@ -149,9 +150,9 @@ pub fn krea_cfg_combine(v_cond: &[f32], v_uncond: &[f32], guidance: f32, out: &m
 /// `pred = v_cond + guidance * (v_cond - v_uncond)`.
 ///
 /// - When `guidance == 0.0`, returns a contiguous copy of `v_cond`.
-/// - On CUDA, dispatches GPU-native `nn::cfg_blend(ctx, v_uncond, v_cond, 1.0 + guidance)`
-///   (algebraically identical: `v_uncond + (1 + g) * (v_cond - v_uncond) = v_cond + g * (v_cond - v_uncond)`).
-/// - On CPU, executes `strassen::v1::scheduler::krea_cfg_combine` directly in FP32.
+/// - Dispatches compile-time-safe named [`CfgArgs`] via [`cfg_blend_f32_or_bf16`] across CPU,
+///   CUDA, and Metal (`uncond + (1 + g) * (cond - uncond) = cond + g * (cond - uncond)`), making
+///   reversed `(uncond, cond)` positional CFG bugs impossible at compile time.
 pub fn krea_cfg_combine_tensor(
     ctx: &StepCtx,
     v_cond: &Tensor,
@@ -178,21 +179,14 @@ pub fn krea_cfg_combine_tensor(
         return nn::contiguous(ctx, v_cond);
     }
 
-    if ctx.engine().is_cuda() {
-        return nn::cfg_blend(ctx, v_uncond, v_cond, 1.0 + guidance);
-    }
-
-    let c_vals = v_cond.to_host_f32(ctx)?;
-    let u_vals = v_uncond.to_host_f32(ctx)?;
-    let mut combined = vec![0.0f32; c_vals.len()];
-    krea_cfg_combine(&c_vals, &u_vals, guidance, &mut combined);
-    match v_cond.dtype() {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(&combined, v_cond.dim_vec()),
-        DType::F32 => ctx.from_host_f32(&combined, v_cond.dim_vec()),
-        other => Err(Error::Config(format!(
-            "krea_cfg_combine_tensor requires BF16 or F32, got {other}"
-        ))),
-    }
+    cfg_blend_f32_or_bf16(
+        ctx,
+        CfgArgs {
+            cond: v_cond,
+            uncond: v_uncond,
+            scale: 1.0 + guidance,
+        },
+    )
 }
 
 /// Generation regime and sampling parameters for [`Krea2Pipeline`].

@@ -1482,18 +1482,12 @@ mod tests {
         use tensorfs::store::Store;
 
         use crate::birefnet_app::build_birefnet_warm_key;
-        use crate::fibo2_app::{build_fibo2_warm_key, fibo2_adapter_keys};
-        use crate::krea2_app::build_krea2_warm_key;
         use crate::lora_slots::transformer_adapter_keys;
         use crate::minimax_h3_app::{
             H3LoraRequest, MinimaxH3Request, build_minimax_h3_warm_key, minimax_h3_adapter_keys,
         };
         use crate::minimax_h3_image_app::build_minimax_h3_image_warm_key;
         use crate::p_h3_image_app::build_p_h3_image_warm_key;
-        use crate::qwen_image_2_app::{
-            QwenImage2AdapterKind, QwenImage2AdapterSlot, build_qwen_image_2_warm_key,
-            qwen_image_2_adapter_keys,
-        };
         use crate::relayvsr_app::build_relayvsr_warm_key;
         use crate::sdxl_app::build_sdxl_warm_key;
         use crate::upscale_dat2_app::build_upscale_dat2_warm_key;
@@ -1543,50 +1537,27 @@ mod tests {
             transformer_adapter_keys(&[])
         );
 
-        // 2. Qwen-Image 2.1: turbo & LoRA swaps hit resident base WarmRunnerKey while
-        //    `qwen_image_2_adapter_keys` strictly toggles FunAccPdd inclusion.
-        let qwen_slots = vec![
-            QwenImage2AdapterSlot {
-                slot_name: "restore_lora".into(),
-                kind: QwenImage2AdapterKind::StandardLora,
-                checkpoint: Arc::clone(&ck_a),
-                sha256: ck_a.id().sha256.clone(),
-            },
-            QwenImage2AdapterSlot {
-                slot_name: "turbo_lora".into(),
-                kind: QwenImage2AdapterKind::FunAccPdd,
-                checkpoint: Arc::clone(&ck_b),
-                sha256: ck_b.id().sha256.clone(),
-            },
-        ];
-        let q_turbo = build_qwen_image_2_warm_key(
+        // 2. Qwen-Image 2.1 (migrated ModelPlugin): resident base WarmRunnerKey is adapter-free
+        //    (turbo & LoRA hot-swap happen inside `QwenImage2Session` on the resident base runner)
+        //    while base/VAE/quant changes invalidate WarmRunnerKey.
+        let q_key = WarmRunnerKey::new(
+            ModelFamily::QwenImage2,
             0,
-            24 << 30,
             "prim",
             "vae",
-            &qwen_slots,
-            true,
             QuantPolicy::auto(),
         );
-        let q_base = build_qwen_image_2_warm_key(
-            0,
-            24 << 30,
-            "prim",
-            "vae",
-            &qwen_slots,
-            false,
-            QuantPolicy::auto(),
+        assert!(q_key.baked_adapters.is_empty());
+        assert_ne!(
+            q_key,
+            WarmRunnerKey::new(
+                ModelFamily::QwenImage2,
+                0,
+                "prim",
+                "vae",
+                QuantPolicy::force_bf16(),
+            )
         );
-        assert!(q_turbo.baked_adapters.is_empty());
-        assert_eq!(
-            q_turbo, q_base,
-            "Qwen-Image 2.1 turbo toggle must hit resident base WarmRunnerKey"
-        );
-        let q_ad_turbo = qwen_image_2_adapter_keys(&qwen_slots, true);
-        let q_ad_base = qwen_image_2_adapter_keys(&qwen_slots, false);
-        assert_eq!(q_ad_turbo.len(), 2);
-        assert_eq!(q_ad_base.len(), 1);
-        assert_ne!(q_ad_turbo, q_ad_base);
 
         // 3. MiniMax-H3 & Orbit: LoRA swaps, strength tweaks, and turbo/PDD-8 toggles hit
         //    resident base WarmRunnerKey while `minimax_h3_adapter_keys` detects every change;
@@ -1790,25 +1761,21 @@ mod tests {
             WarmRunnerKey::new(ModelFamily::Flux3Klein, 0, "p", "v", QuantPolicy::force_bf16()),
         );
         assert_ne!(
-            build_krea2_warm_key(0, 24 << 30, "p", "v", QuantPolicy::auto()),
-            build_krea2_warm_key(1, 24 << 30, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Krea2, 0, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Krea2, 1, "p", "v", QuantPolicy::auto()),
         );
         assert_ne!(
             WarmRunnerKey::new(ModelFamily::MossImage, 0, "p1", "v", QuantPolicy::auto()),
             WarmRunnerKey::new(ModelFamily::MossImage, 0, "p2", "v", QuantPolicy::auto()),
         );
         assert_ne!(
-            build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &[], QuantPolicy::auto()),
-            build_fibo2_warm_key(0, 24 << 30, "turbo-sha", "v", &[], QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Fibo2, 0, "dev-sha", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Fibo2, 0, "turbo-sha", "v", QuantPolicy::auto()),
         );
-        // Fibo 2.0 LoRA swap hits resident base WarmRunnerKey while adapter keys differ!
-        let fibo_l1 = [("style".to_owned(), "lora-1".to_owned())];
-        let fibo_l2 = [("style".to_owned(), "lora-2".to_owned())];
-        assert_eq!(
-            build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &fibo_l1, QuantPolicy::auto()),
-            build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &fibo_l2, QuantPolicy::auto()),
+        assert_ne!(
+            WarmRunnerKey::new(ModelFamily::Ideogram46, 0, "p", "v", QuantPolicy::auto()),
+            WarmRunnerKey::new(ModelFamily::Ideogram46, 0, "p", "v", QuantPolicy::force_bf16()),
         );
-        assert_ne!(fibo2_adapter_keys(&fibo_l1), fibo2_adapter_keys(&fibo_l2));
 
         // Generic companion-key + adapter-key decoupling for migrated plugins (e.g. Anima).
         let anima_k1 = WarmRunnerKey::new(ModelFamily::Anima, 0, "p", "v", QuantPolicy::auto())

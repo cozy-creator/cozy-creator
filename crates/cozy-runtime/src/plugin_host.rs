@@ -34,9 +34,9 @@ use thiserror::Error;
 
 use crate::dispatch::ModelFamily;
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage,
-    Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
-    resolve_hidden_states_with_client,
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia,
+    LlmRgbImage, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
+    resolve_hidden_states_f32_cached, resolve_hidden_states_with_client,
 };
 use crate::media_io::{
     BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
@@ -102,7 +102,7 @@ impl PluginRegistry {
     /// Construct the default built-in registry of migrated [`ModelPlugin`]s.
     ///
     /// Waves 1–4 add one `reg.register(...)` line per migrated model crate while deleting its
-    /// `*_app.rs` wrapper in the same PR series (`cr-406`, `cr-419` Option (a)).
+    /// `*_app.rs` wrapper in the same PR series (`cr-406`, `cr-407`, `cr-419` Option (a)).
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(flux_3_klein::Flux3KleinPlugin::new())
@@ -125,6 +125,14 @@ impl PluginRegistry {
             .expect("built-in HiDreamO1Plugin registration must never collide");
         reg.register(anima::AnimaPlugin::new())
             .expect("built-in AnimaPlugin registration must never collide");
+        reg.register(qwen_image_2::QwenImage2Plugin::new())
+            .expect("built-in QwenImage2Plugin registration must never collide");
+        reg.register(ideogram_4_6::Ideogram46Plugin::new())
+            .expect("built-in Ideogram46Plugin registration must never collide");
+        reg.register(fibo_2::Fibo2Plugin::new())
+            .expect("built-in Fibo2Plugin registration must never collide");
+        reg.register(krea_2::Krea2Plugin::new())
+            .expect("built-in Krea2Plugin registration must never collide");
         reg
     }
 
@@ -148,17 +156,24 @@ impl PluginRegistry {
             });
         }
 
-        // Pre-validate all lookup keys (canonical id, short slug, family slug, aliases) atomically.
+        // Pre-validate all lookup keys (canonical id, short slug, family slug, aliases, plus any
+        // companion ModelSpecs sharing this plugin family) atomically.
         let mut keys = Vec::with_capacity(4 + spec.aliases.len() * 2);
-        keys.push(spec.id.to_owned());
-        keys.push(normalize_lookup_key(spec.id));
-        if !spec.family.trim().is_empty() {
-            keys.push(spec.family.trim().to_owned());
-            keys.push(normalize_lookup_key(spec.family));
-        }
-        for &alias in spec.aliases {
-            keys.push(alias.to_owned());
-            keys.push(normalize_lookup_key(alias));
+        let mut push_spec_keys = |s: &'static ModelSpec| {
+            keys.push(s.id.to_owned());
+            keys.push(normalize_lookup_key(s.id));
+            if !s.family.trim().is_empty() {
+                keys.push(s.family.trim().to_owned());
+                keys.push(normalize_lookup_key(s.family));
+            }
+            for &alias in s.aliases {
+                keys.push(alias.to_owned());
+                keys.push(normalize_lookup_key(alias));
+            }
+        };
+        push_spec_keys(spec);
+        for &comp in plugin.plugin_companion_specs() {
+            push_spec_keys(comp);
         }
         keys.sort();
         keys.dedup();
@@ -229,7 +244,8 @@ impl PluginRegistry {
         let Some(plugin) = self.resolve(id_or_alias) else {
             return Ok(());
         };
-        let spec = plugin.plugin_spec();
+        let primary_spec = plugin.plugin_spec();
+        let companion_specs = plugin.plugin_companion_specs();
         let Some(functions) = interface_doc.get("functions").and_then(Value::as_array) else {
             return Ok(());
         };
@@ -256,10 +272,18 @@ impl PluginRegistry {
             if is_weights_derive {
                 continue;
             }
-            let Some(ep_spec) = spec.entrypoint(ep_name) else {
+            let resolved_ep = primary_spec
+                .entrypoint(ep_name)
+                .map(|ep| (primary_spec, ep))
+                .or_else(|| {
+                    companion_specs
+                        .iter()
+                        .find_map(|cs| cs.entrypoint(ep_name).map(|ep| (*cs, ep)))
+                });
+            let Some((spec, ep_spec)) = resolved_ep else {
                 return Err(format!(
                     "manifest for plugin `{}` declares unknown entrypoint `{ep_name}`",
-                    spec.id
+                    primary_spec.id
                 ));
             };
 
@@ -459,7 +483,7 @@ fn parse_qwen3vl_mode(raw: &str) -> Option<Qwen3VlMode> {
 /// Convert a generic [`TextEncodeRequest`] from any `ModelPlugin` into `cozy-runtime`'s
 /// [`LlmHiddenStateQuery`] for live `cozy-llama` hidden-state extraction and pre-encode overlap.
 pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenStateQuery {
-    let images = req
+    let images: Vec<LlmRgbImage> = req
         .images
         .iter()
         .map(|img| LlmRgbImage {
@@ -467,6 +491,18 @@ pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenSta
             height: img.height,
             rgb: img.rgb.clone(),
             id: img.id.clone(),
+        })
+        .collect();
+    let references: Vec<LlmRefMedia> = req
+        .references
+        .iter()
+        .map(|r| match r {
+            strassen_model::TextEncodeRefMedia::Image(img) => LlmRefMedia::Image(LlmRgbImage {
+                width: img.width,
+                height: img.height,
+                rgb: img.rgb.clone(),
+                id: img.id.clone(),
+            }),
         })
         .collect();
     LlmHiddenStateQuery {
@@ -485,12 +521,12 @@ pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenSta
         add_special_tokens: req.add_special_tokens,
         parse_special: req.parse_special,
         qwen3vl_mode: req.qwen3vl_mode.as_deref().and_then(parse_qwen3vl_mode),
-        references: Vec::new(),
+        references,
         pad_multiple: req.pad_multiple,
         max_length: (req.max_tokens > 0).then_some(req.max_tokens),
         drop_idx: req.drop_idx,
-        return_image_pad_mask: false,
-        dtype: None,
+        return_image_pad_mask: req.return_image_pad_mask,
+        dtype: req.dtype.clone(),
         max_layer: req.max_layer,
         images,
         expected_hidden_dim: req.expected_hidden_dim,
@@ -548,6 +584,24 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
         }
         let query = try_text_encode_request_to_llm_query(req)?;
+        if req.dtype.as_deref() == Some("f32") {
+            let raw = resolve_hidden_states_f32_cached(
+                &self.cfg,
+                self.cache,
+                self.precomputed_override,
+                &query,
+                &self.label,
+            )
+            .map_err(|e| match e {
+                Error::Cancelled => ModelError::Cancelled,
+                other => ModelError::TextEncoder(other.to_string()),
+            })?;
+            return Ok(TextEncodeOutput::from_f32(
+                raw.data_f32,
+                raw.seq_len,
+                raw.hidden_dim,
+            ));
+        }
         let hs = resolve_hidden_states_cached(
             &self.cfg,
             self.cache,
@@ -559,12 +613,14 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             Error::Cancelled => ModelError::Cancelled,
             other => ModelError::TextEncoder(other.to_string()),
         })?;
-        Ok(TextEncodeOutput::from_bf16_with_mask(
+        let mut out = TextEncodeOutput::from_bf16_with_mask(
             hs.hidden_states_bf16,
             hs.seq_len,
             hs.hidden_dim,
             hs.attention_mask,
-        ))
+        );
+        out.image_pad_mask = hs.image_pad_mask;
+        Ok(out)
     }
 
     fn encode_batch(
@@ -946,9 +1002,10 @@ impl PluginHost {
 
         // Strip unconsumed host envelope fields with explicit adjustment warnings while retaining
         // `profile`/`attention_backend`/`attention_kernel` as host-consumed, plus any host-envelope
-        // field explicitly declared by this plugin entrypoint (e.g. `edit_frame` for `flux-2`),
-        // then drop the three host-only execution controls before handing the strict model payload
-        // to the plugin's `#[derive(ModelInputs)]` parser.
+        // field explicitly declared by this plugin entrypoint or companion spec (e.g. `edit_frame`
+        // for `flux-2`, `ideogram-4-6`, `fibo-2`, `qwen-image-2`), then drop the three host-only
+        // execution controls before handing the strict model payload to the plugin's
+        // `#[derive(ModelInputs)]` parser.
         let mut consumed_host_fields: Vec<&str> =
             vec!["profile", "attention_backend", "attention_kernel"];
         let ep_lookup = if entrypoint.is_empty() {
@@ -962,6 +1019,12 @@ impl PluginHost {
         if let Some(ep_fields) = plugin
             .wire_fields_for_entrypoint(ep_lookup)
             .or_else(|| spec.entrypoint(ep_lookup).map(|ep| ep.fields))
+            .or_else(|| {
+                plugin
+                    .plugin_companion_specs()
+                    .iter()
+                    .find_map(|cs| cs.entrypoint(ep_lookup).map(|ep| ep.fields))
+            })
         {
             for &env_field in &["edit_frame", "lora_mode", "face_identity"] {
                 if ep_fields
@@ -985,6 +1048,7 @@ impl PluginHost {
         }
 
         let plugin_meta = PluginPrepareMeta {
+            application: meta.application.to_owned(),
             variant_name: meta.variant_name.to_owned(),
             block_count: meta.block_count,
             residency_mode: meta.residency_mode.clone(),
@@ -1158,10 +1222,22 @@ impl PluginHost {
             };
 
             let vae_warm_tag = match vae_source.as_ref() {
-                Some(src) if src.header().component("vae").is_some() => {
-                    SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src).warm_key_tag()
+                Some(src) => {
+                    let is_flux2_vae = src
+                        .component("vae")
+                        .ok()
+                        .and_then(|comp| {
+                            strassen_components::vae::VaeConfig::from_component(comp).ok()
+                        })
+                        .is_some_and(|cfg| {
+                            cfg.variant == strassen_components::vae::VaeVariant::Flux2
+                        });
+                    if is_flux2_vae {
+                        SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src).warm_key_tag()
+                    } else {
+                        src.id().sha256.clone()
+                    }
                 }
-                Some(src) => src.id().sha256.clone(),
                 None => String::new(),
             };
             let mut warm_key = WarmRunnerKey::new(
@@ -1380,6 +1456,18 @@ impl PluginHost {
             // `turbo_lora`) gated by `call.invocation.lora_activations`.
             let is_ltx25 = bind.model.family() == ModelFamily::Ltx25;
             let invoke_sources = bind.open_invoke_source_checkpoints()?;
+            let bound_adapter_slots: Vec<strassen_model::AdapterCheckpointSlot> = bind
+                .active_slots()
+                .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
+                .map(|(slot_name, ck)| strassen_model::AdapterCheckpointSlot {
+                    slot_name: slot_name.to_owned(),
+                    checkpoint: Arc::clone(ck),
+                })
+                .collect();
+            run_weights.insert_resource(
+                strassen_model::ADAPTER_SLOTS_RESOURCE_KEY,
+                Arc::new(bound_adapter_slots),
+            );
             let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
                 &active_dit,
                 bind.active_slots()
@@ -1395,57 +1483,61 @@ impl PluginHost {
                 strassen_model::ACTIVE_LORA_SLOTS_RESOURCE_KEY,
                 Arc::new(active_lora_slot_names),
             );
-            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
-            if lease.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set = if is_ltx25 {
-                    let mut combined = LoraSet::empty();
-                    let mut non_ic = LoraSet::empty();
-                    let mut ic_meta = ltx_2_5::Ltx25IcLoraMetadata::default();
-                    for slot in &lora_slots {
-                        let slot_meta = slot
-                            .1
-                            .component("transformer")
-                            .map(ltx_2_5::read_ic_lora_metadata_from_component)
-                            .unwrap_or_default();
-                        ic_meta = ic_meta
-                            .merge(slot_meta)
-                            .map_err(|e| Error::Config(e.to_string()))?;
-                        let slot_set = crate::lora_slots::load_transformer_lora_set(
-                            spec.title,
-                            std::slice::from_ref(slot),
-                        )?;
-                        let slot_is_ic = ltx_2_5::is_ic_lora_adapter(&slot.0, slot_meta);
-                        for ad in slot_set.adapters() {
-                            combined.push(ad.clone());
-                            if !slot_is_ic
-                                && !ltx_2_5::is_ic_lora_adapter(
-                                    &ad.name,
-                                    ltx_2_5::Ltx25IcLoraMetadata::default(),
-                                )
-                            {
-                                non_ic.push(ad.clone());
+            // Hot-swap generic transformer LoRAs on warm sessions that delegate adapter loading to
+            // the host (`!handles_own_adapters()`).
+            if !lease.session.handles_own_adapters() {
+                let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+                if lease.active_adapters != requested_adapters {
+                    let t_swap = Instant::now();
+                    let lora_set = if is_ltx25 {
+                        let mut combined = LoraSet::empty();
+                        let mut non_ic = LoraSet::empty();
+                        let mut ic_meta = ltx_2_5::Ltx25IcLoraMetadata::default();
+                        for slot in &lora_slots {
+                            let slot_meta = slot
+                                .1
+                                .component("transformer")
+                                .map(ltx_2_5::read_ic_lora_metadata_from_component)
+                                .unwrap_or_default();
+                            ic_meta = ic_meta
+                                .merge(slot_meta)
+                                .map_err(|e| Error::Config(e.to_string()))?;
+                            let slot_set = crate::lora_slots::load_transformer_lora_set(
+                                spec.title,
+                                std::slice::from_ref(slot),
+                            )?;
+                            let slot_is_ic = ltx_2_5::is_ic_lora_adapter(&slot.0, slot_meta);
+                            for ad in slot_set.adapters() {
+                                combined.push(ad.clone());
+                                if !slot_is_ic
+                                    && !ltx_2_5::is_ic_lora_adapter(
+                                        &ad.name,
+                                        ltx_2_5::Ltx25IcLoraMetadata::default(),
+                                    )
+                                {
+                                    non_ic.push(ad.clone());
+                                }
                             }
                         }
-                    }
-                    lease.active_ltx25_ic_meta = ic_meta;
-                    lease.active_ltx25_non_ic_loras = Arc::new(non_ic);
-                    Arc::new(combined)
-                } else {
-                    crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?
-                };
-                lease
-                    .session
-                    .set_loras(Arc::clone(&lora_set))
-                    .map_err(model_error_to_strassen)?;
-                lease.active_adapters = requested_adapters;
-                lease.active_loras = lora_set;
-                tracing::info!(
-                    plugin = spec.id,
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "ModelPlugin hot-swapped runtime LoraSet on warm session (0 base weight reload)"
-                );
+                        lease.active_ltx25_ic_meta = ic_meta;
+                        lease.active_ltx25_non_ic_loras = Arc::new(non_ic);
+                        Arc::new(combined)
+                    } else {
+                        crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?
+                    };
+                    lease
+                        .session
+                        .set_loras(Arc::clone(&lora_set))
+                        .map_err(model_error_to_strassen)?;
+                    lease.active_adapters = requested_adapters;
+                    lease.active_loras = lora_set;
+                    tracing::info!(
+                        plugin = spec.id,
+                        lora_slots = lora_slots.len(),
+                        swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                        "ModelPlugin hot-swapped runtime LoraSet on warm session (0 base weight reload)"
+                    );
+                }
             }
 
             if is_ltx25 {
@@ -1622,7 +1714,13 @@ impl PluginHost {
                 query: id_or_alias.to_owned(),
             })?;
         let spec = plugin.plugin_spec();
-        if !entrypoint.is_empty() && spec.entrypoint(entrypoint).is_none() {
+        let has_ep = entrypoint.is_empty()
+            || spec.entrypoint(entrypoint).is_some()
+            || plugin
+                .plugin_companion_specs()
+                .iter()
+                .any(|cs| cs.entrypoint(entrypoint).is_some());
+        if !has_ep {
             return Err(PluginHostError::UnsupportedEntrypoint {
                 id: spec.id.to_owned(),
                 entrypoint: entrypoint.to_owned(),
@@ -2006,10 +2104,28 @@ mod tests {
         }
 
         // Unmigrated models still fall back cleanly to `ModelFamily`.
-        for legacy in ["sdxl", "qwen-image-2", "minimax-h3"] {
+        for legacy in ["sdxl", "minimax-h3"] {
             assert!(
                 matches!(host.resolve_route(legacy), Some(DispatchRoute::LegacyFamily(_))),
                 "expected unmigrated `{legacy}` to stay on LegacyFamily"
+            );
+        }
+
+        // Wave 2A migrated image DiTs (+ companion `rmbg-3`) route to `DispatchRoute::Plugin` FIRST.
+        for (query, expected_id) in [
+            ("qwen-image-2", "_/qwen-image-2"),
+            ("ideogram-4-6", "_/ideogram-4-6"),
+            ("fibo-2", "_/fibo-2"),
+            ("rmbg-3", "_/fibo-2"),
+            ("krea2", "_/krea-2"),
+            ("krea-2", "_/krea-2"),
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_route(query),
+                    Some(DispatchRoute::Plugin(p)) if p.plugin_spec().id == expected_id
+                ),
+                "expected `{query}` to route to plugin `{expected_id}`"
             );
         }
 
@@ -2018,6 +2134,11 @@ mod tests {
             ("flux.3-klein", "flux3-klein"),
             ("ltx-2.5", "ltx25"),
             ("kandinsky-6", "kandinsky-6"),
+            ("qwen-image-2", "qwen-image-2"),
+            ("ideogram-4-6", "ideogram-4-6"),
+            ("fibo-2", "fibo-2"),
+            ("rmbg-3", "fibo-2"),
+            ("krea-2", "krea2"),
         ] {
             let builtin = api::builtins::all()
                 .into_iter()

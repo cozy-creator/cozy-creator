@@ -905,6 +905,7 @@ impl TextEncoderService for SyntheticMossTextEncoder {
             hidden_states_bf16: None,
             shape: vec![seq_len, self.hidden_dim],
             attention_mask: None,
+            image_pad_mask: None,
             pooled: None,
             token_count: seq_len,
         })

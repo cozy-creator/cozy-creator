@@ -1697,6 +1697,7 @@ mod tests {
                 hidden_states_bf16: None,
                 shape: vec![tokens, dim],
                 attention_mask: Some(vec![1u8; tokens]),
+                image_pad_mask: None,
                 pooled: None,
                 token_count: tokens,
             })

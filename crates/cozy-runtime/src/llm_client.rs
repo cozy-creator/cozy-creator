@@ -6039,6 +6039,74 @@ pub fn parse_hidden_states_safetensors_f32(
     })
 }
 
+/// Resolve raw float32 hidden states via `cozy-llama` IPC (with stage-memo caching) or a
+/// precomputed `.safetensors` override (refusing silent fallback unless explicitly configured).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_hidden_states_f32_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    query: &LlmHiddenStateQuery,
+    label: &str,
+) -> Result<ExtractedHiddenStatesF32> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        let bytes = fs::read(path).map_err(|e| {
+            Error::Config(format!(
+                "failed to read precomputed {label} {}: {e}",
+                path.display()
+            ))
+        })?;
+        return parse_hidden_states_safetensors_f32(&bytes, query.expected_hidden_dim);
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let memo_pending = if let Some(memo) = eff.stage_memo.0.as_ref() {
+            let (hit, pending) = memo.lookup_or_claim_f32(&eff, query);
+            if let Some(raw) = hit {
+                crate::stage_memo::check_memo_hidden_dim_f32(&raw, query.expected_hidden_dim)?;
+                return Ok(raw);
+            }
+            Some(pending)
+        } else {
+            None
+        };
+        let raw = match client_cache {
+            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                if client_needs_gpu_load(c.as_ref(), cfg).0 {
+                    CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
+                }
+                CozyLlamaClient::extract_f32_reusing(c, cfg, query)
+            })?,
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states_f32(query)?
+            }
+        };
+        if let Some(pending) = memo_pending {
+            pending.commit_f32(&raw);
+        }
+        return Ok(raw);
+    }
+    if eff.allow_synthetic_fallback {
+        let hidden_dim = query.expected_hidden_dim.unwrap_or(15 * 2560);
+        let seq_len = 16usize;
+        let mut data_f32 = Vec::with_capacity(seq_len * hidden_dim);
+        let seed_bias = (query.prompt.len() as f32) * 0.01;
+        for i in 0..(seq_len * hidden_dim) {
+            data_f32.push((((i as f32) * 0.017 + seed_bias).sin()) * 0.5);
+        }
+        return Ok(ExtractedHiddenStatesF32 {
+            data_f32,
+            seq_len,
+            hidden_dim,
+            captured_layers: query.layers.iter().map(|l| format!("l_out-{l}")).collect(),
+        });
+    }
+    Err(Error::Config(format!(
+        "{label} require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`--precomputed-hidden-states`); refusing silent fallback to random embeddings"
+    )))
+}
+
 /// Resolve Fibo 2.0's 6 normalized `[6, S, 3 * layer_dim]` BF16 text bundles via `cozy-llama`
 /// (`LlmHiddenStateQuery::fibo2`, 15 unique layers in F32 + unit-RMSNorm) or precomputed
 /// `.safetensors` override (refusing silent fallback!).
