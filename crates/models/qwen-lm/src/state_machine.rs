@@ -1346,15 +1346,15 @@ impl DecodeStateMachine {
         let new_pos_c = tx.base_pos_c + n_commit;
 
         // 1. Validate & commit grammar first (never mutates other components if grammar rejects!).
-        if let Some(ref mut g) = self.grammar {
-            if let Err(e) = g.commit_tokens(&commit_tokens) {
-                // Restore transaction so caller can roll back cleanly.
-                self.phase = TransactionPhase::VerifiedPendingCommit(ActiveDraftTx {
-                    verified_commit_tokens: Some(commit_tokens),
-                    ..tx
-                });
-                return Err(e);
-            }
+        if let Some(ref mut g) = self.grammar
+            && let Err(e) = g.commit_tokens(&commit_tokens)
+        {
+            // Restore transaction so caller can roll back cleanly.
+            self.phase = TransactionPhase::VerifiedPendingCommit(ActiveDraftTx {
+                verified_commit_tokens: Some(commit_tokens),
+                ..tx
+            });
+            return Err(e);
         }
 
         // 2. Truncate speculative KV, QSA indexer (marking stale_pos!), and MTP KV/indexer.

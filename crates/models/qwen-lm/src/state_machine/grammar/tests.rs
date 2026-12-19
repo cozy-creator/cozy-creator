@@ -30,9 +30,9 @@ fn machine(grammar: GrammarState) -> DecodeStateMachine {
     DecodeStateMachine::new(cfg, Some(grammar)).unwrap()
 }
 
-fn stage(sm: &mut DecodeStateMachine, width: usize) {
+fn output(sm: &DecodeStateMachine) -> VerifyTokenOutputs {
     let kv = vec![vec![0.; sm.kv.kv_dim]; sm.kv.num_layers];
-    let row = VerifyTokenOutputs {
+    VerifyTokenOutputs {
         kv_k: kv.clone(),
         kv_v: kv,
         gdn_tokens: vec![],
@@ -43,17 +43,25 @@ fn stage(sm: &mut DecodeStateMachine, width: usize) {
         mtp_v: vec![],
         mtp_indexer_k: vec![],
         mtp_next_pending_h: vec![0.; sm.mtp.hidden_dim],
-    };
-    sm.stage_verify_outputs(vec![row; width]).unwrap();
+    }
+}
+
+fn stage(sm: &mut DecodeStateMachine, width: usize) {
+    sm.stage_verify_outputs(vec![output(sm); width]).unwrap();
+}
+
+fn after_quote() -> DecodeStateMachine {
+    let mut sm = machine(string_grammar());
+    sm.step_undrafted_token(b'"'.into(), output(&sm)).unwrap();
+    sm
 }
 
 #[test]
 fn tentative_masks_and_commit_match_sequential_for_every_acceptance_count() {
     let drafts = ids(b"abba");
     for accepted in 0..=drafts.len() {
-        let mut initial = string_grammar();
-        initial.commit_tokens(&ids(b"\"")).unwrap();
-        let mut sm = machine(initial.clone());
+        let mut sm = after_quote();
+        let mut initial = sm.grammar.clone().unwrap();
         let plan = sm.begin_draft(&drafts).unwrap();
         assert_eq!(plan.effective_drafts, drafts);
         assert_eq!(plan.valid_grammar_draft_prefix, drafts.len());
@@ -85,6 +93,7 @@ fn tentative_masks_and_commit_match_sequential_for_every_acceptance_count() {
         }
         let actual = sm.grammar.as_mut().unwrap();
         assert_eq!(actual.committed_len(), 2 + accepted);
+        assert_eq!(sm.pos_c, actual.committed_len());
         assert_eq!(actual.next_mask().unwrap(), initial.next_mask().unwrap());
         assert_eq!(
             actual.compute_ff_tokens().unwrap(),
@@ -131,11 +140,9 @@ fn forced_splice_and_eos_cut_preserve_cursor() {
 #[test]
 fn cancelling_before_or_after_staging_discards_every_tentative_token() {
     for staged in [false, true] {
-        let mut grammar = string_grammar();
-        let handle = grammar.cancellation_handle();
-        grammar.commit_tokens(&ids(b"\"")).unwrap();
-        let mut independent = grammar.clone();
-        let mut sm = machine(grammar);
+        let mut sm = after_quote();
+        let handle = sm.grammar.as_ref().unwrap().cancellation_handle();
+        let mut independent = sm.grammar.clone().unwrap();
         if staged {
             sm.begin_draft(&ids(b"abba")).unwrap();
             stage(&mut sm, 5);
@@ -155,8 +162,8 @@ fn cancelling_before_or_after_staging_discards_every_tentative_token() {
             );
         }
         assert!(sm.is_committed());
-        assert!(sm.output_stream.is_empty());
-        assert_eq!(sm.kv.kv_seq_len, 0);
+        assert_eq!(sm.output_stream, ids(b"\""));
+        assert_eq!(sm.kv.kv_seq_len, 1);
         assert_eq!(sm.grammar.as_ref().unwrap().committed_len(), 1);
         assert!(independent.next_mask().unwrap().is_allowed(b'a'.into()));
     }
@@ -208,4 +215,31 @@ fn bpe_probe_uses_actual_model_tokens_eos_and_complete_decoded_json() {
 fn bad_schema_is_rejected_before_drafting() {
     let env = ApproximateTokEnv::single_byte_env();
     assert!(GrammarState::from_json_schema(&env, json!({"type": "no-such-type"})).is_err());
+}
+
+#[test]
+fn rejected_bonus_preserves_the_committed_state_and_live_cancellation_handle() {
+    let mut sm = after_quote();
+    let handle = sm.grammar.as_ref().unwrap().cancellation_handle();
+    let before = sm.begin_draft(&ids(b"abba")).unwrap();
+    stage(&mut sm, 5);
+    sm.verify_draft(2, Some(b'z'.into())).unwrap();
+    assert!(matches!(
+        sm.commit_accepted(),
+        Err(StateMachineError::GrammarRejected { .. })
+    ));
+    sm.rollback_rejected().unwrap();
+    assert_eq!(sm.pos_c, 1);
+    assert_eq!(sm.output_stream, ids(b"\""));
+    let retry = sm.begin_draft(&ids(b"abba")).unwrap();
+    assert_eq!(before.masks, retry.masks);
+    stage(&mut sm, 5);
+    sm.verify_draft(2, Some(b'a'.into())).unwrap();
+    sm.commit_accepted().unwrap();
+    assert_eq!(sm.output_stream, ids(b"\"aba"));
+    handle.cancel();
+    assert_eq!(
+        sm.begin_draft(&ids(b"b")).unwrap_err(),
+        StateMachineError::GrammarCancelled
+    );
 }
