@@ -313,6 +313,7 @@ pub struct QsaIndexerState {
     pub pooled_keys: Vec<Vec<Vec<f32>>>,
     /// Earliest position whose pooled keys may be stale.
     pub stale_pos: usize,
+    pub(crate) device_len: Option<usize>,
 }
 
 impl QsaIndexerState {
@@ -324,16 +325,20 @@ impl QsaIndexerState {
             key_cache: vec![Vec::new(); num_layers],
             pooled_keys: vec![Vec::new(); num_layers],
             stale_pos: 0,
+            device_len: None,
         }
     }
 
     /// Current cached sequence length (`0` when `num_layers == 0`).
     pub fn seq_len(&self) -> usize {
-        self.key_cache.first().map_or(0, Vec::len)
+        self.device_len.unwrap_or_else(|| self.key_cache.first().map_or(0, Vec::len))
     }
 
     /// Append one position's indexer keys across all QSA layers and update any completed pool.
     pub fn append_position(&mut self, per_layer_keys: &[Vec<f32>]) -> StateResult<()> {
+        if self.device_len.is_some() {
+            return Err(StateMachineError::InvalidDimensions("cannot append CPU keys to a device index".into()));
+        }
         if per_layer_keys.len() != self.num_layers {
             return Err(StateMachineError::InvalidDimensions(format!(
                 "QsaIndexerState expected {} layers, got {}",
@@ -357,15 +362,21 @@ impl QsaIndexerState {
 
     /// Advance the logical sequence length by 1 when indexer keys live exclusively on GPU.
     pub fn advance_device_position(&mut self) {
-        for l in 0..self.num_layers {
-            self.key_cache[l].push(Vec::new());
+        if self.num_layers != 0 {
+            let len = self.seq_len() + 1;
+            self.device_len = Some(len);
+            self.stale_pos = len;
         }
-        self.stale_pos = self.seq_len();
     }
 
     /// Truncate indexer keys to `new_len` and mark `stale_pos = min(stale_pos, new_len)`,
     /// immediately dropping any pooled key at or after the rejected boundary (`q3-state-machines.md` §2).
     pub fn truncate_and_mark_stale(&mut self, new_len: usize) {
+        if let Some(len) = &mut self.device_len {
+            *len = (*len).min(new_len);
+            self.stale_pos = *len;
+            return;
+        }
         self.stale_pos = self.stale_pos.min(new_len);
         let valid_pools = self.stale_pos / self.pool_size;
         for l in 0..self.num_layers {
@@ -376,6 +387,7 @@ impl QsaIndexerState {
 
     /// Recompute all complete pools from `stale_pos / pool_size` up to `seq_len() / pool_size`.
     pub fn recompute_stale_pools(&mut self) {
+        if self.device_len.is_some() { return; }
         let len = self.seq_len();
         let total_complete_pools = len / self.pool_size;
         let start_pool = self.stale_pos / self.pool_size;
@@ -536,6 +548,14 @@ impl PleTokenWindow {
             out.push(rows);
         }
         out
+    }
+
+    /// Hash a bonus row after accepted drafts, without publishing tentative tokens.
+    pub(crate) fn hash_after(&self, prefix: &[u32], tokens: &[u32]) -> Vec<Vec<usize>> {
+        if prefix.is_empty() {
+            return self.hash_candidates(tokens);
+        }
+        self.hash_candidates(&[prefix, tokens].concat()).split_off(prefix.len())
     }
 
     pub fn push_committed(&mut self, token: u32) {
@@ -1385,6 +1405,14 @@ impl DecodeStateMachine {
         token: u32,
         pending_h: Option<Vec<f32>>,
     ) -> StateResult<()> {
+        if let Some(h) = &pending_h
+            && h.len() != self.mtp.hidden_dim
+            && self.step_mode.draft_len() > 0
+        {
+            return Err(StateMachineError::InvalidDimensions(format!(
+                "draft carry width {} != {}", h.len(), self.mtp.hidden_dim
+            )));
+        }
         match &self.phase {
             TransactionPhase::Committed => {}
             TransactionPhase::Overrun { host_pos, .. } => {
@@ -1416,14 +1444,8 @@ impl DecodeStateMachine {
         self.ple_window.push_committed(token);
         self.mtp.mtp_kv_len += 1;
         self.mtp.mtp_indexer.advance_device_position();
-        if let Some(h) = pending_h {
-            if h.len() == self.mtp.hidden_dim {
-                self.mtp.pending_h = h;
-            } else {
-                let copy_n = self.mtp.pending_h.len().min(h.len());
-                self.mtp.pending_h.fill(0.0);
-                self.mtp.pending_h[..copy_n].copy_from_slice(&h[..copy_n]);
-            }
+        if let Some(h) = pending_h && h.len() == self.mtp.hidden_dim {
+            self.mtp.pending_h = h;
         }
         self.penalty_histogram.record_committed(token);
         self.output_stream.push(token);
@@ -1485,6 +1507,10 @@ impl DecodeStateMachine {
                 effective_drafts.truncate(take);
                 effective_drafts.copy_from_slice(&ff[..take]);
                 used_ff_tokens = true;
+            } else if !ff.is_empty() {
+                // No proposed draft. The grammar can still force an entire prefix.
+                effective_drafts.extend(ff.into_iter().take(max_k));
+                used_ff_tokens = !effective_drafts.is_empty();
             }
             g.compute_tentative_draft_masks(&effective_drafts)?
         } else {
@@ -1647,6 +1673,43 @@ impl DecodeStateMachine {
         self.phase = TransactionPhase::Committed;
         self.assert_invariants();
         Ok(commit_tokens)
+    }
+
+    /// Commit device-resident rows after replay of only the accepted prefix.
+    /// Validate the whole grammar splice before changing any visible cursor.
+    pub(crate) fn commit_device_verified(&mut self, hidden: &[Vec<f32>]) -> StateResult<Vec<u32>> {
+        let TransactionPhase::VerifiedPendingCommit(tx) = &self.phase else {
+            return Err(StateMachineError::NoActiveDraftTransaction);
+        };
+        let tokens = tx
+            .verified_commit_tokens
+            .as_ref()
+            .ok_or(StateMachineError::NoActiveDraftTransaction)?
+            .clone();
+        if tx.staged_outputs.is_some()
+            || hidden.len() < tokens.len()
+            || tokens.is_empty()
+            || hidden[tokens.len() - 1].len() != self.mtp.hidden_dim
+        {
+            return Err(StateMachineError::InvalidDimensions(
+                "invalid device verify carry".into(),
+            ));
+        }
+        if let Some(g) = &mut self.grammar {
+            // Validate without mutating the live matcher, then commit on the
+            // original so its cancellation handle survives success and rejection.
+            g.clone().commit_tokens(&tokens)?;
+            g.commit_tokens(&tokens)?;
+        }
+        // begin_draft already checked capacity and flushed recurrent deltas.
+        self.phase = TransactionPhase::Committed;
+        let grammar = self.grammar.take();
+        for &token in &tokens {
+            self.step_undrafted_device_token(token, None)?;
+        }
+        self.mtp.pending_h = hidden[tokens.len() - 1].clone();
+        self.grammar = grammar;
+        Ok(tokens)
     }
 
     /// Atomically discard ALL uncommitted draft/verify state, restoring exact pre-draft state.

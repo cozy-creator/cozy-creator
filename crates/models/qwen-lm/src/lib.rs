@@ -55,7 +55,7 @@ pub use cuda_decode::{
     GgmlWeightBank, IncrementalForwardOutput, LoadedWeight, LoadedWeightFormat, MtpSinglePassStep,
     QwenDecodeSession, SharedDecodeStateBuffers, StreamedStepSummary, canonicalize_qwen_tensor_key,
     decode_state_config_from_model, forward_incremental_batch,
-    forward_incremental_batch_with_regime, ggml_quant_to_type, predict_mtp_draft_tokens,
+    forward_incremental_batch_with_regime, ggml_quant_to_type,
     prefill_hidden_states_cuda, record_cuda_whole_token_decode_graph,
 };
 pub use gdn::{GatedDeltaNetLayer, GdnSpec, PendingGdnToken, causal_conv1d_silu_step, gdn_chunk_forward, gdn_step_single_token};

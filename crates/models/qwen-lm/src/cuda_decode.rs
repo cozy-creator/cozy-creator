@@ -993,6 +993,16 @@ impl GgmlWeightBank {
                     let mut s_buf = vec![0u8; s_len];
                     read_location(&w_part.at(), &mut w_buf)?;
                     read_location(&s_part.at(), &mut s_buf)?;
+                    if canonical_key == "model.ple_embed.weight" {
+                        let [rows, dim] = logical_shape[..] else {
+                            return Err(Error::Weights("expected a 2D FP8 PLE table".into()));
+                        };
+                        let hp = HostPleTable::new(rows, dim, HostPleDType::Fp8E4m3,
+                            ple_scale.unwrap_or(1.0), w_buf)?
+                            .with_row_scales(&s_buf, wire_dtype_to_strassen(&s_part.dtype)?)?;
+                        bank.set_host_ple(hp);
+                        continue;
+                    }
                     let mut w_dev = ctx.alloc_persistent(logical_shape.as_slice(), DType::Fp8E4m3)?;
                     let w_host =
                         Tensor::from_host_bytes(w_buf, logical_shape.as_slice(), DType::Fp8E4m3)?;
@@ -5968,6 +5978,7 @@ fn forward_incremental_batch_inner(
                     key_cache: vec![committed.qsa_indexer.key_cache[qsa_idx].clone()],
                     pooled_keys: vec![committed.qsa_indexer.pooled_keys[qsa_idx].clone()],
                     stale_pos: committed.qsa_indexer.stale_pos,
+                    device_len: None,
                 };
                 let mut qsa_allowed_per_t = Vec::with_capacity(m);
                 for t in 0..m {
@@ -6647,57 +6658,6 @@ fn apply_rope_host_at_positions(
     }
 }
 
-/// Deterministic MTP draft predictor generating up to `draft_len` speculative tokens from the
-/// current committed `pending_h` carry row and `model` weights.
-pub fn predict_mtp_draft_tokens(
-    ctx: &StepCtx,
-    model: &QwenLmModel,
-    pending_h: &[f32],
-    last_token: u32,
-    draft_len: usize,
-) -> Result<Vec<u32>> {
-    if draft_len == 0 || model.config.vocab_size == 0 {
-        return Ok(Vec::new());
-    }
-    ctx.scope(|s| {
-        let d = model.config.hidden_size;
-        let vocab = model.config.vocab_size;
-        let mut carry = vec![0.0_f32; d];
-        for (i, slot) in carry.iter_mut().enumerate() {
-            *slot = pending_h.get(i).copied().unwrap_or(0.0_f32);
-        }
-        let mut drafts = Vec::with_capacity(draft_len);
-        let mut cur_tok = last_token;
-
-        for _ in 0..draft_len {
-            let emb = s.to_host_f32(&model.embed_tokens_forward(s, &[cur_tok])?)?;
-            let mut mixed = vec![0.0_f32; d];
-            for i in 0..d {
-                mixed[i] = 0.5_f32 * (carry[i] + emb[i]);
-            }
-            let mixed_t = s.from_host_f32(&mixed, [1, d])?;
-            let logits = if let Some(ref lm_head) = model.lm_head {
-                s.to_host_f32(&linear_forward_match_weight_dtype(s, lm_head, &mixed_t)?)?
-            } else {
-                let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
-                s.to_host_f32(&strassen::nn::bmm_nt_f32(s, &mixed_t, &emb_f32)?)?
-            };
-            let mut best_tok = 0u32;
-            let mut best_val = f32::NEG_INFINITY;
-            for (id, &v) in logits.iter().enumerate().take(vocab) {
-                if v > best_val {
-                    best_val = v;
-                    best_tok = id as u32;
-                }
-            }
-            drafts.push(best_tok);
-            carry = mixed;
-            cur_tok = best_tok;
-        }
-        Ok(drafts)
-    })
-}
-
 // ============================================================================
 // 6. High-Level QwenDecodeSession Driving cr-417 Atomic Rollback + Graph Cache
 // ============================================================================
@@ -6768,6 +6728,14 @@ pub struct DecodeGenerateOutput {
     pub stopped_on_eos: bool,
     pub stopped_on_overrun: bool,
     pub graph_stats: DecodeGraphStats,
+}
+
+// CUDA owns all KV and recurrent rows. Only copy the actual carry activations
+// needed by a draft head. CPU verification owns full candidate records instead.
+struct GraphBatch {
+    logits: Vec<Vec<f32>>,
+    verify_outputs: Vec<VerifyTokenOutputs>,
+    device_hidden: Vec<Vec<f32>>,
 }
 
 /// Interactive LLM prefill & whole-token CUDA-graph decode session wrapping:
@@ -6878,40 +6846,6 @@ impl QwenDecodeSession {
         weights: Option<&GgmlWeightBank>,
     ) -> bool {
         ctx.engine().is_cuda() && has_ggml_ops(ctx) && weights.is_some()
-    }
-
-    /// Construct lightweight device-synced [`VerifyTokenOutputs`] when K/V and GDN recurrent
-    /// states live directly on GPU inside `DeviceKvCache` / `DecodeGraphBuffers`.
-    fn device_synced_verify_output(&self, hidden_row: Vec<f32>) -> VerifyTokenOutputs {
-        let sm = &self.session.decode;
-        let mut pending_h = vec![0.0_f32; sm.mtp.hidden_dim];
-        let copy_n = pending_h.len().min(hidden_row.len());
-        pending_h[..copy_n].copy_from_slice(&hidden_row[..copy_n]);
-        VerifyTokenOutputs {
-            kv_k: vec![vec![0.0_f32; sm.kv.kv_dim]; sm.kv.num_layers],
-            kv_v: vec![vec![0.0_f32; sm.kv.kv_dim]; sm.kv.num_layers],
-            gdn_tokens: sm
-                .gdn_layers
-                .iter()
-                .map(|g| PendingGdnToken {
-                    k: vec![0.0_f32; g.num_k_heads * g.key_head_dim],
-                    v: vec![0.0_f32; g.num_v_heads * g.value_head_dim],
-                    g: vec![0.0_f32; g.num_v_heads],
-                    beta: vec![0.0_f32; g.num_v_heads],
-                })
-                .collect(),
-            gdn_conv_cols: sm
-                .gdn_layers
-                .iter()
-                .map(|g| vec![0.0_f32; g.conv_channels])
-                .collect(),
-            qsa_indexer_k: vec![vec![0.0_f32; sm.qsa_indexer.indexer_dim]; sm.qsa_indexer.num_layers],
-            ple_conv_col: vec![0.0_f32; sm.ple_conv.channels],
-            mtp_k: vec![0.0_f32; sm.mtp.kv_dim],
-            mtp_v: vec![0.0_f32; sm.mtp.kv_dim],
-            mtp_indexer_k: vec![0.0_f32; sm.mtp.mtp_indexer.indexer_dim],
-            mtp_next_pending_h: pending_h,
-        }
     }
 
     /// Most recently committed token ID (or `None` before prefill).
@@ -7079,7 +7013,6 @@ impl QwenDecodeSession {
 
             let (graph_outcome, fwd, kv_on_device) =
                 self.run_graph_forward_batch(ctx, model, weights, &[tok], base_pos)?;
-            let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
             let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
 
             if kv_on_device {
@@ -7090,6 +7023,7 @@ impl QwenDecodeSession {
                         Error::Runtime(format!("step_undrafted_device_token failed: {e}"))
                     })?;
             } else {
+                let out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
                 let n_slots = self.kv_cache.plan().slots.len();
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
@@ -7136,14 +7070,9 @@ impl QwenDecodeSession {
         let raw_drafts = if let Some(ov) = draft_override {
             ov.iter().copied().take(max_k).collect::<Vec<_>>()
         } else {
-            let anchor_tok = self.last_committed_token.unwrap_or(0);
-            predict_mtp_draft_tokens(
-                ctx,
-                model,
-                &self.session.decode.mtp.pending_h,
-                anchor_tok,
-                max_k,
-            )?
+            // Only explicit proposals or grammar-forced tokens are valid here.
+            // Learned heads enter via MtpSpeculativeDecoder::step_from_logits.
+            Vec::new()
         };
 
         // 1. `begin_draft` flushes prior `n_keep`, honors grammar `ff_tokens`, computes tentative masks.
@@ -7169,6 +7098,7 @@ impl QwenDecodeSession {
         let next_logits: Vec<f32>;
         let graph_outcome: DecodeGraphRunOutcome;
         let mut staged_outputs: Vec<VerifyTokenOutputs>;
+        let mut device_hidden = Vec::new();
         let kv_already_scattered_on_device: bool;
 
         if eff_k > 0 && plan.valid_grammar_draft_prefix > 0 && tok0 == plan.effective_drafts[0] {
@@ -7252,23 +7182,21 @@ impl QwenDecodeSession {
                             base_pos,
                         )?;
                         next_logits = replay_fwd.logits.into_iter().last().expect("bonus logits");
-                        staged_outputs = replay_fwd.verify_outputs;
+                        device_hidden = replay_fwd.device_hidden;
+                        staged_outputs = Vec::new();
                     } else {
-                        let (_, bonus_fwd, _) = self.run_graph_forward_batch(
+                        let (_, bonus_fwd, _) = self.run_with_prefix(
                             ctx,
                             model,
                             weights,
                             &[b_tok],
                             base_pos + accepted_drafts,
+                            &plan.effective_drafts[..accepted_drafts],
                         )?;
                         next_logits = bonus_fwd.logits.into_iter().next().expect("bonus logits");
-                        let b_out = bonus_fwd.verify_outputs.into_iter().next().expect("bonus out");
-                        staged_outputs = draft_fwd.verify_outputs;
-                        staged_outputs.push(b_out);
-                    }
-                    let pad_template = staged_outputs.last().expect("non-empty").clone();
-                    while staged_outputs.len() < eff_k + 1 {
-                        staged_outputs.push(pad_template.clone());
+                        device_hidden = draft_fwd.device_hidden;
+                        device_hidden.extend(bonus_fwd.device_hidden);
+                        staged_outputs = Vec::new();
                     }
                 } else {
                     let mut accepted_plus_bonus = plan.effective_drafts[..accepted_drafts].to_vec();
@@ -7306,10 +7234,10 @@ impl QwenDecodeSession {
                     )?;
                 }
                 next_logits = draft_fwd.logits[accepted_drafts - 1].clone();
+                device_hidden = draft_fwd.device_hidden;
                 staged_outputs = draft_fwd.verify_outputs;
-                let pad_template = staged_outputs.last().expect("non-empty").clone();
-                while staged_outputs.len() < eff_k + 1 {
-                    staged_outputs.push(pad_template.clone());
+                if !kv_on_dev {
+                    staged_outputs.resize(eff_k + 1, staged_outputs.last().unwrap().clone());
                 }
                 bonus_token = None;
             }
@@ -7321,8 +7249,11 @@ impl QwenDecodeSession {
             graph_outcome = outcome;
             kv_already_scattered_on_device = kv_on_dev;
             next_logits = single_fwd.logits.into_iter().next().expect("tok0 logits");
-            let out0 = single_fwd.verify_outputs.into_iter().next().expect("tok0 state");
-            staged_outputs = vec![out0; eff_k + 1];
+            device_hidden = single_fwd.device_hidden;
+            staged_outputs = single_fwd.verify_outputs;
+            if !kv_on_dev {
+                staged_outputs.resize(eff_k + 1, staged_outputs[0].clone());
+            }
             bonus_token = Some(tok0);
         }
 
@@ -7339,20 +7270,20 @@ impl QwenDecodeSession {
                 .collect()
         };
 
-        self.session
-            .decode
-            .stage_verify_outputs(staged_outputs)
-            .map_err(|e| Error::Runtime(format!("stage_verify_outputs failed: {e}")))?;
+        if !kv_already_scattered_on_device {
+            self.session.decode.stage_verify_outputs(staged_outputs)
+                .map_err(|e| Error::Runtime(format!("stage_verify_outputs failed: {e}")))?;
+        }
         let verify = self
             .session
             .decode
             .verify_draft(accepted_drafts, bonus_token)
             .map_err(|e| Error::Runtime(format!("verify_draft failed: {e}")))?;
-        let committed_tokens = self
-            .session
-            .decode
-            .commit_accepted()
-            .map_err(|e| Error::Runtime(format!("commit_accepted failed: {e}")))?;
+        let committed_tokens = if kv_already_scattered_on_device {
+            self.session.decode.commit_device_verified(&device_hidden)
+        } else {
+            self.session.decode.commit_accepted()
+        }.map_err(|e| Error::Runtime(format!("commit_accepted failed: {e}")))?;
 
         // 4. Scatter ONLY accepted KV rows (when host-backed) and update `d_seq_len` to `pos_c`!
         if !kv_already_scattered_on_device {
@@ -7403,7 +7334,22 @@ impl QwenDecodeSession {
         weights: Option<&GgmlWeightBank>,
         tokens: &[u32],
         base_pos: usize,
-    ) -> Result<(DecodeGraphRunOutcome, IncrementalForwardOutput, bool)> {
+    ) -> Result<(DecodeGraphRunOutcome, GraphBatch, bool)> {
+        self.run_with_prefix(ctx, model, weights, tokens, base_pos, &[])
+    }
+
+    fn run_with_prefix(
+        &mut self,
+        ctx: &mut StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        tokens: &[u32],
+        base_pos: usize,
+        accepted_prefix: &[u32],
+    ) -> Result<(DecodeGraphRunOutcome, GraphBatch, bool)> {
+        if self.session.decode.pos_c + accepted_prefix.len() != base_pos {
+            return Err(Error::Config("missing prefix for speculative position".into()));
+        }
         let m = tokens.len();
         // Reset scratch arena cursor cleanly to 0 B at the start of every decode step so
         // `StepGraph` warmup, capture, and every replay observe identical `cursor_start == 0`!
@@ -7424,8 +7370,7 @@ impl QwenDecodeSession {
         })?;
         bufs.upload_step_inputs_with_seq_len(ctx, tokens, &positions, new_seq_len as i32)?;
         if model.config.ple.is_some() {
-            let win = self.session.decode.ple_window.clone();
-            let hash_rows = win.hash_candidates(tokens);
+            let hash_rows = self.session.decode.ple_window.hash_after(accepted_prefix, tokens);
             if let Some(hp) = weights.and_then(GgmlWeightBank::host_ple) {
                 bufs.upload_ple_staged_rows(ctx, hp, &hash_rows)?;
             } else {
@@ -7447,22 +7392,12 @@ impl QwenDecodeSession {
             } else {
                 Vec::new()
             };
-            let mut logits = Vec::with_capacity(m);
-            let mut verify_outputs = Vec::with_capacity(m);
-            for t in 0..m {
-                logits.push(flat_logits[t * vocab..(t + 1) * vocab].to_vec());
-                let h_row = if !flat_hidden.is_empty() {
-                    flat_hidden[t * d..(t + 1) * d].to_vec()
-                } else {
-                    Vec::new()
-                };
-                verify_outputs.push(self.device_synced_verify_output(h_row));
-            }
             return Ok((
                 outcome,
-                IncrementalForwardOutput {
-                    logits,
-                    verify_outputs,
+                GraphBatch {
+                    logits: flat_logits.chunks_exact(vocab).map(<[f32]>::to_vec).collect(),
+                    verify_outputs: Vec::new(),
+                    device_hidden: flat_hidden.chunks_exact(d).map(<[f32]>::to_vec).collect(),
                 },
                 true,
             ));
@@ -7494,7 +7429,11 @@ impl QwenDecodeSession {
                 None,
             )?,
         };
-        Ok((outcome, fwd, false))
+        Ok((outcome, GraphBatch {
+            logits: fwd.logits,
+            verify_outputs: fwd.verify_outputs,
+            device_hidden: Vec::new(),
+        }, false))
     }
 
     /// True when the session can run device-side greedy `argmax_f32` inside the monolithic
@@ -7597,7 +7536,6 @@ impl QwenDecodeSession {
         // CPU / host-backed fallback: run normal M=1 incremental forward + canonical greedy argmax.
         let (graph_outcome, fwd, kv_on_device) =
             self.run_graph_forward_batch(ctx, model, weights, &[token], base_pos)?;
-        let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
         let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
         if kv_on_device {
             self.session
@@ -7605,6 +7543,7 @@ impl QwenDecodeSession {
                 .step_undrafted_device_token(token, None)
                 .map_err(|e| Error::Runtime(format!("step_undrafted_device_token failed: {e}")))?;
         } else {
+            let out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
             let n_slots = self.kv_cache.plan().slots.len();
             for slot_idx in 0..n_slots {
                 let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
@@ -8035,16 +7974,16 @@ impl QwenDecodeSession {
         if raw_k_drafts.is_empty() {
             let (graph_outcome, fwd, kv_on_dev) =
                 self.run_graph_forward_batch(ctx, model, weights, &[tok0], base_pos)?;
-            let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
             let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
             if kv_on_dev {
                 self.session
                     .decode
-                    .step_undrafted_device_token(tok0, Some(out0.mtp_next_pending_h))
+                    .step_undrafted_device_token(tok0, fwd.device_hidden.into_iter().next())
                     .map_err(|e| {
                         Error::Runtime(format!("step_undrafted_device_token failed: {e}"))
                     })?;
             } else {
+                let out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
                 let n_slots = self.kv_cache.plan().slots.len();
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
@@ -8201,10 +8140,10 @@ impl QwenDecodeSession {
                 .collect()
         };
 
-        self.session
-            .decode
-            .stage_verify_outputs(verify_fwd.verify_outputs)
-            .map_err(|e| Error::Runtime(format!("MTP stage_verify_outputs failed: {e}")))?;
+        if !kv_on_dev {
+            self.session.decode.stage_verify_outputs(verify_fwd.verify_outputs)
+                .map_err(|e| Error::Runtime(format!("MTP stage_verify_outputs failed: {e}")))?;
+        }
         if accepted_spec < eff_k {
             self.session
                 .decode
@@ -8216,11 +8155,11 @@ impl QwenDecodeSession {
                 .verify_draft(eff_k, Some(candidates[eff_k]))
                 .map_err(|e| Error::Runtime(format!("MTP verify_draft(full) failed: {e}")))?;
         }
-        let committed_tokens = self
-            .session
-            .decode
-            .commit_accepted()
-            .map_err(|e| Error::Runtime(format!("MTP commit_accepted failed: {e}")))?;
+        let committed_tokens = if kv_on_dev {
+            self.session.decode.commit_device_verified(&verify_fwd.device_hidden)
+        } else {
+            self.session.decode.commit_accepted()
+        }.map_err(|e| Error::Runtime(format!("MTP commit_accepted failed: {e}")))?;
 
         if !kv_on_dev {
             let n_slots = self.kv_cache.plan().slots.len();

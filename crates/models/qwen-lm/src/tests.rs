@@ -41,6 +41,8 @@ use crate::te_service::{
 };
 use crate::vision::{VisionPatchBatch, VisionPrefillInjection, VisionTower};
 
+mod speculation;
+
 fn cpu_engine() -> Arc<Engine> {
     Engine::cpu(SmArch::Sm89)
 }

@@ -26,7 +26,6 @@ use strassen::{Error, Result};
 
 use crate::cuda_decode::{
     DecodeGraphStats, GgmlWeightBank, MtpSinglePassStep, QwenDecodeSession,
-    predict_mtp_draft_tokens,
 };
 use crate::kv_cache::KvDType;
 use crate::model::{QwenLmModel, linear_forward_match_weight_dtype, rms_norm_match_weight_dtype};
@@ -47,6 +46,8 @@ pub enum MtpDisableReason {
     DisabledForStreamedExperts,
     /// Checkpoint contains no `mtp.*` / `nextn.*` projection tensors.
     NoMtpWeightsInCheckpoint,
+    /// The upstream draft block consumes the full hyper-connection residual.
+    UnsupportedQwen4HyperConnections,
 }
 
 /// Optional single-layer MLP refinement inside checkpoints carrying `mtp.layers.0.mlp.*`.
@@ -89,6 +90,11 @@ impl MtpWeights {
         model: &QwenLmModel,
         bank: &GgmlWeightBank,
     ) -> Result<Option<Self>> {
+        // b13235 qwen4exp.cpp:595-688 needs HC-wide residuals, per-stream
+        // projections, attention, MoE and a separate draft KV/indexer cache.
+        if matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
+            return Ok(None);
+        }
         let d = model.config.hidden_size;
         let eps = model.config.rms_norm_eps;
         let zero_center = model.config.zero_centered_rmsnorm;
@@ -279,15 +285,18 @@ impl MtpWeights {
         if k == 0 || model.config.vocab_size == 0 {
             return Ok(Vec::new());
         }
+        if matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
+            return Err(Error::Unsupported("Qwen4Exp requires an HC-aware draft block".into()));
+        }
         let d = self.hidden_size;
         let vocab = model.config.vocab_size;
         let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
 
         ctx.scope(|s| {
-            let mut carry_vec = vec![0.0_f32; d];
-            let copy_n = d.min(pending_h.len());
-            carry_vec[..copy_n].copy_from_slice(&pending_h[..copy_n]);
-            let mut carry_t = s.from_host_f32(&carry_vec, [1, d])?;
+            if pending_h.len() != d {
+                return Err(Error::Config(format!("draft carry width {} != {d}", pending_h.len())));
+            }
+            let mut carry_t = s.from_host_f32(pending_h, [1, d])?;
 
             let mut cur_tok = anchor_token;
             let mut drafts = Vec::with_capacity(k);
@@ -660,6 +669,8 @@ impl MtpSpeculativeDecoder {
         };
         let (active_steps, disabled_reason) = if weights.is_some() {
             (requested_steps, None)
+        } else if bank.is_some() && matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
+            (0, Some(MtpDisableReason::UnsupportedQwen4HyperConnections))
         } else {
             (0, Some(MtpDisableReason::NoMtpWeightsInCheckpoint))
         };
@@ -719,8 +730,8 @@ impl MtpSpeculativeDecoder {
         })
     }
 
-    /// Explicit opt-in constructor using the deterministic carry-row predictor
-    /// ([`predict_mtp_draft_tokens`]) for synthetic models without `mtp.*` checkpoint weights.
+    /// Explicit synthetic fixture that repeats the anchor to exercise rollback.
+    /// Never used to qualify a checkpoint.
     /// Still automatically disables under [`MemoryRegime::StreamedExperts`].
     pub fn with_synthetic_carry_fallback(
         requested_steps: usize,
@@ -836,7 +847,10 @@ impl MtpSpeculativeDecoder {
             return w.predict_drafts(ctx, model, bank, pending_h, anchor_token, k);
         }
         if self.allow_synthetic_carry_fallback {
-            return predict_mtp_draft_tokens(ctx, model, pending_h, anchor_token, k);
+            if bank.is_some() {
+                return Err(Error::Unsupported("synthetic proposals cannot use a weight bank".into()));
+            }
+            return Ok(vec![anchor_token; k]);
         }
         Ok(Vec::new())
     }
