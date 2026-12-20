@@ -146,6 +146,8 @@ pub trait ModelPlugin: Send + Sync + 'static {
 }
 ```
 
+For typed preparation, use [`NormalizedModelPlugin`](../crates/strassen-model/src/prepare.rs) to check retired fields and sort named reference maps before parsing catalog inputs. [Staged media](../crates/strassen-model/src/media.rs) resolves only at invocation. Use [canvas and edit geometry](../crates/strassen-model/src/geometry.rs) for bounded image sizes, and [output helpers](../crates/strassen-model/src/output.rs) to emit PNG, WebP or rational-rate MP4 through the host byte budget.
+
 Key guarantees of the `ModelSession` / `RunCtx` lifecycle:
 - **Host-Controlled Residency:** `ModelSession` exposes `engines()`, `supports_host_ram_demotion()`, `set_loras()` (in-place LoRA hot-swap without reloading base weights), `release_scratch()`, and `demote()` so `PluginHost` and `gpu_residency.rs` orchestrate warm cache eviction and host-RAM demotion uniformly across all 23 models.
 - **Decoupled Host Services (`RunCtx`):** Plugins call `TextEncoderService::encode` (oblivious to whether the backend is in-process `NativeTextEncoderService` or `cozy-llama`), `WeightSlots` (resolved TensorFS weight handles + companion LoRA/adapter slots), `RunProgressSink`, `LatentRgbPreviewer`, `VramReliever`, `UlyssesDriver` (multi-GPU sequence parallelism), and typed artifact emitters (`EmittedImage`, `EmittedVideo`, `EmittedSidecar`).
