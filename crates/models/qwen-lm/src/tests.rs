@@ -4453,11 +4453,11 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
     let stock = |prompt_tokens| StockContext {
         prompt_tokens, generated_tokens: 129,
         prompt_ids_sha256: "a".repeat(64), generated_ids_sha256: "b".repeat(64),
-        decode_tok_s: 175.0, ttft_ms: 85.0, peak_vram_mib: 5120.0,
+        decode_tok_s: 175.0, streamed_ttft: true, ttft_ms: 85.0, peak_vram_mib: 5120.0,
     };
     let context = |prompt_tokens| ContextProof {
         generated_tokens: 129, prompt_ids_sha256: "a".repeat(64), generated_ids_sha256: "b".repeat(64),
-        prompt_tokens, decode_tok_s: 175.0, prefill_tok_s: 320.0, ttft_ms: 85.0,
+        prompt_tokens, decode_tok_s: 175.0, prefill_tok_s: 320.0, streamed_ttft: true, ttft_ms: 85.0,
         peak_vram_mib: 5120.0, graph_segments: 1, graph_has_eager_segments: false,
         graph_max_abs_diff: 0.0, graph_mean_abs_diff: 0.0,
         graph_replays_by_width: [(2, 2)].into(), timed_replays_by_width: [(2, 1)].into(),
@@ -4493,6 +4493,8 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
     assert!(serde_json::from_value::<StockBaseline>(rates_only).is_err());
     let cases: &[fn(&mut D3QualificationProof)] = &[
         |p| p.baseline.ctx_1k.ttft_ms -= 1.0,
+        |p| p.baseline.ctx_1k.streamed_ttft = false,
+        |p| p.ctx_16k.streamed_ttft = false,
         |p| p.baseline.ctx_16k.peak_vram_mib -= 1.0,
         |p| p.baseline.ctx_16k.ttft_ms = f64::INFINITY,
         |p| p.baseline.ctx_1k.generated_tokens -= 1,
