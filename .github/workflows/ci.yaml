@@ -59,6 +59,8 @@ jobs:
           scripts/ci/pinned-actions.sh
           scripts/memory-safety.sh
           scripts/ci/check-strassen-invariants.sh
+          bash scripts/ci/check-model-boundary.sh --check
+          bash scripts/ci/check-model-boundary.sh --self-test
           if [ -x scripts/ci/check-no-raw-cuda-alloc.sh ]; then
             scripts/ci/check-no-raw-cuda-alloc.sh
           elif [ -x scripts/check-no-raw-cuda-alloc.sh ]; then
