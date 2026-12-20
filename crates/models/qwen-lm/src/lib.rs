@@ -31,6 +31,7 @@ pub mod config;
 pub mod cuda_decode;
 pub mod gdn;
 pub mod kv_cache;
+pub mod lora;
 pub mod model;
 pub mod moe_stream;
 pub mod mtp;
@@ -100,7 +101,16 @@ pub use tokenizer::{
     GgufFileHeader, GgufTensorMeta, GgufValue, QwenTokenizer, extract_gguf_tokenizer_metadata,
     map_gguf_tensor_name, map_gguf_tensor_name_with_options, parse_gguf_header,
 };
+pub use lora::{
+    COMPOSED_ADAPTER_GRAPH_ASSET, LlmLoraAdapter, LlmLoraModule, LlmLoraSet,
+    canonicalize_llm_lora_target_key, hf_to_ggml_lora_target_key,
+};
+pub use vision::gemma4v::{
+    ClipBounds, Gemma4ClippableLinear, Gemma4VisionBlock, Gemma4VisionConfig, Gemma4VisionTower,
+    build_gemma4v_2d_rope_tables, build_gemma4v_prefill_injection, map_gemma4v_tensor_key,
+    patch_rgb_hwc_to_planar, preprocess_gemma4v_images,
+};
 pub use vision::{
     QwenPatchMerger, QwenVisionBlock, QwenVisionTower, VisionEncodeOutput, VisionPatchBatch,
-    VisionPrefillInjection, VisionTower,
+    VisionPrefillInjection, VisionTower, map_qwen_vision_tensor_key,
 };
