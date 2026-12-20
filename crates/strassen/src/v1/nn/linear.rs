@@ -22,15 +22,14 @@ use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::{WeightTensor, is_row_concatenable_lane};
 use crate::{Error, Result};
 
-#[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CozyInt8Prologue, CuDevicePtr};
-#[cfg(feature = "cuda")]
-use crate::ops::gpu as gpu_ops;
-#[cfg(feature = "cuda")]
 use crate::ops::{
     Int8GemmBackend, QuantKernelCapabilities, W4a8ExecPath, select_fp8_gemm_family_for_shape,
     select_int8_gemm_backend, select_w4a8_exec_path,
 };
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::{CozyInt8Prologue, CuDevicePtr};
+#[cfg(feature = "cuda")]
+use crate::ops::gpu as gpu_ops;
 #[cfg(feature = "cuda")]
 use crate::raw_tensor::TensorView;
 #[cfg(feature = "cuda")]
@@ -147,7 +146,6 @@ fn validate_fp8_tensorwise_parts(
 /// activation quantization (`strassen_fp8_quantize` with `m = 1, k = M * K <= 32768`) +
 /// `CublasLt::linear_fp8_e4m3` (`SCALAR_32F`), versus broadcasting the scalar weight scale
 /// `[1] -> [N]` on GPU into `gpu_ops::linear_fp8` for larger activation tensors.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 #[inline]
 fn fp8_tensorwise_uses_scalar_cublas(
     m: usize,
@@ -214,80 +212,52 @@ pub enum LinearPrologue<'a> {
 pub struct PreparedInt8Input {
     x: Tensor,
     k: usize,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     write_version: u64,
-    #[cfg(feature = "cuda")]
     q_act: Option<Tensor>,
-    #[cfg(feature = "cuda")]
     act_scales: Option<Tensor>,
-    #[cfg(feature = "cuda")]
     fp8: Option<PreparedFp8Input>,
 }
 
 impl PreparedInt8Input {
     /// Pre-quantize `x` via ConvRot-256 FWHT + INT8 scaling once (routed through
-    /// `ctx.quant_act_cache()`) when executing on CUDA with a supported INT8 GEMM shape
-    /// (`M > 4` / non-GEMV, `K % 256 == 0`, `K <= 32768`, BF16/FP16).
+    /// `ctx.quant_act_cache()`) when executing on CUDA (or `Engine::dry_run`) with a supported
+    /// INT8 GEMM shape (`M > 4` / non-GEMV, `K % 256 == 0`, `K <= 32768`, BF16/FP16).
     /// On CPU or unsupported shapes/lanes, wraps `x` cleanly without INT8 scratch allocation.
     pub fn prepare(ctx: &StepCtx, x: &Tensor) -> Result<Self> {
         x.validate_live()?;
         if x.ndim() == 0 {
-            return Err(Error::Config(
-                "PreparedInt8Input requires rank >= 1 input tensor".into(),
-            ));
+            return Err(Error::Config("PreparedInt8Input requires rank >= 1 input tensor".into()));
         }
-        let k = x.dim(-1)?;
+        let (k, write_version) = (x.dim(-1)?, x.write_version());
         let m = x.numel() / k;
-        let write_version = x.write_version();
+        let arch = ctx.engine().arch();
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             let cuda = ctx.engine().cuda_inner()?;
-            let arch = ctx.engine().arch();
-            let caps = QuantKernelCapabilities::from_ops(cuda.ops());
-            let is_half_or_bf16 = matches!(x.dtype(), DType::Bf16 | DType::Fp16);
-            let use_prequant = is_half_or_bf16
-                && matches!(
-                    select_int8_gemm_backend(arch, m, k, false, true, caps),
-                    Some(
-                        Int8GemmBackend::TmaWgmma
-                            | Int8GemmBackend::TmaTcgen05
-                            | Int8GemmBackend::MmaSyncSm80
-                    )
-                );
-            if use_prequant {
-                let cached = quantize_cached_cuda(ctx, cuda, x, m, k, QuantScheme::Int8ConvRot, &LinearPrologue::None, true)?
+            if int8_prequant_eligible(arch, x.dtype(), m, k, QuantKernelCapabilities::from_ops(cuda.ops())) {
+                let c = quantize_cached_cuda(ctx, cuda, x, m, k, QuantScheme::Int8ConvRot, &LinearPrologue::None, true)?
                     .expect("can_insert=true always materializes");
-                return Ok(Self { x: x.clone(), k, write_version, q_act: Some(cached.q_act), act_scales: Some(cached.act_scales), fp8: None });
+                return Ok(Self { x: x.clone(), k, write_version, q_act: Some(c.q_act), act_scales: Some(c.act_scales), fp8: None });
             }
-            return Ok(Self {
-                x: x.clone(),
-                k,
-                write_version,
-                q_act: None,
-                act_scales: None,
-                fp8: None,
-            });
+            return Ok(Self { x: x.clone(), k, write_version, q_act: None, act_scales: None, fp8: None });
         }
 
-        let _ = (ctx, m);
-        Ok(Self {
-            x: x.clone(),
-            k,
-            write_version,
-            #[cfg(feature = "cuda")]
-            q_act: None,
-            #[cfg(feature = "cuda")]
-            act_scales: None,
-            #[cfg(feature = "cuda")]
-            fp8: None,
-        })
+        if ctx.engine().is_dry_run()
+            && int8_prequant_eligible(arch, x.dtype(), m, k, QuantKernelCapabilities::for_arch(arch))
+        {
+            let c = quantize_cached_dry_run(ctx, x, m, k, QuantScheme::Int8ConvRot, &LinearPrologue::None, true)?
+                .expect("can_insert=true always materializes");
+            return Ok(Self { x: x.clone(), k, write_version, q_act: Some(c.q_act), act_scales: Some(c.act_scales), fp8: None });
+        }
+
+        Ok(Self { x: x.clone(), k, write_version, q_act: None, act_scales: None, fp8: None })
     }
 
     /// Pre-quantize `x` once if and only if at least two sibling `linears` will execute on a
     /// ConvRot-256 INT8 activation lane (`Int8ConvRot` or `W4A8ConvRot`) or FP8 rowwise lane
-    /// (`Fp8Rowwise`) on CUDA. When fewer than two siblings share an 8-bit activation lane
-    /// (e.g. BF16, NVFP4, or CPU), avoids all scratch allocation and quantization work.
+    /// (`Fp8Rowwise`) on CUDA (or `Engine::dry_run`). When fewer than two siblings share an 8-bit
+    /// activation lane (e.g. BF16, NVFP4, or CPU), avoids all scratch allocation and work.
     pub fn for_linears(ctx: &StepCtx, x: &Tensor, linears: &[&Linear]) -> Result<Self> {
         x.validate_live()?;
         if x.ndim() == 0 {
@@ -297,8 +267,7 @@ impl PreparedInt8Input {
         }
         let k = x.dim(-1)?;
 
-        #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda() {
+        if ctx.engine().is_cuda() || ctx.engine().is_dry_run() {
             let arch = ctx.engine().arch();
             let policy = ctx.quant_policy();
             let convrot_siblings = linears
@@ -349,16 +318,12 @@ impl PreparedInt8Input {
             });
         }
 
-        let _ = (ctx, linears);
         Ok(Self {
             x: x.clone(),
             k,
             write_version: x.write_version(),
-            #[cfg(feature = "cuda")]
             q_act: None,
-            #[cfg(feature = "cuda")]
             act_scales: None,
-            #[cfg(feature = "cuda")]
             fp8: None,
         })
     }
@@ -378,15 +343,8 @@ impl PreparedInt8Input {
     /// Whether pre-quantized INT8 or FP8 `(q_act, act_scales)` buffers were materialized for reuse.
     #[inline]
     pub fn is_prequantized(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        {
-            (self.q_act.is_some() && self.act_scales.is_some())
-                || self.fp8.as_ref().is_some_and(PreparedFp8Input::is_prequantized)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            false
-        }
+        (self.q_act.is_some() && self.act_scales.is_some())
+            || self.fp8.as_ref().is_some_and(PreparedFp8Input::is_prequantized)
     }
 }
 
@@ -402,73 +360,49 @@ impl PreparedInt8Input {
 pub struct PreparedFp8Input {
     x: Tensor,
     k: usize,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     write_version: u64,
-    #[cfg(feature = "cuda")]
     q_act: Option<Tensor>,
-    #[cfg(feature = "cuda")]
     act_scales: Option<Tensor>,
 }
 
 impl PreparedFp8Input {
     /// Pre-quantize `x` to rowwise FP8 E4M3 once (routed through `ctx.quant_act_cache()`) when
-    /// executing on CUDA with an FP8-capable architecture (`Sm89`/`Sm90`/`Sm100`/`Sm103`/`Sm120`/
-    /// `Sm121`), `strassen_fp8_quantize` exported by the sidecar, `K % 16 == 0`, `K <= 32768`,
-    /// and BF16/FP16 input.
+    /// executing on CUDA (or `Engine::dry_run`) with an FP8-capable architecture
+    /// (`Sm89`/`Sm90`/`Sm100`/`Sm103`/`Sm120`/`Sm121`), `K % 16 == 0`, `K <= 32768`, and
+    /// BF16/FP16 input.
     pub fn prepare(ctx: &StepCtx, x: &Tensor) -> Result<Self> {
         x.validate_live()?;
         if x.ndim() == 0 {
-            return Err(Error::Config(
-                "PreparedFp8Input requires rank >= 1 input tensor".into(),
-            ));
+            return Err(Error::Config("PreparedFp8Input requires rank >= 1 input tensor".into()));
         }
-        let k = x.dim(-1)?;
+        let (k, write_version) = (x.dim(-1)?, x.write_version());
         let m = x.numel() / k;
-        let write_version = x.write_version();
+        let arch = ctx.engine().arch();
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             let cuda = ctx.engine().cuda_inner()?;
-            let arch = ctx.engine().arch();
-            let is_half_or_bf16 = matches!(x.dtype(), DType::Bf16 | DType::Fp16);
-            let fp8_supported =
-                select_fp8_gemm_family_for_shape(arch, cuda.ops().has_fp8_gemm(), m.max(1), 2048)
-                    .is_some();
-            let use_prequant = is_half_or_bf16
-                && fp8_supported
-                && cuda.ops().has_fp8_quantize()
-                && m > 0
-                && k > 0
-                && k.is_multiple_of(16)
-                && k <= 32_768;
-            if use_prequant {
-                let cached = quantize_cached_cuda(ctx, cuda, x, m, k, QuantScheme::Fp8Rowwise, &LinearPrologue::None, true)?
+            if fp8_prequant_eligible(arch, x.dtype(), m, 2048, k, cuda.ops().has_fp8_gemm(), cuda.ops().has_fp8_quantize()) {
+                let c = quantize_cached_cuda(ctx, cuda, x, m, k, QuantScheme::Fp8Rowwise, &LinearPrologue::None, true)?
                     .expect("can_insert=true always materializes");
-                return Ok(Self { x: x.clone(), k, write_version, q_act: Some(cached.q_act), act_scales: Some(cached.act_scales) });
+                return Ok(Self { x: x.clone(), k, write_version, q_act: Some(c.q_act), act_scales: Some(c.act_scales) });
             }
-            return Ok(Self {
-                x: x.clone(),
-                k,
-                write_version,
-                q_act: None,
-                act_scales: None,
-            });
+            return Ok(Self { x: x.clone(), k, write_version, q_act: None, act_scales: None });
         }
 
-        let _ = (ctx, m);
-        Ok(Self {
-            x: x.clone(),
-            k,
-            write_version,
-            #[cfg(feature = "cuda")]
-            q_act: None,
-            #[cfg(feature = "cuda")]
-            act_scales: None,
-        })
+        if ctx.engine().is_dry_run()
+            && fp8_prequant_eligible(arch, x.dtype(), m, 2048, k, arch.spec().has_fp8_tc, true)
+        {
+            let c = quantize_cached_dry_run(ctx, x, m, k, QuantScheme::Fp8Rowwise, &LinearPrologue::None, true)?
+                .expect("can_insert=true always materializes");
+            return Ok(Self { x: x.clone(), k, write_version, q_act: Some(c.q_act), act_scales: Some(c.act_scales) });
+        }
+
+        Ok(Self { x: x.clone(), k, write_version, q_act: None, act_scales: None })
     }
 
     /// Pre-quantize `x` once to FP8 E4M3 if and only if at least two sibling `linears` will
-    /// execute on `QuantLane::Fp8Rowwise` on CUDA.
+    /// execute on `QuantLane::Fp8Rowwise` on CUDA (or `Engine::dry_run`).
     pub fn for_linears(ctx: &StepCtx, x: &Tensor, linears: &[&Linear]) -> Result<Self> {
         x.validate_live()?;
         if x.ndim() == 0 {
@@ -478,8 +412,7 @@ impl PreparedFp8Input {
         }
         let k = x.dim(-1)?;
 
-        #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda() {
+        if ctx.engine().is_cuda() || ctx.engine().is_dry_run() {
             let arch = ctx.engine().arch();
             let policy = ctx.quant_policy();
             let fp8_siblings = linears
@@ -502,14 +435,11 @@ impl PreparedFp8Input {
             });
         }
 
-        let _ = (ctx, linears);
         Ok(Self {
             x: x.clone(),
             k,
             write_version: x.write_version(),
-            #[cfg(feature = "cuda")]
             q_act: None,
-            #[cfg(feature = "cuda")]
             act_scales: None,
         })
     }
@@ -529,14 +459,7 @@ impl PreparedFp8Input {
     /// Whether FP8 E4M3 `(q_act, act_scales)` buffers were materialized for reuse.
     #[inline]
     pub fn is_prequantized(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        {
-            self.q_act.is_some() && self.act_scales.is_some()
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            false
-        }
+        self.q_act.is_some() && self.act_scales.is_some()
     }
 }
 
@@ -553,6 +476,16 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// Canonical `StepVerifier` / `DryRunTape` op name for this [`Linear`].
+    #[inline]
+    fn verified_op_name(&self) -> &'static str {
+        if self.quantizable && !matches!(self.weight.lane, QuantLane::Bf16 | QuantLane::Fp16) {
+            "linear_quant"
+        } else {
+            "linear"
+        }
+    }
+
     /// Canonical module name used for [`crate::v1::adapter::LoraSet`] lookup.
     #[inline]
     pub fn name(&self) -> &str {
@@ -815,9 +748,7 @@ impl Linear {
             )));
         }
 
-        #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda()
-            && prepared.write_version == prepared.x.write_version()
+        if prepared.write_version == prepared.x.write_version()
             && let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales)
             && q_act.is_live()
             && act_scales.is_live()
@@ -825,14 +756,36 @@ impl Linear {
             let arch = ctx.engine().arch();
             if self.resolved_effective_lane(ctx.quant_policy(), arch) == Some(QuantLane::Fp8Rowwise)
             {
-                out.bump_write_version();
-                return self.forward_prepared_fp8_cuda_into(
-                    ctx,
-                    &prepared.x,
-                    q_act,
-                    act_scales,
-                    out,
-                );
+                #[cfg(feature = "cuda")]
+                if ctx.engine().is_cuda() {
+                    let _verify = ctx.enter_verified_op(self.verified_op_name(), &[out]);
+                    return self.forward_prepared_fp8_cuda_into(
+                        ctx,
+                        &prepared.x,
+                        q_act,
+                        act_scales,
+                        out,
+                    );
+                }
+                if ctx.engine().is_dry_run() {
+                    let cached = (
+                        QuantLane::Fp8Rowwise,
+                        CachedQuantAct::new(
+                            q_act.clone(),
+                            act_scales.clone(),
+                            q_act.scratch_epoch(),
+                            prepared.x.scratch_epoch(),
+                        ),
+                    );
+                    return self.forward_with_prologue_w4a8_into_inner(
+                        ctx,
+                        &prepared.x,
+                        LinearPrologue::None,
+                        None,
+                        Some(&cached),
+                        out,
+                    );
+                }
             }
         }
 
@@ -844,36 +797,29 @@ impl Linear {
     /// FP8), and has NO active runtime LoRAs that require an unquantized BF16 input activation.
     #[inline]
     pub fn accepts_prequantized_fp8_only(&self, ctx: &StepCtx, rows: usize) -> bool {
+        if !self.quantizable
+            || rows == 0
+            || self.in_features == 0
+            || !self.in_features.is_multiple_of(16)
+            || self.in_features > 32_768
+            || self.has_active_loras(ctx.loras())
+        {
+            return false;
+        }
+        let arch = ctx.engine().arch();
+        if self.resolved_effective_lane(ctx.quant_policy(), arch) != Some(QuantLane::Fp8Rowwise) {
+            return false;
+        }
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda()
-            && self.quantizable
-            && rows > 0
-            && self.in_features > 0
-            && self.in_features.is_multiple_of(16)
-            && self.in_features <= 32_768
-            && !self.has_active_loras(ctx.loras())
+            && let Ok(cuda) = ctx.engine().cuda_inner()
         {
-            let arch = ctx.engine().arch();
-            if self.resolved_effective_lane(ctx.quant_policy(), arch) == Some(QuantLane::Fp8Rowwise)
-                && let Ok(cuda) = ctx.engine().cuda_inner()
-            {
-                return cuda.ops().has_fused_blocks()
-                    && select_fp8_gemm_family_for_shape(
-                        arch,
-                        cuda.ops().has_fp8_gemm(),
-                        rows,
-                        self.out_features,
-                    )
-                    .is_some()
-                    && self
-                        .resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|(_, ws)| ws.is_some());
-            }
+            return cuda.ops().has_fused_blocks()
+                && select_fp8_gemm_family_for_shape(arch, cuda.ops().has_fp8_gemm(), rows, self.out_features).is_some()
+                && self.resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise).ok().flatten().is_some_and(|(_, ws)| ws.is_some());
         }
-        let _ = (ctx, rows);
-        false
+        ctx.engine().is_dry_run()
+            && select_fp8_gemm_family_for_shape(arch, arch.spec().has_fp8_tc, rows, self.out_features).is_some()
     }
 
     /// Execute `[..., in_features] -> [..., out_features]` directly from pre-quantized rowwise FP8
@@ -1041,8 +987,7 @@ impl Linear {
             )));
         }
 
-        #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda() && prepared.write_version == prepared.x.write_version() {
+        if prepared.write_version == prepared.x.write_version() {
             if let Some(fp8_prep) = &prepared.fp8 {
                 return self.forward_prepared_fp8_into(ctx, fp8_prep, out);
             }
@@ -1057,16 +1002,38 @@ impl Linear {
                         QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
                     )
                 {
-                    out.bump_write_version();
-                    return self.forward_prepared_cuda_into(
-                        ctx,
-                        &prepared.x,
-                        q_act,
-                        act_scales,
-                        effective_lane,
-                        None,
-                        out,
-                    );
+                    #[cfg(feature = "cuda")]
+                    if ctx.engine().is_cuda() {
+                        let _verify = ctx.enter_verified_op(self.verified_op_name(), &[out]);
+                        return self.forward_prepared_cuda_into(
+                            ctx,
+                            &prepared.x,
+                            q_act,
+                            act_scales,
+                            effective_lane,
+                            None,
+                            out,
+                        );
+                    }
+                    if ctx.engine().is_dry_run() {
+                        let cached = (
+                            effective_lane,
+                            CachedQuantAct::new(
+                                q_act.clone(),
+                                act_scales.clone(),
+                                q_act.scratch_epoch(),
+                                prepared.x.scratch_epoch(),
+                            ),
+                        );
+                        return self.forward_with_prologue_w4a8_into_inner(
+                            ctx,
+                            &prepared.x,
+                            LinearPrologue::None,
+                            None,
+                            Some(&cached),
+                            out,
+                        );
+                    }
                 }
             }
         }
@@ -1183,7 +1150,38 @@ impl Linear {
                 }
             }
         }
-        let _ = (ctx, chunk_rows);
+        if ctx.engine().is_dry_run() && self.weight.concat_info().is_none() {
+            let arch = ctx.engine().arch();
+            if self.resolved_effective_lane(ctx.quant_policy(), arch)
+                == Some(QuantLane::W4A8ConvRot)
+            {
+                let k = self.in_features;
+                let n = self.out_features;
+                if k.is_multiple_of(256)
+                    && n >= 8
+                    && n.is_multiple_of(8)
+                    && matches!(
+                        select_w4a8_exec_path(
+                            arch,
+                            chunk_rows,
+                            k,
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            arch.spec().has_int8_tc,
+                            QuantKernelCapabilities::for_arch(arch),
+                        ),
+                        Some(W4a8ExecPath::UnpackToInt8(_))
+                    )
+                {
+                    let levels = ctx.alloc([n, k], DType::I8)?;
+                    return Ok(PreparedW4a8Weight {
+                        weight_name: self.name().to_owned(),
+                        out_features: n,
+                        in_features: k,
+                        levels: Some(levels),
+                    });
+                }
+            }
+        }
         Ok(PreparedW4a8Weight::none())
     }
 
@@ -1377,7 +1375,8 @@ impl Linear {
             gate_mode,
             residual_in_out,
         )? {
-            residual_in_out.bump_write_version();
+            ctx.record_verified_op(self.verified_op_name(), &[residual_in_out]);
+            ctx.record_verified_op("gate_residual_in_place", &[residual_in_out]);
             return Ok(());
         }
 
@@ -1433,6 +1432,7 @@ impl Linear {
         )?;
 
         ctx.scope(|s| {
+            let _suppress = s.suppress_verified_ops();
             let can_fuse_quant_prologue =
                 can_fuse_quant_prologue_for_lane(QuantLane::Fp8Rowwise, prologue);
             let x_for_gemm = if can_fuse_quant_prologue {
@@ -1569,7 +1569,7 @@ impl Linear {
     }
 
     fn try_prepare_quant_act_cached(&self, ctx: &StepCtx, x: &Tensor, prologue: &LinearPrologue<'_>) -> Result<Option<(QuantLane, CachedQuantAct)>> {
-        if !self.quantizable || ctx.engine().is_metal() || ctx.engine().is_dry_run() { return Ok(None); }
+        if !self.quantizable || ctx.engine().is_metal() { return Ok(None); }
         let arch = ctx.engine().arch();
         let Some(effective_lane) = self.resolved_effective_lane(ctx.quant_policy(), arch) else { return Ok(None); };
         let Some(scheme) = QuantScheme::from_quant_lane(effective_lane) else { return Ok(None); };
@@ -1582,23 +1582,32 @@ impl Linear {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            if (!matches!(prologue, LinearPrologue::None) && (self.has_active_loras(ctx.loras()) || !can_fuse_quant_prologue_for_lane(effective_lane, prologue)))
-                || !matches!(x.dtype(), DType::Bf16 | DType::Fp16)
-            { return Ok(None); }
+            if !matches!(prologue, LinearPrologue::None) && (self.has_active_loras(ctx.loras()) || !can_fuse_quant_prologue_for_lane(effective_lane, prologue)) {
+                return Ok(None);
+            }
             let cuda = ctx.engine().cuda_inner()?;
             let eligible = match scheme {
-                QuantScheme::Int8ConvRot => matches!(
-                    select_int8_gemm_backend(arch, m, k, false, true, QuantKernelCapabilities::from_ops(cuda.ops())),
-                    Some(Int8GemmBackend::TmaWgmma | Int8GemmBackend::TmaTcgen05 | Int8GemmBackend::MmaSyncSm80)
-                ),
-                QuantScheme::Fp8Rowwise => select_fp8_gemm_family_for_shape(arch, cuda.ops().has_fp8_gemm(), m.max(1), self.out_features).is_some()
-                    && cuda.ops().has_fp8_quantize() && k.is_multiple_of(16) && k <= 32_768,
+                QuantScheme::Int8ConvRot => int8_prequant_eligible(arch, x.dtype(), m, k, QuantKernelCapabilities::from_ops(cuda.ops())),
+                QuantScheme::Fp8Rowwise => fp8_prequant_eligible(arch, x.dtype(), m, self.out_features, k, cuda.ops().has_fp8_gemm(), cuda.ops().has_fp8_quantize()),
                 QuantScheme::Nvfp4 | QuantScheme::Fp8Tensorwise => false,
             };
             if !eligible || self.resolve_weight_and_scale_vas_cuda(cuda, effective_lane)?.is_none_or(|(_, ws)| ws.is_none()) {
                 return Ok(None);
             }
             return Ok(quantize_cached_cuda(ctx, cuda, x, m, k, scheme, prologue, can_insert)?.map(|c| (effective_lane, c)));
+        }
+
+        if ctx.engine().is_dry_run() {
+            if !matches!(prologue, LinearPrologue::None) && (self.has_active_loras(ctx.loras()) || !can_fuse_quant_prologue_for_lane(effective_lane, prologue)) {
+                return Ok(None);
+            }
+            let eligible = match scheme {
+                QuantScheme::Int8ConvRot => int8_prequant_eligible(arch, x.dtype(), m, k, QuantKernelCapabilities::for_arch(arch)),
+                QuantScheme::Fp8Rowwise => fp8_prequant_eligible(arch, x.dtype(), m, self.out_features, k, arch.spec().has_fp8_tc, true),
+                QuantScheme::Nvfp4 | QuantScheme::Fp8Tensorwise => false,
+            };
+            if !eligible { return Ok(None); }
+            return Ok(quantize_cached_dry_run(ctx, x, m, k, scheme, prologue, can_insert)?.map(|c| (effective_lane, c)));
         }
 
         let key = QuantActKey::from_tensor(x, scheme, scheme.default_rotation_tag(), prologue_cache_tag(prologue));
@@ -1624,7 +1633,7 @@ impl Linear {
         cached_quant: Option<&(QuantLane, CachedQuantAct)>,
         out: &mut Tensor,
     ) -> Result<()> {
-        let op = if self.quantizable && !matches!(self.weight.lane, QuantLane::Bf16 | QuantLane::Fp16) { "linear_quant" } else { "linear" };
+        let op = self.verified_op_name();
         let _verify = ctx.enter_verified_op(op, &[out]);
 
         #[cfg(feature = "cuda")]
@@ -1646,12 +1655,113 @@ impl Linear {
         }
 
         if ctx.engine().is_dry_run() {
-            ctx.record_dry_run_op(op, &[x], &[out], None);
-            return Ok(());
+            return self.forward_dry_run_into_inner(ctx, op, x, &prologue, w4a8, cached_quant, out);
         }
 
         let _ = (w4a8, cached_quant);
         self.forward_cpu_into(ctx, x, prologue, out)
+    }
+
+    fn forward_dry_run_into_inner(
+        &self,
+        ctx: &StepCtx,
+        op: &str,
+        x: &Tensor,
+        prologue: &LinearPrologue<'_>,
+        pre_unpacked_w4a8: Option<&PreparedW4a8Weight>,
+        cached_quant: Option<&(QuantLane, CachedQuantAct)>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let arch = ctx.engine().arch();
+        let k = self.in_features;
+        let n = self.out_features;
+        let m = if n > 0 { out.numel() / n } else { 0 };
+        let caps = QuantKernelCapabilities::for_arch(arch);
+        let needs_w4a8_unpack = |lane: QuantLane| {
+            lane == QuantLane::W4A8ConvRot
+                && pre_unpacked_w4a8.is_none_or(|p| p.levels.is_none())
+                && k.is_multiple_of(256)
+                && n >= 8
+                && n.is_multiple_of(8)
+                && matches!(
+                    select_w4a8_exec_path(
+                        arch,
+                        m,
+                        k,
+                        DEFAULT_AUTO_GEMM_CONFIG,
+                        arch.spec().has_int8_tc,
+                        caps,
+                    ),
+                    Some(W4a8ExecPath::UnpackToInt8(_))
+                )
+        };
+        ctx.scope(|s| {
+            if let Some((lane, c)) = cached_quant
+                && c.is_live()
+            {
+                let _levels = if needs_w4a8_unpack(*lane) {
+                    Some(s.alloc([n, k], DType::I8)?)
+                } else {
+                    None
+                };
+                s.record_dry_run_op(op, &[x], &[out], None);
+                return Ok(());
+            }
+            if m > 0
+                && k > 0
+                && let Some(effective_lane) = self.resolved_effective_lane(ctx.quant_policy(), arch)
+            {
+                let can_fuse = can_fuse_quant_prologue_for_lane(effective_lane, prologue);
+                let _x_pro = if !can_fuse && !matches!(prologue, LinearPrologue::None) {
+                    Some(s.alloc([m, k], x.dtype())?)
+                } else {
+                    None
+                };
+                match effective_lane {
+                    QuantLane::Int8ConvRot => {
+                        let _q = s.alloc([m, k], DType::I8)?;
+                        let _sc = s.alloc([m], DType::F32)?;
+                    }
+                    QuantLane::Fp8Rowwise => {
+                        let _q = s.alloc([m, k], DType::Fp8E4m3)?;
+                        let _sc = s.alloc([m], DType::F32)?;
+                    }
+                    QuantLane::Fp8Tensorwise => {
+                        let _q = s.alloc([m, k], DType::Fp8E4m3)?;
+                        if fp8_tensorwise_uses_scalar_cublas(
+                            m,
+                            n,
+                            k,
+                            out.dtype() == DType::Bf16,
+                            matches!(x.dtype(), DType::Bf16 | DType::Fp16),
+                            self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16),
+                        ) {
+                            let _sc = s.alloc([1], DType::F32)?;
+                        } else {
+                            let _sc = s.alloc([m], DType::F32)?;
+                            let _ws = s.alloc([n], DType::F32)?;
+                        }
+                    }
+                    QuantLane::W4A8ConvRot => {
+                        let _q = s.alloc([m, k], DType::I8)?;
+                        let _sc = s.alloc([m], DType::F32)?;
+                        if needs_w4a8_unpack(effective_lane) {
+                            let _levels = s.alloc([n, k], DType::I8)?;
+                        }
+                    }
+                    QuantLane::SvdqNvfp4 if k >= 16 => {
+                        let _act_packed = s.alloc([m, k / 2], DType::U8)?;
+                        let _ascales = s.alloc([m, k / 16], DType::U8)?;
+                    }
+                    QuantLane::SvdqNvfp4
+                    | QuantLane::Nvfp4
+                    | QuantLane::Bf16
+                    | QuantLane::Fp16 => {}
+                }
+            }
+            s.record_dry_run_op(op, &[x], &[out], None);
+            Ok(())
+        })
     }
 
     #[cfg(feature = "metal")]
@@ -3056,6 +3166,39 @@ impl Linear {
     }
 }
 
+#[inline]
+fn int8_prequant_eligible(arch: crate::kernels::SmArch, dtype: DType, m: usize, k: usize, caps: QuantKernelCapabilities) -> bool {
+    matches!(dtype, DType::Bf16 | DType::Fp16)
+        && matches!(
+            select_int8_gemm_backend(arch, m, k, false, true, caps),
+            Some(Int8GemmBackend::TmaWgmma | Int8GemmBackend::TmaTcgen05 | Int8GemmBackend::MmaSyncSm80)
+        )
+}
+
+#[inline]
+fn fp8_prequant_eligible(arch: crate::kernels::SmArch, dtype: DType, m: usize, n: usize, k: usize, has_fp8_gemm: bool, has_fp8_quantize: bool) -> bool {
+    matches!(dtype, DType::Bf16 | DType::Fp16)
+        && has_fp8_quantize
+        && m > 0 && k > 0 && k.is_multiple_of(16) && k <= 32_768
+        && select_fp8_gemm_family_for_shape(arch, has_fp8_gemm, m.max(1), n).is_some()
+}
+
+fn quantize_cached_dry_run(
+    ctx: &StepCtx, x: &Tensor, m: usize, k: usize, scheme: QuantScheme, prologue: &LinearPrologue<'_>, can_insert: bool,
+) -> Result<Option<CachedQuantAct>> {
+    let key = QuantActKey::from_tensor(x, scheme, scheme.default_rotation_tag(), prologue_cache_tag(prologue));
+    if !can_insert { return Ok(ctx.quant_act_cache().get(&key)); }
+    let q_dtype = match scheme {
+        QuantScheme::Int8ConvRot => DType::I8,
+        QuantScheme::Fp8Rowwise | QuantScheme::Fp8Tensorwise => DType::Fp8E4m3,
+        QuantScheme::Nvfp4 => DType::U8,
+    };
+    let (cached, _) = ctx.quant_act_cache().get_or_quantize(key, || {
+        Ok(CachedQuantAct::new(ctx.alloc([m, k], q_dtype)?, ctx.alloc([m], DType::F32)?, Some(ctx.scratch().current_epoch()), x.scratch_epoch()))
+    })?;
+    Ok(Some(cached))
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn quantize_cached_cuda(
@@ -3124,7 +3267,6 @@ fn prologue_cache_tag(prologue: &LinearPrologue<'_>) -> u64 {
 /// - `CozyInt8Prologue::ACT_SWIGLU` with `up == null` expects packed `[up | gate]` (`gate_first == false`).
 /// - `CozyInt8Prologue::ACT_SWIGLU` with `up != null` takes `x = gate` and `prologue.up = up` (`SwiGluSplit`).
 #[inline]
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn can_fuse_quant_prologue_for_lane(
     lane: QuantLane,
     prologue: &LinearPrologue<'_>,

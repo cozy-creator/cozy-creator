@@ -1001,6 +1001,13 @@ impl StepCtx {
     }
     #[cfg(feature = "cuda")]
     #[inline]
+    pub(crate) fn suppress_verified_ops(&self) -> VerifiedOpGuard<'_> {
+        if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
+        self.verifier_op_depth.fetch_add(1, Ordering::AcqRel);
+        VerifiedOpGuard(Some(self))
+    }
+    #[cfg(feature = "cuda")]
+    #[inline]
     pub(crate) fn record_verified_op(&self, op_name: &str, outputs: &[&Tensor]) {
         for t in outputs {
             t.bump_write_version();

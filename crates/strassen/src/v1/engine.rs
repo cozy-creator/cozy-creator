@@ -2114,8 +2114,35 @@ impl Engine {
 
     pub(crate) fn dry_run_record_op(&self, op_name: &str, inputs: &[&Tensor], outputs: &[&Tensor], tag: Option<String>) {
         self.with_dry_run(|g| {
-            for &t in inputs { if let Some(ag) = t.alias_group() { g.flush_pending_alloc(ag); } }
-            for &t in outputs { if let Some(ag) = t.alias_group() { g.pending_allocs.remove(&ag); } }
+            // Outputs writing the full allocated buffer merge directly onto this op without an
+            // extra `"alloc"` record. Every other live pending scratch allocation (enclosing
+            // `scoped_out` targets, pre-allocated Q/K/V or quantized activation scratch, narrow
+            // slice parents) already occupies `ScratchArena` before this op runs, so flush them
+            // now in deterministic allocation order to preserve exact simultaneous lifetime peaks.
+            let mut full_out_ags: Vec<u64> = Vec::with_capacity(outputs.len());
+            for &t in outputs {
+                if let Some(ag) = t.alias_group()
+                    && let Some((shape, dtype, _)) = g.pending_allocs.get(&ag)
+                {
+                    let pending_bytes = shape.iter().fold(dtype.byte_size(), |acc, &d| acc.saturating_mul(d));
+                    if t.byte_len() >= pending_bytes {
+                        full_out_ags.push(ag);
+                    }
+                }
+            }
+            let mut to_flush: Vec<u64> = g
+                .pending_allocs
+                .keys()
+                .copied()
+                .filter(|ag| !full_out_ags.contains(ag))
+                .collect();
+            to_flush.sort_unstable();
+            for ag in to_flush {
+                g.flush_pending_alloc(ag);
+            }
+            for ag in full_out_ags {
+                g.pending_allocs.remove(&ag);
+            }
             let in_shapes: Vec<Vec<usize>> = inputs.iter().map(|t| t.shape().to_vec()).collect();
             let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
             if outputs.is_empty() || (all_pers && tag.is_none()) {

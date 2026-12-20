@@ -396,6 +396,7 @@ impl RopeTable {
                 let qkv_src = if inner_packed {
                     qkv.clone()
                 } else {
+                    let _suppress = ctx.suppress_verified_ops();
                     contiguous(ctx, qkv)?
                 };
                 let qkv_seq_stride = if is_2d {
@@ -442,6 +443,16 @@ impl RopeTable {
                     eps,
                     cuda.compute_stream(),
                 )?;
+                let axis = if is_2d { 1 } else { 2 };
+                let (q_dim, kv_dim) = (heads_q * head_dim, heads_kv * head_dim);
+                if !qkv.narrow(axis, 0, q_dim)?.is_contiguous() { ctx.record_verified_op("contiguous", &[&q_out]); }
+                if !qkv.narrow(axis, q_dim, kv_dim)?.is_contiguous() { ctx.record_verified_op("contiguous", &[&k_out]); }
+                if !qkv.narrow(axis, q_dim + kv_dim, kv_dim)?.is_contiguous() { ctx.record_verified_op("contiguous", &[&v_out]); }
+                if norm_mode == 2 {
+                    ctx.record_verified_op("rms_norm", &[&q_out]);
+                    ctx.record_verified_op("rms_norm", &[&k_out]);
+                }
+                ctx.record_verified_op("rope", &[&q_out, &k_out]);
                 return Ok((q_out, k_out, v_out));
             }
         }

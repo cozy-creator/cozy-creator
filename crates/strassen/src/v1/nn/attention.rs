@@ -10,9 +10,7 @@ use crate::v1::ctx::StepCtx;
 use crate::v1::nn::ops::cat;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::{contiguous, tiled_single_head_sdpa_bf16_scaled, to_dtype};
-#[cfg(feature = "cuda")]
-use crate::v1::tensor::DType;
-use crate::v1::tensor::{Layout, Tensor};
+use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::{Error, Result};
 
 #[cfg(any(feature = "cuda", test))]
@@ -465,8 +463,10 @@ impl Attention {
         }
 
         if ctx.engine().is_dry_run() {
+            let is_ulysses = spec.ulysses == UlyssesMode::Auto
+                && ctx.dist().is_some_and(|pg| pg.is_distributed());
             let (sdpa_sq, sdpa_sk, sdpa_hq, sdpa_hkv) =
-                if spec.ulysses == UlyssesMode::Auto && let Some(pg) = ctx.dist() && pg.is_distributed() {
+                if is_ulysses && let Some(pg) = ctx.dist() {
                     if b != 1 || self.heads != self.kv_heads || spec.causal {
                         return Err(Error::Unsupported(format!("Ulysses SP supports batch=1 non-causal MHA (got B={b}, H={h_q}, H_kv={}, causal={})", self.kv_heads, spec.causal)));
                     }
@@ -480,7 +480,49 @@ impl Attention {
                 } else {
                     (s_q, k_eff.dim(1)?, h_q, self.kv_heads)
                 };
+            let policy = ctx.attn_policy();
+            let eff_prefix = if spec.protected_prefix_tokens > 0 {
+                spec.protected_prefix_tokens
+            } else {
+                policy.protected_prefix
+            };
+            let eff_tokens = if is_ulysses {
+                sdpa_sq.min(sdpa_sk)
+            } else {
+                effective_policy_tokens(&spec, sdpa_sq, sdpa_sk)
+            };
+            let resolved_backend = policy.effective_backend_with_dense(
+                ctx.engine().arch(),
+                spec.layer_idx,
+                spec.step_idx,
+                spec.total_steps,
+                eff_tokens,
+                eff_prefix,
+                spec.is_exact_layer,
+                spec.is_dense_layer,
+            )?;
+            let ws_bytes = dry_run_attn_workspace_bytes(
+                ctx.engine().arch(),
+                resolved_backend,
+                b,
+                sdpa_hq,
+                sdpa_hkv,
+                sdpa_sq,
+                sdpa_sk,
+                d_q,
+                q.dtype() == DType::Bf16,
+                spec.causal,
+                spec.row_bias.is_some(),
+                is_ulysses,
+            );
             let tag = format!("sdpa:b={b},sq={sdpa_sq},sk={sdpa_sk},hq={sdpa_hq},hkv={sdpa_hkv},d={d_q},causal={},dtype={}", spec.causal as u8, q.dtype());
+            if ws_bytes > 0 {
+                return ctx.scope(|ws_ctx| {
+                    let _ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                    ws_ctx.record_dry_run_op("sdpa", &[q, &k_eff, &v_eff], &[out], Some(tag));
+                    Ok(())
+                });
+            }
             ctx.record_dry_run_op("sdpa", &[q, &k_eff, &v_eff], &[out], Some(tag));
             return Ok(());
         }
@@ -2877,6 +2919,75 @@ fn copy_tensor_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()>
 
     let vals = ctx.engine().read_tensor_f32_cpu(src)?;
     ctx.engine().write_tensor_f32_cpu(dst, &vals)
+}
+
+/// Exact `ScratchArena` workspace bytes allocated on CUDA for quantized / block-sparse
+/// attention kernels (`attention_common.cuh` + `comfy_kitchen.cu::compute_sage_workspace_plan`),
+/// mirroring [`Attention::forward_cuda_into`] for values-free `Engine::dry_run` planning.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dry_run_attn_workspace_bytes(
+    arch: crate::kernels::SmArch, backend: AttentionBackend, b: usize, h_q: usize, h_kv: usize,
+    s_q: usize, s_k: usize, d: usize, is_bf16: bool, causal: bool, has_row_bias: bool, is_ulysses: bool,
+) -> usize {
+    if !is_bf16 || causal || has_row_bias || b == 0 || h_q == 0 || h_kv == 0 || s_q == 0 || s_k == 0 {
+        return 0;
+    }
+    let fold_align = |init: usize, align: usize, parts: &[usize]| -> usize {
+        parts.iter().fold(init, |acc, &sz| acc.saturating_add(sz).saturating_add(align - 1) & !(align - 1))
+    };
+    let native_int8_ws = |heads: usize, sparse: bool| -> usize {
+        if d != 128 { return 0; }
+        let (bh, q_cta, q_blk, k_blk, v_ch) = (b * heads, s_q.div_ceil(128), s_q.div_ceil(64), s_k.div_ceil(64), s_k.div_ceil(512));
+        let (k_words, sq_pad, sk_pad) = (k_blk.div_ceil(32), q_cta * 128, k_blk * 64);
+        let off = fold_align(0, 256, &[
+            bh * d * 8, bh * sq_pad * d, bh * sk_pad * d, bh * q_cta * 32,
+            bh * k_blk * 4, bh * v_ch * d * 4, bh * d * sk_pad, bh * d * 4,
+        ]);
+        if !sparse { return off; }
+        fold_align(off, 256, &[
+            bh * q_blk * d * 2, bh * k_blk * d * 2, bh * k_blk * d * 2,
+            bh * q_blk * 4, bh * q_cta * 4, bh * q_cta * k_blk * 4, bh * q_cta * k_words * 4,
+        ])
+    };
+    let ck_sage_int8_ws = |hq: usize, hkv: usize| -> usize {
+        if !matches!(d, 64 | 128 | 256) { return 0; }
+        let cta_k = if d >= 128 && s_k > 1024 { 128 } else { 64 };
+        let q_spb = if d == 256 { 64 } else { 32 };
+        let (padded_k, q_blks) = (s_k.div_ceil(cta_k) * cta_k, s_q.div_ceil(128));
+        let (bh_q, bh_kv, k_blks) = (b * hq, b * hkv, padded_k / cta_k);
+        fold_align(0, 128, &[
+            bh_q * s_q * d, bh_kv * s_k * d, bh_kv * d * padded_k,
+            bh_q * q_blks * q_spb * 4, bh_kv * k_blks * 16, bh_kv * d * 4, bh_kv * 4,
+        ])
+    };
+    let blackwell_ws = |heads: usize, sparse: bool| -> usize {
+        if d != 128 { return 0; }
+        let (bh, q_cta, q_blk, k_blk, v_ch) = (b * heads, s_q.div_ceil(128), s_q.div_ceil(64), s_k.div_ceil(64), s_k.div_ceil(512));
+        let (k_words, qt256, kt128) = (k_blk.div_ceil(32), s_q.div_ceil(256), s_k.div_ceil(128));
+        let (sq_pad, sk_pad) = (q_cta * 128, kt128 * 128);
+        let off = fold_align(0, 256, &[
+            bh * sq_pad * d, bh * sk_pad * d, bh * d * sk_pad, bh * 4, bh * 4, bh * v_ch * d * 4, bh * d * 4,
+        ]);
+        if !sparse { return off; }
+        fold_align(off, 256, &[
+            bh * q_blk * d * 2, bh * k_blk * d * 2, bh * k_blk * d * 2, bh * q_blk * 4, bh * q_cta * 4,
+            bh * q_cta * k_blk * 4, bh * q_cta * k_words * 4, bh * qt256 * kt128, bh * qt256 * 4,
+            bh * qt256 * kt128 * 4, bh * s_q * 4,
+        ])
+    };
+    match backend {
+        AttentionBackend::Int8Mma if arch.spec().has_int8_tc && matches!(d, 64 | 128 | 256) => {
+            if !is_ulysses && h_q > h_kv { ck_sage_int8_ws(h_q, h_kv) } else { native_int8_ws(h_q, false).max(ck_sage_int8_ws(h_q, h_q)) }
+        }
+        AttentionBackend::BlockSparseInt8Mma if arch.spec().has_int8_tc && b == 1 && s_q == s_k && d == 128 => native_int8_ws(h_q, true),
+        AttentionBackend::Int8Fp8Wgmma if arch.spec().has_wgmma && d == 128 => native_int8_ws(h_q, false),
+        AttentionBackend::BlockSparseInt8Fp8Wgmma if arch.spec().has_wgmma && b == 1 && s_q == s_k && d == 128 => {
+            fold_align(native_int8_ws(h_q, true), 256, &[b * h_q * s_q * 4])
+        }
+        AttentionBackend::Fp8Tcgen05 if arch.spec().has_tcgen05 && d == 128 => blackwell_ws(h_q, false),
+        AttentionBackend::BlockSparseFp8Tcgen05 if arch.spec().has_tcgen05 && b == 1 && s_q == s_k && d == 128 => blackwell_ws(h_q, true),
+        _ => 0,
+    }
 }
 
 /// Validate and normalize an additive attention `row_bias` shape to broadcastable 4D `(B_b, H_b, S_q_b, S_k)`.
