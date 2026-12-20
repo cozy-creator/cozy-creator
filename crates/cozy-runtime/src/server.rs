@@ -17367,7 +17367,7 @@ mod tests {
         // Write a real valid PNG on disk OUTSIDE `Invoke.inputs`.
         let real_png = dir.path().join("secret_worker_image.png");
         let rgb = vec![128u8; 16 * 16 * 3];
-        fs::write(&real_png, sdxl::png::encode_png_rgb(&rgb, 16, 16).unwrap()).unwrap();
+        fs::write(&real_png, strassen_media::image::encode_png_rgb(&rgb, 16, 16).unwrap()).unwrap();
 
         // 1. Passing a real worker path OR `/etc/passwd` in `image` without staging MUST fail
         //    with `outcome.terminal == "refused"` and `outcome.code == "input_not_staged"`.

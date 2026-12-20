@@ -17,7 +17,6 @@ pub mod inpaint;
 pub mod ip_adapter;
 pub mod options;
 pub mod plugin;
-pub mod png;
 pub mod scheduler;
 pub mod vae;
 
@@ -56,11 +55,6 @@ pub use crate::options::{
     SDXL_RETIRED_FACEID_KEYS, parse_sdxl_quant_policy,
     sdxl_clip_safe_quant_policy, sdxl_unet_default_quant_policy, sdxl_vae_safe_quant_policy,
     validate_sdxl_option_keys, validate_sdxl_request_map, validate_sdxl_request_options,
-};
-pub use crate::png::{
-    ImageOutputFormat, WEBP_VP8L_MAX_DIMENSION, WebpHeader, decode_webp_lossless_header,
-    decode_webp_lossless_rgba, encode_image_rgb, encode_png_rgb, encode_ppm_rgb, encode_webp_rgb,
-    encode_webp_rgba, write_image_rgb,
 };
 pub use crate::controlnet::{
     CONTROLNET_UNION_BASE_NUM_TYPES, CONTROLNET_UNION_NUM_DOWN_RESIDUALS,
@@ -2290,9 +2284,8 @@ mod tests {
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;
-    use crate::png::{
-        convert_bytes_to_bf16, encode_png_rgb, encode_ppm_rgb, f16_bits_to_f32, f32_chw_to_rgb_u8,
-    };
+    use strassen_components::fixture::{convert_bytes_to_bf16, f16_bits_to_f32};
+    use strassen_media::image::{encode_png_rgb, encode_ppm_rgb, f32_chw_to_rgb_u8};
     use crate::scheduler::{
         PredictionType, SdxlSchedulerConfig, TimestepSpacing, build_sdxl_schedule,
         euler_discrete_step_f32, scale_model_input_factor, sdxl_added_time_embeds_f32,
