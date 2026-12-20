@@ -224,24 +224,15 @@ fn parse_direct_pictures(
 }
 
 fn parse_prompt_pictures(
-    prompt: PromptInput,
+    mut prompt: PromptInput,
     used_instructions_key: bool,
 ) -> Result<(String, Vec<PreparedPicture>, bool)> {
-    let mut out = Vec::with_capacity(prompt.references.len().min(HIDREAM_O1_MAX_PICTURES));
-    let mut edit_idx: Option<usize> = None;
-    for r in prompt.references.into_iter().take(HIDREAM_O1_MAX_PICTURES) {
-        if r.media.kind().is_some_and(|k| k != MediaKind::Image) {
-            continue;
-        }
-        let is_edit = parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
+    prompt.references.truncate(HIDREAM_O1_MAX_PICTURES);
+    prompt.references.retain(|r| r.media.kind().is_none_or(|k| k == MediaKind::Image));
+    let has_edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
+    let mut out = Vec::with_capacity(prompt.references.len());
+    for (i, r) in prompt.references.into_iter().enumerate() {
+        let is_edit = has_edit && i == 0;
         let box_norm = match r.placement_box {
             Some(ref coords) => Some(parse_box_slice(coords, "prompt.references.box")?),
             None => None,
@@ -265,15 +256,6 @@ fn parse_prompt_pictures(
             alt_staged_ids,
         });
     }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
-    } else {
-        false
-    };
     Ok((prompt.text, out, has_edit))
 }
 
