@@ -51,6 +51,7 @@ pub use crate::oracle::{
 pub use crate::plugin::{
     CompanionSlotSpec, ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta,
     PreparedDelegation, PreparedInvocation, StatelessSession, WarmSessionKeySpec,
+    dry_run_activation_bytes, dry_run_weight_loader, record_dry_run_tape,
 };
 pub use crate::prepare::{NormalizedModelPlugin, check_retired_fields, normalize_reference_maps};
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};

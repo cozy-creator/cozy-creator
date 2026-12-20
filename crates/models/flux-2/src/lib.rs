@@ -1488,6 +1488,44 @@ impl Flux2Transformer {
         })
     }
 
+    /// Execute one real values-free FLUX.2 forward step on `Engine::dry_run` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &Flux2Config,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> strassen::Result<()> {
+        let img_tokens = geom.latent_tokens(FLUX2_PATCH_PX).max(1);
+        let ref_tokens = geom.reference_tokens as usize;
+        let txt_tokens = (geom.text_tokens as usize).max(1);
+        let rope = RopeTable::from_1d(
+            ctx,
+            txt_tokens + img_tokens + ref_tokens,
+            cfg.attention_head_dim as usize,
+            2000.0,
+            nn::RopeLayout::Interleaved,
+        )?;
+        let mut state = Flux2StepState::allocate_with_references(
+            ctx,
+            cfg,
+            img_tokens,
+            ref_tokens,
+            txt_tokens,
+            rope,
+        )?;
+        let mut dit = Self::load(cfg.clone(), loader)?;
+        dit.forward_velocity(
+            ctx,
+            &mut state,
+            None,
+            0.5,
+            cfg.guidance_embeds.then_some(4.0),
+            false,
+            0,
+            4,
+        )
+    }
+
     /// Execute one DiT forward pass predicting the target velocity into `state.pred_out`
     /// (`[:, :target_img_tokens]` sliced from `[txt_tokens; target_img_tokens; ref_0; ...; ref_{k-1}]`),
     /// leaving `state.latent_x` and `state.ref_latents` strictly untouched.
@@ -2147,14 +2185,6 @@ impl Flux2Model {
             .collect()
     }
 
-    /// Estimate peak working activation + attention scratch bytes for `(batch, total_seq_tokens)`.
-    pub fn estimate_activation_bytes(&self, batch: u32, total_seq_tokens: usize) -> u64 {
-        let token_elems = u64::from(batch.max(1)) * (total_seq_tokens as u64);
-        let d = self.config.hidden_dim();
-        let ff = self.config.ff_inner_dim();
-        token_elems * (5 * d + 2 * ff) * 2 + 64 * 1024 * 1024
-    }
-
     /// Build the ordered kernel capture specification for streamed block `block_index`.
     pub fn block_kernel_plan(
         &self,
@@ -2287,11 +2317,9 @@ impl DitArchitecture for Flux2Model {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        Flux2Model::estimate_activation_bytes(
-            self,
-            geom.batch,
-            geom.total_sequence_tokens(FLUX2_PATCH_PX),
-        )
+        strassen_model::dry_run_activation_bytes("flux2", |ctx, wl| {
+            Ok(Flux2Transformer::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(

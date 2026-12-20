@@ -2186,4 +2186,44 @@ impl Krea2Transformer2DModel {
         })?;
         Ok(out)
     }
+
+    /// Execute one real values-free Krea 2 forward step on `Engine::dry_run` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &Krea2Config,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> Result<()> {
+        let b = geom.batch.max(1) as usize;
+        let stride = crate::config::KREA2_PIXEL_STRIDE.max(1);
+        let grid_h = (geom.height.div_ceil(stride) as usize).max(1);
+        let grid_w = (geom.width.div_ceil(stride) as usize).max(1);
+        let img_tokens = grid_h * grid_w;
+        let txt_tokens = (geom.text_tokens as usize).max(1);
+        let mut dit = Self::load(cfg, loader)?;
+        let latents = ctx.alloc_persistent([b, img_tokens, cfg.in_channels], DType::Bf16)?;
+        let text = ctx.alloc_persistent(
+            [b, txt_tokens, cfg.text_num_layers, cfg.text_dim],
+            DType::Bf16,
+        )?;
+        let ref_tokens = geom.reference_tokens as usize;
+        let (ref_lat, ref_grid) = if ref_tokens > 0 {
+            let side = (ref_tokens as f64).sqrt().floor().max(1.0) as usize;
+            let cols = ref_tokens.div_ceil(side);
+            (
+                Some(ctx.alloc_persistent([b, side * cols, cfg.in_channels], DType::Bf16)?),
+                vec![(side, cols)],
+            )
+        } else {
+            (None, Vec::new())
+        };
+        let cond = Krea2ForwardConditioning {
+            ref_latents: ref_lat.as_ref(),
+            ref_grid_shapes: ref_grid,
+            ..Krea2ForwardConditioning::default()
+        };
+        let timesteps = vec![0.5_f32; b];
+        let _ = dit.forward(ctx, &latents, &text, &timesteps, grid_h, grid_w, &cond, None)?;
+        Ok(())
+    }
 }

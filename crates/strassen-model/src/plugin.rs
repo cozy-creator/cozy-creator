@@ -11,7 +11,9 @@ use std::sync::Arc;
 use cozy_plugin_spec::{InputFieldSpec, ModelInputs, ModelOutput, ModelSpec, StagedInputs};
 use serde_json::Value;
 use strassen::adapter::{InferenceProfile, LoraSet};
-use strassen::{DenoiseGeometry, Engine};
+use strassen::engine::ProcessGroup;
+use strassen::plan::DryRunTape;
+use strassen::{DenoiseGeometry, Engine, QuantLane, SmArch, StepCtx, WeightLoader};
 
 use crate::ctx::RunCtx;
 use crate::error::{ModelError, Result};
@@ -212,6 +214,83 @@ pub enum PreparedDelegation {
     },
 }
 
+/// Open a zero-byte dry-run [`WeightLoader`] for `component` on an [`Engine::dry_run`] engine.
+///
+/// Uses [`WeightLoader::dry_run_from_checkpoint`] whenever a bound checkpoint in `weights`
+/// contains `component` (reading exact quantized stored bytes from its CBOR header with zero
+/// chunk I/O), and falls back to a zero-byte synthetic dry-run loader otherwise.
+pub fn dry_run_weight_loader(
+    engine: &Arc<Engine>,
+    weights: &WeightSlots,
+    slot_names: &[&str],
+    component: &str,
+) -> Result<WeightLoader> {
+    if !engine.is_dry_run() {
+        return Err(ModelError::Strassen(strassen::Error::Config(
+            "dry_run_weight_loader requires an Engine::dry_run engine".into(),
+        )));
+    }
+    for &slot in slot_names {
+        if let Some(ck) = weights.checkpoint(slot)
+            && ck.header().component(component).is_some()
+        {
+            return Ok(WeightLoader::dry_run_from_checkpoint(ck, component, engine)?);
+        }
+    }
+    for ck in weights.all_checkpoints() {
+        if ck.header().component(component).is_some() {
+            return Ok(WeightLoader::dry_run_from_checkpoint(&ck, component, engine)?);
+        }
+    }
+    Ok(
+        WeightLoader::synthetic_on(Arc::clone(engine), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0),
+    )
+}
+
+/// Record a Stage-1 [`DryRunTape`] (`cr-415`) by running `f` on a fresh values-free
+/// [`Engine::dry_run`] + [`StepCtx::with_engine`] (with simulated multi-rank Ulysses
+/// [`ProcessGroup`] when `world_size > 1`) and finalizing [`Engine::finish_dry_run_tape`].
+pub fn record_dry_run_tape(
+    label: &str,
+    arch: SmArch,
+    world_size: usize,
+    rank: usize,
+    f: impl FnOnce(&mut StepCtx) -> Result<()>,
+) -> Result<DryRunTape> {
+    let engine = Engine::dry_run(arch, world_size, rank);
+    engine.set_dry_run_label(label);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024)?;
+    if world_size > 1 {
+        ctx = ctx.with_dist(ProcessGroup::simulated_cpu(world_size, rank)?);
+    }
+    ctx.begin_step();
+    f(&mut ctx)?;
+    Ok(engine.finish_dry_run_tape()?)
+}
+
+/// Record one values-free synthetic [`Engine::dry_run`] step and return its 2 MiB-aligned
+/// `activation_peak_bytes + dynamic_bound_peak_bytes + persistent_state_bytes` (`cr-415`).
+pub fn dry_run_activation_bytes(
+    label: &str,
+    f: impl FnOnce(&mut StepCtx, &WeightLoader) -> Result<()>,
+) -> u64 {
+    let tape = record_dry_run_tape(label, SmArch::Sm89, 1, 0, |ctx| {
+        let loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0);
+        f(ctx, &loader)
+    })
+    .unwrap_or_else(|err| panic!("{label} Engine::dry_run step failed: {err}"));
+    let plan = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    );
+    plan.activation_peak_bytes
+        .saturating_add(plan.dynamic_bound_peak_bytes)
+        .saturating_add(plan.persistent_state_bytes)
+}
+
 /// Strongly-typed model execution contract implemented by every migrated model crate.
 pub trait ModelPlugin: Send + Sync {
     /// Single-source-of-truth `#[derive(ModelInputs)]` schema type for the primary entrypoint.
@@ -392,6 +471,37 @@ pub trait ModelPlugin: Send + Sync {
         })?;
         self.run(ctx, inputs)
     }
+
+    /// Execute one values-free model forward step on [`Engine::dry_run`] so `strassen`
+    /// automatically records every real op, tensor allocation, alias group, scope lifetime,
+    /// weight transfer, vendor workspace tag (`sdpa:`, `conv2d:`, `conv3d:`), and any declared
+    /// [`strassen::plan::DynamicBound`] onto the engine's [`DryRunTape`] (`cr-415`).
+    fn dry_run_step(
+        &self,
+        _ctx: &mut StepCtx,
+        _geom: &DenoiseGeometry,
+        _weights: &WeightSlots,
+    ) -> Result<()> {
+        Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+            "plugin `{}` has not implemented Engine::dry_run step recording",
+            self.spec().id
+        ))))
+    }
+
+    /// Record a Stage-1 [`DryRunTape`] (`cr-415`) by running [`Self::dry_run_step`] on an
+    /// [`Engine::dry_run`] + [`StepCtx::with_engine`] and calling [`Engine::finish_dry_run_tape`].
+    fn build_dry_run_tape(
+        &self,
+        arch: SmArch,
+        world_size: usize,
+        rank: usize,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<DryRunTape> {
+        record_dry_run_tape(self.spec().family, arch, world_size, rank, |ctx| {
+            self.dry_run_step(ctx, geom, weights)
+        })
+    }
 }
 
 /// Object-safe erased plugin contract hosted inside `cozy-runtime`'s `PluginRegistry`.
@@ -512,6 +622,24 @@ pub trait ErasedModelPlugin: Send + Sync {
         entrypoint: &str,
         payload: Value,
     ) -> Result<ModelOutput>;
+
+    /// Execute one values-free model forward step on an [`Engine::dry_run`] [`StepCtx`] (`cr-415`).
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()>;
+
+    /// Record a Stage-1 [`DryRunTape`] (`cr-415`) via [`Self::dry_run_step`] on [`Engine::dry_run`].
+    fn build_dry_run_tape(
+        &self,
+        arch: SmArch,
+        world_size: usize,
+        rank: usize,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<DryRunTape>;
 }
 
 impl<P: ModelPlugin> ErasedModelPlugin for P {
@@ -637,5 +765,25 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         let mut prepared = self.prepare_wire(entrypoint, payload, &meta)?;
         self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
         self.run_prepared(ctx, prepared)
+    }
+
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        ModelPlugin::dry_run_step(self, ctx, geom, weights)
+    }
+
+    fn build_dry_run_tape(
+        &self,
+        arch: SmArch,
+        world_size: usize,
+        rank: usize,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<DryRunTape> {
+        ModelPlugin::build_dry_run_tape(self, arch, world_size, rank, geom, weights)
     }
 }

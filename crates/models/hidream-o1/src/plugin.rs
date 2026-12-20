@@ -647,6 +647,35 @@ impl ModelPlugin for HiDreamO1Plugin {
         &HIDREAM_O1_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut strassen::StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"))
+            .and_then(|ck| ck.component(crate::HIDREAM_O1_COMPONENT_NAME).ok())
+            .and_then(|c| HiDreamO1Config::from_component(c).ok())
+            .unwrap_or_else(HiDreamO1Config::full);
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["transformer", "model"],
+            crate::HIDREAM_O1_COMPONENT_NAME,
+        )?;
+        Ok(crate::model::HiDreamO1Weights::dry_run_step(
+            &cfg,
+            ctx,
+            geom.height,
+            geom.width,
+            geom.text_tokens,
+            geom.reference_tokens,
+            &loader,
+        )?)
+    }
+
     fn load_session(
         &self,
         engine: Arc<Engine>,
@@ -1058,7 +1087,19 @@ mod tests {
             other => panic!("expected RegimeTransition, got {other:?}"),
         }
         let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        assert!(plan.activation_peak_bytes > 0);
         assert!(plan.dynamic_bound_peak_bytes > 0);
+        let plugin_tape = HiDreamO1Plugin::new()
+            .build_dry_run_tape(
+                strassen::SmArch::Sm89,
+                1,
+                0,
+                &strassen::DenoiseGeometry::image_1024(),
+                &WeightSlots::new(),
+            )
+            .expect("HiDreamO1Plugin::build_dry_run_tape");
+        assert!(plugin_tape.ops.len() > 10);
+        assert!(DevicePrepPlan::prepare(&plugin_tape, &OfflineUnknownResolver, 1).activation_peak_bytes > 0);
 
         let k_cond = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 0, 4096, 0x11);
         let k_same = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 0, 4096, 0x11);

@@ -679,23 +679,6 @@ impl Krea2Model {
         loader.finish_manifest()
     }
 
-    /// Estimate peak activation & attention scratch bytes for `batch` and `total_seq_tokens`.
-    pub fn estimate_activation_bytes_for_seq(&self, batch: u32, total_seq_tokens: usize) -> u64 {
-        let s = total_seq_tokens as u64;
-        let b = u64::from(batch.max(1));
-        let d = self.config.dim as u64;
-        let ff = self.config.intermediate as u64;
-        let tokens = b.saturating_mul(s);
-        // Residual stream + gated Q/K/V/O/gate or SwiGLU (gate + up + act) working buffers in BF16.
-        let attn_work = tokens.saturating_mul(d.saturating_mul(4)).saturating_mul(2);
-        let ffn_work = tokens.saturating_mul(ff.saturating_mul(2)).saturating_mul(2);
-        tokens
-            .saturating_mul(d.saturating_mul(2))
-            .saturating_mul(2)
-            .saturating_add(attn_work.max(ffn_work))
-            .saturating_add(64 * 1024 * 1024)
-    }
-
     /// Estimate aligned byte footprint of one streamed `Krea2TransformerBlock` under `lane`.
     pub fn estimated_block_bytes(&self, lane: QuantLane) -> u64 {
         let num: u64 = match lane {
@@ -759,10 +742,9 @@ impl DitArchitecture for Krea2Model {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        self.estimate_activation_bytes_for_seq(
-            geom.batch,
-            geom.total_sequence_tokens(KREA2_PIXEL_STRIDE),
-        )
+        strassen_model::dry_run_activation_bytes("krea2", |ctx, wl| {
+            Ok(Krea2Transformer2DModel::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(

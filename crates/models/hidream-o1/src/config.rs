@@ -9,8 +9,7 @@ use strassen::QuantLane;
 use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
-use strassen::tensor::DType;
+use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -676,85 +675,34 @@ pub fn resolve_hidream_o1_size(
     Ok(crate::layout::t2i_default_size(ratio, megapixels))
 }
 
-/// Build a Stage-1 [`DryRunTape`] for one HiDream-O1 pixel-space UiT decoder layer, explicitly
-/// modeling Full HiDream-O1's limited-interval CFG regime transition (`DynamicBound::RegimeTransition`
-/// — 2-branch CFG prefix/KV for first 80% of steps vs 1-branch tail, `cr-415` D1).
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running
+/// [`HiDreamO1Weights::dry_run_step`] on `Engine::dry_run`.
 pub fn build_hidream_o1_step_tape(
     cfg: &HiDreamO1Config,
-    batch: u32,
+    _batch: u32,
     height: u32,
     width: u32,
     text_tokens: u32,
     ref_tokens: u32,
 ) -> DryRunTape {
-    let patch = cfg.patch_size.max(1) as u32;
-    let img_tokens = ((height.div_ceil(patch)) as usize)
-        .saturating_mul((width.div_ceil(patch)) as usize)
-        .max(1);
-    let denoise_seq = 1usize
-        .saturating_add(img_tokens)
-        .saturating_add(ref_tokens as usize);
-    let b = batch.max(1) as usize;
-    let b_seq = b.saturating_mul(denoise_seq);
-    let d = cfg.text.hidden_size;
-    let q_dim = cfg.text.q_dim();
-    let kv_dim = cfg.text.kv_dim();
-    let ff = cfg.text.intermediate_size;
-    let prefix_tokens = (text_tokens.max(64)) as usize;
-
-    // Persistent cached causal prefix KV across all 36 layers for branch 0 (cond), plus
-    // dynamic RegimeTransition extra bytes for the 2nd CFG branch during the guided interval.
-    let single_branch_kv_bytes = (cfg.text.num_hidden_layers as u64)
-        .saturating_mul(prefix_tokens as u64)
-        .saturating_mul(kv_dim as u64)
-        .saturating_mul(4); // K + V BF16
-    let patch_buf_bytes = (img_tokens as u64)
-        .saturating_mul(cfg.patch_dim() as u64)
-        .saturating_mul(4);
-
-    let mut tape = DryRunTape::new("hidream_o1_uit_decoder_layer");
-    tape.record_op(
-        TapeOp::new(
-            "qkv_proj_gqa_mrope",
-            vec![vec![b_seq, d]],
-            vec![vec![b_seq, q_dim], vec![b_seq, kv_dim], vec![b_seq, kv_dim]],
-            DType::Bf16,
+    strassen_model::record_dry_run_tape("hidream-o1", strassen::SmArch::Sm89, 1, 0, |ctx| {
+        let loader = WeightLoader::synthetic_on(
+            std::sync::Arc::clone(ctx.engine()),
+            QuantLane::Bf16,
+            0,
         )
-        .with_release_after(2),
-    );
-    let mut attn_op = TapeOp::new(
-        "gqa_sdpa_static_prefix",
-        vec![vec![b_seq, q_dim]],
-        vec![vec![b_seq, q_dim]],
-        DType::Bf16,
-    )
-    .with_release_after(3);
-    if cfg.variant != HiDreamO1Variant::Dev {
-        let transition_step =
-            (HIDREAM_O1_GUIDED * (HIDREAM_O1_FULL_STEPS as f64)).round_ties_even() as usize;
-        attn_op = attn_op.with_dynamic_bound(DynamicBound::RegimeTransition {
-            regime_name: "limited_interval_cfg_2branch".into(),
-            transition_step,
-            worst_case_batch: 2,
-            extra_bytes: single_branch_kv_bytes,
-        });
-    }
-    tape.record_op(attn_op);
-    tape.record_op(
-        TapeOp::new("o_proj_residual", vec![vec![b_seq, q_dim]], vec![vec![b_seq, d]], DType::Bf16)
-            .with_release_after(4),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "swiglu_mlp",
-            vec![vec![b_seq, d]],
-            vec![vec![b_seq, ff], vec![b_seq, ff], vec![b_seq, d]],
-            DType::Bf16,
-        )
-        .with_release_after(4),
-    );
-    tape.set_persistent_bytes(single_branch_kv_bytes.saturating_add(patch_buf_bytes));
-    tape
+        .with_vram_budget(u64::MAX, 0);
+        Ok(HiDreamO1Weights::dry_run_step(
+            cfg,
+            ctx,
+            height,
+            width,
+            text_tokens,
+            ref_tokens,
+            &loader,
+        )?)
+    })
+    .expect("HiDreamO1Weights Engine::dry_run step")
 }
 
 /// [`DitArchitecture`] implementation for HiDream-O1-Image (`ModelFamily::HiDreamO1`).

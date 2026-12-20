@@ -690,16 +690,9 @@ impl DitArchitecture for Fibo2Model {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let img_tokens = geom.latent_tokens(FIBO2_PIXEL_STRIDE);
-        let ref_tokens = geom.reference_tokens as usize;
-        let gist_tokens = self.config.max_num_gist_tokens;
-        let total_seq = (img_tokens + ref_tokens + gist_tokens) * (geom.batch.max(1) as usize);
-        let dim = self.config.dim;
-        let ffn = self.config.ffn_hidden_dim;
-        // Main hidden stream + QKV + attention out + FFN gate/up + cross-attn scratch (BF16).
-        let stream_bytes = (total_seq as u64) * (dim as u64) * 2;
-        let ffn_bytes = (total_seq as u64) * (ffn as u64) * 2 * 2;
-        stream_bytes * 10 + ffn_bytes + 64 * 1024 * 1024
+        strassen_model::dry_run_activation_bytes("fibo-2", |ctx, wl| {
+            Ok(BriaFibo2Transformer2DModel::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(

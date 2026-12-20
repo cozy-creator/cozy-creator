@@ -765,6 +765,35 @@ impl ModelPlugin for AnimaPlugin {
         &ANIMA_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut strassen::StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"))
+            .and_then(|ck| ck.component(crate::ANIMA_TRANSFORMER_COMPONENT).ok())
+            .and_then(|c| AnimaConfig::from_component(c).ok())
+            .unwrap_or_else(AnimaConfig::canonical);
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["transformer", "model"],
+            crate::ANIMA_TRANSFORMER_COMPONENT,
+        )?;
+        Ok(crate::model::CosmosTransformer3DModel::dry_run_step(
+            &cfg,
+            ctx,
+            geom.batch.max(1),
+            geom.height,
+            geom.width,
+            geom.text_tokens,
+            &loader,
+        )?)
+    }
+
     fn load_session(
         &self,
         engine: Arc<Engine>,
@@ -1396,8 +1425,20 @@ mod tests {
             other => panic!("expected RegimeTransition, got {other:?}"),
         }
         let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+        assert!(plan.activation_peak_bytes > 0);
         assert!(plan.dynamic_bound_peak_bytes > 0);
         assert!(plan.persistent_state_bytes > 0);
+        let plugin_tape = AnimaPlugin::new()
+            .build_dry_run_tape(
+                strassen::SmArch::Sm89,
+                1,
+                0,
+                &strassen::DenoiseGeometry::image_1024(),
+                &WeightSlots::new(),
+            )
+            .expect("AnimaPlugin::build_dry_run_tape");
+        assert!(plugin_tape.ops.len() > 10);
+        assert!(DevicePrepPlan::prepare(&plugin_tape, &OfflineUnknownResolver, 1).activation_peak_bytes > 0);
 
         let k_b1 = build_anima_graph_key(1, 1, 16384, 512, 2048, 0, 0xaa);
         let k_b1_same = build_anima_graph_key(1, 1, 16384, 512, 2048, 0, 0xaa);

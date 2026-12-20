@@ -157,6 +157,137 @@ impl QwenImage2Weights {
     ) -> strassen::Result<()> {
         self.blocks.resume_plan(loras, allow_plan_activate)
     }
+
+    /// Execute one real Step-0 forward pass on `ctx` (`Engine::dry_run` or `Engine::cpu`) using
+    /// pre-allocated persistent buffers so `StepVerifier` can verify live execution op-for-op.
+    pub fn run_step0(
+        &mut self,
+        ctx: &mut StepCtx,
+        bufs: &mut QwenImage2StepBuffers,
+    ) -> strassen::Result<()> {
+        let d = self.config.hidden_dim() as usize;
+        ctx.begin_step();
+        let step_mod = self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let t1 = silu(s, &p.t_linear_1.forward(s, &bufs.t_sin)?)?;
+                let t2 = silu(s, &p.t_linear_2.forward(s, &t1)?)?;
+                p.modulation.forward_into(s, &t2, &mut bufs.mod_buf)?;
+                p.norm_out_linear.forward_into(s, &t2, &mut bufs.norm_out_all)?;
+                let lat_bf16 = to_dtype(s, &bufs.latents, DType::Bf16)?;
+                p.img_in.forward_into(s, &lat_bf16, &mut bufs.h_target)
+            })?;
+            let row0 = bufs.mod_buf.narrow(0, 0, 1)?.squeeze(0)?;
+            let row1 = bufs.mod_buf.narrow(0, 1, 1)?.squeeze(0)?;
+            let norm_out_scale = bufs.norm_out_all.narrow(0, 0, 1)?.squeeze(0)?;
+            Ok(StepModulation {
+                scale1_t: row0.narrow(0, 0, d)?,
+                gate1_t: row0.narrow(0, d, d)?,
+                scale2_t: row0.narrow(0, 2 * d, d)?,
+                gate2_t: row0.narrow(0, 3 * d, d)?,
+                scale1_p: row1.narrow(0, 0, d)?,
+                gate1_p: row1.narrow(0, d, d)?,
+                scale2_p: row1.narrow(0, 2 * d, d)?,
+                gate2_p: row1.narrow(0, 3 * d, d)?,
+                norm_out_scale,
+            })
+        })?;
+
+        self.blocks.for_each(ctx, None, |c, idx, blk| {
+            blk.forward_extract(
+                c,
+                idx,
+                4,
+                &mut bufs.h_prefix,
+                &mut bufs.h_target,
+                &step_mod,
+                &bufs.rope_full,
+                &bufs.prefix_segments,
+                &mut bufs.k_staging,
+                &mut bufs.v_staging,
+            )
+        })?;
+
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let ln_out = LayerNorm::no_affine(d, self.config.eps);
+                let normed =
+                    ln_out.forward_adaln_opt(s, &bufs.h_target, None, &step_mod.norm_out_scale)?;
+                let pred_bf16 = p.proj_out.forward(s, &normed)?;
+                let pred_f32 = to_dtype(s, &pred_bf16, DType::F32)?;
+                pdd_euler_step_f32_in_place(s, &mut bufs.latents, &pred_f32, -0.25)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))
+            })
+        })
+    }
+
+    /// Execute one real values-free Qwen-Image 2.1 step on `Engine::dry_run` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &QwenImage2Config,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> strassen::Result<()> {
+        let mut weights = Self::load(cfg, loader)?;
+        let mut bufs = QwenImage2StepBuffers::allocate(cfg, ctx, geom)?;
+        weights.run_step0(ctx, &mut bufs)
+    }
+}
+
+/// Persistent fixed-VA buffers for a single Qwen-Image 2.1 Step-0 execution (`cr-415`).
+pub struct QwenImage2StepBuffers {
+    latents: Tensor,
+    h_prefix: Tensor,
+    h_target: Tensor,
+    mod_buf: Tensor,
+    norm_out_all: Tensor,
+    t_sin: Tensor,
+    k_staging: Tensor,
+    v_staging: Tensor,
+    rope_full: RopeTable,
+    prefix_segments: Vec<PrefixSegment>,
+}
+
+impl QwenImage2StepBuffers {
+    /// Allocate persistent step buffers matching `geom` on `ctx` (zero backing bytes on `Engine::dry_run`).
+    pub fn allocate(
+        cfg: &QwenImage2Config,
+        ctx: &StepCtx,
+        geom: &strassen::DenoiseGeometry,
+    ) -> strassen::Result<Self> {
+        let img_tokens = geom.latent_tokens(QWEN2_VAE_SCALE_FACTOR).max(1);
+        let txt_tokens = (geom.text_tokens as usize).max(1);
+        let ref_tokens = geom.reference_tokens as usize;
+        let prefix_len = txt_tokens + ref_tokens;
+        let d = cfg.hidden_dim() as usize;
+        let heads = cfg.num_attention_heads as usize;
+        let hd = cfg.attention_head_dim as usize;
+        let in_c = cfg.packed_in_channels() as usize;
+        let t_c = cfg.timestep_embed_dim as usize;
+        let mut prefix_segments = vec![PrefixSegment {
+            start: 0,
+            end: txt_tokens,
+            is_text: true,
+        }];
+        if ref_tokens > 0 {
+            prefix_segments.push(PrefixSegment {
+                start: txt_tokens,
+                end: prefix_len,
+                is_text: false,
+            });
+        }
+        Ok(Self {
+            latents: ctx.alloc_persistent([img_tokens, in_c], DType::F32)?,
+            h_prefix: ctx.alloc_persistent([prefix_len, d], DType::Bf16)?,
+            h_target: ctx.alloc_persistent([img_tokens, d], DType::Bf16)?,
+            mod_buf: ctx.alloc_persistent([2, 4 * d], DType::Bf16)?,
+            norm_out_all: ctx.alloc_persistent([2, d], DType::Bf16)?,
+            t_sin: ctx.alloc_persistent([2, t_c], DType::Bf16)?,
+            k_staging: ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16)?,
+            v_staging: ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16)?,
+            rope_full: RopeTable::from_1d(ctx, prefix_len + img_tokens, hd, 10_000.0, RopeLayout::Interleaved)?,
+            prefix_segments,
+        })
+    }
 }
 
 /// Per-step target/prefix modulation vectors (`[D]` each).
@@ -1760,5 +1891,70 @@ mod tests {
         let unfused = blk.mlp_out.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
 
         assert_eq!(fused, unfused);
+    }
+
+    #[test]
+    fn qwen2_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_alloc() {
+        use strassen::plan::{DevicePrepPlan, MapWorkspaceResolver, OfflineUnknownResolver, StepVerifier};
+        use strassen::{DenoiseGeometry, SmArch};
+        use strassen_model::{ModelPlugin, WeightSlots};
+
+        // 1. Canonical QwenImage2Plugin dry_run_step produces real non-empty tape with sdpa: tags.
+        let plugin = crate::QwenImage2Plugin::new();
+        let canonical_tape = plugin
+            .build_dry_run_tape(SmArch::Sm89, 1, 0, &DenoiseGeometry::image_1024(), &WeightSlots::new())
+            .expect("QwenImage2Plugin::build_dry_run_tape");
+        assert!(!canonical_tape.ops.is_empty());
+        assert!(canonical_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
+        let canonical_plan = DevicePrepPlan::prepare(&canonical_tape, &OfflineUnknownResolver, 1);
+        assert!(canonical_plan.activation_peak_bytes > 0);
+
+        // 2. Real anti-cheat StepVerifier proof on mini_qwen2_config: Engine::dry_run -> DevicePrepPlan
+        //    -> real Engine::cpu run_step0 MUST pass; extra unbudgeted alloc MUST fail loudly!
+        let cfg = mini_qwen2_config();
+        let geom = DenoiseGeometry::image(16, 16).with_text_tokens(4);
+        let mut weights_slots = WeightSlots::new();
+        weights_slots.insert_resource("transformer_config", Arc::new(cfg.clone()));
+        let tape = plugin
+            .build_dry_run_tape(SmArch::Sm89, 1, 0, &geom, &weights_slots)
+            .expect("mini QwenImage2 dry-run tape");
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        assert!(plan.activation_peak_bytes > 0 && !tape.ops.is_empty());
+
+        let cpu_eng = Engine::cpu(SmArch::Sm89);
+        let mut cpu_ctx = StepCtx::with_engine(Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
+        let cpu_wl = WeightLoader::synthetic_on(cpu_eng, QuantLane::Bf16, 0).with_vram_budget(u64::MAX, 0);
+        let mut weights = QwenImage2Weights::load(&cfg, &cpu_wl).unwrap();
+        let mut bufs = QwenImage2StepBuffers::allocate(&cfg, &cpu_ctx, &geom).unwrap();
+
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        weights.run_step0(&mut cpu_ctx, &mut bufs).expect("real CPU QwenImage2 step0");
+        let report = cpu_ctx
+            .finish_step_verification()
+            .expect("real Qwen-Image-2 CPU step must pass StepVerifier against dry-run tape");
+        assert_eq!(report.observed_op_fingerprint, report.expected_op_fingerprint);
+        assert!(report.observed_op_count > 10);
+        assert!(report.observed_bytes <= report.planned_bytes);
+
+        // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
+        let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        weights.run_step0(&mut cpu_ctx, &mut bufs).unwrap();
+        cpu_ctx
+            .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))
+            .unwrap();
+        let err = cpu_ctx
+            .finish_step_verification()
+            .expect_err("extra unbudgeted allocation must fail StepVerifier");
+        assert!(err.observed_bytes > err.planned_bytes);
+
+        // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        weights.run_step0(&mut cpu_ctx, &mut bufs).unwrap();
+        let _ = silu(&cpu_ctx, &bufs.h_target).unwrap();
+        let op_err = cpu_ctx
+            .finish_step_verification()
+            .expect_err("extra unbudgeted op must fail StepVerifier");
+        assert!(op_err.op_mismatch.is_some());
     }
 }

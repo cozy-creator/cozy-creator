@@ -750,15 +750,9 @@ impl DitArchitecture for Ideogram46Model {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let img_tokens = geom.latent_tokens(IDEOGRAM46_PIXEL_STRIDE);
-        let ref_tokens = geom.reference_tokens as usize;
-        let text_tokens = (geom.text_tokens as usize).min(IDEOGRAM46_MAX_TEXT_TOKENS);
-        let total_seq = (img_tokens + ref_tokens + text_tokens) * (geom.batch.max(1) as usize);
-        let d = self.config.emb_dim as u64;
-        let ff = self.config.intermediate_size as u64;
-        let stream_bytes = (total_seq as u64) * d * 2;
-        let ffn_bytes = (total_seq as u64) * ff * 2 * 2;
-        stream_bytes * 10 + ffn_bytes + 64 * 1024 * 1024
+        strassen_model::dry_run_activation_bytes("ideogram-4-6", |ctx, wl| {
+            Ok(Ideogram46Transformer::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(

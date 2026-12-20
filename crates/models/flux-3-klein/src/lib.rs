@@ -26,7 +26,7 @@ pub use config::{
     FLUX3_ROPE_AXES_DIMS, FLUX3_ROPE_THETA, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
     FLUX3_TURBO_DEFAULT_STEPS, FLUX3_TURBO_MAX_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE,
     Flux3AlphaSchedule, Flux3KleinConfig, Flux3KleinEndpoint, Flux3KleinModel, Flux3KleinRegime,
-    Flux3KleinSamplingPlan, alpha_shift_schedule, build_flux3_step_tape, default_guidance,
+    Flux3KleinSamplingPlan, alpha_shift_schedule, default_guidance,
     default_steps, flux3_klein_tensor_lane, looks_like_flux3_klein_component,
     parse_family_manifest_json, resolve_sampling_plan, truncate_schedule_for_denoise,
     verify_manifest_bijection,

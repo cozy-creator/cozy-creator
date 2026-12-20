@@ -1115,4 +1115,35 @@ impl Ideogram46Transformer {
         )?;
         nn::to_dtype(ctx, &v_out, DType::F32)
     }
+
+    /// Execute one real values-free Ideogram 4.6 forward step on `Engine::dry_run` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &Ideogram46Config,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> Result<()> {
+        let b = geom.batch.max(1) as usize;
+        let img_tokens = geom.latent_tokens(crate::config::IDEOGRAM46_PIXEL_STRIDE).max(1);
+        let ref_tokens = geom.reference_tokens as usize;
+        let txt_tokens = (geom.text_tokens as usize).clamp(1, crate::config::IDEOGRAM46_MAX_TEXT_TOKENS);
+        let mut dit = Self::load(cfg, loader)?;
+        let llm = ctx.alloc_persistent([b, txt_tokens, cfg.llm_features_dim], DType::Bf16)?;
+        let img = ctx.alloc_persistent([b, img_tokens, cfg.in_channels], DType::Bf16)?;
+        let ref_lat = if ref_tokens > 0 {
+            Some(ctx.alloc_persistent([b, ref_tokens, cfg.ref_in_channels], DType::Bf16)?)
+        } else {
+            None
+        };
+        let rope = RopeTable::from_1d(
+            ctx,
+            txt_tokens + ref_tokens + img_tokens,
+            cfg.head_dim(),
+            cfg.rope_theta,
+            RopeLayout::SplitHalf,
+        )?;
+        let timesteps = vec![0.5_f32; b];
+        let _ = dit.forward(ctx, &llm, &img, ref_lat.as_ref(), &timesteps, &rope)?;
+        Ok(())
+    }
 }

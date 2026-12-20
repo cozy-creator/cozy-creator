@@ -575,8 +575,12 @@ pub mod gpu {
                 .as_ref()
                 .map_or(config.text_tokens.max(1) as usize, |li| li.txt_tokens);
 
-            let act_est = Flux2Model::new(model_cfg.clone())
-                .estimate_activation_bytes(1, img_tokens.max(4096) + txt_tokens);
+            let act_geom = strassen::DenoiseGeometry::image(width.max(1024), height.max(1024))
+                .with_text_tokens(txt_tokens as u32);
+            let act_est = strassen::DitArchitecture::estimate_activation_bytes(
+                &Flux2Model::new(model_cfg.clone()),
+                &act_geom,
+            );
             let loader = loader.with_vram_budget(engine.vram_budget_bytes(), act_est);
             let transformer = Flux2Transformer::load(model_cfg.clone(), &loader)?;
             let weight_lane = transformer.manifest.dominant_lane();

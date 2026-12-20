@@ -8,8 +8,7 @@ use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
-use strassen::tensor::DType;
+use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver};
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -798,91 +797,30 @@ pub fn resolve_hunyuan_image_3_size(
     Ok((base_w as u32, base_h as u32))
 }
 
-/// Build a Stage-1 [`DryRunTape`] for one Hunyuan-Image-3 MoE decoder layer, explicitly modeling
-/// the 64-expert MoE dynamic active-expert upper bound (`DynamicBound::MaxActiveExperts`, `cr-415`
-/// D1) and persistent KV cache so values-free dry runs never undercount worst-case expert routing.
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running
+/// [`crate::moe_transformer::HunyuanImage3Transformer::dry_run_step`] on `Engine::dry_run`,
+/// automatically recording all GQA + MoE ops and `DynamicBound::MaxActiveExperts`.
 pub fn build_hunyuan_step_tape(
     cfg: &HunyuanImage3Config,
     batch: u32,
     total_seq_tokens: usize,
 ) -> DryRunTape {
-    let b = batch.max(1) as usize;
-    let seq = total_seq_tokens.max(1);
-    let b_seq = b.saturating_mul(seq);
-    let d = cfg.hidden_size;
-    let q_heads = cfg.num_attention_heads;
-    let kv_heads = cfg.num_key_value_heads;
-    let hd = cfg.attention_head_dim;
-    let ff = cfg.moe_intermediate_size;
-    let topk = cfg.moe_topk.max(1);
-    let max_active_experts = b_seq.saturating_mul(topk).min(cfg.num_experts.max(1));
-
-    // Worst-case per-expert routed-token activation scratch (`gate_and_up` `[2*ff]` + `down` `[d]`
-    // in BF16). Streamed expert weights are already priced through `block_groups()`.
-    let avg_tokens_per_expert = (b_seq.saturating_mul(topk)).div_ceil(max_active_experts.max(1));
-    let bytes_per_expert = (avg_tokens_per_expert as u64)
-        .saturating_mul((2 * ff + d) as u64)
-        .saturating_mul(2);
-
-    let mut tape = DryRunTape::new("hunyuan_moe_decoder_layer");
-    tape.record_op(
-        TapeOp::new("input_rmsnorm", vec![vec![b_seq, d]], vec![vec![b_seq, d]], DType::Bf16)
-            .with_release_after(4),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "qkv_proj_gqa_sdpa",
-            vec![vec![b_seq, d]],
-            vec![
-                vec![b, seq, q_heads, hd],
-                vec![b, seq, kv_heads, hd],
-                vec![b, seq, kv_heads, hd],
-            ],
-            DType::Bf16,
+    strassen_model::record_dry_run_tape("hunyuan-image-3", strassen::SmArch::Sm89, 1, 0, |ctx| {
+        let loader = WeightLoader::synthetic_on(
+            std::sync::Arc::clone(ctx.engine()),
+            QuantLane::Bf16,
+            0,
         )
-        .with_release_after(2),
-    );
-    tape.record_op(
-        TapeOp::new("o_proj_residual", vec![vec![b_seq, q_heads * hd]], vec![vec![b_seq, d]], DType::Bf16)
-            .with_release_after(4),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "shared_mlp_swiglu",
-            vec![vec![b_seq, d]],
-            vec![vec![b_seq, 2 * ff], vec![b_seq, d]],
-            DType::Bf16,
-        )
-        .with_release_after(4),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "moe_routed_experts",
-            vec![vec![b_seq, d]],
-            vec![vec![b_seq, d]],
-            DType::Bf16,
-        )
-        .with_dynamic_bound(DynamicBound::MaxActiveExperts {
-            routed_experts: topk,
-            max_active_experts,
-            bytes_per_expert,
-        })
-        .with_release_after(4),
-    );
-
-    // Persistent KV cache across all layers (`2 * num_layers * B * seq * kv_heads * hd * BF16`)
-    // plus FP32 latent buffer.
-    let kv_bytes = (cfg.num_hidden_layers as u64)
-        .saturating_mul(b as u64)
-        .saturating_mul(seq as u64)
-        .saturating_mul(kv_heads as u64)
-        .saturating_mul(hd as u64)
-        .saturating_mul(4);
-    let latent_bytes = (seq as u64)
-        .saturating_mul(cfg.vae.latent_channels as u64)
-        .saturating_mul(4);
-    tape.set_persistent_bytes(kv_bytes.saturating_add(latent_bytes));
-    tape
+        .with_vram_budget(u64::MAX, 0);
+        Ok(crate::moe_transformer::HunyuanImage3Transformer::dry_run_step(
+            cfg,
+            ctx,
+            batch,
+            total_seq_tokens,
+            &loader,
+        )?)
+    })
+    .expect("HunyuanImage3Transformer Engine::dry_run step")
 }
 
 /// Structural heuristic identifying a `HunyuanImage3ForCausalMM` component in `cozytensors/1`.

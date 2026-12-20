@@ -976,3 +976,98 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
     );
     assert_eq!(resolve_flux3_klein_size(1, 1, 4.0).unwrap(), (2048, 2048));
 }
+
+#[test]
+fn flux3_klein_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_alloc() {
+    use strassen::plan::{DevicePrepPlan, MapWorkspaceResolver, OfflineUnknownResolver, StepVerifier};
+    use strassen::{DType, DenoiseGeometry, Engine, QuantLane, SmArch, StepCtx, WeightLoader};
+    use strassen_model::{ModelPlugin, SlotPool, WeightSlots};
+
+    // 1. Canonical plugin dry_run_step produces a real non-empty tape with sdpa: tags & peak > 0.
+    let plugin = crate::Flux3KleinPlugin::new();
+    let canonical_tape = plugin
+        .build_dry_run_tape(SmArch::Sm89, 1, 0, &DenoiseGeometry::image_1024(), &WeightSlots::new())
+        .expect("Flux3KleinPlugin::build_dry_run_tape");
+    assert!(!canonical_tape.ops.is_empty());
+    assert!(canonical_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
+    let canonical_plan = DevicePrepPlan::prepare(&canonical_tape, &OfflineUnknownResolver, 1);
+    assert!(canonical_plan.activation_peak_bytes > 0);
+
+    // 2. Real anti-cheat StepVerifier proof on tiny_config: Engine::dry_run -> DevicePrepPlan ->
+    //    real Engine::cpu forward_velocity MUST pass; extra unbudgeted alloc MUST fail!
+    let cfg = tiny_config(true);
+    let geom = DenoiseGeometry::image(64, 64).with_text_tokens(8);
+    let mut weights = WeightSlots::new();
+    weights.insert_resource("transformer_config", std::sync::Arc::new(cfg.clone()));
+    let tape = plugin
+        .build_dry_run_tape(SmArch::Sm89, 1, 0, &geom, &weights)
+        .expect("tiny Flux3 dry-run tape");
+    let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+    assert!(plan.activation_peak_bytes > 0 && !tape.ops.is_empty());
+
+    let cpu_eng = Engine::cpu(SmArch::Sm89);
+    let mut cpu_ctx = StepCtx::with_engine(std::sync::Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
+    let img_tokens = geom.latent_tokens(crate::FLUX3_PATCH_PX).max(1);
+    let txt_tokens = geom.text_tokens as usize;
+    let rope = strassen::nn::RopeTable::from_1d(
+        &cpu_ctx,
+        img_tokens + txt_tokens,
+        cfg.head_dim,
+        cfg.rope_theta,
+        strassen::nn::RopeLayout::Interleaved,
+    )
+    .unwrap();
+    let mut slots = SlotPool::new();
+    let mut layout = Flux3StepLayout::prepare(
+        &cpu_ctx,
+        &mut slots,
+        &cfg,
+        img_tokens,
+        0,
+        0,
+        txt_tokens,
+        None,
+        rope,
+        None,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+    let cpu_wl = WeightLoader::synthetic_on(cpu_eng, QuantLane::Bf16, 0).with_vram_budget(u64::MAX, 0);
+    let mut dit = Flux3Transformer2DModel::load(cfg.clone(), &cpu_wl).unwrap();
+
+    cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+    dit.forward_velocity(&mut cpu_ctx, &slots, &mut layout, None, 1.0, Some(0.75), false, false, 0, 4)
+        .expect("real CPU forward_velocity");
+    let report = cpu_ctx
+        .finish_step_verification()
+        .expect("real FLUX.3 Klein CPU step must pass StepVerifier against dry-run tape");
+    assert_eq!(report.observed_op_fingerprint, report.expected_op_fingerprint);
+    assert!(report.observed_op_count > 10);
+    assert!(report.observed_bytes <= report.planned_bytes);
+
+    // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
+    let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
+    cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+    dit.forward_velocity(&mut cpu_ctx, &slots, &mut layout, None, 1.0, Some(0.75), false, false, 0, 4)
+        .unwrap();
+    cpu_ctx
+        .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))
+        .unwrap();
+    let err = cpu_ctx
+        .finish_step_verification()
+        .expect_err("extra unbudgeted allocation must fail StepVerifier");
+    assert!(err.observed_bytes > err.planned_bytes);
+
+    // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
+    cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+    dit.forward_velocity(&mut cpu_ctx, &slots, &mut layout, None, 1.0, Some(0.75), false, false, 0, 4)
+        .unwrap();
+    let extra_in = cpu_ctx.alloc_persistent([1, 4], DType::Bf16).unwrap();
+    let _ = strassen::nn::silu(&cpu_ctx, &extra_in).unwrap();
+    let op_err = cpu_ctx
+        .finish_step_verification()
+        .expect_err("extra unbudgeted op must fail StepVerifier");
+    assert!(op_err.op_mismatch.is_some());
+}

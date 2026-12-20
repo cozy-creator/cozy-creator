@@ -8,7 +8,7 @@ use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
+use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver};
 use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
@@ -790,40 +790,22 @@ pub fn estimate_hy_nomas_resident_weight_floor_bytes(
     (dit_pinned.saturating_add(one_block * 2).saturating_add(cuda_base), dec_weights.saturating_add(cuda_base))
 }
 
-/// Stage-1 [`DryRunTape`] for one Hy-Nomas step with explicit KV storage: keeps
-/// [`DynamicBound::KvGrowthBound`] strictly 1-layer while charging persistent N-layer GPU KV
-/// separately in `persistent_bytes`.
-pub fn build_hy_nomas_step_tape_for_kv(cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest) -> DryRunTape {
-    let b = req.batch.max(1) as usize;
-    let lat_h = ((req.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
-    let lat_w = ((req.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
-    let lat_t = ((req.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
-    let img_tokens = lat_t * lat_h * lat_w;
-    let txt_tokens = (req.text_tokens as usize).clamp(1, HY_NOMAS_MAX_TEXT_TOKENS);
-    let total = img_tokens + txt_tokens;
-    let (b_img, b_txt, b_total) = (b * img_tokens, b * txt_tokens, b * total);
-    let (d, ff, heads, hd, cam_d) = (cfg.hidden_size, cfg.mlp_hidden_size, cfg.num_heads, cfg.head_dim, cfg.camera_attention_dim);
-
-    let retained_frames = req.committed_history_frames.min(cfg.past_frames);
-    let hist_tokens = hy_nomas_hist_tokens(retained_frames, req.height, req.width, req.retained_text_tokens) as usize;
-    let bytes_per_kv_token = (b as u64) * (heads as u64) * (hd as u64) * 2 * dtype_elem_bytes(req.active_dtype);
-
-    let mut tape = DryRunTape::new("hy_nomas_double_stream_action_step");
-    tape.record_op(TapeOp::new("img_txt_adaln_qkv", vec![vec![b_img, d], vec![b_txt, d]], vec![vec![b_total, d], vec![b_total, d], vec![b_total, d]], req.active_dtype).with_release_after(2));
-    tape.record_op(
-        TapeOp::new("joint_kv_sdpa", vec![vec![b, total, heads, hd]], vec![vec![b_total, d]], req.active_dtype)
-            .with_dynamic_bound(DynamicBound::KvGrowthBound { initial_tokens: total, max_tokens: hist_tokens + total, bytes_per_token: bytes_per_kv_token })
-            .with_release_after(3),
-    );
-    tape.record_op(TapeOp::new("img_txt_mlp", vec![vec![b_total, d]], vec![vec![b_total, ff], vec![b_total, d]], req.active_dtype).with_release_after(4));
-    tape.record_op(TapeOp::new("se3_action_module", vec![vec![b_img, d]], vec![vec![b_img, cam_d], vec![b_img, d]], req.active_dtype).with_release_after(4));
-
-    let staging = if matches!(req.kv_storage, KvStorageDtype::Int8) { (hist_tokens as u64).saturating_mul(bytes_per_kv_token) } else { 0 };
-    let persistent_kv = hy_nomas_persistent_kv_gpu_bytes(
-        cfg, req.batch, retained_frames, req.height, req.width, req.retained_text_tokens, req.kv_storage, req.active_dtype,
-    );
-    tape.set_persistent_bytes(hy_nomas_non_kv_persistent_bytes(cfg, req).saturating_add(staging).saturating_add(persistent_kv));
-    tape
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running [`HyNomasDiT::dry_run_step`] on
+/// `Engine::dry_run`, declaring `DynamicBound::KvGrowthBound` and persistent N-layer KV tensors.
+pub fn build_hy_nomas_step_tape_for_kv(
+    cfg: &HyNomasConfig,
+    req: &HyNomasTurnMemoryRequest,
+) -> DryRunTape {
+    strassen_model::record_dry_run_tape("hy-nomas", strassen::SmArch::Sm89, 1, 0, |ctx| {
+        let loader = WeightLoader::synthetic_on(
+            std::sync::Arc::clone(ctx.engine()),
+            QuantLane::Bf16,
+            0,
+        )
+        .with_vram_budget(u64::MAX, 0);
+        Ok(HyNomasDiT::dry_run_step(cfg, ctx, req, &loader)?)
+    })
+    .expect("HyNomasDiT Engine::dry_run step")
 }
 
 /// Stage-1 [`DryRunTape`] for a canonical subsequent-turn Hy-Nomas step under default BF16 Float KV.

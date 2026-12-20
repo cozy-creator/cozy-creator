@@ -1246,6 +1246,57 @@ impl Flux3Transformer2DModel {
         })
     }
 
+    /// Execute one real values-free step on `ctx` (`Engine::dry_run` or `Engine::cpu`) so
+    /// `strassen` records every real op, alias group, scope lifetime, transfer, and `sdpa:` tag.
+    pub fn dry_run_step(
+        cfg: &Flux3KleinConfig,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> strassen::Result<()> {
+        let img_tokens = geom.latent_tokens(crate::config::FLUX3_PATCH_PX).max(1);
+        let txt_tokens = (geom.text_tokens as usize).max(1);
+        let ref_tokens = geom.reference_tokens as usize;
+        let ref_count = usize::from(ref_tokens > 0);
+        let s_total = img_tokens + txt_tokens + ref_tokens;
+        let rope_joint = RopeTable::from_1d(
+            ctx,
+            s_total,
+            cfg.head_dim,
+            cfg.rope_theta,
+            nn::RopeLayout::Interleaved,
+        )?;
+        let mut slots = SlotPool::new();
+        let mut layout = Flux3StepLayout::prepare(
+            ctx,
+            &mut slots,
+            cfg,
+            img_tokens,
+            ref_tokens,
+            ref_count,
+            txt_tokens,
+            None,
+            rope_joint,
+            None,
+            0,
+            0,
+            0,
+        )?;
+        let mut dit = Self::load(cfg.clone(), loader)?;
+        dit.forward_velocity(
+            ctx,
+            &slots,
+            &mut layout,
+            None,
+            1.0,
+            cfg.flow_map.then_some(0.75),
+            false,
+            false,
+            0,
+            4,
+        )
+    }
+
     /// Execute one FLUX.3 Klein DiT velocity prediction into `SLOT_PRED_OUT`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_velocity(
