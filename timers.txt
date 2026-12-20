@@ -275,5 +275,4 @@ crates/tensorfs/src/fetch/grant.rs | unrouted | elapsed_cmp | UNROUTED | n | sho
 crates/tensorfs/src/fetch/net.rs | Answer::frame | tokio::timeout | STALL | a | per-frame body read silence bound (range retries from held bytes)
 crates/tensorfs/src/fetch/net.rs | http | connect_timeout | CONNECT | a | per-call TCP/TLS connect silence bound
 crates/tensorfs/src/session/load.rs | LoadTicket::wait_until | tokio::sleep_until | dyn | n | ticket backoff wake sleep
-crates/tensorfs/src/store/retention.rs | lock_fence | elapsed_cmp | 100ms | n | retention lock-fence poll cadence
 crates/varena/src/ledger/table.rs | Table::serve | instant_deadline | CADENCE | n | VRAM ledger table periodic publish cadence

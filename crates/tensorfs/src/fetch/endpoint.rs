@@ -171,6 +171,13 @@ impl Endpoint {
         Ok(Endpoint { url, at, client: client.clone(), token, sent: Arc::default(), pulse: Pulse::new(), grant: None })
     }
 
+    pub(crate) fn with_store(self, store: Store) -> Self {
+        if let At::Dir(_, slot) = &self.at {
+            let _ = slot.set(store);
+        }
+        self
+    }
+
     /// Its objects are what `want` names: a Hub's are located where one grant of it says, asked when the first is
     /// located or its listing read (`POST /v1/models/grants`). An object the grant doesn't list is refused.
     pub fn granting(mut self, want: Wanted) -> Self {
@@ -362,7 +369,10 @@ impl Endpoint {
     #[doc(hidden)]
     pub async fn has(&self, object: &ObjectRef) -> Result<bool> {
         match &self.at {
-            At::Dir(..) => self.store()?.reuse(object).map_err(crate::store::Error::refusal),
+            At::Dir(root, _) => Ok(crate::store::ReadOnlyStore::open(root)
+                .ok()
+                .and_then(|ro| ro.inner().blob_path(&object.sha256).ok())
+                .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == object.length))),
             At::Http(base) => {
                 let key = object
                     .try_key()
@@ -484,6 +494,7 @@ impl Endpoint {
             return Ok(store);
         }
         // An endpoint's store is an origin: what it holds is published, never cache to evict.
+        #[allow(deprecated)]
         let opened = Store::open(root).map_err(crate::store::Error::refusal)?.origin();
         Ok(store.get_or_init(|| opened))
     }

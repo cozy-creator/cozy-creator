@@ -159,12 +159,11 @@ pub(super) fn objects(checkpoint: &Checkpoint, selection: &Selection) -> Result<
 mod tests {
     use super::*;
     use crate::format::Header;
-    use crate::store::Store;
 
     #[test]
     fn rejects_conflicting_lengths_within_a_single_selection_before_cache_access() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = crate::store::test_store(dir.path());
         let (header, _, tokenizer) = crate::store::file::tests::fixture();
         let token = store.put_bytes(&tokenizer).unwrap();
         let mut model = header.components()[0].clone();

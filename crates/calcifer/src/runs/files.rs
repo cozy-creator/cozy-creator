@@ -5,7 +5,7 @@
 //! (`Store::partial`), named only once every byte is held and they hash to the name, and kept as the store keeps what is used
 //! (`Store::used`). A `HEAD` that finds one held counts as a use, as asking `POST /v1/files/held` does.
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, Weak,
@@ -36,17 +36,50 @@ use tensorfs::{
 use crate::api::{Api, Refusal};
 
 static SHARED_WRITER: LazyLock<Mutex<Option<engine::in_process::SharedStoreWriter>>> = LazyLock::new(Mutex::default);
-pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) { *SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer); }
+static STANDALONE_WRITER: LazyLock<Mutex<Option<(PathBuf, Weak<Mutex<StoreWriter>>)>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) {
+    *SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+    *STANDALONE_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 pub(crate) fn detach_shared_writer(writer: &engine::in_process::SharedStoreWriter) {
     let mut slot = SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, writer)) { *slot = None; }
 }
 fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
+#[derive(Clone)]
+pub(crate) struct StoreHandle {
+    writer: engine::in_process::SharedStoreWriter,
+    store: Arc<Store>,
+}
+
+impl StoreHandle {
+    fn from_shared(writer: engine::in_process::SharedStoreWriter) -> Self {
+        let store = Arc::new(writer.lock().unwrap_or_else(|e| e.into_inner()).store().clone());
+        Self { writer, store }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        self.store.root()
+    }
+}
+
+fn open_active_writer(path: PathBuf) -> Result<StoreHandle, Error> {
+    let unusable = |why: String| Error::new(Kind::Unavailable, "file_store_unusable", why);
+    let mut writer = StoreWriter::open_exclusive(&path).map_err(|e| unusable(e.to_string()))?;
+    writer
+        .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
+        .map_err(|e| unusable(e.to_string()))?;
+    let _ = platform::durable::set_mode(writer.root(), 0o700);
+    let store = Arc::new(writer.store().clone());
+    Ok(StoreHandle { writer: Arc::new(Mutex::new(writer)), store })
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct UploadScope { project: Option<String> }
 
-static PRIVATE_STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<Store>>>> = LazyLock::new(Mutex::default);
+static PRIVATE_STORES: LazyLock<Mutex<HashMap<PathBuf, StoreHandle>>> = LazyLock::new(Mutex::default);
 
 pub(crate) fn release_private(root: &Path) -> Result<(), Error> {
     let active = UPLOADS.lock().expect("uploads lock").iter().any(|((path, _), (_, upload))|
@@ -60,25 +93,36 @@ pub(crate) fn release_private(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn scoped(api: &Arc<Api>, scope: &UploadScope) -> Result<Arc<Store>, Refusal> {
+fn scoped(api: &Arc<Api>, scope: &UploadScope) -> Result<StoreHandle, Refusal> {
     let Some(project) = &scope.project else { return store().map_err(Refusal) };
     let root = crate::project::private_upload_root(api, project).map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Conflict,"project_storage_required","The project's storage isn't available right now.")))?;
     private_store(&root).map_err(Refusal)
 }
 
-fn private_store(root: &Path) -> Result<Arc<Store>, Error> {
+fn private_store(root: &Path) -> Result<StoreHandle, Error> {
     crate::project::vault::require_path(root)?;
     let mut stores = PRIVATE_STORES.lock().expect("private upload stores");
-    if let Some(store) = stores.get(root) { return Ok(store.clone()); }
-    let store = Arc::new(Store::open(root.join(".vault-uploads")).map_err(|e| Error::new(Kind::Unavailable, "file_store_unusable", e.to_string()))?);
-    stores.insert(root.to_owned(), store.clone());
-    Ok(store)
+    if let Some(handle) = stores.get(root) { return Ok(handle.clone()); }
+    let handle = open_active_writer(root.join(".vault-uploads"))?;
+    stores.insert(root.to_owned(), handle.clone());
+    Ok(handle)
+}
+
+fn read_only_held(root: &Path, digest: &Digest) -> Option<PathBuf> {
+    let ro = ReadOnlyStore::open(root).ok()?;
+    let path = ro.inner().blob_path(&hex::encode(digest.bytes())).ok()?;
+    path.is_file().then_some(path)
 }
 
 /// Where `digest` is held for the project whose files are under `root`: its own store, else what's held for anyone (`PUT /v1/files`).
 /// The one place a file is held, for an import, an apply, a run's binder and the held probe alike.
 pub(crate) fn held_for(root: &Path, digest: &Digest) -> Option<PathBuf> {
-    private_store(root).ok().and_then(|store| held_in(&store, digest)).or_else(|| held(digest))
+    let existing = PRIVATE_STORES.lock().expect("private upload stores").get(root).cloned();
+    let in_private = match existing {
+        Some(handle) => held_in(&handle.store, digest),
+        None => read_only_held(&root.join(".vault-uploads"), digest),
+    };
+    in_private.or_else(|| held(digest))
 }
 
 fn held_in(store: &Store, digest: &Digest) -> Option<PathBuf> {
@@ -99,13 +143,23 @@ type Ranges = Vec<(u64, u64)>;
 static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::new(Mutex::default);
 type Begun = (u64, Weak<Upload>);
 
-/// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active.
-pub(crate) fn store() -> Result<Arc<Store>, Error> {
-    if let Some(w) = shared_writer() { return Ok(Arc::new(w.lock().unwrap_or_else(|e| e.into_inner()).store().clone())); }
-    let unusable = |why: String| Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {why}."));
-    let w = StoreWriter::open_exclusive(tensorfs::home::resolve(None).map_err(|e| unusable(e.to_string()))?).map_err(|e| unusable(e.to_string()))?;
-    let _ = platform::durable::set_mode(w.root(), 0o700);
-    Ok(Arc::new(w.store().clone()))
+/// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active,
+/// or a standalone active [`StoreWriter`] kept alive for the lifetime of the returned handle.
+pub(crate) fn store() -> Result<StoreHandle, Error> {
+    if let Some(w) = shared_writer() { return Ok(StoreHandle::from_shared(w)); }
+    let root = tensorfs::home::resolve(None).map_err(|e| {
+        Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
+    })?;
+    let mut slot = STANDALONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_root, weak)) = slot.as_ref()
+        && *cached_root == root
+        && let Some(writer) = weak.upgrade()
+    {
+        return Ok(StoreHandle::from_shared(writer));
+    }
+    let handle = open_active_writer(root.clone())?;
+    *slot = Some((root, Arc::downgrade(&handle.writer)));
+    Ok(handle)
 }
 
 fn object(digest: &Digest, length: u64) -> ObjectRef {
@@ -124,7 +178,7 @@ fn refused(refusal: tensorfs::err::Refusal) -> Refusal {
 
 /// One file's upload, shared by the writes that carry its ranges.
 struct Upload {
-    storage: Arc<Store>,
+    storage: StoreHandle,
     digest: Digest,
     length: u64,
     /// The store's partial, until the settle that names the file takes it.
@@ -165,7 +219,7 @@ impl Upload {
         self.ended.store(true, Ordering::Release);
         let partial = self.partial.lock().expect("partial lock").take().expect("an upload has its partial until it ends");
         let object = object(&self.digest, self.length);
-        let named = partial.commit().and_then(|()| self.storage.used(&object.sha256, [&object]).map_err(|e| e.refusal()));
+        let named = partial.commit().and_then(|()| self.storage.store.used(&object.sha256, [&object]).map_err(|e| e.refusal()));
         // Until it is named, a write or a look at the same file finds this upload and waits for this settle; only then does one
         // start afresh. A second sender answered before the first had named it, and an update then found no file (cl-864).
         UPLOADS.lock().expect("uploads lock").remove(&(self.storage.root().to_owned(), self.digest));
@@ -182,25 +236,19 @@ fn whole(length: u64) -> Ranges {
 }
 
 pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
-    if let Some(w) = shared_writer() { return held_in(w.lock().unwrap_or_else(|e| e.into_inner()).store(), digest); }
-    if let Ok(s) = store() { return held_in(&s, digest); }
-    let ro = ReadOnlyStore::open(tensorfs::home::resolve(None).ok()?).ok()?;
-    let path = ro.inner().blob_path(&hex::encode(digest.bytes())).ok()?;
-    path.is_file().then_some(path)
+    if let Some(w) = shared_writer() {
+        return held_in(w.lock().unwrap_or_else(|e| e.into_inner()).store(), digest);
+    }
+    read_only_held(&tensorfs::home::resolve(None).ok()?, digest)
 }
 
 pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
     let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
-    let put = |w: &mut StoreWriter| -> Result<Digest, Error> {
-        let obj = w.put_bytes(bytes).map_err(unwritable)?;
-        w.used(&obj.sha256, [&obj]).map_err(unwritable)?;
-        Ok(Digest::of(bytes))
-    };
-    if let Some(w) = shared_writer() { return put(&mut w.lock().unwrap_or_else(|e| e.into_inner())); }
-    let root = tensorfs::home::resolve(None).map_err(|e| Error::new(Kind::Unavailable, "file_store_unusable", e.to_string()))?;
-    let mut w = StoreWriter::open_exclusive(&root).map_err(unwritable)?;
-    let _ = platform::durable::set_mode(w.root(), 0o700);
-    put(&mut w)
+    let handle = store()?;
+    let mut w = handle.writer.lock().unwrap_or_else(|e| e.into_inner());
+    let obj = w.put_bytes(bytes).map_err(unwritable)?;
+    w.used(&obj.sha256, [&obj]).map_err(unwritable)?;
+    Ok(Digest::of(bytes))
 }
 
 /// `bytes` as a file the runs of `project` read, held where its uploads are (`project_put`): a Responses request's pictures and videos
@@ -209,14 +257,15 @@ pub(crate) fn hold_in(api: &Arc<Api>, project: &str, bytes: &[u8]) -> Result<Dig
     let root = crate::project::private_upload_root(api, project)?
         .ok_or_else(|| Error::new(Kind::Conflict, "project_storage_required", "The project's storage isn't available right now."))?;
     let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
-    let store = private_store(&root)?;
-    let object = store.put_bytes(bytes).map_err(unwritable)?;
-    store.used(&object.sha256, [&object]).map_err(unwritable)?;
+    let handle = private_store(&root)?;
+    let mut w = handle.writer.lock().unwrap_or_else(|e| e.into_inner());
+    let object = w.put_bytes(bytes).map_err(unwritable)?;
+    w.used(&object.sha256, [&object]).map_err(unwritable)?;
     Ok(Digest::of(bytes))
 }
 
 /// `digest`'s upload as `length` bytes: going, or begun from what the store kept of an earlier one.
-fn open(storage: Arc<Store>, digest: Digest, length: u64, project: Option<PathBuf>) -> Result<Arc<Upload>, Refusal> {
+fn open(storage: StoreHandle, digest: Digest, length: u64, project: Option<PathBuf>) -> Result<Arc<Upload>, Refusal> {
     let mut uploads = UPLOADS.lock().expect("uploads lock");
     uploads.retain(|_, (_, weak)| weak.strong_count() > 0);
     let key = (storage.root().to_owned(), digest);
@@ -227,7 +276,8 @@ fn open(storage: Arc<Store>, digest: Digest, length: u64, project: Option<PathBu
         }
         return Ok(upload);
     }
-    let partial = storage.partial(&object(&digest, length)).map_err(|e| refused(e.refusal()))?;
+    let partial = storage.writer.lock().unwrap_or_else(|e| e.into_inner())
+        .partial(&object(&digest, length)).map_err(|e| refused(e.refusal()))?;
     let _uploading = project.as_deref().map(crate::project::vault::uploading);
     let upload = Arc::new(Upload { storage, digest, length, partial: Mutex::new(Some(partial)), settling: Mutex::default(), ended: AtomicBool::new(false), _uploading });
     uploads.insert(key, (length, Arc::downgrade(&upload)));
@@ -235,7 +285,7 @@ fn open(storage: Arc<Store>, digest: Digest, length: u64, project: Option<PathBu
 }
 
 /// `open` off the request's thread: the store may first make room.
-async fn opened(storage: Arc<Store>, digest: Digest, length: u64, project: Option<PathBuf>) -> Result<Arc<Upload>, Refusal> {
+async fn opened(storage: StoreHandle, digest: Digest, length: u64, project: Option<PathBuf>) -> Result<Arc<Upload>, Refusal> {
     tokio::task::spawn_blocking(move || open(storage, digest, length, project)).await.map_err(|e| Refusal(Error::new(Kind::Internal, "file_unwritable", e.to_string())))?
 }
 
@@ -296,14 +346,14 @@ impl Gate {
     }
 }
 
-async fn put_in(storage: Arc<Store>, name: String, headers: HeaderMap, body: Body, gate: Option<Gate>) -> Result<Response, Refusal> {
+async fn put_in(storage: StoreHandle, name: String, headers: HeaderMap, body: Body, gate: Option<Gate>) -> Result<Response, Refusal> {
     let digest = named(&name)?;
     let (start, end, length) = span(&headers)?;
     let answer = |status: StatusCode, path: &Path| -> Result<Response, Refusal> {
         let file = file(digest, path)?;
         Ok((status, [held_header(&whole(file.length))], Json(file)).into_response())
     };
-    if let Some(path) = held_in(&storage, &digest) {
+    if let Some(path) = held_in(&storage.store, &digest) {
         let held = file(digest, &path)?;
         if held.length != length {
             return Err(Refusal(Error::new(Kind::Conflict, "file_length_conflict", format!("Cozy already has {digest} as {} bytes, not {length}.", held.length))));
@@ -388,7 +438,7 @@ async fn put_in(storage: Arc<Store>, name: String, headers: HeaderMap, body: Bod
         Settled::Partly(held) => Ok((StatusCode::NO_CONTENT, [held_header(&held)]).into_response()),
         Settled::Whole | Settled::Held => {
             let status = if matches!(settled, Settled::Whole) { StatusCode::CREATED } else { StatusCode::OK };
-            let path = held_in(&storage, &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
+            let path = held_in(&storage.store, &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
             answer(status, &path)
         }
     }
@@ -406,7 +456,7 @@ pub(crate) async fn head(UrlPath(name): UrlPath<String>) -> Result<Response, Ref
     head_in(store().map_err(Refusal)?, name).await
 }
 
-async fn head_in(storage: Arc<Store>, name: String) -> Result<Response, Refusal> {
+async fn head_in(storage: StoreHandle, name: String) -> Result<Response, Refusal> {
     let digest = named(&name)?;
     let (path, ranges) = held_of(&storage, digest).await?;
     // A project's store holds a file sent to it, or one held for anyone, as `held_for` finds them.
@@ -438,7 +488,7 @@ pub(crate) async fn project_held_files(State(api): State<Arc<Api>>, Query(scope)
     held_all(scoped(&api, &scope)?, ask).await
 }
 
-async fn held_all(storage: Arc<Store>, ask: HeldRequest) -> Result<Json<HeldAnswer>, Refusal> {
+async fn held_all(storage: StoreHandle, ask: HeldRequest) -> Result<Json<HeldAnswer>, Refusal> {
     let mut answer = Vec::with_capacity(ask.digests.len());
     for name in ask.digests {
         let digest = named(&name)?;
@@ -455,13 +505,13 @@ async fn held_all(storage: Arc<Store>, ask: HeldRequest) -> Result<Json<HeldAnsw
 }
 
 /// Where `digest` is held whole, else none and the ranges of it held: an upload that has every byte is first verified, and says how that went.
-async fn held_of(storage: &Arc<Store>, digest: Digest) -> Result<(Option<PathBuf>, Ranges), Refusal> {
+async fn held_of(storage: &StoreHandle, digest: Digest) -> Result<(Option<PathBuf>, Ranges), Refusal> {
     // One that was cut: what the store kept of it.
     let begun = UPLOADS.lock().expect("uploads lock").get(&(storage.root().to_owned(), digest)).map(|(length, upload)| (*length, upload.upgrade()));
     let upload = match begun {
         Some((_, Some(upload))) => Some(upload),
         // Looked at under its caller's read of the project: it lets go of nothing while it's open.
-        Some((length, None)) if held_in(storage, &digest).is_none() => Some(opened(storage.clone(), digest, length, None).await?),
+        Some((length, None)) if held_in(&storage.store, &digest).is_none() => Some(opened(storage.clone(), digest, length, None).await?),
         _ => None,
     };
     let ranges = match upload {
@@ -476,7 +526,7 @@ async fn held_of(storage: &Arc<Store>, digest: Digest) -> Result<(Option<PathBuf
         Some(upload) => upload.held(),
         None => vec![],
     };
-    Ok((held_in(storage, &digest), ranges))
+    Ok((held_in(&storage.store, &digest), ranges))
 }
 
 fn named(name: &str) -> Result<Digest, Refusal> {
@@ -488,4 +538,48 @@ fn named(name: &str) -> Result<Digest, Refusal> {
 fn file(digest: Digest, path: &Path) -> Result<File, Refusal> {
     let sniffed = super::bind::sniff(path).map_err(Refusal)?;
     Ok(File { digest, length: sniffed.length, media_type: sniffed.media_type })
+}
+
+#[cfg(test)]
+mod writer_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn private_store_holds_owner_lock_until_release_and_read_only_held_never_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let uploads_root = root.join(".vault-uploads");
+
+        // Opening private_store acquires owner.lock and transitions to Active.
+        let handle = private_store(&root).unwrap();
+        assert_eq!(
+            handle.writer.lock().unwrap().state(),
+            tensorfs::store::WriterState::Active
+        );
+        assert!(matches!(
+            StoreWriter::open_exclusive(&uploads_root),
+            Err(tensorfs::store::Error::StoreBusy { .. })
+        ));
+
+        let payload = b"calcifer-single-writer-upload";
+        let digest = Digest::of(payload);
+        {
+            let mut w = handle.writer.lock().unwrap();
+            let obj = w.put_bytes(payload).unwrap();
+            w.used(&obj.sha256, [&obj]).unwrap();
+        }
+        // ReadOnlyStore probe succeeds even while `handle` holds `owner.lock`.
+        let found = read_only_held(&uploads_root, &digest).expect("read_only_held finds committed blob");
+        assert_eq!(std::fs::read(&found).unwrap(), payload);
+
+        // Releasing private_store drops StoreWriter and unlocks owner.lock.
+        drop(handle);
+        release_private(&root).unwrap();
+        let exclusive = StoreWriter::open_exclusive(&uploads_root).unwrap();
+        // Even while an external StoreWriter holds owner.lock, held_for() reads via ReadOnlyStore
+        // without opening StoreWriter or failing with STORE_BUSY.
+        let ro_path = held_for(&root, &digest).expect("held_for must read via ReadOnlyStore");
+        assert_eq!(std::fs::read(&ro_path).unwrap(), payload);
+        drop(exclusive);
+    }
 }

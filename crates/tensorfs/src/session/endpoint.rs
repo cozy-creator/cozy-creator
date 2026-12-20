@@ -27,8 +27,17 @@ impl Endpoint {
 
     /// Config supplies explicit local storage, generic credentials and optional CA.
     pub fn with_config(url: &str, config: &Config) -> Result<Self> {
+        Self::with_config_and_store(url, config, None)
+    }
+
+    pub(crate) fn with_config_and_store(
+        url: &str,
+        config: &Config,
+        local_store: Option<crate::store::Store>,
+    ) -> Result<Self> {
         let local;
-        let url = if url == "local" {
+        let is_local = url == "local";
+        let url = if is_local {
             if config.cache_dir.as_os_str().is_empty() {
                 return crate::failure::fail(
                     crate::failure::Kind::Invalid,
@@ -64,8 +73,13 @@ impl Endpoint {
         let token = config.token.clone().map(|provider| {
             Arc::new(super::provider::NativeProvider(provider)) as Arc<dyn fetch::TokenProvider>
         });
-        let inner = Arc::new(fetch::Endpoint::new(&transport, url, token).map_err(from_native)?);
-        Ok(Self { inner, transport })
+        let mut inner = fetch::Endpoint::new(&transport, url, token).map_err(from_native)?;
+        if is_local {
+            if let Some(store) = local_store {
+                inner = inner.with_store(store);
+            }
+        }
+        Ok(Self { inner: Arc::new(inner), transport })
     }
 
     /// A small object read whole and verified, never cached: a commit's tree or its header.

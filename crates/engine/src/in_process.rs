@@ -318,7 +318,7 @@ impl InProcessHost {
             let (owner_lock, store_writer, store) =
                 crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
             if holder.is_some() {
-                crate::storage::take_over_locks(store.root(), &generations);
+                crate::serve::take_over_install_locks(&generations);
             }
             let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
             let cpu_slots = std::thread::available_parallelism()

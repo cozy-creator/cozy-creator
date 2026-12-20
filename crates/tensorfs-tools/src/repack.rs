@@ -432,7 +432,7 @@ pub fn repack_checkpoint_with_progress(
         .write_all(&header_cbor)
         .map_err(fail("write", dst_store.root()))?;
     let header_ref = {
-        let _acquisition = hold.acquire()?;
+        let _acquisition = hold.gc_read();
         let header_ref = header_admit.finish()?;
         hold.extend([header_ref.sha256.clone()])?;
         header_ref
@@ -502,7 +502,7 @@ fn pack_single_chunk(
     // `fdatasync` and keep the fence critical section down to rename + hold extension.
     admit.sync_data()?;
     let obj = {
-        let _acquisition = hold.acquire()?;
+        let _acquisition = hold.gc_read();
         let obj = admit.finish()?;
         hold.extend([obj.sha256.clone()])?;
         obj
@@ -647,7 +647,7 @@ fn copy_asset_verified(
     // Pin an already-present asset atomically under the acquisition fence before dropping the
     // fence so `dst_store.admit(None)` below can run `maintain(0)` freely if admission is needed.
     let need_admit = {
-        let _acquisition = hold.acquire()?;
+        let _acquisition = hold.gc_read();
         if dst_store.reuse(asset_ref)? {
             hold.extend([asset_ref.sha256.clone()])?;
             false
@@ -686,7 +686,7 @@ fn copy_asset_verified(
         });
     }
     if let Some(a) = admit {
-        let _acquisition = hold.acquire()?;
+        let _acquisition = hold.gc_read();
         let got = a.finish()?;
         if got != *asset_ref {
             return Err(Error::Mismatch {
@@ -1134,10 +1134,17 @@ mod tests {
         (store.checkpoint(&header_ref).unwrap(), expected_raw)
     }
 
+    fn open_test_store(path: &std::path::Path) -> (crate::store::StoreWriter, Store) {
+        let mut w = crate::store::StoreWriter::open_exclusive(path).unwrap();
+        w.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = w.store().clone();
+        (w, store)
+    }
+
     #[test]
     fn repack_old_layout_to_block_slabs_preserves_bit_exact_parity_and_eliminates_cross_block_chunks() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = open_test_store(dir.path());
         let (legacy_ck, expected_raw) = build_legacy_layout_checkpoint(&store);
 
         // Sanity-check legacy checkpoint has cross-block chunk 0 and standalone >= 16 MiB chunks.
@@ -1237,7 +1244,7 @@ mod tests {
     #[test]
     fn repack_handles_block_exceeding_64mib_across_contiguous_slabs() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = open_test_store(dir.path());
         let mib = 1usize << 20;
 
         // Write a > 64 MiB block (36 + 36 = 72 MiB) via Writer, then repack into another store.
@@ -1284,7 +1291,7 @@ mod tests {
 
         // Repack into a completely fresh second store and verify identical header & bytes.
         let dst_dir = tempfile::tempdir().unwrap();
-        let dst_store = Store::open(dst_dir.path()).unwrap();
+        let (_dst_w, dst_store) = open_test_store(dst_dir.path());
         let report = repack_checkpoint(&dst_store, &orig_ck).unwrap();
         assert_eq!(report.repacked_chunks, 3);
         assert_eq!(report.header, orig_id);
@@ -1299,40 +1306,33 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let src_dir = tempfile::tempdir().unwrap();
-        let src_store = Store::open(src_dir.path()).unwrap();
+        let (_src_w, src_store) = open_test_store(src_dir.path());
         let (legacy_ck, _) = build_legacy_layout_checkpoint(&src_store);
 
         let dst_dir = tempfile::tempdir().unwrap();
-        let dst_store = Store::open(dst_dir.path()).unwrap();
+        let (_dst_w, dst_store) = open_test_store(dst_dir.path());
 
-        // Seed `dst_store` with an unheld stale object and trigger an expired sweep stamp so
-        // `maintain(0)` has work to do if the retention fence is NOT held across repack.
         let stale = dst_store.put_bytes(b"unheld-stale-blob-to-evict").unwrap();
         assert!(dst_store.holds(&stale));
 
-        let gc_acquired_mid_repack = AtomicUsize::new(0);
+        let gc_ran_mid_repack = AtomicUsize::new(0);
         let progress = |done: u64, _total: u64| {
-            // Between slabs, no retention acquisition fence may be held by `repack`, so
-            // `collect_fence` / `maintain(0)` must succeed immediately without deadlocking or
-            // being held off, while newly admitted chunks stay protected by `hold`.
+            // Between slabs, no GC read guard may be held by `repack`, so GC runs cleanly
+            // mid-repack and evicts unheld blobs while newly admitted chunks stay pinned by `hold`.
             if done > 0 {
-                // Verify GC can run (exclusive collect lock is unblocked!) mid-repack:
                 let _ = dst_store.maintain(0).unwrap();
-                if crate::store::retention::try_collect(&dst_store)
-                    .unwrap()
-                    .is_some()
-                {
-                    gc_acquired_mid_repack.fetch_add(1, Ordering::Relaxed);
-                }
+                let _ = dst_store.collect_garbage(stale.length, std::time::Duration::ZERO).unwrap();
+                gc_ran_mid_repack.fetch_add(1, Ordering::Relaxed);
             }
         };
 
         let report =
             repack_checkpoint_with_progress(&dst_store, &legacy_ck, &progress).expect("repack must succeed");
         assert!(
-            gc_acquired_mid_repack.load(Ordering::Relaxed) >= 1,
-            "GC collect fence must be acquirable between slabs during repack (not blocked by a function-wide retention fence)"
+            gc_ran_mid_repack.load(Ordering::Relaxed) >= 1,
+            "GC must be able to run between slabs during repack (not blocked by a function-wide read guard)"
         );
+        assert!(!dst_store.holds(&stale), "unheld stale blob must be evicted mid-repack");
 
         // Verify the repacked checkpoint committed cleanly and reads all tensors bit-identically.
         let repacked_ck = dst_store.checkpoint(&report.header).unwrap();
@@ -1349,7 +1349,7 @@ mod tests {
     #[test]
     fn client_open_and_repack_reads_old_and_repacked_checkpoints_identically() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = open_test_store(dir.path());
         let (legacy_ck, _) = build_legacy_layout_checkpoint(&store);
         let legacy_ref = format!("sha256:{}", legacy_ck.id().sha256);
 
@@ -1360,7 +1360,7 @@ mod tests {
         rt.block_on(async {
             let mut cfg = crate::Config::from_env();
             cfg.cache_dir = dir.path().to_path_buf();
-            let client = crate::Client::new(cfg).unwrap();
+            let client = crate::Client::with_store(cfg, store.clone()).unwrap();
 
             let opened_legacy = client
                 .open(&legacy_ref, &crate::Open::default())

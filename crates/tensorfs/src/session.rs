@@ -170,7 +170,17 @@ impl Client {
             let why = crate::home::resolve(None).err().map_or_else(|| "it is empty".into(), |e| e.detail);
             return fail(Kind::Invalid, format!("name cache_dir: {why}"));
         }
+        #[allow(deprecated)]
         let store = Store::open(&config.cache_dir)?;
+        Ok(Self {
+            store,
+            config: Arc::new(config),
+            transfers: Default::default(),
+        })
+    }
+
+    /// Create a [`Client`] backed by an already-owned [`Store`] (e.g. from [`crate::store::StoreWriter::store`]).
+    pub fn with_store(config: Config, store: Store) -> Result<Self> {
         Ok(Self {
             store,
             config: Arc::new(config),
@@ -221,9 +231,10 @@ impl Client {
             }
             let source = remote::Remote {
                 store: self.store.clone(),
-                endpoint: Endpoint::with_config(
+                endpoint: Endpoint::with_config_and_store(
                     if options.local_files_only { "local" } else { options.endpoint.as_deref().unwrap_or(&self.config.endpoint) },
                     &self.config,
+                    Some(self.store.clone()),
                 )?,
                 mirror: self.config.mirror.clone(),
                 offline: options.local_files_only,
@@ -436,7 +447,7 @@ impl Client {
                 .as_deref()
                 .unwrap_or(&self.config.endpoint)
         };
-        let endpoint = Endpoint::with_config(url, &self.config)?;
+        let endpoint = Endpoint::with_config_and_store(url, &self.config, Some(self.store.clone()))?;
         Ok(remote::Remote {
             store: self.store.clone(),
             endpoint,

@@ -1,23 +1,20 @@
-//! The store (design §2): the local cache of cozytensors that any process reads and writes.
+//! The store (design §2): the single-writer local cache of cozytensors (`tfs-315`, `tfs-316`).
 //!
-//! `<root>/{format, blobs/<aa>/<bb>/<sha256>, refs/<org>/<name>.json, holds/, files/, uses/,
-//! snapshots/<name>/, tmp/}`; derived weights live in the OS's temporary storage (`crate::derived`)
+//! `<root>/{format, owner.lock, leases/, blobs/<aa>/<bb>/<sha256>, refs/<org>/<name>.json,
+//! files/, uses/, snapshots/<name>/, tmp/}`; derived weights live in OS temp (`crate::derived`).
 //!
 //! - Objects are trees (commits), cozytensors headers, chunks, assets and repo files. A ref
-//!   records a model's releases and commits. A cozytensors is opened by its header
-//!   ([`Store::checkpoint`]) or its commit ([`Store::at_checkpoint`]); a plain folder enters by
-//!   [`Store::admit_folder`] and leaves by [`Store::snapshot`].
+//!   records a model's releases and commits. Workers open read-only via [`ReadOnlyStore`]; the
+//!   single daemon writer owns mutations via [`StoreWriter`].
 //! - One door admits objects ([`Store::admit`], [`Store::put`]): streamed into `tmp/`, hashed,
-//!   checked, flushed per [`Durability`] and renamed into `blobs/`. An object is verified there
-//!   once and trusted after; [`Store::verify`] rehashes on demand.
-//! - One retention regime (`retention.rs`): holds, header files and `local/` refs root objects;
-//!   all else is cache, kept for a TTL after its last use and evicted least recently used first,
-//!   one checkpoint's lane whole, when the disk runs low. GC marks and sweeps (`gc.rs`) what is older than the grace, so
-//!   whatever newly references an object makes it young first: `put` and `reuse` touch it.
-//! - Processes share a store with no leases, markers or boot-time rehash: a torn write never has
-//!   a name, and an open descriptor outlives an unlink.
-//! - A fetch's bytes keep their place in `tmp/` when it is cut or killed ([`Store::partial`]): the
-//!   next fetch of the object takes them up, and the object's digest judges them with the rest.
+//!   checked, flushed per [`Durability`] and renamed into `blobs/`.
+//! - Single-writer retention (`retention.rs`, `gc.rs`): in-process [`retention::Hold`]s, durable
+//!   [`StoreWriter`] leases, header files and `local/` refs root objects; everything else is LRU
+//!   cache evicted only under disk pressure. Unmarked objects unlink directly with no `GRACE`
+//!   delay or `tmp/gc/` trash dance.
+//! - A fetch's bytes keep their place in `tmp/partial-<sha256>` when cut or killed
+//!   ([`Store::partial`]): the next fetch resumes from its stretch journal and verifies the full
+//!   SHA-256 digest on commit.
 
 pub mod checkpoint;
 #[doc(hidden)]
@@ -41,14 +38,18 @@ pub use checkpoint::{
 #[doc(hidden)]
 pub use cozytensors::store::records::is_name;
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::{
+    Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    RwLockWriteGuard, TryLockError, Weak,
+};
+use std::time::Duration;
 
-use platform::durable::{self, DiskClass, FileId};
+use platform::durable::{self, DiskClass};
 
 use crate::err::{Code, Refusal};
 use crate::format::{self, is_digest, ObjectRef};
@@ -57,10 +58,7 @@ use crate::sha256::{hex, Sha256};
 /// [`crate::STORE_FORMAT`] as the store's `format` record.
 /// The store format this TensorFS reads and writes (its `format` record).
 pub(crate) const FORMAT: &str = "tensorfs.store/1";
-const LAYOUT: [&str; 6] = ["blobs", "refs", "holds", "files", "uses", "tmp"];
-
-/// How long an unreferenced object outlives its last write or reuse.
-pub(crate) const GRACE: Duration = Duration::from_secs(3600);
+const LAYOUT: [&str; 5] = ["blobs", "refs", "files", "uses", "tmp"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Durability {
@@ -200,21 +198,46 @@ pub(crate) fn same_family(tag: &str, want: &str) -> bool {
     tag.split_once('/').map(|t| t.0) == want.split_once('/').map(|w| w.0)
 }
 
-/// A handle on the store at one root; clones share its sync, collection and reclaim state.
+#[derive(Default, Debug)]
+pub(crate) struct ActiveOps {
+    pub(crate) temps: BTreeSet<PathBuf>,
+    pub(crate) partials: BTreeSet<String>,
+    pub(crate) claims: HashMap<String, Arc<(Mutex<bool>, Condvar)>>,
+}
+
+/// A handle on the store at one root; clones share its single-writer in-process sync, collection,
+/// hold, and reclaim state.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
     durability: Durability,
-    grace: Duration,
-    /// A cache: writes run its upkeep (expiry, eviction). An origin's (an endpoint's) never do.
+    /// A cache: writes run its upkeep (eviction). An origin's (an endpoint's) never do.
     cache: bool,
-    /// The collections this handle ran (`maintain`), counted under the lock that serializes them.
-    collections: Arc<Mutex<u64>>,
+    /// Shared for metadata/hold reads; exclusive for GC/eviction (value = collection count).
+    gc_lock: Arc<RwLock<u64>>,
+    /// In-process serialization for `refs/` and `uses/` read-modify-write.
+    refs_lock: Arc<Mutex<()>>,
+    uses_lock: Arc<Mutex<()>>,
+    /// In-process tracking of live temp files, active partials, and download claims.
+    active: Arc<Mutex<ActiveOps>>,
     /// What frees the machine's garbage before this store evicts a model (`on_short`).
     reclaim: Arc<OnceLock<Reclaim>>,
-    /// Shared boot-reconciliation gate and pinned leases owned by [`StoreWriter`].
+    /// Shared boot-reconciliation gate, durable worker leases, and in-process holds.
     leases: Arc<Mutex<writer::LeaseGate>>,
+    /// Held only by deprecated `Store::open` callers so `owner.lock` stays enforced until drop.
+    _owner_lock: Option<Arc<writer::OwnerLock>>,
 }
+
+struct LegacyShared {
+    owner_lock: Weak<writer::OwnerLock>,
+    gc_lock: Weak<RwLock<u64>>,
+    refs_lock: Weak<Mutex<()>>,
+    uses_lock: Weak<Mutex<()>>,
+    active: Weak<Mutex<ActiveOps>>,
+    leases: Weak<Mutex<writer::LeaseGate>>,
+}
+
+static LEGACY_OPEN: LazyLock<Mutex<HashMap<PathBuf, LegacyShared>>> = LazyLock::new(Mutex::default);
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
 struct Reclaim(Box<dyn Fn(u64) -> bool + Send + Sync>);
@@ -226,15 +249,79 @@ impl std::fmt::Debug for Reclaim {
 }
 
 impl Store {
-    /// Opens the store at `root`, creating it when `root` holds none.
+    /// Deprecated single-writer compatibility shim: acquires `<root>/owner.lock` (failing loudly
+    /// with [`Error::StoreBusy`] if another process or [`StoreWriter`] owns `root`). New code
+    /// MUST use [`StoreWriter::open_exclusive`] (writes) or [`ReadOnlyStore::open`] (read-only).
+    #[doc(hidden)]
+    #[deprecated(note = "use StoreWriter::open_exclusive (write) or ReadOnlyStore::open (read-only)")]
     pub fn open(root: impl Into<PathBuf>) -> Result<Store> {
-        Self::open_with_gate(root, Arc::new(Mutex::new(writer::LeaseGate::active())))
+        let root = root.into();
+        fs::create_dir_all(&root).map_err(fail("create", &root))?;
+        let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
+        let mut table = LEGACY_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        table.retain(|_, s| s.owner_lock.strong_count() > 0);
+        if let Some(shared) = table.get(&real) {
+            if let (Some(owner), Some(gc), Some(refs), Some(uses), Some(active), Some(leases)) = (
+                shared.owner_lock.upgrade(),
+                shared.gc_lock.upgrade(),
+                shared.refs_lock.upgrade(),
+                shared.uses_lock.upgrade(),
+                shared.active.upgrade(),
+                shared.leases.upgrade(),
+            ) {
+                return Self::open_initialized(real, gc, refs, uses, active, leases, Some(owner));
+            }
+        }
+        let owner = Arc::new(writer::OwnerLock::acquire(&real, None)?);
+        let gc = Arc::new(RwLock::new(0));
+        let refs = Arc::new(Mutex::new(()));
+        let uses = Arc::new(Mutex::new(()));
+        let active = Arc::new(Mutex::new(ActiveOps::default()));
+        let leases = Arc::new(Mutex::new(writer::LeaseGate::active()));
+        let store = Self::open_initialized(
+            real.clone(),
+            Arc::clone(&gc),
+            Arc::clone(&refs),
+            Arc::clone(&uses),
+            Arc::clone(&active),
+            Arc::clone(&leases),
+            Some(Arc::clone(&owner)),
+        )?;
+        table.insert(real, LegacyShared {
+            owner_lock: Arc::downgrade(&owner),
+            gc_lock: Arc::downgrade(&gc),
+            refs_lock: Arc::downgrade(&refs),
+            uses_lock: Arc::downgrade(&uses),
+            active: Arc::downgrade(&active),
+            leases: Arc::downgrade(&leases),
+        });
+        Ok(store)
     }
 
     pub(crate) fn open_with_gate(root: impl Into<PathBuf>, leases: Arc<Mutex<writer::LeaseGate>>) -> Result<Store> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
-        let root = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
+        let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
+        Self::open_initialized(
+            real,
+            Arc::new(RwLock::new(0)),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(ActiveOps::default())),
+            leases,
+            None,
+        )
+    }
+
+    fn open_initialized(
+        root: PathBuf,
+        gc_lock: Arc<RwLock<u64>>,
+        refs_lock: Arc<Mutex<()>>,
+        uses_lock: Arc<Mutex<()>>,
+        active: Arc<Mutex<ActiveOps>>,
+        leases: Arc<Mutex<writer::LeaseGate>>,
+        _owner_lock: Option<Arc<writer::OwnerLock>>,
+    ) -> Result<Store> {
         let record = root.join("format");
         match fs::read(&record) {
             Ok(bytes) => {
@@ -264,15 +351,28 @@ impl Store {
         }
         let store = Store {
             durability: Durability::of(&root),
-            grace: GRACE,
             root,
             cache: true,
-            collections: Arc::default(),
+            gc_lock,
+            refs_lock,
+            uses_lock,
+            active,
             reclaim: Arc::default(),
             leases,
+            _owner_lock,
         };
         store.convert_legacy_refs()?;
         Ok(store)
+    }
+
+    /// Brief in-process shared guard excluding concurrent GC inside this single writer.
+    #[doc(hidden)]
+    pub fn gc_read(&self) -> RwLockReadGuard<'_, u64> {
+        self.gc_lock.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn gc_write(&self) -> RwLockWriteGuard<'_, u64> {
+        self.gc_lock.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn ensure_not_reconciling(&self) -> Result<()> {
@@ -325,10 +425,10 @@ impl Store {
     /// Hold a checkpoint manifest (header or commit tree digest) and its full closure against GC
     /// and LRU eviction until the returned [`retention::Hold`] drops.
     pub fn hold_checkpoint(&self, raw: &str) -> Result<Arc<retention::Hold>> {
-        let _fence = retention::acquire(self)?;
+        let _gc = self.gc_read();
         let sha = normalize_digest(raw);
         self.blob(sha)?;
-        let mut digests = std::collections::BTreeSet::new();
+        let mut digests = BTreeSet::new();
         digests.insert(sha.to_owned());
         if let Ok((length, _)) = self.blob_length(sha) {
             let root = ObjectRef { sha256: sha.to_owned(), length };
@@ -336,16 +436,16 @@ impl Store {
                 digests.insert(obj.sha256);
             }
         }
-        retention::Hold::new(self, digests)
+        Ok(retention::Hold::new_locked(self, digests))
     }
 
     /// Hold a checkpoint manifest together with the selected components' chunks and companion assets
     /// against GC and LRU eviction until the returned [`retention::Hold`] drops.
     pub fn hold_components(&self, raw: &str, components: &[String]) -> Result<Arc<retention::Hold>> {
-        let _fence = retention::acquire(self)?;
+        let _gc = self.gc_read();
         let sha = normalize_digest(raw);
         self.blob(sha)?;
-        let mut digests = std::collections::BTreeSet::new();
+        let mut digests = BTreeSet::new();
         digests.insert(sha.to_owned());
         if let Some((header_ref, header, tree_files)) = self.read_manifest_header(sha)? {
             digests.insert(header_ref.sha256);
@@ -357,21 +457,19 @@ impl Store {
                 digests.insert(obj.sha256);
             }
         }
-        retention::Hold::new(self, digests)
+        Ok(retention::Hold::new_locked(self, digests))
     }
 
-    /// Run a synchronous GC pass under the store's exclusive GC fence.
+    /// Run a synchronous GC pass under exclusive single-writer GC serialization.
     ///
-    /// Never deletes any object pinned by a live [`retention::Hold`], file root, or `local/` ref.
+    /// Never deletes any object pinned by a live [`retention::Hold`], [`StoreWriter`] lease,
+    /// file root, or `local/` ref.
     pub fn collect_garbage(&self, need: u64, older_than: Duration) -> Result<Collected> {
         if !self.cache {
             return Ok(Collected::default());
         }
-        let _fence = retention::exclusive(self)?;
-        let mut collections = self
-            .collections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_not_reconciling()?;
+        let mut collections = self.gc_write();
         let collected = self.collect_locked(need, older_than)?;
         *collections += 1;
         Ok(collected)
@@ -462,11 +560,12 @@ impl Store {
         let (temp, file) = self.temp("put")?;
         if incoming > 0 {
             if let Err(error) = self.take_room(&file, &temp, incoming, incoming) {
+                drop(file);
                 let _ = fs::remove_file(&temp);
+                self.untrack_temp(&temp);
                 return Err(error);
             }
         }
-        platform::lock::share(&file).map_err(platform("lock", &temp))?;
         Ok(Admission {
             store: self.clone(),
             expect: expect.cloned(),
@@ -480,52 +579,81 @@ impl Store {
         })
     }
 
-    /// `object` for a fetch, which writes each range at its offset and can be cut at any moment, a kill
-    /// included ([`Partial`]). One that another fetch holds is left to it, and this one keeps nothing: a
-    /// cancelled fetch's commit holds it a moment after the next run claims the object (gate 41991226171).
+    /// `object` for a fetch, which writes each range at its offset and can be cut at any moment, a
+    /// kill included ([`Partial`]). A second concurrent in-process request for the same digest
+    /// falls back to an isolated temp file that leaves nothing behind on drop.
     pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
         self.path(object)?;
-        let fallback = || -> Result<(PathBuf, File, Option<File>, bool)> {
-            let (temp, file) = self.temp("put")?;
-            if let Err(error) = platform::lock::share(&file) {
-                drop(file);
-                let _ = fs::remove_file(&temp);
-                return Err(platform("lock", &temp)(error));
-            }
-            Ok((temp, file, None, false))
-        };
-        let temp = self.root.join("tmp").join(format!("partial-{}", object.sha256));
-        let (temp, file, mut journal, keep) = match partial(&temp) {
-            Some((file, found)) => {
-                let jpath = journal_path(&temp);
-                match open_journal(&jpath, !found)? {
-                    Some(journal) => (temp, file, Some(journal), true),
-                    None => {
-                        drop(file);
-                        fallback()?
-                    }
+        let claimed = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .partials
+            .insert(object.sha256.clone());
+        let (temp, file, mut journal, keep) = if claimed {
+            let temp = self.root.join("tmp").join(format!("partial-{}", object.sha256));
+            let opened = match OpenOptions::new().read(true).write(true).create_new(true).open(&temp) {
+                Ok(file) => Ok((file, false)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    OpenOptions::new().read(true).write(true).open(&temp).map(|file| (file, true))
                 }
-            }
-            None => fallback()?,
+                Err(error) => Err(error),
+            };
+            let (file, found) = match opened {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&object.sha256);
+                    return Err(fail("open", &temp)(error));
+                }
+            };
+            let jpath = journal_path(&temp);
+            let journal = match OpenOptions::new().read(true).write(true).create(true).truncate(!found).open(&jpath) {
+                Ok(j) => j,
+                Err(error) => {
+                    drop(file);
+                    self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&object.sha256);
+                    return Err(fail("open", &jpath)(error));
+                }
+            };
+            (temp, file, Some(journal), true)
+        } else {
+            let (temp, file) = self.temp("put")?;
+            (temp, file, None, false)
         };
         let held = match journal.as_mut() {
             Some(journal) => {
                 let held = read_held(journal, object.length);
-                journal.seek(SeekFrom::End(0)).map_err(fail("seek", journal_path(&temp)))?;
+                if let Err(error) = journal.seek(SeekFrom::End(0)) {
+                    self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&object.sha256);
+                    return Err(fail("seek", journal_path(&temp))(error));
+                }
                 held
             }
             None => Vec::new(),
         };
         let incoming = object.length - held.iter().map(|(a, b)| b - a).sum::<u64>();
-        // A cut fetch's own bytes stay for the next (`keep`); this one's leave nothing.
         if let Err(error) = self.take_room(&file, &temp, object.length, incoming) {
-            if !keep {
-                drop(file);
+            drop(file);
+            drop(journal);
+            if keep {
+                self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&object.sha256);
+            } else {
                 let _ = fs::remove_file(&temp);
+                self.untrack_temp(&temp);
             }
             return Err(error);
         }
-        file.set_len(object.length).map_err(fail("size", &temp))?;
+        if let Err(error) = file.set_len(object.length) {
+            drop(file);
+            drop(journal);
+            if keep {
+                self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&object.sha256);
+            } else {
+                let _ = fs::remove_file(&temp);
+                self.untrack_temp(&temp);
+            }
+            return Err(fail("size", &temp)(error));
+        }
         Ok(Partial { store: self.clone(), object: object.clone(), temp, file: Some(file), journal: journal.map(|j| Arc::new(Mutex::new(j))), held: Arc::new(Mutex::new(held)), keep })
     }
 
@@ -587,17 +715,18 @@ impl Store {
         self.path(object).is_ok_and(|path| fs::metadata(path).is_ok_and(|m| m.len() == object.length))
     }
 
-    /// True when `object` is here whole, and then it is young for GC: call it before referencing
-    /// an object this process did not just put. The one presence check (offline reads, the
-    /// Fetcher, admission): when the on-disk length differs from `object.length`, hash the blob
-    /// first. If its bytes match `object.sha256`, the caller's length is wrong — leave the valid
-    /// blob untouched and return [`Error::Mismatch`]. Only remove a genuinely corrupt blob whose
-    /// bytes fail their own digest and that is not currently leased.
+    /// True when `object` is here whole. The one presence check (offline reads, the Fetcher,
+    /// admission): when the on-disk length differs from `object.length`, hash the blob first. If
+    /// its bytes match `object.sha256`, the caller's length is wrong — leave the valid blob
+    /// untouched and return [`Error::Mismatch`]. Only remove a genuinely corrupt blob whose bytes
+    /// fail their own digest and that is not currently held or leased.
     pub fn reuse(&self, object: &ObjectRef) -> Result<bool> {
-        let Some(mut file) = self.young(&object.sha256)? else {
-            return Ok(false);
-        };
         let path = self.path(object)?;
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(fail("open", &path)(error)),
+        };
         let length = file.metadata().map_err(fail("stat", &path))?.len();
         if length == object.length {
             return Ok(true);
@@ -612,40 +741,22 @@ impl Store {
                 got: format!("{} ({} bytes)", actual.sha256, actual.length),
             });
         }
-        let corrupt_id = FileId::of(&file).ok();
         drop(file);
-        // Avoid failing with STORE_BUSY when called under an active shared fence
-        // (such as `Store::retain`) or while another reader holds the fence.
-        let Some(_fence) = retention::try_collect(self)? else {
-            return Ok(false);
+        // Never block or deadlock when called under an active `gc_read` guard (e.g. `update_ref`).
+        let _gc = match self.gc_lock.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
         };
         if self.holders_except(None, false)?.contains_key(&object.sha256) {
             return Ok(false);
         }
-        // An admission can replace the damaged instance while this reader waits for GC.
+        // Re-check after acquiring exclusive GC lock in case a concurrent admission replaced it.
         match fs::metadata(&path) {
             Ok(meta) if meta.len() == object.length => return Ok(true),
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(fail("stat", &path)(err)),
-        }
-        if corrupt_id.is_none_or(|id| FileId::at(&path).ok() != Some(id)) {
-            let mut replacement = match File::open(&path) {
-                Ok(file) => file,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => return Err(fail("open", &path)(err)),
-            };
-            let got = hash_file(&mut replacement, &path)?;
-            if got.sha256 == object.sha256 {
-                return if got.length == object.length {
-                    Ok(true)
-                } else {
-                    Err(Error::Mismatch {
-                        expected: object.clone(),
-                        got: format!("{} ({} bytes)", got.sha256, got.length),
-                    })
-                };
-            }
         }
         match fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(fail("remove", &path)(error)),
@@ -653,14 +764,11 @@ impl Store {
         }
     }
 
-    /// Opens blob `sha256` with GC trash recovery and acquires a shared lock.
+    /// Opens blob `sha256` and acquires a shared lock so concurrent GC never unlinks an open
+    /// `Store::file()` reader.
     pub(super) fn open_blob(&self, sha256: &str) -> Result<File> {
         let path = self.blob(sha256)?;
-        // One a sweep is moving right now still reads, from GC's trash.
-        let opened = File::open(&path)
-            .or_else(|_| File::open(self.trash(sha256)))
-            .or_else(|_| File::open(&path));
-        let file = match opened {
+        let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::Absent(sha256.to_owned()))
@@ -709,53 +817,22 @@ impl Store {
                 .join(format!("{kind}-{}-{n}", std::process::id()));
             // Readable: a partial's commit hashes what it wrote from this file.
             match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((path, file)),
+                Ok(file) => {
+                    self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.insert(path.clone());
+                    return Ok((path, file));
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(fail("create", &path)(error)),
             }
         }
     }
 
-    /// Where a sweep moves an object before it decides (`gc.rs`).
-    fn trash(&self, sha256: &str) -> PathBuf {
-        self.root.join("tmp").join("gc").join(sha256)
+    fn untrack_temp(&self, path: &Path) {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.remove(path);
     }
 
-    /// Opens object `sha256` and makes it young; `None` when it is gone. One a sweep is moving
-    /// right now is taken back from GC's trash. It is held only once, after the touch, its name
-    /// names it again: a sweep that moves it from then on finds it young and puts it back.
-    fn young(&self, sha256: &str) -> Result<Option<File>> {
-        let blob = self.blob(sha256)?;
-        let trash = self.trash(sha256);
-        loop {
-            let file = match touch(&blob)? {
-                Some(file) => file,
-                None => match touch(&trash)? {
-                    Some(file) => match fs::rename(&trash, &blob) {
-                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                            return Err(fail("restore", &blob)(error))
-                        }
-                        _ => file,
-                    },
-                    None => match touch(&blob)? {
-                        Some(file) => file,
-                        None => return Ok(None),
-                    },
-                },
-            };
-            let named = match FileId::at(&blob).map_err(io::Error::from) {
-                Ok(id) => FileId::of(&file).map_err(platform("stat", &blob))? == id,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => return Err(fail("stat", &blob)(error)),
-            };
-            if named {
-                return Ok(Some(file));
-            }
-        }
-    }
-
-    /// Names a finished temp `blob` of `object`, unless a whole copy is there already, which is
-    /// kept young; a damaged one is replaced.
+    /// Names a finished temp `blob` of `object`, unless a whole copy is there already; a damaged
+    /// one is replaced.
     fn install(&self, temp: &Path, blob: &Path, object: &ObjectRef) -> Result<()> {
         if self.reuse(object)? {
             let _ = fs::remove_file(temp);
@@ -782,30 +859,30 @@ impl Store {
     fn commit(&self, path: &Path, bytes: &[u8], flush: bool) -> Result<()> {
         let flush = flush && self.flushes();
         let (temp, mut file) = self.temp("record")?;
-        platform::lock::share(&file).map_err(platform("lock", &temp))?;
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| if flush { file.sync_data() } else { Ok(()) });
-        if let Err(error) = written {
-            let _ = fs::remove_file(&temp);
-            return Err(fail("write", &temp)(error));
-        }
-        let dir = path.parent().expect("a record has a directory");
-        let created = !dir.is_dir();
-        if created {
-            fs::create_dir_all(dir).map_err(fail("create", dir))?;
-        }
-        if let Err(error) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(fail("rename into", path)(error));
-        }
-        if flush {
+        let res = (|| {
+            file.write_all(bytes)
+                .and_then(|()| if flush { file.sync_data() } else { Ok(()) })
+                .map_err(fail("write", &temp))?;
+            drop(file);
+            let dir = path.parent().expect("a record has a directory");
+            let created = !dir.is_dir();
             if created {
-                sync_dir(dir.parent().expect("a record directory has a parent"))?;
+                fs::create_dir_all(dir).map_err(fail("create", dir))?;
             }
-            sync_dir(dir)?;
+            fs::rename(&temp, path).map_err(fail("rename into", path))?;
+            if flush {
+                if created {
+                    sync_dir(dir.parent().expect("a record directory has a parent"))?;
+                }
+                sync_dir(dir)?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        Ok(())
+        self.untrack_temp(&temp);
+        res
     }
 
     fn remove_record(&self, path: &Path) -> Result<bool> {
@@ -819,61 +896,6 @@ impl Store {
         }
         Ok(true)
     }
-}
-
-/// `tmp/partial-<sha256>` for one fetch to write, locked until it closes, and whether it was there
-/// already. None: another fetch has it, or it can't be had. It may have been finished or swept
-/// between the open and the lock, so what is locked must still be what the name names.
-fn partial(path: &Path) -> Option<(File, bool)> {
-    loop {
-        let open = |new| OpenOptions::new().read(true).write(true).create_new(new).open(path);
-        let (file, found) = match open(true) {
-            Ok(file) => (file, false),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match open(false) {
-                Ok(file) => (file, true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            },
-            Err(_) => return None,
-        };
-        if !matches!(platform::lock::try_claim(&file), Ok(true)) {
-            return None;
-        }
-        match (FileId::of(&file), FileId::at(path)) {
-            (Ok(held), Ok(named)) if held == named => return Some((file, found)),
-            (Ok(_), Ok(_)) | (_, Err(_)) => continue,
-            (Err(_), _) => return None,
-        }
-    }
-}
-
-/// Opens and exclusively claims `path` (`tmp/partial-<sha256>.held`), verifying it still names the
-/// same inode. When `fresh`, any stale journal left by a previously unlinked partial is truncated
-/// to zero after the lock and inode check succeed. `Ok(None)`: another holder currently claims it.
-fn open_journal(path: &Path, fresh: bool) -> Result<Option<File>> {
-    for _ in 0..8 {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(fail("open", path))?;
-        if !platform::lock::try_claim(&file).map_err(platform("lock", path))? {
-            return Ok(None);
-        }
-        match (FileId::of(&file), FileId::at(path)) {
-            (Ok(held), Ok(named)) if held == named => {
-                if fresh {
-                    file.set_len(0).map_err(fail("truncate", path))?;
-                }
-                return Ok(Some(file));
-            }
-            (Ok(_), Ok(_)) | (_, Err(_)) => continue,
-            (Err(error), _) => return Err(platform("stat", path)(error)),
-        }
-    }
-    Ok(None)
 }
 
 /// Bytes on their way into the store. Dropped unfinished, it leaves nothing behind.
@@ -983,6 +1005,7 @@ impl Drop for Admission {
     fn drop(&mut self) {
         self.file.take();
         let _ = fs::remove_file(&self.temp);
+        self.store.untrack_temp(&self.temp);
     }
 }
 
@@ -1079,35 +1102,6 @@ impl Partial {
         Ok(Stretch { file, journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None })
     }
 
-    /// Unlinks the `.held` journal while still owning its lock (Unix) or after verifying
-    /// file identity (Windows) so we never delete a concurrent fetcher's freshly created journal.
-    fn remove_journal(&mut self) {
-        let Some(journal) = self.journal.take() else {
-            return;
-        };
-        let jpath = journal_path(&self.temp);
-        match Arc::try_unwrap(journal) {
-            Ok(mutex) => {
-                let file = mutex.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-                unlink_locked(&jpath, file);
-            }
-            Err(arc) => {
-                #[cfg(not(windows))]
-                {
-                    let guard = arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if FileId::of(&guard).ok().zip(FileId::at(&jpath).ok()).is_some_and(|(a, b)| a == b) {
-                        let _ = fs::remove_file(&jpath);
-                    }
-                    drop(guard);
-                }
-                #[cfg(windows)]
-                {
-                    drop(arc);
-                }
-            }
-        }
-    }
-
     /// Hashes what was written and installs it: only the object's digest lets it in.
     pub fn commit(mut self) -> crate::err::Result<()> {
         let mut file = self.file.take().expect("a partial has its file until it commits");
@@ -1129,18 +1123,19 @@ impl Partial {
         let got = match hashed {
             Ok(got) => got,
             Err(error) => {
+                drop(file);
                 if !self.keep {
-                    self.remove_journal();
-                    unlink_locked(&self.temp, file);
+                    self.journal.take();
+                    let _ = fs::remove_file(&self.temp);
                 }
                 return Err(fail("read", &self.temp)(error).refusal());
             }
         };
         if got != self.object {
-            // Wrong bytes are as suspect as what an earlier fetch kept: nothing stays.
-            // Unlink while still holding the locks so a concurrent fetcher's fresh files are safe.
-            self.remove_journal();
-            unlink_locked(&self.temp, file);
+            drop(file);
+            self.journal.take();
+            let _ = fs::remove_file(journal_path(&self.temp));
+            let _ = fs::remove_file(&self.temp);
             let expected = self.object.clone();
             return Err(Error::Mismatch { expected, got: format!("{} ({} bytes)", got.sha256, got.length) }.refusal());
         }
@@ -1158,70 +1153,33 @@ impl Partial {
         let blob = match prep {
             Ok(blob) => blob,
             Err(error) => {
-                self.remove_journal();
-                unlink_locked(&self.temp, file);
+                drop(file);
+                self.journal.take();
+                let _ = fs::remove_file(journal_path(&self.temp));
+                let _ = fs::remove_file(&self.temp);
                 return Err(error.refusal());
             }
         };
-        // Unlink `.held` before releasing `file` / installing so no concurrent fetcher can
-        // observe a renamed `self.temp` beside a stale journal or lose its own fresh journal.
-        self.remove_journal();
-        #[cfg(not(windows))]
-        let installed = {
-            let res = self.store.install(&self.temp, &blob, &got);
-            if res.is_err() {
-                unlink_locked(&self.temp, file);
-            } else {
-                // `install` already renamed `self.temp` into `blobs/` (or removed it on reuse):
-                // never unlink `self.temp` after unlocking.
-                drop(file);
-            }
-            res
-        };
-        #[cfg(windows)]
-        let installed = {
-            let file_id = FileId::of(&file).ok();
-            drop(file);
-            let res = self.store.install(&self.temp, &blob, &got);
-            if res.is_err() && file_id.is_some_and(|id| FileId::at(&self.temp).ok() == Some(id)) {
-                let _ = fs::remove_file(&self.temp);
-            }
-            res
-        };
+        drop(file);
+        self.journal.take();
+        let _ = fs::remove_file(journal_path(&self.temp));
+        let installed = self.store.install(&self.temp, &blob, &got);
+        if installed.is_err() {
+            let _ = fs::remove_file(&self.temp);
+        }
         installed.map_err(Error::refusal)
     }
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        if !self.keep {
-            self.remove_journal();
-            if let Some(file) = self.file.take() {
-                unlink_locked(&self.temp, file);
-            }
+        self.file.take();
+        self.journal.take();
+        if self.keep {
+            self.store.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&self.object.sha256);
         } else {
-            self.file.take();
-            self.journal.take();
-        }
-    }
-}
-
-/// Unlinks `path` only if it still names `file`, while keeping `file` locked on Unix (and
-/// checking `FileId` after closing on Windows where open handles cannot be unlinked).
-fn unlink_locked(path: &Path, file: File) {
-    #[cfg(not(windows))]
-    {
-        if FileId::of(&file).ok().zip(FileId::at(path).ok()).is_some_and(|(a, b)| a == b) {
-            let _ = fs::remove_file(path);
-        }
-        drop(file);
-    }
-    #[cfg(windows)]
-    {
-        let id = FileId::of(&file).ok();
-        drop(file);
-        if id.is_some_and(|held| FileId::at(path).ok() == Some(held)) {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&self.temp);
+            self.store.untrack_temp(&self.temp);
         }
     }
 }
@@ -1314,68 +1272,55 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     durable::sync_dir(dir).map_err(platform("sync directory", dir))
 }
 
+struct InProcessClaim {
+    sha256: String,
+    active: Arc<Mutex<ActiveOps>>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for InProcessClaim {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *held = false;
+        self.gate.1.notify_one();
+        if Arc::strong_count(&self.gate) == 2 {
+            active.claims.remove(&self.sha256);
+        }
+    }
+}
+
 impl Store {
-    /// Claims `object`'s download among everything sharing this store, until the claim drops. None:
-    /// another holds it now. A lock on `tmp/fetching-<sha256>`, which an exit lets go. A claim that can't be made is no
-    /// reason to wait: the worst of one is a second download.
+    /// Claims `object`'s download inside this single-writer process until the returned guard
+    /// drops (zero `tmp/fetching-*` lockfiles on disk). Returns `None` if already claimed.
     pub fn claim(&self, object: &ObjectRef) -> Option<Box<dyn Send + Sync>> {
-        struct Claim(Option<File>, PathBuf);
-        impl Drop for Claim {
-            fn drop(&mut self) {
-                #[cfg(windows)]
-                self.0.take();
-                let _ = fs::remove_file(&self.1);
-                #[cfg(not(windows))]
-                self.0.take();
-            }
+        let gate = {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(active.claims.entry(object.sha256.clone()).or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))))
+        };
+        let mut held = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *held {
+            return None;
         }
-        let path = self.root.join("tmp").join(format!("fetching-{}", object.sha256));
-        for _ in 0..64 {
-            let Ok(file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) else {
-                return Some(Box::new(()));
-            };
-            match platform::lock::try_claim(&file) {
-                Ok(false) => return None,
-                Err(_) => return Some(Box::new(())),
-                Ok(true) => match (FileId::of(&file), FileId::at(&path)) {
-                    (Ok(held), Ok(named)) if held == named => return Some(Box::new(Claim(Some(file), path))),
-                    (Ok(_), Ok(_)) | (_, Err(_)) => continue,
-                    (Err(_), _) => return Some(Box::new(Claim(Some(file), path))),
-                },
-            }
-        }
-        Some(Box::new(()))
+        *held = true;
+        drop(held);
+        Some(Box::new(InProcessClaim { sha256: object.sha256.clone(), active: Arc::clone(&self.active), gate }))
     }
 
-    /// Blocking counterpart to [`Store::claim`]: waits in the kernel on the `fetching-<sha256>`
-    /// file lock until any other process downloading `object` finishes or exits (tfs-311: event,
-    /// not a 250 ms poll).
+    /// Blocking counterpart to [`Store::claim`]: waits on the in-process condition variable until
+    /// any concurrent download of `object` finishes (zero `tmp/fetching-*` lockfiles on disk).
     pub fn claim_blocking(&self, object: &ObjectRef) -> Box<dyn Send + Sync> {
-        struct Claim(Option<File>, PathBuf);
-        impl Drop for Claim {
-            fn drop(&mut self) {
-                #[cfg(windows)]
-                self.0.take();
-                let _ = fs::remove_file(&self.1);
-                #[cfg(not(windows))]
-                self.0.take();
-            }
+        let gate = {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(active.claims.entry(object.sha256.clone()).or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))))
+        };
+        let mut held = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while *held {
+            held = gate.1.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
-        let path = self.root.join("tmp").join(format!("fetching-{}", object.sha256));
-        for _ in 0..64 {
-            let Ok(file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) else {
-                return Box::new(());
-            };
-            if file.lock().is_err() {
-                return Box::new(());
-            }
-            match (FileId::of(&file), FileId::at(&path)) {
-                (Ok(held), Ok(named)) if held == named => return Box::new(Claim(Some(file), path)),
-                (Ok(_), Ok(_)) | (_, Err(_)) => continue,
-                (Err(_), _) => return Box::new(Claim(Some(file), path)),
-            }
-        }
-        Box::new(())
+        *held = true;
+        drop(held);
+        Box::new(InProcessClaim { sha256: object.sha256.clone(), active: Arc::clone(&self.active), gate })
     }
 }
 
@@ -1404,28 +1349,6 @@ fn hash_file(file: &mut File, path: &Path) -> Result<ObjectRef> {
         sha256: hex(&hash.finish()),
         length,
     })
-}
-
-/// Makes an existing file young for GC; `None` when it is absent.
-fn touch(path: &Path) -> Result<Option<File>> {
-    #[cfg(windows)]
-    let opened = {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-        OpenOptions::new()
-            .access_mode(FILE_WRITE_ATTRIBUTES | 0x80000000)
-            .open(path)
-    };
-    #[cfg(not(windows))]
-    let opened = File::open(path);
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(fail("open", path)(error)),
-    };
-    file.set_modified(SystemTime::now())
-        .map_err(fail("touch", path))?;
-    Ok(Some(file))
 }
 
 /// `length` bytes of `file` taken on its disk, its size unchanged. A filesystem that can't is trusted to have room.
@@ -1486,6 +1409,14 @@ fn allocate(_: &File, _: u64) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_store(root: impl Into<PathBuf>) -> (StoreWriter, Store) {
+    let mut writer = StoreWriter::open_exclusive(root).unwrap();
+    writer.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+    let store = writer.store().clone();
+    (writer, store)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -1493,7 +1424,7 @@ mod tests {
     #[test]
     fn stale_held_journal_with_missing_partial_is_truncated() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
         let data = b"fresh-partial-payload-bytes";
         let obj = ObjectRef::of(data);
 
@@ -1522,9 +1453,9 @@ mod tests {
     }
 
     #[test]
-    fn fallback_partial_holds_shared_lock_against_sweep() {
+    fn fallback_partial_is_protected_against_gc_sweep_while_active() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
         let obj = ObjectRef::of(b"concurrent-fallback-partial");
 
         let first = store.partial(&obj).unwrap();
@@ -1532,19 +1463,20 @@ mod tests {
         assert!(!fallback.keep);
         assert!(fallback.temp.exists());
 
-        // An exclusive lock attempt (what `sweep_tmp` uses) must see the fallback file held.
-        let probe = File::open(&fallback.temp).unwrap();
-        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        // Running GC sweep while the fallback partial is live must leave its temp file intact.
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(fallback.temp.exists(), "active fallback partial must survive GC sweep");
 
-        drop(probe);
+        let temp_path = fallback.temp.clone();
         drop(fallback);
+        assert!(!temp_path.exists(), "dropping fallback partial must remove its temp file");
         drop(first);
     }
 
     #[test]
     fn drop_partials_removes_journal_and_data_leaving_active_intact() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
         let idle = ObjectRef::of(b"idle-partial");
         let active = ObjectRef::of(b"active-partial");
 
@@ -1574,7 +1506,7 @@ mod tests {
     #[test]
     fn stretch_batches_journal_writes_and_flushes_on_threshold_and_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
         let payload = vec![0x5au8; (JOURNAL_BATCH as usize) + 4096];
         let obj = ObjectRef::of(&payload);
         let jpath = journal_path(&store.root().join("tmp").join(format!("partial-{}", obj.sha256)));
@@ -1606,27 +1538,17 @@ mod tests {
     }
 
     #[test]
-    fn claim_verifies_inode_after_unlink_and_prevents_simultaneous_holders() {
+    fn in_process_claim_prevents_simultaneous_holders_with_zero_lockfiles() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
         let obj = ObjectRef::of(b"claimed-object");
         let lock_path = store.root().join("tmp").join(format!("fetching-{}", obj.sha256));
 
-        // Hold an exclusive lock on an already-unlinked inode at the claim path.
-        let stale = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
-        assert!(platform::lock::try_claim(&stale).unwrap());
-        let stale_id = FileId::of(&stale).unwrap();
-        fs::remove_file(&lock_path).unwrap();
-
-        // `Store::claim` creates and verifies a fresh inode; a second concurrent claim is refused.
-        let c1 = store.claim(&obj).expect("first claim succeeds on new inode");
-        let live_id = FileId::at(&lock_path).unwrap();
-        assert_ne!(stale_id, live_id);
-        assert!(store.claim(&obj).is_none(), "second claim must be rejected while first holds live inode");
+        let c1 = store.claim(&obj).expect("first claim succeeds");
+        assert!(!lock_path.exists(), "single-writer claim must never create tmp/fetching-* lockfiles");
+        assert!(store.claim(&obj).is_none(), "second claim must be rejected while first holds");
         drop(c1);
-        drop(stale);
 
-        // Concurrent threads hammering `Store::claim` must never hold simultaneous claims.
         let active = Arc::new(AtomicUsize::new(0));
         let max_seen = Arc::new(AtomicUsize::new(0));
         std::thread::scope(|s| {
@@ -1645,28 +1567,14 @@ mod tests {
             }
         });
         assert_eq!(max_seen.load(Ordering::Acquire), 1, "at most one claim may be held at once");
+        assert!(!lock_path.exists());
     }
 
     #[test]
-    fn partial_commit_and_unlink_locked_never_delete_replaced_inode() {
+    fn partial_commit_cleans_up_journal_on_success_and_mismatch() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
 
-        // 1. Verify `unlink_locked` never unlinks a path that now points to a different inode.
-        let target = store.root().join("tmp").join("race-target");
-        let old_file = OpenOptions::new().read(true).write(true).create_new(true).open(&target).unwrap();
-        let renamed = store.root().join("tmp").join("race-moved");
-        fs::rename(&target, &renamed).unwrap();
-        fs::write(&target, b"fresh-concurrent-fetcher").unwrap();
-        unlink_locked(&target, old_file);
-        assert_eq!(
-            fs::read(&target).unwrap(),
-            b"fresh-concurrent-fetcher",
-            "unlink_locked must never unlink a replacement inode created by another fetcher"
-        );
-        let _ = fs::remove_file(&renamed);
-
-        // 2. Successful commit removes `.held` under lock and moves `partial-<sha>` to `blobs/`.
         let good = b"verified-partial-bytes";
         let obj = ObjectRef::of(good);
         let p = store.partial(&obj).unwrap();
@@ -1680,7 +1588,6 @@ mod tests {
         assert!(!jpath.exists());
         assert_eq!(store.read(&obj).unwrap(), good);
 
-        // 3. Mismatched commit cleans up both `partial-<sha>` and `.held` while still holding locks.
         let bad_obj = ObjectRef::of(b"expected-different-bytes");
         let p_bad = store.partial(&bad_obj).unwrap();
         let bad_path = store.root().join("tmp").join(format!("partial-{}", bad_obj.sha256));
@@ -1696,8 +1603,7 @@ mod tests {
     #[test]
     fn admission_write_after_sync_data_clears_synced_flag_before_finish() {
         let dir = tempfile::tempdir().unwrap();
-        // This test exercises fdatasync, even on an ephemeral build worker.
-        let mut store = Store::open(dir.path()).unwrap();
+        let (_w, mut store) = test_store(dir.path());
         store.durability = Durability::Durable;
         let mut admit = store.admit(None).unwrap();
         assert!(!admit.synced);
@@ -1706,8 +1612,6 @@ mod tests {
         admit.sync_data().unwrap();
         assert!(admit.synced, "sync_data must mark admission synced when store flushes");
 
-        // Zero-length write keeps synced state intact; non-empty write invalidates it so `finish`
-        // performs a fresh `fdatasync` for the trailing bytes.
         assert_eq!(admit.write(&[]).unwrap(), 0);
         assert!(admit.synced);
         admit.write_all(b"second-half").unwrap();
@@ -1722,11 +1626,10 @@ mod tests {
     }
 
     #[test]
-    fn reuse_wrong_length_preserves_valid_blob_and_corrupt_respects_leases_and_retain_fence() {
+    fn reuse_wrong_length_preserves_valid_blob_and_corrupt_respects_leases_and_gc_guard() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = test_store(dir.path());
 
-        // 1. Valid blob on disk + wrong ObjectRef.length -> returns Mismatch and NEVER unlinks.
         let payload = b"valid-leased-blob-payload";
         let valid = store.put_bytes(payload).unwrap();
         let wrong_len = ObjectRef {
@@ -1741,7 +1644,6 @@ mod tests {
         assert!(store.holds(&valid), "valid blob must remain intact on disk");
         assert_eq!(store.read(&valid).unwrap(), payload);
 
-        // 2. Genuinely corrupt blob on disk while held -> returns Ok(false) and does NOT unlink.
         let expected_bytes = b"corrupt-on-disk-blob-expected";
         let expected_ref = ObjectRef::of(expected_bytes);
         let corrupt_path = store.path(&expected_ref).unwrap();
@@ -1752,15 +1654,12 @@ mod tests {
         assert!(corrupt_path.exists(), "held blob must not be unlinked by reuse()");
         drop(hold);
 
-        // 3. Genuinely corrupt blob under an active shared fence (as in Store::retain) ->
-        // returns Ok(false) cleanly without failing with STORE_BUSY.
         {
-            let _fence = retention::acquire(&store).unwrap();
+            let _gc = store.gc_read();
             assert!(!store.reuse(&expected_ref).unwrap());
             assert!(corrupt_path.exists());
         }
 
-        // 4. Once unheld and uncontended, reuse() removes the genuinely corrupt blob.
         assert!(!store.reuse(&expected_ref).unwrap());
         assert!(!corrupt_path.exists());
     }

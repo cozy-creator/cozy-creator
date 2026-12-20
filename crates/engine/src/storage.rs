@@ -36,6 +36,7 @@ pub(crate) fn open_writer(root: &Path, zero_trace: bool, over: Option<&str>) -> 
 /// Opens (or creates) the machine store at `root`; one in an older format is refused.
 /// It holds this machine's runs' inputs and outputs with its models: its owner's alone to read.
 pub(crate) fn open(root: &Path) -> io::Result<Arc<Store>> {
+    #[allow(deprecated)]
     let store = Store::open(root).map_err(io_error)?;
     if let Err(error) = platform::durable::set_mode(store.root(), 0o700) {
         tracing::warn!("{} stays readable by other users: {error}", store.root().display());
@@ -73,24 +74,6 @@ pub(crate) fn normalize_rental_store_format(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Locks an engine that can't exit (cl-977) may still hold, which this one would otherwise wait on for good: the store's GC fence
-/// and each environment install's turn. A held one is replaced by a fresh file, as though that Engine had crashed mid-way, which
-/// what those locks guard already survives.
-pub(crate) fn take_over_locks(store: &Path, generations: &Path) {
-    let installs = std::fs::read_dir(generations.join(".locks")).into_iter().flatten().flatten().map(|entry| entry.path());
-    for path in std::iter::once(store.join("holds").join("gc.lock")).chain(installs) {
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { continue };
-        if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-            continue;
-        }
-        let fresh = path.with_extension("fresh");
-        match std::fs::File::create(&fresh).and_then(|_| std::fs::rename(&fresh, &path)) {
-            Ok(()) => tracing::warn!("{} was held by the engine before this one: taken over", path.display()),
-            Err(error) => tracing::warn!("{} is held by the engine before this one, and isn't taken over: {error}", path.display()),
-        }
-    }
 }
 
 /// Collect CAS digests for `selections` (`(manifest_or_tree, components)`) for a `StoreWriter` lease.

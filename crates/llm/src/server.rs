@@ -26,7 +26,9 @@ use platform::process::{Birth, Exact};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tensorfs::sha256::hex_digest;
-use tensorfs::store::{component_weights_fingerprint, Checkpoint, ObjectFetcher, Store};
+use tensorfs::store::{component_weights_fingerprint, Checkpoint, ObjectFetcher, ReadOnlyStore};
+#[cfg(test)]
+use tensorfs::store::Store;
 
 use crate::allocator::{
     default_llm_pinned_host_budget_bytes, host_admission_allows_pageable_ple,
@@ -56,9 +58,10 @@ use crate::gguf_cache::{
     gguf_cache_key, is_ephemeral_cache_root, lookup_cached_gguf, prune_gguf_cache,
     GgufCacheConfig, GgufWriteThroughSession, GGUF_CACHE_DIR,
 };
+#[cfg(test)]
+use crate::loader::open_checkpoint_by_id;
 use crate::loader::{
-    open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights,
-    PinnedModelWeightsBuilder,
+    GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights, PinnedModelWeightsBuilder,
 };
 use crate::lora::LoraOverlay;
 use crate::mmproj::{
@@ -4694,7 +4697,7 @@ impl OpenedBinding {
         } else {
             PathBuf::from(&binding.store)
         };
-        let store = Store::open(&store_path).map_err(|err| {
+        let store = ReadOnlyStore::open(&store_path).map_err(|err| {
             refusal(
                 "load",
                 "store_open_failed",
@@ -4778,7 +4781,7 @@ fn describe_binding_label(binding: &executor_api::Binding) -> String {
 }
 
 fn open_binding_checkpoint(
-    store: &Store,
+    store: &ReadOnlyStore,
     binding: &executor_api::Binding,
 ) -> Result<Checkpoint, String> {
     if let Some(view) = &binding.view {
@@ -4799,7 +4802,21 @@ fn open_binding_checkpoint(
             .map_err(|e| format!("open memory view: {e}"));
     }
 
-    open_checkpoint_by_id(store, &binding.snapshot)
+    let hex = binding.snapshot.strip_prefix("sha256:").unwrap_or(&binding.snapshot);
+    if !tensorfs::format::is_digest(hex) {
+        return Err(format!(
+            "checkpoint id `{}` is not a 64-hex sha256 digest",
+            binding.snapshot
+        ));
+    }
+    store.checkpoint_by_digest(hex).map_err(|e| match e {
+        tensorfs::store::Error::Absent(sha) => format!(
+            "checkpoint `{}` is not downloaded locally \
+             (TensorFS object {sha} is absent — check that this model was fetched)",
+            binding.snapshot
+        ),
+        other => format!("open checkpoint `{}`: {other}", binding.snapshot),
+    })
 }
 
 fn mark_cancelled(registry: &Mutex<HashMap<String, Arc<AtomicBool>>>, request_id: &str) {

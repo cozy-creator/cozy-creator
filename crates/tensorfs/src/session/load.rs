@@ -358,7 +358,6 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
     use crate::Config;
     use std::path::Path;
 
@@ -385,7 +384,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (header, weights, tokenizer) = crate::store::file::tests::fixture();
         let root = dir.path().join("origin");
-        let origin = Store::open(&root).unwrap();
+        let (_origin_w, origin) = crate::store::test_store(&root);
         origin.put_bytes(&weights).unwrap();
         origin.put_bytes(&tokenizer).unwrap();
         let name = dir.path().join("model.cozytensors");
@@ -444,23 +443,30 @@ mod tests {
             f.tokenizer
         );
         assert!(!f.client.store.holds(&ObjectRef::of(&f.weights)));
-        let live_holds = || -> usize {
-            std::fs::read_dir(f.client.store.root().join("holds"))
-                .unwrap()
-                .flatten()
-                .filter(|e| e.file_name().to_str() != Some("gc.lock"))
-                .count()
-        };
+        assert!(
+            !f.client.store.root().join("holds").exists(),
+            "single-writer store must never create holds/ directory"
+        );
+        let pid = std::process::id();
         assert!(
             f.client
                 .store
                 .holders_except(None, false)
                 .unwrap()
-                .contains_key(&ObjectRef::of(&f.tokenizer).sha256)
+                .get(&ObjectRef::of(&f.tokenizer).sha256)
+                .is_some_and(|pids| pids.contains(&pid)),
+            "Ready must hold a live in-process Hold"
         );
-        assert!(live_holds() >= 1, "Ready must hold a live store Hold");
         drop(ready);
-        assert_eq!(live_holds(), 0, "dropping Ready must release its store Hold");
+        assert!(
+            !f.client
+                .store
+                .holders_except(None, false)
+                .unwrap()
+                .get(&ObjectRef::of(&f.tokenizer).sha256)
+                .is_some_and(|pids| pids.contains(&pid)),
+            "dropping Ready must release its in-process Hold"
+        );
         let LoadOutcome::Missing { objects, .. } =
             f.client.load(all, LoadPolicy::Offline).await.unwrap()
         else {
@@ -481,7 +487,7 @@ mod tests {
         let f = fixture();
         // The origin holds both objects. Only one of them is on the mirror.
         let mirror_dir = f._dir.path().join("mirror");
-        let mirror = Store::open(&mirror_dir).unwrap();
+        let (_mirror_w, mirror) = crate::store::test_store(&mirror_dir);
         mirror.put_bytes(&f.tokenizer).unwrap();
         let client = Client::new(Config {
             cache_dir: f._dir.path().join("offline-cache"),
@@ -733,7 +739,7 @@ mod tests {
         let weights_ref = ObjectRef::of(&weights);
 
         let seed_cache = |cache_dir: &Path| {
-            let store = Store::open(cache_dir).unwrap();
+            let (_w, store) = crate::store::test_store(cache_dir);
             let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             store.put_bytes(&tokenizer).unwrap();
             let tree_doc =

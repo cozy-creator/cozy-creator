@@ -1,29 +1,19 @@
-//! Refs record models: each model's releases and checkpoints this store holds. Each is one JSON file, changed under its directory's lock and replaced by a
-//! temp and a rename: a reader sees the old record or the new.
-//!
-//! The lock is `flock` on an `O_CLOEXEC` descriptor: held by its open file description, waited
-//! for, never inspected. A child forked meanwhile holds it only until it execs. A short shared
-//! acquisition fence also spans root publication so GC cannot delete bytes between reading
-//! metadata and naming them.
+//! Refs record models: each model's releases and checkpoints this store holds. Each is one JSON
+//! file replaced atomically by temp + rename under the single-writer process's in-process
+//! serialization (`gc_lock` + `refs_lock`): a reader sees either the old record or the new.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
-use platform::lock;
-
-use super::{fail, invalid, platform, Error, Result, Store};
+use super::{fail, invalid, Error, Result, Store};
 use crate::format::{Model, ObjectRef};
 
 impl Store {
-    pub(super) fn lock(&self, dir: &str) -> Result<lock::DirLock> {
-        let path = self.root.join(dir);
-        lock::dir(&path).map_err(platform("lock", path))
-    }
-
-    /// Makes every object the new `roots` reach young, so a record never names what GC could take: each root and what it
-    /// reaches. A root must be here; what it reaches need not be (a pull may take some components only). A durable store flushed
-    /// each as it landed; an ephemeral one flushes nothing (`Durability`).
+    /// Checks every object the new `roots` reach is present and intact. A root must be here; what
+    /// it reaches need not be (a pull may take some components only). A durable store flushed each
+    /// as it landed; an ephemeral one flushes nothing (`Durability`).
     fn retain<'a>(&self, roots: impl IntoIterator<Item = &'a ObjectRef>) -> Result<Vec<(String, Vec<ObjectRef>)>> {
         let mut reached = Vec::new();
         for root in roots {
@@ -86,8 +76,8 @@ impl Store {
         change: impl FnOnce(Option<Model>) -> Option<Model>,
     ) -> Result<Option<Model>> {
         let path = self.ref_path(name)?;
-        let _acquisition = super::retention::acquire(self)?;
-        let _lock = self.lock("refs")?;
+        let _gc = self.gc_read();
+        let _refs = self.refs_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let old = Self::canonical_ref(&path, name)?;
         let checkpoints = |model: &Option<Model>| -> Vec<ObjectRef> {
             model.iter().flat_map(Model::roots).cloned().collect()
@@ -108,7 +98,7 @@ impl Store {
         let reached = self.retain(after.iter().filter(|commit| !before.contains(commit)))?;
         self.commit(&path, &bytes, true)?;
         for (root, closure) in &reached {
-            self.used(root, closure)?;
+            self.used_locked(root, closure)?;
         }
         Ok(Some(new))
     }
@@ -138,7 +128,7 @@ impl Store {
         if legacy.is_empty() {
             return Ok(());
         }
-        let _lock = self.lock("refs")?;
+        let _refs = self.refs_lock.lock().unwrap_or_else(PoisonError::into_inner);
         for path in legacy {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
@@ -178,7 +168,11 @@ impl Store {
     /// skips individual ref files or org directories that cannot be read or decoded instead of
     /// failing the entire listing. Never use for GC root protection; use [`Store::refs`] there.
     pub fn refs_best_effort(&self) -> Result<Vec<Model>> {
-        let dir = self.root.join("refs");
+        Self::refs_best_effort_in(&self.root)
+    }
+
+    pub(super) fn refs_best_effort_in(root: &Path) -> Result<Vec<Model>> {
+        let dir = root.join("refs");
         let mut repos = Vec::new();
         for org in fs::read_dir(&dir).map_err(fail("list", &dir))? {
             let org = match org {
@@ -245,7 +239,7 @@ mod model_compatibility_tests {
     #[test]
     fn fresh_model_writes_model_v1_only_and_store_converts_legacy_repo_on_open() {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(dir.path()).unwrap();
+        let (writer, store) = crate::store::test_store(dir.path());
         let (header, weights, tokenizer) = crate::store::file::tests::fixture();
         store.put_bytes(&weights).unwrap();
         store.put_bytes(&tokenizer).unwrap();
@@ -265,6 +259,7 @@ mod model_compatibility_tests {
         assert_eq!(wire["releases"][0]["visibility"], "public");
         assert_eq!(wire["checkpoints"].as_array().unwrap().len(), 1);
         drop(store);
+        drop(writer);
 
         let legacy_path = dir.path().join("refs/fixture/legacy.json");
         std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
@@ -279,7 +274,7 @@ mod model_compatibility_tests {
         assert!(Model::from_json(&legacy_bytes).is_err());
         std::fs::write(&legacy_path, &legacy_bytes).unwrap();
 
-        let reopened = crate::store::Store::open(dir.path()).unwrap();
+        let (_reopened_w, reopened) = crate::store::test_store(dir.path());
         let converted_raw = std::fs::read(&legacy_path).unwrap();
         let converted: serde_json::Value = serde_json::from_slice(&converted_raw).unwrap();
         assert_eq!(converted["format"], "cozytensors.model/1");
@@ -295,7 +290,7 @@ mod model_compatibility_tests {
     #[test]
     fn modern_model_rewrites_preserve_private_history_and_deleted_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(dir.path()).unwrap();
+        let (_writer, store) = crate::store::test_store(dir.path());
         let (mut header, weights, tokenizer) = crate::store::file::tests::fixture();
         store.put_bytes(&weights).unwrap();
         store.put_bytes(&tokenizer).unwrap();

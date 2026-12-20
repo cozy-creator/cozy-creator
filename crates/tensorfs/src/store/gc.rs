@@ -1,21 +1,15 @@
-//! GC: mark what the roots and the uses keep (`retention.rs`), then sweep unmarked objects and
-//! snapshot folders older than the grace. A collection may first drop lanes: those past a TTL, or
-//! least recently used first when they free enough bytes; what only a dropped lane kept goes in
-//! that collection. A lane is one checkpoint's uses, named by its header and by each commit or
-//! snapshot that keeps it, dropped whole: a model is never listed without its bytes, nor its bytes
-//! kept unlisted. Each drop and each sweep that frees bytes is logged, and a sweep that removed
-//! an object stamps `uses/.evicted` (`Store::evicted_at`).
-//!
-//! A swept object is first renamed into `tmp/gc/`, then deleted only if it is still old: a put
-//! or reuse that raced the sweep made it young, and it goes back. A GC killed in between leaves
-//! it there, and the next GC puts it back before deciding again.
+//! Single-writer GC (`tfs-315`, `tfs-316`): mark what live roots (in-process holds, durable
+//! [`super::StoreWriter`] leases, file roots, `local/` refs) and kept uses reference, then unlink
+//! unmarked objects and snapshot folders directly — no `GRACE` delay or `tmp/gc/` deferred unlink
+//! dance. A collection may first drop lanes least recently used first when they free enough bytes;
+//! a lane is one checkpoint's uses dropped whole. Each drop and sweep that frees bytes is logged,
+//! and any removal stamps `uses/.evicted` (`Store::evicted_at`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::sync::PoisonError;
 use std::time::{Duration, SystemTime};
-
-use platform::durable::FileId;
 
 use super::retention::{list, Use};
 use super::{fail, invalid, is_digest, same_family, Result, Store};
@@ -144,10 +138,7 @@ impl Store {
             return Err(invalid(self.root(), "local removal requires a cache store"));
         }
         self.ensure_not_reconciling()?;
-        let _fence = super::retention::exclusive(self)?;
-        let mut collections = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _refs = self.lock("refs")?;
-        self.restore_trash()?;
+        let mut collections = self.gc_write();
         let Some(model) = self.get_ref(name)? else { return Ok(RemovedModel::default()) };
         let mut candidates = BTreeSet::new();
         let mut own_uses = BTreeSet::new();
@@ -184,7 +175,6 @@ impl Store {
             self.remove_record(&self.root.join("uses").join(name))?;
         }
         let mut removed = RemovedModel { removed: true, ..Default::default() };
-        let before = SystemTime::now();
         for object in candidates {
             let path = self.path(&object)?;
             let length = match fs::symlink_metadata(&path) {
@@ -193,7 +183,7 @@ impl Store {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(fail("stat", &path)(error)),
             };
-            let discarded = if keep.contains(&object.sha256) { None } else { self.discard(&object.sha256, before)? };
+            let discarded = if keep.contains(&object.sha256) { None } else { self.discard(&object.sha256)? };
             match discarded {
                 Some(bytes) => removed.cache_bytes_removed += bytes,
                 None => removed.retained_bytes += length,
@@ -224,14 +214,7 @@ impl Store {
             ));
         }
         self.ensure_not_reconciling()?;
-        let _fence = super::retention::exclusive(self)?;
-        let mut collections = self
-            .collections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _refs = self.lock("refs")?;
-        let _uses = self.lock("uses")?;
-        self.restore_trash()?;
+        let mut collections = self.gc_write();
         let candidates = objects
             .iter()
             .map(|object| object.sha256.clone())
@@ -270,7 +253,6 @@ impl Store {
                 keep.extend(used.digests);
             }
         }
-        let before = SystemTime::now();
         for object in objects {
             if keep.contains(&object.sha256) {
                 retired.retained.push(object.clone());
@@ -288,13 +270,13 @@ impl Store {
                 }
                 Err(error) => return Err(fail("stat", &path)(error)),
             }
-            match self.discard(&object.sha256, before)? {
+            match self.discard(&object.sha256)? {
                 Some(_) => retired.removed.push(object.clone()),
                 None => retired.retained.push(object.clone()),
             }
         }
         for manifest in manifests.into_iter().filter(|manifest| !keep.contains(manifest)) {
-            match self.discard(&manifest, before)? {
+            match self.discard(&manifest)? {
                 Some(length) => retired.removed.push(ObjectRef { sha256: manifest, length }),
                 // A reader still has it: kept, said, for the caller to retire again.
                 None => if let Ok(metadata) = fs::metadata(self.blob(&manifest)?) {
@@ -444,37 +426,26 @@ impl Store {
 
     fn collect(&self, need: u64, older_than: Duration, guessed_only: bool) -> Result<Collected> {
         self.ensure_not_reconciling()?;
-        let now = SystemTime::now();
-        let cutoff = now.checked_sub(self.grace).unwrap_or(SystemTime::UNIX_EPOCH);
-        self.restore_trash()?;
         let mut marked = self.roots()?;
         marked.extend(self.leased_digests());
         let mut uses = self.uses(&marked, true)?;
         let objects = self.objects()?;
-        let (dropped, evicted, lanes) =
-            self.drop_uses(&mut uses, &marked, &objects, need, older_than, cutoff, guessed_only)?;
+        let (dropped, lanes) =
+            self.drop_uses(&mut uses, &marked, &objects, need, older_than, guessed_only)?;
         for kept in uses {
             marked.extend(kept.digests);
             marked.insert(kept.name);
         }
-        // Unreferenced objects past the grace, and what the dropped lanes alone kept, now: what
-        // the grace protects is an object not yet named, never one a dropped lane named.
         let mut collected = Collected { uses: dropped.into_iter().collect(), evicted: lanes, ..Collected::default() };
-        for (sha256, (_, modified)) in objects.iter().filter(|(sha, _)| !marked.contains(*sha)) {
-            let since = if evicted.contains(sha256) { now } else { cutoff };
-            if *modified >= since {
-                continue;
-            }
-            if let Some(length) = self.discard(sha256, since)? {
+        for sha256 in objects.keys().filter(|sha| !marked.contains(*sha)) {
+            if let Some(length) = self.discard(sha256)? {
                 collected.objects += 1;
                 collected.bytes += length;
             }
         }
         for folder in list(&self.root.join("snapshots"))? {
             let name = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            let old = fs::symlink_metadata(&folder)
-                .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|m| m < cutoff));
-            if (old || collected.uses.iter().any(|u| u == name)) && is_digest(name) && !marked.contains(name) {
+            if is_digest(name) && !marked.contains(name) {
                 match fs::remove_dir_all(&folder) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => {
                         return Err(fail("remove", &folder)(e))
@@ -483,9 +454,7 @@ impl Store {
                 }
             }
         }
-        self.sweep_tmp(cutoff)?;
-        // The trash exists only during a collection (it holds what a killed one left).
-        let _ = fs::remove_dir(self.root.join("tmp").join("gc"));
+        self.sweep_tmp()?;
         if collected.objects > 0 {
             self.stamp_eviction()?;
         }
@@ -500,12 +469,11 @@ impl Store {
         Ok(collected)
     }
 
-    /// Removes the lanes `need` asks for from the store and from `uses`, each logged: their
-    /// names, and the objects only they kept, which go now. The least recently used unused for
-    /// `older_than` go first, and only when, with the unreferenced objects past the grace, they
-    /// free `need` (`u64::MAX`: every one). A lane a root holds any of stays. What only a guess brought
-    /// (`Store::guess`) goes before any a call read; `guessed_only`: those alone, as far as `need` asks.
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    /// Removes the lanes `need` asks for from the store and from `uses`, each logged. Least
+    /// recently used unused for `older_than` go first, and only when, with unreferenced objects,
+    /// they free `need` (`u64::MAX`: every one). A lane a root holds any of stays. What only a
+    /// guess brought (`Store::guess`) goes before any a call read; `guessed_only`: those alone.
+    #[allow(clippy::type_complexity)]
     fn drop_uses(
         &self,
         uses: &mut Vec<Use>,
@@ -513,10 +481,9 @@ impl Store {
         objects: &HashMap<String, (u64, SystemTime)>,
         need: u64,
         older_than: Duration,
-        cutoff: SystemTime,
         guessed_only: bool,
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>, Vec<Evicted>)> {
-        let none = (BTreeSet::new(), BTreeSet::new(), vec![]);
+    ) -> Result<(BTreeSet<String>, Vec<Evicted>)> {
+        let none = (BTreeSet::new(), vec![]);
         let Some(since) = SystemTime::now().checked_sub(older_than).filter(|_| need > 0) else {
             return Ok(none);
         };
@@ -526,10 +493,9 @@ impl Store {
         lanes.sort_by_key(|lane| !is_guess(lane));
         let mut count = keepers(&lanes);
         let length = |sha: &str| objects.get(sha).map_or(0, |(length, _)| *length);
-        let old = |sha: &str| objects.get(sha).is_some_and(|(_, modified)| *modified < cutoff);
-        let orphan = |sha: &&String| !count.contains_key(sha.as_str()) && !roots.contains(*sha) && old(sha);
+        let orphan = |sha: &&String| !count.contains_key(sha.as_str()) && !roots.contains(*sha);
         let mut free: u64 = objects.keys().filter(orphan).map(|sha| length(sha)).sum();
-        let (mut plan, mut evicted) = (vec![], BTreeSet::new());
+        let mut plan = vec![];
         // A lane a root holds is in use (a running or queued call's): what it shares with one that
         // is held stays either way, as everything a root holds does.
         let in_use: Vec<bool> = lanes.iter().map(|l| {
@@ -548,7 +514,6 @@ impl Store {
                 *n -= 1;
                 if *n == 0 && !roots.contains(*digest) && length(digest) > 0 {
                     bytes += length(digest);
-                    evicted.insert(digest.to_string());
                 }
             }
             free = free.saturating_add(bytes);
@@ -575,7 +540,7 @@ impl Store {
         }
         let dropped: BTreeSet<String> = plan.iter().flat_map(|(lane, _)| lane.uses.iter().map(|u| u.name.clone())).collect();
         uses.retain(|u| !dropped.contains(&u.name));
-        Ok((dropped, evicted, dropped_lanes))
+        Ok((dropped, dropped_lanes))
     }
 
     /// Each model lane the refs name, `org/name@release lane`, by its commit's digest and its
@@ -594,204 +559,99 @@ impl Store {
         names
     }
 
-    /// Deletes `sha256` unless it became young since it was listed; its length when deleted.
-    fn discard(&self, sha256: &str, cutoff: SystemTime) -> Result<Option<u64>> {
+    /// Directly unlinks `sha256` unless an open `Store::file()` reader still holds its shared lock.
+    fn discard(&self, sha256: &str) -> Result<Option<u64>> {
         let blob = self.blob(sha256)?;
-        // A reader's shared lock keeps it; holding this one keeps readers out until decided.
-        let Some(_held) = exclusive(&blob)? else {
-            return Ok(None);
+        let file = match File::open(&blob) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(fail("open collection candidate", &blob)(error)),
         };
-        let trash = self.trash(sha256);
-        // Windows refuses to move a file someone holds open; it is collected another time.
-        if fs::rename(&blob, &trash).is_err() {
-            return Ok(None);
-        }
-        // From here a put or reuse may take it back (`young`): gone from the trash is kept.
-        let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
-        let metadata = match fs::metadata(&trash) {
-            Ok(metadata) => metadata,
-            Err(error) if gone(&error) => return Ok(None),
-            Err(error) => return Err(fail("stat", &trash)(error)),
-        };
-        if metadata.modified().map_err(fail("stat", &trash))? >= cutoff {
-            return match fs::rename(&trash, &blob) {
-                Err(error) if !gone(&error) => Err(fail("restore", &blob)(error)),
-                _ => Ok(None),
-            };
-        }
-        match fs::remove_file(&trash) {
-            Ok(()) => Ok(Some(metadata.len())),
-            Err(error) if gone(&error) => Ok(None),
-            Err(error) => Err(fail("remove", &trash)(error)),
-        }
-    }
-
-    /// Puts back what a GC killed mid-sweep left in `tmp/gc/`.
-    fn restore_trash(&self) -> Result<()> {
-        let trash = self.root.join("tmp").join("gc");
-        fs::create_dir_all(&trash).map_err(fail("create", &trash))?;
-        for entry in list(&trash)? {
-            let Some(blob) = entry
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|sha| self.blob(sha).ok())
-            else {
-                continue;
-            };
-            let shard = blob.parent().expect("a blob has a shard");
-            fs::create_dir_all(shard).map_err(fail("create", shard))?;
-            match fs::rename(&entry, &blob) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(fail("restore", &blob)(error)),
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(fail("lock collection candidate", &blob)(error))
             }
         }
-        Ok(())
+        let length = file.metadata().map_err(fail("stat", &blob))?.len();
+        #[cfg(windows)]
+        drop(file);
+        let removed = match fs::remove_file(&blob) {
+            Ok(()) => Ok(Some(length)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(fail("remove", &blob)(error)),
+        };
+        #[cfg(not(windows))]
+        drop(file);
+        removed
     }
 
-    /// Removes what fetches that ended unfinished kept, those running aside. Their ranges hold no
-    /// lock: a fetch that finds one gone asks for it again. Unlinks each `.held` journal before
-    /// its corresponding `partial-<sha256>` data file so a fresh partial never sees a stale journal.
+    /// Removes inactive cut fetches' partials (`partial-*` and `.held` journals) under disk
+    /// pressure; active partials owned by this single writer stay intact.
     pub(super) fn drop_partials(&self) -> Result<()> {
         self.ensure_not_reconciling()?;
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
         let mut journals = Vec::new();
         let mut data = Vec::new();
         for entry in list(&self.root.join("tmp"))? {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("partial-") {
-                continue;
-            }
-            if name.ends_with(".held") {
-                journals.push(entry);
-            } else {
-                data.push(entry);
-            }
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(rest) = name.strip_prefix("partial-") else { continue };
+            let sha = rest.strip_suffix(".held").unwrap_or(rest);
+            if active.contains(sha) { continue; }
+            if rest.ends_with(".held") { journals.push(entry); } else { data.push(entry); }
         }
         for entry in data {
-            let Claim::Held(held) = try_exclusive(&entry)? else {
-                continue;
-            };
-            let journal = super::journal_path(&entry);
-            match try_exclusive(&journal)? {
-                Claim::Busy => continue,
-                Claim::Held(held_journal) => remove_locked(&journal, held_journal),
-                Claim::Missing => {}
-            }
-            remove_locked(&entry, held);
+            let _ = fs::remove_file(super::journal_path(&entry));
+            let _ = fs::remove_file(&entry);
         }
         for journal in journals {
-            let has_data = journal
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".held"))
-                .is_some_and(|stem| journal.with_file_name(stem).exists());
-            if has_data {
-                continue;
-            }
-            if let Claim::Held(held_journal) = try_exclusive(&journal)? {
-                remove_locked(&journal, held_journal);
-            }
+            let _ = fs::remove_file(&journal);
         }
         Ok(())
     }
 
     pub(super) fn sweep_orphan_tmp(&self, live_partials: &BTreeSet<String>) -> Result<(usize, usize)> {
         self.ensure_not_reconciling()?;
+        let (active_partials, active_temps) = {
+            let a = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            (a.partials.clone(), a.temps.clone())
+        };
         let (mut swept_partials, mut swept_staging) = (0, 0);
         for entry in list(&self.root.join("tmp"))? {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             if let Some(rest) = name.strip_prefix("partial-") {
                 let sha = rest.strip_suffix(".held").unwrap_or(rest);
-                if live_partials.contains(sha) || rest.ends_with(".held") { continue; }
-                let Claim::Held(held) = try_exclusive(&entry)? else { continue };
-                let jpath = super::journal_path(&entry);
-                match try_exclusive(&jpath)? { Claim::Busy => continue, Claim::Held(hj) => remove_locked(&jpath, hj), Claim::Missing => {} }
-                remove_locked(&entry, held);
-                swept_partials += 1;
+                if live_partials.contains(sha) || active_partials.contains(sha) || rest.ends_with(".held") { continue; }
+                let _ = fs::remove_file(super::journal_path(&entry));
+                if fs::remove_file(&entry).is_ok() { swept_partials += 1; }
             } else if (name.starts_with("put-") || name.starts_with("record-"))
+                && !active_temps.contains(&entry)
                 && fs::symlink_metadata(&entry).is_ok_and(|m| m.is_file())
             {
-                if let Claim::Held(held) = try_exclusive(&entry)? {
-                    remove_locked(&entry, held);
-                    swept_staging += 1;
-                }
+                if fs::remove_file(&entry).is_ok() { swept_staging += 1; }
             }
         }
         Ok((swept_partials, swept_staging))
     }
 
-    /// Removes the temps of puts and commits that died before the grace. Cut fetches' partials
-    /// (`partial-*` and `.held` journals) are kept across restarts/sleep and dropped only under
-    /// disk pressure via [`Store::drop_partials`] (tfs-311). Directories under `tmp/` belong to
-    /// the layers that made them.
-    fn sweep_tmp(&self, cutoff: SystemTime) -> Result<()> {
+    /// Removes abandoned `put-*` / `record-*` temp files not owned by an active in-process op.
+    /// Cut fetches' partials (`partial-*` and `.held` journals) survive until [`Store::drop_partials`]
+    /// runs under disk pressure (tfs-311).
+    fn sweep_tmp(&self) -> Result<()> {
+        let active_temps = self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.clone();
         for entry in list(&self.root.join("tmp"))? {
             if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-")) {
                 continue;
             }
-            let Ok(metadata) = fs::symlink_metadata(&entry) else {
+            if active_temps.contains(&entry) {
                 continue;
-            };
-            if metadata.is_file() && metadata.modified().is_ok_and(|m| m < cutoff) {
-                if let Some(_held) = exclusive(&entry)? {
-                    let _ = fs::remove_file(&entry);
-                }
+            }
+            if fs::symlink_metadata(&entry).is_ok_and(|m| m.is_file()) {
+                let _ = fs::remove_file(&entry);
             }
         }
         Ok(())
-    }
-}
-
-enum Claim {
-    Held(File),
-    Busy,
-    Missing,
-}
-
-fn try_exclusive(path: &std::path::Path) -> Result<Claim> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Claim::Missing),
-        Err(error) => return Err(fail("open collection candidate", path)(error)),
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            let held = FileId::of(&file)
-                .map_err(|error| fail("stat collection candidate", path)(error.into()))?;
-            match FileId::at(path) {
-                Ok(named) if held == named => Ok(Claim::Held(file)),
-                Ok(_) => Ok(Claim::Busy),
-                Err(error) => {
-                    let error: io::Error = error.into();
-                    if error.kind() == io::ErrorKind::NotFound {
-                        Ok(Claim::Missing)
-                    } else {
-                        Err(fail("stat collection candidate", path)(error))
-                    }
-                }
-            }
-        }
-        Err(std::fs::TryLockError::WouldBlock) => Ok(Claim::Busy),
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(fail("lock collection candidate", path)(error))
-        }
-    }
-}
-
-fn remove_locked(path: &std::path::Path, held: File) {
-    #[cfg(windows)]
-    drop(held);
-    let _ = fs::remove_file(path);
-    #[cfg(not(windows))]
-    drop(held);
-}
-
-fn exclusive(path: &std::path::Path) -> Result<Option<File>> {
-    match try_exclusive(path)? {
-        Claim::Held(file) => Ok(Some(file)),
-        Claim::Busy | Claim::Missing => Ok(None),
     }
 }
 
@@ -814,7 +674,7 @@ mod drop_uses_tests {
     #[test]
     fn drop_uses_does_not_count_root_pinned_shared_blob_as_freed() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
 
         // Shared 64 KiB blob pinned by a live Hold (a root!).
         let shared = store.put_bytes(&vec![0xABu8; 64 << 10]).unwrap();
@@ -841,7 +701,7 @@ mod drop_uses_tests {
 
         // Request 32 KiB freed: lanes A and B cannot free `shared` because it is root-pinned,
         // so GC MUST NOT overcount `shared` and MUST proceed to evict lane C as well.
-        let _gc = super::super::retention::exclusive(&store).unwrap();
+        let _gc = store.gc_write();
         let collected = store.collect_locked(32 << 10, Duration::ZERO).unwrap();
 
         assert!(
