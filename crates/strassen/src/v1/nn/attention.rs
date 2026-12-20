@@ -4006,12 +4006,21 @@ mod gqa_tests {
         use crate::kernels::SmArch;
         use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 
-        // 1. Consumer GeForce (Sm86/Sm89/Sm120/Sm121) H3 Fast `exact_backend` & `prefix_exact`
-        //    select Fp16Accum for D=128 non-causal unbiased calls when the sidecar exports it.
+        // 1. Default policies (Quality/Fast) on sm_86/sm_89/sm_120/sm_121 stay on FP32-accumulate
+        //    `Auto`/cuDNN; explicit `Fp16Accum` opt-in pins route eligible D=128 non-causal
+        //    unbiased calls to `Fp16Accum` when the sidecar exports it.
         for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
-            let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
-            assert_eq!(pol.exact_backend, AttentionBackend::Fp16Accum);
-            assert!(should_use_fp16_accum_sdpa(arch, 128, false, false, pol.exact_backend, true));
+            for profile in [InferenceProfile::Quality, InferenceProfile::Fast] {
+                let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, profile, arch);
+                assert_eq!(pol.exact_backend, AttentionBackend::Auto);
+                assert!(!should_use_fp16_accum_sdpa(arch, 128, false, false, pol.exact_backend, true));
+            }
+            let pinned = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Quality, arch)
+                .with_validated_backend(AttentionBackend::Fp16Accum, arch)
+                .unwrap();
+            assert_eq!((pinned.backend, pinned.exact_backend), (AttentionBackend::Fp16Accum, AttentionBackend::Fp16Accum));
+            assert!(should_use_fp16_accum_sdpa(arch, 128, false, false, pinned.backend, true));
+            assert!(should_use_fp16_accum_sdpa(arch, 128, false, false, pinned.exact_backend, true));
             // Unsupported head_dim (64, 96, 256), causal, or row_bias decline Fp16Accum and fall back to cuDNN.
             for d in [64usize, 96, 256] {
                 assert!(!should_use_fp16_accum_sdpa(arch, d, false, false, AttentionBackend::Fp16Accum, true));
@@ -4040,8 +4049,10 @@ mod gqa_tests {
         assert_eq!(exact_5090.exact_backend, AttentionBackend::Auto);
         assert!(!should_use_fp16_accum_sdpa(SmArch::Sm120, 128, false, false, exact_5090.exact_backend, true));
 
-        // 3. Biased attention under consumer GeForce Fp16Accum policy executes cleanly (bias applied).
-        let pol_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
+        // 3. Biased attention under explicit Fp16Accum pin executes cleanly (bias applied).
+        let pol_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120)
+            .with_validated_backend(AttentionBackend::Fp16Accum, SmArch::Sm120)
+            .unwrap();
         let ctx = StepCtx::new(4 * 1024 * 1024).with_attn_policy(pol_5090);
         ctx.begin_step();
         let q = ctx.from_host_f32(&[1.0; 1 * 2 * 1 * 4], [1, 2, 1, 4]).unwrap();
