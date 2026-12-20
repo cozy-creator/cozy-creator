@@ -160,6 +160,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib --tests ${{ matrix.packages }}
+      - name: Run qwen-lm lib, integration & qwen_bench unit tests
+        if: matrix.shard == 'video-image'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p qwen-lm --lib --tests --bin qwen-bench
 
   check-macos:
     name: Cross-OS Rust workspace check (macOS arm64)
