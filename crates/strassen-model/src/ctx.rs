@@ -35,6 +35,8 @@ pub trait RunProgressSink: Send {
     }
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>);
     fn on_preview(&mut self, _frame: PreviewFrame) {}
+    /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
+    fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}
     /// Whether the host currently wants live RGB previews emitted during denoising.
     fn wants_previews(&self) -> bool {
         false
@@ -55,6 +57,7 @@ pub struct RecordingProgressSink {
     pub stages: Vec<String>,
     pub progress_events: Vec<(usize, usize, Option<f64>)>,
     pub previews: Vec<PreviewFrame>,
+    pub text_deltas: Vec<(String, u32, String)>,
 }
 
 impl RunProgressSink for RecordingProgressSink {
@@ -68,6 +71,11 @@ impl RunProgressSink for RecordingProgressSink {
 
     fn on_preview(&mut self, frame: PreviewFrame) {
         self.previews.push(frame);
+    }
+
+    fn on_text_delta(&mut self, output: &str, index: u32, delta: &str) {
+        self.text_deltas
+            .push((output.to_owned(), index, delta.to_owned()));
     }
 
     fn wants_previews(&self) -> bool {
@@ -777,6 +785,11 @@ impl<'a> RunCtx<'a> {
     /// Emit a live RGB8 preview frame.
     pub fn preview(&mut self, frame: PreviewFrame) {
         self.sink.on_preview(frame);
+    }
+
+    /// Emit an incremental text delta chunk for streaming LLM/VLM outputs (`cr-401`).
+    pub fn emit_text_delta(&mut self, output: &str, index: u32, delta: &str) {
+        self.sink.on_text_delta(output, index, delta);
     }
 
     /// Record an encoded image artifact and return its canonical [`ImageArtifact`] descriptor.

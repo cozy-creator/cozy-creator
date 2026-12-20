@@ -2944,35 +2944,27 @@ impl ExecutorSession {
             Command::InitNcclComm(cmd) => Ok(Some(self.on_init_nccl_comm(cmd))),
             Command::AbortNcclComm(cmd) => Ok(Some(self.on_abort_nccl_comm(cmd))),
             Command::SuspendGang(cmd) => {
-                self.yield_registry.suspend_gang(
-                    cmd,
-                    Arc::clone(&self.worker_state),
-                    None,
-                );
+                let buf = Arc::new(BufferedFrameSink::default());
+                self.yield_registry.suspend_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
+                buf.flush_to(writer)?;
                 Ok(None)
             }
             Command::YieldLenderVram(cmd) => {
-                self.yield_registry.yield_lender_vram(
-                    cmd,
-                    Arc::clone(&self.worker_state),
-                    None,
-                );
+                let buf = Arc::new(BufferedFrameSink::default());
+                self.yield_registry.yield_lender_vram(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
+                if !buf.flush_to(writer)? { self.emit_residency_report(writer)?; }
                 Ok(None)
             }
             Command::RestoreLender(cmd) => {
-                self.yield_registry.restore_lender(
-                    cmd,
-                    Arc::clone(&self.worker_state),
-                    None,
-                );
+                let buf = Arc::new(BufferedFrameSink::default());
+                self.yield_registry.restore_lender(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
+                if !buf.flush_to(writer)? { self.emit_residency_report(writer)?; }
                 Ok(None)
             }
             Command::ResumeGang(cmd) => {
-                self.yield_registry.resume_gang(
-                    cmd,
-                    Arc::clone(&self.worker_state),
-                    None,
-                );
+                let buf = Arc::new(BufferedFrameSink::default());
+                self.yield_registry.resume_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
+                buf.flush_to(writer)?;
                 Ok(None)
             }
             Command::AttachSharedWeightSlab(cmd) => Ok(Some(self.on_attach_shared_weight_slab(cmd))),
@@ -2993,51 +2985,13 @@ impl ExecutorSession {
         Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
     }
 
-    fn snapshot_gpu_residency(&self) -> executor_api::GpuResidency {
-        let primary_dev = first_device_ordinal(&self.devices).unwrap_or(0);
-        #[cfg(feature = "cuda")]
-        let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
-            let stats = varena::device_stats(primary_dev);
-            let free = varena::query_nvml_free_bytes(primary_dev)
-                .or_else(|| stats.as_ref().map(|st| st.free_bytes as u64))
-                .unwrap_or(0);
-            let (reclaimable, pinned) = stats.map_or((0, 0), |st| {
-                (
-                    st.weight_resident_bytes.saturating_sub(st.pinned_bytes) as u64,
-                    st.pinned_bytes as u64,
-                )
-            });
-            (free, reclaimable, pinned)
-        };
-        #[cfg(not(feature = "cuda"))]
-        let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = (0u64, 0u64, 0u64);
-        executor_api::GpuResidency {
-            gpu: self.worker_state.gpu_uuid(),
-            local_ordinal: u32::try_from(primary_dev).unwrap_or(0),
-            worker_incarnation: self.worker_state.worker_incarnation(),
-            nvml_free_bytes,
-            varena_reclaimable_bytes,
-            varena_pinned_bytes,
-            nccl_comm_bytes: self.worker_state.total_nccl_comm_bytes(),
-            host_ram_used_bytes: varena::global_pinned_host_budget().used_bytes() as u64,
-            resident_models: self.snapshot_resident_models(),
-        }
-    }
-
     fn emit_residency_report<W: Write + Send>(&self, writer: &mut W) -> io::Result<()> {
-        let residency = self.snapshot_gpu_residency();
-        let gpu = self.worker_state.gpu_uuid();
-        let inc = self.worker_state.worker_incarnation();
-        let frame = Frame {
-            event: Some(Event::ResidencyReport),
-            gpu_residency: vec![residency],
-            hello: Hello {
-                gpu_uuid: gpu.0,
-                worker_incarnation: inc,
-                ..Hello::default()
-            },
-            ..Frame::default()
-        };
+        let primary_dev = first_device_ordinal(&self.devices).unwrap_or(0);
+        let frame = build_residency_report_frame(
+            &self.worker_state,
+            primary_dev,
+            self.snapshot_resident_models(),
+        );
         write_frame(writer, &frame)
     }
 
@@ -3911,13 +3865,34 @@ impl ExecutorSession {
                 }
             }
 
+            let is_llm_app = is_llm_application(&construction_application);
+            let is_explicit_te_for_non_llm = !is_llm_app
+                && (slot_lower == "text_encoder"
+                    || slot_lower == "text_encoder_2"
+                    || slot_lower == "clip"
+                    || slot_lower.ends_with(".text_encoder")
+                    || (slot_lower == "llm" && !construction_application.trim().is_empty()));
             let primary_is_face_identity = primary
                 .as_ref()
                 .is_some_and(|(_, m)| m.family() == "face-identity");
-            if !is_explicit_vae_slot && (primary.is_none() || primary_is_face_identity) {
+            let primary_is_llm = primary
+                .as_ref()
+                .is_some_and(|(_, m)| m.family() == "llm");
+            if !is_explicit_vae_slot
+                && !is_explicit_te_for_non_llm
+                && (primary.is_none() || primary_is_face_identity || primary_is_llm)
+            {
                 match resolve_checkpoint(ck.header()) {
                     Ok(model) => {
-                        if primary.is_none() || model.family() != "face-identity" {
+                        let should_replace = match primary.as_ref().map(|(_, m)| m.family()) {
+                            None => true,
+                            Some("llm") => model.family() != "llm",
+                            Some("face-identity") => {
+                                model.family() != "face-identity" && model.family() != "llm"
+                            }
+                            Some(_) => false,
+                        };
+                        if should_replace {
                             primary = Some((Arc::clone(&ck), model));
                         }
                     }
@@ -3947,6 +3922,11 @@ impl ExecutorSession {
                 .unwrap_or_else(|| "No supported model architecture was found in this run's model checkpoints.".into());
             return refusal("load", "unsupported_architecture", &detail);
         };
+        if model.family() == "llm" {
+            text_encoder_binding = None;
+            text_encoder_weights_fingerprint = None;
+            text_encoder_model_name = None;
+        }
 
         // If a separate `Load.models` binding carries a `p-h3-image` FP32 `text_connector`
         // alongside the shared 638-tensor H3 DiT (and no `audio_vae`), upgrade `minimax-h3` ->
@@ -4430,6 +4410,7 @@ impl ExecutorSession {
                 block_count,
                 residency_mode,
                 output_schema: Some(&output_schema),
+                encode_only: qwen_lm::is_encode_only_gemma4_unified(&loaded.primary_checkpoint),
             };
             let prep_call = match self.plugin_host.prepare_request(
                 family,
@@ -4438,7 +4419,15 @@ impl ExecutorSession {
                 &meta,
             ) {
                 Ok(c) => c,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
+                Err(detail) => {
+                    if detail.contains("encode_only_checkpoint") {
+                        return Frame {
+                            request_id: prep.request_id,
+                            ..refusal("prepare_request", "encode_only_checkpoint", &detail)
+                        };
+                    }
+                    return make_prepare_err(prep.request_id, detail);
+                }
             };
             let features = prep_call.features.clone();
             let geometry = prep_call.geometry;
@@ -5805,8 +5794,18 @@ impl ExecutorSession {
         } else {
             first_device_ordinal(&self.devices).into_iter().collect()
         };
-        let _yield_guard =
-            ActiveYieldGuard::register(Arc::clone(&self.yield_registry), &request_id);
+        let active_warm_runner = self
+            .constructions
+            .get(&construction)
+            .map(|c| Arc::clone(&c.warm_runner));
+        let local_device = active_devices.first().copied().unwrap_or(0);
+        let _yield_guard = ActiveYieldGuard::register(
+            Arc::clone(&self.yield_registry),
+            &request_id,
+            active_comm_key,
+            active_warm_runner,
+            local_device,
+        );
         let _invoke_lease_guard = self
             .worker_state
             .acquire_invoke_leases(&request_id, &invoke.store_leases);
@@ -8877,6 +8876,31 @@ pub fn send_progress_frame<W: Write + ?Sized>(
     write_frame(writer, &frame)
 }
 
+/// Emit one streaming text-delta `Event::Progress` (`Kind::Text`) frame over IPC (`cr-401`).
+pub fn send_text_delta<W: Write + ?Sized>(
+    writer: &mut W,
+    request_id: &str,
+    output: &str,
+    index: u32,
+    delta: &str,
+) -> io::Result<()> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    let frame = Frame {
+        event: Some(Event::Progress),
+        kind: Kind::Text,
+        request_id: request_id.to_owned(),
+        text: Some(executor_api::TextFrame {
+            output: output.to_owned(),
+            index,
+            delta: delta.to_owned(),
+        }),
+        ..Frame::default()
+    };
+    write_frame(writer, &frame)
+}
+
 /// Resolve the logical CUDA device ordinal (for `cuDeviceGet`) given `Start.devices` and an
 /// optional `CUDA_VISIBLE_DEVICES` mask.
 ///
@@ -9418,7 +9442,7 @@ fn probe_plugin_device(
     }
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
-        if matches!(loaded.family(), "flux2" | "sdxl") {
+        if matches!(loaded.family(), "flux2" | "sdxl" | "llm") {
             Ok(probe_metal_runtime_ready(sidecar_override))
         } else {
             Err(unsupported_on_metal_err(loaded.family()))
@@ -9682,25 +9706,11 @@ fn write_plugin_spool_outputs(
             };
             Ok((result_ref, outputs))
         }
-        AppOutputs::Text {
-            text,
-            extra_doc_fields,
-            ..
-        } => {
-            validate_spool_dir(&invoke.spool)?;
-            let mut doc = serde_json::Map::new();
-            doc.insert("text".into(), json!(text));
-            for (k, v) in extra_doc_fields {
-                doc.insert(k.clone(), v.clone());
-            }
-            let doc_bytes = serde_json::to_vec(&Value::Object(doc))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
-            Ok((result_ref, Vec::new()))
+        AppOutputs::Text { text, extra_doc_fields, .. } => {
+            write_text_spool_doc(&invoke.spool, "text", json!(text), extra_doc_fields)
+        }
+        AppOutputs::TextBatch { texts, extra_doc_fields, .. } => {
+            write_text_spool_doc(&invoke.spool, "texts", json!(texts), extra_doc_fields)
         }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -9977,8 +9987,112 @@ fn cached_gpu_uuid(dev: i32) -> String {
     query_physical_gpu_uuid(dev).unwrap_or_else(|| format!("gpu-{dev}"))
 }
 
+fn write_text_spool_doc(
+    spool: &Path,
+    key: &str,
+    val: Value,
+    extra_doc_fields: &BTreeMap<String, Value>,
+) -> io::Result<(ResultRef, Vec<Output>)> {
+    validate_spool_dir(spool)?;
+    let mut doc = serde_json::Map::new();
+    doc.insert(key.into(), val);
+    for (k, v) in extra_doc_fields {
+        if k != "response_kind" { doc.insert(k.clone(), v.clone()); }
+    }
+    let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_spool_file_checked(&spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+    Ok((ResultRef { digest: format!("sha256:{}", hex_digest(&doc_bytes)), length: doc_bytes.len() as u64 }, Vec::new()))
+}
+
+fn is_llm_application(app: &str) -> bool {
+    let t = app.trim();
+    if t.is_empty() { return false; }
+    if let Some(b) = api::builtins::find_by_application(t) { return b.runtime == api::builtins::BuiltinRuntime::Llm; }
+    let lc = t.to_ascii_lowercase();
+    lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
+}
+
+fn build_residency_report_frame(
+    worker_state: &WorkerState,
+    primary_dev: i32,
+    resident_models: Vec<ResidentModel>,
+) -> Frame {
+    #[cfg(feature = "cuda")]
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
+        let stats = varena::device_stats(primary_dev);
+        let free = varena::query_nvml_free_bytes(primary_dev)
+            .or_else(|| stats.as_ref().map(|st| st.free_bytes as u64))
+            .unwrap_or(0);
+        let (rec, pin) = stats.map_or((0, 0), |st| (st.weight_resident_bytes.saturating_sub(st.pinned_bytes) as u64, st.pinned_bytes as u64));
+        (free, rec, pin)
+    };
+    #[cfg(not(feature = "cuda"))]
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = (0u64, 0u64, 0u64);
+    let (gpu, inc) = (worker_state.gpu_uuid(), worker_state.worker_incarnation());
+    Frame {
+        event: Some(Event::ResidencyReport),
+        gpu_residency: vec![executor_api::GpuResidency {
+            gpu: gpu.clone(), local_ordinal: u32::try_from(primary_dev).unwrap_or(0), worker_incarnation: inc,
+            nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes,
+            nccl_comm_bytes: worker_state.total_nccl_comm_bytes(),
+            host_ram_used_bytes: varena::global_pinned_host_budget().used_bytes() as u64,
+            resident_models,
+        }],
+        hello: Hello { gpu_uuid: gpu.0, worker_incarnation: inc, ..Hello::default() },
+        ..Frame::default()
+    }
+}
+
+#[derive(Default)]
+struct BufferedFrameSink { frames: Mutex<Vec<Value>> }
+impl FrameSink for BufferedFrameSink {
+    fn send_frame(&self, value: &Value) -> io::Result<()> {
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).push(value.clone());
+        Ok(())
+    }
+}
+impl BufferedFrameSink {
+    fn flush_to<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<bool> {
+        let frames = std::mem::take(&mut *self.frames.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut saw_residency = false;
+        for val in frames {
+            saw_residency |= val.get("event").and_then(Value::as_str) == Some("residency_report");
+            write_frame(&mut *writer, &val)?;
+        }
+        Ok(saw_residency)
+    }
+}
+
+#[derive(Clone)]
 struct ActiveYieldEntry {
     gate: Arc<strassen::yield_gate::StepYieldGate>,
+    active_comm_key: u64,
+    warm_runner: Option<Arc<ConstructionWarmCache>>,
+    local_device: i32,
+}
+
+fn drain_rank_streams_for_suspend(
+    worker_state: &WorkerState,
+    active_comm_key: u64,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
+    warm_runner: Option<&Arc<ConstructionWarmCache>>,
+) -> std::result::Result<(), String> {
+    if active_comm_key != 0 {
+        let Some(pg) = worker_state.process_group_for(active_comm_key) else {
+            return Err(format!("nccl_comm_missing: comm_key={active_comm_key}"));
+        };
+        if pg.is_poisoned() { return Err(format!("nccl_comm_poisoned: comm_key={active_comm_key}")); }
+    }
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    if let Some(cache) = warm_runner {
+        for engine in cache.resident_engines() {
+            engine.make_current().map_err(|e| format!("bind_context_failed: {e}"))?;
+            engine.sync_compute().map_err(|e| format!("sync_compute_failed: {e}"))?;
+            engine.sync_copy().map_err(|e| format!("sync_copy_failed: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Out-of-band Option B 8-step cross-process gang preemption coordinator shared between the IPC
@@ -10012,14 +10126,12 @@ pub(crate) fn active_yield_gate(
 }
 
 impl ActiveYieldRegistry {
-    fn register(&self, request_id: &str) -> Arc<strassen::yield_gate::StepYieldGate> {
+    fn register(&self, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Arc<strassen::yield_gate::StepYieldGate> {
         let gate = strassen::yield_gate::StepYieldGate::new_arc();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             request_id.to_owned(),
-            ActiveYieldEntry {
-                gate: Arc::clone(&gate),
-            },
+            ActiveYieldEntry { gate: Arc::clone(&gate), active_comm_key, warm_runner, local_device },
         );
         gate
     }
@@ -10035,12 +10147,12 @@ impl ActiveYieldRegistry {
         }
     }
 
+    fn entry_for(&self, request_id: &str) -> Option<ActiveYieldEntry> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(request_id).cloned()
+    }
+
     fn gate_for(&self, request_id: &str) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(request_id)
-            .map(|e| Arc::clone(&e.gate))
+        self.entry_for(request_id).map(|e| e.gate)
     }
 
     fn emit_frame(sink: Option<&Arc<dyn FrameSink>>, frame: &Frame) {
@@ -10059,257 +10171,130 @@ impl ActiveYieldRegistry {
             ..executor_api::Hello::default()
         }
     }
-
-    /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary and emit
-    /// `Event::GangStepStopped` or `Event::AckNotYieldable`.
-    pub(crate) fn suspend_gang(
-        &self,
-        cmd: executor_api::SuspendGang,
-        worker_state: Arc<WorkerState>,
-        sink: Option<Arc<dyn FrameSink>>,
-    ) {
-        let Some(sink) = sink else {
-            return;
-        };
-        if cmd.stamp.worker_incarnation > 0
-            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
-        {
-            return;
+    fn emit_not_yieldable(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, lending_gpu: executor_api::PhysicalGpuId, reason: impl Into<String>, eta_ms: u64, ws: &WorkerState) {
+        Self::emit_frame(Some(sink), &Frame {
+            event: Some(Event::AckNotYieldable), request_id, stamp: Some(stamp), lending_gpu: Some(lending_gpu),
+            not_yieldable_reason: reason.into(), eta_ms: Some(eta_ms), hello: Self::worker_hello(ws), ..Frame::default()
+        });
+    }
+    fn emit_restored(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, lending_gpu: executor_api::PhysicalGpuId, ok: bool, detail: impl Into<String>, ws: &WorkerState) {
+        Self::emit_frame(Some(sink), &Frame {
+            event: Some(Event::LenderRestored), request_id, stamp: Some(stamp), lending_gpu: Some(lending_gpu),
+            restore_ok: Some(ok), registration_valid: Some(ok), detail: detail.into(), hello: Self::worker_hello(ws), ..Frame::default()
+        });
+    }
+    fn emit_residency_to_sink(ws: &WorkerState, local_device: i32, sink: &Arc<dyn FrameSink>) {
+        let mut models = Vec::new();
+        for ctx in ws.vram_authority().device_contexts() {
+            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else { continue };
+            for rec in ctx.models() {
+                let tier = match rec.residency { ModelResidencyTier::Gpu => ResidencyTier::Gpu, ModelResidencyTier::HostRam => ResidencyTier::Ram, ModelResidencyTier::Cold => ResidencyTier::Cold };
+                models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
+            }
         }
-        let Some(gate) = self.gate_for(&cmd.request_id) else {
-            Self::emit_frame(
-                Some(&sink),
-                &Frame {
-                    event: Some(Event::AckNotYieldable),
-                    request_id: cmd.request_id,
-                    stamp: Some(cmd.stamp),
-                    lending_gpu: Some(cmd.lending_gpu),
-                    not_yieldable_reason: "no_active_yield_gate".into(),
-                    eta_ms: Some(0),
-                    hello: Self::worker_hello(&worker_state),
-                    ..Frame::default()
-                },
-            );
-            return;
-        };
-        let _ = std::thread::Builder::new()
-            .name("cozy-suspend-gang".into())
-            .spawn(move || {
-                match gate.request_cross_process_suspend(cmd.stamp.pause_epoch, cmd.is_lender) {
-                    strassen::yield_gate::CrossProcessStopOutcome::Stopped { step_idx } => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::GangStepStopped),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                step_idx: Some(step_idx as u64),
-                                collectives_drained: true,
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                    strassen::yield_gate::CrossProcessStopOutcome::NotYieldable {
-                        reason,
-                        eta_ms,
-                    } => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::AckNotYieldable),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                not_yieldable_reason: reason,
-                                eta_ms: Some(eta_ms),
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                    strassen::yield_gate::CrossProcessStopOutcome::Completed
-                    | strassen::yield_gate::CrossProcessStopOutcome::Cancelled => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::AckNotYieldable),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                not_yieldable_reason: "completed_or_cancelled".into(),
-                                eta_ms: Some(0),
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                }
-            });
+        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models));
     }
 
-    /// Step 3 (`cl-1445`): ONLY on `lending_gpu`, unmap VMM weights + trim scratch and emit
-    /// `Event::AckYielded` with a fresh post-reclaim free VRAM reading.
-    pub(crate) fn yield_lender_vram(
-        &self,
-        cmd: executor_api::YieldLenderVram,
-        worker_state: Arc<WorkerState>,
-        sink: Option<Arc<dyn FrameSink>>,
-    ) {
-        let Some(sink) = sink else {
-            return;
-        };
-        if cmd.stamp.worker_incarnation > 0
-            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
-        {
+    /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary, drain active CUDA/NCCL
+    /// streams so `collectives_drained: true` is truthful, and emit `GangStepStopped` or `AckNotYieldable`.
+    pub(crate) fn suspend_gang(&self, cmd: executor_api::SuspendGang, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
+        let Some(sink) = sink else { return };
+        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
+            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
             return;
         }
-        let Some(gate) = self.gate_for(&cmd.request_id) else {
+        let Some(entry) = self.entry_for(&cmd.request_id) else {
+            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
             return;
         };
-        let _ = std::thread::Builder::new()
-            .name("cozy-yield-lender".into())
-            .spawn(move || {
-                match gate.trigger_cross_process_lender_yield(cmd.stamp.pause_epoch) {
-                    strassen::yield_gate::CrossProcessYieldOutcome::Yielded {
-                        step_idx,
-                        freed_vram_bytes,
-                    } => {
-                        let post_reclaim_free_bytes = worker_state
-                            .vram_authority()
-                            .device(0)
-                            .map_or(0, |ctx| ctx.snapshot().accounted_free_vram_bytes);
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::AckYielded),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                step_idx: Some(step_idx as u64),
-                                freed_vram_bytes: Some(freed_vram_bytes),
-                                post_reclaim_free_bytes: Some(post_reclaim_free_bytes),
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
+        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
+        if let Err(err) = std::thread::Builder::new().name("cozy-suspend-gang".into()).spawn(move || {
+            match entry.gate.request_cross_process_suspend(cmd.stamp.pause_epoch, cmd.is_lender) {
+                strassen::yield_gate::CrossProcessStopOutcome::Stopped { step_idx } => {
+                    if let Err(reason) = drain_rank_streams_for_suspend(&ws, entry.active_comm_key, entry.warm_runner.as_ref()) {
+                        entry.gate.cancel();
+                        Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, 0, &ws);
+                        return;
                     }
-                    strassen::yield_gate::CrossProcessYieldOutcome::Failed { error } => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::AckNotYieldable),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                not_yieldable_reason: error,
-                                eta_ms: Some(1_000),
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                    strassen::yield_gate::CrossProcessYieldOutcome::Cancelled => {}
+                    Self::emit_frame(Some(&sink), &Frame {
+                        event: Some(Event::GangStepStopped), request_id: cmd.request_id, stamp: Some(cmd.stamp),
+                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64), collectives_drained: true,
+                        hello: Self::worker_hello(&ws), ..Frame::default()
+                    });
                 }
-            });
+                strassen::yield_gate::CrossProcessStopOutcome::NotYieldable { reason, eta_ms } =>
+                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, eta_ms, &ws),
+                strassen::yield_gate::CrossProcessStopOutcome::Completed | strassen::yield_gate::CrossProcessStopOutcome::Cancelled =>
+                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "completed_or_cancelled", 0, &ws),
+            }
+        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
     }
 
-    /// Step 6 (`cl-1445`): ONLY on `lending_gpu`, remap VMM weights and emit
-    /// `Event::LenderRestored` (handling restore failure cleanly so no peer rank advances alone).
-    pub(crate) fn restore_lender(
-        &self,
-        cmd: executor_api::RestoreLender,
-        worker_state: Arc<WorkerState>,
-        sink: Option<Arc<dyn FrameSink>>,
-    ) {
-        let Some(sink) = sink else {
+    /// Step 3 (`cl-1445`): unmap lender VMM weights and emit `AckYielded` + fresh `ResidencyReport`
+    /// (or `AckNotYieldable` on every non-yielded path so every control command gets a reply).
+    pub(crate) fn yield_lender_vram(&self, cmd: executor_api::YieldLenderVram, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
+        let Some(sink) = sink else { return };
+        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
+            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
+            return;
+        }
+        let Some(entry) = self.entry_for(&cmd.request_id) else {
+            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
             return;
         };
-        if cmd.stamp.worker_incarnation > 0
-            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
-        {
+        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
+        if let Err(err) = std::thread::Builder::new().name("cozy-yield-lender".into()).spawn(move || {
+            match entry.gate.trigger_cross_process_lender_yield(cmd.stamp.pause_epoch) {
+                strassen::yield_gate::CrossProcessYieldOutcome::Yielded { step_idx, freed_vram_bytes } => {
+                    #[cfg(feature = "cuda")]
+                    let live_free = varena::query_nvml_free_bytes(entry.local_device).or_else(|| varena::device_stats(entry.local_device).map(|s| s.free_bytes as u64));
+                    #[cfg(not(feature = "cuda"))]
+                    let live_free: Option<u64> = None;
+                    let post_reclaim_free_bytes = live_free.unwrap_or_else(|| {
+                        ws.vram_authority().device(entry.local_device).or_else(|| ws.vram_authority().device(0))
+                            .map_or(0, |ctx| ctx.snapshot().accounted_free_vram_bytes)
+                    });
+                    Self::emit_frame(Some(&sink), &Frame {
+                        event: Some(Event::AckYielded), request_id: cmd.request_id, stamp: Some(cmd.stamp),
+                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64),
+                        freed_vram_bytes: Some(freed_vram_bytes), post_reclaim_free_bytes: Some(post_reclaim_free_bytes),
+                        hello: Self::worker_hello(&ws), ..Frame::default()
+                    });
+                    Self::emit_residency_to_sink(&ws, entry.local_device, &sink);
+                }
+                strassen::yield_gate::CrossProcessYieldOutcome::Failed { error } =>
+                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, error, 1_000, &ws),
+                strassen::yield_gate::CrossProcessYieldOutcome::Cancelled =>
+                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "cancelled", 0, &ws),
+            }
+        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
+    }
+
+    /// Step 6 (`cl-1445`): remap lender VMM weights and emit `LenderRestored` + fresh `ResidencyReport`.
+    pub(crate) fn restore_lender(&self, cmd: executor_api::RestoreLender, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
+        let Some(sink) = sink else { return };
+        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
+            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, false, "stale_worker_incarnation", &ws);
             return;
         }
         if let Some(credit_bytes) = cmd.host_ram_credit_bytes {
-            worker_state.set_host_ram_credit_bytes(credit_bytes);
-            if credit_bytes == 0 {
-                let _ = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(
-                    usize::MAX,
-                    &[],
-                );
-            }
+            ws.set_host_ram_credit_bytes(credit_bytes);
+            if credit_bytes == 0 { let _ = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[]); }
         }
-        let Some(gate) = self.gate_for(&cmd.request_id) else {
-            Self::emit_frame(
-                Some(&sink),
-                &Frame {
-                    event: Some(Event::LenderRestored),
-                    request_id: cmd.request_id,
-                    stamp: Some(cmd.stamp),
-                    lending_gpu: Some(cmd.lending_gpu),
-                    restore_ok: Some(false),
-                    registration_valid: Some(false),
-                    detail: "no_active_yield_gate".into(),
-                    hello: Self::worker_hello(&worker_state),
-                    ..Frame::default()
-                },
-            );
+        let Some(entry) = self.entry_for(&cmd.request_id) else {
+            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, false, "no_active_yield_gate", &ws);
             return;
         };
-        let _ = std::thread::Builder::new()
-            .name("cozy-restore-lender".into())
-            .spawn(move || {
-                match gate.trigger_cross_process_lender_restore(cmd.stamp.pause_epoch) {
-                    strassen::yield_gate::CrossProcessRestoreOutcome::Restored => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::LenderRestored),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                restore_ok: Some(true),
-                                registration_valid: Some(true),
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                    strassen::yield_gate::CrossProcessRestoreOutcome::Failed { error } => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::LenderRestored),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                restore_ok: Some(false),
-                                registration_valid: Some(false),
-                                detail: error,
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                    strassen::yield_gate::CrossProcessRestoreOutcome::Cancelled => {
-                        Self::emit_frame(
-                            Some(&sink),
-                            &Frame {
-                                event: Some(Event::LenderRestored),
-                                request_id: cmd.request_id,
-                                stamp: Some(cmd.stamp),
-                                lending_gpu: Some(cmd.lending_gpu),
-                                restore_ok: Some(false),
-                                registration_valid: Some(false),
-                                detail: "cancelled".into(),
-                                hello: Self::worker_hello(&worker_state),
-                                ..Frame::default()
-                            },
-                        );
-                    }
-                }
-            });
+        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
+        if let Err(err) = std::thread::Builder::new().name("cozy-restore-lender".into()).spawn(move || {
+            let (ok, detail) = match entry.gate.trigger_cross_process_lender_restore(cmd.stamp.pause_epoch) {
+                strassen::yield_gate::CrossProcessRestoreOutcome::Restored => (true, String::new()),
+                strassen::yield_gate::CrossProcessRestoreOutcome::Failed { error } => (false, error),
+                strassen::yield_gate::CrossProcessRestoreOutcome::Cancelled => (false, "cancelled".into()),
+            };
+            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, ok, detail, &ws);
+            Self::emit_residency_to_sink(&ws, entry.local_device, &sink);
+        }) { Self::emit_restored(&s2, req2, st2, gpu2, false, format!("spawn_failed: {err}"), &ws2); }
     }
 
     /// Step 7 (`cl-1445`): commit `ResumeGang` for `pause_epoch`, wake the worker at
@@ -10364,20 +10349,13 @@ struct ActiveYieldGuard {
     request_id: String,
     previous_tls: Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
 }
-
 impl ActiveYieldGuard {
-    fn register(registry: Arc<ActiveYieldRegistry>, request_id: &str) -> Self {
+    fn register(registry: Arc<ActiveYieldRegistry>, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Self {
         let previous_tls = if !request_id.is_empty() {
-            let gate = registry.register(request_id);
+            let gate = registry.register(request_id, active_comm_key, warm_runner, local_device);
             LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), gate))))
-        } else {
-            None
-        };
-        Self {
-            registry,
-            request_id: request_id.to_owned(),
-            previous_tls,
-        }
+        } else { None };
+        Self { registry, request_id: request_id.to_owned(), previous_tls }
     }
 }
 
@@ -12254,6 +12232,7 @@ mod tests {
             block_count: 1,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         host.prepare_request(family, entrypoint, payload, &meta)
     }
@@ -13183,13 +13162,18 @@ mod tests {
     #[test]
     fn embedded_builtin_manifests_match_every_strassen_plugin_family_one_to_one() {
         // Exhaustively verify two-way parity between built-in Strassen `ModelPlugin`s registered in
-        // `PluginRegistry` and embedded `api::builtins` manifests.
+        // `PluginRegistry` and embedded `api::builtins` manifests (accepting `RuntimeKind::NativeLlm`
+        // remaining on `BuiltinRuntime::Llm` until PR-L6 flips it).
         let reg = crate::plugin_host::PluginRegistry::default_builtin();
         for spec in reg.specs() {
             let expected_slug = spec.family;
             let matches: Vec<_> = api::builtins::all()
                 .iter()
-                .filter(|b| b.model_family == Some(expected_slug))
+                .filter(|b| {
+                    b.model_family == Some(expected_slug)
+                        || (b.runtime == api::builtins::BuiltinRuntime::Llm
+                            && b.spec.family == expected_slug)
+                })
                 .collect();
             assert!(
                 !matches.is_empty(),
@@ -13204,15 +13188,14 @@ mod tests {
                 );
             }
         }
-        // Reverse check: every non-LLM embedded built-in resolves to a live `ModelPlugin`.
+        // Reverse check: every embedded built-in resolves to a live `ModelPlugin`.
         for builtin in api::builtins::all() {
-            if let Some(fam) = builtin.model_family {
-                assert!(
-                    reg.resolve(fam).is_some(),
-                    "embedded built-in {} (family `{fam}`) missing from PluginRegistry",
-                    builtin.package
-                );
-            }
+            let fam = builtin.model_family.unwrap_or(builtin.spec.family);
+            assert!(
+                reg.resolve(fam).is_some(),
+                "embedded built-in {} (family `{fam}`) missing from PluginRegistry",
+                builtin.package
+            );
         }
         // `orbit` shares `family: "minimax-h3"` and `rmbg-3` shares `family: "fibo-2"`.
         assert!(api::builtins::find_by_application("orbit:app").is_some());
@@ -13378,6 +13361,7 @@ mod tests {
             block_count: 48,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         assert!(
             plugin_host
@@ -13417,6 +13401,7 @@ mod tests {
             block_count: 1,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         let h3_img_call = plugin_host
             .prepare_request(
@@ -13446,6 +13431,7 @@ mod tests {
             block_count: 1,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         let ph3_call = plugin_host
             .prepare_request(
@@ -18639,5 +18625,109 @@ mod tests {
             reply.outcome.as_ref().map(|o| o.code.as_str()),
             Some("nccl_comm_missing")
         );
+    }
+
+    #[test]
+    fn native_llm_on_load_priority_guard_encode_only_refusal_and_text_batch_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_llm_ckpt = |name: &str, model_type: &str| -> PathBuf {
+            let mut cfg = Config::new();
+            cfg.insert("model_type".into(), json!(model_type));
+            let comp = Component {
+                name: "model".into(), class: ClassRef::new("transformers", "5.0.0", "Qwen3ForCausalLM"), config: cfg,
+                tensors: vec![Tensor { key: "model.embed_tokens.weight".into(), dtype: Dtype::BF16, shape: vec![2, 4], body: Body::Data(Location { chunk: 0, offset: 0, length: 16 }) }],
+                assets: BTreeMap::new(), config_file: None,
+            };
+            let p = dir.path().join(name);
+            fs::write(&p, Header::new(vec![ObjectRef { sha256: "1".repeat(64), length: align_chunk(16) }], None, vec![comp], Metadata::new()).unwrap().to_cbor().unwrap()).unwrap();
+            p
+        };
+        let (qwen, gemma4, flux2) = (make_llm_ckpt("qwen3.cozytensors", "qwen3"), make_llm_ckpt("gemma4.cozytensors", "gemma4_unified"), dir.path().join("flux2.cozytensors"));
+        fs::write(&flux2, build_synthetic_flux2_header_cbor()).unwrap();
+        let mk_load = |c: &str, models: Vec<Binding>| Command::Load(Box::new(Load { construction: c.into(), tensorfs: None, actor: String::new(), devices: "cuda:0".into(), models, attention_pin: String::new(), store_leases: Vec::new() }));
+        let bind = |slot: &str, app: &str, p: &Path| Binding { model_binding_path: slot.into(), application: app.into(), snapshot: p.to_string_lossy().into_owned(), ..Default::default() };
+
+        let mut s = ExecutorSession::new(ServerConfig::default());
+        assert!(s.handle_command(sample_start_command()).unwrap().ok);
+        // 1. `[text_encoder (Qwen3), transformer (FLUX.2)]` & untyped `[model (Qwen3), transformer (FLUX.2)]` pick `flux2`, NOT `llm`!
+        assert!(s.handle_command(mk_load("flux-te", vec![bind("text_encoder", "flux_2:app", &qwen), bind("transformer", "flux_2:app", &flux2)])).unwrap().ok);
+        assert_eq!(s.constructions["flux-te"].family(), "flux2");
+        assert!(s.constructions["flux-te"].text_encoder_binding.is_some());
+        assert!(s.handle_command(mk_load("flux-untyped", vec![bind("model", "", &qwen), bind("transformer", "", &flux2)])).unwrap().ok);
+        assert_eq!(s.constructions["flux-untyped"].family(), "flux2");
+        // 2. Standalone LLM clears `text_encoder_binding` (zero redundant `cozy-llama` sidecar).
+        assert!(s.handle_command(mk_load("llm-only", vec![bind("model", "qwen4:app", &qwen)])).unwrap().ok);
+        assert_eq!(s.constructions["llm-only"].family(), "llm");
+        assert!(s.constructions["llm-only"].text_encoder_binding.is_none());
+        // 3. `on_prepare` refuses synthetic `gemma4_unified` with `code == "encode_only_checkpoint"`.
+        assert!(s.handle_command(mk_load("gemma4-enc", vec![bind("model", "qwen4:app", &gemma4)])).unwrap().ok);
+        let prep = s.handle_command(Command::PrepareRequest(PrepareRequest {
+            request_id: "req-g4".into(), construction: "gemma4-enc".into(), entrypoint: "ask".into(),
+            payload: Json(json!({"prompt": "hi"})), attention_kernel: String::new(), bits: 8, input_metadata: BTreeMap::new(), project_scope: None,
+        })).unwrap();
+        assert!(!prep.ok && prep.code == "encode_only_checkpoint");
+        // 4. Spool write: `TextBatch` -> `{"texts": [...]}` (zero `"text"` / `"response_kind"`); `Text` -> `{"text": "..."}` (zero `"response_kind"`).
+        let (sp_b, sp_s) = (dir.path().join("sp-b"), dir.path().join("sp-s"));
+        fs::create_dir_all(&sp_b).unwrap(); fs::create_dir_all(&sp_s).unwrap();
+        let inv_b = match sample_invoke_command("r-b", &sp_b) { Command::Invoke(i) => *i, _ => unreachable!() };
+        let inv_s = match sample_invoke_command("r-s", &sp_s) { Command::Invoke(i) => *i, _ => unreachable!() };
+        let mut ex = BTreeMap::from([("response_kind".into(), json!("ask_texts")), ("finish_reason".into(), json!("stop"))]);
+        write_plugin_spool_outputs(&inv_b, &OutputSchema::List("texts".into()), "qwen4", &AppOutputs::TextBatch { texts: vec!["a".into(), "b".into()], extra_doc_fields: ex.clone(), peak_vram_bytes: 10 }).unwrap();
+        let doc_b: Value = serde_json::from_slice(&fs::read(sp_b.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!((&doc_b["texts"], &doc_b["finish_reason"], doc_b.get("text"), doc_b.get("response_kind")), (&json!(["a", "b"]), &json!("stop"), None, None));
+        ex.insert("response_kind".into(), json!("single_text"));
+        write_plugin_spool_outputs(&inv_s, &OutputSchema::Single("text".into()), "qwen4", &AppOutputs::Text { text: "solo".into(), extra_doc_fields: ex, peak_vram_bytes: 10 }).unwrap();
+        let doc_s: Value = serde_json::from_slice(&fs::read(sp_s.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+        assert_eq!((&doc_s["text"], &doc_s["finish_reason"], doc_s.get("response_kind")), (&json!("solo"), &json!("stop"), None));
+    }
+
+    #[test]
+    fn worker_preemption_polish_replies_drains_and_emits_residency_reports() {
+        struct ChannelSink(mpsc::Sender<Frame>);
+        impl FrameSink for ChannelSink {
+            fn send_frame(&self, v: &Value) -> io::Result<()> { let _ = self.0.send(serde_json::from_value(v.clone()).unwrap()); Ok(()) }
+        }
+        let (tx, rx) = mpsc::channel();
+        let sink: Arc<dyn FrameSink> = Arc::new(ChannelSink(tx));
+        let (reg, ws) = (ActiveYieldRegistry::default(), WorkerState::new(&[0]));
+        let gpu = ws.gpu_uuid();
+        let st = |ep| executor_api::GangControlStamp { pause_epoch: ep, worker_incarnation: ws.worker_incarnation(), ..Default::default() };
+
+        // 1. Missing gate & cancelled/un-stopped gate BOTH emit `AckNotYieldable` (never silent!).
+        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "missing".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let f = rx.recv().unwrap();
+        assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "no_active_yield_gate"));
+        let _u = reg.register("req-u", 0, None, 0);
+        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-u".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let f = rx.recv().unwrap();
+        assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "cancelled"));
+        reg.unregister("req-u");
+
+        // 2. Missing active NCCL comm refuses `collectives_drained: true` with `AckNotYieldable`.
+        let bad = reg.register("req-bad", 999, None, 0);
+        let bg = Arc::clone(&bad);
+        let bw = std::thread::spawn(move || { let _lg = bg.enter_loop(); while !bg.is_yield_requested() { std::thread::yield_now(); } let _ = bg.maybe_yield_at_step_boundary(1, None, || Ok(0), || Ok(())); });
+        reg.suspend_gang(executor_api::SuspendGang { request_id: "req-bad".into(), stamp: st(2), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let f = rx.recv().unwrap();
+        assert!(f.event == Some(Event::AckNotYieldable) && f.not_yieldable_reason.contains("nccl_comm_missing"));
+        bw.join().unwrap(); reg.unregister("req-bad");
+
+        // 3. Valid comm -> `GangStepStopped`, `YieldLenderVram` -> `AckYielded` + `ResidencyReport`, `RestoreLender` -> `LenderRestored` + `ResidencyReport`.
+        ws.nccl_comm_table().insert_stub_for_test(42, 42, vec![gpu.clone()], 0, 1, vec![0], 0);
+        let gate = reg.register("req-ok", 42, None, 0);
+        let g = Arc::clone(&gate);
+        let w = std::thread::spawn(move || { let _lg = g.enter_loop(); while !g.is_yield_requested() { std::thread::yield_now(); } g.maybe_yield_at_step_boundary(2, None, || Ok(4096), || Ok(())).unwrap(); });
+        reg.suspend_gang(executor_api::SuspendGang { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let stopped = rx.recv().unwrap();
+        assert!(stopped.event == Some(Event::GangStepStopped) && stopped.collectives_drained && stopped.step_idx == Some(2));
+        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let y = rx.recv().unwrap();
+        assert_eq!((y.event, y.freed_vram_bytes, rx.recv().unwrap().event), (Some(Event::AckYielded), Some(4096), Some(Event::ResidencyReport)));
+        reg.restore_lender(executor_api::RestoreLender { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), host_ram_credit_bytes: None }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let r = rx.recv().unwrap();
+        assert_eq!((r.event, r.restore_ok, rx.recv().unwrap().event), (Some(Event::LenderRestored), Some(true), Some(Event::ResidencyReport)));
+        reg.resume_gang(executor_api::ResumeGang { request_id: "req-ok".into(), stamp: st(3), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        assert_eq!(rx.recv().unwrap().event, Some(Event::GangResumed));
+        w.join().unwrap(); reg.unregister("req-ok");
     }
 }

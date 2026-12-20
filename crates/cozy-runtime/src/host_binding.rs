@@ -196,12 +196,14 @@ impl AppBinding<'_> {
 }
 
 /// Metadata available during `PrepareRequest` before device execution.
+#[derive(Default)]
 pub struct PrepareMeta<'a> {
     pub application: &'a str,
     pub variant_name: &'a str,
     pub block_count: usize,
     pub residency_mode: Option<Value>,
     pub output_schema: Option<&'a OutputSchema>,
+    pub encode_only: bool,
 }
 
 /// Execution policies resolved once by the host from the request/profile and device caps.
@@ -470,6 +472,13 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// Multi-turn / batch text result document (`{"texts": [...]}`) with optional extra top-level
+    /// metadata fields (`cr-401`).
+    TextBatch {
+        texts: Vec<String>,
+        extra_doc_fields: BTreeMap<String, Value>,
+        peak_vram_bytes: u64,
+    },
     /// Option B Ulysses follower rank (`rank > 0`) completed distributed denoising cleanly without
     /// emitting spool artifacts (`cl-1444`).
     FollowerCompleted { peak_vram_bytes: u64 },
@@ -484,7 +493,8 @@ impl AppOutputs {
             | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. }
             | Self::Video { peak_vram_bytes, .. }
-            | Self::Text { peak_vram_bytes, .. } => *peak_vram_bytes,
+            | Self::Text { peak_vram_bytes, .. }
+            | Self::TextBatch { peak_vram_bytes, .. } => *peak_vram_bytes,
         }
     }
 

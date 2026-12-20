@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use qwen_lm::{
-    ChatTemplateMode, NativeTextEncoderConfig, NativeTextEncoderService, QwenArch,
+    ChatTemplateMode, NativeTextEncoderConfig, NativeTextEncoderService, QwenArch, TargetPlatform,
 };
 use strassen::Error;
 use strassen::ctx::StepCtx;
@@ -404,10 +404,11 @@ pub fn evaluate_native_te_eligibility(
     precomputed_override: Option<&Path>,
     resolved_source: Option<&ResolvedNativeTeSource>,
 ) -> NativeTeEligibility {
+    let is_metal = cfg!(feature = "metal") && engine.is_metal();
     evaluate_native_te_eligibility_with_env(
-        cfg!(feature = "cuda"),
-        cfg!(target_os = "macos"),
-        engine.is_cuda(),
+        is_metal || cfg!(feature = "cuda"),
+        is_metal || cfg!(target_os = "macos"),
+        engine.is_cuda() || is_metal,
         cuda_ggml_ops_available,
         cfg,
         precomputed_override,
@@ -471,15 +472,19 @@ pub fn evaluate_native_te_eligibility_with_qualified(
             detail: "explicit --llm-socket endpoint pinned by caller".into(),
         };
     }
-    if is_macos || !cuda_feature_compiled || !engine_is_cuda {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::NonCudaBackend,
-            detail: if is_macos {
-                "macOS Metal retains cozy-llama fallback under D3".into()
-            } else {
-                "non-CUDA engine retains cozy-llama fallback under D3".into()
-            },
+    let platform = match (is_macos, cuda_feature_compiled && engine_is_cuda, cuda_ggml_ops_available) {
+        (true, true, true) => TargetPlatform::MacOsMetal,
+        (false, true, _) if cfg!(target_os = "windows") => TargetPlatform::WindowsCuda,
+        (false, true, _) => TargetPlatform::LinuxCuda,
+        _ => TargetPlatform::Cpu,
+    };
+    if platform == TargetPlatform::Cpu {
+        let (reason, detail) = if is_macos && cuda_feature_compiled && engine_is_cuda && !cuda_ggml_ops_available {
+            (NativeTeFallbackReason::CudaGgmlOpsUnavailable, "macOS Metal ggml kernel ops unavailable (`has_ggml_ops() == false`)")
+        } else {
+            (NativeTeFallbackReason::NonCudaBackend, if is_macos { "macOS non-Metal engine retains cozy-llama fallback under D3" } else { "non-CUDA engine retains cozy-llama fallback under D3" })
         };
+        return NativeTeEligibility::FallbackToCozyLlama { reason, detail: detail.into() };
     }
     if !cuda_ggml_ops_available {
         return NativeTeEligibility::FallbackToCozyLlama {
@@ -533,9 +538,9 @@ pub fn evaluate_native_te_eligibility_with_qualified(
     }
 }
 
-/// Probe whether `engine` has live CUDA `ggml-cuda` ops loaded in its sidecar.
+/// Probe whether `engine` has live CUDA/Metal `ggml` ops loaded.
 pub fn probe_engine_has_ggml_ops(engine: &Arc<Engine>) -> bool {
-    if !engine.is_cuda() {
+    if !engine.is_cuda() && !engine.is_metal() {
         return false;
     }
     StepCtx::with_engine(Arc::clone(engine), 64 * 1024)
@@ -1352,22 +1357,23 @@ mod tests {
             }
         );
 
-        // 2. macOS Metal ALWAYS falls back to cozy-llama under D3.
-        let mac = evaluate_native_te_eligibility_with_env(
-            true,
-            true,
-            true,
-            true,
-            &base_cfg,
-            None,
-            Some(&qwen3_src),
+        // 2. macOS Metal (`TargetPlatform::MacOsMetal`) is allowed when `has_ggml_ops()` is true
+        //    (still fail-closed on `NATIVE_TE_QUALIFIED_ARCHES = &[]`), and falls back without GGML ops or on CPU.
+        assert_eq!(
+            evaluate_native_te_eligibility_with_qualified(true, true, true, true, &base_cfg, None, Some(&qwen3_src), &[QwenArch::Qwen3]),
+            NativeTeEligibility::Eligible { arch: QwenArch::Qwen3, source: NativeTeSourceKind::GgufFile }
         );
         assert!(matches!(
-            mac,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::NonCudaBackend,
-                ..
-            }
+            evaluate_native_te_eligibility_with_env(true, true, true, true, &base_cfg, None, Some(&qwen3_src)),
+            NativeTeEligibility::FallbackToCozyLlama { reason: NativeTeFallbackReason::ParityUnverified, .. }
+        ));
+        assert!(matches!(
+            evaluate_native_te_eligibility_with_env(true, true, true, false, &base_cfg, None, Some(&qwen3_src)),
+            NativeTeEligibility::FallbackToCozyLlama { reason: NativeTeFallbackReason::CudaGgmlOpsUnavailable, .. }
+        ));
+        assert!(matches!(
+            evaluate_native_te_eligibility_with_env(true, true, false, true, &base_cfg, None, Some(&qwen3_src)),
+            NativeTeEligibility::FallbackToCozyLlama { reason: NativeTeFallbackReason::NonCudaBackend, .. }
         ));
 
         // 3. Non-CUDA engine or missing ggml ops falls back cleanly.
