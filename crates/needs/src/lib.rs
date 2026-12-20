@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
 };
 
-use api::interface::{Field, Struct, Type};
+use api::interface::{Field, PromptSpec, Struct, Type};
 use estimate::AdmittedEstimate;
 use expr::{BinaryOp, Context, Expr, Literal, MacroKind, MapKey, Program, UnaryOp, Value as ExprValue};
 use serde::Deserialize as _;
@@ -812,10 +812,11 @@ fn typed(ty: &Type, held: &Value) -> Value {
             Value::Object(members.iter().map(|(name, held)| (name.clone(), typed(item, held))).collect())
         }
         (Type::Prompt(_), Value::String(text)) => serde_json::json!({"text": text, "references": []}),
-        (Type::Prompt(_), Value::Object(members)) => {
+        (Type::Prompt(spec), Value::Object(members)) => {
             let mut prompt = members.clone();
             prompt.entry("text").or_insert_with(|| Value::String(String::new()));
-            prompt.entry("references").or_insert_with(|| Value::Array(vec![]));
+            let refs = normalize_prompt_references(prompt.get("references"), spec);
+            prompt.insert("references".to_owned(), refs);
             Value::Object(prompt)
         }
         // A number its schema says is one, as one, so `request.duration / 15.0` reads a whole number sent as a number.
@@ -824,6 +825,76 @@ fn typed(ty: &Type, held: &Value) -> Value {
         // `T | None`, set: as `T`.
         (Type::Union { .. }, held) if !std::ptr::eq(ty.plain(), ty) => typed(ty.plain(), held),
         (_, held) => held.clone(),
+    }
+}
+
+/// Media keys that identify a prompt reference's kind when `"type"` is omitted.
+const PROMPT_MEDIA_KEYS: [&str; 4] = ["image", "video", "audio", "text"];
+
+fn single_prompt_kind(spec: &PromptSpec) -> Option<&str> {
+    match spec.kinds() {
+        [only] if !only.is_empty() => Some(only.as_str()),
+        _ => None,
+    }
+}
+
+fn inferred_prompt_ref_type(obj: &Map<String, Value>, spec: &PromptSpec) -> Option<String> {
+    if let Some(kind) = obj.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(kind.to_owned());
+    }
+    let mut media_keys = PROMPT_MEDIA_KEYS
+        .into_iter()
+        .filter(|key| obj.get(*key).is_some_and(|v| !v.is_null()));
+    if let (Some(only), None) = (media_keys.next(), media_keys.next()) {
+        return Some(only.to_owned());
+    }
+    single_prompt_kind(spec).map(str::to_owned)
+}
+
+fn normalize_prompt_ref(item: &Value, map_key: Option<&str>, spec: &PromptSpec) -> Value {
+    match item {
+        Value::Object(members) => {
+            let mut obj = members.clone();
+            if let Some(key) = map_key {
+                obj.entry("key".to_owned())
+                    .or_insert_with(|| Value::String(key.to_owned()));
+            }
+            if obj.get("type").is_none_or(Value::is_null)
+                && let Some(inferred) = inferred_prompt_ref_type(&obj, spec)
+            {
+                obj.insert("type".to_owned(), Value::String(inferred));
+            }
+            Value::Object(obj)
+        }
+        Value::String(s) => {
+            let mut obj = Map::new();
+            if let Some(key) = map_key {
+                obj.insert("key".to_owned(), Value::String(key.to_owned()));
+            }
+            obj.insert("file".to_owned(), Value::String(s.clone()));
+            if let Some(kind) = single_prompt_kind(spec) {
+                obj.insert("type".to_owned(), Value::String(kind.to_owned()));
+            }
+            Value::Object(obj)
+        }
+        other => other.clone(),
+    }
+}
+
+fn normalize_prompt_references(refs: Option<&Value>, spec: &PromptSpec) -> Value {
+    match refs {
+        None | Some(Value::Null) => Value::Array(vec![]),
+        Some(Value::Array(items)) => {
+            Value::Array(items.iter().map(|item| normalize_prompt_ref(item, None, spec)).collect())
+        }
+        Some(Value::Object(entries)) => Value::Array(
+            entries
+                .iter()
+                .filter(|(_, item)| !item.is_null())
+                .map(|(key, item)| normalize_prompt_ref(item, Some(key.as_str()), spec))
+                .collect(),
+        ),
+        Some(other) => other.clone(),
     }
 }
 
@@ -1750,5 +1821,61 @@ mod tests {
             !turbo_ep["request"]["fields"].as_array().unwrap().iter().any(|f| f["name"] == "guidance"),
             "flux-2/generate_turbo (distilled Klein) must not advertise guidance"
         );
+    }
+
+    #[test]
+    fn prompt_reference_normalization_infers_missing_type_and_handles_shorthands() {
+        let make_entry = |prompt_type: Value| {
+            json!({
+                "name": "generate",
+                "request": {"fields": [{"name": "instructions", "type": prompt_type}]},
+                "models": [{"path": "generate.models.vae_encoder", "needs": r#"request.instructions.references.exists(r, r.type == "image")"#}]
+            })
+        };
+        let single_kind = make_entry(json!({"prompt": ["image"]}));
+        let multi_kind = make_entry(json!({"prompt": ["image", "audio"]}));
+        let eval = |entry: &Value, refs: Value| {
+            answers(entry, &json!({"instructions": {"text": "edit <fox>", "references": refs}}))
+        };
+
+        // 1. Object ref omitting `type`, string shorthand, and map-form refs on a single-kind image prompt -> needed.
+        for refs in [
+            json!([{"key": "fox", "file": "sha256:abc"}]),
+            json!(["sha256:abc"]),
+            json!({"fox": {"file": "sha256:abc"}}),
+            json!({"fox": "sha256:abc"}),
+        ] {
+            let ans = eval(&single_kind, refs);
+            assert!(ans.unanswered.is_empty(), "unexpected unanswered: {:?}", ans.unanswered);
+            assert!(ans.needed.contains("vae_encoder"));
+        }
+
+        // 2. Explicit `type: "audio"` is NEVER overwritten (single-kind or multi-kind) -> unneeded.
+        for entry in [&single_kind, &multi_kind] {
+            let ans = eval(entry, json!([{"key": "sfx", "type": "audio", "file": "sha256:aud"}]));
+            assert!(ans.unanswered.is_empty(), "unexpected unanswered: {:?}", ans.unanswered);
+            assert!(ans.unneeded.contains("vae_encoder") && !ans.needed.contains("vae_encoder"));
+        }
+
+        // 3. Explicit media key (`image`) on a multi-kind `["image", "audio"]` prompt infers `type: "image"`.
+        let ans = eval(&multi_kind, json!([{"key": "fox", "image": "sha256:abc"}]));
+        assert!(ans.unanswered.is_empty(), "unexpected unanswered: {:?}", ans.unanswered);
+        assert!(ans.needed.contains("vae_encoder"));
+
+        // 4. Multi-kind bare string shorthand & ambiguous multi-media-key object do not fabricate `type`.
+        let multi_ty = Type::Prompt(PromptSpec::from_kinds(vec!["image".into(), "audio".into()]));
+        assert_eq!(
+            typed(&multi_ty, &json!({"text": "hi", "references": ["sha256:abc", {"image": "a", "audio": "b"}]})),
+            json!({"text": "hi", "references": [{"file": "sha256:abc"}, {"image": "a", "audio": "b"}]})
+        );
+
+        // 5. Real `minimax-h3-image/generate` builtin evaluates object ref without `type` cleanly.
+        let h3_img = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin").interface_value();
+        let ans = Admitted::of(&h3_img).answers(
+            "generate",
+            &json!({"instructions": {"text": "edit <fox>", "references": [{"key": "fox", "file": "sha256:abc"}]}}),
+        );
+        assert!(ans.unanswered.is_empty(), "minimax-h3-image unanswered: {:?}", ans.unanswered);
+        assert!(ans.needed.contains("vae_encoder"));
     }
 }
