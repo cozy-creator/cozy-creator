@@ -452,6 +452,8 @@ impl Attention {
             }
         };
 
+        let _verify = ctx.enter_verified_op("sdpa", &[out]);
+
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             return self.forward_cuda_into(ctx, q, &k_eff, &v_eff, &spec, scale, out);
@@ -2796,6 +2798,7 @@ fn copy_tensor_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()>
             dst.dtype()
         )));
     }
+    let _verify = ctx.enter_verified_op("copy_into", &[dst]);
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let src_c = contiguous(ctx, src)?;

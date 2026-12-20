@@ -310,7 +310,10 @@ impl RMSNorm {
                         self.zero_center,
                         self.eps,
                         cuda.compute_stream(),
-                    )
+                    )?;
+                    s.record_verified_op("gate_residual_in_place", &[residual]);
+                    s.record_verified_op("rms_norm", &[out]);
+                    Ok(())
                 });
             }
         }
@@ -359,6 +362,7 @@ impl RMSNorm {
             )));
         }
         let rows = residual.numel() / cols;
+        let _verify = ctx.enter_verified_op_bytes("rms_norm_fp8", (residual.numel() + rows * 4) as u64, false);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -644,6 +648,7 @@ impl RMSNorm {
             } else {
                 rows_per_scale
             };
+            let _verify = s.enter_verified_op("rms_norm", &[out]);
 
             #[cfg(feature = "metal")]
             if s.engine().is_metal() {
@@ -1138,6 +1143,7 @@ impl RMSNorm2d {
                 .alloc([batch, channels, h, w], x.dtype())?
                 .with_layout(Layout::Nchw));
         }
+        let _verify = ctx.enter_verified_op_bytes("rms_norm_2d", x.byte_len() as u64, false);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -1532,6 +1538,7 @@ impl LayerNorm {
             } else {
                 rows_per_scale
             };
+            let _verify = s.enter_verified_op("layer_norm", &[out]);
 
             #[cfg(feature = "metal")]
             if s.engine().is_metal() {
@@ -2257,6 +2264,7 @@ impl GroupNorm {
         } else {
             x.shape()[2..].iter().copied().product()
         };
+        let _verify = ctx.enter_verified_op_bytes("group_norm", x.byte_len() as u64, false);
 
         if is_nhwc {
             #[cfg(feature = "metal")]
@@ -2681,6 +2689,7 @@ impl LayerScale {
             )));
         }
         let rows = x.numel() / cols;
+        let _verify = ctx.enter_verified_op("layer_scale", &[x]);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -2786,6 +2795,12 @@ impl AdalnTable {
                 self.num_rows
             )));
         }
+        if !ctx.engine().is_dry_run() {
+            let entry_bytes = (self.dim * self.table.dtype.byte_size()) as u64;
+            for _ in 0..self.num_params {
+                let _ = ctx.enter_verified_op_bytes("adaln_lookup", entry_bytes, false);
+            }
+        }
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             let row = if self.table.as_tensor().ndim() == 2 {
@@ -2863,6 +2878,7 @@ impl AdalnTable {
             None => false,
         };
         let out = ctx.alloc([self.num_params, frames, self.dim], self.table.dtype)?;
+        let _verify = ctx.enter_verified_op("adaln_add_to_temb", &[&out]);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {

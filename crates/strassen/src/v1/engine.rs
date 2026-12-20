@@ -58,6 +58,8 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
 use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
 #[cfg(feature = "cuda")]
+pub use crate::nccl_ffi::{NcclProcessRankComm, NcclUniqueId};
+#[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
@@ -2104,6 +2106,33 @@ impl Engine {
             if g.tape.collective_bytes_per_rank.len() < per_rank.len() { g.tape.collective_bytes_per_rank.resize(per_rank.len(), 0); }
             for (slot, &b) in g.tape.collective_bytes_per_rank.iter_mut().zip(per_rank) { *slot = (*slot).max(b); }
         });
+    }
+
+    /// Real mapped persistent bytes in `varena::PersistentPool` on CUDA (`0` on non-CUDA backends).
+    #[inline]
+    pub(crate) fn observed_varena_persistent_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend { return c.varena_device.stats().persistent_mapped_bytes as u64; }
+        0
+    }
+
+    /// Query real `cudnn-frontend` workspace bytes for a parsed Stage 1 `vendor_plan_tag` (zero GPU alloc).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn query_vendor_plan_workspace(&self, tag: &crate::toolkit::plan::ParsedVendorPlanTag) -> std::result::Result<Option<u64>, String> {
+        let EngineBackend::Cuda(cuda) = &self.backend else { return Err("engine is not CUDA-backed".into()); };
+        let _ctx = cuda.driver.push_context(cuda.context).map_err(|e| format!("failed to push CUDA context: {e}"))?;
+        use crate::toolkit::plan::ParsedVendorPlanTag;
+        let res = match *tag {
+            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, is_f16 } =>
+                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, is_f16),
+            ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, is_f16 } => {
+                if groups != 1 { return Err(format!("cuDNN Conv2d does not support groups={groups}")); }
+                cuda.ops.conv2d_workspace_bytes(n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, is_nhwc, is_f16)
+            }
+            ParsedVendorPlanTag::Conv3d { n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, is_ndhwc } =>
+                cuda.ops.conv3d_workspace_bytes(n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, is_ndhwc),
+        };
+        res.map_err(|e| e.to_string())
     }
 
     /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine
@@ -6664,20 +6693,27 @@ impl CudaEngineInner {
 // ============================================================================
 
 #[cfg(feature = "cuda")]
+static NEXT_PG_COMM_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "cuda")]
 enum CliqueWorldHandle {
     Owned(Box<NcclWorld>),
     Shared(Arc<NcclWorld>),
+    ProcessRank(Arc<NcclProcessRankComm>),
 }
 
 #[cfg(feature = "cuda")]
-impl std::ops::Deref for CliqueWorldHandle {
-    type Target = NcclWorld;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
+impl CliqueWorldHandle {
+    fn version(&self) -> i32 { match self { Self::Owned(w) => w.version(), Self::Shared(w) => w.version(), Self::ProcessRank(c) => c.version() } }
+    fn is_revoked(&self) -> bool { match self { Self::Owned(w) => w.is_revoked(), Self::Shared(w) => w.is_revoked(), Self::ProcessRank(c) => c.is_revoked() } }
+    fn is_rank_aborted(&self, rank: usize) -> bool { match self { Self::Owned(w) => w.is_rank_aborted(rank), Self::Shared(w) => w.is_rank_aborted(rank), Self::ProcessRank(c) => c.is_aborted() } }
+    fn revoke_and_wait(&self, timeout: Duration) -> Result<()> { match self { Self::Owned(w) => w.revoke_and_wait(timeout), Self::Shared(w) => w.revoke_and_wait(timeout), Self::ProcessRank(c) => { c.revoke(); Ok(()) } } }
+    fn abort_rank_if_needed(&self, rank: usize) { match self { Self::Owned(w) => w.abort_rank_if_needed(rank), Self::Shared(w) => w.abort_rank_if_needed(rank), Self::ProcessRank(c) => if c.is_revoked() { c.abort(); } } }
+    fn rank(&self, rank: usize) -> Result<NcclRankComm<'_>> {
         match self {
-            Self::Owned(w) => w,
-            Self::Shared(w) => w,
+            Self::Owned(w) => w.rank(rank),
+            Self::Shared(w) => w.rank(rank),
+            Self::ProcessRank(c) => if rank != c.rank() { Err(Error::Config(format!("ProcessGroup rank {rank} != NcclProcessRankComm rank {}", c.rank()))) } else { c.as_rank_comm() },
         }
     }
 }
@@ -6763,6 +6799,8 @@ impl Drop for NcclCliqueState {
 pub struct ProcessGroup {
     world_size: usize,
     rank: usize,
+    comm_generation: u64,
+    ordered_physical_ranks: Vec<u32>,
     #[cfg(feature = "cuda")]
     clique: Option<Arc<NcclCliqueState>>,
 }
@@ -6772,6 +6810,8 @@ impl fmt::Debug for ProcessGroup {
         f.debug_struct("ProcessGroup")
             .field("world_size", &self.world_size)
             .field("rank", &self.rank)
+            .field("comm_generation", &self.comm_generation)
+            .field("ordered_physical_ranks", &self.ordered_physical_ranks)
             .finish()
     }
 }
@@ -6782,6 +6822,8 @@ impl ProcessGroup {
         Arc::new(Self {
             world_size: 1,
             rank: 0,
+            comm_generation: 0,
+            ordered_physical_ranks: vec![0],
             #[cfg(feature = "cuda")]
             clique: None,
         })
@@ -6789,17 +6831,24 @@ impl ProcessGroup {
 
     /// Simulated multi-rank process group for offline CPU Ulysses sharding/planning tests.
     pub fn simulated_cpu(world_size: usize, rank: usize) -> Result<Arc<Self>> {
+        let ranks = (0..world_size).map(|r| u32::try_from(r).map_err(|_| Error::Config("world_size overflows u32".into()))).collect::<Result<Vec<_>>>()?;
+        Self::simulated_cpu_with_ranks(world_size, rank, 0, ranks)
+    }
+
+    /// Simulated multi-rank process group with explicit `comm_generation` and canonical `ordered_physical_ranks`.
+    pub fn simulated_cpu_with_ranks(world_size: usize, rank: usize, comm_generation: u64, ordered_physical_ranks: Vec<u32>) -> Result<Arc<Self>> {
         if world_size == 0 || rank >= world_size {
-            return Err(Error::Config(format!(
-                "invalid ProcessGroup rank={rank} for world_size={world_size}"
-            )));
+            return Err(Error::Config(format!("invalid ProcessGroup rank={rank} for world_size={world_size}")));
         }
-        Ok(Arc::new(Self {
-            world_size,
-            rank,
-            #[cfg(feature = "cuda")]
-            clique: None,
-        }))
+        if ordered_physical_ranks.len() != world_size {
+            return Err(Error::Config(format!("ProcessGroup ordered_physical_ranks len {} != world_size {world_size}", ordered_physical_ranks.len())));
+        }
+        for (i, &r) in ordered_physical_ranks.iter().enumerate() {
+            if ordered_physical_ranks[..i].contains(&r) {
+                return Err(Error::Config(format!("ProcessGroup duplicate physical rank {r} in {ordered_physical_ranks:?}")));
+            }
+        }
+        Ok(Arc::new(Self { world_size, rank, comm_generation, ordered_physical_ranks, #[cfg(feature = "cuda")] clique: None }))
     }
 
     /// Safe multi-GPU constructor initializing a full clique of [`ProcessGroup`] handles across
@@ -6826,8 +6875,9 @@ impl ProcessGroup {
                 )));
             }
         }
+        let ordered_physical_ranks: Vec<u32> = devices.iter().map(|&d| d as u32).collect();
         if devices.len() == 1 {
-            return Ok(vec![Self::single()]);
+            return Ok(vec![Arc::new(Self { world_size: 1, rank: 0, comm_generation: 0, ordered_physical_ranks, #[cfg(feature = "cuda")] clique: None })]);
         }
         #[cfg(feature = "cuda")]
         {
@@ -6845,6 +6895,7 @@ impl ProcessGroup {
                 .join()
                 .map_err(|_| Error::Kernel("NCCL clique init thread panicked".into()))??;
             let world_size = world.world_size();
+            let comm_generation = NEXT_PG_COMM_GENERATION.fetch_add(1, Ordering::Relaxed);
             let clique = Arc::new(NcclCliqueState {
                 world: Some(CliqueWorldHandle::Owned(Box::new(world))),
                 ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
@@ -6855,6 +6906,8 @@ impl ProcessGroup {
                     Arc::new(Self {
                         world_size,
                         rank,
+                        comm_generation,
+                        ordered_physical_ranks: ordered_physical_ranks.clone(),
                         clique: Some(Arc::clone(&clique)),
                     })
                 })
@@ -6862,6 +6915,7 @@ impl ProcessGroup {
         }
         #[cfg(not(feature = "cuda"))]
         {
+            let _ = ordered_physical_ranks;
             Err(Error::CudaUnavailable(format!(
                 "ProcessGroup::init_all with {} devices requires --features cuda",
                 devices.len()
@@ -6879,6 +6933,8 @@ impl ProcessGroup {
                 "ProcessGroup rank {rank} out of bounds for NcclWorld world_size {world_size}"
             )));
         }
+        let ordered_physical_ranks = world.devices().iter().map(|&d| u32::try_from(d).unwrap_or(0)).collect();
+        let comm_generation = NEXT_PG_COMM_GENERATION.fetch_add(1, Ordering::Relaxed);
         let clique = Arc::new(NcclCliqueState {
             world: Some(CliqueWorldHandle::Shared(world)),
             ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
@@ -6887,8 +6943,27 @@ impl ProcessGroup {
         Ok(Arc::new(Self {
             world_size,
             rank,
+            comm_generation,
+            ordered_physical_ranks,
             clique: Some(clique),
         }))
+    }
+
+    /// Live cross-process Option B NCCL process group backed by [`NcclProcessRankComm`] (`cl-1444`).
+    #[cfg(feature = "cuda")]
+    pub fn from_rank_comm(comm: Arc<NcclProcessRankComm>) -> Result<Arc<Self>> {
+        let (world_size, rank) = (comm.world_size(), comm.rank());
+        if world_size == 0 || rank >= world_size || comm.ordered_physical_ranks().len() != world_size {
+            return Err(Error::Config(format!("invalid NcclProcessRankComm rank={rank}, world_size={world_size}, phys={:?}", comm.ordered_physical_ranks())));
+        }
+        if !comm.is_live() { return Err(Error::Cancelled); }
+        let (comm_generation, ordered_physical_ranks) = (comm.comm_generation(), comm.ordered_physical_ranks().to_vec());
+        let clique = Arc::new(NcclCliqueState {
+            world: Some(CliqueWorldHandle::ProcessRank(comm)),
+            ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
+            poisoned: AtomicBool::new(false),
+        });
+        Ok(Arc::new(Self { world_size, rank, comm_generation, ordered_physical_ranks, clique: Some(clique) }))
     }
 
     /// Release all cached Ulysses All-to-All workspaces and retained `Engine` references for this
@@ -7013,6 +7088,11 @@ impl ProcessGroup {
     pub fn rank(&self) -> usize {
         self.rank
     }
+
+    /// Monotonic communicator generation (`0` for single-GPU/unversioned CPU) for [`crate::graph_cache::GraphKey`].
+    #[inline] pub fn comm_generation(&self) -> u64 { self.comm_generation }
+    /// Canonical ordered physical GPU ordinals participating in this process group for [`crate::graph_cache::GraphKey`].
+    #[inline] pub fn ordered_physical_ranks(&self) -> &[u32] { &self.ordered_physical_ranks }
 
     #[inline]
     pub fn is_distributed(&self) -> bool {
@@ -8781,5 +8861,32 @@ mod tests {
             ),
             Err(Error::Weights(_))
         ));
+    }
+
+    #[test]
+    fn process_group_comm_generation_ordered_physical_ranks_and_graph_key() {
+        use crate::toolkit::graph_cache::GraphKey;
+        let single = ProcessGroup::single();
+        assert_eq!((single.world_size(), single.rank(), single.comm_generation(), single.ordered_physical_ranks()), (1, 0, 0, &[0][..]));
+        let dev3 = &ProcessGroup::init_all(&[3]).unwrap()[0];
+        assert_eq!((dev3.comm_generation(), dev3.ordered_physical_ranks()), (0, &[3][..]));
+        let sim = ProcessGroup::simulated_cpu(4, 2).unwrap();
+        assert_eq!((sim.comm_generation(), sim.ordered_physical_ranks()), (0, &[0, 1, 2, 3][..]));
+
+        let pg_a = ProcessGroup::simulated_cpu_with_ranks(4, 1, 41, vec![2, 3, 5, 7]).unwrap();
+        let pg_b = ProcessGroup::simulated_cpu_with_ranks(4, 1, 42, vec![2, 3, 5, 7]).unwrap();
+        let pg_c = ProcessGroup::simulated_cpu_with_ranks(4, 1, 41, vec![7, 5, 3, 2]).unwrap();
+        assert_eq!((pg_a.comm_generation(), pg_a.ordered_physical_ranks()), (41, &[2, 3, 5, 7][..]));
+        assert!(ProcessGroup::simulated_cpu_with_ranks(2, 0, 1, vec![0]).is_err());
+        assert!(ProcessGroup::simulated_cpu_with_ranks(2, 0, 1, vec![3, 3]).is_err());
+        assert!(ProcessGroup::simulated_cpu_with_ranks(2, 2, 1, vec![0, 1]).is_err());
+
+        let key = |pg: &ProcessGroup| GraphKey::builder(0, 0).comm(pg.comm_generation(), pg.ordered_physical_ranks().to_vec()).build().fingerprint();
+        assert_ne!(key(&pg_a), key(&pg_b), "distinct comm_generation must produce distinct GraphKey");
+        assert_ne!(key(&pg_a), key(&pg_c), "distinct ordered_physical_ranks must produce distinct GraphKey");
+        #[cfg(feature = "cuda")]
+        {
+            let _ctor: fn(Arc<NcclProcessRankComm>) -> Result<Arc<ProcessGroup>> = ProcessGroup::from_rank_comm;
+        }
     }
 }

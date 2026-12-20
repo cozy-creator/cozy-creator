@@ -7342,6 +7342,64 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Query exact `cudnn-frontend` SDPA workspace bytes (MHA/GQA, BF16/FP16) with zero GPU alloc.
+    /// Returns `Ok(None)` when cuDNN is unavailable or declines the shape (never fabricates `0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_workspace_bytes(
+        &self, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, causal: bool, is_f16: bool,
+    ) -> Result<Option<u64>> {
+        if batch <= 0 || h_q <= 0 || h_kv <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 || h_q % h_kv != 0 {
+            return Ok(None);
+        }
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let (q_s, kv_s) = (i64::from(h_q) * i64::from(head_dim), i64::from(h_kv) * i64::from(head_dim));
+        if h_q == h_kv && let Some(f) = if is_f16 { cudnn.sdpa_f16_workspace_bytes } else { cudnn.sdpa_workspace_bytes } {
+            // SAFETY: Validated positive dims/strides; sidecar workspace query performs zero GPU allocation.
+            let ws = unsafe { f(batch, h_q, seq_q, seq_k, head_dim, q_s, kv_s, kv_s, q_s, c_int::from(causal)) };
+            return Ok((ws >= 0).then_some(ws as u64));
+        }
+        let desc = StrassenCudnnSdpaDesc {
+            dtype: if is_f16 { StrassenCudnnSdpaDesc::DTYPE_F16 } else { StrassenCudnnSdpaDesc::DTYPE_BF16 },
+            batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal),
+            q_batch_stride: -1, q_seq_stride: q_s, k_batch_stride: -1, k_seq_stride: kv_s,
+            v_batch_stride: -1, v_seq_stride: kv_s, o_batch_stride: -1, o_seq_stride: q_s,
+            has_bias: 0, bias_b: 0, bias_h: 0, bias_q: 0, bias_k: 0, bias_is_f32: 0,
+        };
+        let mut ws: usize = 0;
+        // SAFETY: `desc` and `ws` are valid stack values; `sdpa_prepare_desc` performs zero GPU allocation.
+        let rc = unsafe { (cudnn.sdpa_prepare_desc)(&desc, &mut ws) };
+        Ok((rc == 0).then_some(ws as u64))
+    }
+
+    /// Query exact `cudnn-frontend` Conv2d workspace + layout-transpose scratch bytes (zero GPU alloc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_workspace_bytes(
+        &self, n: i32, c_in: i32, h_in: i32, w_in: i32, c_out: i32, kh: i32, kw: i32,
+        sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, is_nhwc: bool, is_f16: bool,
+    ) -> Result<Option<u64>> {
+        let Some(f) = self.sidecar.cudnn().and_then(|c| if is_f16 { c.conv2d_f16_workspace_bytes } else { c.conv2d_workspace_bytes }) else {
+            return Ok(None);
+        };
+        let mut scratch: usize = 0;
+        // SAFETY: Sidecar Conv2d workspace query performs zero GPU allocation; `scratch` is a valid out-pointer.
+        let ws = unsafe { f(n, c_in, h_in, w_in, c_out, kh, kw, sh, sw, ph, pw, dh, dw, c_int::from(is_nhwc), &mut scratch) };
+        Ok((ws >= 0).then_some((ws as u64).saturating_add(scratch as u64)))
+    }
+
+    /// Query exact `cudnn-frontend` 5D Conv3d workspace + layout-transpose scratch bytes (`dtype_code`: 0=BF16, 1=F32, 2=FP16).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_workspace_bytes(
+        &self, n: i32, c_in: i32, d_in: i32, h_in: i32, w_in: i32, c_out: i32, kt: i32, kh: i32, kw: i32,
+        st: i32, sh: i32, sw: i32, ptl: i32, ptr: i32, ph: i32, pw: i32, dlt: i32, dlh: i32, dlw: i32,
+        dtype_code: c_int, is_ndhwc: bool,
+    ) -> Result<Option<u64>> {
+        let Some(f) = self.sidecar.cudnn().and_then(|c| c.conv3d_workspace_bytes) else { return Ok(None); };
+        let mut scratch: usize = 0;
+        // SAFETY: Sidecar 5D Conv3d workspace query performs zero GPU allocation; `scratch` is a valid out-pointer.
+        let ws = unsafe { f(n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, c_int::from(is_ndhwc), &mut scratch) };
+        Ok((ws >= 0).then_some((ws as u64).saturating_add(scratch as u64)))
+    }
+
     /// Run cuDNN 9 Flash SDPA (`sm_90` WGMMA FA3 / `sm_100`/`sm_103` `tcgen05` UMMA),
     /// falling back seamlessly to `flash_attention_d128` whenever cuDNN 9 is unavailable
     /// or declines the shape.

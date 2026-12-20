@@ -128,6 +128,7 @@ impl Conv2d {
         let out = ctx
             .alloc(out_shape, x_c.dtype())?
             .with_layout(if is_nhwc { Layout::Nhwc } else { Layout::Nchw });
+        let _verify = ctx.enter_verified_op("conv2d", &[&out]);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -1798,6 +1799,7 @@ impl Conv3d {
         };
         let (t_out, h_out, w_out) = self.output_thw_for_padding(t_in, h_in, w_in, padding)?;
         let c_out = cfg.out_channels;
+        let _verify = ctx.enter_verified_op_bytes("conv3d", (n * c_out * t_out * h_out * w_out * x.dtype().byte_size()) as u64, false);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -3432,6 +3434,7 @@ impl Conv1d {
         let c_out = self.config.out_channels;
         #[allow(unused_variables)]
         let (pad_left, pad_right) = self.config.pad_left_right();
+        let _verify = ctx.enter_verified_op_bytes("conv1d", (n * c_out * l_out * x.dtype().byte_size()) as u64, false);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -3956,6 +3959,7 @@ impl ConvTranspose1d {
         }
         let l_out = self.output_len(l_in)?;
         let c_out = self.config.out_channels;
+        let _verify = ctx.enter_verified_op_bytes("conv_transpose1d", (n * c_out * l_out * x.dtype().byte_size()) as u64, false);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {

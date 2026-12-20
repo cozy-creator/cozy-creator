@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
-use crate::toolkit::plan::DynamicBound;
+use crate::toolkit::plan::{DynamicBound, StepVerificationReport, StepVerifier, VerificationFailure};
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use crate::v1::engine::{
     Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
@@ -21,7 +21,7 @@ use crate::v1::engine::{
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
 use crate::v1::graph::{ActiveCaptureState, EagerThunk, GraphSegment};
-use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
+use crate::v1::tensor::{DType, IntoShape, PersistentHandle, StorageRef, Tensor};
 use crate::{Error, Result};
 
 /// Alignment of every bump allocation inside [`ScratchArena`] (matches CUDA TMA / vectorized
@@ -493,6 +493,19 @@ impl StepTelemetry {
     }
 }
 
+/// RAII guard for top-level verified op execution (zero overhead when no [`StepVerifier`] is attached).
+#[must_use]
+pub(crate) struct VerifiedOpGuard<'a>(Option<&'a StepCtx>);
+
+impl Drop for VerifiedOpGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0 {
+            ctx.verifier_op_depth.fetch_sub(1, Ordering::AcqRel);
+            ctx.with_verifier(|v| v.observe_varena_persistent(ctx.engine.observed_varena_persistent_bytes()));
+        }
+    }
+}
+
 /// Unified per-step execution context carrying execution [`Engine`], scratch arena, multi-GPU
 /// Ulysses [`ProcessGroup`], policies, LoRAs, cancellation, CUDA graph capture guards, and telemetry.
 #[derive(Debug)]
@@ -512,6 +525,9 @@ pub struct StepCtx {
     /// Last observed [`Engine::scratch_slab_epoch`]; mismatch after
     /// [`Engine::release_ephemeral_buffers`] triggers transparent slab re-materialization.
     last_slab_epoch: AtomicU64,
+    verifier_active: AtomicBool,
+    verifier_op_depth: AtomicUsize,
+    verifier: Mutex<Option<StepVerifier>>,
     telemetry: Mutex<StepTelemetry>,
 }
 
@@ -551,6 +567,9 @@ impl StepCtx {
             timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             last_slab_epoch: AtomicU64::new(slab_epoch),
+            verifier_active: AtomicBool::new(false),
+            verifier_op_depth: AtomicUsize::new(0),
+            verifier: Mutex::new(None),
             telemetry: Mutex::new(StepTelemetry {
                 scratch_capacity_bytes: cap,
                 ..StepTelemetry::default()
@@ -581,6 +600,9 @@ impl StepCtx {
             timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes,
             last_slab_epoch: AtomicU64::new(slab_epoch),
+            verifier_active: AtomicBool::new(false),
+            verifier_op_depth: AtomicUsize::new(0),
+            verifier: Mutex::new(None),
             telemetry: Mutex::new(StepTelemetry {
                 scratch_capacity_bytes: cap,
                 ..StepTelemetry::default()
@@ -726,6 +748,7 @@ impl StepCtx {
             let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             t.step_index = step;
         }
+        self.with_verifier(|v| v.observe_step_index(step));
         self.record_timeline_event("begin_step", None);
         step
     }
@@ -774,6 +797,7 @@ impl StepCtx {
                     .set_base_device_ptr(self.engine.scratch_base_device_ptr(arena_id));
                 Ok(())
             })?;
+        self.with_verifier(|v| v.observe_scratch_cursor(alloc.byte_offset.saturating_add(alloc.aligned_bytes)));
         let alias_group = self.engine.dry_run_alloc_scratch(shape.as_slice(), dtype, alloc.epoch);
         Ok(Tensor::from_scratch(alloc.arena_id, alloc.byte_offset, alloc.byte_len, alloc.epoch, shape, dtype, self.scratch.tracker())?.with_alias_group(alias_group))
     }
@@ -795,6 +819,7 @@ impl StepCtx {
         let byte_len = shape.byte_len(dtype)?;
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.alloc_persistent_backing(byte_len)?;
+        self.observe_verifier_persistent(byte_len as u64);
         let handle = Arc::new(PersistentHandle::with_backing(id, byte_len, None, backing));
         Tensor::from_persistent(handle, shape, dtype)
     }
@@ -855,6 +880,64 @@ impl StepCtx {
         if !self.engine.is_dry_run() { return false; }
         self.engine.dry_run_record_op(op_name, inputs, outputs, tag);
         true
+    }
+
+    /// Attach a live [`StepVerifier`] to this [`StepCtx`] (zero overhead when detached).
+    pub fn attach_step_verifier(&self, mut verifier: StepVerifier) {
+        verifier.bind_baselines(self.step_index(), self.scratch.cursor(), self.scratch.high_water_bytes(), self.engine.observed_varena_persistent_bytes());
+        *self.verifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(verifier);
+        self.verifier_op_depth.store(0, Ordering::Release);
+        self.verifier_active.store(true, Ordering::Release);
+    }
+    #[inline] pub fn has_step_verifier(&self) -> bool { self.verifier_active.load(Ordering::Acquire) }
+    pub fn detach_step_verifier(&self) -> Option<StepVerifier> {
+        self.verifier_active.store(false, Ordering::Release);
+        self.verifier_op_depth.store(0, Ordering::Release);
+        self.verifier.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    /// Finalize & detach the active [`StepVerifier`] against real unclamped `ScratchArena` + `varena` peaks.
+    pub fn finish_step_verification(&self) -> std::result::Result<StepVerificationReport, VerificationFailure> {
+        let Some(mut v) = self.detach_step_verifier() else {
+            return Err(VerificationFailure { planned_bytes: 0, observed_bytes: 0, op_mismatch: Some("no StepVerifier attached to StepCtx".into()) });
+        };
+        v.finish_with_observed(self.scratch.high_water_bytes() as u64, self.engine.observed_varena_persistent_bytes())
+    }
+    #[inline]
+    fn with_verifier(&self, f: impl FnOnce(&mut StepVerifier)) {
+        if self.verifier_active.load(Ordering::Relaxed)
+            && let Some(v) = self.verifier.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        { f(v); }
+    }
+    #[inline]
+    pub(crate) fn enter_verified_op<'a>(&'a self, op_name: &str, outputs: &[&Tensor]) -> VerifiedOpGuard<'a> {
+        if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
+        let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
+        let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
+        self.enter_verified_op_cold(op_name, out_bytes, all_pers)
+    }
+    #[inline]
+    pub(crate) fn enter_verified_op_bytes<'a>(&'a self, op_name: &str, out_bytes: u64, all_pers: bool) -> VerifiedOpGuard<'a> {
+        if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
+        self.enter_verified_op_cold(op_name, out_bytes, all_pers)
+    }
+    #[cold]
+    fn enter_verified_op_cold<'a>(&'a self, op_name: &str, out_bytes: u64, all_pers: bool) -> VerifiedOpGuard<'a> {
+        if self.verifier_op_depth.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_varena_persistent_bytes()));
+        }
+        VerifiedOpGuard(Some(self))
+    }
+    #[cfg(feature = "cuda")]
+    #[inline]
+    pub(crate) fn record_verified_op(&self, op_name: &str, outputs: &[&Tensor]) {
+        if !self.verifier_active.load(Ordering::Relaxed) || self.verifier_op_depth.load(Ordering::Acquire) != 0 { return; }
+        let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
+        let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
+        self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_varena_persistent_bytes()));
+    }
+    #[inline]
+    fn observe_verifier_persistent(&self, bytes: u64) {
+        self.with_verifier(|v| v.observe_persistent_alloc(bytes, self.engine.observed_varena_persistent_bytes()));
     }
 
     /// Breakable CUDA Graph escape hatch (`Capturing -> Eager -> Capturing`).
@@ -1182,6 +1265,7 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(data)?;
+        self.observe_verifier_persistent(expected_bytes as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             expected_bytes,
@@ -1207,6 +1291,7 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(data)?;
+        self.observe_verifier_persistent(expected_bytes as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             expected_bytes,
@@ -1248,6 +1333,7 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
+        self.observe_verifier_persistent(bytes.len() as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             bytes.len(),
@@ -1277,6 +1363,7 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
+        self.observe_verifier_persistent(bytes.len() as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             bytes.len(),
@@ -1307,6 +1394,7 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
+        self.observe_verifier_persistent(bytes.len() as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             bytes.len(),
@@ -1470,6 +1558,7 @@ impl StepCtx {
                 .checked_mul(pg.world_size())
                 .ok_or_else(|| Error::Config("gather_sequence output shape overflow".into()))?;
             let out = self.alloc(full_shape, local_c.dtype())?;
+            let _verify = self.enter_verified_op("all_gather", &[&out]);
             let cuda = self.engine.cuda_inner()?;
             let send_va = cuda.resolve_va(&local_c)?;
             let recv_va = cuda.resolve_va(&out)?;
@@ -1635,6 +1724,10 @@ impl StepCtx {
             } else {
                 None
             };
+            let _verify = match out_opt.as_ref() {
+                Some(o) => self.enter_verified_op("gather_ragged", &[o]),
+                None => self.enter_verified_op("gather_ragged", &[]),
+            };
             let cuda = self.engine.cuda_inner()?;
             let send_va = match local_c.as_ref() {
                 Some(t) => Some(cuda.resolve_va(t)?),
@@ -1763,6 +1856,7 @@ impl StepCtx {
             let mut full_shape = local.dim_vec();
             full_shape.as_mut_slice()[seq_axis] = total_rows;
             let out = self.alloc(full_shape, local.dtype())?;
+            let _verify = self.enter_verified_op("all_gather_ragged", &[&out]);
             if total_rows > 0 && row_bytes > 0 {
                 let cuda = self.engine.cuda_inner()?;
                 let send_va = match local_c.as_ref() {
@@ -2259,5 +2353,69 @@ mod tests {
         model_ctx.begin_step();
         let _c = model_ctx.alloc([8, 8], DType::F32).unwrap();
         assert_eq!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
+    }
+
+    #[test]
+    fn step_verifier_live_execution_passes_matching_tape_and_rejects_overshoot_or_undeclared_op() {
+        use crate::kernels::QuantLane;
+        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
+        use crate::v1::{nn, weights::WeightLoader};
+
+        let run_block = |ctx: &StepCtx, rms: &nn::RMSNorm, lin: &nn::Linear, x: &mut Tensor| -> Result<()> {
+            ctx.scope(|s| {
+                let h = rms.forward(s, x)?;
+                let act = nn::silu(s, &lin.forward(s, &h)?)?;
+                nn::add_in_place(s, x, &act)
+            })
+        };
+        let setup = |eng: Arc<Engine>| {
+            let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+            let wl = WeightLoader::synthetic_on(eng, QuantLane::Bf16, 19);
+            let x = ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
+            (ctx, wl.rms_norm("rms", 32, 1e-6).unwrap(), wl.linear("proj", 32, 32).unwrap(), x)
+        };
+
+        // 1. Stage 1 DryRun tape + Stage 2 plan.
+        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let (dry_ctx, dry_rms, dry_lin, mut dry_x) = setup(Arc::clone(&dry_eng));
+        dry_ctx.begin_step();
+        run_block(&dry_ctx, &dry_rms, &dry_lin, &mut dry_x).unwrap();
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+        // 2. Real CPU execution matching the dry-run tape PASSES live StepVerifier.
+        let (real_ctx, real_rms, real_lin, mut real_x) = setup(Engine::cpu(SmArch::Sm89));
+        assert!(real_ctx.finish_step_verification().is_err());
+        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        assert!(real_ctx.has_step_verifier());
+        real_ctx.begin_step();
+        run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
+        let report = real_ctx.finish_step_verification().expect("matching real step must pass");
+        assert!(!real_ctx.has_step_verifier());
+        assert_eq!((report.observed_op_count, report.observed_op_fingerprint), (4, report.expected_op_fingerprint));
+        assert!(report.observed_bytes <= report.planned_bytes);
+
+        // 3. Injecting an extra undeclared scratch allocation (> planned peak) FAILS loudly!
+        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.begin_step();
+        run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
+        real_ctx.scope(|s| s.alloc([1, 4096, 2048], DType::Bf16).map(|_| ())).unwrap();
+        let err = real_ctx.finish_step_verification().unwrap_err();
+        assert!(err.observed_bytes > err.planned_bytes && matches!(Error::from(err), Error::Config(_)));
+
+        // 4. Injecting an extra undeclared op OR wrong op FAILS loudly with structural mismatch!
+        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.begin_step();
+        run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
+        let _ = nn::silu(&real_ctx, &real_x).unwrap();
+        assert!(real_ctx.finish_step_verification().unwrap_err().op_mismatch.is_some());
+
+        real_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        real_ctx.begin_step();
+        real_ctx.scope(|s| {
+            let act = nn::gelu_tanh(s, &real_lin.forward(s, &real_rms.forward(s, &real_x)?)?)?;
+            nn::add_in_place(s, &mut real_x, &act)
+        }).unwrap();
+        assert!(real_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("gelu_tanh")));
     }
 }

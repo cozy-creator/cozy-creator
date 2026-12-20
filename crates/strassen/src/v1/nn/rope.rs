@@ -860,6 +860,10 @@ impl RopeTable {
         if rot_seq == 0 {
             return Ok(());
         }
+        let _verify = match k.as_deref() {
+            Some(kt) => ctx.enter_verified_op("rope", &[q, kt]),
+            None => ctx.enter_verified_op("rope", &[q]),
+        };
 
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
@@ -1120,6 +1124,10 @@ impl RopeTable {
             .map(|n| n.eps)
             .or_else(|| norm_k.map(|n| n.eps))
             .unwrap_or(1e-6);
+        let _verify = match k.as_deref() {
+            Some(kt) => ctx.enter_verified_op("rope", &[q, kt]),
+            None => ctx.enter_verified_op("rope", &[q]),
+        };
 
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
