@@ -41,8 +41,9 @@ use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::prepare::take_wire_field;
+use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
 use strassen_model::{
-    decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
+    decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession,
     BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput,
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     SlotPool, TapSample, TextEncodeRequest, WeightSlots,
@@ -158,52 +159,19 @@ pub fn flux3_klein_text_encode_request(
     req
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
-fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
+fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
+    let has_edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
     if prompt.references.len() > FLUX3_MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
             "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
             prompt.references.len()
         )));
     }
-    let mut out = Vec::with_capacity(prompt.references.len());
-    let mut edit_idx: Option<usize> = None;
-    for r in prompt.references {
-        let is_edit = parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedReference {
-            key: r.name,
-            media: r.media,
-            is_edit,
-            placement_box: None,
-        });
-    }
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-    }
-    Ok((prompt.text, out))
+    let refs = prompt.references.into_iter().enumerate().map(|(idx, r)| PreparedReference {
+        key: r.name, media: r.media, placement_box: None,
+        is_edit: idx == 0 && has_edit,
+    }).collect();
+    Ok((prompt.text, refs))
 }
 
 fn apply_boxes_map(
@@ -817,15 +785,10 @@ impl Flux3KleinPlugin {
 
         let use_cfg = !dit_cfg.flow_map && req.guidance_scale > 1.0;
         let neg_pair = if use_cfg {
-            let neg_out = ctx
-                .text_encoder()
-                .encode(&flux3_klein_text_encode_request(
-                    &req.negative_prompt,
-                    Some(expected_dim),
-                ))?;
-            let (neg_seq, _neg_dim) =
-                validate_text_embed_shape(&neg_out.shape, expected_dim, "negative_prompt")?;
-            Some((neg_seq, neg_out.to_bf16_bytes()))
+            let negative = flux3_klein_text_encode_request(&req.negative_prompt, Some(expected_dim));
+            Some(strassen_model::encode_text_bf16(
+                ctx.text_encoder(), &negative, expected_dim, None,
+            )?)
         } else {
             None
         };
@@ -1179,9 +1142,9 @@ impl Flux3KleinPlugin {
 
                 ctx.set_stage("decoding");
                 ctx.progress((img_idx as usize) + 1, num_images as usize);
-                let artifact = emit_rgba8_image(
+                let artifact = emit_rgba8_image_with_taps(
                     ctx, &rgba, out_w, out_h, req.output_format, Some(img_seed),
-                    Some(effective_prompt.clone()), false,
+                    Some(effective_prompt.clone()), false, ImageTaps::Every,
                 )?;
                 artifacts.push(artifact);
             }
@@ -1458,6 +1421,20 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
 #[cfg(test)]
 mod warm_va_safety_tests {
     use super::*;
+
+    #[test]
+    fn catalog_normalization_preserves_runtime_fields_and_rejects_ambiguous_input() {
+        let plugin = Flux3KleinPlugin::new();
+        let meta = PrepareMeta::default();
+        let prepared = plugin.prepare("", json!({
+            "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42
+        }), &meta).unwrap();
+        let req = prepared.into_request::<NormalizedFlux3Request>().unwrap();
+        assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
+        assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
+        assert!(plugin.prepare("generate", json!({"prompt":"a", "unknown":0}), &meta).is_err());
+    }
+
 
     #[test]
     fn flux3_rope_cache_reuses_va_and_fresh_rope_changes_graph_key() {

@@ -49,7 +49,7 @@ use strassen_components::vae::{
 };
 use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed,
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
@@ -353,38 +353,19 @@ fn parse_direct_reference_values(
     Ok(out)
 }
 
-fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
-    let text = prompt.text;
-    let mut out = Vec::with_capacity(prompt.references.len());
-    let mut edit_idx: Option<usize> = None;
-    for pref in prompt.references {
-        let is_edit = parse_role_is_edit(pref.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedReference {
-            media: DeferredStagedMedia::Staged(pref.media),
-            is_edit,
-        });
-    }
-    if out.len() > MAX_REFERENCES {
+fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
+    let has_edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
+    if prompt.references.len() > MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
             "FLUX.2 supports at most {MAX_REFERENCES} reference images (got {})",
-            out.len()
+            prompt.references.len()
         )));
     }
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-    }
-    Ok((text, out))
+    let refs = prompt.references.into_iter().enumerate().map(|(idx, r)| PreparedReference {
+        media: DeferredStagedMedia::Staged(r.media),
+        is_edit: idx == 0 && has_edit,
+    }).collect();
+    Ok((prompt.text, refs))
 }
 
 fn convert_and_validate_edit_frame(
@@ -1025,8 +1006,9 @@ impl Flux2Plugin {
             let effective_frame =
                 resolve_effective_edit_frame(req.edit_frame, *w0, *h0, eff_w, eff_h);
             if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
-                let prepared = prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, eff_w, eff_h)
-                    .map_err(ModelError::InvalidInput)?;
+                let prepared = strassen_model::apply_primary_edit_frame_rgb(
+                    rgb0, (*w0, *h0), (eff_w, eff_h), Some(effective_frame),
+                )?;
                 if req.edit_frame.is_some()
                     && outpaint_paste_allowed(
                         prepared.mask_gray.as_deref(),
@@ -1226,16 +1208,9 @@ impl Flux2Plugin {
                     let canvas_rgb = if *rw == eff_w && *rh == eff_h {
                         ref0_rgb.clone()
                     } else {
-                        let eff_frame = resolve_effective_edit_frame(
-                            req.edit_frame,
-                            *rw,
-                            *rh,
-                            eff_w,
-                            eff_h,
-                        );
-                        prepare_edit_frame(ref0_rgb, *rw, *rh, &eff_frame, eff_w, eff_h)
-                            .map_err(ModelError::InvalidInput)?
-                            .rgb
+                        strassen_model::apply_primary_edit_frame_rgb(
+                            ref0_rgb, (*rw, *rh), (eff_w, eff_h), req.edit_frame,
+                        )?.rgb
                     };
                     enc_ctx.begin_step();
                     let (toks, _, _) = vae
@@ -1791,6 +1766,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn catalog_normalization_preserves_runtime_fields_and_rejects_ambiguous_input() {
+        let plugin = Flux2Plugin::new();
+        let meta = PrepareMeta::default();
+        let prepared = plugin.prepare("", json!({
+            "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42, "batch_size": 1
+        }), &meta).unwrap();
+        let req = prepared.into_request::<NormalizedFlux2Request>().unwrap();
+        assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
+        assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
+        for bad in [json!({"batch_size":2,"num_images":1}), json!({"num_images":0}),
+                    json!({"batch_size":17}), json!({"num_images":null})] {
+            assert!(plugin.prepare("generate", bad, &meta).is_err());
+        }
+    }
+
     use crate::{Flux2Config, Flux2Transformer, Flux2Variant, gaussian_latent_bf16};
 
     struct SyntheticFlux2TextEncoder {

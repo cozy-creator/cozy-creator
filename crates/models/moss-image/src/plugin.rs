@@ -405,38 +405,19 @@ fn parse_direct_references_and_controls(
     Ok((refs, ctrls))
 }
 
-fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
-    let text = prompt.text;
-    let mut out = Vec::with_capacity(prompt.references.len());
-    let mut edit_idx: Option<usize> = None;
-    for pref in prompt.references {
-        let is_edit = parse_role_is_edit(pref.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedReference {
-            media: pref.media,
-            is_edit,
-        });
-    }
-    if out.len() > MOSS_MAX_REFERENCES {
+fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
+    let has_edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
+    if prompt.references.len() > MOSS_MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
             "MOSS-Image supports at most {MOSS_MAX_REFERENCES} reference images (got {})",
-            out.len()
+            prompt.references.len()
         )));
     }
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-    }
-    Ok((text, out))
+    let refs = prompt.references.into_iter().enumerate().map(|(idx, r)| PreparedReference {
+        media: r.media,
+        is_edit: idx == 0 && has_edit,
+    }).collect();
+    Ok((prompt.text, refs))
 }
 
 fn parse_control_array(raw: Vec<Value>) -> Result<Vec<PreparedControl>> {
@@ -1931,6 +1912,7 @@ impl ModelPlugin for MossImagePlugin {
             .flatten();
         let first_ctrl_dims = req.controls.first().and_then(|c| probe_staged_image_dims(&c.media));
         let init_dims = req.init_image.as_ref().and_then(probe_staged_image_dims);
+        let activations = req.companion_lora_activations();
         if let Ok((w, h)) = req.resolve_effective_dimensions(first_ref_dims, first_ctrl_dims, init_dims) {
             prepared.geometry = Some(
                 DenoiseGeometry::image(w, h)
@@ -1939,7 +1921,7 @@ impl ModelPlugin for MossImagePlugin {
                     .with_batch(if req.guidance_scale > 1.0 { 2 } else { 1 }),
             );
         }
-        prepared.lora_activations = req.companion_lora_activations();
+        prepared.lora_activations = activations;
         Ok(())
     }
 
@@ -1980,6 +1962,23 @@ mod plugin_regression_tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
 
     use super::*;
+
+    #[test]
+    fn catalog_normalization_preserves_runtime_fields_and_rejects_ambiguous_input() {
+        let plugin = MossImagePlugin::new();
+        let meta = PrepareMeta::default();
+        let prepared = plugin.prepare("", json!({
+            "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42, "batch_size": 1
+        }), &meta).unwrap();
+        let req = prepared.into_request::<NormalizedMossRequest>().unwrap();
+        assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
+        assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
+        for bad in [json!({"batch_size":2,"num_images":1}), json!({"num_images":0}),
+                    json!({"batch_size":17}), json!({"num_images":null})] {
+            assert!(plugin.prepare("generate", bad, &meta).is_err());
+        }
+    }
+
 
     #[test]
     fn moss_control_mode_skips_subject_refs_plans_probed_tokens_and_matches_54bf79feb5_rng() {
