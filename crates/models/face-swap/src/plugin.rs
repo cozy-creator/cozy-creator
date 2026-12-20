@@ -16,11 +16,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::face_identity::{
-    ExtractFacesInput, ExtractFacesInputFields, RefineFacesInput, RefineFacesInputFields,
+    ExtractFacesInputFields, RefineFacesInput, RefineFacesInputFields,
     SPEC as FACE_IDENTITY_SPEC, SwapFaceInput, SwapFaceInputFields,
 };
 use cozy_plugin_spec::{
-    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact, StagedInputs,
+    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs,
     StagedMedia,
 };
 use face_detailer::{
@@ -41,11 +41,11 @@ use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb, encode_image_rgb};
+use strassen_media::image::decode_image_file_rgb;
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    WeightSlots,
+    NormalizedModelPlugin, WeightSlots, emit_rgb8_image,
 };
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
@@ -366,6 +366,15 @@ pub struct BoundFaceComponent<C> {
     pub component_name: String,
     pub config: C,
     pub key_prefix: String,
+}
+
+#[cfg(feature = "cuda")]
+impl<C> BoundFaceComponent<C> {
+    fn loader(&self, engine: &Arc<Engine>) -> Result<WeightLoader> {
+        Ok(strassen_model::open_component_loader(
+            engine, &self.checkpoint, &self.component_name, QuantPolicy::force_bf16(),
+        )?.pp(&self.key_prefix))
+    }
 }
 
 impl<C: fmt::Debug> fmt::Debug for BoundFaceComponent<C> {
@@ -908,25 +917,7 @@ impl LoadedFaceIdentityModels {
     }
 }
 
-// ============================================================================
-// Temporary Compatibility Wrapper (`extract_faces`)
-// ============================================================================
-
-/// Wire input contract for `face-identity/extract_faces` (flattens catalog [`ExtractFacesInput`]).
-///
-/// Retains `image` solely for the legacy `crates/cozy-runtime/src/plugin_host.rs:3986` test;
-/// Engine strips `image` on `extract_faces` per catalog.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "extract_faces",
-    summary = "Detect faces in reference images and return cropped, upscaled face portraits (or an empty list if no small faces are detected)."
-)]
-pub struct FaceExtractInputs {
-    #[cozy(flatten)]
-    pub catalog: ExtractFacesInput,
-    #[cozy(staged_media(image))]
-    pub image: Option<StagedMedia>,
-}
+pub use cozy_model_catalog::models::face_identity::ExtractFacesInput as FaceExtractInputs;
 
 /// Canonical entrypoint handled by [`FaceIdentityPlugin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1031,15 +1022,17 @@ impl NormalizedFaceIdentityRequest {
     }
 }
 
-fn consume_extract_inputs(inputs: FaceExtractInputs) -> Result<NormalizedFaceIdentityRequest> {
-    let FaceExtractInputsFields { catalog, image } = inputs.into_fields();
+fn consume_extract_inputs(
+    inputs: FaceExtractInputs,
+    image: Option<StagedMedia>,
+) -> Result<NormalizedFaceIdentityRequest> {
     let ExtractFacesInputFields {
         mut references,
         max_crops_per_reference,
         max_total_crops,
         target_size,
         max_face_area_fraction,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
     if references.is_empty()
         && let Some(ref single_img) = image
@@ -1190,15 +1183,7 @@ impl FaceIdentityPlugin {
     }
 
     fn decode_staged_rgb(media: &StagedMedia) -> Result<RgbImage> {
-        let resolved = media.resolved().ok_or_else(|| {
-            ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-        })?;
-        let path = resolved.path().ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "staged image `{}` has no backing file path",
-                media.id()
-            ))
-        })?;
+        let path = strassen_model::media::staged_image_path(media)?;
         let (w, h, rgb) = decode_image_file_rgb(path).map_err(|e| {
             ModelError::Execution(format!(
                 "decode face-identity input {}: {e}",
@@ -1234,20 +1219,7 @@ impl FaceIdentityPlugin {
                     },
                 )
             } else {
-                let mut local_session: Option<Box<dyn ModelSession>> = None;
-                if ctx.session_mut().is_none() {
-                    let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-                    local_session = Some(sess);
-                }
-                let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
-                    Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
-                    None => ctx
-                        .session_mut()
-                        .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
-                }
-                .ok_or_else(|| {
-                    ModelError::Execution("face-identity session missing or type mismatch".into())
-                })?;
+                let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
                 let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
                 let cfg = req.augment_config();
                 let aug = augment_reference_rgb_with_face_crops(
@@ -1266,34 +1238,19 @@ impl FaceIdentityPlugin {
             ctx.set_stage(req.entrypoint.stage_label());
             ctx.progress(1, 1);
 
-            let mut artifacts = Vec::with_capacity(aug.extracted_crops.len());
-            let mut source_ref_indices = Vec::with_capacity(aug.extracted_crops.len());
-            let mut per_image_meta = Vec::with_capacity(aug.extracted_crops.len());
-            for crop in &aug.extracted_crops {
-                let w = crop.crop.image.width as u32;
-                let h = crop.crop.image.height as u32;
-                let bytes =
-                    encode_image_rgb(&crop.crop.image.data, w, h, ImageOutputFormat::Webp)
-                        .map_err(|e| {
-                            ModelError::Execution(format!("face-identity crop encode failed: {e}"))
-                        })?;
-                let art = ctx.emit_image(bytes, ImageFormat::Webp, w, h, None, None)?;
-                artifacts.push(OutputArtifact::Image(art));
+            let count = aug.extracted_crops.len();
+            let mut source_ref_indices = Vec::with_capacity(count);
+            let images = aug.extracted_crops.iter().map(|crop| {
                 source_ref_indices.push(crop.source_ref_index);
-                let mut item_meta = BTreeMap::new();
-                item_meta.insert("source_ref_index".into(), json!(crop.source_ref_index));
-                per_image_meta.push(item_meta);
-            }
-
-            let count = artifacts.len();
+                let tag = ("source_ref_index".into(), json!(crop.source_ref_index));
+                (&crop.crop.image, BTreeMap::from([tag]))
+            });
+            let output = ctx.emit_rgb8_collection(images, ImageFormat::Webp)?;
             if ctx.tap_enabled() {
                 ctx.tap_f32("faces.extracted", None, vec![1], &[count as f32]);
             }
 
             let meta = ctx.run_meta_mut();
-            meta.format = ImageFormat::Webp;
-            meta.image_collection_result = true;
-            meta.per_image_meta = per_image_meta;
             meta.peak_vram_bytes = peak_vram_bytes;
             meta.extra_doc_fields
                 .insert("entrypoint".into(), json!(req.entrypoint.as_str()));
@@ -1306,7 +1263,7 @@ impl FaceIdentityPlugin {
             meta.extra_doc_fields
                 .insert("source_ref_indices".into(), json!(source_ref_indices));
 
-            return Ok(ModelOutput::Multi { artifacts });
+            return Ok(output);
         }
 
         let Some(image_src) = req.image.as_ref() else {
@@ -1330,20 +1287,7 @@ impl FaceIdentityPlugin {
                 },
             )
         } else {
-            let mut local_session: Option<Box<dyn ModelSession>> = None;
-            if ctx.session_mut().is_none() {
-                let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-                local_session = Some(sess);
-            }
-            let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
-                Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
-                None => ctx
-                    .session_mut()
-                    .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
-            }
-            .ok_or_else(|| {
-                ModelError::Execution("face-identity session missing or type mismatch".into())
-            })?;
+            let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
             let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
             let post = session_ref
                 .models
@@ -1369,25 +1313,11 @@ impl FaceIdentityPlugin {
                 vec![2],
                 &[post.faces_detected as f32, post.faces_processed as f32],
             );
-            let rgb_f32: Vec<f32> = post
-                .image
-                .data
-                .iter()
-                .map(|&b| f32::from(b) / 255.0)
-                .collect();
-            ctx.tap_f32(
-                "image",
-                None,
-                vec![out_h as usize, out_w as usize, 3],
-                &rgb_f32,
-            );
-            ctx.tap_recorder_mut()
-                .set_decoded_rgb(post.image.data.clone());
         }
 
-        let bytes = encode_image_rgb(&post.image.data, out_w, out_h, ImageOutputFormat::Webp)
-            .map_err(|e| ModelError::Execution(format!("face-identity image encode failed: {e}")))?;
-        let artifact = ctx.emit_image(bytes, ImageFormat::Webp, out_w, out_h, None, None)?;
+        let artifact = emit_rgb8_image(
+            ctx, &post.image.data, out_w, out_h, ImageFormat::Webp, None, None,
+        )?;
 
         let meta = ctx.run_meta_mut();
         meta.width = out_w;
@@ -1451,34 +1381,13 @@ impl ModelPlugin for FaceIdentityPlugin {
                         .into(),
                 ));
             };
-            let quant_policy = QuantPolicy::force_bf16();
-            let det_base = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&det_slot.checkpoint),
-                &det_slot.component_name,
-                quant_policy.clone(),
-            )?;
-            let det_loader = if det_slot.key_prefix.is_empty() {
-                det_base
-            } else {
-                det_base.pp(det_slot.key_prefix.trim_end_matches('.'))
-            };
+            let det_loader = det_slot.loader(&engine)?;
             let yunet = YuNet::from_loader(&det_loader, det_slot.config.clone())
                 .map_err(|e| ModelError::Weights(format!("Failed to load face detector weights: {e}")))?;
             let detector = YuNetDetector::new(yunet, Arc::clone(&engine));
 
             let embedder = if let Some(emb_slot) = bindings.face_embedder.as_ref() {
-                let emb_base = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&emb_slot.checkpoint),
-                    &emb_slot.component_name,
-                    quant_policy.clone(),
-                )?;
-                let emb_loader = if emb_slot.key_prefix.is_empty() {
-                    emb_base
-                } else {
-                    emb_base.pp(emb_slot.key_prefix.trim_end_matches('.'))
-                };
+                let emb_loader = emb_slot.loader(&engine)?;
                 let net = ArcFaceResNet::from_loader(&emb_loader, emb_slot.config.clone())
                     .map_err(|e| {
                         ModelError::Weights(format!("Failed to load face embedder weights: {e}"))
@@ -1489,17 +1398,7 @@ impl ModelPlugin for FaceIdentityPlugin {
             };
 
             let swapper = if let Some(swp_slot) = bindings.face_swapper.as_ref() {
-                let swp_base = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&swp_slot.checkpoint),
-                    &swp_slot.component_name,
-                    quant_policy,
-                )?;
-                let swp_loader = if swp_slot.key_prefix.is_empty() {
-                    swp_base
-                } else {
-                    swp_base.pp(swp_slot.key_prefix.trim_end_matches('.'))
-                };
+                let swp_loader = swp_slot.loader(&engine)?;
                 let net = AdaInSwapperNet::from_loader(&swp_loader, swp_slot.config.clone())
                     .map_err(|e| {
                         ModelError::Weights(format!("Failed to load face swapper weights: {e}"))
@@ -1531,18 +1430,11 @@ impl ModelPlugin for FaceIdentityPlugin {
     fn prepare(
         &self,
         entrypoint: &str,
-        mut payload: Value,
+        payload: Value,
         _meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
         let ep = FaceIdentityEntrypoint::from_entrypoint(entrypoint)?;
-        if payload.is_null() {
-            payload = json!({});
-        }
-        if let Some(obj) = payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep.as_str()), k)?;
-            }
-        }
+        let mut payload = self.normalize_request(ep.as_str(), payload)?;
         // For `swap_face`, if the caller omitted `references`, allow the wire parser to proceed
         // so `consume_swap_inputs` returns the calm reference-required message.
         if ep == FaceIdentityEntrypoint::SwapFace
@@ -1557,7 +1449,13 @@ impl ModelPlugin for FaceIdentityPlugin {
 
         let req = match ep {
             FaceIdentityEntrypoint::ExtractFaces => {
-                consume_extract_inputs(FaceExtractInputs::from_wire_value(payload)?)?
+                // A single source is still accepted by the direct runtime entrypoint.
+                let single = strassen_model::prepare::take_wire_field::<Value>(
+                    &mut payload, FaceExtractInputs::ENTRYPOINT, "image", &[],
+                )?
+                .map(|v| StagedMedia::from_wire_value("image", v))
+                .transpose()?;
+                consume_extract_inputs(FaceExtractInputs::from_wire_value(payload)?, single)?
             }
             FaceIdentityEntrypoint::RefineFaces => {
                 consume_refine_inputs(RefineFacesInput::from_wire_value(payload)?)?
@@ -1567,18 +1465,9 @@ impl ModelPlugin for FaceIdentityPlugin {
             }
         };
         let features = req.summary_features();
-        Ok(PreparedInvocation {
-            entrypoint: ep.as_str().to_owned(),
-            request: Box::new(req),
-            features,
-            geometry: None,
-            adjustments: Vec::new(),
-            text_pre_encode: None,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
-        })
+        let mut prepared = PreparedInvocation::new(ep.as_str(), req);
+        prepared.features = features;
+        Ok(prepared)
     }
 
     fn resolve_staged_prepared(
@@ -1586,14 +1475,7 @@ impl ModelPlugin for FaceIdentityPlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedFaceIdentityRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "face-identity received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedFaceIdentityRequest>()?;
         if let Some(ref mut img) = req.image {
             img.resolve("image", MediaKind::Image, staged)?;
         }
@@ -1608,30 +1490,14 @@ impl ModelPlugin for FaceIdentityPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedFaceIdentityRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "face-identity received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let mut req = consume_extract_inputs(inputs)?;
-        if let Some(ref mut img) = req.image {
-            img.resolve("image", MediaKind::Image, ctx.staged_inputs())?;
-        }
-        for (i, r) in req.references.iter_mut().enumerate() {
-            r.resolve(
-                &format!("references[{i}]"),
-                MediaKind::Image,
-                ctx.staged_inputs(),
-            )?;
-        }
-        self.execute_normalized(ctx, req)
+        let req = consume_extract_inputs(inputs, None)?;
+        let mut prepared = PreparedInvocation::new(FaceExtractInputs::ENTRYPOINT, req);
+        self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
+        self.run_prepared(ctx, prepared)
     }
 }
 
@@ -1689,6 +1555,15 @@ mod tests {
                 img.data[p..p + 3].copy_from_slice(&rgb);
             }
         }
+    }
+
+    #[test]
+    fn catalog_wire_single_source_still_requires_staging() {
+        let plugin = FaceIdentityPlugin::new();
+        let mut prepared = plugin.prepare_wire("extract_faces", json!({"image":{"file":"source"}}), &PrepareMeta::default()).unwrap();
+        assert_eq!(prepared.features["references"], 1);
+        assert!(ModelPlugin::resolve_staged_prepared(&plugin, &mut prepared, &StagedInputs::new()).is_err());
+        assert!(plugin.prepare_wire("extract_faces", json!({"image":"data:image/jpeg;base64,aa"}), &PrepareMeta::default()).is_err());
     }
 
     #[test]

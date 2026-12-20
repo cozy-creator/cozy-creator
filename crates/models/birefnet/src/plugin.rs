@@ -31,14 +31,13 @@ use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen_media::image::{
-    ImageOutputFormat, decode_image_file_rgb, encode_image_rgba, encode_png_rgba,
-    encode_webp_rgba, rgb8_to_rgba8,
+    decode_image_file_rgb, rgb8_to_rgba8,
 };
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    WeightSlots,
+    NormalizedModelPlugin, WeightSlots, emit_rgba8_image,
 };
 
 use crate::config::{
@@ -256,34 +255,13 @@ impl BiRefNetPlugin {
             return Err(ModelError::Cancelled);
         }
 
-        let resolved = req.image.resolved().ok_or_else(|| {
-            ModelError::InvalidInput(format!("staged image `{}` was not resolved", req.image.id()))
-        })?;
-        let path = resolved.path().ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "staged image `{}` has no backing file path",
-                req.image.id()
-            ))
-        })?;
+        let path = strassen_model::media::staged_image_path(&req.image)?;
         let (iw, ih, irgb) = decode_image_file_rgb(path).map_err(|e| {
             ModelError::Execution(format!("decode birefnet input {}: {e}", path.display()))
         })?;
         let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
 
-        let mut local_session: Option<Box<dyn ModelSession>> = None;
-        if ctx.session_mut().is_none() {
-            let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            local_session = Some(sess);
-        }
-        let session_ref: &mut BiRefNetSession = match local_session.as_deref_mut() {
-            Some(s) => s.as_any_mut().downcast_mut::<BiRefNetSession>(),
-            None => ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<BiRefNetSession>()),
-        }
-        .ok_or_else(|| {
-            ModelError::Execution("birefnet session missing or type mismatch".into())
-        })?;
+        let session_ref = ctx.ensure_session::<BiRefNetSession>(self)?;
 
         let _lease_guard = session_ref.engine.idle_run_lease_guard();
         let alpha = session_ref.model.predict_alpha(&session_ref.step_ctx, &rgb_img)?;
@@ -332,31 +310,9 @@ impl BiRefNetPlugin {
             }
         };
 
-        if ctx.tap_enabled() {
-            let img_f32: Vec<f32> = rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-            ctx.tap_f32("image", None, vec![ih as usize, iw as usize, 4], &img_f32);
-            let mut rgb8 = Vec::with_capacity((iw as usize) * (ih as usize) * 3);
-            for px in rgba.as_chunks::<4>().0 {
-                rgb8.extend_from_slice(&px[..3]);
-            }
-            ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-        }
-
-        let bytes = if has_alpha {
-            match req.output_format {
-                ImageFormat::Png => encode_png_rgba(&rgba, iw, ih),
-                ImageFormat::Webp | ImageFormat::Jpeg => encode_webp_rgba(&rgba, iw, ih),
-            }
-        } else {
-            let media_fmt = match req.output_format {
-                ImageFormat::Png => ImageOutputFormat::Png,
-                ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-            };
-            encode_image_rgba(&rgba, iw, ih, media_fmt)
-        }
-        .map_err(|e| ModelError::Execution(format!("birefnet image encode failed: {e}")))?;
-
-        let artifact = ctx.emit_image(bytes, req.output_format, iw, ih, None, None)?;
+        let artifact = emit_rgba8_image(
+            ctx, &rgba, iw, ih, req.output_format, None, None, has_alpha,
+        )?;
 
         let meta = ctx.run_meta_mut();
         meta.width = iw;
@@ -427,17 +383,8 @@ impl ModelPlugin for BiRefNetPlugin {
 
         #[cfg(feature = "cuda")]
         {
-            let base_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(ckpt),
-                &comp.name,
-                QuantPolicy::force_bf16(),
-            )?;
-            let loader = if key_prefix.is_empty() {
-                base_loader
-            } else {
-                base_loader.pp(key_prefix.trim_end_matches('.'))
-            };
+            let loader = open_component_loader(&engine, ckpt, &comp.name, QuantPolicy::force_bf16())?
+                .pp(&key_prefix);
             let model = BiRefNet::from_loader(&loader, cfg)?;
             Ok(Box::new(BiRefNetSession::from_model(engine, model)?))
         }
@@ -467,13 +414,7 @@ impl ModelPlugin for BiRefNetPlugin {
                 self.spec().id
             )));
         }
-        let normalized_payload = normalize_wire_payload(payload);
-        if let Some(obj) = normalized_payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
-        let inputs = RemoveBackgroundInput::from_wire_value(normalized_payload)?;
+        let inputs = self.parse_inputs::<RemoveBackgroundInput>(normalize_wire_payload(payload))?;
         let req = consume_inputs(inputs)?;
         let mut features = BTreeMap::new();
         features.insert(
@@ -484,18 +425,9 @@ impl ModelPlugin for BiRefNetPlugin {
             "output_format".into(),
             Value::from(req.output_format.as_str()),
         );
-        Ok(PreparedInvocation {
-            entrypoint: ep.to_owned(),
-            request: Box::new(req),
-            features,
-            geometry: None,
-            adjustments: Vec::new(),
-            text_pre_encode: None,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
-        })
+        let mut prepared = PreparedInvocation::new(ep, req);
+        prepared.features = features;
+        Ok(prepared)
     }
 
     fn resolve_staged_prepared(
@@ -503,14 +435,7 @@ impl ModelPlugin for BiRefNetPlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedBiRefNetRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "birefnet received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedBiRefNetRequest>()?;
         req.image.resolve("image", MediaKind::Image, staged)?;
         Ok(())
     }
@@ -520,15 +445,7 @@ impl ModelPlugin for BiRefNetPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedBiRefNetRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "birefnet received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
