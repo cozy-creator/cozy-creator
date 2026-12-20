@@ -66,10 +66,19 @@ jobs:
           [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] \
             || { echo "::error::$TAG is not a candidate (a prerelease)"; exit 1; }
 
-          # 1. Resolve the exact commit SHA of the candidate release tag (peeling annotated tags).
+          # 1. Resolve the exact commit SHA of the candidate release tag (peeling annotated tags)
+          #    and verify it is an ancestor of master (every release is cut from master).
           tag_commit_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
           [ -n "$tag_commit_sha" ] \
             || { echo "::error::Could not resolve commit SHA for release tag $TAG"; exit 1; }
+          master_cmp=$(gh api "repos/$GITHUB_REPOSITORY/compare/${tag_commit_sha}...master" -q .status 2>/dev/null || true)
+          case "$master_cmp" in
+            ahead | identical) ;;
+            *)
+              echo "::error::release tag '$TAG' ($tag_commit_sha) is not an ancestor of master (status=${master_cmp:-missing}); merge RC into master and tag master instead."
+              exit 1
+              ;;
+          esac
 
           # 2. Download candidate release assets and verify SHA256SUMS + exact candidate binary SHA-256 FIRST
           #    so every journey receipt is strictly bound to this exact candidate executable.

@@ -77,7 +77,7 @@ from .types import (
     parse_target,
 )
 
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 
 _DEFAULT_CLIENT: CozyClient | None = None
 _T = TypeVar("_T")
