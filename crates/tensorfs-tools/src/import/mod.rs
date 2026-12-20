@@ -1441,7 +1441,9 @@ mod tests {
         }
         drop(file);
 
-        let store = crate::store::Store::open(dir.path().join("fresh-store")).unwrap();
+        let mut writer = crate::store::StoreWriter::open_exclusive(dir.path().join("fresh-store")).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
         let sources = [path.display().to_string()];
         let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };

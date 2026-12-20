@@ -4,7 +4,7 @@
 //! [`crate::ExecLayout::validate_header`] on publish/ingest, durable pinned `leases/<id>.json`
 //! (in-memory under `zero_trace`), and `WriterState::Reconciling -> Active` boot safety gate.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,25 +56,70 @@ pub struct StoreWriterOptions {
     pub derived_dir: Option<PathBuf>, pub take_over_holder: Option<String>,
 }
 #[derive(Debug)]
-pub(crate) struct LeaseGate { state: WriterState, leases: BTreeMap<LeaseId, LeaseRecord>, boot_leases: BTreeSet<LeaseId> }
+pub(crate) struct OwnerLock(File);
+impl OwnerLock {
+    pub(crate) fn acquire(real: &Path, take_over_holder: Option<&str>) -> Result<Self> {
+        let lock_path = real.join(OWNER_LOCK);
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(&lock_path).map_err(fail("open", &lock_path))?;
+        if !platform::lock::try_claim(&file).map_err(platform("lock", &lock_path))? {
+            match take_over_holder {
+                Some(h) => tracing::warn!("tensorfs: {} owner.lock held by {h}; taking over", real.display()),
+                None => return Err(Error::StoreBusy { path: real.to_path_buf() }),
+            }
+        }
+        Ok(Self(file))
+    }
+}
+impl Drop for OwnerLock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+
+#[derive(Debug)]
+pub(crate) struct LeaseGate {
+    state: WriterState,
+    leases: BTreeMap<LeaseId, LeaseRecord>,
+    boot_leases: BTreeSet<LeaseId>,
+    in_process_holds: BTreeMap<u64, BTreeSet<String>>,
+}
 impl LeaseGate {
-    pub(crate) fn active() -> Self { Self { state: WriterState::Active, leases: BTreeMap::new(), boot_leases: BTreeSet::new() } }
+    pub(crate) fn active() -> Self {
+        Self { state: WriterState::Active, leases: BTreeMap::new(), boot_leases: BTreeSet::new(), in_process_holds: BTreeMap::new() }
+    }
     fn reconciling(leases: BTreeMap<LeaseId, LeaseRecord>) -> Self {
-        Self { state: WriterState::Reconciling, boot_leases: leases.keys().cloned().collect(), leases }
+        Self { state: WriterState::Reconciling, boot_leases: leases.keys().cloned().collect(), leases, in_process_holds: BTreeMap::new() }
     }
     pub(crate) fn is_reconciling(&self) -> bool { self.state == WriterState::Reconciling }
     pub(crate) fn leased_digests(&self) -> BTreeSet<String> { self.leases.values().flat_map(|r| r.digests.iter().cloned()).collect() }
+    pub(crate) fn insert_hold(&mut self, digests: BTreeSet<String>) -> u64 {
+        static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_HOLD.fetch_add(1, Ordering::Relaxed);
+        self.in_process_holds.insert(id, digests);
+        id
+    }
+    pub(crate) fn extend_hold(&mut self, id: u64, digests: impl IntoIterator<Item = String>) {
+        if let Some(entry) = self.in_process_holds.get_mut(&id) { entry.extend(digests); }
+    }
+    pub(crate) fn remove_hold(&mut self, id: u64) { self.in_process_holds.remove(&id); }
+    pub(crate) fn holders(&self) -> HashMap<String, BTreeSet<u32>> {
+        let mut out: HashMap<String, BTreeSet<u32>> = HashMap::new();
+        let pid = std::process::id();
+        for digests in self.in_process_holds.values() {
+            for d in digests { out.entry(d.clone()).or_default().insert(pid); }
+        }
+        for rec in self.leases.values() {
+            let holder_pid = rec.worker_id.rsplit_once("-pid-").and_then(|(_, p)| p.parse().ok()).unwrap_or(0);
+            for d in &rec.digests { out.entry(d.clone()).or_default().insert(holder_pid); }
+        }
+        out
+    }
 }
 
 /// Single-writer authority for a TensorFS store root (`!Clone`; wrap in `Arc<Mutex<_>>` only at
 /// the single daemon owner).
 #[derive(Debug)]
 pub struct StoreWriter {
-    store: Store, owner_lock: File, gate: Arc<Mutex<LeaseGate>>, zero_trace: bool,
+    store: Store, _owner_lock: OwnerLock, gate: Arc<Mutex<LeaseGate>>, zero_trace: bool,
     budget_limit_bytes: Option<u64>, derived_dir: Option<PathBuf>, staging_dirs: Vec<PathBuf>,
 }
-
-impl Drop for StoreWriter { fn drop(&mut self) { let _ = self.owner_lock.unlock(); } }
 
 impl StoreWriter {
     pub fn open_exclusive(root: impl Into<PathBuf>) -> Result<Self> { Self::open_with_options(root, StoreWriterOptions::default()) }
@@ -83,15 +128,7 @@ impl StoreWriter {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(platform("resolve", &root))?;
-        let lock_path = real.join(OWNER_LOCK);
-        let owner_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(&lock_path).map_err(fail("open", &lock_path))?;
-        if !platform::lock::try_claim(&owner_lock).map_err(platform("lock", &lock_path))? {
-            match options.take_over_holder.as_deref() {
-                Some(h) => tracing::warn!("tensorfs: {} owner.lock held by {h}; taking over", real.display()),
-                None => return Err(Error::StoreBusy { path: real }),
-            }
-        }
+        let _owner_lock = OwnerLock::acquire(&real, options.take_over_holder.as_deref())?;
         let persisted = if options.zero_trace { BTreeMap::new() } else {
             let dir = real.join(LEASES_DIR);
             fs::create_dir_all(&dir).map_err(fail("create", &dir))?;
@@ -99,7 +136,7 @@ impl StoreWriter {
         };
         let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
         let store = Store::open_with_gate(&real, Arc::clone(&gate))?;
-        Ok(Self { store, owner_lock, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Vec::new() })
+        Ok(Self { store, _owner_lock, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Vec::new() })
     }
 
     fn gate(&self) -> MutexGuard<'_, LeaseGate> { self.gate.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -262,8 +299,12 @@ mod tests {
     fn second_concurrent_writer_fails_loudly_with_store_busy() {
         let dir = tempfile::tempdir().unwrap();
         let w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
+        assert!(!dir.path().join("holds").exists(), "single-writer store must never create holds/");
         let err = StoreWriter::open_exclusive(dir.path()).unwrap_err();
         assert!(matches!(err, Error::StoreBusy { .. }) && err.to_string().contains("STORE_BUSY") && err.refusal().code == Code::STORE_BUSY);
+        #[allow(deprecated)]
+        let legacy_err = Store::open(dir.path()).unwrap_err();
+        assert!(matches!(legacy_err, Error::StoreBusy { .. }));
         drop(w1);
         assert_eq!(StoreWriter::open_exclusive(dir.path()).unwrap().state(), WriterState::Reconciling);
     }
@@ -327,6 +368,7 @@ mod tests {
         assert!(w2.release_lease(&l2).unwrap());
         backdate_uses(dir.path());
         assert!(w2.gc(u64::MAX, Duration::ZERO).unwrap().bytes >= 68 << 20 && w2.disk_budget().unwrap().model_bytes == 0);
+        assert!(!dir.path().join("holds").exists() && !dir.path().join("tmp").join("gc").exists());
     }
 
     #[test]

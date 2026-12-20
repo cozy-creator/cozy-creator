@@ -174,7 +174,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("only.cozytensors");
         let (header, weights, tokenizer, _) = complete(&path);
-        let store = Store::open(dir.path().join("fresh")).unwrap();
+        let (_w, store) = super::super::test_store(dir.path().join("fresh"));
         let tree = store.admit_file(&path, "f32").unwrap();
         // The admitted checkpoint remains usable when its sole input file is removed.
         fs::remove_file(path).unwrap();
@@ -216,7 +216,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("only.cozytensors");
         let (header, weights, _, objects) = complete(&path);
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let (_w, store) = super::super::test_store(dir.path().join("store"));
         store.admit_file(&path, "f32").unwrap();
         let good = fs::read(&path).unwrap();
         for (label, index, expected) in [
@@ -258,7 +258,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.cozytensors");
         fs::write(&path, Header::default().to_cbor().unwrap()).unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let (_w, store) = super::super::test_store(dir.path().join("store"));
         store.admit_file(&path, "empty").unwrap();
         let (mut header, _, _) = fixture();
         header.chunks[0].length = (1u64 << 33) + 17;
@@ -296,7 +296,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("warm.cozytensors");
         let (_, weights, _, _) = complete(&path);
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let (_w, store) = super::super::test_store(dir.path().join("store"));
 
         // First admission populates CAS.
         let tree1 = store.admit_file(&path, "f32").unwrap();

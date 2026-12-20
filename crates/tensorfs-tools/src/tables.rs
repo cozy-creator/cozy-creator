@@ -1182,7 +1182,6 @@ mod tests {
         layout::{plan, Item},
         Body, ClassRef, Component, Config, Location, Metadata, Tensor, TABLE_INDEX_FORMAT,
     };
-    use crate::store::Store;
 
     fn build_safetensors_f32(tensors: &[(&str, &[usize], &[f32])]) -> Vec<u8> {
         let mut header_map = serde_json::Map::new();
@@ -1376,7 +1375,9 @@ mod tests {
         // Admit into a TensorFS Store, verify via store checkpoint, and verify `wanted_filtered`
         // skips 100% of adaln chunks while selecting side-file table objects!
         let store_dir = dir.path().join("store");
-        let store = Store::open(&store_dir).unwrap();
+        let mut writer = crate::store::StoreWriter::open_exclusive(&store_dir).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
         let (tree_ref, absent) = store.admit_folder(&repo_dir, "bf16").unwrap();
         assert!(absent.is_empty());
         let ck = store.at_checkpoint(&tree_ref).unwrap();

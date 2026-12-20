@@ -55,11 +55,19 @@ fn expect(cond: bool, why: impl FnOnce() -> String) -> std::result::Result<(), S
     }
 }
 
+fn open_active(path: std::path::PathBuf) -> Result<(crate::store::StoreWriter, Store)> {
+    let failed = crate::store::Error::refusal;
+    let mut writer = crate::store::StoreWriter::open_exclusive(path).map_err(failed)?;
+    writer.complete_reconciliation(&Default::default(), &Default::default()).map_err(failed)?;
+    let store = writer.store().clone();
+    Ok((writer, store))
+}
+
 /// The fixture in a store under `scratch`: a one-component cozytensors as a commit in lane
 /// `int8`, with a README. The tree.
-fn fixture(scratch: &Path) -> Result<(Store, ObjectRef)> {
+fn fixture(scratch: &Path) -> Result<(crate::store::StoreWriter, Store, ObjectRef)> {
     let failed = crate::store::Error::refusal;
-    let store = Store::open(scratch.join("fixture")).map_err(failed)?;
+    let (writer, store) = open_active(scratch.join("fixture"))?;
     let mut w = crate::writer_for_store(&store, None, None).map_err(failed)?;
     let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
     let config: HeaderConfig = serde_json::from_str(r#"{"conformance":1}"#).unwrap();
@@ -70,12 +78,12 @@ fn fixture(scratch: &Path) -> Result<(Store, ObjectRef)> {
     let tree = Tree::of("int8", header, &[("README.md".to_owned(), readme)].into())
         .map_err(|e| Refusal { code: Code::UNKNOWN_FORMAT, detail: e.to_string() })?;
     let tree = store.put_tree(&tree).map_err(failed)?;
-    Ok((store, tree))
+    Ok((writer, store, tree))
 }
 
 /// Runs the suite at `endpoint`, building the fixture under `scratch`.
 pub async fn endpoint(endpoint: Arc<Endpoint>, client: &Client, write: bool, scratch: &Path) -> Result<Vec<Case>> {
-    let (store, tree) = fixture(scratch)?;
+    let (_writer, store, tree) = fixture(scratch)?;
     let mut cases = Cases(Vec::new());
     let nonce = hex_digest(format!("{:?}", SystemTime::now()).as_bytes());
     if write && !write_side(&endpoint, &store, &tree, &nonce, &mut cases).await? {
@@ -141,7 +149,7 @@ async fn read_side(
     cases.record("resolve: an absent model is 404", true, Some(outcome));
 
     // Down through the Fetcher: redirects followed, every object checked.
-    let into = Store::open(scratch.join("pulled")).map_err(crate::store::Error::refusal)?;
+    let (_into_writer, into) = open_active(scratch.join("pulled"))?;
     let fetcher = Fetcher::new(Arc::new(into.clone()), client.clone(), None, Config::default());
     let origin: Arc<dyn Origin> = endpoint.clone();
     let pulled = fetcher.pull_tree(&origin, tree, &Want::default()).await;

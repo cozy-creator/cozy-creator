@@ -15,10 +15,10 @@ use std::sync::Arc;
 use clap::Parser;
 use crate::allocator::{AccountingBackend, AllocatorBridge};
 use crate::engine::EngineConfig;
-use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan};
+use crate::loader::GgufMetadataPlan;
 use crate::mmproj::{checkpoint_has_bundled_mmproj, checkpoint_has_vision_encoder};
 use crate::server::ExecutorServer;
-use tensorfs::store::{Checkpoint, Store};
+use tensorfs::store::{Checkpoint, ReadOnlyStore};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -343,9 +343,15 @@ fn resolve_store_checkpoint(
     header_id: Option<&str>,
     model_ref: Option<&str>,
 ) -> Result<(Checkpoint, String), String> {
-    let store = Store::open(store_dir).map_err(|e| format!("open store: {e}"))?;
+    let store = ReadOnlyStore::open(store_dir).map_err(|e| format!("open store: {e}"))?;
     if let Some(hdr) = header_id {
-        let ck = open_checkpoint_by_id(&store, hdr)?;
+        let hex = hdr.strip_prefix("sha256:").unwrap_or(hdr);
+        if !tensorfs::format::is_digest(hex) {
+            return Err(format!("checkpoint id `{hdr}` is not a 64-hex sha256 digest"));
+        }
+        let ck = store
+            .checkpoint_by_digest(hex)
+            .map_err(|e| format!("open checkpoint `{hdr}`: {e}"))?;
         return Ok((ck, hdr.to_owned()));
     }
     if let Some(name) = model_ref {

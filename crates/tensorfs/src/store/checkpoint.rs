@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use platform::durable;
 
-use super::retention::{self, Hold};
+use super::retention::Hold;
 use super::{fail, invalid, Error, Result, Store};
 use crate::format::{
     self, decode, is_header, tensor_key_matches_pattern, Body, Component, Header, Location,
@@ -143,6 +143,14 @@ impl ReadOnlyStore {
     pub fn root(&self) -> &Path { self.inner.root() }
     pub fn inner(&self) -> &cozytensors::store::ReadOnlyStore { &self.inner }
 
+    pub fn get_ref(&self, name: &str) -> Result<Option<crate::format::Model>> {
+        Store::read_ref_in(self.root(), name)
+    }
+
+    pub fn refs_best_effort(&self) -> Result<Vec<crate::format::Model>> {
+        Store::refs_best_effort_in(self.root())
+    }
+
     fn wrap(&self, ck: cozytensors::store::Checkpoint) -> Checkpoint {
         let (id, hdr, repo_files) = ck.into_opened_parts();
         Checkpoint::from_read_only(Objects::ReadOnly(self.inner.clone()), id, hdr, repo_files)
@@ -180,7 +188,7 @@ impl Store {
     /// TV-2): callers that need side-file tables (`tables/index.json`) must open by commit tree
     /// via [`Store::at_checkpoint`] (or pass a tree digest to [`Store::checkpoint_by_digest`]).
     pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
-        let fence = retention::acquire(self)?;
+        let gc = self.gc_read();
         let parsed = Header::from_cbor(&self.read(header)?)?;
         let ck = Checkpoint::opened(
             Objects::Store(self.clone()),
@@ -188,18 +196,17 @@ impl Store {
             parsed,
             None,
         )?;
-        drop(fence);
+        drop(gc);
         self.used(&header.sha256, ck.closure())?;
         self.maintain(0)?;
         Ok(ck)
     }
 
     /// The cozytensors whose header (or commit tree) blob has digest `sha256` (strictly 64
-    /// lowercase hex chars). Resolves through the store's GC-trash-aware blob reader instead of
-    /// manual path joins.
+    /// lowercase hex chars).
     pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
         let path = self.blob(sha256)?;
-        let fence = retention::acquire(self)?;
+        let gc = self.gc_read();
         let mut file = self.open_blob(sha256)?;
         let length = file.metadata().map_err(fail("stat", &path))?.len();
         if length > super::gc::MAX_DOCUMENT {
@@ -216,7 +223,7 @@ impl Store {
                 sha256: sha256.to_owned(),
                 length: bytes.len() as u64,
             };
-            drop(fence);
+            drop(gc);
             return self.at_checkpoint(&tree_ref);
         }
         let header = ObjectRef { sha256: sha256.to_owned(), length: bytes.len() as u64 };
@@ -227,7 +234,7 @@ impl Store {
             parsed,
             None,
         )?;
-        drop(fence);
+        drop(gc);
         self.used(&header.sha256, ck.closure())?;
         self.maintain(0)?;
         Ok(ck)
@@ -235,12 +242,12 @@ impl Store {
 
     /// A header kept only in memory: `header` (cozytensors CBOR) and the objects it cites that
     /// no store holds (`own`, a view's graph), over the chunks and assets of this store, held
-    /// while open. A live retention hold is written in this store; header/own bytes stay in memory.
+    /// while open. An in-process retention hold pins them; header/own bytes stay in memory.
     pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
         let parsed = Header::from_cbor(header)?;
         let own: BTreeMap<String, Arc<[u8]>> = own.iter().map(|b| (ObjectRef::of(b).sha256, Arc::from(b.as_slice()))).collect();
         let objects = Objects::Memory { store: self.clone(), own: Arc::new(own) };
-        let _fence = retention::acquire(self)?;
+        let _gc = self.gc_read();
         Checkpoint::opened(objects, ObjectRef::of(header), parsed, None)
     }
 
@@ -251,7 +258,7 @@ impl Store {
 
     /// The cozytensors of commit `tree`.
     pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<Checkpoint> {
-        let fence = retention::acquire(self)?;
+        let gc = self.gc_read();
         let parsed = self.tree(tree)?;
         let header = parsed.header()?.1;
         let repo_files: BTreeMap<String, ObjectRef> = parsed
@@ -269,7 +276,7 @@ impl Store {
         if let Some(hold) = &ck._hold {
             hold.extend(files.clone().map(|o| o.sha256.clone()))?;
         }
-        drop(fence);
+        drop(gc);
         self.used(&tree.sha256, files.chain(ck.closure()))?;
         self.maintain(0)?;
         Ok(ck)
@@ -305,7 +312,7 @@ impl Checkpoint {
                     let snapshot = real.as_deref().and_then(|r| r.strip_prefix(store.root().join("snapshots")).ok());
                     held.extend(snapshot.and_then(|p| p.iter().next()?.to_str().map(str::to_owned)));
                 }
-                Some(Hold::new(store, held)?)
+                Some(Hold::new_locked(store, held))
             }
             Objects::ReadOnly(_) | Objects::ReadOnlyMemory { .. } | Objects::Folder { cache: None, .. } => None,
         };
@@ -587,7 +594,7 @@ impl Checkpoint {
     /// payload into memory; open those with `Client::open` or admit them with [`Store::admit_file`].
     pub fn folder(dir: &Path, cache: Option<&Store>) -> Result<Checkpoint> {
         // No collection runs between reading the header and holding what it names.
-        let _fence = cache.map(retention::acquire).transpose()?;
+        let _gc = cache.map(Store::gc_read);
         if dir.is_file() {
             let parent = dir
                 .parent()
@@ -657,13 +664,9 @@ impl Checkpoint {
         };
         if let Some(store) = store {
             let path = store.path(object)?;
-            // Preserve a moving GC object's readable copy, but never mask EACCES,
-            // ELOOP or another I/O failure by trying a different physical copy.
-            for path in [&path, &store.trash(&object.sha256), &path] {
-                if let Some(file) = verification_open(path)? {
-                    file.lock_shared().map_err(fail("lock", path))?;
-                    return Ok(file);
-                }
+            if let Some(file) = verification_open(&path)? {
+                file.lock_shared().map_err(fail("lock", &path))?;
+                return Ok(file);
             }
         }
         Err(Error::Absent(object.sha256.clone()))
@@ -1539,9 +1542,9 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_by_digest_validates_hex_and_recovers_from_gc_trash() {
+    fn checkpoint_by_digest_validates_hex_and_opens_blob() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
         let (header, weights, _, _) = super::super::file::tests::complete(&dir.path().join("src.cozytensors"));
         let _chunk = store.put_bytes(&weights).unwrap();
         let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
@@ -1559,25 +1562,12 @@ mod tests {
         let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
         assert_eq!(ck.id(), &header_ref);
         assert_eq!(ck.read("model", "weight").unwrap(), weights);
-        drop(ck);
-
-        // Move header blob into `tmp/gc/<sha256>` to simulate an in-flight GC sweep:
-        // `checkpoint_by_digest` must still recover via `open_blob` trash lookup.
-        let blob_path = store.path(&header_ref).unwrap();
-        let trash_dir = store.root().join("tmp").join("gc");
-        fs::create_dir_all(&trash_dir).unwrap();
-        let trash_path = trash_dir.join(&header_ref.sha256);
-        fs::rename(&blob_path, &trash_path).unwrap();
-
-        let recovered = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
-        assert_eq!(recovered.id(), &header_ref);
-        assert_eq!(recovered.read("model", "weight").unwrap(), weights);
     }
 
     #[test]
     fn read_targets_host_batches_multiple_locations_and_spans() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
 
         // Two chunks (12 KiB and 8 KiB) with distinct deterministic byte patterns.
         let c0: Vec<u8> = (0u32..12288).map(|i| ((i * 7 + 3) % 251) as u8).collect();
@@ -1642,7 +1632,7 @@ mod tests {
         use crate::format::{Encoding, Metadata, Part};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
 
         let w0 = store.put_bytes(&[1u8; 64]).unwrap();
         let w1 = store.put_bytes(&[2u8; 64]).unwrap();
@@ -1934,7 +1924,7 @@ mod tests {
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
 
         let fl2va_bytes: Vec<u8> = (0u32..4096).map(|i| ((i * 3 + 1) % 251) as u8).collect();
         let ref2va_bytes: Vec<u8> = (0u32..4096).map(|i| ((i * 5 + 7) % 241) as u8).collect();
@@ -2080,7 +2070,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
         let missing_bytes = vec![42u8; 4096];
         let c_missing = ObjectRef::of(&missing_bytes);
         let tok_bytes = b"{}".to_vec();
@@ -2191,7 +2181,7 @@ mod tests {
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
 
         let core_bytes = vec![0xAAu8; 4096];
         let adaln_bytes = vec![0xBBu8; 4096];
@@ -2349,7 +2339,7 @@ mod tests {
     #[test]
     fn read_decodes_int8_convrot_text_encoder_tensor_pure_rust() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let (_w, store) = super::super::test_store(dir.path());
 
         // Mirrors live SDXL `text_encoder` CLIP-L `int8.convrot` weight read (`Checkpoint::read`).
         let w_codes: [i8; 8] = [10, 20, 30, 40, -4, 8, -12, 16];

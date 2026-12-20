@@ -39,7 +39,7 @@ use crate::format::{
     self, segment, Body, ClassRef, Component, Config, Dtype, Encoding, Header, Metadata,
     ObjectRef, Part, Pipeline, Tensor, Tree, Value, CONFIG_FILE,
 };
-use crate::store::retention::{self, Hold};
+use crate::store::retention::Hold;
 use crate::store::{fail, is_name, Admission, Checkpoint, Error, Result, Store};
 
 const SPOOL: &str = "spool";
@@ -290,7 +290,8 @@ impl Writer {
 
     fn open_dest(dest: Dest, dir: PathBuf, key: Option<&str>, base: Option<&Checkpoint>) -> Result<Writer> {
         let fence = fence(&dir)?;
-        let _acquisition = dest.store().map(retention::acquire).transpose()?;
+        let guard_store = dest.store().cloned();
+        let _acquisition = guard_store.as_ref().map(Store::gc_read);
         let spool = open(&dir.join(SPOOL), key.is_none(), false)?;
         let journal = key.map(|_| open(&dir.join(JOURNAL), false, true)).transpose()?;
         let objects: Vec<String> = base.map_or_else(Vec::new, |b| std::iter::once(b.id()).chain(b.header().objects()).map(|o| o.sha256.clone()).collect());
@@ -891,7 +892,8 @@ impl Writer {
     }
 
     fn record(&mut self, line: Line, bytes: u64) -> Result<()> {
-        let _acquisition = self.dest.store().map(retention::acquire).transpose()?;
+        let guard_store = self.dest.store().cloned();
+        let _acquisition = guard_store.as_ref().map(Store::gc_read);
         if self.journal.is_some() {
             serde_json::to_writer(&mut self.pending, &line).expect("a journal line serializes");
             self.pending.push(b'\n');
@@ -1219,7 +1221,7 @@ impl Dest {
 
     /// Copies `object` from `from` unless it is here already.
     fn copy_in(&self, work: &Path, from: &Checkpoint, object: &ObjectRef, hold: Option<&Arc<Hold>>) -> Result<()> {
-        let acquisition = self.store().map(retention::acquire).transpose()?;
+        let acquisition = self.store().map(Store::gc_read);
         if self.has(object)? {
             if let Some(hold) = hold { hold.extend([object.sha256.clone()])?; }
             return Ok(());
@@ -1254,15 +1256,15 @@ impl Admit {
     fn finish(self) -> Result<ObjectRef> {
         match self {
             Admit::Store(admission, hold) => {
-                let _acquisition = hold.as_ref().map(|hold| hold.acquire()).transpose()?;
+                let _acquisition = hold.as_ref().map(|hold| hold.gc_read());
                 let object = admission.finish()?;
-                if let Some(hold) = hold { hold.extend([object.sha256.clone()])?; }
+                if let Some(hold) = &hold { hold.extend([object.sha256.clone()])?; }
                 Ok(object)
             },
             Admit::Upload(store, upload, admission, hold) => {
-                let acquisition = hold.as_ref().map(|hold| hold.acquire()).transpose()?;
+                let acquisition = hold.as_ref().map(|hold| hold.gc_read());
                 let object = admission.finish()?;
-                if let Some(hold) = hold { hold.extend([object.sha256.clone()])?; }
+                if let Some(hold) = &hold { hold.extend([object.sha256.clone()])?; }
                 drop(acquisition);
                 upload.sealed(&store, &object).map_err(sent)?;
                 Ok(object)

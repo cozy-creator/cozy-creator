@@ -2820,7 +2820,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(raw_store);
             let blobs = tmp.path().join("blobs");
             std::fs::create_dir_all(&blobs).unwrap();
 
@@ -2908,7 +2909,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(raw_store);
             let blobs = tmp.path().join("blobs");
             std::fs::create_dir_all(&blobs).unwrap();
 
@@ -3015,7 +3017,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(raw_store);
             let client = Client::new(super::super::SourcePolicy::default());
             let shared = Shared::new(store.clone(), client, None, 8);
             // Simulate earlier downloads having spent 2x DUPLICATE while busy never returned to 0.
@@ -3063,7 +3066,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(raw_store);
             let client = Client::new(super::super::SourcePolicy::default());
             let shared = Shared::new(store, client, None, 8);
             let obj = ObjectRef { sha256: "b".repeat(64), length: 1 << 20 };
@@ -3095,7 +3099,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(raw_store);
             let client = Client::new(super::super::SourcePolicy::default());
             let shared = Shared::new(store.clone(), client, None, 32);
             {
@@ -3160,7 +3165,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(dir.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(dir.path().join("store"));
+            let store = Arc::new(raw_store);
             let client = Client::new(super::super::SourcePolicy::default());
             let fetcher = super::super::Fetcher::new(
                 store,
@@ -3199,7 +3205,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(Store::open(dir.path().join("store")).unwrap());
+            let (_w, raw_store) = crate::store::test_store(dir.path().join("store"));
+            let store = Arc::new(raw_store);
             let client = Client::new(super::super::SourcePolicy::default());
             let shared = Arc::new(Shared::new(Arc::clone(&store), client, None, 4));
             let origin: Arc<dyn Origin> = Arc::new(UnreachableOrigin);

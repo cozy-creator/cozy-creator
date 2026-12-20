@@ -16,7 +16,7 @@ fn model(store: &Store, name: &str, release: &str, chunks: Vec<ObjectRef>) -> (O
 #[test]
 fn removal_keeps_shared_and_unrelated_cached_models() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let (_w, store) = super::super::test_store(dir.path());
     let shared = store.put_bytes(b"shared weights").unwrap();
     let first = store.put_bytes(b"first weights").unwrap();
     let second = store.put_bytes(b"second weights").unwrap();
@@ -40,7 +40,7 @@ fn removal_keeps_shared_and_unrelated_cached_models() {
 #[test]
 fn removal_keeps_live_checkpoints_and_releases_all_model_lanes() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let (_w, store) = super::super::test_store(dir.path());
     let first = store.put_bytes(b"active weights").unwrap();
     let second = store.put_bytes(b"older weights").unwrap();
     let (header, tree) = model(&store, "local/model", "1", vec![first.clone()]);
@@ -60,7 +60,7 @@ fn removal_keeps_live_checkpoints_and_releases_all_model_lanes() {
 #[test]
 fn another_ref_to_the_same_checkpoint_keeps_its_uses() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let (_w, store) = super::super::test_store(dir.path());
     let weights = store.put_bytes(b"aliased weights").unwrap();
     let (header, tree) = model(&store, "test/model", "1", vec![weights.clone()]);
     store.update_ref("test/alias", |_| {
@@ -78,7 +78,7 @@ fn another_ref_to_the_same_checkpoint_keeps_its_uses() {
 #[test]
 fn an_open_object_reader_is_never_unlinked() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let (_w, store) = super::super::test_store(dir.path());
     let weights = store.put_bytes(b"reading weights").unwrap();
     model(&store, "test/model", "1", vec![weights.clone()]);
     let mut reader = store.file(&weights).unwrap();
@@ -93,7 +93,8 @@ fn an_open_object_reader_is_never_unlinked() {
 #[test]
 fn origin_store_removal_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap().origin();
+    let (_w, store) = super::super::test_store(dir.path());
+    let store = store.origin();
     let weights = store.put_bytes(b"origin weights").unwrap();
     model(&store, "test/model", "1", vec![weights.clone()]);
     assert!(store.remove_cached_model("test/model").is_err());
@@ -105,7 +106,7 @@ fn origin_store_removal_is_refused() {
 #[test]
 fn removed_cache_bytes_do_not_claim_shared_disk_space_was_freed() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("cache")).unwrap();
+    let (_w, store) = super::super::test_store(dir.path().join("cache"));
     let weights = store.put_bytes(b"linked weights").unwrap();
     let (header, tree) = model(&store, "test/model", "1", vec![weights.clone()]);
     let external = dir.path().join("kept-weights");

@@ -158,6 +158,19 @@ pub(crate) fn own(
     Ok((lock, writer, store))
 }
 
+/// Replace environment install locks held by a stuck earlier engine (cl-977).
+pub(crate) fn take_over_install_locks(generations: &std::path::Path) {
+    for path in std::fs::read_dir(generations.join(".locks")).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { continue };
+        if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) { continue; }
+        let fresh = path.with_extension("fresh");
+        match std::fs::File::create(&fresh).and_then(|_| std::fs::rename(&fresh, &path)) {
+            Ok(()) => tracing::warn!("{} was held by the engine before this one: taken over", path.display()),
+            Err(error) => tracing::warn!("{} is held by the engine before this one, and isn't taken over: {error}", path.display()),
+        }
+    }
+}
+
 /// `cozy machine probe-gpus`: a process of its own opening the GPUs for the machine
 /// (`machine::receipt::gpus`). Not for people.
 pub fn probe_gpus(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
@@ -253,7 +266,7 @@ fn run_machine(
     let zero_trace = !lifecycle.is_local();
     let (_owner_lock, store_writer, store) = own(&engine, &layout.store, zero_trace, holder.as_deref())?;
     if holder.is_some() {
-        crate::storage::take_over_locks(store.root(), &generations);
+        take_over_install_locks(&generations);
     }
     // The machine's one downloader, held for its life: it reads the datacenter volume before the
     // Hub and fills it. A variable naming no mount point (the volume was not delivered) is none.

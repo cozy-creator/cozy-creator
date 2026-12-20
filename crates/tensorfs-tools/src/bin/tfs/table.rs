@@ -371,7 +371,7 @@ pub(crate) fn attach_dir(args: &Args, repo_dir: &str) -> Done {
 
 pub(crate) async fn attach(
     client: &Client,
-    root: &Path,
+    writer: &mut StoreWriter,
     args: &Args,
     src_ref: &str,
     dst_ref: &str,
@@ -497,7 +497,6 @@ pub(crate) async fn attach(
         schedule_fingerprint,
     };
 
-    let mut writer = StoreWriter::open_exclusive(root)?;
     let mut repo_files: BTreeMap<String, ObjectRef> = src.repo_files().clone();
     let table_obj = writer.put_bytes(&table_bytes)?;
     repo_files.insert(table_repo_path.clone(), table_obj.clone());

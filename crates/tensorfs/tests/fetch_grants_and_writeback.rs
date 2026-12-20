@@ -12,7 +12,6 @@ use tensorfs::fetch::{
 use tensorfs::format::{
     Body, ClassRef, Component, Dtype, Header, Location as DataLocation, ObjectRef, Tensor,
 };
-use tensorfs::store::Store;
 use tensorfs::{bearer, Client, Config, LoadOutcome, LoadPlan, LoadPolicy, Selection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -296,7 +295,12 @@ fn http_writeback_by_public_answer_presigned_url_reuse_and_batch_grants() {
         );
 
         // 2. Batch grants Endpoint (POST /v1/models/grants) with 403 renewal + per-object public flag:
-        let store = Arc::new(Store::open(dir.path().join("grant-store")).unwrap());
+        let mut grant_writer =
+            tensorfs::store::StoreWriter::open_exclusive(dir.path().join("grant-store")).unwrap();
+        grant_writer
+            .complete_reconciliation(&Default::default(), &Default::default())
+            .unwrap();
+        let store = Arc::new(grant_writer.store().clone());
         let policy = SourcePolicy {
             any_host: true,
             max_redirects: 4,

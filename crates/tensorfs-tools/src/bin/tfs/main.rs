@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value as Json};
 use tensorfs::{Failure, Kind, Result};
 use tensorfs::failure::fail;
-use tensorfs::format::{Body, ClassRef, ObjectRef, Tree};
+use tensorfs::format::{Body, ClassRef, Model, ObjectRef, Tree};
 use tensorfs::store::{ReadOnlyStore, Store, StoreWriter};
 use tensorfs::{fetch, Checkpoint, Client, Config, Download, Open, Ref, Selection};
 use tensorfs_tools::{
@@ -258,6 +258,12 @@ async fn open(client: &Client, args: &Args, reference: &str) -> Result<Checkpoin
     client.open(reference, &options).await
 }
 
+fn open_writer(root: &Path) -> Result<StoreWriter> {
+    let mut writer = StoreWriter::open_exclusive(root)?;
+    writer.complete_reconciliation(&Default::default(), &Default::default())?;
+    Ok(writer)
+}
+
 async fn run(args: &Args) -> Done {
     let pos: Vec<&str> = args.pos.iter().map(String::as_str).collect();
     match pos.as_slice() {
@@ -265,14 +271,29 @@ async fn run(args: &Args) -> Done {
         ["conform", "endpoint", url] => {
             return conform(url, args.on("write"), args.get("token-env"), args.on("json")).await
         }
+        ["table", "attach", repo_dir] => return table::attach_dir(args, repo_dir),
         _ => {}
     }
     let config = config(args)?;
     let root = config.cache_dir.clone();
-    let client = Client::new(config)?;
     match pos.as_slice() {
+        ["ceiling", path @ ..] if path.len() <= 1 => {
+            let path = path.first().map_or(root, PathBuf::from);
+            let gpu = args.get("gpu").map(|_| args.number("gpu", 0)).transpose()?.map(|n| n as i32);
+            let c = ceiling::measure(gpu, &path).map_err(|e| Failure {
+                kind: if e.kind() == std::io::ErrorKind::Unsupported { Kind::Unsupported } else { Kind::Io },
+                detail: format!("{}: {e}", path.display()),
+            })?;
+            let doc = json!({"disk_gbps": c.disk_gbps, "disk_direct": c.disk_direct, "h2d_gbps": c.h2d_gbps, "streams": c.streams});
+            let mut human = format!("disk {:.2} GB/s{}", c.disk_gbps, if c.disk_direct { "" } else { " (through the page cache)" });
+            if let Some(h2d) = c.h2d_gbps {
+                human += &format!("\nh2d {h2d:.2} GB/s on {} streams", c.streams.unwrap_or(1));
+            }
+            return Ok(Some((doc, human)));
+        }
         ["import", sources @ ..] if !sources.is_empty() => {
-            let writer = StoreWriter::open_exclusive(&root)?;
+            let writer = open_writer(&root)?;
+            let client = Client::with_store(config, writer.store().clone())?;
             let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
             let quiet = args.on("json");
             let last = Mutex::new((String::new(), Instant::now()));
@@ -292,18 +313,56 @@ async fn run(args: &Args) -> Done {
             let ck = convert_to_cozytensors(&client, &sources, &options).await?;
             if let Some(name) = args.get("name") {
                 let tree = ck.tree().expect("a conversion names its tree").clone();
-                name_locally(&root, writer.store(), name, &tree).await?;
+                name_locally(writer.store(), name, &tree)?;
             }
             let format = import::SourceFormat::read(ck.metadata()).map(|f| f.to_string()).unwrap_or_default();
-            Ok(Some((Json::Object(identity(&ck)), format!("converted sha256:{} ({format})", ck.id().sha256))))
+            return Ok(Some((Json::Object(identity(&ck)), format!("converted sha256:{} ({format})", ck.id().sha256))));
         }
         ["download", reference] => {
+            let writer = open_writer(&root)?;
+            let client = Client::with_store(config, writer.store().clone())?;
             let mut reference: Ref = reference.parse()?;
             reference.lane = args.get("lane").map(str::to_owned);
             let dir = args.get("dir").map(Path::new);
             let folder = client.materialize(&reference, &Download::default(), dir, false).await?;
-            Ok(Some((json!({"path": folder}), format!("downloaded into {}", folder.display()))))
+            return Ok(Some((json!({"path": folder}), format!("downloaded into {}", folder.display()))));
         }
+        ["repack", src_ref, dst_ref] => {
+            let writer = open_writer(&root)?;
+            let client = Client::with_store(config, writer.store().clone())?;
+            return repack::run(&client, args, src_ref, dst_ref).await;
+        }
+        ["table", "attach", src_ref, dst_ref] => {
+            let mut writer = open_writer(&root)?;
+            let client = Client::with_store(config, writer.store().clone())?;
+            return table::attach(&client, &mut writer, args, src_ref, dst_ref).await;
+        }
+        ["quantize", _] => {
+            let (_writer, client) = if args.get("dest").is_none() || args.get("name").is_some() {
+                let writer = open_writer(&root)?;
+                let client = Client::with_store(config, writer.store().clone())?;
+                (Some(writer), client)
+            } else {
+                (None, Client::new(config)?)
+            };
+            return quantize::run(&client, &root, args).await;
+        }
+        ["dev", "ckpt"] => {
+            let mut writer = open_writer(&root)?;
+            let plain = args.on("plain");
+            let scale = args.number("scale", 1)?.max(1);
+            let header = dev::ckpt(writer.store(), args.number("blocks", 12)?, scale, plain, !args.on("no-configs"))?;
+            let tree = writer.publish_tree(&Tree::of(if plain { "bf16" } else { "mixed" }, header.clone(), &Default::default())?)?;
+            let name = args.get("name").unwrap_or("local/ckpt");
+            let commit = name_locally(writer.store(), name, &tree)?;
+            let objects = writer.store().closure(&tree)?;
+            let doc = json!({"header": object(&header), "tree": object(&tree), "commit": object(&commit), "name": name, "objects": objects.iter().map(object).collect::<Vec<_>>()});
+            return Ok(Some((doc, format!("wrote {name}: sha256:{} ({} objects)", header.sha256, objects.len()))));
+        }
+        _ => {}
+    }
+    let client = Client::new(config)?;
+    match pos.as_slice() {
         ["upload", folder, reference] => {
             let reference: Ref = reference.parse()?;
             let Some(lane) = args.get("lane") else { return fail(Kind::Invalid, "upload names its commit's --lane") };
@@ -333,24 +392,10 @@ async fn run(args: &Args) -> Done {
             Ok(Some((Json::Object(doc), human)))
         }
         ["inspect", reference] => inspect(&open(&client, args, reference).await?),
-        ["repack", src_ref, dst_ref] => {
-            let _writer = StoreWriter::open_exclusive(&root)?;
-            repack::run(&client, args, src_ref, dst_ref).await
-        }
         ["table", "list", reference] => table::list(&client, args, reference).await,
         ["table", "verify", target] => table::verify(&client, args, target).await,
         ["table", "inspect-savings", target] => table::inspect_savings(&client, args, target).await,
         ["table", "extract", src_ref] => table::extract(&client, args, src_ref).await,
-        ["table", "attach", repo_dir] => table::attach_dir(args, repo_dir),
-        ["table", "attach", src_ref, dst_ref] => table::attach(&client, &root, args, src_ref, dst_ref).await,
-        ["quantize", _] => {
-            let _writer = if args.get("dest").is_none() || args.get("name").is_some() {
-                Some(StoreWriter::open_exclusive(&root)?)
-            } else {
-                None
-            };
-            quantize::run(&client, &root, args).await
-        }
         ["verify", reference] => {
             let ck = open(&client, args, reference).await?;
             let report = ck.verify(&Selection::All)?;
@@ -365,47 +410,24 @@ async fn run(args: &Args) -> Done {
                 ),
             }
         }
-        ["ceiling", path @ ..] if path.len() <= 1 => {
-            let path = path.first().map_or(root, PathBuf::from);
-            let gpu = args.get("gpu").map(|_| args.number("gpu", 0)).transpose()?.map(|n| n as i32);
-            let c = ceiling::measure(gpu, &path).map_err(|e| Failure {
-                kind: if e.kind() == std::io::ErrorKind::Unsupported { Kind::Unsupported } else { Kind::Io },
-                detail: format!("{}: {e}", path.display()),
-            })?;
-            let doc = json!({"disk_gbps": c.disk_gbps, "disk_direct": c.disk_direct, "h2d_gbps": c.h2d_gbps, "streams": c.streams});
-            let mut human = format!("disk {:.2} GB/s{}", c.disk_gbps, if c.disk_direct { "" } else { " (through the page cache)" });
-            if let Some(h2d) = c.h2d_gbps {
-                human += &format!("\nh2d {h2d:.2} GB/s on {} streams", c.streams.unwrap_or(1));
-            }
-            Ok(Some((doc, human)))
-        }
-        ["dev", "ckpt"] => {
-            let mut writer = StoreWriter::open_exclusive(&root)?;
-            let plain = args.on("plain");
-            let scale = args.number("scale", 1)?.max(1);
-            let header = dev::ckpt(writer.store(), args.number("blocks", 12)?, scale, plain, !args.on("no-configs"))?;
-            let tree = writer.publish_tree(&Tree::of(if plain { "bf16" } else { "mixed" }, header.clone(), &Default::default())?)?;
-            let name = args.get("name").unwrap_or("local/ckpt");
-            let commit = name_locally(&root, writer.store(), name, &tree).await?;
-            let objects = writer.store().closure(&tree)?;
-            let doc = json!({"header": object(&header), "tree": object(&tree), "commit": object(&commit), "name": name, "objects": objects.iter().map(object).collect::<Vec<_>>()});
-            Ok(Some((doc, format!("wrote {name}: sha256:{} ({} objects)", header.sha256, objects.len()))))
-        }
         _ => Ok(None),
     }
 }
 
-/// Records commit `tree` as the local repo `local/<name>`'s newest, through the store's own
-/// endpoint: the one commit path. The commit.
-async fn name_locally(root: &Path, store: &Store, name: &str, tree: &ObjectRef) -> Result<ObjectRef> {
+/// Records commit `tree` as the local repo `local/<name>`'s newest directly through the single
+/// owned `Store`.
+fn name_locally(store: &Store, name: &str, tree: &ObjectRef) -> Result<ObjectRef> {
     let named: Ref = name.parse()?;
     if !named.model_id.starts_with("local/") || named.release.is_some() {
         return fail(Kind::Invalid, format!("--name {name:?}: a local name is local/<name>"));
     }
-    let root = std::path::absolute(root).map_err(Failure::from)?;
-    let local = fetch::Endpoint::new(&fetch::Client::new(fetch::SourcePolicy::default()), &root.to_string_lossy(), None)?;
-    let control = fetch::UploadControl { cancelled: &|| false, progress: &|_, _| {}, retrying: &|_| {}, commit: &|| true };
-    Ok(fetch::upload_checkpoint(&local, &named.model_id, tree, store, &control).await?.checkpoint)
+    store.tree(tree)?.header()?;
+    store.update_ref(&named.model_id, |old| {
+        let mut model = old.unwrap_or_else(|| Model::new(&named.model_id));
+        model.add_checkpoint(tree.clone());
+        Some(model)
+    })?;
+    Ok(tree.clone())
 }
 
 fn listing(dir: &Path) -> Result<Vec<String>> {

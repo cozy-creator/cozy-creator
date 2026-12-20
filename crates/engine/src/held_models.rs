@@ -247,7 +247,9 @@ mod tests {
     #[test]
     fn header_only_partial_and_complete_downloads_are_distinct() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(root.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
         let first = ObjectRef::of(b"first weights");
         let second = ObjectRef::of(b"second weights");
         let header = Header::new(vec![first.clone(), second.clone()], None, vec![], Default::default()).unwrap();

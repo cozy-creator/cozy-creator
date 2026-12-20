@@ -812,9 +812,11 @@ mod blocking_tests {
         let dir = tempfile::tempdir().unwrap();
         let (header, weights, token) = crate::store::file::tests::fixture();
         let origin_dir = dir.path().join("origin");
-        let origin = Store::open(&origin_dir).unwrap();
-        origin.put_bytes(&weights).unwrap();
-        origin.put_bytes(&token).unwrap();
+        {
+            let (_origin_w, origin) = crate::store::test_store(&origin_dir);
+            origin.put_bytes(&weights).unwrap();
+            origin.put_bytes(&token).unwrap();
+        }
 
         let client = super::super::Client::new(super::super::Config {
             cache_dir: dir.path().join("cache"),
