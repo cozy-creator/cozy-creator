@@ -25,6 +25,34 @@ use crate::{
 
 const EDIT_FPS: f64 = 24.0;
 
+/// Build canvas YAML for a video generation node using single-field `prompt` + `duration_s`.
+/// For `minimax-h3/*`, clamps `duration_s` to `[5, 15]` and emits `turbo: true` (never retired
+/// `beats`, `summary`, `soundscape`, `music`, or `instructions`).
+pub(crate) fn build_video_shot_yaml(
+    node_name: &str,
+    video_tool: &str,
+    prompt: &str,
+    duration_s: u32,
+    seed: u64,
+    with_audio_flag: bool,
+) -> String {
+    let escaped = serde_json::to_string(prompt).unwrap_or_else(|_| format!("\"{prompt}\""));
+    if video_tool.starts_with("minimax-h3/") {
+        let clamped_s = duration_s.clamp(5, 15);
+        format!(
+            "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {escaped}\n    duration_s: {clamped_s}\n    aspect_ratio: \"16:9\"\n    turbo: true\n    seed: {seed}\n"
+        )
+    } else if with_audio_flag {
+        format!(
+            "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {escaped}\n    duration_s: {duration_s}\n    resolution: 720p\n    aspect_ratio: \"16:9\"\n    audio: true\n    seed: {seed}\n"
+        )
+    } else {
+        format!(
+            "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {escaped}\n    duration_s: {duration_s}\n    resolution: 720p\n    aspect_ratio: \"16:9\"\n    seed: {seed}\n"
+        )
+    }
+}
+
 /// Verified companion `.otio` OpenTimelineIO timeline artifact (`M12`).
 #[derive(Clone, Debug)]
 pub struct ValidatedOtio {
@@ -146,9 +174,13 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
 
-    let shot_yaml = format!(
-        "shot:\n  kind: video\n  {}:\n    prompt: \"A sunlit coastal lighthouse while rolling ocean waves crash steadily against the cliff rocks, smooth drone tracking right, natural crashing surf sound\"\n    duration_s: 3\n    resolution: 720p\n    aspect_ratio: \"16:9\"\n    audio: true\n    seed: 501\n",
-        config.video_tool
+    let shot_yaml = build_video_shot_yaml(
+        "shot",
+        &config.video_tool,
+        "A sunlit coastal lighthouse while rolling ocean waves crash steadily against the cliff rocks, smooth drone tracking right, natural crashing surf sound",
+        3,
+        501,
+        true,
     );
     runner.run_ok_stdin(
         "apply J5 video node",
@@ -274,4 +306,46 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "otio_schema": otio.schema,
         "otio_track_count": otio.track_count,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_video_shot_yaml;
+
+    #[test]
+    fn minimax_h3_video_yaml_uses_single_prompt_and_duration_s() {
+        let yaml = build_video_shot_yaml(
+            "shot",
+            "minimax-h3/generate",
+            "Waves crashing against a sunlit cliff lighthouse",
+            3,
+            501,
+            true,
+        );
+        assert!(yaml.contains("prompt: \"Waves crashing against a sunlit cliff lighthouse\""));
+        assert!(yaml.contains("duration_s: 5"));
+        assert!(yaml.contains("turbo: true"));
+        for retired in ["instructions:", "summary:", "beats:", "soundscape:", "music:"] {
+            assert!(
+                !yaml.contains(retired),
+                "minimax-h3 YAML must not emit retired key `{retired}`:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn ltx_video_yaml_preserves_prompt_duration_resolution_and_audio() {
+        let yaml = build_video_shot_yaml(
+            "shot",
+            "ltx-2.5/generate",
+            "Coastal lighthouse in surf",
+            3,
+            501,
+            true,
+        );
+        assert!(yaml.contains("prompt: \"Coastal lighthouse in surf\""));
+        assert!(yaml.contains("duration_s: 3"));
+        assert!(yaml.contains("resolution: 720p"));
+        assert!(yaml.contains("audio: true"));
+    }
 }

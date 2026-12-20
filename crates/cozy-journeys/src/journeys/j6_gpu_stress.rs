@@ -903,7 +903,7 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     let prior_limit_arg = limit_guard.prior_limit_arg().to_owned();
 
     let img_yaml = format!(
-        "capped_dit:\n  kind: image\n  {}:\n    instructions: \"A detailed alpine glacier valley at dawn with dramatic clouds and crisp pine reflections in an emerald lake\"\n    aspect_ratio: \"16:9\"\n    megapixels: 1\n    turbo: true\n    seed: 601\n",
+        "capped_dit:\n  kind: image\n  {}:\n    prompt: \"A detailed alpine glacier valley at dawn with dramatic clouds and crisp pine reflections in an emerald lake\"\n    aspect_ratio: \"16:9\"\n    megapixels: 1\n    turbo: true\n    seed: 601\n",
         config.image_tool
     );
     runner.run_ok_stdin(
@@ -1120,9 +1120,13 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         )));
     }
 
-    let vid_yaml = format!(
-        "bg_video:\n  kind: video\n  {}:\n    prompt: \"A steam locomotive crossing a stone viaduct through misty pine mountains, sweeping tracking camera, rhythmic steam chug\"\n    duration_s: 4\n    resolution: 720p\n    aspect_ratio: \"16:9\"\n    seed: 610\n",
-        config.video_tool
+    let vid_yaml = crate::journeys::j5_video_edit::build_video_shot_yaml(
+        "bg_video",
+        &config.video_tool,
+        "A steam locomotive crossing a stone viaduct through misty pine mountains, sweeping tracking camera, rhythmic steam chug",
+        4,
+        610,
+        false,
     );
     runner.run_ok_stdin(
         "apply J6b background video node",

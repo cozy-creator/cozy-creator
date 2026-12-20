@@ -90,7 +90,7 @@ fn normalize_digest(raw: &str) -> String {
 pub fn extract_reference_bindings(run_full: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for ptr in [
-        "/request/input/instructions/references",
+        "/request/input/prompt/references",
         "/request/input/references",
         "/request/references",
         "/measurements/conditioning/references",
@@ -343,7 +343,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     // 1. Apply and render 2 takes of `base` with explicit seeds.
     let base_yaml = format!(
-        "base:\n  kind: image\n  {}:\n    instructions: \"A handmade ceramic cobalt-blue coffee mug on a sunlit oak table beside a brass compass, crisp studio photography\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n",
+        "base:\n  kind: image\n  {}:\n    prompt: \"A handmade ceramic cobalt-blue coffee mug on a sunlit oak table beside a brass compass, crisp studio photography\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n",
         config.image_tool
     );
     runner.run_ok_stdin(
@@ -376,7 +376,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     // Verify advertised input contract (`M05`): `seed` is honored and unknown tool fields are rejected.
     let unknown_key = "nonexistent_mutation_probe_field";
     let unknown_probe_yaml = format!(
-        "unknown_probe:\n  kind: image\n  {}:\n    instructions: \"probe\"\n    {unknown_key}: 42\n",
+        "unknown_probe:\n  kind: image\n  {}:\n    prompt: \"probe\"\n    {unknown_key}: 42\n",
         config.image_tool
     );
     let unknown_probe_path =
@@ -405,7 +405,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let input_contract = InputContractObservation {
         tool: config.image_tool.clone(),
         advertised_inputs: vec![
-            "instructions".into(),
+            "prompt".into(),
             "aspect_ratio".into(),
             "megapixels".into(),
             "turbo".into(),
@@ -430,7 +430,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     // 2. Apply and render downstream edit referencing `<base.1>` (now that base.1 exists).
     let edit_yaml = format!(
-        "edit_base:\n  kind: image\n  {}:\n    instructions: \"Keep the table and brass compass from <base.1>, replace the cobalt-blue mug with a matte crimson-red ceramic mug\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n",
+        "edit_base:\n  kind: image\n  {}:\n    prompt: \"Keep the table and brass compass from <base.1>, replace the cobalt-blue mug with a matte crimson-red ceramic mug\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n",
         config.edit_tool
     );
     runner.run_ok_stdin(

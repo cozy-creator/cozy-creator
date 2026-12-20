@@ -268,7 +268,7 @@ def _extract_cozy_error(stderr: str, stdout: str, fallback: str = "cozy run fail
 def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, proj_dir: Path, proj_id: str | None, machine: str, calcifer_url: str) -> str:
     if calcifer_url and proj_id and not refs:
         try:
-            body = json.dumps({"tool": spec.cozy, "field": "instructions", "prompt": prompt}).encode()
+            body = json.dumps({"tool": spec.cozy, "field": "prompt", "prompt": prompt}).encode()
             req = urllib.request.Request(f"{calcifer_url.rstrip('/')}/v1/projects/{proj_id}/rewrite", data=body, headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=90) as r:
                 for line in r.read().decode("utf-8", "ignore").splitlines():
@@ -304,7 +304,7 @@ def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, p
 def run_cozy(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int, proj_dir: Path, machine: str) -> dict[str, object]:
     t0 = time.monotonic()
     exp_dir = Path(tempfile.mkdtemp(prefix="cozy-out-", dir=proj_dir))
-    payload: dict[str, object] = {"instructions": prompt, "seed": seed, "megapixels": spec.mp}
+    payload: dict[str, object] = {"prompt": prompt, "seed": seed, "megapixels": spec.mp}
     if refs:
         payload["references"] = [{"name": f"ref{i}", "image": str(p.resolve())} for i, p in enumerate(refs, 1)]
     else:

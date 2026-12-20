@@ -6,7 +6,7 @@
 //! 3. `cozy diff -f` exact exit code semantics (`1` changes pending, `0` unchanged, `2` refused conflict).
 //! 4. `cozy apply -f` multi-node DAG (`hero` -> `edit_hero` `<hero.1>` -> `cut` `cozy/edit`).
 //! 5. Stale `rev` conflict refusal (exit 1 on apply, exit 2 on diff, nothing overwritten).
-//! 6. `cozy get --all --json` and `cozy get hero --prompt-context instructions --json`.
+//! 6. `cozy get --all --json` and `cozy get hero --prompt-context prompt --json`, plus retired-field refusal.
 //! 7. `cozy place --grid` and `cozy place --json` coordinate verification.
 //! 8. `cozy plan cut --offline --json` blocker detection (exit 1 because upstream has no takes).
 //! 9. `cozy delete cut` + verify removal + re-apply clean restoration.
@@ -114,7 +114,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     // 3. Author multi-node DAG YAML and test `diff` (exit 1 -> apply -> exit 0).
     let dag_yaml = format!(
-        "hero:\n  kind: image\n  {}:\n    instructions: \"A red fox standing on sunlit snow, editorial telephoto lens\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\nedit_hero:\n  kind: image\n  {}:\n    instructions: \"Keep the fox from <hero> unchanged, shift the sky to warm golden sunset\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\ncut:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: \"<hero>\"\n              frames: 48\n            - clip: \"<edit_hero>\"\n              frames: 48\n",
+        "hero:\n  kind: image\n  {}:\n    prompt: \"A red fox standing on sunlit snow, editorial telephoto lens\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\nedit_hero:\n  kind: image\n  {}:\n    prompt: \"Keep the fox from <hero> unchanged, shift the sky to warm golden sunset\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\ncut:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: \"<hero>\"\n              frames: 48\n            - clip: \"<edit_hero>\"\n              frames: 48\n",
         config.image_tool, config.edit_tool
     );
     let dag_file = scratch.write_support_file("dag.yaml", &dag_yaml)?;
@@ -204,25 +204,57 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             nodes_obj.len()
         )));
     }
-    let hero_instructions = nodes_obj
+    let hero_prompt = nodes_obj
         .get("hero")
         .and_then(|n| n.get(&config.image_tool))
-        .and_then(|t| t.get("instructions"))
+        .and_then(|t| t.get("prompt"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !hero_instructions.contains("fresh autumn leaves") {
+    if !hero_prompt.contains("fresh autumn leaves") {
         return Err(JourneyError::Assertion(format!(
-            "conflicting stale apply overwrote hero instructions: {hero_instructions:?}"
+            "conflicting stale apply overwrote hero prompt: {hero_prompt:?}"
         )));
     }
     let prompt_ctx = runner.run_json(
         "get hero --prompt-context",
-        &["get", "hero", "--prompt-context", "instructions", "--json"],
+        &["get", "hero", "--prompt-context", "prompt", "--json"],
         &scratch.path,
     )?;
     if prompt_ctx.get("name").and_then(Value::as_str) != Some("hero") {
         return Err(JourneyError::Assertion(format!(
             "unexpected prompt-context output: {prompt_ctx}"
+        )));
+    }
+
+    // 6b. Verify retired schema fields (`instructions`, MiniMax-H3 `summary`/`beats`) are refused loudly.
+    let retired_image_yaml = format!(
+        "retired_img:\n  kind: image\n  {}:\n    instructions: \"retired field probe\"\n",
+        config.image_tool
+    );
+    let retired_image_file =
+        scratch.write_support_file("retired_image.yaml", &retired_image_yaml)?;
+    let retired_image_diff = runner.run_raw(
+        "diff retired instructions field refused",
+        &["diff", "-f", &retired_image_file.to_string_lossy()],
+        &scratch.path,
+    )?;
+    if retired_image_diff.exit_code != 2 {
+        return Err(JourneyError::Assertion(format!(
+            "expected cozy diff exit 2 for retired `instructions` field, got {} (stdout={:?}, stderr={:?})",
+            retired_image_diff.exit_code, retired_image_diff.stdout, retired_image_diff.stderr
+        )));
+    }
+    let retired_h3_yaml = "retired_h3:\n  kind: video\n  minimax-h3/generate:\n    summary: \"retired summary\"\n    beats:\n      - duration: 5\n        description: \"retired beat\"\n";
+    let retired_h3_file = scratch.write_support_file("retired_h3.yaml", retired_h3_yaml)?;
+    let retired_h3_diff = runner.run_raw(
+        "diff retired minimax-h3 summary/beats fields refused",
+        &["diff", "-f", &retired_h3_file.to_string_lossy()],
+        &scratch.path,
+    )?;
+    if retired_h3_diff.exit_code != 2 {
+        return Err(JourneyError::Assertion(format!(
+            "expected cozy diff exit 2 for retired MiniMax-H3 `summary`/`beats` fields, got {} (stdout={:?}, stderr={:?})",
+            retired_h3_diff.exit_code, retired_h3_diff.stdout, retired_h3_diff.stderr
         )));
     }
 
@@ -321,5 +353,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "catalog_tools": catalog_tools,
         "plan_blockers_detected": blockers,
         "stale_conflict_refused": true,
+        "retired_fields_refused": true,
     }))
 }

@@ -186,7 +186,7 @@ pub use prompt_expander::{
     normalize_raw_prompt_for_model, official_pe_config_for, official_pe_for_model,
     parse_calcifer_rewrite_sse,
     parse_calcifer_rewrite_sse_detailed, parse_calcifer_rewrite_sse_full,
-    parse_minimax_h3_rewritten_prompt, parse_shard_spec, parse_split_rewrite_output,
+    parse_shard_spec, parse_split_rewrite_output,
     percent_encode_path_segment, profile_preserves_angle_mentions, prompt_expander_model_catalog,
     render_blind_abc_strip, render_prompt_expander_html, render_prompt_expander_markdown,
     resolve_hub_prompt_expander_corpus, resolve_hub_prompt_expander_corpus_with_calcifer,

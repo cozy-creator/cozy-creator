@@ -1040,26 +1040,8 @@ fn callable_has_prompt_type(callable: &api::interface::Callable) -> bool {
     })
 }
 
-fn primary_prompt_field_for_target(target: &str) -> &'static str {
-    if let Some(callable) = lookup_builtin_callable(target) {
-        if callable.field("instructions").is_some() {
-            return "instructions";
-        }
-        if callable.field("beats").is_some() && callable.field("summary").is_some() {
-            return "summary";
-        }
-        if callable.field("prompt").is_some() {
-            return "prompt";
-        }
-    }
-    if target.ends_with("/image")
-        || target.starts_with("minimax-h3-image/")
-        || target.starts_with("p-h3-image/")
-    {
-        "instructions"
-    } else {
-        "prompt"
-    }
+fn primary_prompt_field_for_target(_target: &str) -> &'static str {
+    "prompt"
 }
 
 fn resolve_megapixels_value(
@@ -1211,29 +1193,8 @@ pub(crate) fn build_cozy_bench_payload(
 
     let mut map = Map::new();
 
-    // 1. Primary prompt / structured timeline fields matching the builtin schema.
-    if let Some(ref c) = callable {
-        if c.field("instructions").is_some() {
-            map.insert("instructions".to_owned(), prompt_value);
-        } else if c.field("beats").is_some() {
-            if c.field("summary").is_some() {
-                map.insert("summary".to_owned(), prompt_value.clone());
-            }
-            let beat_dur = case
-                .duration_s
-                .map_or(15, |d| d.round().max(1.0) as i64)
-                .clamp(1, 15);
-            map.insert(
-                "beats".to_owned(),
-                json!([{
-                    "duration": beat_dur,
-                    "description": prompt_value,
-                }]),
-            );
-        } else if c.field("prompt").is_some() {
-            map.insert("prompt".to_owned(), prompt_value);
-        }
-    } else {
+    // 1. Primary prompt field matching the builtin schema.
+    if callable.as_ref().is_none_or(|c| c.field("prompt").is_some()) {
         map.insert("prompt".to_owned(), prompt_value);
     }
 
@@ -1276,7 +1237,13 @@ pub(crate) fn build_cozy_bench_payload(
     }
     if let Some(dur) = case.duration_s {
         if has_field("duration_s") {
-            map.insert("duration_s".to_owned(), json!(dur.round().max(1.0) as u32));
+            let rounded = dur.round().max(1.0) as u32;
+            let val = if target.starts_with("minimax-h3/") {
+                rounded.clamp(5, 15)
+            } else {
+                rounded
+            };
+            map.insert("duration_s".to_owned(), json!(val));
         } else if callable.is_none() || has_field("duration") {
             map.insert("duration".to_owned(), json!(dur));
         }
@@ -2681,43 +2648,16 @@ mod tests {
                         }
                     }
 
-                    // Verify prompt text is ALWAYS placed into the callable's declared prompt field.
-                    let prompt_refs = if allowed_fields.contains(&"instructions") {
-                        let (txt, refs) = extract_prompt(obj.get("instructions"));
-                        assert_eq!(
-                            txt,
-                            Some(prompt_sent),
-                            "model `{}` (`{target}`) must place prompt into `instructions`",
-                            spec.id
-                        );
+                    for retired in ["instructions", "summary", "beats", "soundscape", "music"] {
                         assert!(
-                            !obj.contains_key("prompt"),
-                            "model `{}` (`{target}`) must NOT emit undeclared `prompt`",
+                            !obj.contains_key(retired),
+                            "model `{}` (`{target}`) must NOT emit retired field `{retired}`: {payload}",
                             spec.id
                         );
-                        refs
-                    } else if allowed_fields.contains(&"beats") {
-                        let (sum_txt, sum_refs) = extract_prompt(obj.get("summary"));
-                        assert_eq!(
-                            sum_txt,
-                            Some(prompt_sent),
-                            "model `{}` (`{target}`) must place prompt into `summary`",
-                            spec.id
-                        );
-                        let (beat_txt, _) = extract_prompt(
-                            obj.get("beats")
-                                .and_then(Value::as_array)
-                                .and_then(|arr| arr.first())
-                                .and_then(|b| b.get("description")),
-                        );
-                        assert_eq!(
-                            beat_txt,
-                            Some(prompt_sent),
-                            "model `{}` (`{target}`) must place prompt into `beats[0].description`",
-                            spec.id
-                        );
-                        sum_refs
-                    } else if allowed_fields.contains(&"prompt") {
+                    }
+
+                    // Verify prompt text is ALWAYS placed into the callable's declared `prompt` field.
+                    let prompt_refs = if allowed_fields.contains(&"prompt") {
                         let (txt, refs) = extract_prompt(obj.get("prompt"));
                         assert_eq!(
                             txt,
@@ -2828,7 +2768,7 @@ mod tests {
         let edit = cases.iter().find(|c| c.id == "edit").unwrap();
         let h3_case = cases.iter().find(|c| c.id == "h3_turbo_15s").unwrap();
 
-        // 1. minimax-h3-image & p-h3-image resolve to their dedicated packages and use `instructions`.
+        // 1. minimax-h3-image & p-h3-image resolve to their dedicated packages and use `prompt`.
         let h3_img = find_model_spec("minimax-h3-image").unwrap();
         assert_eq!(h3_img.cozy_target, "minimax-h3-image/generate");
         assert_eq!(
@@ -2836,8 +2776,8 @@ mod tests {
             Some("minimax-h3-image/generate")
         );
         let h3_img_payload = build_cozy_bench_payload(&h3_img, t2i, "raw", &t2i.prompt);
-        assert_eq!(h3_img_payload["instructions"], json!(t2i.prompt));
-        assert!(h3_img_payload.get("prompt").is_none());
+        assert_eq!(h3_img_payload["prompt"], json!(t2i.prompt));
+        assert!(h3_img_payload.get("instructions").is_none());
         assert!(h3_img_payload.get("width").is_none());
         assert!(h3_img_payload.get("height").is_none());
         assert!(h3_img_payload.get("steps").is_none());
@@ -2847,25 +2787,25 @@ mod tests {
         assert_eq!(ph3.cozy_target, "p-h3-image/generate");
         assert_eq!(ph3.cozy_edit_target.as_deref(), Some("p-h3-image/generate"));
         let ph3_payload = build_cozy_bench_payload(&ph3, t2i, "raw", &t2i.prompt);
-        assert_eq!(ph3_payload["instructions"], json!(t2i.prompt));
-        assert!(ph3_payload.get("prompt").is_none());
+        assert_eq!(ph3_payload["prompt"], json!(t2i.prompt));
+        assert!(ph3_payload.get("instructions").is_none());
 
-        // 2. flux-2 & fibo-2 use `instructions` + `aspect_ratio` + `megapixels` (never `prompt`/`width`/`height`/`steps`).
+        // 2. flux-2 & fibo-2 use `prompt` + `aspect_ratio` + `megapixels` (never `instructions`/`width`/`height`/`steps`).
         let flux2 = find_model_spec("flux-2").unwrap();
         let flux2_payload = build_cozy_bench_payload(&flux2, edit, "raw", edit.cozy_prompt.as_deref().unwrap());
         assert_eq!(
-            flux2_payload["instructions"]["text"],
+            flux2_payload["prompt"]["text"],
             json!(edit.cozy_prompt.as_deref().unwrap())
         );
-        assert_eq!(flux2_payload["instructions"]["references"][0]["key"], json!("ref1"));
-        assert_eq!(flux2_payload["instructions"]["references"][0]["file"], json!("ref1"));
-        assert_eq!(flux2_payload["instructions"]["references"][0]["type"], json!("image"));
-        assert_eq!(flux2_payload["instructions"]["references"][0]["role"], json!("edit"));
+        assert_eq!(flux2_payload["prompt"]["references"][0]["key"], json!("ref1"));
+        assert_eq!(flux2_payload["prompt"]["references"][0]["file"], json!("ref1"));
+        assert_eq!(flux2_payload["prompt"]["references"][0]["type"], json!("image"));
+        assert_eq!(flux2_payload["prompt"]["references"][0]["role"], json!("edit"));
         assert!(flux2_payload.get("references").is_none());
         assert_eq!(flux2_payload["turbo"], json!(true));
         assert_eq!(flux2_payload["aspect_ratio"], json!("3:2"));
         assert_eq!(flux2_payload["megapixels"], json!(1));
-        assert!(flux2_payload.get("prompt").is_none());
+        assert!(flux2_payload.get("instructions").is_none());
         assert!(flux2_payload.get("width").is_none());
         assert!(flux2_payload.get("height").is_none());
         assert!(flux2_payload.get("steps").is_none());
@@ -2878,26 +2818,29 @@ mod tests {
 
         let fibo2 = find_model_spec("fibo-2").unwrap();
         let fibo2_payload = build_cozy_bench_payload(&fibo2, t2i, "raw", &t2i.prompt);
-        assert_eq!(fibo2_payload["instructions"], json!(t2i.prompt));
+        assert_eq!(fibo2_payload["prompt"], json!(t2i.prompt));
         assert_eq!(fibo2_payload["turbo"], json!(false));
-        assert!(fibo2_payload.get("prompt").is_none());
+        assert!(fibo2_payload.get("instructions").is_none());
         assert!(fibo2_payload.get("steps").is_none());
 
         let fibo2_turbo = find_model_spec("fibo-2-turbo").unwrap();
         let fibo2_turbo_payload = build_cozy_bench_payload(&fibo2_turbo, t2i, "raw", &t2i.prompt);
         assert_eq!(fibo2_turbo_payload["turbo"], json!(true));
 
-        // 3. minimax-h3 resolves to `minimax-h3/generate` with `summary` + `beats` + `aspect_ratio` + `seed`.
+        // 3. minimax-h3 resolves to `minimax-h3/generate` with single-field `prompt` + `duration_s` + `aspect_ratio` + `seed`.
         let h3_vid = find_model_spec("minimax-h3").unwrap();
         assert_eq!(h3_vid.cozy_target, "minimax-h3/generate");
         let h3_vid_payload = build_cozy_bench_payload(&h3_vid, h3_case, "raw", &h3_case.prompt);
-        assert_eq!(h3_vid_payload["summary"], json!(h3_case.prompt));
-        assert_eq!(h3_vid_payload["beats"][0]["duration"], json!(15));
-        assert_eq!(h3_vid_payload["beats"][0]["description"], json!(h3_case.prompt));
+        assert_eq!(h3_vid_payload["prompt"], json!(h3_case.prompt));
+        assert_eq!(h3_vid_payload["duration_s"], json!(15));
         assert_eq!(h3_vid_payload["aspect_ratio"], json!("16:9"));
         assert_eq!(h3_vid_payload["seed"], json!(42));
         assert_eq!(h3_vid_payload["turbo"], json!(true));
-        assert!(h3_vid_payload.get("prompt").is_none());
+        assert!(h3_vid_payload.get("summary").is_none());
+        assert!(h3_vid_payload.get("beats").is_none());
+        assert!(h3_vid_payload.get("soundscape").is_none());
+        assert!(h3_vid_payload.get("music").is_none());
+        assert!(h3_vid_payload.get("instructions").is_none());
         assert!(h3_vid_payload.get("duration").is_none());
         assert!(h3_vid_payload.get("width").is_none());
         assert!(h3_vid_payload.get("height").is_none());
@@ -2909,34 +2852,35 @@ mod tests {
         sdxl_4k.height = Some(4096);
         let sdxl_payload = build_cozy_bench_payload(&sdxl, &sdxl_4k, "raw", &sdxl_4k.prompt);
         assert_eq!(sdxl_payload["megapixels"], json!(16));
-        assert_eq!(sdxl_payload["instructions"], json!(sdxl_4k.prompt));
+        assert_eq!(sdxl_payload["prompt"], json!(sdxl_4k.prompt));
+        assert!(sdxl_payload.get("instructions").is_none());
 
-        // 5. `anima/image` uses `instructions`, string-literal `megapixels`, and img2img `image`.
+        // 5. `anima/image` uses `prompt`, string-literal `megapixels`, and img2img `image`.
         let mut anima = sdxl.clone();
         anima.id = "anima".to_owned();
         anima.cozy_target = "anima/image".to_owned();
         anima.cozy_edit_target = Some("anima/image".to_owned());
         let anima_payload = build_cozy_bench_payload(&anima, edit, "raw", &edit.prompt);
-        assert_eq!(anima_payload["instructions"], json!(edit.prompt));
+        assert_eq!(anima_payload["prompt"], json!(edit.prompt));
         assert_eq!(anima_payload["megapixels"], json!("1"));
         assert_eq!(anima_payload["image"], json!(edit.ref_paths[0]));
-        assert!(anima_payload.get("prompt").is_none());
+        assert!(anima_payload.get("instructions").is_none());
         assert!(anima_payload.get("references").is_none());
 
         // 6. Rewrite target field lookup matches builtin schemas.
-        assert_eq!(primary_prompt_field_for_target("flux-2/image"), "instructions");
-        assert_eq!(primary_prompt_field_for_target("anima/image"), "instructions");
+        assert_eq!(primary_prompt_field_for_target("flux-2/image"), "prompt");
+        assert_eq!(primary_prompt_field_for_target("anima/image"), "prompt");
         assert_eq!(
             primary_prompt_field_for_target("minimax-h3-image/generate"),
-            "instructions"
+            "prompt"
         );
         assert_eq!(
             primary_prompt_field_for_target("p-h3-image/generate"),
-            "instructions"
+            "prompt"
         );
         assert_eq!(
             primary_prompt_field_for_target("minimax-h3/generate"),
-            "summary"
+            "prompt"
         );
     }
 
