@@ -4,6 +4,7 @@
 
 pub mod core;
 pub mod host_budget;
+pub mod preempt;
 pub(crate) mod shell;
 pub mod types;
 
@@ -12,6 +13,7 @@ pub use self::host_budget::{
     HostMemoryBudget, HostRamBudget, SharedHostPoolError, SharedHostWeightPool, SharedSlabLease,
     SharedWeightSlabEntry,
 };
+pub use self::preempt::{PreemptPhase, PreemptRound, SuspendLease};
 pub use self::types::{
     CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobPriority,
     JobSpec, PairwiseTopology, Tick,
