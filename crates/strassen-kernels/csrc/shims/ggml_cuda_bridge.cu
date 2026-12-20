@@ -842,7 +842,7 @@ __device__ __forceinline__ void quantize_q8_1_warp(float y, block_q8_1 * blk, in
     }
 }
 
-__global__ void __launch_bounds__(256) strassen_ggml_grouped_rms_norm_q8_1_kernel(
+__global__ void __launch_bounds__(256, 2) strassen_ggml_grouped_rms_norm_q8_1_kernel(
     const void * __restrict__ x, int32_t x_dt, const void * __restrict__ weight, int32_t w_dt,
     float eps, int32_t add_one, int32_t n_tokens, int32_t hc, int32_t d, int32_t nblocks_padded,
     block_q8_1 * __restrict__ dst_q8_1, void * __restrict__ dst_norm, int32_t dn_dt) {
@@ -885,33 +885,37 @@ __global__ void __launch_bounds__(256) strassen_ggml_grouped_rms_norm_q8_1_kerne
     }
 }
 
-__global__ void __launch_bounds__(256) strassen_qsa_pool_norm_kernel(
+__global__ void __launch_bounds__(256, 2) strassen_qsa_pool_norm_kernel(
     const int32_t * __restrict__ d_pos, const void * __restrict__ k_norm_w, int32_t kw_dt,
     float eps, int32_t add_one, const float * __restrict__ key_cache, float * __restrict__ scratch,
     int32_t * __restrict__ ids_out, int32_t * __restrict__ pos4_out, int32_t m, int32_t idx_dim, int32_t kpool, int32_t kv_cap) {
     __shared__ float s_warp[8];
     const float inv_kpool = 1.0f / static_cast<float>(kpool);
+    const uint32_t ukpool = static_cast<uint32_t>(kpool);
     for (int32_t t = static_cast<int32_t>(blockIdx.x); t < m; t += static_cast<int32_t>(gridDim.x)) {
         const int32_t pos = d_pos[t];
         float * srow = scratch + static_cast<int64_t>(t) * idx_dim;
-        if (pos < 0 || pos >= kv_cap || ((pos + 1) % kpool) != 0) {
+        const uint32_t upos1 = static_cast<uint32_t>(pos + 1);
+        if (pos < 0 || pos >= kv_cap || (upos1 % ukpool) != 0u) {
             if (threadIdx.x == 0) {
                 ids_out[t] = -1;
-                for (int32_t a = 0; a < 4; ++a) pos4_out[static_cast<int64_t>(a) * m + t] = 0;
+                pos4_out[t] = 0; pos4_out[m + t] = 0; pos4_out[2 * m + t] = 0; pos4_out[3 * m + t] = 0;
             }
             for (int32_t c = static_cast<int32_t>(threadIdx.x); c < idx_dim; c += 256) srow[c] = 0.0f;
             __syncthreads();
             continue;
         }
-        const int32_t p = pos / kpool, start = p * kpool;
+        const int32_t p = static_cast<int32_t>(static_cast<uint32_t>(pos) / ukpool);
+        const int32_t start = p * kpool;
         if (threadIdx.x == 0) {
             ids_out[t] = p;
-            for (int32_t a = 0; a < 4; ++a) pos4_out[static_cast<int64_t>(a) * m + t] = start;
+            pos4_out[t] = start; pos4_out[m + t] = start; pos4_out[2 * m + t] = start; pos4_out[3 * m + t] = start;
         }
         float sum_sq = 0.0f;
         for (int32_t c = static_cast<int32_t>(threadIdx.x); c < idx_dim; c += 256) {
             float acc = 0.0f;
-            for (int32_t j = 0; j < kpool; ++j) acc += key_cache[static_cast<int64_t>(start + j) * idx_dim + c];
+            const float * kc = key_cache + static_cast<int64_t>(start) * idx_dim + c;
+            for (int32_t j = 0; j < kpool; ++j) acc += kc[static_cast<int64_t>(j) * idx_dim];
             const float mv = acc * inv_kpool;
             srow[c] = mv;
             sum_sq = fmaf(mv, mv, sum_sq);
@@ -925,7 +929,7 @@ __global__ void __launch_bounds__(256) strassen_qsa_pool_norm_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256) strassen_qsa_scatter_pooled_kernel(
+__global__ void __launch_bounds__(256, 2) strassen_qsa_scatter_pooled_kernel(
     const float * __restrict__ scratch, const int32_t * __restrict__ ids, float * __restrict__ pooled,
     int32_t m, int32_t idx_dim, int32_t max_pools) {
     const int64_t total = static_cast<int64_t>(m) * idx_dim, stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -935,11 +939,12 @@ __global__ void __launch_bounds__(256) strassen_qsa_scatter_pooled_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256) strassen_qsa_build_mask_from_topk_kernel(
+__global__ void __launch_bounds__(256, 2) strassen_qsa_build_mask_from_topk_kernel(
     const int32_t * __restrict__ top_k_ids, const float * __restrict__ scores, const int32_t * __restrict__ d_pos,
     void * __restrict__ mask_out, int32_t mask_dt, int32_t m, int32_t n_pools, int32_t n_top, int32_t tk_stride, int32_t kpool, int32_t kv_len) {
     const int32_t n_take = (n_top < n_pools ? n_top : n_pools) < tk_stride ? (n_top < n_pools ? n_top : n_pools) : tk_stride;
-    const int64_t top_cells = static_cast<int64_t>(n_take) * kpool;
+    const uint32_t ukpool = static_cast<uint32_t>(kpool);
+    const uint32_t top_cells = static_cast<uint32_t>(n_take) * ukpool;
     for (int32_t t = static_cast<int32_t>(blockIdx.x); t < m; t += static_cast<int32_t>(gridDim.x)) {
         const int64_t row_off = static_cast<int64_t>(t) * kv_len;
         for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_len; k += 256) strassen_store_mask_val(mask_out, mask_dt, row_off + k, false);
@@ -948,14 +953,15 @@ __global__ void __launch_bounds__(256) strassen_qsa_build_mask_from_topk_kernel(
         if (pos >= 0) {
             const int32_t * ids_row = top_k_ids + static_cast<int64_t>(t) * tk_stride;
             const float * sc_row = scores + static_cast<int64_t>(t) * n_pools;
-            for (int64_t i = static_cast<int64_t>(threadIdx.x); i < top_cells; i += 256) {
-                const int32_t p = ids_row[i / kpool];
+            for (uint32_t i = threadIdx.x; i < top_cells; i += 256u) {
+                const uint32_t r = i / ukpool;
+                const int32_t p = ids_row[r];
                 if (p >= 0 && p < n_pools && sc_row[p] > -INFINITY) {
-                    const int32_t cell = p * kpool + static_cast<int32_t>(i % kpool);
+                    const int32_t cell = p * kpool + static_cast<int32_t>(i - r * ukpool);
                     if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
                 }
             }
-            const int32_t n_tail = (pos + 1) % kpool;
+            const int32_t n_tail = static_cast<int32_t>(static_cast<uint32_t>(pos + 1) % ukpool);
             for (int32_t k = static_cast<int32_t>(threadIdx.x); k < n_tail; k += 256) {
                 const int32_t cell = pos - k;
                 if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
@@ -965,7 +971,7 @@ __global__ void __launch_bounds__(256) strassen_qsa_build_mask_from_topk_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256) strassen_li_causal_mask_kernel(
+__global__ void __launch_bounds__(256, 2) strassen_li_causal_mask_kernel(
     const int32_t * __restrict__ d_pos, float * __restrict__ scores_out, int32_t n_tokens, int32_t n_pools, int32_t kpool) {
     const int64_t total = static_cast<int64_t>(n_tokens) * n_pools, stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
