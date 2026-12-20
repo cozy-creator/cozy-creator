@@ -23,9 +23,92 @@ use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 
 use crate::attention::{persist_tensor, upload_f32_in_dtype};
-use crate::config::{FRAME_STRIDE, RelayVsrConfig};
-use crate::flash_vsr::{FlashCondition, FlashConditionCache, FlashDecodeCache, FlashVsr};
+use crate::config::{FLASH_ENCODER_SCALE, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig};
+use crate::flash_vsr::{
+    FlashCondition, FlashConditionCache, FlashDecodeCache, FlashHistory, FlashVsr,
+};
 use crate::wan_vsr::{KvRingCache, WanKeyframeCache, WanVsr};
+
+/// CUDA VMM physical allocation granularity (`2 MiB`) for FlashVSR cache budgeting.
+const FLASH_VMM_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+/// Threshold above which `varena::PersistentPool` allocates dedicated 2 MiB-aligned VMM ranges.
+const FLASH_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
+
+#[inline]
+fn align_flash_persistent_bytes(logical_bytes: u64) -> u64 {
+    if logical_bytes > FLASH_VMM_LARGE_ALLOC_THRESHOLD {
+        logical_bytes
+            .div_ceil(FLASH_VMM_PAGE_BYTES)
+            .saturating_mul(FLASH_VMM_PAGE_BYTES)
+    } else {
+        logical_bytes
+    }
+}
+
+/// Estimated persistent GPU VRAM bytes retained by [`FlashConditionCache`] and [`FlashDecodeCache`]
+/// combined (excluding the two active `start_cond`/`end_cond` endpoints) for spatial latent grid
+/// `(th, tw)`.
+pub fn flash_caches_persistent_bytes(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    th: usize,
+    tw: usize,
+    dtype: DType,
+) -> u64 {
+    let tokens = (th as u64).saturating_mul(tw as u64);
+    let elem = dtype.byte_size() as u64;
+    let x_phys = align_flash_persistent_bytes(
+        (batch as u64)
+            .saturating_mul(tokens)
+            .saturating_mul(cfg.dim as u64)
+            .saturating_mul(elem),
+    );
+    let kv_tensor_phys = align_flash_persistent_bytes(
+        (batch as u64)
+            .saturating_mul(tokens)
+            .saturating_mul(cfg.kv_heads as u64)
+            .saturating_mul(cfg.head_dim as u64)
+            .saturating_mul(elem),
+    );
+    let kv_set = (cfg.depth as u64)
+        .saturating_mul(2)
+        .saturating_mul(kv_tensor_phys);
+    // `FlashConditionCache`: 1x `x` + 1x `out_kv`.
+    let cond_cache = x_phys.saturating_add(kv_set);
+    // `FlashDecodeCache`:
+    // - `hist_frames = 0`: `x` + `start_kv` + `end_kv` + (`hist_out_kv` if `history_frames > 0`)
+    // - `hist_frames = 1` (when `history_frames > 0`): `x` + `start_kv` + `end_kv` + `hist_in_kv` + `hist_out_kv`
+    let decode_cache = if cfg.history_frames > 0 {
+        let h_mult = cfg.history_frames as u64;
+        let state0 = x_phys.saturating_add(kv_set.saturating_mul(2 + h_mult));
+        let state1 = x_phys.saturating_add(kv_set.saturating_mul(2 + 2 * h_mult));
+        state0.saturating_add(state1)
+    } else {
+        x_phys.saturating_add(kv_set.saturating_mul(2))
+    };
+    cond_cache.saturating_add(decode_cache)
+}
+
+/// Whether `FlashConditionCache` and `FlashDecodeCache` (plus their CUDA `StepGraph`s) fit
+/// comfortably within `vram_budget_bytes` (`<= budget / 4`).
+///
+/// Keeps full FlashVSR CUDA Graph acceleration enabled for `1344×768` on `24–32+ GiB` GPUs
+/// (`2.69 GiB <= 6–8 GiB`), while disabling persistent FlashVSR caches on tight `6 GiB` caps
+/// (`2.69 GiB > 1.5 GiB`) so eager `FlashVsr::condition` / `FlashVsr::decode` runs with `0 B`
+/// persistent cache overhead.
+pub fn should_use_flash_caches(
+    cfg: &FlashVsrConfig,
+    batch: usize,
+    th: usize,
+    tw: usize,
+    dtype: DType,
+    vram_budget_bytes: u64,
+) -> bool {
+    if vram_budget_bytes == 0 {
+        return true;
+    }
+    flash_caches_persistent_bytes(cfg, batch, th, tw, dtype) <= vram_budget_bytes / 4
+}
 
 /// Minimum allowed streaming window size (`window_size >= 2`).
 pub const MIN_WINDOW_SIZE: usize = 2;
@@ -880,15 +963,15 @@ impl RelayVsrPipeline {
     }
 
     /// Cached streaming variant of [`Self::make_keyframe_condition`] using persistent
-    /// [`WanKeyframeCache`] and [`FlashConditionCache`] (`StepGraph` capture/replay across
-    /// keyframes and warm requests).
+    /// [`WanKeyframeCache`] (auto-switching between GPU-resident and host-streamed KV ring) and
+    /// optional [`FlashConditionCache`] (`StepGraph` capture/replay when VRAM budget permits).
     fn make_keyframe_condition_cached(
         &mut self,
         ctx: &mut StepCtx,
         padded_frame: &Tensor,
         rng: &mut DeterministicNoiseRng,
         wan_cache: &mut WanKeyframeCache,
-        condition_cache: &mut FlashConditionCache,
+        condition_cache: Option<&mut FlashConditionCache>,
     ) -> Result<FlashCondition> {
         padded_frame.validate_live()?;
         let (b, _, h, w) = (
@@ -924,11 +1007,16 @@ impl RelayVsrPipeline {
             let key_latent = self.wan.keyframe_cached(s, &upsampled_4x, &noise, wan_cache)?;
             persist_tensor(s, &key_latent)
         })?;
-        self.flash.condition_cached(ctx, &latent, condition_cache)
+        match condition_cache {
+            Some(cc) => self.flash.condition_cached(ctx, &latent, cc),
+            None => self.flash.condition(ctx, &latent),
+        }
     }
 
-    /// Shared streaming window state machine: holds at most `O(window_size)` persistent padded LR
-    /// frames in flight, generates one `WanVSR` keyframe every `window_size - 1` frames, and
+    /// Shared streaming window state machine: uploads strictly `O(1)` padded LR frame tensors at a
+    /// time (holding only frame indices in `pending_indices` instead of `window_size` live GPU
+    /// tensors), generates one `WanVSR` keyframe every `window_size - 1` frames, bounds
+    /// `FlashDecodeCache` / `FlashConditionCache` against `engine.vram_budget_bytes()`, and
     /// invokes `emit` inline on each decoded 4× frame inside a bounded scratch scope.
     fn stream_windows<LoadFn, EmitFn>(
         &mut self,
@@ -946,16 +1034,20 @@ impl RelayVsrPipeline {
             return Ok(0);
         }
 
+        ctx.check_cancelled()?;
+        let frame0 = ctx.scope(|s| load_padded(s, 0))?;
+        let (pad_b, pad_h, pad_w) = (frame0.dim(0)?, frame0.dim(2)?, frame0.dim(3)?);
+        let use_flash_caches = should_use_flash_caches(
+            &self.flash.config,
+            pad_b,
+            pad_h / FLASH_ENCODER_SCALE,
+            pad_w / FLASH_ENCODER_SCALE,
+            self.dtype,
+            ctx.engine().vram_budget_bytes(),
+        );
+
         let mut rng = DeterministicNoiseRng::new(options.seed);
         let use_graphs = ctx.engine().is_cuda();
-        let mut decode_cache = self
-            .decode_cache
-            .take()
-            .unwrap_or_else(|| FlashDecodeCache::new(use_graphs));
-        let mut condition_cache = self
-            .condition_cache
-            .take()
-            .unwrap_or_else(|| FlashConditionCache::new(use_graphs));
         let mut wan_cache = match self.wan_cache.take() {
             Some(mut c) => {
                 c.reset_stream();
@@ -963,76 +1055,113 @@ impl RelayVsrPipeline {
             }
             None => WanKeyframeCache::new(self.wan.config.ring_keyframes, use_graphs)?,
         };
+        let mut decode_cache = if use_flash_caches {
+            Some(
+                self.decode_cache
+                    .take()
+                    .unwrap_or_else(|| FlashDecodeCache::new(use_graphs)),
+            )
+        } else {
+            if let Some(mut stale) = self.decode_cache.take() {
+                if ctx.engine().is_cuda() {
+                    let _ = ctx.engine().sync_compute();
+                }
+                stale.clear();
+            }
+            None
+        };
+        let mut condition_cache = if use_flash_caches {
+            Some(
+                self.condition_cache
+                    .take()
+                    .unwrap_or_else(|| FlashConditionCache::new(use_graphs)),
+            )
+        } else {
+            if let Some(mut stale) = self.condition_cache.take() {
+                if ctx.engine().is_cuda() {
+                    let _ = ctx.engine().sync_compute();
+                }
+                stale.clear();
+            }
+            None
+        };
 
         let _plan_guard = ctx.engine().denoise_plan_guard();
         let result = (|| -> Result<usize> {
             let mut keyframes_generated = 0usize;
 
-            ctx.check_cancelled()?;
-            let mut start_frame = ctx.scope(|s| load_padded(s, 0))?;
+            let mut start_idx = 0usize;
             let mut start_cond = self.make_keyframe_condition_cached(
                 ctx,
-                &start_frame,
+                &frame0,
                 &mut rng,
                 &mut wan_cache,
-                &mut condition_cache,
+                condition_cache.as_mut(),
             )?;
+            drop(frame0);
             keyframes_generated += 1;
 
             let stride = options.window_size - 1;
-            let mut pending: Vec<Tensor> = Vec::with_capacity(stride);
+            let mut pending_indices: Vec<usize> = Vec::with_capacity(stride);
             let mut is_first_window = true;
 
             for idx in 1..frame_count {
                 ctx.check_cancelled()?;
-                pending.push(ctx.scope(|s| load_padded(s, idx))?);
-                if pending.len() == stride {
-                    let end_cond = self.make_keyframe_condition_cached(
-                        ctx,
-                        pending.last().expect("non-empty pending"),
-                        &mut rng,
-                        &mut wan_cache,
-                        &mut condition_cache,
-                    )?;
+                pending_indices.push(idx);
+                if pending_indices.len() == stride {
+                    let end_idx = *pending_indices.last().expect("non-empty pending_indices");
+                    let end_cond = {
+                        let end_frame = ctx.scope(|s| load_padded(s, end_idx))?;
+                        self.make_keyframe_condition_cached(
+                            ctx,
+                            &end_frame,
+                            &mut rng,
+                            &mut wan_cache,
+                            condition_cache.as_mut(),
+                        )?
+                    };
                     keyframes_generated += 1;
                     self.decode_window_inline(
                         ctx,
-                        &start_frame,
-                        &pending,
+                        start_idx,
+                        &pending_indices,
                         &start_cond,
                         &end_cond,
                         is_first_window,
-                        &mut decode_cache,
+                        decode_cache.as_mut(),
+                        &mut load_padded,
                         &mut emit,
                     )?;
                     is_first_window = false;
-                    start_frame = pending.pop().expect("non-empty pending");
+                    start_idx = end_idx;
                     start_cond = end_cond;
-                    pending.clear();
+                    pending_indices.clear();
                 }
             }
 
-            if !pending.is_empty() || is_first_window {
-                let end_cond = if let Some(last) = pending.last() {
+            if !pending_indices.is_empty() || is_first_window {
+                let end_cond = if let Some(&end_idx) = pending_indices.last() {
                     keyframes_generated += 1;
+                    let end_frame = ctx.scope(|s| load_padded(s, end_idx))?;
                     self.make_keyframe_condition_cached(
                         ctx,
-                        last,
+                        &end_frame,
                         &mut rng,
                         &mut wan_cache,
-                        &mut condition_cache,
+                        condition_cache.as_mut(),
                     )?
                 } else {
                     start_cond.clone()
                 };
                 self.decode_window_inline(
                     ctx,
-                    &start_frame,
-                    &pending,
+                    start_idx,
+                    &pending_indices,
                     &start_cond,
                     &end_cond,
                     is_first_window,
-                    &mut decode_cache,
+                    decode_cache.as_mut(),
+                    &mut load_padded,
                     &mut emit,
                 )?;
             }
@@ -1040,64 +1169,94 @@ impl RelayVsrPipeline {
             Ok(keyframes_generated)
         })();
 
-        // Persist warm caches back onto `self` on success (or drop cleanly on error).
+        // Persist warm caches back onto `self` on success (releasing any host-streamed KV ring
+        // buffers so idle host RAM is not pinned between warm invokes), or drop cleanly on error.
         if result.is_ok() {
-            self.decode_cache = Some(decode_cache);
-            self.condition_cache = Some(condition_cache);
+            wan_cache.release_host_ring();
+            self.decode_cache = decode_cache;
+            self.condition_cache = condition_cache;
             self.wan_cache = Some(wan_cache);
         } else {
             if ctx.engine().is_cuda() {
                 let _ = ctx.engine().sync_compute();
             }
-            decode_cache.clear();
-            condition_cache.clear();
+            if let Some(ref mut dc) = decode_cache {
+                dc.clear();
+            }
+            if let Some(ref mut cc) = condition_cache {
+                cc.clear();
+            }
             wan_cache.clear();
         }
         result
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_window_inline<EmitFn>(
+    fn decode_window_inline<LoadFn, EmitFn>(
         &mut self,
         ctx: &mut StepCtx,
-        start_frame: &Tensor,
-        pending: &[Tensor],
+        start_idx: usize,
+        pending_indices: &[usize],
         start_cond: &FlashCondition,
         end_cond: &FlashCondition,
         is_first_window: bool,
-        decode_cache: &mut FlashDecodeCache,
+        decode_cache: Option<&mut FlashDecodeCache>,
+        load_padded: &mut LoadFn,
         emit: &mut EmitFn,
     ) -> Result<()>
     where
+        LoadFn: FnMut(&StepCtx, usize) -> Result<Tensor>,
         EmitFn: FnMut(&StepCtx, &Tensor) -> Result<()>,
     {
-        let mut hist_frames = 0usize;
-        let mut prev_key = None;
-        let total_in_window = 1 + pending.len();
-        for offset in 0..total_in_window {
-            ctx.check_cancelled()?;
-            let frame = if offset == 0 {
-                start_frame
-            } else {
-                &pending[offset - 1]
-            };
-            let (next_hist, next_key) = ctx.scope_mut(|s| {
-                let (up, nh, key) = self.flash.decode_cached(
-                    s,
-                    frame,
-                    start_cond,
-                    end_cond,
-                    hist_frames,
-                    prev_key,
-                    decode_cache,
-                )?;
-                if !(offset == 0 && !is_first_window) {
-                    emit(s, &up)?;
-                }
-                Ok((nh, key))
-            })?;
-            hist_frames = next_hist;
-            prev_key = Some(next_key);
+        let total_in_window = 1 + pending_indices.len();
+        if let Some(cache) = decode_cache {
+            let mut hist_frames = 0usize;
+            let mut prev_key = None;
+            for offset in 0..total_in_window {
+                ctx.check_cancelled()?;
+                let frame_idx = if offset == 0 {
+                    start_idx
+                } else {
+                    pending_indices[offset - 1]
+                };
+                let (next_hist, next_key) = ctx.scope_mut(|s| {
+                    let frame = s.scope(|ls| load_padded(ls, frame_idx))?;
+                    let (up, nh, key) = self.flash.decode_cached(
+                        s,
+                        &frame,
+                        start_cond,
+                        end_cond,
+                        hist_frames,
+                        prev_key,
+                        cache,
+                    )?;
+                    if !(offset == 0 && !is_first_window) {
+                        emit(s, &up)?;
+                    }
+                    Ok((nh, key))
+                })?;
+                hist_frames = next_hist;
+                prev_key = Some(next_key);
+            }
+        } else {
+            let mut history = FlashHistory::empty();
+            for offset in 0..total_in_window {
+                ctx.check_cancelled()?;
+                let frame_idx = if offset == 0 {
+                    start_idx
+                } else {
+                    pending_indices[offset - 1]
+                };
+                history = ctx.scope_mut(|s| {
+                    let frame = s.scope(|ls| load_padded(ls, frame_idx))?;
+                    let (up, next_hist) =
+                        self.flash.decode(s, &frame, start_cond, end_cond, &history)?;
+                    if !(offset == 0 && !is_first_window) {
+                        emit(s, &up)?;
+                    }
+                    Ok(next_hist)
+                })?;
+            }
         }
         Ok(())
     }
@@ -1196,5 +1355,91 @@ impl RelayVsrPipeline {
             warnings,
             keyframes_generated,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strassen::engine::Engine;
+    use strassen::{QuantLane, SmArch};
+
+    use super::*;
+    use crate::wan_vsr::WanKvRingStorageMode;
+
+    #[test]
+    fn relayvsr_flash_cache_policy_bounds_persistent_memory_for_1344x768_under_32gib_and_6gib() {
+        let (gib, mib) = (1u64 << 30, 1u64 << 20);
+        let flash_cfg = FlashVsrConfig::canonical();
+        // 1344x768 -> th=192, tw=336: x=64 MiB, kv_set=320 MiB -> 384 + 1024 + 1344 = 2752 MiB.
+        assert_eq!(flash_caches_persistent_bytes(&flash_cfg, 1, 192, 336, DType::Bf16), 2752 * mib);
+        assert!(should_use_flash_caches(&flash_cfg, 1, 192, 336, DType::Bf16, 32 * gib));
+        assert!(should_use_flash_caches(&flash_cfg, 1, 192, 336, DType::Bf16, 24 * gib));
+        assert!(!should_use_flash_caches(&flash_cfg, 1, 192, 336, DType::Bf16, 6 * gib));
+        assert!(should_use_flash_caches(&flash_cfg, 1, 68, 120, DType::Bf16, 6 * gib));
+    }
+
+    #[test]
+    fn relayvsr_pipeline_tight_vram_streaming_matches_cached_and_releases_host_ring() {
+        let cfg = RelayVsrConfig::tiny_test();
+        let (w, h) = (16, 16);
+        let frames: Vec<RgbFrame> = (0..10usize)
+            .map(|f| {
+                RgbFrame::new(w, h, (0..(w * h * 3)).map(|i| ((i * 19 + f * 41) % 256) as u8).collect())
+                    .unwrap()
+            })
+            .collect();
+        let opts = UpscaleOptions {
+            resolution: Resolution::Hd1080p,
+            aspect_ratio: None,
+            window_size: 3, // 6 keyframes across 10 frames -> wraps 4-slot KV ring
+            seed: 42,
+        };
+        let load = |e: &Arc<Engine>| {
+            RelayVsrPipeline::load(
+                &WeightLoader::synthetic_on(Arc::clone(e), QuantLane::Bf16, 101),
+                &WeightLoader::synthetic_on(Arc::clone(e), QuantLane::Bf16, 202),
+                &cfg,
+                DType::Bf16,
+            )
+            .unwrap()
+        };
+        let cached_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 24 * (1u64 << 30));
+        let tight_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 256);
+        let (mut pipe_cached, mut pipe_tight) = (load(&cached_eng), load(&tight_eng));
+        let mut ctx_cached =
+            StepCtx::with_engine(Arc::clone(&cached_eng), 16 * 1024 * 1024).unwrap();
+        let mut ctx_tight =
+            StepCtx::with_engine(Arc::clone(&tight_eng), 16 * 1024 * 1024).unwrap();
+
+        let run = |pipe: &mut RelayVsrPipeline, ctx: &mut StepCtx| -> (usize, Vec<Vec<u8>>) {
+            let mut out = Vec::new();
+            let kf = pipe
+                .stream_windows(
+                    ctx,
+                    frames.len(),
+                    &opts,
+                    |s, idx| frame_rgb8_to_padded_tensor(s, &frames[idx], DType::Bf16),
+                    |s, up| {
+                        out.push(s.to_host_bytes(up)?);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (kf, out)
+        };
+        let (kf_cached, out_cached) = run(&mut pipe_cached, &mut ctx_cached);
+        let (kf_tight, out_tight) = run(&mut pipe_tight, &mut ctx_tight);
+
+        assert_eq!(kf_tight, kf_cached);
+        assert!(kf_tight >= 5);
+        assert_eq!(out_tight, out_cached);
+        assert_eq!(ctx_tight.scratch().cursor(), 0);
+        assert!(pipe_tight.decode_cache.is_none() && pipe_tight.condition_cache.is_none());
+        let wan_cache = pipe_tight.wan_cache.as_ref().expect("wan_cache retained");
+        assert_eq!(wan_cache.storage_mode(), Some(WanKvRingStorageMode::HostStreamed));
+        assert_eq!(wan_cache.persistent_gpu_kv_bytes(), 0);
+        assert_eq!(wan_cache.host_ring_bytes(), 0);
     }
 }

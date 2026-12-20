@@ -4001,6 +4001,21 @@ fn should_activate_plan_before_loop(
     (!graphs_enabled || all_captured_before) && !plan_active
 }
 
+/// Whether `StreamedBlocks::for_each_with_geometry` may reuse a single-block `next_prefetched_pin`
+/// directly in place of calling `acquire_group_pin_with_cow_bake`.
+///
+/// When an active LoRA (`lora_fp != 0`) has NOT yet baked a CoW overlay for the block,
+/// `try_prefetch_group_pin` returns a `Base` pin; reusing it directly would bypass
+/// `acquire_group_pin_with_cow_bake`, causing `Linear::forward`'s lazy
+/// `ensure_block_overlay_for_group` to bake the block inside the loop and leak its
+/// `ActiveWeightPin::Baked` into `cuda.auto_pinned_regions` across all 50 blocks while preventing
+/// 1-for-1 base eviction.
+#[cfg(any(feature = "cuda", test))]
+#[inline]
+fn should_reuse_prefetched_pin(lora_fp: u64, has_active_baked_overlay: bool) -> bool {
+    lora_fp == 0 || has_active_baked_overlay
+}
+
 /// Live CUDA `varena` streaming state owned by [`StreamedBlocks`].
 ///
 /// Field declaration order guarantees exact safe Rust `Drop` teardown:
@@ -4278,6 +4293,8 @@ impl<B> StreamedBlocks<B> {
         #[cfg(feature = "cuda")]
         let outer_capturing = ctx.is_capturing();
         #[cfg(feature = "cuda")]
+        let lora_fp = active_lora_overlay_fingerprint(ctx.loras());
+        #[cfg(feature = "cuda")]
         let mut use_single_block_prefetch = false;
         #[cfg(feature = "cuda")]
         if !outer_capturing
@@ -4286,7 +4303,6 @@ impl<B> StreamedBlocks<B> {
             if let Ok(cuda) = cs.engine.cuda_inner() {
                 cuda.sync_active_lora_fingerprint(ctx.loras(), false);
             }
-            let lora_fp = active_lora_overlay_fingerprint(ctx.loras());
             if cs.baked_plan_fp != 0 && cs.baked_plan_fp != lora_fp {
                 let _ = cs.deactivate_all_plans();
                 cs.baked_plan = None;
@@ -4357,23 +4373,41 @@ impl<B> StreamedBlocks<B> {
         for (idx, block) in self.blocks.iter().enumerate() {
             ctx.check_cancelled()?;
             #[cfg(feature = "cuda")]
-            let active_pin = if let Some(pin) = next_prefetched_pin.take() {
-                ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
-                Some(pin)
-            } else if let Some(ref cs) = self.cuda_streaming {
-                let cuda = cs.engine.cuda_inner()?;
-                let pin = cuda.acquire_group_pin_with_cow_bake(
-                    &self.manifests[idx].name,
-                    &cs.regions[idx],
-                    ctx.loras(),
-                    ctx.quant_policy(),
-                    cs.engine.arch(),
-                    outer_capturing || ctx.is_capturing(),
-                )?;
-                ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
-                Some(pin)
-            } else {
-                None
+            let active_pin = {
+                let prefetched = next_prefetched_pin.take();
+                if let Some(ref cs) = self.cuda_streaming {
+                    let cuda = cs.engine.cuda_inner()?;
+                    let has_baked = lora_fp != 0
+                        && cuda.active_baked_overlay(&self.manifests[idx].name).is_some();
+                    let can_reuse = should_reuse_prefetched_pin(lora_fp, has_baked);
+                    match prefetched {
+                        Some(pin) if can_reuse => {
+                            ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
+                            Some(pin)
+                        }
+                        other => {
+                            // Drop any prefetched Base pin BEFORE CoW baking so
+                            // `acquire_group_pin_with_cow_bake` runs at the block boundary instead
+                            // of leaking a baked pin into `cuda.auto_pinned_regions`, and so the
+                            // shadowed base region can evict 1-for-1 while staying warm for
+                            // immediate re-pin.
+                            drop(other);
+                            let pin = cuda.acquire_group_pin_with_cow_bake(
+                                &self.manifests[idx].name,
+                                &cs.regions[idx],
+                                ctx.loras(),
+                                ctx.quant_policy(),
+                                cs.engine.arch(),
+                                outer_capturing || ctx.is_capturing(),
+                            )?;
+                            ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
+                            Some(pin)
+                        }
+                    }
+                } else {
+                    drop(prefetched);
+                    None
+                }
             };
 
             let run_res = if let Some(ref mut g) = graphs {
@@ -6270,5 +6304,19 @@ mod tests {
         assert_eq!(loaded.replaced_patterns(), &["transformer_blocks.*.adaln_proj.*"]);
         let meta = loaded.meta_json().unwrap().expect("meta json");
         assert_eq!(meta["final_normalization"]["table_key"], "norm_out.table");
+    }
+
+    #[test]
+    fn streamed_blocks_never_bypass_cow_lora_bake_with_prefetched_base_pin() {
+        // Without an active LoRA (fp == 0), prefetched base pins are always safe to reuse.
+        assert!(should_reuse_prefetched_pin(0, false));
+        assert!(should_reuse_prefetched_pin(0, true));
+
+        // With an active LoRA (fp != 0), reusing a prefetched pin is ONLY valid when the block's
+        // CoW baked overlay is already active; otherwise we must drop the prefetched base pin and
+        // run `acquire_group_pin_with_cow_bake` at the block boundary to avoid leaking baked pins
+        // into `cuda.auto_pinned_regions` across streamed blocks.
+        assert!(!should_reuse_prefetched_pin(0xCAFE_BABE, false));
+        assert!(should_reuse_prefetched_pin(0xCAFE_BABE, true));
     }
 }
