@@ -15,11 +15,17 @@
 //!   low-frequency velocity anchoring / HF acceleration, and raised-cosine tile weights.
 //! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl`]) and
 //!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image`]) VAEs.
+//! - [`bigvgan`]: Shared strict-FP32 BigVGAN v1/v2 audio vocoder blocks (`SnakeBeta`, `AmpBlock1`,
+//!   `BigVganVocoder`).
+//! - [`clip`]: Shared CLIP BPE tokenizer, `ClipTextEncoder` (CLIP-L/14, OpenCLIP-G/14, Kandinsky
+//!   CLIP-L), and `ClipVisionEncoder` (ViT-H/14, ViT-L/14).
+//! - [`vision`]: Shared `SigLIP2-NaFlex` vision encoder tower (`Siglip2VisionTower`).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod bigvgan;
 pub mod budgets;
 pub mod clip;
 pub mod fixture;
@@ -34,6 +40,7 @@ pub mod schedule {
     pub use strassen::diffusion::truncate_schedule_for_denoise;
 }
 pub mod vae;
+pub mod vision;
 
 /// Crate-wide result alias unified with [`strassen::Result`].
 pub type Result<T> = strassen::Result<T>;
