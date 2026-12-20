@@ -836,7 +836,8 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             comfyui_cells: vec!["t2i".to_owned(), "edit".to_owned()],
             supported_cases: all_five(),
             default_steps: Some(40),
-            extra_cozy_fields: BTreeMap::new(),
+            // The public /image endpoint otherwise defaults to four-step Fun Acc.
+            extra_cozy_fields: BTreeMap::from([("turbo".into(), Value::Bool(false))]),
             min_vram_gib: 16,
             target_lane: Some("int8".to_owned()),
             comfy_weight_dtype: Some("int8_convrot".to_owned()),
@@ -1182,6 +1183,15 @@ impl KernelTelemetry {
     /// Extract [`KernelTelemetry`] from the JSON printed by `cozy run show <id> --full --json`.
     pub fn extract_from_run_show(root: &Value) -> Self {
         let mut tel = Self::default();
+        // Current run-show uses per-device driver observations. Take the
+        // highest device peak. Peaks on different GPUs may occur at different times.
+        tel.peak_vram_mib = root.pointer("/measurements/memory/driver")
+            .and_then(Value::as_array)
+            .and_then(|devices| devices.iter()
+                .filter_map(|d| d.get("peak_bytes")?.as_u64())
+                .filter(|&bytes| bytes != 0)
+                .max())
+            .map(|bytes| bytes as f64 / 1048576.0);
         let sources: Vec<&Value> = [
             Some(root),
             root.get("telemetry"),
