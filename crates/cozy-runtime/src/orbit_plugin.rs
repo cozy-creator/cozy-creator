@@ -70,7 +70,7 @@ pub type DecodedRgb8 = (u32, u32, Vec<u8>);
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "orbit",
-    summary = "The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops."
+    summary = "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops."
 )]
 pub struct OrbitInputs {
     #[cozy(flatten)]
@@ -250,7 +250,7 @@ impl OrbitHostBridge {
 pub struct OrbitRequest {
     pub subject: ImageInputSource,
     pub subject_mention: String,
-    pub instructions: String,
+    pub prompt: String,
     pub loop_mode: OrbitLoopMode,
     pub width: u32,
     pub height: u32,
@@ -291,7 +291,7 @@ impl OrbitRequest {
             (ref_src, Some(ref_key))
         } else {
             return Err(
-                "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `instructions.references`)"
+                "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `prompt.references`)"
                     .to_owned(),
             );
         };
@@ -312,7 +312,7 @@ impl OrbitRequest {
             })
             .unwrap_or_else(|| "subject".to_owned());
 
-        let instructions = extracted.text;
+        let prompt = extracted.text;
 
         let loop_mode = match obj.get("loop_mode").and_then(Value::as_str) {
             None | Some("") | Some("pinned") => OrbitLoopMode::Pinned,
@@ -394,7 +394,7 @@ impl OrbitRequest {
         Ok(Self {
             subject,
             subject_mention,
-            instructions,
+            prompt,
             loop_mode,
             width,
             height,
@@ -485,7 +485,7 @@ pub fn prepare_orbit_plan(req: &OrbitRequest) -> Result<(DecodedRgb8, OrbitOrche
     let (sw, sh, srgb) = req.subject.decode_rgb()?;
     let plan = plan_orbit_turn(
         &req.subject_mention,
-        &req.instructions,
+        &req.prompt,
         &srgb,
         sw as usize,
         sh as usize,
@@ -605,8 +605,6 @@ fn trim_frames_and_mux_orbit_loop(
 #[allow(dead_code)]
 struct OrbitWireRequest {
     #[serde(default)]
-    instructions: Option<Value>,
-    #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
     subject: Option<Value>,
@@ -648,6 +646,9 @@ pub(crate) fn parse_orbit_wire_request(
     } else {
         payload.clone()
     };
+    if normalized.as_object().is_some_and(|o| o.contains_key("instructions")) {
+        return Err("The `instructions` field is retired; use `prompt` instead.".to_owned());
+    }
     let _wire: OrbitWireRequest = serde_json::from_value(normalized.clone())
         .map_err(|e| format!("invalid orbit request: {e}"))?;
     OrbitRequest::from_payload(&normalized, entrypoint, staged_inputs)
@@ -674,7 +675,7 @@ impl<'de> Deserialize<'de> for OrbitRequest {
 struct NormalizedOrbitRequest {
     subject: StagedMedia,
     subject_mention: String,
-    instructions: String,
+    prompt: String,
     loop_mode: OrbitLoopMode,
     width: u32,
     height: u32,
@@ -697,12 +698,12 @@ fn normalize_orbit_inputs(inputs: OrbitInputs) -> ModelResult<NormalizedOrbitReq
         mode: _mode,
     } = inputs.into_fields();
     let OrbitInputFields {
-        instructions: prompt_input,
+        prompt: prompt_input,
         aspect_ratio,
         seed,
     } = catalog.into_fields();
 
-    let instructions_text = prompt_input.text;
+    let prompt_text = prompt_input.text;
     let mut prompt_refs = prompt_input.references.into_iter();
     let (subject_media, default_mention) = if let Some(s) = subject {
         (s, None)
@@ -710,7 +711,7 @@ fn normalize_orbit_inputs(inputs: OrbitInputs) -> ModelResult<NormalizedOrbitReq
         (r.media, Some(r.name))
     } else {
         return Err(ModelError::InvalidInput(
-            "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `instructions.references`)"
+            "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `prompt.references`)"
                 .into(),
         ));
     };
@@ -771,7 +772,7 @@ fn normalize_orbit_inputs(inputs: OrbitInputs) -> ModelResult<NormalizedOrbitReq
     Ok(NormalizedOrbitRequest {
         subject: subject_media,
         subject_mention: mention,
-        instructions: instructions_text,
+        prompt: prompt_text,
         loop_mode: resolved_loop_mode,
         width,
         height,
@@ -850,7 +851,7 @@ impl OrbitPlugin {
 
         let plan = plan_orbit_turn(
             &req.subject_mention,
-            &req.instructions,
+            &req.prompt,
             &srgb,
             sw as usize,
             sh as usize,
@@ -902,7 +903,7 @@ impl OrbitPlugin {
         let orbit_req = OrbitRequest {
             subject: ImageInputSource::Staged(subject_path),
             subject_mention: req.subject_mention,
-            instructions: req.instructions,
+            prompt: req.prompt,
             loop_mode: req.loop_mode,
             width: target_w,
             height: target_h,
@@ -1030,7 +1031,7 @@ pub(crate) fn orbit_prepared_to_minimax_h3_invocation(
     let h3_orbit = minimax_h3::OrbitRequest {
         subject: minimax_h3::MediaSource::Staged(subject_path),
         subject_mention: req.subject_mention,
-        instructions: req.instructions,
+        instructions: req.prompt,
         loop_mode: req.loop_mode,
         width: req.width,
         height: req.height,
@@ -1252,17 +1253,17 @@ mod tests {
 
         let mut staged = PluginStagedInputs::new();
         staged.insert(ResolvedStagedMedia::from_path(
-            "instructions.references.0.file",
+            "prompt.references.0.file",
             MediaKind::Image,
             subject_png,
         ));
         let payload = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Smooth studio turn around <statue>",
                 "references": [{
                     "key": "statue",
                     "type": "image",
-                    "file": "instructions.references.0.file"
+                    "file": "prompt.references.0.file"
                 }]
             },
             "seed": 99
@@ -1356,7 +1357,7 @@ mod tests {
         let payload = json!({
             "subject": "subject",
             "subject_mention": "statue",
-            "instructions": "<statue> marble finish",
+            "prompt": "<statue> marble finish",
             "loop_mode": "pinned",
             "seed": 123,
             "orb360_lora": "/etc/passwd",
@@ -1398,27 +1399,27 @@ mod tests {
     }
 
     #[test]
-    fn orbit_accepts_calcifer_instructions_references_and_extracts_orb360_lora_checkpoint() {
+    fn orbit_accepts_calcifer_prompt_references_and_extracts_orb360_lora_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let white_rgb = vec![245u8; 16 * 16 * 3];
         let hero_png = dir.path().join("hero.png");
         fs::write(&hero_png, sdxl::png::encode_png_rgb(&white_rgb, 16, 16).unwrap()).unwrap();
         let mut staged = StagedInputs::empty();
-        staged.insert("instructions.references.0.file", hero_png.clone());
+        staged.insert("prompt.references.0.file", hero_png.clone());
         let payload = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Smooth studio turn around <hero>",
                 "references": [{
                     "key": "hero",
                     "type": "image",
-                    "file": "instructions.references.0.file"
+                    "file": "prompt.references.0.file"
                 }]
             },
             "seed": 77
         });
         let req = OrbitRequest::from_payload(&payload, "orbit", &staged).unwrap();
         assert_eq!(req.subject_mention, "hero");
-        assert_eq!(req.instructions, "Smooth studio turn around <hero>");
+        assert_eq!(req.prompt, "Smooth studio turn around <hero>");
         let ((sw, sh, _), plan) = prepare_orbit_plan(&req).unwrap();
         assert_eq!((sw, sh), (16, 16));
         assert!(plan.caption.contains("ORB360_CW."));
@@ -1462,14 +1463,14 @@ mod tests {
         assert_eq!(st_bytes.len(), 8 + header_len + raw_a.len());
 
         let mut map_staged = StagedInputs::empty();
-        map_staged.insert("instructions.references.bust.file", hero_png.clone());
+        map_staged.insert("prompt.references.bust.file", hero_png.clone());
         let map_payload = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Turn around <bust>",
                 "references": {
                     "bust": {
                         "type": "image",
-                        "image": "instructions.references.bust.file"
+                        "image": "prompt.references.bust.file"
                     }
                 }
             }
@@ -1478,14 +1479,14 @@ mod tests {
         assert_eq!(map_req.subject_mention, "bust");
 
         let mut id_staged = StagedInputs::empty();
-        id_staged.insert("instructions.references.0.file", hero_png);
+        id_staged.insert("prompt.references.0.file", hero_png);
         let id_payload = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Turn around <vase>",
                 "references": [{
                     "id": "vase",
                     "type": "image",
-                    "file": "instructions.references.0.file"
+                    "file": "prompt.references.0.file"
                 }]
             }
         });
@@ -1541,9 +1542,9 @@ mod tests {
             output_schema: None,
         };
         let mut payload = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Smooth studio turn around <hero>",
-                "references": [{"key": "hero", "type": "image", "file": "instructions.references.0.file"}]
+                "references": [{"key": "hero", "type": "image", "file": "prompt.references.0.file"}]
             },
             "seed": 42
         });

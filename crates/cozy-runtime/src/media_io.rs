@@ -108,7 +108,7 @@ pub fn record_edit_reference_index(
     Ok(())
 }
 
-/// Extracted text and image references from a Calcifer `prompt` or `instructions` field.
+/// Extracted text and image references from a Calcifer `prompt` field.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedPrompt {
     pub text: String,
@@ -171,23 +171,23 @@ pub fn extract_prompt_value_text(
     }
 }
 
-/// Universally extract prompt text and structured image references from `obj["prompt"]` or
-/// `obj["instructions"]`.
+/// Universally extract prompt text and structured image references from `obj["prompt"]`.
 ///
 /// Accepts:
 /// - Plain string: `"a cat"`
 /// - Calcifer structured object: `{"text": "a cat", "references": [...]}` (array or object form)
 /// - Absent / `null`: empty text, no references
 ///
-/// Rejects invalid non-string / non-object values cleanly.
+/// Rejects retired `instructions` and invalid non-string / non-object values cleanly.
 pub fn extract_prompt_and_references(
     obj: &serde_json::Map<String, Value>,
     staged: &StagedInputs,
 ) -> std::result::Result<ExtractedPrompt, String> {
+    if obj.contains_key("instructions") {
+        return Err("The `instructions` field is retired; use `prompt` instead.".to_owned());
+    }
     let (field_prefix, val) = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
         ("prompt", v)
-    } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
-        ("instructions", v)
     } else {
         return Ok(ExtractedPrompt {
             text: String::new(),
@@ -833,14 +833,13 @@ mod tests {
             ImageInputSource::Staged(PathBuf::from("/spool/ref0.png"))
         );
 
-        // Structured `instructions` fallback (e.g. `_/qwen-image-2/image`).
+        // Retired `instructions` key must fail loudly instead of silently falling back.
         let instr = serde_json::json!({
             "instructions": { "text": "pottery studio", "references": [] }
         });
-        let ext_instr = extract_prompt_and_references(instr.as_object().unwrap(), &inputs)
-            .expect("structured instructions must parse");
-        assert_eq!(ext_instr.text, "pottery studio");
-        assert!(ext_instr.image_references.is_empty());
+        let instr_err = extract_prompt_and_references(instr.as_object().unwrap(), &inputs)
+            .expect_err("retired instructions must fail loudly");
+        assert!(instr_err.contains("instructions") && instr_err.contains("retired"));
 
         // Plain string prompt still works.
         let plain = serde_json::json!({ "prompt": "plain string" });
@@ -940,7 +939,7 @@ mod tests {
 
         // 2. Object form: `role: "edit"` is parsed and promoted cleanly.
         let obj_payload = serde_json::json!({
-            "instructions": {
+            "prompt": {
                 "text": "edit <b_scene> using <a_ref>",
                 "references": {
                     "a_ref": { "type": "image", "file": "/tmp/ref.png" },

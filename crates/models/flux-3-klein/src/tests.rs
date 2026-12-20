@@ -876,7 +876,7 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
     assert_eq!(p_turbo.features["height"], json!(1024));
 
     let p_img = plugin
-        .prepare_wire("image", json!({"instructions": "alpine lake", "megapixels": 2}), &meta)
+        .prepare_wire("image", json!({"prompt": "alpine lake", "megapixels": 2}), &meta)
         .unwrap();
     assert!(p_img.turbo);
 

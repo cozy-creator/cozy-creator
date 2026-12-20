@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.")]
+#[cozy(entrypoint = "generate", summary = "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(default = "", alias = "instructions")]
+    #[cozy(default = "")]
     pub prompt: String,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -37,10 +37,10 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit.")]
+#[cozy(entrypoint = "image", summary = "Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(default = "", alias = "prompt")]
-    pub instructions: String,
+    #[cozy(default = "")]
+    pub prompt: String,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
@@ -258,6 +258,7 @@ const RECIPES: &[RecipeSpec] = &[
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "reference_strength", reason: "The `reference_strength` option is retired on Anima; Anima does not support image prompt references." },
 ];
 

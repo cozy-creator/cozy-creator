@@ -125,7 +125,7 @@ fn scoped_artifact_persist_and_take_handle_suppress_early_release() {
 #[test]
 fn typed_generated_model_requests_serialize_canonically() {
     let flux_req = Flux3KleinImageRequest {
-        instructions: Some("Golden-hour editorial portrait".into()),
+        prompt: Some("Golden-hour editorial portrait".into()),
         aspect_ratio: Some("16:9".into()),
         megapixels: Some(2),
         seed: Some(1001),
@@ -139,7 +139,7 @@ fn typed_generated_model_requests_serialize_canonically() {
     let spec = flux_req.to_call_spec().expect("serialize flux spec");
     assert_eq!(spec.target, targets::flux_3_klein::IMAGE);
     assert_eq!(spec.target, "flux.3-klein/image");
-    assert_eq!(spec.input["instructions"], "Golden-hour editorial portrait");
+    assert_eq!(spec.input["prompt"], "Golden-hour editorial portrait");
     assert_eq!(spec.input["aspect_ratio"], "16:9");
     assert_eq!(spec.input["megapixels"], 2);
     assert_eq!(spec.input["seed"], 1001);
@@ -213,7 +213,7 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
                     }
                     st.in_flight.fetch_sub(1, Ordering::SeqCst);
 
-                    if body["input"]["instructions"] == "FAIL_ME" {
+                    if body["input"]["prompt"] == "FAIL_ME" {
                         return Json(json!({
                             "run": {
                                 "id": format!("run-{run_num}"),
@@ -439,21 +439,21 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
     // 3. join_all parallel fan-out preserves input order + handles per-item failure
     let specs: Vec<CallSpec> = vec![
         Flux3KleinImageRequest {
-            instructions: Some(rewritten.prompt.clone().into()),
+            prompt: Some(rewritten.prompt.clone().into()),
             seed: Some(10),
             ..Default::default()
         }
         .to_call_spec()
         .unwrap(),
         Flux3KleinImageRequest {
-            instructions: Some("FAIL_ME".into()),
+            prompt: Some("FAIL_ME".into()),
             seed: Some(20),
             ..Default::default()
         }
         .to_call_spec()
         .unwrap(),
         Flux3KleinImageRequest {
-            instructions: Some(rewritten.prompt.clone().into()),
+            prompt: Some(rewritten.prompt.clone().into()),
             seed: Some(30),
             ..Default::default()
         }

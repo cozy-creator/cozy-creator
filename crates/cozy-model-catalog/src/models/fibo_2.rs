@@ -5,9 +5,9 @@ use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSche
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.")]
+#[cozy(entrypoint = "generate", summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 4, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -26,9 +26,9 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate_turbo", summary = "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.")]
+#[cozy(entrypoint = "generate_turbo", summary = "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 4, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -43,10 +43,10 @@ pub struct GenerateTurboInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "Fibo 2.0 on a canvas: Edit Turbo, or Dev.")]
+#[cozy(entrypoint = "image", summary = "Fibo 2.0 on a canvas: Edit Turbo, or Dev.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 4, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
     #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
@@ -545,6 +545,7 @@ const RECIPES: &[RecipeSpec] = &[
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
 ];
 

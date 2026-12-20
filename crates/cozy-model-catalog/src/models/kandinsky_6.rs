@@ -1,13 +1,13 @@
 //! Built-in model specification for `_/kandinsky-6`.
 
-use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.")]
+#[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(default = "", alias = "instructions")]
+    #[cozy(default = "")]
     pub prompt: String,
     #[cozy(default = "", advanced)]
     pub negative_prompt: String,
@@ -260,6 +260,10 @@ const KANDINSKY6_I2VA_USER_TEMPLATE: &str = concat!(
     "    Preserve any direct speech between <S> and <E> exactly as written. If the prompt requests speech without exact words, add suitable direct speech between those tags. Put general audio descriptions between <AUDCAP> and <ENDAUDCAP>. Make the prompt dynamic and describe how the scene evolves from the provided image. Answer only with the expanded prompt."
 );
 
+const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+];
+
 /// Canonical specification for `_/kandinsky-6`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/kandinsky-6",
@@ -307,5 +311,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     },
     prompting_profiles: PROMPTING_PROFILES,
     recipes: RECIPES,
-    retired_fields: &[],
+    retired_fields: RETIRED_FIELDS,
 };

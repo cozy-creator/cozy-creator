@@ -1135,7 +1135,7 @@ fn consume_image_inputs(
     meta: &PrepareMeta,
 ) -> Result<NormalizedKrea2Request> {
     let ImageInputFields {
-        instructions,
+        prompt,
         turbo,
         aspect_ratio,
         megapixels,
@@ -1148,7 +1148,7 @@ fn consume_image_inputs(
     normalize_common(
         "image",
         CommonKrea2Fields {
-            prompt: instructions,
+            prompt,
             aspect_ratio,
             megapixels: explicit_mp_present.then_some(megapixels as f64),
             seed,

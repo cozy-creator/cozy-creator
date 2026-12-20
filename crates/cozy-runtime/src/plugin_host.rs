@@ -3807,7 +3807,7 @@ mod tests {
             .prepare_request(
                 "minimax-h3",
                 "generate",
-                &json!({"image": {"asset": "img-0"}, "instructions": "smooth 360 orbit"}),
+                &json!({"image": {"asset": "img-0"}, "prompt": "smooth 360 orbit"}),
                 &orbit_meta,
             )
             .expect("orbit prepare_request via minimax-h3 plugin must succeed");
@@ -4053,7 +4053,7 @@ mod tests {
                 "orbit",
                 "orbit",
                 &json!({
-                    "instructions": {
+                    "prompt": {
                         "text": "turn around <hero>",
                         "references": [{"key": "hero", "type": "image", "file": "missing-orbit"}]
                     },

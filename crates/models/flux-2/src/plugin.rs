@@ -1569,10 +1569,10 @@ impl ModelPlugin for Flux2Plugin {
             }
             "image" => {
                 let ImageInputFields {
-                    instructions, turbo, aspect_ratio, megapixels, seed, edit_frame,
+                    prompt, turbo, aspect_ratio, megapixels, seed, edit_frame,
                 } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
                 (GenerateInputFields {
-                    prompt: instructions, aspect_ratio, megapixels: Some(megapixels as f64),
+                    prompt, aspect_ratio, megapixels: Some(megapixels as f64),
                     seed, steps: None, guidance: None, edit_frame,
                 }, RenderOptions {
                     explicit_turbo_opt: Some(turbo),

@@ -2585,7 +2585,7 @@ mod tests {
             .prepare(
                 "generate",
                 json!({
-                    "instructions": {"text": "A cello playing in a sunlit hall", "references": []},
+                    "prompt": {"text": "A cello playing in a sunlit hall", "references": []},
                     "duration": 5.0,
                     "num_inference_steps": 10,
                     "decode_audio": true,

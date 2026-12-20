@@ -919,7 +919,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3-image",
         "function": "generate",
         "title": "MiniMax-H3-Image",
-        "summary": "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention.",
+        "summary": "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.",
         "runtime": "strassen",
         "output": "image",
         "internal": False,
@@ -1029,7 +1029,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "orbit",
         "function": "orbit",
         "title": "Orbit",
-        "summary": "The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the instructions say and every other picture they mention.",
+        "summary": "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -1040,7 +1040,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "p-h3-image",
         "function": "generate",
         "title": "P-H3-Image",
-        "summary": "P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the instructions mention.",
+        "summary": "P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions.",
         "runtime": "strassen",
         "output": "image",
         "internal": False,
@@ -1161,7 +1161,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3",
         "function": "write",
         "title": "Qwen3",
-        "summary": "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1205,7 +1205,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3.5",
         "function": "write",
         "title": "Qwen3.5",
-        "summary": "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1249,7 +1249,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3.6",
         "function": "write",
         "title": "Qwen3.6",
-        "summary": "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1293,7 +1293,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen4",
         "function": "write",
         "title": "Qwen4",
-        "summary": "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1412,7 +1412,7 @@ class AnimaImageControlItem(TypedDict, total=False):
 class AnimaImageRequest(TypedDict, total=False):
     """Request payload for `anima/image`: Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit."""
 
-    instructions: str
+    prompt: str
     image: MediaInput | None
     strength: float
     control: Sequence[AnimaImageControlItem]
@@ -1518,7 +1518,7 @@ class Fibo2ImageEditFrame(TypedDict, total=False):
 class Fibo2ImageRequest(TypedDict, total=False):
     """Request payload for `fibo-2/image`: Fibo 2.0 on a canvas: Edit Turbo, or Dev."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     turbo: bool
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4]
@@ -1582,7 +1582,7 @@ class Flux2ImageEditFrame(TypedDict, total=False):
 class Flux2ImageRequest(TypedDict, total=False):
     """Request payload for `flux-2/image`: FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs)."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     turbo: bool
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4]
@@ -1657,7 +1657,7 @@ class Flux3KleinImageRegionsItem(TypedDict, total=False):
 class Flux3KleinImageRequest(TypedDict, total=False):
     """Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     turbo: bool
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4]
@@ -1767,7 +1767,7 @@ class HunyuanImage3GenerateTurboRequest(TypedDict, total=False):
 class HunyuanImage3ImageRequest(TypedDict, total=False):
     """Request payload for `hunyuan-image-3/image`: HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps)."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     turbo: bool
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4, 8, 16]
@@ -1866,7 +1866,7 @@ class Ideogram46ImageEditFrame(TypedDict, total=False):
 class Ideogram46ImageRequest(TypedDict, total=False):
     """Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4, 8, 16]
     seed: int | None
@@ -1970,7 +1970,7 @@ class Krea2ImageControlItem(TypedDict, total=False):
 class Krea2ImageRequest(TypedDict, total=False):
     """Request payload for `krea-2/image`: Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     turbo: bool
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4]
@@ -2225,9 +2225,9 @@ class MinimaxH3ImageGenerateEditFrame(TypedDict, total=False):
 
 
 class MinimaxH3ImageGenerateRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention."""
+    """Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     aspect_ratio: str | None
     megapixels: float | None
     seed: int | None
@@ -2336,7 +2336,7 @@ class MossImageImageRegionsItem(TypedDict, total=False):
 class MossImageImageRequest(TypedDict, total=False):
     """Request payload for `moss-image/image`: MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     aspect_ratio: str | None
     megapixels: Literal[1, 2, 4]
     negative_prompt: str | None
@@ -2403,9 +2403,9 @@ class MossImageUpscaleRequest(TypedDict, total=False):
 
 
 class OrbitOrbitRequest(TypedDict, total=False):
-    """Request payload for `orbit/orbit`: The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the instructions say and every other picture they mention."""
+    """Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     aspect_ratio: str | None
     seed: int | None
 
@@ -2418,9 +2418,9 @@ class PH3ImageGenerateEditFrame(TypedDict, total=False):
 
 
 class PH3ImageGenerateRequest(TypedDict, total=False):
-    """Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the instructions mention."""
+    """Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     aspect_ratio: str | None
     megapixels: float | None
     seed: int | None
@@ -2491,7 +2491,7 @@ class QwenImage2ImageEditFrame(TypedDict, total=False):
 class QwenImage2ImageRequest(TypedDict, total=False):
     """Request payload for `qwen-image-2/image`: Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     turbo: bool
     aspect_ratio: str | None
     megapixels: float
@@ -2552,7 +2552,7 @@ class Qwen3AskRequest(TypedDict, total=False):
 class Qwen3CaptionRequest(TypedDict, total=False):
     """Request payload for `qwen3/caption`: A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
@@ -2574,9 +2574,9 @@ class Qwen3QuantizeRequest(TypedDict, total=False):
 
 
 class Qwen3WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention."""
+    """Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
@@ -2656,9 +2656,9 @@ class Qwen35QuantizeRequest(TypedDict, total=False):
 
 
 class Qwen35WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3.5/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention."""
+    """Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     thinking: bool
     system: str
     max_tokens: int
@@ -2735,9 +2735,9 @@ class Qwen36QuantizeRequest(TypedDict, total=False):
 
 
 class Qwen36WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3.6/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention."""
+    """Request payload for `qwen3.6/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     thinking: bool
     system: str
     max_tokens: int
@@ -2815,9 +2815,9 @@ class Qwen4QuantizeRequest(TypedDict, total=False):
 
 
 class Qwen4WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen4/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention."""
+    """Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     thinking: bool
     system: str
     max_tokens: int
@@ -2893,7 +2893,7 @@ class SdxlImageEditFrame(TypedDict, total=False):
 class SdxlImageRequest(TypedDict, total=False):
     """Request payload for `sdxl/image`: SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit."""
 
-    instructions: PromptInput
+    prompt: PromptInput
     image: MediaInput | None
     strength: float
     control: Sequence[SdxlImageControlItem]

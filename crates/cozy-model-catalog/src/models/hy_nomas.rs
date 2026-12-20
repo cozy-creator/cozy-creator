@@ -1,14 +1,14 @@
 //! Built-in model specification for `_/hy-nomas`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.")]
+#[cozy(entrypoint = "generate", summary = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(default = "", alias = "instructions")]
+    #[cozy(default = "")]
     pub prompt: String,
     #[cozy(staged_media(image), alias = "image")]
     pub first_frame: Option<StagedMedia>,
@@ -197,6 +197,10 @@ const RECIPES: &[RecipeSpec] = &[
     },
 ];
 
+const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+];
+
 /// Canonical specification for `_/hy-nomas`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/hy-nomas",
@@ -221,5 +225,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     },
     prompting_profiles: PROMPTING_PROFILES,
     recipes: RECIPES,
-    retired_fields: &[],
+    retired_fields: RETIRED_FIELDS,
 };

@@ -71,7 +71,7 @@ struct PreparedPicture {
     is_edit: bool,
     box_norm: Option<NormalizedBox>,
     /// Alternate staged IDs accepted during two-phase `PrepareRequest` -> `Invoke` resolution
-    /// (e.g. `.image` when default placeholder was `.file`, or `instructions.references.*`).
+    /// (e.g. `.image` when default placeholder was `.file`).
     alt_staged_ids: Vec<String>,
 }
 
@@ -152,7 +152,6 @@ fn direct_picture((i, item): (usize, Value)) -> Result<PromptReference> {
 #[derive(Clone, Copy, PartialEq)]
 enum PictureSource {
     Prompt,
-    Instructions,
     Pictures,
 }
 
@@ -180,12 +179,6 @@ fn parse_pictures(
             && let Some(prefix) = id.strip_suffix(".file")
         {
             alt_staged_ids.push(format!("{prefix}.image"));
-            if source == PictureSource::Instructions
-                && let Some(tail) = prefix.strip_prefix("prompt.references.")
-            {
-                alt_staged_ids.push(format!("instructions.references.{tail}.file"));
-                alt_staged_ids.push(format!("instructions.references.{tail}.image"));
-            }
         }
         out.push(PreparedPicture {
             name: r.name,
@@ -202,7 +195,6 @@ fn parse_pictures(
 fn finalize_normalized_request(
     entrypoint: &str,
     prompt_input: PromptInput,
-    used_instructions_key: bool,
     direct_pictures: Vec<Value>,
     aspect_ratio: Option<AspectRatio>,
     megapixels_opt: Option<f64>,
@@ -214,8 +206,8 @@ fn finalize_normalized_request(
     turbo: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    let source = if used_instructions_key { PictureSource::Instructions } else { PictureSource::Prompt };
-    let (prompt_text, prompt_pics, prompt_has_edit) = parse_pictures(prompt_input, source)?;
+    let (prompt_text, prompt_pics, prompt_has_edit) =
+        parse_pictures(prompt_input, PictureSource::Prompt)?;
     let (pictures, has_edit_target) = if direct_pictures.is_empty() {
         (prompt_pics, prompt_has_edit)
     } else {
@@ -296,7 +288,6 @@ fn finalize_normalized_request(
 
 fn consume_generate_inputs(
     inputs: GenerateInput,
-    used_instructions_key: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
     let GenerateInputFields {
@@ -313,7 +304,6 @@ fn consume_generate_inputs(
     finalize_normalized_request(
         "generate",
         prompt,
-        used_instructions_key,
         pictures,
         aspect_ratio,
         megapixels,
@@ -330,7 +320,6 @@ fn consume_generate_inputs(
 fn consume_generate_turbo_inputs(
     inputs: HiDreamGenerateTurboInputs,
     steps: Option<i64>,
-    used_instructions_key: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
     let GenerateTurboInputFields {
@@ -343,7 +332,6 @@ fn consume_generate_turbo_inputs(
     finalize_normalized_request(
         "generate_turbo",
         prompt,
-        used_instructions_key,
         pictures,
         aspect_ratio,
         megapixels,
@@ -738,19 +726,14 @@ impl ModelPlugin for HiDreamO1Plugin {
             payload
         };
 
-        // Filter non-image references (e.g. `type: "audio"`) out of `prompt.references` /
-        // `instructions.references` before strict `PromptInput` deserialization, and allow
-        // `negative_prompt` object (`{"text": "..."}`) normalization.
-        let mut used_instructions_key = false;
+        // Filter non-image references (e.g. `type: "audio"`) out of `prompt.references`
+        // before strict `PromptInput` deserialization, and allow `negative_prompt` object
+        // (`{"text": "..."}`) normalization.
         if let Some(obj) = normalized.as_object_mut() {
-            used_instructions_key =
-                !obj.contains_key("prompt") && obj.contains_key("instructions");
-            for p_key in ["prompt", "instructions"] {
-                if let Some(Value::Object(p_obj)) = obj.get_mut(p_key)
-                    && let Some(refs_val) = p_obj.get_mut("references")
-                {
-                    filter_non_image_references(refs_val);
-                }
+            if let Some(Value::Object(p_obj)) = obj.get_mut("prompt")
+                && let Some(refs_val) = p_obj.get_mut("references")
+            {
+                filter_non_image_references(refs_val);
             }
             if let Some(Value::Object(neg_obj)) = obj.get("negative_prompt")
                 && let Some(Value::String(s)) = neg_obj.get("text")
@@ -778,11 +761,11 @@ impl ModelPlugin for HiDreamO1Plugin {
                     &mut normalized, canonical_ep, "steps", &["num_inference_steps"],
                 )?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
-                consume_generate_turbo_inputs(parsed, steps, used_instructions_key, meta)?
+                consume_generate_turbo_inputs(parsed, steps, meta)?
             }
             _ => {
                 let parsed = GenerateInput::from_wire_value(normalized)?;
-                consume_generate_inputs(parsed, used_instructions_key, meta)?
+                consume_generate_inputs(parsed, meta)?
             }
         };
         Ok(build_prepared_invocation(req, meta))
@@ -816,7 +799,7 @@ impl ModelPlugin for HiDreamO1Plugin {
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let req = consume_generate_inputs(inputs, false, &meta)?;
+        let req = consume_generate_inputs(inputs, &meta)?;
         let mut prepared = PreparedInvocation::new(GenerateInput::ENTRYPOINT, req);
         self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
         self.run_prepared(ctx, prepared)
@@ -1008,27 +991,27 @@ mod tests {
         assert_eq!(map_req.pictures[2].name, "subject");
         assert_eq!(map_req.pictures[2].box_norm, Some([0.1, 0.1, 0.5, 0.5]));
 
-        // 3. `instructions.references` + `role: "edit"` promotes edit target to index 0.
+        // 3. `prompt.references` + `role: "edit"` promotes edit target to index 0.
         let p_hat = tmp.path().join("hat.png");
         let p_scene = tmp.path().join("scene.png");
         std::fs::write(&p_hat, b"dummy").unwrap();
         std::fs::write(&p_scene, b"dummy").unwrap();
-        let mut instr_staged = StagedInputs::new();
-        instr_staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
-            "instructions.references.0.file",
+        let mut prompt_staged = StagedInputs::new();
+        prompt_staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "prompt.references.0.file",
             MediaKind::Image,
             p_hat,
         ));
-        instr_staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
-            "instructions.references.1.file",
+        prompt_staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "prompt.references.1.file",
             MediaKind::Image,
             p_scene,
         ));
-        let mut instr_prep = plugin
+        let mut prompt_prep = plugin
             .prepare(
                 "image",
                 json!({
-                    "instructions": {
+                    "prompt": {
                         "text": "put <Hat> into <edit:Scene>",
                         "references": [
                             {"key": "Hat", "type": "image", "role": "reference"},
@@ -1040,15 +1023,15 @@ mod tests {
             )
             .unwrap();
         plugin
-            .resolve_staged_prepared(&mut instr_prep, &instr_staged)
+            .resolve_staged_prepared(&mut prompt_prep, &prompt_staged)
             .unwrap();
-        let instr_req = instr_prep
+        let prompt_req = prompt_prep
             .request
             .downcast_ref::<NormalizedHiDreamRequest>()
             .unwrap();
-        assert!(instr_req.has_edit_target);
-        assert_eq!(instr_req.pictures[0].name, "Scene");
-        assert_eq!(instr_req.pictures[1].name, "Hat");
+        assert!(prompt_req.has_edit_target);
+        assert_eq!(prompt_req.pictures[0].name, "Scene");
+        assert_eq!(prompt_req.pictures[1].name, "Hat");
     }
 
     #[test]

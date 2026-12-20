@@ -3397,7 +3397,7 @@ impl ModelPlugin for SdxlPlugin {
             "image" => {
                 let parsed = ImageInput::from_wire_value(preprocessed)?;
                 let ImageInputFields {
-                    instructions,
+                    prompt,
                     image,
                     strength,
                     control,
@@ -3415,7 +3415,7 @@ impl ModelPlugin for SdxlPlugin {
                 normalize_sdxl_request(
                     ep,
                     raw_obj,
-                    instructions,
+                    prompt,
                     negative_prompt,
                     aspect_ratio,
                     explicit_mp,
@@ -3835,7 +3835,7 @@ mod tests {
         let rich = prepare_sdxl(
             "image",
             &json!({
-                "instructions": {
+                "prompt": {
                     "text": "painting of <hero>",
                     "references": [
                         {"key": "hero", "type": "image", "file": "in0"}

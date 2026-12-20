@@ -132,7 +132,7 @@ fn format_h3_image_pe_turn(
     Some((sys, user))
 }
 
-/// Default captioning question used by `caption` when the caller omits `prompt` / `instructions`
+/// Default captioning question used by `caption` when the caller omits `prompt`
 /// (Owner decision 2026-12-13: matches legacy Python `packages/qwen3.5` / `packages/qwen3.6`).
 pub const DEFAULT_CAPTION_PROMPT: &str =
     "Say what this shows, in one or two plain sentences, for someone who can't see it: who or what it is and how it looks. Say only what you can see.";
@@ -215,7 +215,7 @@ pub struct QwenVlmTurn {
     pub text: String,
     pub images: Vec<ImageAssetSource>,
     pub videos: Vec<VideoAssetSource>,
-    /// Ordered named references from `instructions.references` (used by `write` / `qwen3 caption`).
+    /// Ordered named references from `prompt.references` (used by `write` / `qwen3 caption`).
     pub named_references: Vec<NamedReference>,
 }
 
@@ -288,6 +288,10 @@ impl QwenVlmRequest {
             );
         }
 
+        if obj.contains_key("instructions") {
+            return Err("The `instructions` field is retired; use `prompt` instead.".into());
+        }
+
         let ep = entrypoint.trim().to_ascii_lowercase();
         let app_trimmed = application.trim();
 
@@ -336,7 +340,7 @@ impl QwenVlmRequest {
                         .get("prompts")
                         .and_then(Value::as_array)
                         .is_some_and(|a| !a.is_empty());
-                    !has_prompts && obj.get("instructions").is_some_and(|v| !v.is_null())
+                    !has_prompts && obj.get("prompt").is_some_and(Value::is_object)
                 }
             }
             _ => false,
@@ -517,7 +521,7 @@ impl QwenVlmRequest {
         }
         if !turn.named_references.is_empty() && turn.text.contains(DEFAULT_MEDIA_MARKER) {
             return Err(format!(
-                "`instructions` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}` when named references are bound"
+                "`prompt` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}` when named references are bound"
             ));
         }
 
@@ -529,7 +533,7 @@ impl QwenVlmRequest {
         let mut unnamed_visual_markers = 0usize;
 
         // 1. Named references (`write` / `qwen3 caption`): emit `<refName>: <__media__>\n` so
-        //    each `<refN>` name in `instructions` binds cleanly to its visual embedding(s) even
+        //    each `<refN>` name in `prompt` binds cleanly to its visual embedding(s) even
         //    if the user mentions `<refN>` multiple times in the prompt text.
         for (ref_idx, named) in turn.named_references.iter().enumerate() {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -1409,31 +1413,7 @@ fn parse_textbox_turn(obj: &Map<String, Value>, is_caption: bool) -> Result<Qwen
     let mut text = String::new();
     let mut named_references = Vec::new();
 
-    if let Some(instr) = obj.get("instructions").filter(|v| !v.is_null()) {
-        match instr {
-            Value::String(s) => {
-                if s.len() > MAX_TEXT_LEN {
-                    return Err(format!("`instructions` exceeds max length {MAX_TEXT_LEN}"));
-                }
-                text = s.clone();
-            }
-            Value::Object(map) => {
-                text = parse_optional_str(map, "text", MAX_TEXT_LEN)?;
-                if let Some(refs_val) = map.get("references").filter(|v| !v.is_null()) {
-                    parse_references_into(
-                        refs_val,
-                        "instructions.references",
-                        &mut named_references,
-                    )?;
-                }
-            }
-            _ => {
-                return Err(
-                    "`instructions` must be a string or `{\"text\", \"references\"}` object".into(),
-                );
-            }
-        }
-    } else if let Some(p) = obj.get("prompt").filter(|v| !v.is_null()) {
+    if let Some(p) = obj.get("prompt").filter(|v| !v.is_null()) {
         match p {
             Value::String(s) => {
                 if s.len() > MAX_TEXT_LEN {
@@ -1447,12 +1427,16 @@ fn parse_textbox_turn(obj: &Map<String, Value>, is_caption: bool) -> Result<Qwen
                     parse_references_into(refs_val, "prompt.references", &mut named_references)?;
                 }
             }
-            _ => return Err("`prompt` must be a string or object".into()),
+            _ => {
+                return Err(
+                    "`prompt` must be a string or `{\"text\", \"references\"}` object".into(),
+                );
+            }
         }
     }
 
-    // Also support shorthand CLI `{"instructions": "Look at <ref1>...", "references": [...]}`
-    // where `references` is placed at top level alongside a string `instructions`.
+    // Also support shorthand CLI `{"prompt": "Look at <ref1>...", "references": [...]}`
+    // where `references` is placed at top level alongside a string `prompt`.
     if let Some(top_refs) = obj.get("references").filter(|v| !v.is_null()) {
         parse_references_into(top_refs, "references", &mut named_references)?;
     }
@@ -1481,14 +1465,14 @@ fn parse_textbox_turn(obj: &Map<String, Value>, is_caption: bool) -> Result<Qwen
 
     if !named_references.is_empty() && text.contains(DEFAULT_MEDIA_MARKER) {
         return Err(format!(
-            "`instructions` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}` when named references are bound"
+            "`prompt` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}` when named references are bound"
         ));
     }
 
     let final_text = if is_caption {
         if text.trim().is_empty() {
             if named_references.is_empty() && images.is_empty() && videos.is_empty() {
-                return Err("caption requires at least one image, video, or instructions".into());
+                return Err("caption requires at least one image, video, or prompt".into());
             }
             DEFAULT_CAPTION_PROMPT.to_owned()
         } else {
@@ -1499,7 +1483,7 @@ fn parse_textbox_turn(obj: &Map<String, Value>, is_caption: bool) -> Result<Qwen
         && images.is_empty()
         && videos.is_empty()
     {
-        return Err("write requires non-empty `instructions` or media references".into());
+        return Err("write requires non-empty `prompt` or media references".into());
     } else {
         text
     };
@@ -2599,12 +2583,20 @@ mod tests {
             },
         );
 
-        // `qwen3.5/caption` (`AskRequest` -> `AskResult` `{"texts": [...]}`) even if caller passes
-        // extraneous `instructions` key alongside `images`!
-        let req35 = QwenVlmRequest::from_payload(
+        // Retired `instructions` key must fail loudly on all entrypoints (Owner decision 2026-12-20).
+        let retired_err = QwenVlmRequest::from_payload(
             "qwen3_5:app",
             "caption",
             &json!({"images": [digest], "instructions": "ignored"}),
+        )
+        .unwrap_err();
+        assert!(retired_err.contains("instructions") && retired_err.contains("retired"));
+
+        // `qwen3.5/caption` (`AskRequest` -> `AskResult` `{"texts": [...]}`).
+        let req35 = QwenVlmRequest::from_payload(
+            "qwen3_5:app",
+            "caption",
+            &json!({"images": [digest]}),
         )
         .unwrap();
         assert_eq!(req35.response_kind, QwenVlmResponseKind::AskTexts);
@@ -2622,7 +2614,7 @@ mod tests {
             "qwen3:app",
             "caption",
             &json!({
-                "instructions": {
+                "prompt": {
                     "text": "Focus on lighting",
                     "references": [{"key": "photo", "type": "image", "file": digest}]
                 }
@@ -2637,7 +2629,29 @@ mod tests {
         assert!(turns3[0].prompt.contains(DEFAULT_CAPTION_PROMPT));
         assert!(turns3[0].prompt.contains("Focus on lighting"));
 
-        // `qwen3/caption` with `images` only (no `instructions`) STILL enforces `SingleText`!
+        // Standalone empty-application heuristic distinguishes `prompt` object (`SingleText`)
+        // from plain string `prompt` (`AskTexts`).
+        let standalone_textbox = QwenVlmRequest::from_payload(
+            "",
+            "caption",
+            &json!({
+                "prompt": {
+                    "text": "Focus on lighting",
+                    "references": [{"key": "photo", "type": "image", "file": digest}]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(standalone_textbox.response_kind, QwenVlmResponseKind::SingleText);
+        let standalone_ask = QwenVlmRequest::from_payload(
+            "",
+            "caption",
+            &json!({"images": [digest], "prompt": "Describe this"}),
+        )
+        .unwrap();
+        assert_eq!(standalone_ask.response_kind, QwenVlmResponseKind::AskTexts);
+
+        // `qwen3/caption` with `images` only (no `prompt`) STILL enforces `SingleText`!
         let req3_imgs =
             QwenVlmRequest::from_payload("qwen3:app", "caption", &json!({"images": [digest]}))
                 .unwrap();
@@ -2653,7 +2667,7 @@ mod tests {
 
         let mut invoke_inputs = BTreeMap::new();
         invoke_inputs.insert(
-            "instructions.references.1.file".to_owned(),
+            "prompt.references.1.file".to_owned(),
             InputFile {
                 local: img_path.clone(),
                 media_type: "image/x-portable-pixmap".into(),
@@ -2670,7 +2684,7 @@ mod tests {
                 "qwen3_5:app",
                 "write",
                 &json!({
-                    "instructions": {
+                    "prompt": {
                         "text": "Compare <clip1> with <still1>",
                         "references": [
                             {"key": "clip1", "type": "video", "frames": [{"width": 2, "height": 2, "rgb_base64": base64::engine::general_purpose::STANDARD.encode(vec![10u8; 12])}]},
@@ -2684,7 +2698,7 @@ mod tests {
         );
 
         let mixed_payload = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Compare <clip1> with <still1> and mention <still1> twice.",
                 "references": [
                     {"key": "clip1", "type": "video", "file": "clip1"},
@@ -2837,7 +2851,7 @@ mod tests {
                 "qwen3_5:app",
                 "write",
                 &json!({
-                    "instructions": "describe",
+                    "prompt": "describe",
                     "references": [{"name": "<__media__>", "image": format!("sha256:{}", "a".repeat(64))}]
                 })
             )
@@ -2848,7 +2862,7 @@ mod tests {
                 "qwen3_5:app",
                 "write",
                 &json!({
-                    "instructions": "sneak <__media__> extra",
+                    "prompt": "sneak <__media__> extra",
                     "references": [{"name": "ref1", "image": format!("sha256:{}", "a".repeat(64))}]
                 })
             )
@@ -3016,7 +3030,7 @@ mod tests {
             "qwen4:app",
             "write",
             &json!({
-                "instructions": { "text": "Draft a scene description." },
+                "prompt": { "text": "Draft a scene description." },
                 "thinking": true,
                 "reasoning_effort": "xhigh"
             }),

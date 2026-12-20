@@ -557,7 +557,7 @@ fn moss_plugin_entrypoint_routing_defaults_and_companion_loras() {
     );
 
     // 6. All remaining catalog entrypoints (`image`, `edit`, `control`, `text_to_image`) parse cleanly.
-    assert!(plugin.prepare("image", json!({"instructions": "a lantern"}), &meta).is_ok());
+    assert!(plugin.prepare("image", json!({"prompt": "a lantern"}), &meta).is_ok());
     assert!(plugin.prepare("edit", json!({"prompt": "add rain"}), &meta).is_ok());
     assert!(plugin.prepare("control", json!({"prompt": "neon alley"}), &meta).is_ok());
     assert!(plugin.prepare("text_to_image", json!({"prompt": "mountain dawn"}), &meta).is_ok());

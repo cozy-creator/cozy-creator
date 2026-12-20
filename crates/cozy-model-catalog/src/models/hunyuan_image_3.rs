@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate_turbo", summary = "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.")]
+#[cozy(entrypoint = "generate_turbo", summary = "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 3, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
     pub pictures: Vec<Value>,
@@ -23,9 +23,9 @@ pub struct GenerateTurboInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.")]
+#[cozy(entrypoint = "generate", summary = "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 3, default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
     pub pictures: Vec<Value>,
@@ -40,10 +40,10 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).")]
+#[cozy(entrypoint = "image", summary = "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 3, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
     #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
@@ -54,7 +54,7 @@ pub struct ImageInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "think", summary = "HunyuanImage 3.0 native think-then-recaption prompt enhancer.")]
+#[cozy(entrypoint = "think", summary = "HunyuanImage 3.0 native think-then-recaption prompt enhancer.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ThinkInput {
     #[cozy(default = "")]
     pub prompt: String,
@@ -345,6 +345,7 @@ const RECIPES: &[RecipeSpec] = &[
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
 ];
 

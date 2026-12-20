@@ -658,7 +658,7 @@ fn consume_image_inputs(
     meta: &PrepareMeta,
 ) -> Result<NormalizedFibo2Request> {
     let ImageInputFields {
-        instructions,
+        prompt,
         turbo,
         aspect_ratio,
         megapixels,
@@ -669,7 +669,7 @@ fn consume_image_inputs(
     normalize_fibo2(
         "image",
         CommonFibo2Fields {
-            prompt: instructions,
+            prompt,
             aspect_ratio,
             megapixels: explicit_mp_present.then_some(megapixels as f64),
             width: None,

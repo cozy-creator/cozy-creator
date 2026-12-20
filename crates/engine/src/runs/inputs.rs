@@ -660,17 +660,17 @@ mod tests {
         let entry = api::interface::entrypoint(&orbit_iface, "orbit").expect("orbit entrypoint");
         for bad in [
             json!({}),
-            json!({"instructions": "smooth 360 degree turn"}),
-            json!({"instructions": {"text": "smooth 360 degree turn", "references": []}}),
-            json!({"instructions": {"text": "text only", "references": [{"type": "text", "key": "note"}]}}),
+            json!({"prompt": "smooth 360 degree turn"}),
+            json!({"prompt": {"text": "smooth 360 degree turn", "references": []}}),
+            json!({"prompt": {"text": "text only", "references": [{"type": "text", "key": "note"}]}}),
         ] {
             let err = validate_request_inputs(entry, &bad, &[]).unwrap_err();
             assert_eq!(err.code, "invalid_request", "payload={bad}");
             assert!(err.message.contains("requires at least 1 image reference"), "{}", err.message);
             assert_eq!(validate_and_strip_request(entry, &mut bad.clone(), &[]).unwrap_err().code, "invalid_request");
         }
-        let img = sample_input("instructions.references.0.file", 'e');
-        let mut valid = json!({"instructions": {"text": "Turn <hero>", "references": [{"key": "hero", "type": "image", "file": img.digest}]}});
+        let img = sample_input("prompt.references.0.file", 'e');
+        let mut valid = json!({"prompt": {"text": "Turn <hero>", "references": [{"key": "hero", "type": "image", "file": img.digest}]}});
         validate_request_inputs(entry, &valid, std::slice::from_ref(&img)).unwrap();
         assert!(validate_and_strip_request(entry, &mut valid, &[img]).unwrap().is_empty());
     }

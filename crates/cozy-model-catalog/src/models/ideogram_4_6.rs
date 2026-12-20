@@ -5,9 +5,9 @@ use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSche
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.")]
+#[cozy(entrypoint = "generate", summary = "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -22,10 +22,10 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.")]
+#[cozy(entrypoint = "image", summary = "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":6,\"min\":0.16666666666666666}}")]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices(1, 2, 4, 8, 16), default = 4)]
@@ -321,6 +321,7 @@ const RECIPES: &[RecipeSpec] = &[
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "diff_snapback", reason: "The `diff_snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place with automatic detail preservation." },
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
     RetiredFieldSpec { name: "snapback", reason: "The `snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place with automatic detail preservation." },
 ];

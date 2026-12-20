@@ -1000,19 +1000,17 @@ impl ModelPlugin for HyNomasPlugin {
         // before strict typed `ModelInputs` deserialization.
         let (explicit_width, explicit_height, explicit_duration) =
             if let Some(obj) = normalized.as_object_mut() {
-                for key in ["prompt", "instructions"] {
-                    if let Some(Value::Object(map)) = obj.get(key) {
-                        let text = match map.get("text") {
-                            None | Some(Value::Null) => String::new(),
-                            Some(Value::String(s)) => s.clone(),
-                            Some(_) => {
-                                return Err(ModelError::InvalidInput(format!(
-                                    "`{key}.text` must be a string"
-                                )));
-                            }
-                        };
-                        obj.insert(key.to_owned(), Value::String(text));
-                    }
+                if let Some(Value::Object(map)) = obj.get("prompt") {
+                    let text = match map.get("text") {
+                        None | Some(Value::Null) => String::new(),
+                        Some(Value::String(s)) => s.clone(),
+                        Some(_) => {
+                            return Err(ModelError::InvalidInput(
+                                "`prompt.text` must be a string".into(),
+                            ));
+                        }
+                    };
+                    obj.insert("prompt".to_owned(), Value::String(text));
                 }
                 (
                     obj.get("width").is_some_and(|v| !v.is_null()),

@@ -173,12 +173,22 @@ mod tests {
     #[test]
     fn typed_model_inputs_roundtrip_and_strict_validation() {
         let flux2_img = models::flux_2::ImageInput::from_wire_value(json!({
-            "instructions": "A serene alpine lake at sunrise",
+            "prompt": "A serene alpine lake at sunrise",
             "megapixels": 4
         }))
         .expect("flux-2 image input parses");
         assert!(flux2_img.turbo);
         assert_eq!(flux2_img.megapixels, 4);
+        assert_eq!(flux2_img.prompt.text, "A serene alpine lake at sunrise");
+
+        let retired_instr = models::flux_2::ImageInput::from_wire_value(json!({
+            "instructions": "A serene alpine lake at sunrise"
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(retired_instr, SchemaError::RetiredField { ref field, .. } if field == "instructions"),
+            "expected RetiredField for instructions, got {retired_instr:?}"
+        );
 
         let bad_mp = models::flux_2::ImageInput::from_wire_value(json!({
             "megapixels": 99
@@ -278,40 +288,105 @@ mod tests {
         assert!(nr.get("t2i_brief_system").is_none());
     }
 
+    /// Owner decision (2026-12-20): `prompt` is the single canonical field across all prompt-bearing
+    /// catalog models; `instructions` is hard-cut and must fail loudly with `SchemaError::RetiredField`.
     #[test]
-    fn minimax_h3_image_and_p_h3_image_accept_prompt_alias_for_instructions() {
+    fn prompt_is_canonical_and_instructions_fails_loudly_with_retired_field() {
         let mh3 = models::minimax_h3_image::GenerateInput::from_wire_value(json!({
             "prompt": "a red fox"
         }))
-        .expect("minimax-h3-image/generate must bind `prompt` alias to `instructions`");
-        assert_eq!(mh3.instructions.text, "a red fox");
+        .expect("minimax-h3-image/generate accepts canonical `prompt`");
+        assert_eq!(mh3.prompt.text, "a red fox");
+        assert!(matches!(
+            models::minimax_h3_image::GenerateInput::from_wire_value(json!({
+                "instructions": "a red fox"
+            })),
+            Err(SchemaError::RetiredField { ref field, .. }) if field == "instructions"
+        ));
 
         let ph3 = models::p_h3_image::GenerateInput::from_wire_value(json!({
             "prompt": "a red fox"
         }))
-        .expect("p-h3-image/generate must bind `prompt` alias to `instructions`");
-        assert_eq!(ph3.instructions.text, "a red fox");
+        .expect("p-h3-image/generate accepts canonical `prompt`");
+        assert_eq!(ph3.prompt.text, "a red fox");
+        assert!(matches!(
+            models::p_h3_image::GenerateInput::from_wire_value(json!({
+                "instructions": "a red fox"
+            })),
+            Err(SchemaError::RetiredField { ref field, .. }) if field == "instructions"
+        ));
 
-        for spec in [&models::minimax_h3_image::SPEC, &models::p_h3_image::SPEC] {
-            let doc = spec.to_package_manifest_json();
-            let gen_fn = doc["functions"]
-                .as_array()
-                .expect("functions array")
-                .iter()
-                .find(|f| f["name"] == "generate")
-                .expect("generate function");
-            let instr = gen_fn["request"]["fields"]
-                .as_array()
-                .expect("request fields")
-                .iter()
-                .find(|f| f["name"] == "instructions")
-                .expect("instructions field");
-            assert_eq!(
-                instr["extra"]["aliases"],
-                json!(["prompt"]),
-                "{}/generate instructions field must advertise `prompt` alias",
+        let orbit_err = models::orbit::OrbitInput::from_wire_value(json!({
+            "instructions": "spin around <hero>"
+        }))
+        .unwrap_err();
+        assert!(matches!(orbit_err, SchemaError::RetiredField { ref field, .. } if field == "instructions"));
+
+        let qwen_write_err = models::qwen3::WriteInput::from_wire_value(json!({
+            "instructions": "summarize"
+        }))
+        .unwrap_err();
+        assert!(matches!(qwen_write_err, SchemaError::RetiredField { ref field, .. } if field == "instructions"));
+
+        let prompt_models = [
+            &models::anima::SPEC,
+            &models::fibo_2::SPEC,
+            &models::flux_2::SPEC,
+            &models::flux_3_klein::SPEC,
+            &models::hidream_o1::SPEC,
+            &models::hunyuan_image_3::SPEC,
+            &models::hy_nomas::SPEC,
+            &models::ideogram_4_6::SPEC,
+            &models::kandinsky_6::SPEC,
+            &models::krea_2::SPEC,
+            &models::ltx_2_5::SPEC,
+            &models::minimax_h3_image::SPEC,
+            &models::moss_image::SPEC,
+            &models::orbit::SPEC,
+            &models::p_h3_image::SPEC,
+            &models::qwen3::SPEC,
+            &models::qwen3_5::SPEC,
+            &models::qwen3_6::SPEC,
+            &models::qwen4::SPEC,
+            &models::qwen_image_2::SPEC,
+            &models::sdxl::SPEC,
+        ];
+        for spec in prompt_models {
+            let err = spec
+                .check_retired_field(None, "instructions")
+                .expect_err("instructions must be retired on every prompt-bearing model");
+            assert!(
+                matches!(err, SchemaError::RetiredField { ref field, .. } if field == "instructions"),
+                "{} must retire `instructions`, got {err:?}",
                 spec.id
             );
+
+            let doc = spec.to_package_manifest_json();
+            assert!(
+                doc["retired_fields"].get("instructions").is_some(),
+                "{} manifest must declare retired_fields.instructions",
+                spec.id
+            );
+            for func in doc["functions"].as_array().expect("functions array") {
+                for field in func["request"]["fields"].as_array().expect("request fields") {
+                    assert_ne!(
+                        field["name"],
+                        json!("instructions"),
+                        "{}/{} must not declare `instructions`",
+                        spec.id,
+                        func["name"]
+                    );
+                    if let Some(aliases) = field.get("extra").and_then(|e| e.get("aliases")).and_then(|a| a.as_array()) {
+                        assert!(
+                            !aliases.iter().any(|a| a == "instructions" || a == "prompt"),
+                            "{}/{}.{} must not alias `instructions` or `prompt`: {aliases:?}",
+                            spec.id,
+                            func["name"],
+                            field["name"]
+                        );
+                    }
+                }
+            }
         }
     }
 

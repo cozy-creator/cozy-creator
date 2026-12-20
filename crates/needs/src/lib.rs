@@ -1596,7 +1596,7 @@ mod tests {
             "name": "image",
             "request": {
                 "fields": [
-                    {"name": "instructions", "type": {"prompt": ["image"]}, "default": ""},
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "default": ""},
                     {"name": "megapixels", "type": "str", "default": "2"},
                     {"name": "turbo", "type": "bool", "default": true},
                     {"name": "prompt_upsampling", "type": "bool", "default": true}
@@ -1607,7 +1607,7 @@ mod tests {
                     "megapixels": "double(request.megapixels)",
                     "steps": "request.turbo ? 4.0 : 40.0",
                     "prompt_upsampling": "request.prompt_upsampling ? 1.0 : 0.0",
-                    "prompt_words": "words(request.instructions.text)"
+                    "prompt_words": "words(request.prompt.text)"
                 },
                 "ms": format!("{qwen_asked} + (size.prompt_upsampling == 1.0 ? {qwen_rewrite} : 0.0)")
             }
@@ -1618,7 +1618,7 @@ mod tests {
         // With prompt_upsampling=false and NO `image` row (only `generate` row), short-circuit must succeed!
         let qcost = Cost::of(
             &qdoc["entrypoints"][0],
-            &json!({"instructions": "A red bicycle against a white wall at night.", "prompt_upsampling": false}),
+            &json!({"prompt": "A red bicycle against a white wall at night.", "prompt_upsampling": false}),
         );
         assert_eq!(qcost.size.values.get("megapixels"), Some(&2.0));
         assert_eq!(qcost.size.values.get("steps"), Some(&4.0));
@@ -1828,14 +1828,14 @@ mod tests {
         let make_entry = |prompt_type: Value| {
             json!({
                 "name": "generate",
-                "request": {"fields": [{"name": "instructions", "type": prompt_type}]},
-                "models": [{"path": "generate.models.vae_encoder", "needs": r#"request.instructions.references.exists(r, r.type == "image")"#}]
+                "request": {"fields": [{"name": "prompt", "type": prompt_type}]},
+                "models": [{"path": "generate.models.vae_encoder", "needs": r#"request.prompt.references.exists(r, r.type == "image")"#}]
             })
         };
         let single_kind = make_entry(json!({"prompt": ["image"]}));
         let multi_kind = make_entry(json!({"prompt": ["image", "audio"]}));
         let eval = |entry: &Value, refs: Value| {
-            answers(entry, &json!({"instructions": {"text": "edit <fox>", "references": refs}}))
+            answers(entry, &json!({"prompt": {"text": "edit <fox>", "references": refs}}))
         };
 
         // 1. Object ref omitting `type`, string shorthand, and map-form refs on a single-kind image prompt -> needed.
@@ -1873,7 +1873,7 @@ mod tests {
         let h3_img = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin").interface_value();
         let ans = Admitted::of(&h3_img).answers(
             "generate",
-            &json!({"instructions": {"text": "edit <fox>", "references": [{"key": "fox", "file": "sha256:abc"}]}}),
+            &json!({"prompt": {"text": "edit <fox>", "references": [{"key": "fox", "file": "sha256:abc"}]}}),
         );
         assert!(ans.unanswered.is_empty(), "minimax-h3-image unanswered: {:?}", ans.unanswered);
         assert!(ans.needed.contains("vae_encoder"));

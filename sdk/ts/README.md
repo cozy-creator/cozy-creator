@@ -32,7 +32,7 @@ const prompt = await cozy.memo("portrait:rewrite", async () => {
 // (host always owns final cleanup on crashes, cancels, or traps).
 await using draft = (
   await cozy.models.flux_3_klein.image({
-    instructions: prompt,
+    prompt,
     aspect_ratio: "16:9",
     megapixels: 2,
   })

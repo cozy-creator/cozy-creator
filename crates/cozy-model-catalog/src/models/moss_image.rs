@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "control", summary = "`generate` under its first control map, the kind's adapter stacked on `model` by its caller (thedeoxen's workflows, ComfyUI's `ai-toolkit` edit format): the map at the picture's size is the one noise-free reference at t = 0, the image beside it at f = 0 (`MossImage.denoise`'s `edit_format`), and the text encoder sees it before the text in both branches; 30 Euler steps at CFG 4 against `CONTROL_NEGATIVE`, at the map's size unless the request names `aspect_ratio` or `megapixels` (their workflows' latent is the map's size). Each adapter trained alone on one map, so one map steers.")]
+#[cozy(entrypoint = "control", summary = "`generate` under its first control map, the kind's adapter stacked on `model` by its caller (thedeoxen's workflows, ComfyUI's `ai-toolkit` edit format): the map at the picture's size is the one noise-free reference at t = 0, the image beside it at f = 0 (`MossImage.denoise`'s `edit_format`), and the text encoder sees it before the text in both branches; 30 Euler steps at CFG 4 against `CONTROL_NEGATIVE`, at the map's size unless the request names `aspect_ratio` or `megapixels` (their workflows' latent is the map's size). Each adapter trained alone on one map, so one map steers.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ControlInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -27,9 +27,9 @@ pub struct ControlInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "edit", summary = "`generate` with pictures, Moss-Image-Edit stacked on `model` by its caller: each picture a noise-free reference at t = 0 (`MossImage.denoise`'s `references`), 30 Euler steps at CFG 4 against an empty negative that attends to them too, at the first picture's ratio (ComfyUI's Moss-Image-Edit workflows).")]
+#[cozy(entrypoint = "edit", summary = "`generate` with pictures, Moss-Image-Edit stacked on `model` by its caller: each picture a noise-free reference at t = 0 (`MossImage.denoise`'s `references`), 30 Euler steps at CFG 4 against an empty negative that attends to them too, at the first picture's ratio (ComfyUI's Moss-Image-Edit workflows).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct EditInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -48,9 +48,9 @@ pub struct EditInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit).")]
+#[cozy(entrypoint = "generate", summary = "MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -69,10 +69,10 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any.")]
+#[cozy(entrypoint = "image", summary = "MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices(1, 2, 4), default = 4)]
@@ -86,7 +86,7 @@ pub struct ImageInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image_to_image", summary = "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.")]
+#[cozy(entrypoint = "image_to_image", summary = "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageToImageInput {
     #[cozy(staged_media(image), alias = "init_image")]
     pub image: StagedMedia,
@@ -106,9 +106,9 @@ pub struct ImageToImageInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "text_to_image", summary = "MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON.")]
+#[cozy(entrypoint = "text_to_image", summary = "MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct TextToImageInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -282,7 +282,7 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
         required: true,
         default_ref: Some("chinoll/moss-image-edit@0.1.0"),
         class: Some("Model"),
-        needs: Some("!(request.control.exists(c, c.strength > 0 && c.kind in [\"pose\", \"depth\", \"canny\", \"lineart\", \"sketch\"])) && request.instructions.references.exists(r, r.type == \"image\")"),
+        needs: Some("!(request.control.exists(c, c.strength > 0 && c.kind in [\"pose\", \"depth\", \"canny\", \"lineart\", \"sketch\"])) && request.prompt.references.exists(r, r.type == \"image\")"),
         weights: true,
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
@@ -780,7 +780,7 @@ const IMAGE_CALLS: &[CallSpec] = &[
         package: "moss-image",
         function: "edit",
         accelerator: Some(true),
-        needs: Some("!(request.control.exists(c, c.strength > 0 && c.kind in [\"pose\", \"depth\", \"canny\", \"lineart\", \"sketch\"])) && request.instructions.references.exists(r, r.type == \"image\")"),
+        needs: Some("!(request.control.exists(c, c.strength > 0 && c.kind in [\"pose\", \"depth\", \"canny\", \"lineart\", \"sketch\"])) && request.prompt.references.exists(r, r.type == \"image\")"),
         gpus: &[],
         models: &[
             SlotSpec {
@@ -820,7 +820,7 @@ const IMAGE_CALLS: &[CallSpec] = &[
         package: "moss-image",
         function: "text_to_image",
         accelerator: Some(true),
-        needs: Some("!(request.control.exists(c, c.strength > 0 && c.kind in [\"pose\", \"depth\", \"canny\", \"lineart\", \"sketch\"])) && request.instructions.references.all(r, r.type != \"image\")"),
+        needs: Some("!(request.control.exists(c, c.strength > 0 && c.kind in [\"pose\", \"depth\", \"canny\", \"lineart\", \"sketch\"])) && request.prompt.references.all(r, r.type != \"image\")"),
         gpus: &[],
         models: &[
             SlotSpec {
@@ -1366,6 +1366,7 @@ const RECIPES: &[RecipeSpec] = &[
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
 ];
 

@@ -378,7 +378,7 @@ pub struct AnimaImageControlItem {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnimaImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,7 +560,7 @@ pub struct Fibo2ImageEditFrame {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Fibo2ImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,7 +666,7 @@ pub struct Flux2ImageEditFrame {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Flux2ImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,7 +801,7 @@ pub struct Flux3KleinImageRegionsItem {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Flux3KleinImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -996,7 +996,7 @@ impl ModelRequest for HunyuanImage3GenerateTurboRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HunyuanImage3ImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1169,7 +1169,7 @@ pub struct Ideogram46ImageEditFrame {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ideogram46ImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1354,7 +1354,7 @@ pub struct Krea2ImageControlItem {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Krea2ImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1790,11 +1790,11 @@ pub struct MinimaxH3ImageGenerateEditFrame {
     pub h: f64,
 }
 
-/// Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention.
+/// Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3ImageGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1984,7 +1984,7 @@ pub struct MossImageImageRegionsItem {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MossImageImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2103,11 +2103,11 @@ impl ModelRequest for MossImageUpscaleRequest {
     const TARGET: &'static str = "moss-image/upscale";
 }
 
-/// Request payload for `orbit/orbit`: The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the instructions say and every other picture they mention.
+/// Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrbitOrbitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2127,11 +2127,11 @@ pub struct PH3ImageGenerateEditFrame {
     pub h: f64,
 }
 
-/// Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the instructions mention.
+/// Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PH3ImageGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2249,7 +2249,7 @@ pub struct QwenImage2ImageEditFrame {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QwenImage2ImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2361,7 +2361,7 @@ impl ModelRequest for Qwen3AskRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3CaptionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2400,11 +2400,11 @@ impl ModelRequest for Qwen3QuantizeRequest {
     const TARGET: &'static str = "qwen3/quantize";
 }
 
-/// Request payload for `qwen3/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention.
+/// Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2553,11 +2553,11 @@ impl ModelRequest for Qwen35QuantizeRequest {
     const TARGET: &'static str = "qwen3.5/quantize";
 }
 
-/// Request payload for `qwen3.5/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention.
+/// Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2700,11 +2700,11 @@ impl ModelRequest for Qwen36QuantizeRequest {
     const TARGET: &'static str = "qwen3.6/quantize";
 }
 
-/// Request payload for `qwen3.6/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention.
+/// Request payload for `qwen3.6/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen36WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2849,11 +2849,11 @@ impl ModelRequest for Qwen4QuantizeRequest {
     const TARGET: &'static str = "qwen4/quantize";
 }
 
-/// Request payload for `qwen4/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention.
+/// Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen4WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2983,7 +2983,7 @@ pub struct SdxlImageEditFrame {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SdxlImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<PromptInput>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

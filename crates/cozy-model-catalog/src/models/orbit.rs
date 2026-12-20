@@ -1,12 +1,12 @@
 //! Built-in model specification for `_/orbit`.
 
-use cozy_plugin_spec::{AspectRatio, CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "orbit", summary = "The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the instructions say and every other picture they mention.")]
+#[cozy(entrypoint = "orbit", summary = "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct OrbitInput {
-    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<{name}>\"}],\"min\":1,\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<{name}>\"}],\"min\":1,\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
     pub aspect_ratio: Option<AspectRatio>,
     pub seed: Option<u64>,
@@ -47,6 +47,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_calls(ORBIT_CALLS),
 ];
 
+const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+];
+
 /// Canonical specification for `_/orbit`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/orbit",
@@ -66,5 +70,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec::NONE,
     prompting_profiles: &[],
     recipes: &[],
-    retired_fields: &[],
+    retired_fields: RETIRED_FIELDS,
 };

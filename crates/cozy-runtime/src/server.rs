@@ -4444,7 +4444,7 @@ impl ExecutorSession {
                 };
                 let mut payload = serde_json::Map::new();
                 payload.insert(
-                    "instructions".into(),
+                    "prompt".into(),
                     json!({
                         "text": req.prompt,
                         "references": req.images,
@@ -12043,7 +12043,7 @@ mod tests {
             "flux2",
             "image",
             "flux-2-klein-9b",
-            &json!({ "instructions": { "text": "a cabin", "references": [] } }),
+            &json!({ "prompt": { "text": "a cabin", "references": [] } }),
         )
         .unwrap();
         assert_eq!(p_klein_img.features["turbo"], json!(false));
@@ -12055,7 +12055,7 @@ mod tests {
             "flux2",
             "image",
             "flux-2-klein-9b",
-            &json!({ "instructions": { "text": "a cabin", "references": [] }, "turbo": false }),
+            &json!({ "prompt": { "text": "a cabin", "references": [] }, "turbo": false }),
         )
         .unwrap();
         assert_eq!(p_klein_img_off.features["turbo"], json!(false));
@@ -12217,7 +12217,7 @@ mod tests {
         // 6. Ideogram 4.6: defaults to 4 MP and honors explicit megapixels & aspect_ratio.
         let id46_default = prepare_plugin_for_test("ideogram-4-6", "generate", "ideogram-4-6-dev", &json!({"prompt": "test"})).unwrap();
         assert_eq!(wh(&id46_default), (2048, 2048));
-        let id46_16_9_4mp = prepare_plugin_for_test("ideogram-4-6", "image", "ideogram-4-6-dev", &json!({"instructions": "test", "aspect_ratio": "16:9", "megapixels": 4})).unwrap();
+        let id46_16_9_4mp = prepare_plugin_for_test("ideogram-4-6", "image", "ideogram-4-6-dev", &json!({"prompt": "test", "aspect_ratio": "16:9", "megapixels": 4})).unwrap();
         assert_eq!(wh(&id46_16_9_4mp), (2736, 1536));
         let id46_1mp = prepare_plugin_for_test("ideogram-4-6", "generate", "ideogram-4-6-dev", &json!({"prompt": "test", "megapixels": 1})).unwrap();
         assert_eq!(wh(&id46_1mp), (1024, 1024));
@@ -12238,7 +12238,7 @@ mod tests {
         let f3_2_3 = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein", &json!({"prompt": "test", "aspect_ratio": "2:3", "megapixels": 4})).unwrap();
         assert_eq!(wh(&f3_2_3), (1664, 2496));
 
-        let sdxl_img = prepare_plugin_for_test("sdxl", "image", "sdxl", &json!({"instructions": "test"})).unwrap();
+        let sdxl_img = prepare_plugin_for_test("sdxl", "image", "sdxl", &json!({"prompt": "test"})).unwrap();
         assert_eq!(sdxl_img.features["steps"], json!(30));
         assert_eq!(wh(&sdxl_img), (2048, 2048));
 
@@ -12285,13 +12285,13 @@ mod tests {
         let p_max = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a mural", "width": 8192, "height": 1024 })).unwrap();
         assert_eq!(wh(&p_max), (8192, 1024));
 
-        let p_img_1 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "instructions": "a portrait", "megapixels": 1 })).unwrap();
+        let p_img_1 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "prompt": "a portrait", "megapixels": 1 })).unwrap();
         assert_eq!(wh(&p_img_1), (1024, 1024));
 
-        let p_img_2 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "instructions": "a portrait", "megapixels": 2 })).unwrap();
+        let p_img_2 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "prompt": "a portrait", "megapixels": 2 })).unwrap();
         assert_eq!(wh(&p_img_2), (1456, 1456));
 
-        let p_img_4 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "instructions": "a portrait", "megapixels": 4 })).unwrap();
+        let p_img_4 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "prompt": "a portrait", "megapixels": 4 })).unwrap();
         assert_eq!(wh(&p_img_4), (2048, 2048));
 
         let p_clamped_hi = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a mural", "megapixels": 9.0 })).unwrap();
@@ -13074,13 +13074,13 @@ mod tests {
             }
         }
 
-        // Qwen-Image-2 `image` entrypoint sends structured `instructions`.
-        let qwen_instr = json!({
-            "instructions": { "references": [], "text": "Japanese pottery studio" },
+        // Qwen-Image-2 `image` entrypoint sends structured `prompt`.
+        let qwen_prompt = json!({
+            "prompt": { "references": [], "text": "Japanese pottery studio" },
             "seed": 42
         });
-        let qp = prepare_plugin_for_test("qwen-image-2", "image", "qwen-image-2.1", &qwen_instr)
-            .expect("QwenImage2 must accept structured `instructions`");
+        let qp = prepare_plugin_for_test("qwen-image-2", "image", "qwen-image-2.1", &qwen_prompt)
+            .expect("QwenImage2 must accept structured `prompt`");
         assert!(
             qp.pre_encode_query
                 .as_ref()
@@ -13465,14 +13465,14 @@ mod tests {
             ("qwen-image-2", "qwen-image-2.1"),
             ("flux2", "flux-2-dev"),
         ] {
-            let p_default = prepare_plugin_for_test(family, "image", variant, &json!({"instructions": "test"})).unwrap();
+            let p_default = prepare_plugin_for_test(family, "image", variant, &json!({"prompt": "test"})).unwrap();
             assert_eq!(
                 p_default.features["turbo"],
                 json!(true),
                 "`{family}` `image` entrypoint must default turbo=true"
             );
             let p_false =
-                prepare_plugin_for_test(family, "image", variant, &json!({"instructions": "test", "turbo": false}))
+                prepare_plugin_for_test(family, "image", variant, &json!({"prompt": "test", "turbo": false}))
                     .unwrap();
             assert_eq!(
                 p_false.features["turbo"],

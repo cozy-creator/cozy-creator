@@ -228,9 +228,9 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/wor
 
   // 2. joinAll runs typed flux.3-klein/image calls concurrently and preserves order
   const runs = await client.joinAll([
-    () => client.models.flux_3_klein.image({ instructions: p1, seed: 101 }),
-    () => client.models.flux_3_klein.image({ instructions: p1, seed: 102 }),
-    () => client.models.flux_3_klein.image({ instructions: p1, seed: 103 }),
+    () => client.models.flux_3_klein.image({ prompt: p1, seed: 101 }),
+    () => client.models.flux_3_klein.image({ prompt: p1, seed: 102 }),
+    () => client.models.flux_3_klein.image({ prompt: p1, seed: 103 }),
   ]);
   assert.equal(runs.length, 3);
   assert.ok(maxInFlight >= 2, `expected concurrent joinAll, saw maxInFlight=${maxInFlight}`);

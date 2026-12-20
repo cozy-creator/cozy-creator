@@ -302,9 +302,9 @@ class CozyClientIntegrationTests(unittest.TestCase):
             # 2. join_all executes typed flux.3-klein/image calls concurrently in order
             runs = client.join_all(
                 [
-                    lambda: client.models.flux_3_klein.image({"instructions": "p", "seed": 201}),
-                    lambda: client.models.flux_3_klein.image({"instructions": "p", "seed": 202}),
-                    lambda: client.models.flux_3_klein.image({"instructions": "p", "seed": 203}),
+                    lambda: client.models.flux_3_klein.image({"prompt": "p", "seed": 201}),
+                    lambda: client.models.flux_3_klein.image({"prompt": "p", "seed": 202}),
+                    lambda: client.models.flux_3_klein.image({"prompt": "p", "seed": 203}),
                 ]
             )
             self.assertEqual(len(runs), 3)
