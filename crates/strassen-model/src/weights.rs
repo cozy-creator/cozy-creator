@@ -283,3 +283,71 @@ impl WeightSlots {
             .and_then(|(_, v)| v.checkpoint.as_ref())
     }
 }
+
+/// Open the live loader under the host-provided quantization policy.
+pub fn open_component_loader(
+    engine: &Arc<strassen::Engine>,
+    checkpoint: &Arc<Checkpoint>,
+    component: &str,
+    policy: strassen::adapter::QuantPolicy,
+) -> Result<WeightLoader> {
+    if checkpoint.header().component(component).is_none() {
+        return Err(ModelError::Weights(format!(
+            "missing checkpoint component `{component}`"
+        )));
+    }
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    {
+        Ok(WeightLoader::from_checkpoint_live(
+            Arc::clone(engine),
+            Arc::clone(checkpoint),
+            component,
+            policy,
+        )?)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    {
+        let _ = (engine, policy);
+        Err(ModelError::Weights(
+            "live checkpoint loading requires CUDA or Metal".into(),
+        ))
+    }
+}
+
+use strassen::internal::tokenizer::Tokenizer;
+
+/// Prefer a compatible shared resource, then a tokenizer embedded beside the
+/// component weights, then the other components in checkpoint order.
+pub fn load_checkpoint_tokenizer(
+    checkpoint: &Checkpoint,
+    weights: &WeightSlots,
+    preferred_component: &str,
+    required_token: Option<&str>,
+) -> Result<Arc<Tokenizer>> {
+    let compatible = |tok: &Tokenizer| required_token.is_none_or(|s| tok.token_to_id(s).is_some());
+    if let Some(tokenizer) = weights.resource::<Tokenizer>("tokenizer")
+        && compatible(&tokenizer)
+    {
+        return Ok(tokenizer);
+    }
+    let preferred = checkpoint.header().component(preferred_component);
+    for comp in preferred.into_iter().chain(
+        checkpoint
+            .components()
+            .iter()
+            .filter(|c| c.name != preferred_component),
+    ) {
+        for asset in comp.assets.keys() {
+            if (asset == "tokenizer.json" || asset.ends_with("/tokenizer.json"))
+                && let Ok(bytes) = checkpoint.asset(&comp.name, asset)
+                && let Ok(tokenizer) = Tokenizer::from_json_bytes(&bytes)
+                && compatible(&tokenizer)
+            {
+                return Ok(Arc::new(tokenizer));
+            }
+        }
+    }
+    Err(ModelError::Weights(format!(
+        "no compatible tokenizer.json for {preferred_component} (required token {required_token:?})"
+    )))
+}

@@ -4900,6 +4900,7 @@ dependencies = [
  "serde_json",
  "strassen",
  "strassen-media",
+ "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
 ]
